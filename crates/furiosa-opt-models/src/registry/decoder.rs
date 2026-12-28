@@ -15,7 +15,8 @@ use furiosa_opt_kernels::models::decoder::catalog::Geometry;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::{
-    self as decoders, Base, Classifier, Model, Scheduled, Tiling, form, llama, mistral, qwen3,
+    self as decoders, Base, Classifier, Model, Scheduled, Tiling, form, llama, mistral,
+    muse_glimmer, qwen3,
 };
 use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::QueryScale;
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -44,6 +45,10 @@ pub(super) const MISTRAL3: &[Implementation] =
         <mistral::ministral::Size as Geometry>::SIZE,
         ministral,
     )];
+
+pub(super) const MUSE_GLIMMER: &[Implementation] = &[Implementation::nested::<
+    muse_glimmer::ForCausalLM,
+>("30B", muse_glimmer)];
 
 pub(super) const QWEN3: &[Implementation] = &[
     Implementation::of::<dense::b0_6::ForCausalLM>(
@@ -365,6 +370,11 @@ fn ministral(source: View<'_>) -> Result<&'static str, Error> {
         });
     }
     admits::<form::Affine>(source).map(|()| "language_model")
+}
+
+fn muse_glimmer(source: View<'_>) -> Result<&'static str, Error> {
+    kinds::decoder::muse_glimmer::check(source.config()).map_err(refusal_load)?;
+    admits::<form::BlockScaled>(source).map(|()| "")
 }
 
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {

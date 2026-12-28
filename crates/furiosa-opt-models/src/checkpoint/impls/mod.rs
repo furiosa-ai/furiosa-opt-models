@@ -25,6 +25,7 @@ mod decoder;
 mod encoder;
 mod minimax_h3;
 mod modules;
+mod muse_glimmer;
 mod nemo;
 mod ops;
 pub(crate) mod quant;

@@ -5,6 +5,7 @@
 //!   earlier one wrote.
 
 use super::batch::{Appended, place};
+use super::rows::{keep, selected, tokens, words};
 use super::{Cache, Limits, Output, Plan, Root, Rows, Tiling, Tree, cache};
 use crate::tensor::{Dtype, alias};
 use crate::{Error, model::forward};
@@ -18,7 +19,6 @@ use furiosa_opt_kernels::ops::functional::attention::full::paged::{
     self, Items, ReachRows, Waves, WideTime128,
 };
 use furiosa_opt_kernels::ops::functional::rotary::Rotation;
-use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -97,13 +97,6 @@ fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling)
     )
 }
 
-/// BF16 values as the words that hold them.
-fn words(values: &[bf16]) -> Vec<i32> {
-    (values.chunks_exact(2))
-        .map(|pair| (u32::from(pair[0].to_bits()) | u32::from(pair[1].to_bits()) << 16) as i32)
-        .collect()
-}
-
 /// The host's values of one launch.
 struct Staged {
     /// The launch's rows as a request and a range of its rows, in launch row order.
@@ -135,14 +128,7 @@ impl Staged {
         let (low, high): (Vec<_>, Vec<_>) = each()
             .map(|(request, row)| Rotation::<Head>::coefficients(request.cached + row, THETA))
             .unzip();
-        let (selected, kept): (Vec<i32>, Vec<usize>) = (each().enumerate())
-            .flat_map(|(at, (request, row))| {
-                let row = request.rows.start + row;
-                (kept.iter().enumerate())
-                    .filter(move |&(_, &kept)| kept == row)
-                    .map(move |(index, _)| (at as i32, index))
-            })
-            .unzip();
+        let (picked, kept) = selected(each().map(|(request, row)| request.rows.start + row), kept);
         // A launch reads one valid work item even when its rows are a chunk.
         let items = match chunk {
             Some(_) => items([(0, &[0][..])], tiling),
@@ -157,8 +143,8 @@ impl Staged {
             .collect();
         let (causal, history) = chunk.map_or((0, 0), |c| (c.rows.len(), c.cached));
         let turns = MaxRows::SIZE * Head::SIZE / 2;
-        let count = selected.len() as i32;
-        let mut picked = selected;
+        let count = picked.len() as i32;
+        let mut picked = picked;
         picked.resize(MaxRows::SIZE, 0);
         let arrays = [
             (vec![each().count() as i32], 1),
@@ -180,27 +166,7 @@ impl Staged {
 
     /// The launch's operands on the device, its tokens copied from `ids`, each request's.
     async fn bind(&self, device: &mut Device, ids: &[&Rows<i32, m![1]>]) -> Result<Input, Error> {
-        const WORD: usize = size_of::<i32>();
-        // A row past the live ones reads token 0.
-        let zeros = (vec![0; MaxRows::SIZE], MaxRows::SIZE);
-        let tokens = place::<Chips>(device, &[zeros]).await?.remove(0);
-        let mut start = 0;
-        let mut pairs = Vec::with_capacity(self.rows.len());
-        for (at, range) in &self.rows {
-            let end = start + range.len();
-            let part = |buffer: &HbmBuffer, rows: Range<usize>| {
-                (buffer.alias(rows.start * WORD..rows.end * WORD)).map_err(Error::device("batch"))
-            };
-            pairs.push((
-                part(ids[*at].buffer(), range.clone())?,
-                part(&tokens, start..end)?,
-            ));
-            start = end;
-        }
-        copy(
-            &mut *device,
-            pairs.iter_mut().map(|(from, to)| (&*from, to)),
-        )?;
+        let tokens = tokens::<Chips>(device, ids, &self.rows, MaxRows::SIZE).await?;
         let mut views = place::<Chips>(device, &self.arrays).await?.into_iter();
         let mut next = || {
             Ok(views
@@ -286,18 +252,8 @@ impl Root for ForCausalLM {
             .accepted()
             .map(drop)
             .map_err(Error::device("decoder"))?;
-            let tokens = tokens.into_buffer();
-            let mut pairs = (staged.kept.iter().enumerate())
-                .map(|(from, &to)| {
-                    let word = |at: usize| at * WORD..(at + 1) * WORD;
-                    Ok((tokens.alias(word(from))?, output.alias(word(to))?))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(Error::device("decoder"))?;
-            copy(
-                &mut *device,
-                pairs.iter_mut().map(|(from, to)| (&*from, to)),
-            )?;
+            let pairs = staged.kept.iter().copied().enumerate();
+            keep(device, &tokens.into_buffer(), &output, pairs)?;
         }
         Rows::new(&output, 0..returned)
     }

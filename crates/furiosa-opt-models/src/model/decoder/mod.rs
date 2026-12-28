@@ -24,6 +24,7 @@ mod batch;
 pub mod cache;
 mod kinds;
 mod nemo;
+mod rows;
 
 pub use crate::checkpoint::quantization::Quantization;
 pub use adapters::Adapter;

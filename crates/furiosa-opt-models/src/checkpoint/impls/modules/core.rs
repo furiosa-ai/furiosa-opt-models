@@ -152,10 +152,42 @@ parameters! {
     generic::Unrolled => Self,
 }
 
-parameters! {
+/// Each layer reads under its position in the interleaved order.
+impl<A: Load, B: Load, const F: usize, const S: usize, const ORDER: &'static [generic::Branch]> Load
+    for generic::Interleave<([A; F], [B; S]), ORDER>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        fn at<T: Load, const N: usize>(
+            loader: &mut Loader<'_>,
+            positions: [usize; N],
+        ) -> Result<[T; N], Error> {
+            let mut children = Children::default();
+            let layers = (positions.iter())
+                .map(|position| {
+                    let segment = position.to_string();
+                    children.ask(loader.field(&segment, &segment, T::load))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let layers = children.node(layers.into_iter().collect::<Option<Vec<T>>>())?;
+            Ok(layers.try_into().ok().expect("one layer per position"))
+        }
+
+        loader.strict(|l| {
+            let (first, second) = Self::POSITIONS;
+            let mut children = Children::default();
+            let first = children.ask(at(l, first))?;
+            let second = children.ask(at(l, second))?;
+            children
+                .node(first.zip(second))
+                .map(|layers| Self { layers })
+        })
+    }
+}
+
+leaves! {
     [C; const ORDER: &'static [generic::Branch]] generic::Interleave<C, ORDER>;
     In<X> = generic::Interleave<C::In<X>, ORDER>;
-    { layers: C = "" }
+    { layers: C }
 }
 
 parameters! {

@@ -56,9 +56,11 @@ pub mod mamba;
 pub mod mamba2;
 pub mod mistral;
 pub mod mixtral;
+pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub mod rows;
 mod step;
 pub(crate) mod tokenwise;
 
