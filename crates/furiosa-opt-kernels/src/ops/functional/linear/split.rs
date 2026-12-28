@@ -97,14 +97,6 @@ where
 
 axes![Part = 2, Frequency = 128];
 
-/// An FP32 projection as its checkpoint stores it: `weight`, `Out` rows of `In` values, and `bias`,
-/// `Out` values, each stored as F32 or BF16.
-pub struct Stored<Out, In> {
-    pub weight: Vec<f32>,
-    pub bias: Vec<f32>,
-    pub shape: PhantomData<fn() -> (Out, In)>,
-}
-
 /// FP32 coefficients as stacked BF16 high and low parts, made from the checkpoint's FP32 `weight`,
 /// with FP32 offsets: one contraction makes the FP32 product within 2^-17 of each term.
 #[derive(DeviceSend)]

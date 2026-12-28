@@ -410,15 +410,6 @@ where
 #[derive(DeviceSend)]
 pub struct Projection<Weight, Bias>(pub Affine<Weight, Bias>);
 
-/// Combined width of the input and gate projections, each Intermediate features wide.
-#[derive(Clone, Debug)]
-pub struct ProjectionWidth<Intermediate>(PhantomData<Intermediate>);
-
-impl<Intermediate: AxisName> AxisName for ProjectionWidth<Intermediate> {
-    const NAME: Ident = Ident::new("ProjectionWidth");
-    const SIZE: usize = 2 * Intermediate::SIZE;
-}
-
 /// Packed [gate, x, B, C] projection width.
 #[derive(Clone, Debug)]
 pub struct Projected<Intermediate, Groups, State>(PhantomData<(Intermediate, Groups, State)>);

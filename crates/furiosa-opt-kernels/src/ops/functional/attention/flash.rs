@@ -230,20 +230,6 @@ type Attended<
     const GROUP: usize = { GROUP_ROWS },
     const SLICE: usize = { SLICE_ROWS },
 > = DmTensor<bf16, Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, H]>;
-/// A group's scaled maxima on the Sub engine at stage `S`, before they leave it.
-type Raised<'l, Chips, G, R, const GROUP: usize, S = stage::Widen, Stash = Fresh> = VectorTensor<
-    'l,
-    { Tu::Sub },
-    S,
-    f32,
-    Chips,
-    Cluster,
-    Agreed<G>,
-    m![R % { GROUP } / 8],
-    m![R % 8],
-    Stash,
-    { stage::VeOrder::InterFirst },
->;
 
 /// The running maximum before any key: finite, so a span whose keys are all absent leaves it.
 const START: f32 = -1e30;

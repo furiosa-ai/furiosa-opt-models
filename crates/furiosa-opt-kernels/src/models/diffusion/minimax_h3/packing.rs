@@ -16,9 +16,6 @@ use std::ops::Range;
 
 mod geometry;
 
-/// Modulation table rows for H3's text, audio and video spans.
-pub(super) const TABLE_ROWS: [usize; 3] = [1, 5, 0];
-
 /// Checked runtime work within one capacity; valid text is counted before any padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
