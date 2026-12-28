@@ -1,7 +1,6 @@
 {
   "chips": 4,
   "axes": {"M":256,"H":4096,"F":12288,"KV":8,"G":4,"D":128,"K":256},
-  "layers": {"count":36,"feedback":{"x":"out"}},
   "tensors": [
     {"id":"x","axes":["M","H"],"dtype":"bf16"},
     {"id":"input_scale","axes":["H"],"dtype":"bf16"},
@@ -43,7 +42,7 @@
     {"id":"down","axes":["M","H"],"dtype":"bf16"},
     {"id":"out","axes":["M","H"],"dtype":"bf16"}
   ],
-  "ops": [
+  "ops": [{"kind":"Scan","id":"layers","count":36,"feedback":{"x":"out"},"body":[
     {"id":"InputRms","kind":"Fold","monoid":{"op":"+","identity":0},"inputs":["x"],"outputs":["rms"],"reduce_axes":["H"],"dtype":"f32","linear":2,"sfu":1},
     {"id":"InputNorm","kind":"ZipWith","inputs":["x","rms","input_scale"],"outputs":["norm"],"dtype":"bf16","linear":2},
     {"id":"Quant","kind":"Map","inputs":["norm"],"outputs":["quant"],"dtype":"f8e4m3"},
@@ -72,5 +71,5 @@
     {"id":"Requant","kind":"Map","inputs":["act"],"outputs":["requant"],"dtype":"f8e4m3"},
     {"id":"Down","kind":"Fold","monoid":{"op":"+","identity":0},"product":"mul","inputs":["requant","wd"],"outputs":["down"],"reduce_axes":["F"],"dtype":"bf16"},
     {"id":"ResidualAdd","kind":"ZipWith","inputs":["res","down"],"outputs":["out"],"dtype":"bf16"}
-  ]
+  ]}]
 }

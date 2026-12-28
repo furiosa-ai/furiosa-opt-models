@@ -170,7 +170,7 @@ def test_weight_streaming(size: int, budget: float) -> None:
 def test_layer_prefetch(rows: int) -> None:
     data = json.loads(Path(__file__).with_name("mlp.json").read_bytes())
     data["axes"]["M"] = rows
-    data.update(chips=2, layers=dict(count=36, feedback={"x": "out"}))
+    data["chips"] = 2
     data["tensors"].extend(
         dict(id=name, axes=list(axes), dtype=dtype)
         for name, axes, dtype in [
@@ -187,6 +187,9 @@ def test_layer_prefetch(rows: int) -> None:
         dict(id="Cast", kind="Map", inputs=["x"], outputs=["input"], dtype="f8e4m3"),
         dict(data["ops"][3], id="Qkv", inputs=["input", "w_qkv"], outputs=["qkv"], dtype="f8e4m3"),
         dict(data["ops"][7], id="O", inputs=["qkv", "w_o"], outputs=["proj"]),
+    ]
+    data["ops"] = [
+        dict(kind="Scan", id="layers", count=36, feedback={"x": "out"}, body=data["ops"])
     ]
     graph = Graph.model_validate_json(json.dumps(data))
     machine = Machine(chips=2)

@@ -109,9 +109,9 @@ def test_layer_feedback() -> None:
     """A renamed context axis permits a full layer, not an independent row tile."""
     graph = Graph.model_validate_json(Path(__file__).with_name("qwen3_1layer.json").read_bytes())
     region = Region.cut(graph, graph.bind({}).ops, Limits(Machine(chips=graph.chips)), {})
-    assert region and graph.layers
+    assert region and graph.scan
     (loop,) = region.tiles(graph.extents)
-    assert loop.repeat == graph.layers.count
+    assert loop.repeat == graph.scan.count
     assert loop.tile[loop.axis] == graph.extents[loop.axis]
 
 

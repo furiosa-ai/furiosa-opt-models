@@ -46,6 +46,25 @@ def test_ready_orders() -> None:
     ]
 
 
+def test_scan_outputs() -> None:
+    data = json.loads(diamond())
+    data["ops"] = [dict(kind="Scan", id="step", count=3, feedback={"x": "z"}, body=data["ops"])]
+    graph = Graph.model_validate_json(json.dumps(data))
+    assert len(graph.bind({}).ops) == 3
+    assert graph.scan and graph.scan.count == 3
+    data["ops"][0]["emit"] = {"z": ["first", "second", "z"]}
+    emitted = Graph.model_validate_json(json.dumps(data)).bind({})
+    assert [op.outputs[0] for op in emitted.ops if op.id.endswith("join")] == [
+        "first",
+        "second",
+        "z",
+    ]
+    assert next(op for op in emitted.ops if op.id == "step_2_left").inputs == ("second",)
+    data["ops"][0]["feedback"] = {"x": "a"}
+    with pytest.raises(ValidationError):
+        Graph.model_validate_json(json.dumps(data))
+
+
 def test_register_capacity() -> None:
     """Register inputs share the usable slice capacity, including in independent replay."""
     data = json.loads(diamond())

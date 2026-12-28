@@ -142,7 +142,7 @@ class Certificate(StrictModel):
 
                 if not any(matches(stage) for stage in region.stages(loop)):
                     raise PlanError("logical dataflow differs from graph")
-            floor = Floor.of(logical, source.layers.count if source.layers else 1)
+            floor = Floor.of(logical, source.scan.count if source.scan else 1)
             replay = serial(fixed, self.proof.choice, floor)
             if self.plan != replay.plan or self.proof != replay.proof:
                 raise PlanError("graph certificate differs from replay")

@@ -11,7 +11,18 @@ from .scalar import Scalar
 from .schema import StrictModel
 from .work import MemorySpace
 
-__all__ = ["Graph", "Order", "Map", "ZipWith", "Contramap", "Fold", "FlatMap", "Monoid", "Stage"]
+__all__ = [
+    "Graph",
+    "Order",
+    "Map",
+    "ZipWith",
+    "Contramap",
+    "Fold",
+    "Scan",
+    "FlatMap",
+    "Monoid",
+    "Stage",
+]
 Order = tuple[Op[Undecided], ...]
 
 
@@ -68,20 +79,49 @@ class FlatMap(Operation):
     inputs: tuple[Name, ...] = Field(min_length=2)
 
 
-Node = Annotated[Map | ZipWith | Contramap | Fold | FlatMap, Field(discriminator="kind")]
+Step = Annotated[Map | ZipWith | Contramap | Fold | FlatMap, Field(discriminator="kind")]
 
 
-class Repetition(StrictModel):
+class Scan(StrictModel):
+    """Unlike associative Fold, s[t] = step(s[t-1], x[t]) preserves order and emits each state.
+    A distinct variant, not a keep flag, lets the step compose without a root repeat."""
+
+    kind: Literal["Scan"]
+    id: Name
     count: PositiveInt
     feedback: dict[Name, Name] = Field(min_length=1)
+    body: tuple[Step, ...] = Field(min_length=1)
+    emit: dict[Name, tuple[Name, ...]] = Field(default_factory=dict)
+
+    @property
+    def inputs(self) -> tuple[str, ...]:
+        written = {n for op in self.body for n in op.outputs}
+        return tuple(dict.fromkeys(n for op in self.body for n in op.inputs if n not in written))
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        used = {n for op in self.body for n in op.inputs}
+        return tuple(n for op in self.body for n in op.outputs if n not in used)
+
+
+Node = Annotated[Step | Scan, Field(discriminator="kind")]
 
 
 class Graph(StrictModel):
     chips: PositiveInt
-    layers: Repetition | None = None
     axes: dict[Name, PositiveInt | tuple[PositiveInt, ...]] = Field(min_length=1)
     tensors: tuple[Value, ...] = Field(min_length=1)
     ops: tuple[Node, ...] = Field(min_length=1)
+
+    @property
+    def scan(self) -> Scan | None:
+        if len(self.ops) == 1 and isinstance(self.ops[0], Scan) and not self.ops[0].emit:
+            return self.ops[0]
+        return None
+
+    @property
+    def steps(self) -> tuple[Step, ...]:
+        return tuple(x for op in self.ops for x in (op.body if isinstance(op, Scan) else (op,)))
 
     @property
     def extents(self) -> Factors:
@@ -95,14 +135,14 @@ class Graph(StrictModel):
     def carries(self) -> dict[str, dict[str, str]]:
         return {
             op.reduce_axes[0]: {f"{op.id}_seed_{n}": n for n in op.outputs}
-            for op in self.ops
+            for op in self.steps
             if isinstance(op, Fold) and op.monoid.op == "OnlineSoftmax"
         }
 
     def expand(self) -> tuple[list[Value], Order]:
         values = {t.id: t for t in self.tensors}
         rows: list[Op[Undecided]] = []
-        for node in self.ops:
+        for node in self.steps:
             kind = Kind.POINTWISE
             axes: tuple[str, ...] = ()
             monoid = None
@@ -246,39 +286,11 @@ class Graph(StrictModel):
 
     @model_validator(mode="after")
     def validate_graph(self) -> Self:
-        if any(isinstance(o, Vector) and o.fused for o in self.ops):
+        from .dataflow import compose, validate
+
+        if any(isinstance(o, Vector) and o.fused for o in self.steps):
             raise PlanError("fusion is a plan decision")
-        counts = self.runtime.values()
-        if len(counts) > 1 or any(not ns or tuple(sorted(set(ns))) != ns for ns in counts):
-            raise PlanError("expected one strictly increasing runtime axis")
-        if {a for t in self.tensors for a in t.axes} != self.axes.keys() or "_" in self.axes:
-            raise PlanError("unknown, reserved or unused axis")
-        sizes = self.extents
-        inputs = {n for op in self.ops for n in op.inputs}
-        if any(len({v.id for v in group}) != len(group) for group in (self.tensors, self.ops)):
-            raise PlanError("duplicate logical identifier")
-        written = {n for op in self.ops for n in op.outputs}
-        for t in self.tensors:
-            wrong = isinstance(t.axes, dict) and any(sizes[a] != n for a, n in t.axes.items())
-            if len(set(t.axes)) != len(t.axes) or wrong:
-                raise PlanError(f"{t.id}: inconsistent tensor axes")
-            if t.id in written & inputs and (t.memory or t.space):
-                raise PlanError(f"{t.id}: intermediate placement must be undecided")
-        plan = self.bind({})
-        tensors = {t.id: t for t in plan.tensors}
-        if self.layers:
-            for src, dst in self.layers.feedback.items():
-                if src not in inputs - written or dst not in written - inputs:
-                    raise PlanError("feedback must join layer boundaries")
-                a, b = tensors[src], tensors[dst]
-                if a.axes != b.axes or a.dtype != b.dtype:
-                    raise PlanError("incompatible layer feedback")
-        for op in plan.ops:
-            axes = {a for n in op.inputs for a in tensors[n].axes} - set(op.reduce_axes)
-            if op.kind not in (Kind.GATHER, Kind.SCATTER, Kind.ROUTE, Kind.VIEW) and any(
-                tensors[n].axes.keys() != axes for n in op.outputs
-            ):
-                raise PlanError(f"{op.id}: incompatible output axes")
-            if op.kind == Kind.CONTRACT and len(op.inputs) != 2:
-                raise PlanError(f"{op.id}: expected two contraction inputs")
+        if any(isinstance(o, Scan) for o in self.ops) and not self.scan:
+            return compose(self)
+        validate(self)
         return self

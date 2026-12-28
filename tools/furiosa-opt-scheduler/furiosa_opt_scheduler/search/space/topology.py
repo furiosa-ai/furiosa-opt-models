@@ -7,7 +7,7 @@ from itertools import product
 from math import gcd, prod
 
 from ...cost.atoms import divisors
-from ...ir.graph import Graph, Order, Repetition
+from ...ir.graph import Graph, Order, Scan
 from ...ir.plan import Factors, Kind, Loop, Op, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
 from .fold import collectives, distribute
@@ -23,7 +23,7 @@ class Region:
     carries: dict[str, dict[str, str]]
     limits: Limits
     identifiers: frozenset[str]
-    layers: Repetition | None
+    scan: Scan | None
 
     @staticmethod
     def members(order: Order, axis: str, updates: dict[str, str]) -> set[str]:
@@ -38,7 +38,7 @@ class Region:
     def cut(cls, graph: Graph, order: Order, limits: Limits, point: Factors) -> Region | None:
         source = graph.bind(point)
         names = {o.id for o in order}
-        if graph.layers and len(order) != len(source.ops):
+        if graph.scan and len(order) != len(source.ops):
             return None
         outside = {n for o in source.ops if o.id not in names for n in (*o.inputs, *o.outputs)}
         used = {n for o in order for n in (*o.inputs, *o.outputs)}
@@ -57,7 +57,7 @@ class Region:
                 if not members <= names or carries:
                     return None
                 carries[axis] = updates
-        if not common and not carries and not graph.layers and len(order) > 1:
+        if not common and not carries and not graph.scan and len(order) > 1:
             return None
         plan = Plan[Undecided](chips=source.chips, tensors=tuple(values.values()), ops=order)
         return cls(
@@ -66,7 +66,7 @@ class Region:
             carries,
             limits,
             frozenset(t.id for t in source.tensors) | frozenset(o.id for o in source.ops),
-            graph.layers,
+            graph.scan,
         )
 
     @staticmethod
@@ -74,11 +74,11 @@ class Region:
         return [d for d in reversed(divisors(n)) if d % gcd(n, quantum) == 0]
 
     def tiles(self, envelope: Factors, shard: str | None = None) -> Iterator[Loop[Undecided]]:
-        if self.layers:
+        if self.scan:
             if not self.carries:
                 for loop in self.domain_tiles(envelope, shard, None):
                     if all(n == envelope[a] for a, n in loop.tile.items() if a != loop.axis):
-                        yield loop.model_copy(update={"repeat": self.layers.count})
+                        yield loop.model_copy(update={"repeat": self.scan.count})
             return
         yield from self.domain_tiles(envelope, shard, None)
         if self.carries or not self.common:
@@ -217,12 +217,12 @@ class Region:
                     after.append(move(aliases[name], name, "after"))
                 else:
                     stores[name] = move(aliases[name], name, "body")
-            elif not self.layers and loop.axis not in t.axes:
+            elif not self.scan and loop.axis not in t.axes:
                 before.append(move(name, aliases[name], "before"))
             else:
                 load = move(name, aliases[name], "body")
-                if self.layers and name in self.layers.feedback:
-                    load = load.model_copy(update={"carry": {name: self.layers.feedback[name]}})
+                if self.scan and name in self.scan.feedback:
+                    load = load.model_copy(update={"carry": {name: self.scan.feedback[name]}})
                 loads[name] = load
         fills: dict[str, str] = {}
         for op in self.plan.ops:

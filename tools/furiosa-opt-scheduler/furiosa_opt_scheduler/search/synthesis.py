@@ -141,7 +141,7 @@ class Search:
 
     def winner(self, incumbent: int) -> list[Block]:
         source = self.graph.bind(self.point)
-        if self.graph.layers:
+        if self.graph.scan:
             region = Region.cut(self.graph, source.ops, self.limits, self.point)
             if region and (block := self.price(region, incumbent)):
                 return [block]
@@ -241,7 +241,7 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
         loops=tuple(b.loop for b in selected),
     )
     fixed = Plan[Undecided].model_validate_json(plan.model_dump_json())
-    floor = Floor.of(winner.bind(point), graph.layers.count if graph.layers else 1)
+    floor = Floor.of(winner.bind(point), graph.scan.count if graph.scan else 1)
     result = serial(fixed, (0,) * len(selected), floor)
     if result.proof.upper_us != sum(b.cost for b in selected) / 1e6:
         raise SearchError("selected price differs from fixed replay")

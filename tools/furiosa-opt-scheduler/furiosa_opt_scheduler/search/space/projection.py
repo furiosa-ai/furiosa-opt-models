@@ -21,9 +21,9 @@ def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
     shared = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
     plan = graph.bind(point)
     shared.update(a for op in plan.ops for a in op.reduce_axes if a not in graph.carries)
-    if graph.layers:
+    if graph.scan:
         shared.difference_update(
-            a for t in graph.tensors if t.id in graph.layers.feedback for a in t.axes
+            a for t in graph.tensors if t.id in graph.scan.feedback for a in t.axes
         )
     axes = {t.id: t.axes for t in plan.tensors}
     work_by_axis = {a: 0.0 for a in shared}
