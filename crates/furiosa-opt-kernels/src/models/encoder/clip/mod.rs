@@ -8,10 +8,7 @@ use crate::ops::{
     embedding::Lookup,
     linear::Coefficients,
     normalization::LayerNorm,
-    pointwise::{
-        activation::{Activation, QuickGelu},
-        add::Add,
-    },
+    pointwise::{activation::QuickGelu, add::Add},
 };
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;

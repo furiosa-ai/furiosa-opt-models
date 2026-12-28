@@ -11,7 +11,7 @@ use crate::ops::{
     linear::Affine,
     normalization::LayerNorm,
     pointwise::{
-        activation::{Activation, Gelu, Tanh},
+        activation::{Gelu, Tanh},
         add::Add,
         cast::Convert as Cast,
     },

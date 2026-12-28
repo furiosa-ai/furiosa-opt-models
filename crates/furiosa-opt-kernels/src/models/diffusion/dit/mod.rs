@@ -255,8 +255,5 @@ const SAMPLE_SIZE: usize = 32;
 /// Rows and columns of a patch: `patch_size`.
 const PATCH_SIZE: usize = 2;
 
-/// The feed-forward norm's epsilon, `norm_eps`, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
 /// A published DiT size, by the hub's model name without its family.
 pub struct Size<const N: &'static str>;

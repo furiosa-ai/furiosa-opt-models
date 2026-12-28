@@ -3,10 +3,9 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
-use crate::ops::linear::affine::{self, COLUMNS};
+use crate::ops::linear::affine;
 use crate::ops::linear::stream::{Columns, ToDm};
 use crate::ops::linear::{Affine, Biased};
 use crate::ops::normalization::span::Span;
@@ -320,7 +319,7 @@ where
 }
 
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
-/// [`COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
+/// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend)]
 pub struct Classifier<H: AxisName, X: Memory = Hbm>(
     pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,

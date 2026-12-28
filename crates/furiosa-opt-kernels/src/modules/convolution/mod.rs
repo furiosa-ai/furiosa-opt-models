@@ -4,9 +4,9 @@
 use super::residual::Residual;
 use crate::Module;
 use crate::ops::convolution::activation::Snake;
-use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Phase, Window};
-use crate::ops::convolution::transpose::{ConvolutionTranspose, Half, Quad, UpBand};
-use crate::ops::convolution::{Convolution, DownBand, Lag, Lane, Reach, Split, Term};
+use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames};
+use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
+use crate::ops::convolution::{Convolution, DownBand};
 use crate::tensor::parallel::Chip;
 pub use attention::Projection;
 use core::borrow::Borrow;
@@ -264,12 +264,6 @@ pub struct AntiAliased<
     pub snake: Snake<C, X, I, F>,
     pub down: Convolution<D, (), 2>,
 }
-
-/// The two bands of the filters at the context's position, on every chip of `X`.
-type Bands<X> = (
-    HostTensor<bf16, m![{ X }, { m![Quad, Phase, Half, Split, Term, Lag] }]>,
-    HostTensor<bf16, m![{ X }, { m![Lane, Split, Term, Reach] }]>,
-);
 
 impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Doubled, X: M, U, B, I, F>
     Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>

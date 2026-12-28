@@ -4,7 +4,7 @@
 use super::Context;
 use crate::Module;
 use crate::modules::language::Selected;
-use crate::ops::index::table::{self, BlockIndex, Derive, Extents, Fields, Logical};
+use crate::ops::index::table::{self, Derive, Extents, Fields, Logical};
 use crate::ops::linear::query::Tile;
 use crate::ops::rotary::{self, SplitHalf, group};
 use crate::ops::{
@@ -13,7 +13,7 @@ use crate::ops::{
         gqa::{Cache, Pages},
         latent::{self, Slot},
     },
-    rotary::{Coefficients, PairFrequencies, Rotation},
+    rotary::{Coefficients, Rotation},
 };
 use crate::tensor::cache::Blocks;
 use crate::tensor::mapping::Packets;

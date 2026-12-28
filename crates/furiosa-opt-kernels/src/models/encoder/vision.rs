@@ -1,6 +1,5 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
 use crate::Module;
-use crate::models;
 use crate::models::ScalarTensor;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};

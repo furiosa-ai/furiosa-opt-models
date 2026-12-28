@@ -69,12 +69,6 @@ axes![Head = 64, Buckets = 32, Vocabulary = 32128];
 /// or a GELU-gated pair before the output projection.
 pub const FORMS: [&str; 2] = ["relu", "gated-gelu"];
 
-/// `relative_attention_max_distance`: positions this far apart or farther share a bucket.
-const DISTANCE: usize = 128;
-
-/// `layer_norm_epsilon` 1e-6, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-
 impl Geometry for Size<"small"> {
     type Hidden = geometry::Hidden<512>;
     type Intermediate = swiglu::Intermediate<2048>;
