@@ -438,43 +438,18 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
     count: usize,
 ) {
     if count > 0 {
-        if const { W::SIZE.is_multiple_of(128) } {
-            // Reuse the normal 16-row zero/store implementation. Its DM layout spans the
-            // configured clusters and slices; the small HBM strip permits an arbitrary target
-            // capacity or endpoint, including one that is not a multiple of sixteen.
-            let mut zero: Rows<Batch<16>, W, C> = HbmTensor::new();
-            crate::ops::functional::normalization::adaptive::rows::Narrow::<W>::new()
-                .clear(device, &mut zero, 0, 1);
-            if const { R::SIZE >= 16 } {
-                for strip in 0..count / 16 {
-                    piece::<Batch<16>, R, W, C, 16>(device, &zero, output, 0, first + strip * 16);
-                }
-            }
-            for row in 0..count % 16 {
-                piece::<Batch<16>, R, W, C, 1>(
-                    device,
-                    &zero,
-                    output,
-                    0,
-                    first + count / 16 * 16 + row,
-                );
-            }
-        } else {
-            // Static span copies permit other widths too. Preserve that contract without
-            // imposing the normalization strip's whole-256-byte-burst width requirement.
-            type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Batch<1>> }, W]>;
-            let mut zero: Row<W, C> = DmTensor::new();
-            zero.view_mut()
-                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
-            for row in 0..count {
-                let target = output
-                    .view_mut()
-                    .tile::<m![R], 1, m![R = 1 #{!} R, W]>(first + row);
-                // SAFETY: retain the single row and its allocation padding as a row axis.
-                // Flattening that padding into W would change the requested feature view.
-                let target = unsafe { target.reshape::<C, m![{ Symbol<Batch<1>> } #{!} R, W]>() };
-                zero.view().to_hbm_view(&mut device.tdma, target);
-            }
+        type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Batch<1>> }, W]>;
+        let mut zero: Row<W, C> = DmTensor::new();
+        zero.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        for row in 0..count {
+            let target = output
+                .view_mut()
+                .tile::<m![R], 1, m![R = 1 #{!} R, W]>(first + row);
+            // SAFETY: retain the single row and its allocation padding as a row axis.
+            // Flattening that padding into W would change the requested feature view.
+            let target = unsafe { target.reshape::<C, m![{ Symbol<Batch<1>> } #{!} R, W]>() };
+            zero.view().to_hbm_view(&mut device.tdma, target);
         }
     }
 }

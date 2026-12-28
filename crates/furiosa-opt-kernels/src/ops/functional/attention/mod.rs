@@ -8,7 +8,6 @@ use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-pub use split::Packed;
 use std::marker::PhantomData;
 #[cfg(test)]
 pub(crate) use strategy::HISTORY_WAVES;
@@ -21,13 +20,11 @@ pub mod gqa;
 pub mod latent;
 mod output;
 pub mod packed;
-mod producer;
 pub mod sequence;
 pub mod single;
 mod softmax {
     pub(super) mod merge;
 }
-mod split;
 mod strategy;
 pub mod table;
 

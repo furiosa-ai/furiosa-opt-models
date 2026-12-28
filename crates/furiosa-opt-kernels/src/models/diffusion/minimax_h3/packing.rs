@@ -6,7 +6,7 @@
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
 use crate::Error;
-use crate::ops::functional::attention::packed::{RowPlan, SpanPlan};
+use crate::ops::functional::attention::packed::RowPlan;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::AxisName;
@@ -53,19 +53,8 @@ impl Plan {
         self.work.computed
     }
 
-    /// Runtime modulation work for one local residual allocation. Refuse an envelope from a
-    /// different compiled capacity before it can change the gather stride or allocation tail.
-    pub fn span_plan<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
-        self.capacity.check_rows::<R>()?;
-        self.spans()
-    }
-
-    pub(super) fn spans<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
-        SpanPlan::try_packed([self.work.text, AUDIO_ROWS, VIDEO_ROWS], self.work.computed)
-    }
-
-    /// Projection/FFN work for the same local allocation and interval as [`Self::span_plan`].
-    /// Derive both from this request before upload; neither text length nor allocation capacity
+    /// Projection/FFN work for one local residual allocation.
+    /// Derive from this request before upload; neither text length nor allocation capacity
     /// is a projection block count. No rounding occurs at this boundary.
     pub fn block_prefix<R: AxisName>(&self) -> Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>, Error> {
         self.capacity.check_rows::<R>()?;
@@ -466,7 +455,6 @@ fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::ops::functional::attention::full::PackPlan;
     use crate::tensor::axis;
     use std::collections::BTreeSet;
 
@@ -516,20 +504,6 @@ pub(super) mod tests {
                 })
             })
         }
-    }
-
-    pub(super) fn key_plan<S: AxisName>(model: Plan) -> PackPlan<axis::Rows<41984>, S, 12> {
-        assert_eq!(model.capacity().query_capacity(), 41984);
-        assert_eq!(model.capacity().key_rows(), S::SIZE * KEY_SPAN);
-        let pack = PackPlan::try_from_runs(
-            0..model.query_rows(),
-            model
-                .key_runs()
-                .map(|run| (run.source(), run.destination())),
-        )
-        .unwrap();
-        assert_eq!(pack.key_count(), model.key_count());
-        pack
     }
 
     #[test]
@@ -666,50 +640,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn modulation_spans_preserve_packing_boundaries_and_refuse_a_different_allocation() {
-        for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 2048] {
-            let plan = Capacity::default().plan(tokens).unwrap();
-            let spans = plan.span_plan::<axis::Rows<10496>>().unwrap();
-            let part = plan.part(0).unwrap();
-            let mut first = 0;
-            for (modality, rows) in [Modality::Text, Modality::Audio, Modality::Video]
-                .into_iter()
-                .zip(spans.span_rows())
-            {
-                assert_eq!(first..first + rows, part.span(modality).rows());
-                first += rows;
-            }
-            assert_eq!(spans.packed_rows(), plan.packed_rows());
-            assert_eq!(spans.work_rows(), plan.work_rows());
-            assert_eq!(
-                spans.guards().start()..spans.work_rows(),
-                plan.packed_rows()..plan.work_rows()
-            );
-            assert_eq!(spans.allocation_tail(), plan.work_rows()..10496);
-            for error in [
-                plan.span_plan::<axis::Rows<9984>>().unwrap_err(),
-                plan.span_plan::<axis::Rows<11520>>().unwrap_err(),
-            ] {
-                assert!(matches!(error, Error::Invalid(_)));
-                assert!(error.to_string().contains("compiled allocation"));
-            }
-        }
-        let plan = Capacity::with_gather_rows(513, 11520)
-            .unwrap()
-            .plan(513)
-            .unwrap();
-        let spans = plan.span_plan::<axis::Rows<11520>>().unwrap();
-        assert_eq!(spans.span_rows(), [144, 112, 9328]);
-        assert_eq!(spans.allocation_tail(), 9728..11520);
-    }
-
-    #[test]
     fn projection_blocks_and_modulation_use_the_same_checked_request_work() {
         for tokens in 1..=DEFAULT_MAX_TEXT {
             let plan = Capacity::default().plan(tokens).unwrap();
             let prefix = plan.block_prefix::<axis::Rows<10496>>().unwrap();
-            let spans = plan.span_plan::<axis::Rows<10496>>().unwrap();
-            assert_eq!(prefix.rows(), spans.work_rows());
+            assert_eq!(prefix.rows(), plan.work_rows());
             assert_eq!(prefix.blocks() * ROW_BLOCK, plan.work_rows());
             assert_eq!(prefix.interval().start(), 0);
         }
@@ -728,35 +663,6 @@ pub(super) mod tests {
             plan.block_prefix::<axis::Rows<11520>>().unwrap().rows(),
             9728
         );
-    }
-
-    #[test]
-    fn valid_keys_fill_checked_transfers_without_modality_padding() {
-        fn check<S: AxisName>(model: Plan) {
-            let pack = key_plan::<S>(model);
-            let expected: Vec<_> = RequestRows::new(model.text_tokens())
-                .keys()
-                .map(|(_, _, query)| query)
-                .collect();
-            let mut end = 0;
-            let mut actual = Vec::new();
-            for (source, destination) in pack.runs() {
-                assert_eq!(destination.start, end);
-                assert_eq!(source.len(), destination.len());
-                assert!(source.end <= model.query_rows());
-                assert!(destination.end <= model.capacity().key_rows());
-                end = destination.end;
-                actual.extend(source);
-            }
-            assert_eq!(actual, expected);
-            assert_eq!(end, model.key_count());
-        }
-        for text in [1, 64, 77, 128, 129, 1153, 1202, 2048] {
-            check::<axis::Rows<20>>(Capacity::default().plan(text).unwrap());
-        }
-        let model = Capacity::new(1202).unwrap().plan(1202).unwrap();
-        assert_eq!(model.key_count(), model.capacity().key_rows());
-        check::<axis::Rows<19>>(model);
     }
 
     #[test]
@@ -800,35 +706,11 @@ pub(super) mod tests {
 
 #[cfg(test)]
 mod device_tests {
-    use super::{
-        Capacity,
-        tests::{RequestRows, key_plan},
-    };
-    use crate::ops::functional::attention::full::pack::tests::run;
+    use super::Capacity;
     use crate::ops::functional::attention::packed::RowPlan;
     use crate::ops::functional::attention::packed::row_tests::{Case, cases};
     use crate::tensor::axis;
     use furiosa_opt_std::prelude::*;
-
-    async fn run_keys<S: AxisName>(device: &mut Device, texts: &[usize], maximum: usize) {
-        let plans = texts.iter().map(|&text| {
-            let model = Capacity::new(maximum).unwrap().plan(text).unwrap();
-            let sources = RequestRows::new(model.text_tokens())
-                .keys()
-                .map(|(_, _, query)| query)
-                .collect();
-            (key_plan::<S>(model), sources)
-        });
-        run::<axis::Rows<41984>, S, axis::Rows<1792>>(device, plans).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
-        run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
-        run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn checked_join_split_preserve_addresses_and_work_guards() {

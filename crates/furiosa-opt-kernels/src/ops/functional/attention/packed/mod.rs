@@ -12,10 +12,8 @@ use crate::ops::functional::attention::sequence::Sum;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub use live::SpanPlan;
 pub use rows::{RowInputs, RowPlan};
 
-pub(crate) mod live;
 mod rows;
 
 axes![Group = 6, Timestep = 2, Modality = 3];
@@ -175,103 +173,6 @@ impl<
     }
 }
 
-/// The video and audio rows of a packed sequence, for the heads.
-#[derive(DeviceSend)]
-pub struct Split;
-
-impl<
-    'x,
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    W: AxisName,
-    Chips: M,
->
-    Module<
-        &'x Rows<
-            Packed<
-                Span<TEXT_LIVE, TEXT_ROWS>,
-                Span<AUDIO_LIVE, AUDIO_ROWS>,
-                Span<VIDEO_LIVE, VIDEO_ROWS>,
-            >,
-            W,
-            Chips,
-        >,
-    > for Split
-{
-    type Output = (
-        Rows<Span<VIDEO_LIVE, VIDEO_ROWS>, W, Chips>,
-        Rows<Span<AUDIO_LIVE, AUDIO_ROWS>, W, Chips>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        packed: &'x Rows<
-            Packed<
-                Span<TEXT_LIVE, TEXT_ROWS>,
-                Span<AUDIO_LIVE, AUDIO_ROWS>,
-                Span<VIDEO_LIVE, VIDEO_ROWS>,
-            >,
-            W,
-            Chips,
-        >,
-    ) -> Self::Output {
-        (
-            Span::<VIDEO_LIVE, VIDEO_ROWS>::new()
-                .forward(&mut *device, (packed, TEXT_ROWS + AUDIO_ROWS)),
-            Span::<AUDIO_LIVE, AUDIO_ROWS>::new().forward(&mut *device, (packed, TEXT_ROWS)),
-        )
-    }
-}
-
-/// A video and an audio span each in rows of its own, `Video` and `Audio` rows long: both are
-/// allocated, then the video span is written in the leading rows of the first, then the audio span.
-#[derive(DeviceSend)]
-pub struct Materialize<Video, Audio>(pub PhantomData<(Video, Audio)>);
-
-impl<Video, Audio> Materialize<Video, Audio> {
-    pub const fn new() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<
-    'm,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    Video: AxisName,
-    Audio: AxisName,
-    W: AxisName,
-    Chips: M,
->
-    Module<&'m (
-        Rows<Span<VIDEO_LIVE, VIDEO_ROWS>, W, Chips>,
-        Rows<Span<AUDIO_LIVE, AUDIO_ROWS>, W, Chips>,
-    )> for Materialize<Video, Audio>
-{
-    type Output = (Rows<Video, W, Chips>, Rows<Audio, W, Chips>);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (video, audio): &'m (
-            Rows<Span<VIDEO_LIVE, VIDEO_ROWS>, W, Chips>,
-            Rows<Span<AUDIO_LIVE, AUDIO_ROWS>, W, Chips>,
-        ),
-    ) -> Self::Output {
-        let mut media: Self::Output = (HbmTensor::new(), HbmTensor::new());
-        Span::<VIDEO_LIVE, VIDEO_ROWS>::new().forward(&mut *device, (video, (&mut media.0, 0)));
-        Span::<AUDIO_LIVE, AUDIO_ROWS>::new().forward(&mut *device, (audio, (&mut media.1, 0)));
-        media
-    }
-}
-
 impl Join {
     /// Each span's first strip, its strips and its table row, in packing order, in strips of
     /// the sequence's strip rows.
@@ -308,79 +209,6 @@ impl<R: AxisName, W: AxisName, Chips: M> Module<&HbmTensor<f32, Chips, m![R, W]>
         let rows = unsafe { rows.reshape::<Chips, m![Timestep # R, W]>() };
         rows.to_hbm_view(&mut device.tdma, time.view_mut());
         time
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ops::functional::normalization::tests::random;
-    use crate::tests::DEVICE;
-    use furiosa_opt_std::runtime::launch;
-
-    type TextRows = Span<50, 64>;
-    type AudioRows = Span<40, 64>;
-    type VideoRows = Span<100, 128>;
-    type Joined = Packed<TextRows, AudioRows, VideoRows>;
-    axes![Narrow = 256];
-
-    #[device(chip = 1)]
-    fn joined(
-        device: &mut Device,
-        media: &(Rows<VideoRows, Narrow>, Rows<AudioRows, Narrow>),
-        text: &Rows<TextRows, Narrow>,
-    ) -> (
-        Rows<Joined, Narrow>,
-        (Rows<VideoRows, Narrow>, Rows<AudioRows, Narrow>),
-    ) {
-        let packed = Join.forward(&mut *device, (media, text));
-        let split = Split.forward(device, &packed);
-        (packed, split)
-    }
-
-    /// Joined rows hold the text, audio and video spans whole, in that order, and the split gives
-    /// the video and audio spans back unchanged.
-    #[tokio::test(flavor = "current_thread")]
-    async fn joins_and_splits_the_spans() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let width = Narrow::SIZE;
-        let text = random(64 * width, 0x2545_f491_4f6c_dd1d);
-        let audio = random(64 * width, 0x9e37_79b9_7f4a_7c15);
-        let video = random(128 * width, 0x0123_4567_89ab_cdef);
-        let media = (
-            HostTensor::<bf16, m![VideoRows, Narrow]>::from_vec(video.clone())
-                .to_hbm::<m![1], m![VideoRows, Narrow]>(&mut device.pdma)
-                .await
-                .unwrap(),
-            HostTensor::<bf16, m![AudioRows, Narrow]>::from_vec(audio.clone())
-                .to_hbm::<m![1], m![AudioRows, Narrow]>(&mut device.pdma)
-                .await
-                .unwrap(),
-        );
-        let words = HostTensor::<bf16, m![TextRows, Narrow]>::from_vec(text.clone())
-            .to_hbm::<m![1], m![TextRows, Narrow]>(&mut device.pdma)
-            .await
-            .unwrap();
-        let (packed, (video_rows, audio_rows)) =
-            launch(joined, (&mut device, &media, &words)).await.unwrap();
-        let packed = packed
-            .to_host::<m![Joined, Narrow]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert_eq!(packed, [text, audio.clone(), video.clone()].concat());
-        let video_rows = video_rows
-            .to_host::<m![VideoRows, Narrow]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        let audio_rows = audio_rows
-            .to_host::<m![AudioRows, Narrow]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert_eq!((video_rows, audio_rows), (video, audio));
     }
 }
 

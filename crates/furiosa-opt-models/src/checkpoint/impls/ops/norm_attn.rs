@@ -6,14 +6,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::functional::attention::full::{
-    HeadNorm, Joined as FullJoined, Joint, Projection, QkvSource, UnitDivision, head,
+    HeadNorm, Joint, Projection, QkvSource, UnitDivision, head,
 };
 use furiosa_opt_kernels::ops::functional::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Packed, Strategy};
+use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Strategy};
 use furiosa_opt_kernels::ops::functional::embedding::{Embedding, Factorized};
 use furiosa_opt_kernels::ops::functional::linear::Linear;
 use furiosa_opt_kernels::ops::functional::normalization::{
-    AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
+    FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
 use furiosa_opt_kernels::ops::functional::rotary::{Coefficients, Component, Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
@@ -94,12 +94,6 @@ leaves! {
         bias: W,
         epsilon: Epsilon,
     }
-}
-
-parameters! {
-    [T; Width: AxisName, const EPSILON: usize, Chips: M] AdaptiveRms<Width, EPSILON, Chips, T>;
-    In<X> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
-    { weight: Weight<m![Width], Chips, T> }
 }
 
 parameters! {
@@ -457,125 +451,9 @@ parameters! {
 }
 
 parameters! {
-    FullJoined<P> { 0: P = "" }
-}
-
-parameters! {
     [
         Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
         const SCALE: usize,
     ]
     Causal<Placement, Query, LocalKv, Groups, Head, SCALE> => Self::default(),
-}
-
-fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<D, m![{ m![1] }, { S }]>, Error> {
-    let name = loader.name();
-    let parent = name.strip_suffix("weight").unwrap_or(&name);
-    let names = ["q_proj", "k_proj", "v_proj"].map(|part| format!("{parent}{part}.weight"));
-    names.iter().for_each(|part| loader.read(part));
-    let missing: Vec<String> = names
-        .iter()
-        .filter(|part| loader.source().header(part).is_none())
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::Missing(missing));
-    }
-    let parts = names.map(|part| {
-        let (stored_dtype, shape) = loader.source().header(&part).expect("checked above");
-        (part, stored_dtype, shape)
-    });
-    let held = dtype::<D>().map_err(|error| Error::Unsupported {
-        name: parts[0].0.clone(),
-        reason: error.to_string(),
-    })?;
-    let width = parts[0].2.last().copied().unwrap_or(0);
-    for (part, _, shape) in &parts {
-        let invalid = |reason: String| Error::InvalidData {
-            name: part.clone(),
-            reason,
-        };
-        match shape {
-            [rows, columns] if rows % KvHeads::SIZE == 0 && *columns == width => {}
-            shape => {
-                return Err(invalid(format!(
-                    "shape {shape:?}, the leaf holds {} heads of rows of {width}",
-                    KvHeads::SIZE
-                )));
-            }
-        }
-    }
-    let rows: usize = parts.iter().map(|(_, _, shape)| shape[0]).sum();
-    if rows * width != <S as M>::SIZE {
-        return Err(Error::InvalidData {
-            name: parts[0].0.clone(),
-            reason: format!(
-                "{rows} rows of {width} joined, the leaf holds {} elements",
-                <S as M>::SIZE
-            ),
-        });
-    }
-    for (part, stored_dtype, _) in &parts {
-        match held {
-            Dtype::Bf16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
-            _ if *stored_dtype == held => {}
-            _ => {
-                return Err(Error::InvalidData {
-                    name: part.clone(),
-                    reason: format!("stored as {stored_dtype}, the leaf holds {held}"),
-                });
-            }
-        }
-    }
-    let stored = parts.map(|(part, ..)| {
-        let entry = loader.stored(&part);
-        (part, entry)
-    });
-    Ok(Arc::new(move || {
-        let views = stored
-            .iter()
-            .map(|(part, entry)| entry.view(part))
-            .collect::<Result<Vec<_>, _>>()?;
-        let data = views
-            .iter()
-            .zip(&stored)
-            .map(|(view, (part, _))| match held {
-                Dtype::Bf16 => Checkpoint::bf16(view, part),
-                _ => Ok(Cow::Borrowed(view.data())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let joined = (0..KvHeads::SIZE)
-            .flat_map(|block| {
-                data.iter().flat_map(move |bytes| {
-                    let stride = bytes.len() / KvHeads::SIZE;
-                    &bytes[block * stride..][..stride]
-                })
-            })
-            .copied()
-            .collect();
-        HostTensor::try_from(HostBuffer::from_vec(joined)).map_err(|error| Error::InvalidData {
-            name: stored[0].0.clone(),
-            reason: error.to_string(),
-        })
-    }))
-}
-
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
-    for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
-        })
-    }
-}
-
-leaves! {
-    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Hbm, D>;
-    In<X> = Packed<KvHeads, S, X, D>;
-    { 0 as "": HbmTensor<D, m![1], S>; 1: PhantomData }
 }
