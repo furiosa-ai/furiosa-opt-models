@@ -502,6 +502,14 @@ where
             let landing = ToDm::<TilePair, QueryHeads<Z>>(PhantomData);
             let landed = (
                 Module::forward(&landing, &mut *device, (rotation, start / Pair::SIZE)),
+                match const { Z::TEMPERED } {
+                    true => Some(Module::forward(
+                        &landing,
+                        &mut *device,
+                        (rotation, (Capacity::<Z>::SIZE + start) / Pair::SIZE),
+                    )),
+                    false => None,
+                },
                 landed,
             );
             // The launch's last period lands the output projection while its passes run: only the
@@ -531,6 +539,14 @@ where
             let landing = ToDm::<Tiles<1>, QueryHeads<Z>>(PhantomData);
             let landed = (
                 Module::forward(&landing, &mut *device, (rotation, start / Tile::SIZE)),
+                match const { Z::TEMPERED } {
+                    true => Some(Module::forward(
+                        &landing,
+                        &mut *device,
+                        (rotation, (Capacity::<Z>::SIZE + start) / Tile::SIZE),
+                    )),
+                    false => None,
+                },
                 landed,
             );
             stored.rows.spill(&mut *device, rows.value(), tile);
@@ -1017,15 +1033,15 @@ where
 
 /// A period of `G` tiles of a tile's rows through a layer's projections and head norms, their
 /// forms landed and the projections running with `adapters`, stored at row `start` of `stored`, its
-/// rotation's `coefficients` and its rows landed: the queries projected, normalized, rotated and
-/// stored while the keys and values project, then the keys normalized, rotated and stored with the
-/// values.
+/// rotation's `coefficients`, its queries' own where they are `tempered`, and its rows landed: the
+/// queries projected, normalized, rotated and stored while the keys and values project, then the
+/// keys normalized, rotated and stored with the values.
 fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
     device: &mut Device,
     positions: &Rotary<Head>,
     ((query, key, value), (query_norm, key_norm)): ((&Q, &K, &V), (&QN, &KN)),
     tile: Live<(), Capacity<Z>>,
-    (coefficients, rows): (Coefficients<G, Z>, P),
+    (coefficients, tempered, rows): (Coefficients<G, Z>, Option<Coefficients<G, Z>>, P),
     start: usize,
     (stored, adapters): (&mut Stored<Z>, &mut T),
 ) where
@@ -1042,7 +1058,10 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
     } = stored;
     let projected = query.forward(&mut *device, (&rows, tile, adapters.query()));
     let normalized = query_norm.forward(&mut *device, (projected, tile));
-    let rotation = Module::forward(&group::Stage, &mut *device, &coefficients);
+    let rotation = match &tempered {
+        Some(tempered) => Module::forward(&group::Stage, &mut *device, tempered),
+        None => Module::forward(&group::Stage, &mut *device, &coefficients),
+    };
     let rotated = positions.forward(&mut *device, (&normalized, &rotation));
     let projected = key.forward(&mut *device, (&rows, tile, adapters.key()));
     queries.spill(&mut *device, &rotated, start);

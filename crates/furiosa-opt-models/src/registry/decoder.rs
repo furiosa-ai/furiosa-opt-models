@@ -5,7 +5,6 @@ use crate::checkpoint::config::{
     Family, compiled,
     decoder::{Required, admits},
     kinds, language, refusal_load,
-    scaling::TEMPERATURE,
 };
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
@@ -16,14 +15,12 @@ use furiosa_opt_kernels::models::decoder::gemma4::large;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::{
-    self as decoders, Base, Classifier, Model, Scheduled, Tiling, form, llama, mistral,
-    muse_glimmer, qwen3,
+    Base, Classifier, Model, Scheduled, Tiling, form, llama, mistral, muse_glimmer, qwen3,
 };
 use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::QueryScale;
 use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
-use furiosa_opt_std::prelude::AxisName;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::of::<llama::nvfp4::ForCausalLM>(llama::nvfp4::Size::SIZE, llama_nvfp4),
@@ -172,7 +169,7 @@ impl Implementation {
     }
 
     /// The decoder `D` of a multimodal checkpoint, which nests the language model's config: a load
-    /// reads that part alone, its rotation without the query temperature `match_checkpoint` admits.
+    /// reads that part alone.
     const fn nested<D>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
         D: Transfer<In<Hbm> = D> + Root + 'static,
@@ -332,15 +329,12 @@ fn mistral_nemo(source: View<'_>) -> Result<&'static str, Error> {
 }
 
 /// `checkpoint` with its nested language config as its config: untied where it declares no tying, as
-/// the class defaults, and without the query temperature its matcher admitted.
+/// the class defaults.
 fn language_part(mut checkpoint: Checkpoint) -> Checkpoint {
     if let Some(config) = checkpoint.configs.get_mut("config.json")
         && let Ok(text) = language(config)
     {
         let mut text = text.into_owned();
-        if let Some(rotary) = text["rope_parameters"].as_object_mut() {
-            rotary.remove(TEMPERATURE);
-        }
         if let Some(fields) = text.as_object_mut() {
             fields.entry("tie_word_embeddings").or_insert(false.into());
         }
@@ -361,19 +355,7 @@ fn ministral(source: View<'_>) -> Result<&'static str, Error> {
         QueryScale,
     >;
     let text = language(source.config()).map_err(refusal_load)?;
-    let config = Config::parse(&text).map_err(refusal_load)?;
-    let (unscaled, window) = (
-        config.query().original.get(),
-        decoders::Positions::<ministral::Size>::SIZE,
-    );
-    if unscaled < window {
-        return Err(Error::Unsupported {
-            name: "config.json:text_config.rope_parameters".into(),
-            reason: format!(
-                "queries scale from position {unscaled}, compiled {window} unscaled positions"
-            ),
-        });
-    }
+    Config::parse(&text).map_err(refusal_load)?;
     admits::<form::Affine>(source).map(|()| "language_model")
 }
 

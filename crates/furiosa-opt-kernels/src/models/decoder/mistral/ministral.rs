@@ -21,6 +21,9 @@ pub type Sizes = decoder::Geometry<
     super::Group,
 >;
 
+// The rotary tiles of a launch's 1024 rows, for its keys and then for its queries.
+axes![Slots = 16];
+
 /// The 14B checkpoint.
 pub struct Size;
 
@@ -46,14 +49,15 @@ impl Geometry for Size {
 }
 
 impl Decode for Size {
-    type Rows = axis::Limit<64, 64>;
-    // ponytail: 16384 positions, below which every query's temperature is one; a longer context
-    // needs the queries scaled by position, apart from the keys that share their rotation.
-    type Windows = Windows<32>;
+    type Rows = axis::Limit<16, 64>;
+    // ponytail: half the declared 262144 positions, the longest context another size of this
+    // attention compiles; more windows take more tiles a row.
+    type Windows = Windows<256>;
     type Capacity = <qwen3::Size<"8B"> as Decode>::Capacity;
     type Reach = <qwen3::Size<"8B"> as Decode>::Reach;
     type Sequences = <qwen3::Size<"8B"> as Decode>::Sequences;
-    type Slots = <qwen3::Size<"8B"> as Decode>::Slots;
+    type Slots = Slots;
+    const TEMPERED: bool = true;
 }
 
 impl Tiled for Hidden {

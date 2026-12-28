@@ -46,6 +46,17 @@ impl<S: Decode + 'static> AxisName for Positions<S> {
     const SIZE: usize = <S as Decode>::Windows::SIZE * Cache::SIZE;
 }
 
+/// The rows of a size's rotation table: every position's, then where its queries are tempered every
+/// position's again, times its temperature.
+pub struct Rotations<S>(PhantomData<fn() -> S>);
+
+marker!([S] Rotations<S>);
+
+impl<S: Decode + 'static> AxisName for Rotations<S> {
+    const NAME: Ident = Ident::new("Rotations");
+    const SIZE: usize = Positions::<S>::SIZE * (1 + S::TEMPERED as usize);
+}
+
 /// The wide waves of a launch of size `S`: those its size's rows take when each attends the whole
 /// context under either tiling.
 pub struct Waves<S>(PhantomData<fn() -> S>);
@@ -98,7 +109,7 @@ pub type Operands<S> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-type Position<S, X = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<Head>, X>>;
+type Position<S, X = Hbm> = SplitHalf<Head, TableIn<Rotations<S>, rotary::Row<Head>, X>>;
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.

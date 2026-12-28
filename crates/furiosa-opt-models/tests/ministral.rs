@@ -23,19 +23,15 @@ fn the_config_selects_the_language_model() {
         (ARCHITECTURE, "14B", 1)
     );
     assert_eq!((spec.precision, spec.kv_cache), (Dtype::Bf16, Dtype::Bf16));
-    assert_eq!(spec.limits.window, 16384);
+    assert_eq!(spec.limits.window, 131072);
 }
 
-/// A config of another width, or whose queries scale within the compiled context, is refused.
+/// A config of another width is refused.
 #[test]
 fn refuses_what_the_kernel_does_not_compile() {
     for (path, value) in [
         ("/text_config/hidden_size", json!(4096)),
         ("/text_config/intermediate_size", json!(14336)),
-        (
-            "/text_config/rope_parameters/original_max_position_embeddings",
-            json!(8192),
-        ),
     ] {
         let mut checkpoint = MINISTRAL.checkpoint();
         let config = checkpoint.configs.get_mut("config.json").unwrap();

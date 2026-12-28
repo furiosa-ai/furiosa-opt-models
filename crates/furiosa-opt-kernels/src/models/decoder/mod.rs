@@ -41,8 +41,8 @@ use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 #[doc(hidden)]
 pub use step::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Scheduled, Selection,
-    Selections, Stack, State, Terms, Waves, Work, adapted,
+    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Rotations, Scheduled,
+    Selection, Selections, Stack, State, Terms, Waves, Work, adapted,
 };
 pub use step::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 
@@ -79,8 +79,12 @@ pub trait Decode {
     type Reach: AxisName;
     /// The prompt chunks of a launch.
     type Sequences: AxisName;
-    /// The rotary tiles of a launch's rows.
+    /// The rotary tiles of a launch's rows: the keys', then the queries' where they are
+    /// [`TEMPERED`](Self::TEMPERED).
     type Slots: AxisName;
+
+    /// Whether each query scales by its position's temperature, which its rotation then carries.
+    const TEMPERED: bool = false;
 }
 
 /// The rows one call runs, one or an envelope whose live rows the call counts; it selects the views
