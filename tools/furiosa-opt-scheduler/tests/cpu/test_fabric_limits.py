@@ -42,7 +42,14 @@ def test_dm_contention() -> None:
     assert_interval_close(res_te.value[0][0].end, solo_full)
 
 
-@pytest.mark.parametrize("width,cycles", [(32, 2720), (16, 1440)])
+@pytest.mark.parametrize("dwell,cycles", [(1, 1690), (4, 878), (32, 4462)])
+def test_stride_stalls(dwell: int, cycles: int) -> None:
+    from furiosa_opt_scheduler.cost.fabric_profile import Banks
+
+    assert 2 * Banks(4, 2048, dwell, 4).stall(8192) + 870 == cycles
+
+
+@pytest.mark.parametrize("width,cycles", [(32, 1040), (16, 2616)])
 def test_bank_priority(width: int, cycles: int) -> None:
     machine = Machine()
     main = work.Dpe(

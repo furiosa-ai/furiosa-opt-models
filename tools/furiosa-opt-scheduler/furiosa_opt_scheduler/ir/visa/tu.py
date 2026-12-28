@@ -94,13 +94,19 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         fetch = fsrc.fs_output_shape if fsrc else None
         reads = fetch.mappings.get(VisaAxisLevel.IN_SLICE) if fetch else None
         drain = Drain()
-        if ca.output_shape and va and va.is_inter_slice():
+        dwell = 1
+        if ca.output_shape:
             mapping = ca.output_shape.mappings
             partition = mapping.get(VisaAxisLevel.PARTITIONING)
             order = mapping.get(VisaAxisLevel.IN_SLICE)
             spatial = to_factors(partition, partition.axis_sizes()) if partition else None
             temporal = to_factors(order, order.axis_sizes()) if order else None
-            if spatial and temporal:
+            if temporal and args.output_shape:
+                target = args.output_shape.mappings.get(VisaAxisLevel.IN_SLICE)
+                storage = to_factors(target, target.axis_sizes()) if target else None
+                if storage and temporal[-1].axis != storage[-1].axis:
+                    dwell = temporal[-1].extent
+            if spatial and temporal and va and va.is_inter_slice():
                 ring = prod(f.extent for f in spatial[1:])
                 if ring in (2, 4, 8, 16, 32, 64):
                     columns = temporal[-1].extent if len(temporal) > 1 else 1
@@ -112,6 +118,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             c_dt,
             unit,
             drain=drain,
+            dwell=dwell,
             active_slices=act_sl if 0 < act_sl < chip.slices else None,
             axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
             inter_slice=bool(va and va.is_inter_slice()),
@@ -147,6 +154,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         run = None
         packets = None
         alternate = False
+        dwell = 1
         if fsrc and fsrc.fs_output_shape and shape:
             mapping = fsrc.fs_output_shape.mappings
             order = mapping.get(VisaAxisLevel.IN_SLICE)
@@ -168,6 +176,8 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 if args.output_shape and factors:
                     owners = args.output_shape.mappings.get(VisaAxisLevel.PARTITIONING)
                     alternate = bool(owners and factors[-1].axis in owners.axes())
+                    if alternate:
+                        dwell = factors[-1].extent
         ve: tuple[wk.Item, ...] = (
             wk.Ve(
                 origin,
@@ -184,6 +194,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 packets=packets,
                 route_first=va.execution_order != "VauFirst",
                 interleaved_owner=alternate,
+                dwell=dwell,
                 axes=shape_axes(sig_sh, args.output_shape),
                 fetch_bytes=(
                     shape.byte_size(elem_type)[1] * (2 if run is not None else 1)

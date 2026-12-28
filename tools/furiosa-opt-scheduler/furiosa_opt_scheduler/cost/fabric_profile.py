@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 
 from ..ir import work
 from ..ir.work import Engine, HbmDirection
 from ..machine import Interval, Machine
 from . import hbm
 
-__all__ = ["Fabric", "FabricRates", "ItemProfile"]
+__all__ = ["Banks", "Fabric", "FabricRates", "ItemProfile"]
 
 ENG_BIT: dict[Engine, int] = {eng: 1 << idx for idx, eng in enumerate(Engine)}
 BIT_VE, BIT_DPE, BIT_TE = 1 << 5, 1 << 6, 1 << 7
@@ -19,6 +20,45 @@ PE_SHIFT = BIT_TE.bit_length()
 
 class Fabric(StrEnum):
     HBM3, DM_PORT, VE = "hbm3", "dm_port", "ve"
+
+
+@dataclass(frozen=True, slots=True)
+class Banks:
+    width: int
+    slots: int
+    dwell: int = 1
+    jump: int = 4
+    address: int = 0
+    spacing: int = 1
+
+    @lru_cache(maxsize=8192)
+    def stall(self, length: int, start: int = 0, offset: int = 0) -> int:
+        slot: int = offset
+        access: int = 0
+        bank = (start >> 3) - (self.address >> 3)
+        seen: dict[int, tuple[int, int]] = {}
+        end = self.slots * self.spacing
+        while slot < end and access < length:
+            group, phase = divmod(slot, self.dwell * self.spacing)
+            relative = (bank + access - group * self.jump) & 15
+            if not phase:
+                if relative in seen:
+                    prior, previous = seen[relative]
+                    interval = slot - prior
+                    progress = access - previous
+                    copies = (end - slot) // interval
+                    if progress:
+                        copies = min(copies, (length - access - 1) // progress)
+                    slot += copies * interval
+                    access += copies * progress
+                    seen.clear()
+                    if slot == end:
+                        break
+                seen[relative] = slot, access
+            if phase % self.spacing or relative >= self.width:
+                access += 1
+            slot += 1
+        return slot - offset - access
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +73,7 @@ class ItemProfile:
     is_write: bool
     dm_bytes: float
     dpe_slices: int
-    bank_cycles: float
+    streams: tuple[Banks, ...]
     sub_read: int
 
     @classmethod
@@ -122,10 +162,28 @@ class ItemProfile:
                 read = item.slice_bytes or item.bytes_count // chip.slices
             case work.Link() | work.Hbm():
                 pass
-        accesses = sum((n + sram.bank_bytes - 1) // sram.bank_bytes for n in (read, written))
-        cycles = 2 * accesses / sram.banks if item.engine is Engine.MAIN else 0.0
+        streams: list[Banks] = []
+        if item.engine is Engine.MAIN:
+            for write, volume in enumerate((read, written)):
+                if not volume:
+                    continue
+                width = sram.slice_bw_bytes_per_cycle
+                if isinstance(item, work.Dpe) and write and item.output:
+                    width = item.output.byte_size(tu.ve.ways)
+                dwell = item.dwell if isinstance(item, work.Dpe | work.Ve) else 1
+                banks = width // sram.bank_bytes
+                slots = (volume + width - 1) // width
+                spacing = 1
+                if isinstance(item, work.Dpe):
+                    cols = tu.dpe.fp8_cols if item.dtype.bits <= 8 else tu.dpe.bf16_cols
+                    steps = item.macs // (
+                        (item.active_slices or chip.slices) * tu.dpe.mac_rows * cols
+                    )
+                    spacing = max(1, steps // slots)
+                    dwell = item.dwell if write else 1
+                streams.append(Banks(banks, slots, dwell, banks, spacing=spacing))
         sub_read = read if item.engine is Engine.SUB else 0
-        return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl, cycles, sub_read)
+        return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl, tuple(streams), sub_read)
 
 
 @dataclass(frozen=True, slots=True)

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..ir import OpId
-from ..ir.work import Dpe, Engine, Hbm
+from ..ir.work import Dpe, Engine, Hbm, Sram
 from ..machine import Duration, Interval, Machine, MemoryContention
 from ..result import Err, Ok, Result
 from .duration import duration
@@ -136,7 +136,19 @@ def simulate_fluid(
             best_i: tuple[int, int] | None = None
             best_m: int | None = None
             for mask, heap in ready_m.items():
-                if heap and (busy & mask) == 0 and (best_i is None or heap[0] < best_i):
+                if not heap or busy & mask:
+                    continue
+                item = events[heap[0][1]].item
+                if (
+                    upper
+                    and main is not None
+                    and isinstance(events[main].item, Dpe)
+                    and isinstance(item, Sram)
+                    and item.engine is Engine.SUB
+                    and item.slice_bytes
+                ):
+                    continue
+                if best_i is None or heap[0] < best_i:
                     best_i, best_m = heap[0], mask
             return best_m
 
@@ -159,10 +171,22 @@ def simulate_fluid(
                     busy |= profs[idx].locks
                     if events[idx].item.engine is Engine.MAIN:
                         main = idx
-                    if profs[idx].sub_read:
+                    if events[idx].item.engine is Engine.SUB:
                         sub = idx
                     if upper and idx in (main, sub) and main is not None and sub is not None:
-                        loss = profs[main].bank_cycles * 1e6 / machine.chip.core_clock
+                        chip = machine.chip
+                        elapsed = round((t - starts[main]) * chip.tcp_clock / 1e6)
+                        consumed = round((t - starts[sub]) * chip.tcp_clock / 1e6)
+                        length = max(0, (profs[sub].sub_read + 7) // 8 - consumed)
+                        waits = sum(
+                            s.stall(length, consumed * 8, elapsed) for s in profs[main].streams
+                        )
+                        clock = (
+                            chip.cluster.pe.tu.dpe.half_clock
+                            if idx == main and isinstance(events[main].item, Dpe)
+                            else 0
+                        )
+                        loss = (2 * waits + clock) * 1e6 / chip.core_clock
                         if sub in active:
                             active[sub] += loss
                         else:

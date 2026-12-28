@@ -55,6 +55,7 @@ class Dpe:
     fetch_bytes: int = 0
     commit_bytes: int = 0
     drain: Drain = Drain()
+    dwell: int = 1
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
         return replace(self.issued(chip, rows), rows=rows)
@@ -108,6 +109,7 @@ class Ve:
     scratch: int | None = None
     packets: int | None = None
     route_first: bool = True
+    dwell: int = 1
 
     @property
     def engine(self) -> Engine:
