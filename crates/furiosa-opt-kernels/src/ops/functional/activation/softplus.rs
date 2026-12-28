@@ -1,17 +1,13 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
-use super::elementwise::{Elements, Flat, Float, Registers, Rows, Window};
+use super::elementwise::{Elements, Float, Registers, Rows, Window};
 use crate::Module;
-use crate::ops::primitives::method::{Direct, Main, Sub, Target};
-use crate::ops::primitives::{Contramap, InOrder, Interleave, Map, ZipWith};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, InOrder, Map};
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
-const BIT0_ONE: TagGuard =
-    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
-const BIT0_ZERO: TagGuard =
-    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
 /// `log(1 + exp(x))` for `x <= 20` and `x` above, preserving any input chip mapping.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -36,59 +32,6 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sof
             })
             .forward(device, grown.view())
         })
-    }
-}
-
-impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
-    for Target<Softplus, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
-        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
-        type FlatE<E> = m![{ Symbol<Flat<E>> }];
-        type Values<X, C, S, E> = DmTensor<f32, X, C, S, FlatE<E>>;
-        type Eights<E> = InOrder<f32, FlatE<E>>;
-        type Pair<E> = Interleave<m![{ FlatE<E> } / 8]>;
-        // SAFETY: flattening preserves slice ownership and contiguous element order.
-        let x = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
-        let bounded = Map::<Values<X, C, S, E>, Eights<E>>::on(Main, |x| x.min(THRESHOLD))
-            .forward(&mut *device, x.clone());
-        let exp =
-            Map::<Values<X, C, S, E>>::on(Main, |x| x.exp()).forward(&mut *device, bounded.view());
-        // What `1 + exp` rounds away comes back as the first term of the logarithm around it.
-        let sum = Map::<Values<X, C, S, E>>::on(Main, |x| x.add(1.0_f32))
-            .forward(&mut *device, exp.view());
-        let kept = Map::<Values<X, C, S, E>>::on(Main, |x| x.sub(1.0_f32))
-            .forward(&mut *device, sum.view());
-        let error = ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.zip_sub())
-            .forward(&mut *device, (kept.view(), exp.view(), ()));
-        let correction =
-            ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.zip_div())
-                .forward(&mut *device, (error.view(), sum.view(), ()));
-        let softened =
-            ZipWith::<Values<X, C, S, E>, Pair<E>>::on(Main, |pair, ()| pair.ln_first().zip_sub())
-                .forward(&mut *device, (sum.view(), correction.view(), ()));
-        // All bits of the values that `guard` admits, and none of the others.
-        let mask = |device: &mut Device, guard: TagGuard| -> Values<X, C, S, E> {
-            Map::<Values<X, C, S, E>, Eights<E>>::tagged(Main, [Cmp::Greater(THRESHOLD); 4], |x| {
-                x.bits().and(0).or(Branched::imm(guard, -1)).floats()
-            })
-            .forward(device, x.clone())
-        };
-        let above = mask(&mut *device, BIT0_ONE);
-        let below = mask(&mut *device, BIT0_ZERO);
-        let masked = ZipWith::<Values<X, C, S, E>, Pair<E>>::eights(Main, |pair, ()| {
-            pair.bits().zip_and().floats()
-        });
-        let high = masked.forward(&mut *device, (x.clone(), above.view(), ()));
-        let low = masked.forward(&mut *device, (softened.view(), below.view(), ()));
-        let output = ZipWith::<Values<X, C, S, E>, Pair<E>>::eights(Main, |pair, ()| {
-            pair.bits().zip_or().floats()
-        })
-        .forward(device, (high.view(), low.view(), ()));
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
     }
 }
 

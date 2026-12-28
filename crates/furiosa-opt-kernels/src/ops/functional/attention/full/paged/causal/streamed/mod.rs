@@ -3,7 +3,12 @@
 //! A block has `4 * HeadSlices` rows and a span as many keys, so each slice holds four rows of one
 //! key-value head. Value channels are followed by ones, whose products carry the softmax mass.
 
+pub use super::shared::{AddProducts, KeepProduct, Mass, NormalizeCoded, PeakOperand};
+use super::shared::{ValueChannels, store_rows};
 use super::{BlockTable, HeadSpill, Reach};
+use crate::Module;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Main};
 use crate::tensor::cache::{Block, KeyValue};
 use furiosa_opt_std::prelude::*;
 pub use land::{DecodeKeys, DecodeLiveValues, DecodeValues, LandQueries, LandSpan};
@@ -11,19 +16,14 @@ pub use layout::*;
 pub use mask::{
     BoundRows, DeadDistance, DeadGrid, DeadTags, HideBeyond, LimitAt, LimitNone, SpreadPositions,
 };
-pub use normalize::{Mass, NormalizeCoded, RegroupRows, StoreRows};
 pub use score::{Peaks as VisiblePeaks, RegisterQueries, Score};
-pub use state::{
-    AddProducts, DecayPeak, DecayProduct, HeldPeak, KeepPeak, KeepProduct, PeakOperand, RaisePeak,
-    ShareOperand,
-};
+pub use state::{DecayPeak, DecayProduct, HeldPeak, KeepPeak, RaisePeak, ShareOperand};
 use std::marker::PhantomData;
 pub use weigh::{Exponents, RegisterWeights, Weigh};
 
 mod land;
 mod layout;
 mod mask;
-mod normalize;
 mod score;
 mod state;
 mod weigh;
@@ -32,7 +32,6 @@ axes![Limits = 3];
 
 pub const NONE: usize = 0;
 pub const DIAGONAL: usize = 1;
-pub const NEXT: usize = 2;
 
 pub const HIDDEN: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -98,10 +97,48 @@ impl<KvHeads: AxisName, W: AxisName> AxisName for Spans<KvHeads, W> {
     };
 }
 
-#[derive(Clone, Debug)]
-pub struct Channels<Head>(PhantomData<Head>);
+pub type Channels<Head> = ValueChannels<Head, 32>;
 
-impl<Head: AxisName> AxisName for Channels<Head> {
-    const NAME: Ident = Ident::new("ChunkChannels");
-    const SIZE: usize = Head::SIZE + 32;
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct RegroupRows;
+
+impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
+    Module<&Coded<Chips, KvHeads, Groups, Head>> for RegroupRows
+{
+    type Output = Grouped<Chips, KvHeads, Groups, Head>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        coded: &Coded<Chips, KvHeads, Groups, Head>,
+    ) -> Self::Output {
+        Contramap::<_, Direct<Main>>::new().forward(device, coded.view())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct StoreRows;
+
+impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName>
+    Module<(
+        &Grouped<Chips, KvHeads, Groups, Head>,
+        &mut HeadSpill<Chips, All, KvHeads, Groups, Head>,
+        usize,
+    )> for StoreRows
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, spill, block): (
+            &Grouped<Chips, KvHeads, Groups, Head>,
+            &mut HeadSpill<Chips, All, KvHeads, Groups, Head>,
+            usize,
+        ),
+    ) -> Self::Output {
+        store_rows::<_, _, _, _, _, _, _, _, QueryBlocks<All, KvHeads>, Queries<KvHeads>>(
+            device, rows, spill, block,
+        );
+    }
 }

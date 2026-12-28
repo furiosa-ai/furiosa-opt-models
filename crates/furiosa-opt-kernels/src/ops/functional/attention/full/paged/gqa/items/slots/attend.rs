@@ -65,28 +65,26 @@ where
             assert!(Groups::SIZE <= 4);
             assert!(Head::SIZE == 128);
         };
-        let history_into = |context: &mut Device,
-                            wave: usize,
-                            dst: &mut Self::SlotsInDm<Chips, D, T, J>| {
-            let indices = Slots::<KvHeads, Head, Waves, T, J, Chips>::wave(&items.entries, wave);
-            let lengths = Slots::<KvHeads, Head, Waves, T, J, Chips>::wave(&items.lengths, wave);
-            // SAFETY: the host bounds every index up to the longest run by this layer's blocks.
-            unsafe {
-                pool.blocks
-                    .tokens
-                    .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
-                    .by_byte_offsets(&indices)
-                    .prefix::<m![T], _>(&lengths, 0)
-                    .overfetch()
-                    .entry(pool.entry)
-                    .unchecked()
-                    .to_dm_view(&mut context.tdma, dst.view_mut())
-            }
-        };
+        let history_into =
+            |context: &mut Device, wave: usize, dst: &mut Self::SlotsInDm<Chips, D, T, J>| {
+                let indices = row(&items.entries, wave);
+                let lengths = row(&items.lengths, wave);
+                // SAFETY: the host bounds every index up to the longest run by this layer's blocks.
+                unsafe {
+                    pool.blocks
+                        .tokens
+                        .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+                        .by_byte_offsets(&indices)
+                        .prefix::<m![T], _>(&lengths, 0)
+                        .overfetch()
+                        .entry(pool.entry)
+                        .unchecked()
+                        .to_dm_view(&mut context.tdma, dst.view_mut())
+                }
+            };
         let gather_q =
             |context: &mut Device, grp: usize, dst: &mut Self::SlotsQueries<Chips, J>| {
-                let grp_queries =
-                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.queries, grp);
+                let grp_queries = row(&items.queries, grp);
                 query
                     .gather::<m![QRows], m![KvHeads, Groups, Head]>()
                     .by_byte_offsets(&grp_queries)
@@ -116,6 +114,34 @@ where
             )
         };
         let (any, rest) = (shape.groups.min(1), shape.waves.max(1) - 1);
+        // The waves of a group two at a time but for its last one or two: a wave in `current`
+        // attends while the next arrives in `other`.
+        let pairs = |context: &mut Device,
+                     (base, tables): (usize, Self::SlotsTables<'_, Chips, T, J, Waves>),
+                     (current, other): (
+            &mut Self::SlotsInDm<Chips, D, T, J>,
+            &mut Self::SlotsInDm<Chips, D, T, J>,
+        ),
+                     (even, odd, scale): (
+            &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+            &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+            &mut Self::SlotsLocal<Chips, J>,
+        )| {
+            history_into(context, base + 1, other);
+            let wave = (base, (&*odd, &mut *even, &mut *scale));
+            self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (current, wave));
+            history_into(context, base + 2, current);
+            let wave = (base + 1, (&*even, &mut *odd, &mut *scale));
+            self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
+            for pair in 1..rest / 2 {
+                history_into(context, base + 2 * pair + 1, other);
+                let wave = (base + 2 * pair, (&*odd, &mut *even, &mut *scale));
+                self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (current, wave));
+                history_into(context, base + 2 * pair + 2, current);
+                let wave = (base + 2 * pair + 1, (&*even, &mut *odd, &mut *scale));
+                self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (other, wave));
+            }
+        };
         for _ in 0..any {
             let positions: Self::SlotsDm<Chips, i32, m![T]> =
                 items.positions.to_dm(&mut context.tdma);
@@ -130,8 +156,7 @@ where
             if rest == 0 {
                 for grp in 0..shape.groups {
                     let base = grp * shape.waves;
-                    let grp_outputs =
-                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let grp_outputs = row(&items.outputs, grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
@@ -170,8 +195,7 @@ where
             } else if rest % 2 == 1 {
                 for grp in 0..shape.groups {
                     let base = grp * shape.waves;
-                    let grp_outputs =
-                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let grp_outputs = row(&items.outputs, grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
@@ -185,36 +209,12 @@ where
                             (&buf_a, wave),
                         );
                     } else {
-                        history_into(context, base + 1, &mut buf_b);
-                        let wave = (base, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, true>(
+                        pairs(
                             context,
-                            tables,
-                            (&buf_a, wave),
+                            (base, tables),
+                            (&mut buf_a, &mut buf_b),
+                            (&mut even, &mut odd, &mut scale),
                         );
-                        history_into(context, base + 2, &mut buf_a);
-                        let wave = (base + 1, (&even, &mut odd, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_b, wave),
-                        );
-                        for pair in 1..rest / 2 {
-                            history_into(context, base + 2 * pair + 1, &mut buf_b);
-                            let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                            self.slots_wave::<D, T, J, Waves, Chips, false>(
-                                context,
-                                tables,
-                                (&buf_a, wave),
-                            );
-                            history_into(context, base + 2 * pair + 2, &mut buf_a);
-                            let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
-                            self.slots_wave::<D, T, J, Waves, Chips, false>(
-                                context,
-                                tables,
-                                (&buf_b, wave),
-                            );
-                        }
                         history_into(context, base + rest, &mut buf_b);
                         let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
                         self.slots_wave::<D, T, J, Waves, Chips, false>(
@@ -246,36 +246,15 @@ where
                 for gpair in 0..shape.groups / 2 {
                     let grp = 2 * gpair;
                     let base = grp * shape.waves;
-                    let grp_outputs =
-                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let grp_outputs = row(&items.outputs, grp);
                     let heads = broadcast_q(context, &staged);
                     let tables = ((&positions, &limits, &heads), shape.slices);
-                    history_into(context, base + 1, &mut buf_b);
-                    let wave = (base, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_a, wave));
-                    history_into(context, base + 2, &mut buf_a);
-                    let wave = (base + 1, (&even, &mut odd, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                    pairs(
                         context,
-                        tables,
-                        (&buf_b, wave),
+                        (base, tables),
+                        (&mut buf_a, &mut buf_b),
+                        (&mut even, &mut odd, &mut scale),
                     );
-                    for pair in 1..rest / 2 {
-                        history_into(context, base + 2 * pair + 1, &mut buf_b);
-                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_a, wave),
-                        );
-                        history_into(context, base + 2 * pair + 2, &mut buf_a);
-                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_b, wave),
-                        );
-                    }
                     gather_q(context, grp + 1, &mut staged);
                     history_into(context, base + shape.waves, &mut buf_b);
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
@@ -292,38 +271,17 @@ where
 
                     let grp = 2 * gpair + 1;
                     let base = grp * shape.waves;
-                    let grp_outputs =
-                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let grp_outputs = row(&items.outputs, grp);
                     let has_next = (shape.groups - 1 - grp).min(1);
                     let is_last_grp = (1 - has_next) * guests;
                     let heads = broadcast_q(context, &staged);
                     let tables = ((&positions, &limits, &heads), shape.slices);
-                    history_into(context, base + 1, &mut buf_a);
-                    let wave = (base, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_b, wave));
-                    history_into(context, base + 2, &mut buf_b);
-                    let wave = (base + 1, (&even, &mut odd, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                    pairs(
                         context,
-                        tables,
-                        (&buf_a, wave),
+                        (base, tables),
+                        (&mut buf_b, &mut buf_a),
+                        (&mut even, &mut odd, &mut scale),
                     );
-                    for pair in 1..rest / 2 {
-                        history_into(context, base + 2 * pair + 1, &mut buf_a);
-                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_b, wave),
-                        );
-                        history_into(context, base + 2 * pair + 2, &mut buf_b);
-                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_a, wave),
-                        );
-                    }
                     for _ in 0..has_next {
                         gather_q(context, grp + 1, &mut staged);
                         history_into(context, base + shape.waves, &mut buf_a);
@@ -346,36 +304,15 @@ where
                 for _ in 0..shape.groups % 2 {
                     let grp = shape.groups - 1;
                     let base = grp * shape.waves;
-                    let grp_outputs =
-                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let grp_outputs = row(&items.outputs, grp);
                     let heads = broadcast_q(context, &staged);
                     let tables = ((&positions, &limits, &heads), shape.slices);
-                    history_into(context, base + 1, &mut buf_b);
-                    let wave = (base, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_a, wave));
-                    history_into(context, base + 2, &mut buf_a);
-                    let wave = (base + 1, (&even, &mut odd, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                    pairs(
                         context,
-                        tables,
-                        (&buf_b, wave),
+                        (base, tables),
+                        (&mut buf_a, &mut buf_b),
+                        (&mut even, &mut odd, &mut scale),
                     );
-                    for pair in 1..rest / 2 {
-                        history_into(context, base + 2 * pair + 1, &mut buf_b);
-                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_a, wave),
-                        );
-                        history_into(context, base + 2 * pair + 2, &mut buf_a);
-                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
-                        self.slots_wave::<D, T, J, Waves, Chips, false>(
-                            context,
-                            tables,
-                            (&buf_b, wave),
-                        );
-                    }
                     for _ in 0..guests {
                         boundary.forward(&mut *context, &mut *state);
                     }
@@ -414,208 +351,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, tensor.view())
     }
 
-    fn slots_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+    /// A wave's scores, the keys each row sees, its values and each row's highest score a slice.
+    fn slots_scores<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
-        ((positions, limits, heads), slices): (
-            (
-                &Self::SlotsDm<Chips, i32, m![T]>,
-                &Self::SlotsLimits<Chips, Waves, J>,
-                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
-            ),
-            usize,
-        ),
-        (in_dm, (wave, (old, new, scale))): (
-            &Self::SlotsInDm<Chips, D, T, J>,
-            (
-                usize,
-                (
-                    &Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
-                    &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
-                    &mut Self::SlotsLocal<Chips, J>,
-                ),
-            ),
-        ),
-    ) -> (Self::SlotsPartial<Chips, J>, Self::SlotsOperand<Chips, J>) {
-        let lanes: TrfTensor<
-            bf16,
-            Chips,
-            m![Half],
-            ColumnSlices<m![Block]>,
-            m![Groups],
-            m![J, KvHeads, Head],
-        > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
-            .forward(context, heads.view());
-        let scores: Self::SlotsScores<Chips, T, J> = D::score_slot_keys::<
-            KvHeads,
-            Groups,
-            Head,
-            Chips,
-            m![Half],
-            ColumnSlices<m![Block]>,
-            T,
-            J,
-        >(
-            context,
-            in_dm
-                .view()
-                .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(0),
-            &lanes,
-            self.scale,
-        );
-        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> =
-            Contramap::<Self::SlotsDm<Chips, i32, m![J, 1 # 8]>, Ring<16, Main>>::new().forward(
-                context,
-                limits
-                    .view()
-                    .tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8]>(wave),
-            );
-        let limit: Self::SlotsVrf<Chips, i32, m![J, 1 # 8]> =
-            Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
-                .forward(context, limit.view());
-        let distance: Self::SlotsDm<Chips, i32, m![J, T]> =
-            ZipWith::<DmTensor<i32, _, _, _, _>>::on(Main, |x, limit| x.sub(limit))
-                .forward(context, (positions.view(), &limit));
-        let present: Self::SlotsVrf<Chips, i4, m![{ Self::SlotsRows<J> }, T]> =
-            Map::<VrfTensor<i4, _, _, _, _>>::tags([
-                Cmp::Less(0),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ])
-            .forward(context, distance.view());
-        let values: Self::SlotsDecoded<Chips, T, J> =
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, ()| {
-                x.compared([
-                    Cmp::Less(f32::INFINITY),
-                    Cmp::Greater(f32::NEG_INFINITY),
-                    Cmp::False,
-                    Cmp::False,
-                ])
-                .and(Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32))
-            })
-            .forward(
-                context,
-                (
-                    in_dm
-                        .view()
-                        .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(1),
-                    (),
-                ),
-            );
-        let local: Self::SlotsLocal<Chips, J> = Fold::<
-            { Monoid::Max },
-            Self::SlotsLocal<Chips, J>,
-            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
-        >::on(
-            Main,
-            |x| {
-                x.and(Branched::imm(CLEARED, 0.0f32))
-                    .narrow()
-                    .add(Branched::imm(CLEARED, f32::NEG_INFINITY))
-            },
-            |m| m.pad(),
-        )
-        .forward(context, ((scores.view(), &present), ()));
-        let before = Self::slots_operand::<J, Chips>(context, &old.peak);
-        Fold::<
-            { Monoid::Max },
-            Self::SlotsLocal<Chips, J>,
-            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
-        >::after(Main, |x| x.max(&before))
-        .forward(context, (local.view(), slices, new.peak.view_mut()));
-        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
-        ZipWith::<DmTensor<f32, _, _, _, m![{ Self::SlotsRows<J> }, 1 # 8]>>::eights(
-            Main,
-            |x, top| x.plain().first().sub(top).exp().pad(),
-        )
-        .forward(context, (old.peak.view(), &top, scale.view_mut()));
-        let probabilities: Self::SlotsWeights<Chips, T, J> =
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, (present, top)| {
-                x.tagged(present)
-                    .and(Branched::imm(CLEARED, 0.0f32))
-                    .narrow()
-                    .sub(Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, top))
-                    .exp()
-                    .widen()
-            })
-            .forward(context, (scores.view(), (&present, &top)));
-        let weights: TrfTensor<
-            bf16,
-            Chips,
-            m![Half],
-            ColumnSlices<m![Block]>,
-            m![Groups],
-            m![J, KvHeads, T],
-        > = Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
-            .forward(context, probabilities.view());
-        let local: Self::SlotsLocal<Chips, J> = Fold::<
-            { Monoid::Sum },
-            Self::SlotsLocal<Chips, J>,
-            Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
-        >::on(Main, |x| x.narrow(), |s| s.pad())
-        .forward(context, probabilities.view());
-        let now: Self::SlotsLocal<Chips, J> = Fold::<
-            { Monoid::Sum },
-            Self::SlotsLocal<Chips, J>,
-            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
-        >::new(Main)
-        .forward(context, (local.view(), slices));
-        let weighted: Self::SlotsPartial<Chips, J> =
-            Fold::<
-                { Monoid::Sum },
-                Self::SlotsPartial<Chips, J>,
-                Products<
-                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
-                    Packets<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>,
-                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
-                    Packets<m![J, KvHeads, Head / 32], m![Head % 32]>,
-                    Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
-                >,
-            >::products(Stay, LaneMode::Sequential, DotSpan(slices))
-            .forward(context, (values.view(), &weights, ()));
-        let factor = Self::slots_operand::<J, Chips>(context, scale);
-        // SAFETY: `1 # 8` and `Lane` lay out the same eight cells of each row.
-        let (carried, wave_mass, mass): (
-            Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
-            Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
-            Self::SlotsViewMut<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
-        ) = unsafe {
-            (
-                old.mass.view().reshape(),
-                now.view().reshape(),
-                new.mass.view_mut().reshape(),
-            )
-        };
-        ZipWith::<
-            Self::SlotsDm<Chips, f32, m![{ Self::SlotsRows<J> }, Lane]>,
-            Interleave<Self::SlotsRows<J>>,
-        >::on(Main, |pair, factor| pair.mul(factor, ()).zip_add())
-        .forward(context, (carried, wave_mass, &factor, mass));
-        (weighted, factor)
-    }
-
-    fn slots_first_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
-        &self,
-        context: &mut Device,
-        ((positions, limits, heads), slices): (
-            (
-                &Self::SlotsDm<Chips, i32, m![T]>,
-                &Self::SlotsLimits<Chips, Waves, J>,
-                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
-            ),
-            usize,
-        ),
-        (in_dm, (wave, new)): (
-            &Self::SlotsInDm<Chips, D, T, J>,
-            (
-                usize,
-                &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
-            ),
-        ),
+        ((positions, limits, heads), _): Self::SlotsTables<'_, Chips, T, J, Waves>,
+        (in_dm, wave): (&Self::SlotsInDm<Chips, D, T, J>, usize),
     ) -> (
+        Self::SlotsScores<Chips, T, J>,
+        Self::SlotsVrf<Chips, i4, m![{ Self::SlotsRows<J> }, T]>,
         Self::SlotsDecoded<Chips, T, J>,
-        TrfTensor<bf16, Chips, m![Half], ColumnSlices<m![Block]>, m![Groups], m![J, KvHeads, T]>,
+        Self::SlotsLocal<Chips, J>,
     ) {
         let lanes: TrfTensor<
             bf16,
@@ -697,13 +443,22 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             |m| m.pad(),
         )
         .forward(context, ((scores.view(), &present), ()));
-        Fold::<
-            { Monoid::Max },
-            Self::SlotsLocal<Chips, J>,
-            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
-        >::new(Main)
-        .forward(context, (local.view(), slices, new.peak.view_mut()));
-        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
+        (scores, present, values, local)
+    }
+
+    /// The visible keys' weights below each row's peak in the register, and their sum a slice.
+    fn slots_weights<T: AxisName, J: AxisName, Chips: M>(
+        &self,
+        context: &mut Device,
+        (scores, present, top): (
+            &Self::SlotsScores<Chips, T, J>,
+            &Self::SlotsVrf<Chips, i4, m![{ Self::SlotsRows<J> }, T]>,
+            &Self::SlotsOperand<Chips, J>,
+        ),
+    ) -> (
+        TrfTensor<bf16, Chips, m![Half], ColumnSlices<m![Block]>, m![Groups], m![J, KvHeads, T]>,
+        Self::SlotsLocal<Chips, J>,
+    ) {
         let probabilities: Self::SlotsWeights<Chips, T, J> =
             ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, (present, top)| {
                 x.tagged(present)
@@ -713,7 +468,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     .exp()
                     .widen()
             })
-            .forward(context, (scores.view(), (&present, &top)));
+            .forward(context, (scores.view(), (present, top)));
         let weights: TrfTensor<
             bf16,
             Chips,
@@ -729,6 +484,108 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
         >::on(Main, |x| x.narrow(), |s| s.pad())
         .forward(context, probabilities.view());
+        (weights, local)
+    }
+
+    fn slots_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+        &self,
+        context: &mut Device,
+        tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
+        (in_dm, (wave, (old, new, scale))): (
+            &Self::SlotsInDm<Chips, D, T, J>,
+            (
+                usize,
+                (
+                    &Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Self::SlotsLocal<Chips, J>,
+                ),
+            ),
+        ),
+    ) -> (Self::SlotsPartial<Chips, J>, Self::SlotsOperand<Chips, J>) {
+        let (scores, present, values, local) =
+            self.slots_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
+        let before = Self::slots_operand::<J, Chips>(context, &old.peak);
+        Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::after(Main, |x| x.max(&before))
+        .forward(context, (local.view(), slices, new.peak.view_mut()));
+        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
+        ZipWith::<DmTensor<f32, _, _, _, m![{ Self::SlotsRows<J> }, 1 # 8]>>::eights(
+            Main,
+            |x, top| x.plain().first().sub(top).exp().pad(),
+        )
+        .forward(context, (old.peak.view(), &top, scale.view_mut()));
+        let (weights, local) =
+            self.slots_weights::<T, J, Chips>(context, (&scores, &present, &top));
+        let now: Self::SlotsLocal<Chips, J> = Fold::<
+            { Monoid::Sum },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), slices));
+        let weighted: Self::SlotsPartial<Chips, J> =
+            Fold::<
+                { Monoid::Sum },
+                Self::SlotsPartial<Chips, J>,
+                Products<
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>,
+                    Packets<m![J, KvHeads, Head / 32, T], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32], m![Head % 32]>,
+                    Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
+                >,
+            >::products(Stay, LaneMode::Sequential, DotSpan(slices))
+            .forward(context, (values.view(), &weights, ()));
+        let factor = Self::slots_operand::<J, Chips>(context, scale);
+        // SAFETY: `1 # 8` and `Lane` lay out the same eight cells of each row.
+        let (carried, wave_mass, mass): (
+            Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
+            Self::SlotsView<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
+            Self::SlotsViewMut<'_, Chips, m![{ Self::SlotsRows<J> }, Lane]>,
+        ) = unsafe {
+            (
+                old.mass.view().reshape(),
+                now.view().reshape(),
+                new.mass.view_mut().reshape(),
+            )
+        };
+        ZipWith::<
+            Self::SlotsDm<Chips, f32, m![{ Self::SlotsRows<J> }, Lane]>,
+            Interleave<Self::SlotsRows<J>>,
+        >::on(Main, |pair, factor| pair.mul(factor, ()).zip_add())
+        .forward(context, (carried, wave_mass, &factor, mass));
+        (weighted, factor)
+    }
+
+    fn slots_first_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+        &self,
+        context: &mut Device,
+        tables @ (_, slices): Self::SlotsTables<'_, Chips, T, J, Waves>,
+        (in_dm, (wave, new)): (
+            &Self::SlotsInDm<Chips, D, T, J>,
+            (
+                usize,
+                &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+            ),
+        ),
+    ) -> (
+        Self::SlotsDecoded<Chips, T, J>,
+        TrfTensor<bf16, Chips, m![Half], ColumnSlices<m![Block]>, m![Groups], m![J, KvHeads, T]>,
+    ) {
+        let (scores, present, values, local) =
+            self.slots_scores::<D, T, J, Waves, Chips>(context, tables, (in_dm, wave));
+        Fold::<
+            { Monoid::Max },
+            Self::SlotsLocal<Chips, J>,
+            Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>, Span>,
+        >::new(Main)
+        .forward(context, (local.view(), slices, new.peak.view_mut()));
+        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
+        let (weights, local) =
+            self.slots_weights::<T, J, Chips>(context, (&scores, &present, &top));
         Fold::<
             { Monoid::Sum },
             Self::SlotsLocal<Chips, J>,
@@ -748,14 +605,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     >(
         &self,
         context: &mut Device,
-        tables: (
-            (
-                &Self::SlotsDm<Chips, i32, m![T]>,
-                &Self::SlotsLimits<Chips, Waves, J>,
-                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
-            ),
-            usize,
-        ),
+        tables: Self::SlotsTables<'_, Chips, T, J, Waves>,
         (in_dm, (wave, (old, new, scale))): (
             &Self::SlotsInDm<Chips, D, T, J>,
             (
@@ -813,14 +663,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     >(
         &self,
         context: &mut Device,
-        tables: (
-            (
-                &Self::SlotsDm<Chips, i32, m![T]>,
-                &Self::SlotsLimits<Chips, Waves, J>,
-                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
-            ),
-            usize,
-        ),
+        tables: Self::SlotsTables<'_, Chips, T, J, Waves>,
         (in_dm, (wave, (old, new, scale))): (
             &Self::SlotsInDm<Chips, D, T, J>,
             (

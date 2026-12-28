@@ -341,7 +341,7 @@ where
     }
 }
 
-/// A cached attention whose layer holds its own write and read operands with a materializing reader.
+/// A cached attention whose layer holds its own write and read operands.
 impl<
     'x,
     'e,
@@ -363,13 +363,13 @@ impl<
 >
     Module<(
         &'x X,
-        (&'e P, &'e A),
+        (&'e P, A),
         &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
     )> for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
 where
     Self: Module<
             (
-                (((&'x X, &'e P), &'e A), ()),
+                (((&'x X, &'e P), A), ()),
                 &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
             ),
             Output = Out,
@@ -382,42 +382,11 @@ where
         device: &mut Device,
         (input, (positions, mask), state): (
             &'x X,
-            (&'e P, &'e A),
+            (&'e P, A),
             &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
         ),
     ) -> Self::Output {
         self.forward(device, ((((input, positions), mask), ()), state))
-    }
-}
-
-/// A cached paged attention whose layer holds its own write and read operands.
-impl<'x, 'e, 's, 'b, 'c, X, P, C, WriteOperand, ReadOperand, Qkv, Write, Attend, Project, Out>
-    Module<(
-        &'x X,
-        (&'e P, ()),
-        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-    )> for Attention<Qkv, KeyValue<Write, ()>, Attend, Project>
-where
-    Self: Module<
-            (
-                (((&'x X, &'e P), ()), ()),
-                &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-            ),
-            Output = Out,
-        >,
-{
-    type Output = Out;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, (positions, ()), state): (
-            &'x X,
-            (&'e P, ()),
-            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-        ),
-    ) -> Self::Output {
-        self.forward(device, ((((input, positions), ()), ()), state))
     }
 }
 

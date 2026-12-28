@@ -53,13 +53,13 @@ where
         // on each of its token slices.
         let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<Kv, Chips> {
             let tables = &items.tables;
-            let indices = &Tables::wave(&tables.entries, wave);
+            let indices = &row(&tables.entries, wave);
             let read = Read {
                 pool: pool.1,
                 indices,
                 output: PhantomData,
             };
-            let lengths = &Tables::wave(&tables.lengths, wave);
+            let lengths = &row(&tables.lengths, wave);
             let prefix = Prefix {
                 read,
                 lengths,
@@ -79,7 +79,7 @@ where
         let to_dm =
             |context: &mut Device,
              ((queries, limits), pair): (&mut Self::PackedLanes<Waves, Chips>, usize)| {
-                let rows = Tables::pair(&items.tables.queries, pair);
+                let rows = row_pair(&items.tables.queries, pair);
                 query
                     .gather::<m![QRows], m![KvHeads, Groups, Head]>()
                     .by_byte_offsets(&rows)
@@ -95,7 +95,7 @@ where
                                 pair % 2,
                             ),
                     );
-                Tables::pair(&items.limits, pair).view().to_dm_view(
+                row_pair(&items.limits, pair).view().to_dm_view(
                     &mut context.tdma,
                     limits
                         .view_mut()
@@ -124,7 +124,7 @@ where
                 m![Column, 1 # 4],
                 m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
             > = unsafe { rounded.view().reshape() };
-            let outputs = Tables::pair(&items.tables.outputs, pair);
+            let outputs = row_pair(&items.tables.outputs, pair);
             attended
                 .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
                 .by_byte_offsets(outputs.view())
@@ -156,7 +156,7 @@ where
                         1,
                         m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
                     >(wave % 2);
-            let outputs = Tables::wave(&items.tables.outputs, wave);
+            let outputs = row(&items.tables.outputs, wave);
             attended
                 .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
                 .by_byte_offsets(outputs.view())

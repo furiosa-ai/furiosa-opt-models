@@ -5,60 +5,30 @@
 //!   running maximum then covers fewer absent keys, which may round the weights differently.
 //! - The product of the half span is the full span's [`Product`], so the unit finishes as before.
 
-use crate::ops::primitives::fold::dot::products::{
-    Between, Narrowed, Products, Stay, Through, Turned,
-};
-use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{
-    Along, Contramap, Everywhere, Fold, Monoid, Ordered, Packets, Turn, ZipWith,
-};
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::method::{Direct, Sub};
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Absorb, Accumulate, Agreed, AgreedTop, Attended, Calculate, Channel, Cluster, Decay, Head,
-    Landed, LoadScore, Maximum, Multiply, OnlineSoftmax, Peak, Product, Query, QuerySlices, Raise,
-    Ready, Register, Rows, Span, Sweep, Trip, Unit, Visibility, Weigh,
+    Absorb, Accumulate, Attended, Average, Calculate, Clear, Copies, Decay, Groups, Head, Key,
+    Landed, LoadScore, Maximum, Multiply, Query, Raise, Ready, Register, Score, Seen, Softmax,
+    Span, Sweep, Transposed, Trip, Unit, Visibility, VisibleValues, Weigh,
 };
 use crate::Module;
-use crate::tensor::parallel::Chip;
+use core::marker::PhantomData;
 
 axes![HalfSpan = 1024];
 
-/// Eight query groups of 512 rows by the half span's 32 key slices of 32 keys.
-type Slices = m![Rows / 512, HalfSpan / 32];
-/// The half span's keys or values, landed in every query group.
-type Copies = m![8, HalfSpan / 32];
-
-/// A unit's half span of keys or values in its query groups.
-type Key<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![HalfSpan % 32, Head]>;
-type Transposed<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Channel, HalfSpan % 32]>;
-type KeyRegister<Chips = Chip> = TrfTensor<
-    bf16,
-    Chips,
-    Cluster,
-    Slices,
-    m![HalfSpan % 8],
-    m![HalfSpan % 32 / 16, Head / 16, HalfSpan % 16 / 8, Head % 16],
->;
-type ValueRegister<Chips = Chip> = TrfTensor<
-    bf16,
-    Chips,
-    Cluster,
-    Slices,
-    m![Channel % 8],
-    m![HalfSpan % 32 / 16, Channel / 8, HalfSpan % 16],
->;
-type Scores<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Rows % 512, HalfSpan % 32]>;
-type Seen<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![HalfSpan % 32]>;
-
-struct Score<Chips: M>(KeyRegister<Chips>);
-
 struct LoadHalf;
 
-impl<Chips: M> Module<Key<Chips>> for LoadHalf {
-    type Output = Score<Chips>;
+impl<Chips: M> Module<Key<Chips, Groups, Head, HalfSpan, 32>> for LoadHalf {
+    type Output = Score<Chips, Groups, Head, HalfSpan, 32>;
 
-    fn forward(&self, device: &mut Device, key: Key<Chips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        key: Key<Chips, Groups, Head, HalfSpan, 32>,
+    ) -> Self::Output {
         Score(
             Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new()
                 .forward(device, key.view()),
@@ -66,251 +36,9 @@ impl<Chips: M> Module<Key<Chips>> for LoadHalf {
     }
 }
 
-struct CalculateHalf;
-
-impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for CalculateHalf {
-    type Output = Scores<Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (score, query): (Score<Chips>, &Query<Chips>),
-    ) -> Self::Output {
-        type Stream = m![
-            Rows % 16 / 2,
-            HalfSpan % 32 / 16,
-            Rows % 512 / 16,
-            Head / 16
-        ];
-        type Steps = m![{ Stream }, HalfSpan % 16 / 8];
-        type Sums = m![
-            Rows % 16 / 2,
-            HalfSpan % 32 / 16,
-            Rows % 512 / 16,
-            HalfSpan % 16 / 8
-        ];
-        let mut scores = Scores::<Chips>::new();
-        Fold::<
-            { Monoid::Sum },
-            Scores<Chips>,
-            Products<
-                Packets<m![Rows % 16 / 2, HalfSpan % 32 / 16, Head / 16], m![Rows % 2, Head % 16]>,
-                Packets<m![{ Stream }, Rows % 2], m![Head % 16]>,
-                Packets<Steps, m![Rows % 2, Head % 16]>,
-                Packets<Sums, m![Rows % 2]>,
-                Packets<m![{ Sums }, Rows % 2], m![HalfSpan % 8]>,
-            >,
-        >::products(
-            Through::<Stream>::new(SwitchConfig::Broadcast01 {
-                slice1: 32,
-                slice0: 1,
-                time0: 8,
-            }),
-            LaneMode::Interleaved,
-            Narrowed,
-        )
-        .forward(device, (query.view(), &score.0, scores.view_mut()));
-        scores
-    }
-}
-
-struct Weights<Chips: M> {
-    values: Scores<Chips>,
-}
-
-struct RaiseHalf;
-
-impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for RaiseHalf {
-    type Output = Peak<Chips>;
-
-    /// As [`Raise`] over the half span's keys.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (scores, held, scale): (&Scores<Chips>, AgreedTop<Chips>, f32),
-    ) -> Self::Output {
-        // SAFETY: a group's key slices hold the same running maximum; only the slice axis is renamed.
-        let held: VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]> =
-            unsafe { held.reshape() };
-        let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> =
-            Fold::<
-                { Monoid::Max },
-                DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
-                Along<
-                    HalfSpan,
-                    Packets<
-                        m![Rows % 512, HalfSpan % 32 / 8],
-                        m![HalfSpan % 8],
-                        m![HalfSpan % 8],
-                        m![Rows % 512, HalfSpan % 32 / 16],
-                        m![HalfSpan % 16],
-                    >,
-                    m![Rows % 512],
-                    Turned<(), m![Rows % 512 / 2], m![Rows % 2]>,
-                    Everywhere,
-                >,
-            >::on(Sub, |x| x.narrow().mul(scale), |m| m.pad().max(&held))
-            .forward(device, scores.view());
-        // SAFETY: every key slice of a group received the same maximum.
-        unsafe { raised.reshape() }
-    }
-}
-
-struct WeighHalf;
-
-impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for WeighHalf {
-    type Output = (
-        Weights<Chips>,
-        OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
-    );
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (softmax, (scores, top), scale): (OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32),
-    ) -> Self::Output {
-        let values = {
-            // SAFETY: a group's key slices hold the same maximum; only the slice axis is renamed.
-            let peak = unsafe {
-                top.view()
-                    .reshape::<Chips, Cluster, Slices, m![Rows % 512]>()
-            };
-            let operand: VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]> =
-                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak);
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, (operand, scale)| {
-                x.fma_neg_scale(operand, scale).neg_exp()
-            })
-            .forward(device, (scores.view(), (&operand, scale)))
-        };
-        (
-            Weights { values },
-            OnlineSoftmax {
-                max: (softmax.max, top),
-                sum: softmax.sum,
-            },
-        )
-    }
-}
-
-struct RegisterHalf;
-
-impl<Chips: M> Module<&Transposed<Chips>> for RegisterHalf {
-    type Output = ValueRegister<Chips>;
-
-    fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
-        Contramap::<
-            ValueRegister<Chips>,
-            Ordered<
-                Packets<m![Channel % 8, HalfSpan % 32 / 16, Channel / 8], m![HalfSpan % 16]>,
-                Main,
-            >,
-        >::new()
-        .forward(device, value.view())
-    }
-}
-
-struct VisibleHalf;
-
-impl<Chips: M> Module<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
-    type Output = Transposed<Chips>;
-
-    /// `value`, a span's half, channel-major with every absent key's values cleared, its mass
-    /// channels the keys' visibility `seen`.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (value, seen): (&Key<Chips>, Seen<Chips>),
-    ) -> Self::Output {
-        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![HalfSpan % 32]> = Contramap::<
-            VrfTensor<_, _, _, _, _>,
-            Ordered<
-                Packets<
-                    m![HalfSpan % 32 / 8],
-                    m![HalfSpan % 8],
-                    m![HalfSpan % 8],
-                    m![HalfSpan % 32 / 16],
-                    m![HalfSpan % 16],
-                >,
-                Sub,
-            >,
-        >::new()
-        .forward(device, seen.view());
-        let kept: Key<Chips> =
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
-                .forward(device, (value.view(), &keep));
-        let mut transposed = Transposed::<Chips>::new();
-        let channels = {
-            let channels = transposed
-                .view_mut()
-                .tile::<m![Channel], { Head::SIZE }, m![Channel = 128 #{!} Channel, HalfSpan % 32]>(
-                    0,
-                );
-            // SAFETY: the value channels are consecutive; only the axis is renamed.
-            unsafe {
-                channels.reshape::<Chips, Cluster, Slices, m![Head #{!} Channel, HalfSpan % 32]>()
-            }
-        };
-        Contramap::<
-            DmTensor<_, _, _, _, m![Head, HalfSpan % 32]>,
-            Turn<m![1], m![Head], m![HalfSpan % 32], Sub>,
-        >::new()
-        .forward(device, (kept.view(), channels));
-        let mass = transposed
-            .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, HalfSpan % 32]>(Head::SIZE);
-        // SAFETY: each mass channel holds the same visibility; only the broadcast axis is renamed.
-        let mass = unsafe {
-            mass.reshape::<Chips, Cluster, Slices, m![[8] #{!} Channel, HalfSpan % 32]>()
-        };
-        Contramap::<
-            DmTensor<bf16, Chips, Cluster, Slices, m![[8], HalfSpan % 32]>,
-            Ordered<Packets<m![8, HalfSpan % 32 / 16], m![HalfSpan % 16]>, Sub>,
-        >::new()
-        .forward(device, (seen.view(), mass));
-        transposed
-    }
-}
-
-struct MultiplyHalf;
-
-impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for MultiplyHalf {
-    type Output = Product<Chips>;
-
-    /// As the full span's products: every row's weighted values and mass, summed over the group's
-    /// key slices onto the row's own slice.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (weights, value): (Weights<Chips>, ValueRegister<Chips>),
-    ) -> Self::Output {
-        let weights = weights.values;
-        type Fetch = m![Rows % 16 / 2, Rows % 512 / 16, HalfSpan % 32 / 16];
-        type Steps = m![{ Fetch }, Channel / 8];
-        type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
-        let mut product = Product::<Chips>::new();
-        Fold::<
-            { Monoid::Sum },
-            DmTensor<f32, _, _, QuerySlices, m![1]>,
-            Products<
-                Packets<Fetch, m![Rows % 2, HalfSpan % 16]>,
-                Packets<m![{ Fetch }, Rows % 2], m![HalfSpan % 16]>,
-                Packets<Steps, m![Rows % 2, HalfSpan % 16]>,
-                Packets<Sums, m![Rows % 2]>,
-                Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
-            >,
-        >::products(
-            Stay,
-            LaneMode::Interleaved,
-            Between::<m![Rows % 16 / 2, Channel / 8, Rows % 2]>::new(),
-        )
-        .forward(&mut *device, (weights.view(), &value, product.view_mut()));
-        product
-    }
-}
-
 /// A unit's last trips when its last span holds no live key past its first half: the trip of the
 /// span before it, landing the half; then the half while `following` lands the next unit.
-pub(super) struct Finish<'a, U, S>(pub(super) core::marker::PhantomData<U>, pub(super) &'a S);
+pub(super) struct Finish<'a, U, S>(pub(super) PhantomData<U>, pub(super) &'a S);
 
 impl<
     Spans: AxisName,
@@ -324,7 +52,7 @@ impl<
     S: FnOnce(&mut Device, &Attended<Chips>),
 >
     Module<(
-        (Trip<Chips>, Query<Chips>, &mut super::Transposed<Chips>),
+        (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
         (usize, F),
         S,
     )> for Finish<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
@@ -335,14 +63,13 @@ impl<
         &self,
         device: &mut Device,
         ((trip, rows, transposed), (unit, following), store): (
-            (Trip<Chips>, Query<Chips>, &mut super::Transposed<Chips>),
+            (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
             (usize, F),
             S,
         ),
     ) -> Ready<Chips> {
         let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
         let scale = const { f32::from_bits(SCALE as u32) };
-        // Trip live - 3: span live - 2's scores and span live - 3's values, landing the half.
         let half = (
             U::tokens::<_, _, HalfSpan, 32, { HalfSpan::SIZE }>(device, key, unit, live - 1),
             U::tokens::<_, _, HalfSpan, 32, { HalfSpan::SIZE }>(device, value, unit, live - 1),
@@ -364,8 +91,7 @@ impl<
         let score = LoadHalf.forward(device, half.0);
         let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
         let (scored, values) = (next, half.1);
-        // The half's visibility lands ahead of the next unit, whose landings it would queue behind.
-        let seen: Seen<Chips> = {
+        let seen: Seen<Chips, Groups, HalfSpan, 32> = {
             let seen = visible
                 .keys()
                 .view()
@@ -373,13 +99,12 @@ impl<
                 .tile::<m![Span], { HalfSpan::SIZE }, m![Spans = 1 # Spans, Span = 1024 # Span]>(0);
             // SAFETY: the tile's keys are the span's first half in order; only the axis is renamed.
             let seen = unsafe { seen.reshape::<Chips, m![Spans = 1 # Spans, HalfSpan # Span]>() };
-            let seen: DmTensor<bf16, Chips, m![2], Copies, m![HalfSpan % 32]> =
+            let seen: DmTensor<bf16, Chips, m![2], Copies<HalfSpan, 32>, m![HalfSpan % 32]> =
                 seen.to_dm(&mut device.tdma);
             // SAFETY: both clusters and every query group hold the same visibility; only broadcast
             // axes are named.
             unsafe { seen.reshape() }
         };
-        // Span live - 2's values while Main scores the half.
         let Landed {
             rows: next_rows,
             keys,
@@ -388,62 +113,44 @@ impl<
             values: next_values,
         } = following(device);
         let top = Raise.forward(device, (&scored, previous, scale));
-        let next = CalculateHalf.forward(device, (score, &rows));
+        let next = Calculate.forward(device, (score, &rows));
         drop(rows);
         let (weights, softmax) = Weigh.forward(device, (softmax, (scored, top), scale));
         let vreg = Register.forward(device, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
         let score = LoadScore.forward(device, Sub, keys);
-        let cleared = VisibleHalf.forward(device, (&values, seen));
+        let cleared = {
+            let kept = Clear.forward(device, (&values, &seen));
+            let mut half_transposed = Transposed::<Chips, HalfSpan, 32>::new();
+            VisibleValues.forward(device, ((&kept, &seen), &mut half_transposed));
+            half_transposed
+        };
         drop(values);
         let (softmax, previous, retired) = Absorb.forward(device, (softmax, product));
         let (scored, rows, values) = (next, next_rows, next_values);
-        // The half, while Main scores the next unit's first span.
-        let top = RaiseHalf.forward(device, (&scored, previous, scale));
+        let top = Raise.forward(device, (&scored, previous, scale));
         let next = Calculate.forward(device, (score, &rows));
-        let (weights, softmax) = WeighHalf.forward(device, (softmax, (scored, top), scale));
-        let vreg = RegisterHalf.forward(device, &cleared);
+        let (weights, softmax) = Weigh.forward(device, (softmax, (scored, top), scale));
+        let vreg = Register.forward(device, &cleared);
         drop(cleared);
-        let product = MultiplyHalf.forward(device, (weights, vreg));
+        let product = Multiply.forward(device, (weights, vreg));
         {
             let first = first;
             visible.stage(device, &first, 0, transposed);
         }
         let (finished, sum) = {
-            let OnlineSoftmax {
+            let Softmax {
                 max: (held, top),
                 sum,
             } = softmax;
             let raised = Maximum.forward(device, &top);
-            let factor = Decay.forward(device, (&held, &raised));
+            let factor = Decay::<16>.forward(device, (&held, &raised));
             drop((held, top, raised));
             let next = Accumulate.forward(&mut *device, (&sum, &product, &factor));
             drop((factor, product));
-            let finished = {
-                let softmax = OnlineSoftmax { max: (), sum: next };
-                let sum = &softmax.sum;
-                let ones = sum
-                    .view()
-                    .tile::<m![Channel], 8, m![Rows % 16, Channel = 8 # Channel]>(Head::SIZE);
-                // SAFETY: every ones channel holds the row's mass.
-                let mass = unsafe {
-                    ones.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, [1 # 8] # Channel]>()
-                };
-                let total: VrfTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16, 1 # 8]> =
-                    Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, mass);
-                let values = sum
-                    .view()
-                    .tile::<m![Channel], { Head::SIZE }, m![Rows % 16, Channel = 128 # Channel]>(0);
-                // SAFETY: the value channels are consecutive; only the axis is renamed.
-                let values = unsafe {
-                    values.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, Head # Channel]>()
-                };
-                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Main, |x, total| x.div(total))
-                    .forward(device, (values, &total))
-            };
+            let finished = Average::<Head, { Head::SIZE }>(PhantomData).forward(device, &next);
             (finished, sum)
         };
-        // Retired sums keep their original allocation lifetimes through the unit's store.
         let _sums = (sum, retired);
         store(device, &finished);
         Ready {

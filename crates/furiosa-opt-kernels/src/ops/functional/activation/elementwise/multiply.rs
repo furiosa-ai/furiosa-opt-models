@@ -1,10 +1,9 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
-use super::arithmetic::{Op, held, streamed, widen};
 use super::{Batch, BatchMut, Extent, Float, Rows, Slices, Width, Window};
 use crate::Module;
 use crate::ops::functional::normalization::{Chunk, Spread};
-use crate::ops::primitives::method::{Direct, Main, Target};
+use crate::ops::primitives::method::Main;
 use crate::ops::primitives::scalar;
 use crate::ops::primitives::{Interleave, ZipWith};
 use crate::tensor::axis::Single;
@@ -39,78 +38,6 @@ impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTe
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
         Window::<S>::combine::<_, true, Chips>(device, left, right)
-    }
-}
-
-impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
-    for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
-    ) -> Self::Output {
-        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
-    }
-}
-
-impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
-    Module<(
-        &'a DmTensor<bf16, X, C, S, E>,
-        &'b DmTensor<f32, X, C, S, E>,
-    )> for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<bf16, X, C, S, E>,
-            &'b DmTensor<f32, X, C, S, E>,
-        ),
-    ) -> Self::Output {
-        let wide = widen::<_, Main, _, _, _, _>(&mut *device, lhs);
-        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, &wide, rhs)
-    }
-}
-
-impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
-    Module<(
-        &'a DmTensor<f32, X, C, S, E>,
-        &'b DmTensor<bf16, X, C, S, E>,
-    )> for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &'a DmTensor<f32, X, C, S, E>,
-            &'b DmTensor<bf16, X, C, S, E>,
-        ),
-    ) -> Self::Output {
-        let wide = widen::<_, Main, _, _, _, _>(&mut *device, rhs);
-        streamed::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, &wide)
-    }
-}
-
-impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
-    Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
-    for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
-{
-    type Output = DmTensor<f32, X, C, S, E>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
-    ) -> Self::Output {
-        held::<{ Op::Multiply }, _, Main, _, _, _, _, _, _>(device, lhs, rhs)
     }
 }
 

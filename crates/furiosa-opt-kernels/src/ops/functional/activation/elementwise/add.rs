@@ -199,30 +199,36 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Y: M>
     }
 }
 
-impl<'a, 'b, const T: Tu, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
+impl<'a, 'b, const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static, Unit>
     Module<(
-        DmTensorView<'a, f32, Chips, Cluster, Slice, Elem>,
-        DmTensorView<'b, f32, Chips, Cluster, Slice, Elem>,
-    )> for Target<Add, DmTensor<f32, Chips, Cluster, Slice, Elem>, Direct<Unit>>
+        DmTensorView<'a, D, Chips, Cluster, Slice, Elem>,
+        DmTensorView<'b, D, Chips, Cluster, Slice, Elem>,
+    )> for Target<Add, DmTensor<D, Chips, Cluster, Slice, Elem>, Direct<Unit>>
 where
     Unit: TensorUnit<Context = TuContext<T>>,
 {
-    type Output = DmTensor<f32, Chips, Cluster, Slice, Elem>;
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
     fn forward(
         &self,
         device: &mut Device,
         (lhs, rhs): (
-            DmTensorView<'a, f32, Chips, Cluster, Slice, Elem>,
-            DmTensorView<'b, f32, Chips, Cluster, Slice, Elem>,
+            DmTensorView<'a, D, Chips, Cluster, Slice, Elem>,
+            DmTensorView<'b, D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+                "Add requires a positive multiple of 8 elements per slice"
+            );
+        }
         // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
         let lhs = unsafe { lhs.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
         // SAFETY: as above.
         let rhs = unsafe { rhs.reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
         let output = ZipWith::<
-            DmTensor<f32, Chips, Cluster, Slice, Elements<Elem>>,
+            DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
             Interleave<m![{ Elements<Elem> } / 8]>,
         >::eights(Unit::default(), |pair, ()| pair.zip_add())
         .forward(device, (lhs, rhs, ()));
@@ -249,29 +255,7 @@ where
             &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
-        const {
-            assert!(
-                Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
-                "Add requires a positive multiple of 8 elements per slice"
-            );
-        }
-        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-        let lhs = unsafe {
-            lhs.view()
-                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-        };
-        // SAFETY: as above.
-        let rhs = unsafe {
-            rhs.view()
-                .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-        };
-        let output = ZipWith::<
-            DmTensor<D, Chips, Cluster, Slice, Elements<Elem>>,
-            Interleave<m![{ Elements<Elem> } / 8]>,
-        >::eights(Unit::default(), |pair, ()| pair.zip_add())
-        .forward(device, (lhs, rhs, ()));
-        // SAFETY: inverse of the local flattening above.
-        unsafe { output.reshape() }
+        self.forward(device, (lhs.view(), rhs.view()))
     }
 }
 

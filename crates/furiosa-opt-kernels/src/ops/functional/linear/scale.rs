@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::ops::functional::activation::elementwise::cast::Finite;
-use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub, TensorUnit};
 use crate::ops::primitives::{Along, Dense, Fold, Monoid, Packets, ZipWith};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::quant::scaled::{Fp8Channel, ScaleFormat};
@@ -110,28 +110,22 @@ impl<'a, A: AxisName, P: Count + 'static, X: M, C: M, S: M, Parts: M + 'static, 
     }
 }
 
-impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C, S, E>>
-    for Scale<F, Dm<f32, X, C, S, E>, Direct<Main>>
+impl<'a, const T: Tu, Unit, F: QuantLaw, X: M, C: M, S: M, E: M + 'static>
+    Module<&'a Dm<f32, X, C, S, E>> for Scale<F, Dm<f32, X, C, S, E>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
-        scale_amax::<_, Main, F, _, _, _, _>(device, amax)
-    }
-}
-
-impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C, S, E>>
-    for Scale<F, Dm<f32, X, C, S, E>, Direct<Sub>>
-{
-    type Output = Dm<f32, X, C, S, E>;
-
-    fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
-        scale_amax::<_, Sub, F, _, _, _, _>(device, amax)
+        scale_amax::<T, Unit, F, _, _, _, _>(device, amax)
     }
 }
 
 impl<
     'a,
+    const T: Tu,
+    Unit,
     F: QuantLaw,
     X: M,
     C: M,
@@ -140,7 +134,9 @@ impl<
     Lead: M,
     K: AxisFactor + 'static,
 > Module<&'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>>
-    for Scale<F, Dm<f32, X, C, DstS, Lead>, Direct<Main>>
+    for Scale<F, Dm<f32, X, C, DstS, Lead>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f32, X, C, DstS, Lead>;
 
@@ -149,38 +145,17 @@ impl<
         device: &mut Device,
         input: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>,
     ) -> Self::Output {
-        scale_bf16::<_, Main, F, _, _, _, _, _, _>(device, input.view())
+        scale_bf16::<T, Unit, F, _, _, _, _, _, _>(device, input.view())
     }
 }
 
-impl<
-    'a,
-    F: QuantLaw,
-    X: M,
-    C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
-    Lead: M,
-    K: AxisFactor + 'static,
-> Module<&'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>>
-    for Scale<F, Dm<f32, X, C, DstS, Lead>, Direct<Sub>>
-{
-    type Output = Dm<f32, X, C, DstS, Lead>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>,
-    ) -> Self::Output {
-        scale_bf16::<_, Sub, F, _, _, _, _, _, _>(device, input.view())
-    }
-}
-
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
+impl<'a, 'b, const T: Tu, Unit, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
     Module<(
         &'a Dm<bf16, X, C, S, Symbol<A>>,
         &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Main>>
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f8e4m3, X, C, S, Symbol<A>>;
 
@@ -196,41 +171,30 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_bf16::<_, Main, F, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
+            encode_bf16::<T, Unit, F, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
         }
     }
 }
 
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
-    Module<(
-        &'a Dm<bf16, X, C, S, Symbol<A>>,
-        &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Sub>>
-{
-    type Output = Dm<f8e4m3, X, C, S, Symbol<A>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scale): (
-            &'a Dm<bf16, X, C, S, Symbol<A>>,
-            &'b VrfTensor<f32, X, C, S, V>,
-        ),
-    ) -> Self::Output {
-        // SAFETY: unit leading axis preserves slice ownership and element order.
-        let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
-        // SAFETY: inverse of the unit leading axis above.
-        unsafe {
-            encode_bf16::<_, Sub, F, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
-        }
-    }
-}
-
-impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    Unit,
+    F: ScaleFormat<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    Inner: M + 'static,
+    V: M,
+>
     Module<(
         &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
         &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Main>>
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
 
@@ -242,35 +206,17 @@ impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M 
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_bf16::<_, Main, F, _, _, _, _, _, _>(device, input.view(), scale)
+        encode_bf16::<T, Unit, F, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
-impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
-    Module<(
-        &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
-        &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Sub>>
-{
-    type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scale): (
-            &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
-            &'b VrfTensor<f32, X, C, S, V>,
-        ),
-    ) -> Self::Output {
-        encode_bf16::<_, Sub, F, _, _, _, _, _, _>(device, input.view(), scale)
-    }
-}
-
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
+impl<'a, 'b, const T: Tu, Unit, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
     Module<(
         &'a Dm<f32, X, C, S, Symbol<A>>,
         &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Main>>
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f8e4m3, X, C, S, Symbol<A>>;
 
@@ -286,39 +232,30 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_f32::<_, Main, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
+            encode_f32::<T, Unit, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
         }
     }
 }
 
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
-    Module<(
-        &'a Dm<f32, X, C, S, Symbol<A>>,
-        &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Sub>>
-{
-    type Output = Dm<f8e4m3, X, C, S, Symbol<A>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scale): (
-            &'a Dm<f32, X, C, S, Symbol<A>>,
-            &'b VrfTensor<f32, X, C, S, V>,
-        ),
-    ) -> Self::Output {
-        // SAFETY: unit leading axis preserves slice ownership and element order.
-        let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
-        // SAFETY: inverse of the unit leading axis above.
-        unsafe { encode_f32::<_, Sub, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape() }
-    }
-}
-
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
+impl<
+    'a,
+    'b,
+    const T: Tu,
+    Unit,
+    F: QuantLaw<Code = f8e4m3>,
+    X: M,
+    C: M,
+    S: M,
+    Lead: M,
+    Inner: M + 'static,
+    V: M,
+>
     Module<(
         &'a Dm<f32, X, C, S, Pair<Lead, Inner>>,
         &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Main>>
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
 
@@ -330,27 +267,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_f32::<_, Main, _, _, _, _, _, _>(device, input.view(), scale)
-    }
-}
-
-impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
-    Module<(
-        &'a Dm<f32, X, C, S, Pair<Lead, Inner>>,
-        &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Sub>>
-{
-    type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scale): (
-            &'a Dm<f32, X, C, S, Pair<Lead, Inner>>,
-            &'b VrfTensor<f32, X, C, S, V>,
-        ),
-    ) -> Self::Output {
-        encode_f32::<_, Sub, _, _, _, _, _, _>(device, input.view(), scale)
+        encode_f32::<T, Unit, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
@@ -401,6 +318,8 @@ impl<
 impl<
     'a,
     'b,
+    const T: Tu,
+    Unit,
     F: ScaleFormat<Code = f8e4m3>,
     X: M,
     C: M,
@@ -415,7 +334,9 @@ impl<
     Module<(
         &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
         &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>, Direct<Main>>
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>, Direct<Unit>>
+where
+    Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>;
 
@@ -433,45 +354,6 @@ impl<
                 "repacking Encode requires a reciprocal scale"
             )
         };
-        encode_chunks::<_, Main, _, _, _, _, _, _, _, _>(device, input, scale)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    F: ScaleFormat<Code = f8e4m3>,
-    X: M,
-    C: M,
-    S: M,
-    Lead: M,
-    K: M,
-    N: Count,
-    Chunks: M,
-    Chunk: M + 'static,
-    V: M,
->
-    Module<(
-        &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
-        &'b VrfTensor<f32, X, C, S, V>,
-    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>, Direct<Sub>>
-{
-    type Output = Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, scale): (
-            &'a Dm<f32, X, C, S, Pair<Lead, Modulo<K, N>>>,
-            &'b VrfTensor<f32, X, C, S, V>,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                F::RECIPROCAL,
-                "repacking Encode requires a reciprocal scale"
-            )
-        };
-        encode_chunks::<_, Sub, _, _, _, _, _, _, _, _>(device, input, scale)
+        encode_chunks::<T, Unit, _, _, _, _, _, _, _, _>(device, input, scale)
     }
 }

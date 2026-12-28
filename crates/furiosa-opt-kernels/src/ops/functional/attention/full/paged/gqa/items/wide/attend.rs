@@ -54,13 +54,13 @@ where
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm<Kv, Chips, Time> {
             let tables = &items.tables;
-            let indices = &Tables::<Waves, Chips, Time>::wave(&tables.entries, wave);
+            let indices = &row(&tables.entries, wave);
             let read = Read {
                 pool: pool.1,
                 indices,
                 output: PhantomData,
             };
-            let lengths = &Tables::<Waves, Chips, Time>::wave(&tables.lengths, wave);
+            let lengths = &row(&tables.lengths, wave);
             let prefix = Prefix {
                 read,
                 lengths,
@@ -74,7 +74,7 @@ where
         let to_dm =
             |context: &mut Device,
              (queries, pair): (&mut Self::WideQueries<Waves, Chips>, usize)| {
-                let rows = Tables::<Waves, Chips, Time>::pair(&items.tables.queries, pair);
+                let rows = row_pair(&items.tables.queries, pair);
                 query
                     .gather::<m![QRows], m![KvHeads, Groups, Head]>()
                     .by_byte_offsets(&rows)
@@ -105,7 +105,7 @@ where
                 ColumnSlices<m![1 # 16]>,
                 m![Waves % 2, KvHeads % ({ Local<KvHeads> }), Groups, Head],
             > = unsafe { rounded.view().reshape() };
-            let outputs = Tables::<Waves, Chips, Time>::pair(&items.tables.outputs, pair);
+            let outputs = row_pair(&items.tables.outputs, pair);
             attended
                 .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
                 .by_byte_offsets(outputs.view())
@@ -146,10 +146,7 @@ where
                         m![KvHeads % ({ Local<KvHeads> }), Groups, Lane],
                     >,
                 ) = unsafe { (output.view().reshape(), lse.view().reshape()) };
-                let (to, by) = (
-                    Tables::<Waves, Chips, Time>::wave(&tables.partials, wave),
-                    Tables::<Waves, Chips, Time>::wave(&tables.scales, wave),
-                );
+                let (to, by) = (row(&tables.partials, wave), row(&tables.scales, wave));
                 let partials = partials
                     .view_mut()
                     .scatter::<m![Columns], m![KvHeads, Groups, Head]>();

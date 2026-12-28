@@ -15,73 +15,43 @@
 //!   first half takes that half alone, 32 keys a slice.
 
 use super::{
-    Duo, Head, KeyCount, Queries, Rows, Scattered, Span, Tail, TailRows, Term, Tokens, Unit,
-    Visible, Whole,
+    Absorb, Accumulate, Agreed, AgreedTop, Attended, Average, Calculate, ChannelMajor, Clear,
+    Cluster, Copies, Decay, Groups, Head, Keep, Key, KeyCount, KeyRegister, Maximum,
+    OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rows, START, Scattered, Score,
+    Scores, Seen, Slices, Span, Tail, TailRows, Tokens, Top, Transpose, Unit, Visible, Weights,
+    Whole,
 };
 use crate::Module;
 use crate::ops::functional::attention::{Attention, Flash, Strategy};
-use crate::ops::primitives::fold::dot::products::{
-    Between, Narrowed, Products, Stay, Through, Turned,
-};
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub, TensorUnit};
 use crate::ops::primitives::{
-    Along, Contramap, Everywhere, Fold, Interleave, Monoid, Ordered, Packets, Slices as SliceFold,
-    Turn, ZipWith,
+    Along, Contramap, Everywhere, Fold, Monoid, Ordered, Packets, ZipWith,
 };
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 mod half;
 
 axes![Channel = 136];
 
-/// A pair of heads, one a cluster.
-type Cluster = m![Duo];
-/// Eight query groups of 512 rows by the span's 32 key slices of 64 keys.
-type Slices = m![Rows / 512, Span / 64];
-/// A query group's rows, sixteen a slice: each row's products sum onto its slice.
-type QuerySlices = m![Rows / 512, Rows % 512 / 16];
-/// The span's keys or values, landed in every query group.
-type Copies = m![8, Span / 64];
-/// A query group's key slices, each holding the statistic they agree on.
-type Agreed = m![Rows / 512, 32];
-
-type Query<Chips = Chip> = DmTensor<bf16, Chips, Cluster, QuerySlices, m![Rows % 16, Head]>;
-type Key<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Span % 64, Head]>;
 /// A slice's values channel-major, the head channels followed by the 8 channels of ones.
-type Transposed<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Channel, Span % 64]>;
-type KeyRegister<Chips = Chip> = TrfTensor<
+type Transposed<Chips = Chip, K = Span, const KEYS: usize = 64> =
+    ChannelMajor<Chips, Groups, Channel, K, KEYS>;
+type ValueRegister<Chips = Chip, K = Span, const KEYS: usize = 64> = TrfTensor<
     bf16,
     Chips,
     Cluster,
-    Slices,
-    m![Span % 8],
-    m![Span % 64 / 16, Head / 16, Span % 16 / 8, Head % 16],
->;
-type ValueRegister<Chips = Chip> = TrfTensor<
-    bf16,
-    Chips,
-    Cluster,
-    Slices,
+    Slices<Groups, K, KEYS>,
     m![Channel % 8],
-    m![Span % 64 / 16, Channel / 8, Span % 16],
+    m![K % { KEYS } / 16, Channel / 8, K % 16],
 >;
-/// Every row of the group's scores against the slice's keys, or their weights.
-type Scores<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Rows % 512, Span % 64]>;
-/// One statistic a row of the group, in every key slice.
-type Peak<Chips = Chip> = DmTensor<f32, Chips, Cluster, Slices, m![Rows % 512]>;
-type Top<Chips = Chip> = VrfTensor<f32, Chips, Cluster, Slices, m![Rows % 512]>;
-/// One statistic a row, on the row's own slice.
-type DecayOperand<Chips = Chip> = VrfTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16]>;
-type AgreedTop<Chips = Chip> = VrfTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>;
 /// A row's weighted values, then its mass in the channels of ones.
-type Product<Chips = Chip> = DmTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16, Channel]>;
-type Attended<Chips = Chip> = DmTensor<bf16, Chips, Cluster, QuerySlices, m![Rows % 16, Head]>;
-
-/// The running maximum before any key: finite, so a span whose keys are all absent leaves it.
-const START: f32 = -1e30;
+type Product<Chips = Chip> = super::Product<Chips, Groups, Rows, Channel>;
+type OnlineSoftmax<Chips, Max = Peak<Chips>> = Softmax<Max, Product<Chips>>;
 
 /// A key visibility and where its absent keys may lie, which decides how each span's values enter
 /// the sum.
@@ -117,7 +87,7 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Visible<Spans, Chip
         _: usize,
         transposed: &mut Transposed<Chips>,
     ) {
-        Transpose.forward(device, (value, transposed));
+        Transpose::<{ Head::SIZE }>.forward(device, (value, transposed));
     }
 }
 
@@ -135,7 +105,7 @@ impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans
         span: usize,
         transposed: &mut Transposed<Chips>,
     ) {
-        let (kept, seen) = Keep.forward(device, (value, self.0, span));
+        let (kept, seen) = Keep::<{ Span::SIZE }>.forward(device, (value, self.0, span));
         VisibleValues.forward(device, ((&kept, &seen), transposed));
     }
 }
@@ -431,8 +401,8 @@ impl<
         let vreg = Register.forward(device, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
         let cleared = {
-            let values = Values(values);
-            let (kept, seen) = Keep.forward(device, (&values.0, visible.keys(), live - 1));
+            let (kept, seen) =
+                Keep::<{ Span::SIZE }>.forward(device, (&values, visible.keys(), live - 1));
             let mut transposed = Transposed::<Chips>::new();
             VisibleValues.forward(device, ((&kept, &seen), &mut transposed));
             transposed
@@ -463,37 +433,16 @@ impl<
             visible.stage(device, &first, 0, transposed);
         }
         let (finished, sum) = {
-            let OnlineSoftmax {
+            let Softmax {
                 max: (held, top),
                 sum,
             } = softmax;
             let raised = Maximum.forward(device, &top);
-            let factor = Decay.forward(device, (&held, &raised));
+            let factor = Decay::<16>.forward(device, (&held, &raised));
             drop((held, top, raised));
             let next = Accumulate.forward(&mut *device, (&sum, &product, &factor));
             drop((factor, product));
-            let finished = {
-                let softmax = OnlineSoftmax { max: (), sum: next };
-                let sum = &softmax.sum;
-                let ones = sum
-                    .view()
-                    .tile::<m![Channel], 8, m![Rows % 16, Channel = 8 # Channel]>(Head::SIZE);
-                // SAFETY: every ones channel holds the row's mass.
-                let mass = unsafe {
-                    ones.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, [1 # 8] # Channel]>()
-                };
-                let total: VrfTensor<f32, Chips, Cluster, QuerySlices, m![Rows % 16, 1 # 8]> =
-                    Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, mass);
-                let values = sum
-                    .view()
-                    .tile::<m![Channel], { Head::SIZE }, m![Rows % 16, Channel = 128 # Channel]>(0);
-                // SAFETY: the value channels are consecutive; only the axis is renamed.
-                let values = unsafe {
-                    values.reshape::<Chips, Cluster, QuerySlices, m![Rows % 16, Head # Channel]>()
-                };
-                ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Main, |x, total| x.div(total))
-                    .forward(device, (values, &total))
-            };
+            let finished = Average::<Head, { Head::SIZE }>(PhantomData).forward(device, &next);
             (finished, sum)
         };
         // Retired sums keep their original allocation lifetimes through the unit's store.
@@ -642,8 +591,6 @@ impl<
     }
 }
 
-struct Score<Chips: M>(KeyRegister<Chips>);
-
 struct LoadScore;
 
 impl LoadScore {
@@ -668,63 +615,15 @@ impl LoadScore {
     }
 }
 
-struct Calculate;
-
-impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for Calculate {
-    type Output = Scores<Chips>;
-
-    /// Every row of the group against every key of the slice: each query streams from the slice
-    /// that holds it past the group's 32 key slices.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (score, query): (Score<Chips>, &Query<Chips>),
-    ) -> Self::Output {
-        type Stream = m![Rows % 16 / 2, Span % 64 / 16, Rows % 512 / 16, Head / 16];
-        type Steps = m![{ Stream }, Span % 16 / 8];
-        type Sums = m![
-            Rows % 16 / 2,
-            Span % 64 / 16,
-            Rows % 512 / 16,
-            Span % 16 / 8
-        ];
-        let mut scores = Scores::<Chips>::new();
-        Fold::<
-            { Monoid::Sum },
-            Scores<Chips>,
-            Products<
-                Packets<m![Rows % 16 / 2, Span % 64 / 16, Head / 16], m![Rows % 2, Head % 16]>,
-                Packets<m![{ Stream }, Rows % 2], m![Head % 16]>,
-                Packets<Steps, m![Rows % 2, Head % 16]>,
-                Packets<Sums, m![Rows % 2]>,
-                Packets<m![{ Sums }, Rows % 2], m![Span % 8]>,
-            >,
-        >::products(
-            Through::<Stream>::new(SwitchConfig::Broadcast01 {
-                slice1: 32,
-                slice0: 1,
-                time0: 8,
-            }),
-            LaneMode::Interleaved,
-            Narrowed,
-        )
-        .forward(device, (query.view(), &score.0, scores.view_mut()));
-        scores
-    }
-}
-
-struct OnlineSoftmax<Chips: M, Max = Peak<Chips>> {
-    max: Max,
-    sum: Product<Chips>,
-}
-
-struct Weights<Chips: M> {
-    values: Scores<Chips>,
-}
-
 struct Raise;
 
-impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
+impl<Chips: M, K: AxisName, const KEYS: usize>
+    Module<(
+        &Scores<Chips, Groups, Rows, 512, K, KEYS>,
+        AgreedTop<Chips>,
+        f32,
+    )> for Raise
+{
     type Output = Peak<Chips>;
 
     /// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding
@@ -732,22 +631,26 @@ impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
     fn forward(
         &self,
         device: &mut Device,
-        (scores, held, scale): (&Scores<Chips>, AgreedTop<Chips>, f32),
+        (scores, held, scale): (
+            &Scores<Chips, Groups, Rows, 512, K, KEYS>,
+            AgreedTop<Chips>,
+            f32,
+        ),
     ) -> Self::Output {
         // SAFETY: a group's key slices hold the same running maximum; only the slice axis is renamed.
-        let held: Top<Chips> = unsafe { held.reshape() };
+        let held: Top<Chips, Groups, Rows, 512, K, KEYS> = unsafe { held.reshape() };
         let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> =
             Fold::<
                 { Monoid::Max },
                 DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
                 Along<
-                    Span,
+                    K,
                     Packets<
-                        m![Rows % 512, Span % 64 / 8],
-                        m![Span % 8],
-                        m![Span % 8],
-                        m![Rows % 512, Span % 64 / 16],
-                        m![Span % 16],
+                        m![Rows % 512, K % { KEYS } / 8],
+                        m![K % 8],
+                        m![K % 8],
+                        m![Rows % 512, K % { KEYS } / 16],
+                        m![K % 16],
                     >,
                     m![Rows % 512],
                     Turned<(), m![Rows % 512 / 2], m![Rows % 2]>,
@@ -762,20 +665,35 @@ impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
 
 struct Weigh;
 
-impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for Weigh {
+impl<Chips: M, K: AxisName, const KEYS: usize>
+    Module<(
+        OnlineSoftmax<Chips>,
+        (Scores<Chips, Groups, Rows, 512, K, KEYS>, Peak<Chips>),
+        f32,
+    )> for Weigh
+{
     type Output = (
-        Weights<Chips>,
+        Weights<Chips, Groups, Rows, 512, K, KEYS>,
         OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
     );
 
     fn forward(
         &self,
         device: &mut Device,
-        (softmax, (scores, top), scale): (OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32),
+        (softmax, (scores, top), scale): (
+            OnlineSoftmax<Chips>,
+            (Scores<Chips, Groups, Rows, 512, K, KEYS>, Peak<Chips>),
+            f32,
+        ),
     ) -> Self::Output {
         let values = {
-            let scores = scores;
-            let operand = Operand.forward(device, &top);
+            // SAFETY: a group's key slices hold the same maximum; only the slice axis is renamed.
+            let peak = unsafe {
+                top.view()
+                    .reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![Rows % 512]>()
+            };
+            let operand: Top<Chips, Groups, Rows, 512, K, KEYS> =
+                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak);
             ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, (operand, scale)| {
                 x.fma_neg_scale(operand, scale).neg_exp()
             })
@@ -783,7 +701,7 @@ impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)>
         };
         (
             Weights { values },
-            OnlineSoftmax {
+            Softmax {
                 max: (softmax.max, top),
                 sum: softmax.sum,
             },
@@ -791,144 +709,31 @@ impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)>
     }
 }
 
-struct Decay;
-
-impl<Chips: M> Module<(&Peak<Chips>, &AgreedTop<Chips>)> for Decay {
-    type Output = DecayOperand<Chips>;
-
-    /// The factor e^(held - raised) on each row's own slice: every key slice of a group holds the same
-    /// factors, so reducing the copies moves each row's factor onto its slice.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (held, raised): (&Peak<Chips>, &AgreedTop<Chips>),
-    ) -> Self::Output {
-        // SAFETY: the held maximum is the same in every key slice of a group; only the axis is named.
-        let held = unsafe {
-            held.view()
-                .reshape::<Chips, Cluster, Agreed, m![Rows % 512]>()
-        };
-        Fold::<
-            { Monoid::Max },
-            DecayOperand<Chips>,
-            SliceFold<Packets<m![Rows % 512 / 8], m![Rows % 8]>, m![Rows % 16 / 8]>,
-        >::on(Main, |x| x.narrow().sub(raised).exp().widen())
-        .forward(device, held)
-    }
-}
-
-struct Maximum;
-
-impl<Chips: M> Module<&Peak<Chips>> for Maximum {
-    type Output = AgreedTop<Chips>;
-
-    /// The running maximum `held` as the operand of the group's key slices.
-    fn forward(&self, device: &mut Device, held: &Peak<Chips>) -> Self::Output {
-        // SAFETY: a group's key slices hold the same running maximum; only the broadcast axis is named.
-        unsafe { Operand.forward(device, held).reshape() }
-    }
-}
-
-struct Operand;
-
-impl<Chips: M> Module<&Peak<Chips>> for Operand {
-    type Output = Top<Chips>;
-
-    fn forward(&self, device: &mut Device, peak: &Peak<Chips>) -> Self::Output {
-        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
-    }
-}
-
-struct Values<Chips: M>(Key<Chips>);
-
 struct Register;
 
-impl<Chips: M> Module<&Transposed<Chips>> for Register {
-    type Output = ValueRegister<Chips>;
+impl<Chips: M, K: AxisName, const KEYS: usize> Module<&Transposed<Chips, K, KEYS>> for Register {
+    type Output = ValueRegister<Chips, K, KEYS>;
 
-    fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
+    fn forward(&self, device: &mut Device, value: &Transposed<Chips, K, KEYS>) -> Self::Output {
         Contramap::<
-            ValueRegister<Chips>,
-            Ordered<Packets<m![Channel % 8, Span % 64 / 16, Channel / 8], m![Span % 16]>, Main>,
+            ValueRegister<Chips, K, KEYS>,
+            Ordered<Packets<m![Channel % 8, K % { KEYS } / 16, Channel / 8], m![K % 16]>, Main>,
         >::new()
         .forward(device, value.view())
     }
 }
 
-struct Transpose;
-
-impl<Chips: M> Module<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
-    type Output = ();
-
-    /// `value` channel-major into the value channels of `transposed`.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (value, transposed): (&Key<Chips>, &mut Transposed<Chips>),
-    ) {
-        Contramap::<
-            DmTensor<_, _, _, _, m![Head, Span % 64]>,
-            Turn<m![1], m![Head], m![Span % 64], Sub>,
-        >::new()
-        .forward(
-            device,
-            (value.view(), {
-                let channels = transposed
-                    .view_mut()
-                    .tile::<m![Channel], { Head::SIZE }, m![Channel = 128 #{!} Channel, Span % 64]>(
-                        0,
-                    );
-                // SAFETY: the value channels are consecutive; only the axis is renamed.
-                unsafe {
-                    channels.reshape::<Chips, Cluster, Slices, m![Head #{!} Channel, Span % 64]>()
-                }
-            }),
-        );
-    }
-}
-
-struct Keep;
-
-impl<Chips: M, Spans: AxisName> Module<(&Key<Chips>, &Visible<Spans, Chips>, usize)> for Keep {
-    type Output = (Key<Chips>, Seen<Chips>);
-
-    /// `value` of span `span` with every absent key's values cleared, and the span's visibility.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (value, visible, span): (&Key<Chips>, &Visible<Spans, Chips>, usize),
-    ) -> Self::Output {
-        let seen: DmTensor<bf16, Chips, m![2], Copies, m![Span % 64]> = visible
-            .view()
-            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
-            .to_dm(&mut device.tdma);
-        // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
-        // are named.
-        let seen: Seen<Chips> = unsafe { seen.reshape() };
-        let keep: VrfTensor<f32, Chips, Cluster, Slices, m![Span % 64]> = Contramap::<
-            VrfTensor<_, _, _, _, _>,
-            Ordered<
-                Packets<
-                    m![Span % 64 / 8],
-                    m![Span % 8],
-                    m![Span % 8],
-                    m![Span % 64 / 16],
-                    m![Span % 16],
-                >,
-                Sub,
-            >,
-        >::new()
-        .forward(device, seen.view());
-        let kept: Key<Chips> =
-            ZipWith::<DmTensor<bf16, _, _, _, _>>::on(Sub, |x, keep| x.mul(keep))
-                .forward(device, (value.view(), &keep));
-        (kept, seen)
-    }
-}
-
 struct VisibleValues;
 
-impl<Chips: M> Module<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for VisibleValues {
+impl<Chips: M, K: AxisName, const KEYS: usize>
+    Module<(
+        (
+            &Key<Chips, Groups, Head, K, KEYS>,
+            &Seen<Chips, Groups, K, KEYS>,
+        ),
+        &mut Transposed<Chips, K, KEYS>,
+    )> for VisibleValues
+{
     type Output = ();
 
     /// Kept values channel-major into `transposed`, whose mass channels take the keys' visibility in
@@ -936,18 +741,25 @@ impl<Chips: M> Module<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for
     fn forward(
         &self,
         device: &mut Device,
-        ((kept, seen), transposed): ((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>),
+        ((kept, seen), transposed): (
+            (
+                &Key<Chips, Groups, Head, K, KEYS>,
+                &Seen<Chips, Groups, K, KEYS>,
+            ),
+            &mut Transposed<Chips, K, KEYS>,
+        ),
     ) {
-        Transpose.forward(device, (kept, &mut *transposed));
+        Transpose::<{ Head::SIZE }>.forward(device, (kept, &mut *transposed));
         let mass = transposed
             .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE);
+            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, K % { KEYS }]>(Head::SIZE);
         // SAFETY: each mass channel holds the same visibility; only the broadcast axis is renamed.
-        let mass =
-            unsafe { mass.reshape::<Chips, Cluster, Slices, m![[8] #{!} Channel, Span % 64]>() };
+        let mass = unsafe {
+            mass.reshape::<Chips, Cluster, Slices<Groups, K, KEYS>, m![[8] #{!} Channel, K % { KEYS }]>()
+        };
         Contramap::<
-            DmTensor<bf16, Chips, Cluster, Slices, m![[8], Span % 64]>,
-            Ordered<Packets<m![8, Span % 64 / 16], m![Span % 16]>, Sub>,
+            DmTensor<bf16, Chips, Cluster, Slices<Groups, K, KEYS>, m![[8], K % { KEYS }]>,
+            Ordered<Packets<m![8, K % { KEYS } / 16], m![K % 16]>, Sub>,
         >::new()
         .forward(device, (seen.view(), mass));
     }
@@ -955,7 +767,12 @@ impl<Chips: M> Module<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for
 
 struct Multiply;
 
-impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
+impl<Chips: M, K: AxisName, const KEYS: usize>
+    Module<(
+        Weights<Chips, Groups, Rows, 512, K, KEYS>,
+        ValueRegister<Chips, K, KEYS>,
+    )> for Multiply
+{
     type Output = Product<Chips>;
 
     /// Every row's weighted values and mass against the slice's keys, summed over the group's key
@@ -963,22 +780,24 @@ impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
     fn forward(
         &self,
         device: &mut Device,
-        (weights, value): (Weights<Chips>, ValueRegister<Chips>),
+        (weights, value): (
+            Weights<Chips, Groups, Rows, 512, K, KEYS>,
+            ValueRegister<Chips, K, KEYS>,
+        ),
     ) -> Self::Output {
-        let value = value;
         let weights = weights.values;
         // Each weight packet meets every channel group of the register, so the weights stream once.
-        type Fetch = m![Rows % 16 / 2, Rows % 512 / 16, Span % 64 / 16];
-        type Steps = m![{ Fetch }, Channel / 8];
+        type Fetch<K, const KEYS: usize> = m![Rows % 16 / 2, Rows % 512 / 16, K % { KEYS } / 16];
+        type Steps<K, const KEYS: usize> = m![{ Fetch<K, KEYS> }, Channel / 8];
         type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
         let mut product = Product::<Chips>::new();
         Fold::<
             { Monoid::Sum },
             DmTensor<f32, _, _, QuerySlices, m![1]>,
             Products<
-                Packets<Fetch, m![Rows % 2, Span % 16]>,
-                Packets<m![{ Fetch }, Rows % 2], m![Span % 16]>,
-                Packets<Steps, m![Rows % 2, Span % 16]>,
+                Packets<Fetch<K, KEYS>, m![Rows % 2, K % 16]>,
+                Packets<m![{ Fetch<K, KEYS> }, Rows % 2], m![K % 16]>,
+                Packets<Steps<K, KEYS>, m![Rows % 2, K % 16]>,
                 Packets<Sums, m![Rows % 2]>,
                 Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
             >,
@@ -991,66 +810,6 @@ impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
         product
     }
 }
-
-struct Absorb;
-
-impl<Chips: M>
-    Module<(
-        OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
-        Product<Chips>,
-    )> for Absorb
-{
-    type Output = (OnlineSoftmax<Chips>, AgreedTop<Chips>, Product<Chips>);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (softmax, product): (
-            OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
-            Product<Chips>,
-        ),
-    ) -> Self::Output {
-        let OnlineSoftmax {
-            max: (held, top),
-            sum,
-        } = softmax;
-        let raised = Maximum.forward(device, &top);
-        let factor = Decay.forward(device, (&held, &raised));
-        drop(held);
-        let next = Accumulate.forward(device, (&sum, &product, &factor));
-        drop((factor, product));
-        (
-            OnlineSoftmax {
-                max: top,
-                sum: next,
-            },
-            raised,
-            sum,
-        )
-    }
-}
-
-struct Accumulate;
-
-impl<Chips: M> Module<(&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>)> for Accumulate {
-    type Output = Product<Chips>;
-
-    /// `sum` rescaled by `decay` plus `product`.
-    fn forward(
-        &self,
-        device: &mut Device,
-        (sum, product, decay): (&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>),
-    ) -> Self::Output {
-        ZipWith::<Product<Chips>, Interleave<m![Rows % 16], m![Channel / 8]>>::on(
-            Main,
-            |pair, decay| pair.mul(decay, ()).zip_add(),
-        )
-        .forward(device, (sum.view(), product.view(), decay))
-    }
-}
-
-/// Span visibility in every slice that holds its keys.
-type Seen<Chips = Chip> = DmTensor<bf16, Chips, Cluster, Slices, m![Span % 64]>;
 
 impl<
     R: AxisName,

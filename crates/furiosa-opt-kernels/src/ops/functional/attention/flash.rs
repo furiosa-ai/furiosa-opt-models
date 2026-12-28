@@ -13,7 +13,6 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
-use crate::ops::functional::attention::Attention;
 use crate::ops::primitives::fold::dot::products::{
     Between, Narrowed, Products, Stay, Through, Turned,
 };
@@ -83,15 +82,6 @@ impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
     pub(crate) fn as_value(&self) -> &scalar::Value<Chips> {
         &self.count
     }
-}
-
-/// A span's first half, the keys a last span takes alone when its live keys fit them.
-#[derive(Clone, Debug)]
-struct HalfSpan;
-
-impl AxisName for HalfSpan {
-    const NAME: Ident = Ident::new("HalfSpan");
-    const SIZE: usize = Span::SIZE / 2;
 }
 
 /// A span step over `H`-wide heads: a span's keys against a cluster's query groups, each group's
@@ -244,132 +234,9 @@ pub type Tokens<Spans, Pairs, Chips = Chip> =
 /// keys, whose rows may hold any finite values.
 pub type Visible<Spans, Chips = Chip> = HbmTensor<bf16, Chips, m![Spans, Span]>;
 
-/// A key visibility and where its absent keys may lie, which decides how each span's values enter
-/// the sum.
-trait Visibility<Spans: AxisName, Chips: M = Chip>: Sized {
-    fn keys(&self) -> &Visible<Spans, Chips>;
-
-    /// softmax(scale * QKᵀ)V of every row of `query` over these visible keys of `key` and `value`,
-    /// the first `keys` keys live, into `output`; `SCALE` holds the bits of the FP32 scale.
-    fn sweep<R: AxisName, Pairs: AxisName, const SCALE: usize>(
-        &self,
-        device: &mut Device,
-        tokens: (
-            &Queries<R, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-        ),
-        keys: usize,
-        output: &mut Queries<R, Pairs, Chips>,
-    );
-
-    /// `value`, span `span`'s values, channel-major into the value and mass channels of
-    /// `transposed` for the span's trip.
-    fn stage(
-        &self,
-        device: &mut Device,
-        value: &Key<Chips>,
-        span: usize,
-        transposed: &mut ChannelMajor<Chips>,
-    );
-}
-
-/// Only the last attended span holds absent keys, so the spans before it enter whole.
-impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Visible<Spans, Chips> {
-    fn keys(&self) -> &Visible<Spans, Chips> {
-        self
-    }
-
-    /// The keys past the live ones are absent, so a last span whose live keys fit its first half
-    /// takes that half alone.
-    fn sweep<R: AxisName, Pairs: AxisName, const SCALE: usize>(
-        &self,
-        device: &mut Device,
-        (query, key, value): (
-            &Queries<R, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-        ),
-        keys: usize,
-        output: &mut Queries<R, Pairs, Chips>,
-    ) {
-        // Spelled out, so the device compiler bounds the span loop by the live keys' extent.
-        let live = (keys + Span::SIZE - 1) / Span::SIZE;
-        // Both sweeps write the same rows, so no tensor crosses the choice.
-        if 2 * (keys - (live - 1) * Span::SIZE) <= Span::SIZE {
-            Sweep::<_, _, _, _, SCALE, HalfSpan, 32, { HalfSpan::SIZE }> {
-                key,
-                value,
-                visible: self,
-                live,
-                last: PhantomData,
-            }
-            .forward(device, (query, output));
-        } else {
-            Sweep::<_, _, _, _, SCALE> {
-                key,
-                value,
-                visible: self,
-                live,
-                last: PhantomData,
-            }
-            .forward(device, (query, output));
-        }
-    }
-
-    fn stage(
-        &self,
-        device: &mut Device,
-        value: &Key<Chips>,
-        _: usize,
-        transposed: &mut ChannelMajor<Chips>,
-    ) {
-        Transpose::<{ Head::SIZE }>.forward(device, (value, transposed));
-    }
-}
-
 /// A key visibility whose absent keys may lie in any span, so every span's values and mass are
 /// cleared where its keys are absent.
 pub struct Scattered<'a, Spans: AxisName, Chips: M = Chip>(pub &'a Visible<Spans, Chips>);
-
-impl<Spans: AxisName, Chips: M> Visibility<Spans, Chips> for Scattered<'_, Spans, Chips> {
-    fn keys(&self) -> &Visible<Spans, Chips> {
-        self.0
-    }
-
-    /// Every span whole: an absent key may lie anywhere, so no count of live keys bounds a half.
-    fn sweep<R: AxisName, Pairs: AxisName, const SCALE: usize>(
-        &self,
-        device: &mut Device,
-        (query, key, value): (
-            &Queries<R, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-        ),
-        keys: usize,
-        output: &mut Queries<R, Pairs, Chips>,
-    ) {
-        Sweep::<_, _, _, _, SCALE> {
-            key,
-            value,
-            visible: self,
-            live: (keys + Span::SIZE - 1) / Span::SIZE,
-            last: PhantomData,
-        }
-        .forward(device, (query, output));
-    }
-
-    fn stage(
-        &self,
-        device: &mut Device,
-        value: &Key<Chips>,
-        span: usize,
-        transposed: &mut ChannelMajor<Chips>,
-    ) {
-        let (kept, seen) = Keep::<{ Span::SIZE }>.forward(device, (value, self.0, span));
-        VisibleValues::<{ Head::SIZE }>.forward(device, ((&kept, &seen), transposed));
-    }
-}
 
 /// What one pass over the spans attends: the query rows of a tile's head pairs that fill the
 /// eight query groups, each group over its own pair's keys.
@@ -574,305 +441,6 @@ impl<W: AxisName> AxisName for HeadPairs<W> {
     };
 }
 
-impl<
-    R: AxisName,
-    Spans: AxisName,
-    Pairs: AxisName,
-    V: Visibility<Spans, Chips>,
-    Chips: M,
-    const SCALE: usize,
-    L: AxisName,
-    const LAST: usize,
-    const WIDTH: usize,
-> crate::Module<(&Queries<R, Pairs, Chips>, &mut Queries<R, Pairs, Chips>)>
-    for Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>
-{
-    /// softmax(scale * QKᵀ)V of each `query` row over the visible keys of the first `live` spans
-    /// into `output`, 4,096 rows a tile, each tile arriving as the last one scores.
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, output): (&Queries<R, Pairs, Chips>, &mut Queries<R, Pairs, Chips>),
-    ) {
-        let (key, value, visible) = (self.key, self.value, self.visible);
-        let rows = R::SIZE;
-        // A quarter tile left over is the tail of four head pairs at once; any other remainder is a
-        // last tile that ends at the last row and repeats rows the tile before it attended.
-        let tail = const {
-            R::SIZE % Rows::SIZE == TailRows::SIZE && Pairs::SIZE >= <Tail as Unit<Pairs>>::PAIRS
-        };
-        let tiles = if tail {
-            rows / Rows::SIZE
-        } else {
-            rows.div_ceil(Rows::SIZE)
-        };
-        let pairs = const { Pairs::SIZE };
-        let first_row = |tile: usize| (tile * Rows::SIZE).min(rows - Rows::SIZE);
-        let mut transposed = ChannelMajor::<Chips>::new();
-        transposed
-            .view_mut()
-            .tile::<m![Channel], 16, m![Channel = 16 #{!} Channel, Span % 64]>(Head::SIZE)
-            .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
-        let in_dm = ToDm::<Whole>(PhantomData).forward(device, ((query, key, value), 0, 0));
-        let mut ready = {
-            let InDm {
-                rows,
-                keys,
-                first,
-                second,
-            } = in_dm;
-            let scored = {
-                let score = LoadScore.forward(device, keys);
-                Calculate.forward(device, (score, &rows))
-            };
-            {
-                let first = first;
-                visible.stage(device, &first, 0, &mut transposed);
-            }
-            Ready {
-                rows,
-                scored,
-                second,
-            }
-        };
-        // Every tile but the last: its last pair writes the next tile's first.
-        for tile in 0..tiles - 1 {
-            let (from, next) = (first_row(tile), first_row(tile + 1));
-            #[unroll]
-            for pair in 0..pairs {
-                let wraps = (pair + 1) / pairs;
-                ready = UnitSweep::<Whole, _>(PhantomData, self).forward(
-                    device,
-                    (
-                        (ready, &mut transposed),
-                        (pair, |device: &mut Device| {
-                            ToDm::<Whole>(PhantomData).forward(
-                                device,
-                                (
-                                    (query, key, value),
-                                    from + (next - from) * wraps,
-                                    (pair + 1) % pairs,
-                                ),
-                            )
-                        }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(device, attended, (&mut *output, from), pair)
-                        },
-                    ),
-                );
-            }
-        }
-        let from = first_row(tiles - 1);
-        #[unroll]
-        for pair in 0..pairs - 1 {
-            ready = UnitSweep::<Whole, _>(PhantomData, self).forward(
-                device,
-                (
-                    (ready, &mut transposed),
-                    (pair, |device: &mut Device| {
-                        ToDm::<Whole>(PhantomData)
-                            .forward(device, ((query, key, value), from, pair + 1))
-                    }),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        Whole::store(device, attended, (&mut *output, from), pair)
-                    },
-                ),
-            );
-        }
-        let last = pairs - 1;
-        let store_last = |device: &mut Device, attended: &Attended<Chips>| {
-            Whole::store(device, attended, (&mut *output, from), last)
-        };
-        if tail {
-            let at = rows - TailRows::SIZE;
-            ready = UnitSweep::<Whole, _>(PhantomData, self).forward(
-                device,
-                (
-                    (ready, &mut transposed),
-                    (last, |device: &mut Device| {
-                        ToDm::<Tail>(PhantomData).forward(device, ((query, key, value), at, 0))
-                    }),
-                    store_last,
-                ),
-            );
-            let units = const { Pairs::SIZE.div_ceil(<Tail as Unit<Pairs>>::PAIRS) };
-            #[unroll]
-            for unit in 0..units - 1 {
-                ready = UnitSweep::<Tail, _>(PhantomData, self).forward(
-                    device,
-                    (
-                        (ready, &mut transposed),
-                        (unit, |device: &mut Device| {
-                            ToDm::<Tail>(PhantomData)
-                                .forward(device, ((query, key, value), at, unit + 1))
-                        }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Tail::store(device, attended, (&mut *output, at), unit)
-                        },
-                    ),
-                );
-            }
-            // The call's last unit hands on nothing.
-            let unit = units - 1;
-            UnitSweep::<Tail, _>(PhantomData, self).forward(
-                device,
-                (
-                    (ready, &mut transposed),
-                    (unit, |_: &mut Device| ()),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        Tail::store(device, attended, (&mut *output, at), unit)
-                    },
-                ),
-            );
-        } else {
-            UnitSweep::<Whole, _>(PhantomData, self).forward(
-                device,
-                (
-                    (ready, &mut transposed),
-                    (last, |_: &mut Device| ()),
-                    store_last,
-                ),
-            );
-        }
-    }
-}
-
-/// What every unit of a call sweeps: its spans' keys, values and visibility, and the live spans;
-/// `SCALE` holds the FP32 scale's bits, and the last span attends its first `WIDTH` keys `L`.
-struct Sweep<
-    'a,
-    Spans: AxisName,
-    Pairs: AxisName,
-    V,
-    Chips: M,
-    const SCALE: usize,
-    L = Span,
-    const LAST: usize = 64,
-    const WIDTH: usize = 2048,
-> {
-    key: &'a Tokens<Spans, Pairs, Chips>,
-    value: &'a Tokens<Spans, Pairs, Chips>,
-    visible: &'a V,
-    live: usize,
-    last: PhantomData<L>,
-}
-
-struct UnitSweep<'a, U, S>(PhantomData<U>, &'a S);
-
-impl<
-    Spans: AxisName,
-    Pairs: AxisName,
-    V: Visibility<Spans, Chips>,
-    Chips: M,
-    const SCALE: usize,
-    L: AxisName,
-    const LAST: usize,
-    const WIDTH: usize,
-    U: Unit<Pairs>,
-    N: Following<Chips, Groups, Head, Channel>,
-    F: FnOnce(&mut Device) -> N,
-    S: FnOnce(&mut Device, &Attended<Chips>),
-> Module<((Ready<Chips>, &mut ChannelMajor<Chips>), (usize, F), S)>
-    for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>>
-{
-    type Output = N::Ready;
-
-    /// Unit `unit` of kind `U` from `ready`: its last span runs while `following` writes the next
-    /// unit, if any, and Main scores its first span; `store` takes the rows.
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((ready, transposed), (unit, following), store): (
-            (Ready<Chips>, &mut ChannelMajor<Chips>),
-            (usize, F),
-            S,
-        ),
-    ) -> Self::Output {
-        let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
-        let scale = const { f32::from_bits(SCALE as u32) };
-        let Ready {
-            rows,
-            scored,
-            second: (later, values),
-        } = ready;
-        let score = LoadScore.forward(device, later);
-        let (softmax, previous) = OnlineSoftmax::start(device);
-        let mut trip = Trip {
-            score,
-            scored,
-            previous,
-            values,
-            softmax,
-        };
-        // The trips after the loop read the carried tensors where an even count of trips leaves
-        // them; after an odd count the loop's end copies them back.
-        for step in 0..live - 3 {
-            let span = (step + 2).min(Spans::SIZE - 1);
-            let in_dm = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, span),
-            );
-            let staged = (visible, step + 1, &mut *transposed);
-            trip = self.1.forward(&mut *device, (trip, (&rows, staged), in_dm));
-        }
-        // The last span's first `WIDTH` keys, which hold its live ones.
-        let in_dm = (
-            U::tokens::<_, _, L, LAST, WIDTH>(device, key, unit, live - 1),
-            U::tokens::<_, _, L, LAST, WIDTH>(device, value, unit, live - 1),
-        );
-        let Trip {
-            score,
-            scored,
-            previous,
-            values,
-            softmax,
-        } = self.1.forward(
-            &mut *device,
-            (trip, (&rows, (visible, live - 2, &mut *transposed)), in_dm),
-        );
-        let following = following(device);
-        let next = Calculate.forward(device, (score, &rows));
-        drop(rows);
-        let (weights, softmax) = Weigh.forward(device, (softmax, (scored, previous), scale));
-        let vreg = Register.forward(device, &*transposed);
-        let mut product = Product::new();
-        Multiply.forward(&mut *device, (weights, vreg, &mut product));
-        let cleared = {
-            let values = Values(values);
-            let (kept, seen) = Keep::<WIDTH>.forward(device, (&values.0, visible.keys(), live - 1));
-            let mut transposed = ChannelMajor::<Chips, Groups, Channel, L, LAST>::new();
-            VisibleValues::<{ Head::SIZE }>.forward(device, ((&kept, &seen), &mut transposed));
-            transposed
-        };
-        let (softmax, previous, retired) = Absorb.forward(device, (softmax, product));
-        Last::<Head, { Head::SIZE }>(PhantomData).forward(
-            device,
-            (
-                (softmax, (next, previous), scale),
-                (
-                    move |device: &mut Device, _: &ChannelMajor<Chips>| {
-                        let cleared = cleared;
-                        Register.forward(device, &cleared)
-                    },
-                    retired,
-                ),
-                (
-                    following,
-                    |device: &mut Device,
-                     first: &Key<Chips>,
-                     transposed: &mut ChannelMajor<Chips>| {
-                        visible.stage(device, first, 0, transposed)
-                    },
-                    transposed,
-                ),
-                store,
-            ),
-        )
-    }
-}
-
 /// A unit's last span weighed into its sum and its rows, heads `H` of `HEAD` channels, stored,
 /// while Main scores the first span of the unit it hands on: the whole sweep of a one-span unit.
 struct Last<H, const HEAD: usize>(PhantomData<H>);
@@ -1067,47 +635,6 @@ struct InDm<
     second: Second,
 }
 
-struct ToDm<U>(PhantomData<U>);
-
-impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
-    Module<(
-        (
-            &Queries<Q, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-        ),
-        usize,
-        usize,
-    )> for ToDm<U>
-{
-    type Output = InDm<Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key, value), from, unit): (
-            (
-                &Queries<Q, Pairs, Chips>,
-                &Tokens<Spans, Pairs, Chips>,
-                &Tokens<Spans, Pairs, Chips>,
-            ),
-            usize,
-            usize,
-        ),
-    ) -> InDm<Chips> {
-        let second = 1.min(Spans::SIZE - 1);
-        InDm {
-            rows: U::queries(device, query, from, unit),
-            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
-            first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
-            second: (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, second),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, second),
-            ),
-        }
-    }
-}
-
 /// A unit ready for its first trip, all in data memory so it may cross a loop: its queries, its
 /// first span's scores and `Second`, its second span's keys and values; its first values staged.
 struct Ready<
@@ -1122,88 +649,6 @@ struct Ready<
     rows: Query<Chips, G, R, H, GROUP, SLICE>,
     scored: Scores<Chips, G, R, GROUP>,
     second: Second,
-}
-
-/// What trip c hands the next: span c's scores, the running maximum and sum before span c, and
-/// span c + 1's keys `K` in the register file and its values, `KEYS` a key slice.
-struct Trip<Chips: M, K: AxisName = Span, const KEYS: usize = 64> {
-    score: Score<Chips, Groups, Head, K, KEYS>,
-    scored: Scores<Chips>,
-    previous: AgreedTop<Chips>,
-    values: Key<Chips, Groups, Head, K, KEYS>,
-    softmax: OnlineSoftmax<Peak<Chips>, Product<Chips>>,
-}
-
-/// Trip `c`: span c + 1's scores and span c's values weighed into the sum, while `in_dm` holds
-/// span c + 2's keys and values and `staged` the buffers span c + 1 transposes into.
-impl<
-    Spans: AxisName,
-    Pairs: AxisName,
-    V: Visibility<Spans, Chips>,
-    Chips: M,
-    const SCALE: usize,
-    L: AxisName,
-    const LAST: usize,
-    const WIDTH: usize,
-    K: AxisName,
-    const KEYS: usize,
->
-    Module<(
-        Trip<Chips>,
-        (&Query<Chips>, (&V, usize, &mut ChannelMajor<Chips>)),
-        (
-            Key<Chips, Groups, Head, K, KEYS>,
-            Key<Chips, Groups, Head, K, KEYS>,
-        ),
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>
-{
-    type Output = Trip<Chips, K, KEYS>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (trip, (rows, staged), (next_keys, next_values)): (
-            Trip<Chips>,
-            (&Query<Chips>, (&V, usize, &mut ChannelMajor<Chips>)),
-            (
-                Key<Chips, Groups, Head, K, KEYS>,
-                Key<Chips, Groups, Head, K, KEYS>,
-            ),
-        ),
-    ) -> Self::Output {
-        let Trip {
-            score,
-            scored,
-            previous,
-            values,
-            softmax,
-        } = trip;
-        let (visible, span, transposed) = staged;
-        let next = Calculate.forward(device, (score, rows));
-        let (weights, softmax) = Weigh.forward(
-            device,
-            (
-                softmax,
-                (scored, previous),
-                const { f32::from_bits(SCALE as u32) },
-            ),
-        );
-        let vreg = Register.forward(device, &*transposed);
-        let mut product = Product::new();
-        Multiply.forward(&mut *device, (weights, vreg, &mut product));
-        {
-            let values = values;
-            visible.stage(device, &values, span, transposed);
-        }
-        let (softmax, previous, _sum) = Absorb.forward(device, (softmax, product));
-        Trip {
-            score: LoadScore.forward(device, next_keys),
-            scored: next,
-            previous,
-            values: next_values,
-            softmax,
-        }
-    }
 }
 
 struct Score<
@@ -1525,10 +970,6 @@ impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: u
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
     }
 }
-
-struct Values<Chips: M, K: AxisName = Span, const KEYS: usize = 64>(
-    Key<Chips, Groups, Head, K, KEYS>,
-);
 
 struct Register;
 
@@ -1902,46 +1343,6 @@ impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: 
 type Seen<Chips = Chip, G = Groups, K = Span, const KEYS: usize = 64> =
     DmTensor<bf16, Chips, Cluster, Slices<G, K, KEYS>, m![K % { KEYS }]>;
 
-impl<
-    R: AxisName,
-    Spans: AxisName,
-    Pairs: AxisName,
-    Heads: AxisName,
-    Chips: M,
-    V: Visibility<Spans, Chips>,
-    const BITS: usize,
->
-    crate::Module<(
-        &Queries<R, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        &Tokens<Spans, Pairs, Chips>,
-        (&V, &KeyCount<Spans, Chips>),
-    )> for Attention<PhantomData<Heads>, scalar::F32<BITS>>
-{
-    type Output = Queries<R, Pairs, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (visible, keys)): (
-            &Queries<R, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            &Tokens<Spans, Pairs, Chips>,
-            (&V, &KeyCount<Spans, Chips>),
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Heads::SIZE == 2 * Pairs::SIZE,
-                "a chip attends its heads in pairs"
-            )
-        };
-        let mut output = HbmTensor::new();
-        visible.sweep::<R, Pairs, BITS>(device, (query, key, value), keys.extent(), &mut output);
-        output
-    }
-}
-
 /// The attention of [`super::single`]'s tiles, whose keys fit one span: each trip is a unit of one
 /// span, which the last-span step attends from the softmax's start.
 // The compiler opens a profile region wherever consecutive commands change source file, so the
@@ -2284,24 +1685,14 @@ mod tests {
         visible: &Visible<Spans>,
         keys: &KeyCount<Spans>,
         output: &mut Queries<Rows, Pairs>,
-        single_pass: &Value,
     ) {
-        // Through the catalog leaf, as a model calls it.
-        let attention = Attention::<_, _> {
-            heads: PhantomData::<Heads<Pairs>>,
-            scale: F32::<INVERSE_ROOT>,
-        };
-        let result = if single_pass.extent::<m![2]>() != 0 {
-            Attention::<
-                PhantomData<Heads<Pairs>>,
-                F32<INVERSE_ROOT>,
-                { Strategy::Items },
-                { Flash::SinglePass },
-            >::default()
-            .forward(device, (query, key, value, (visible, keys)))
-        } else {
-            attention.forward(device, (query, key, value, (visible, keys)))
-        };
+        let result = Attention::<
+            PhantomData<Heads<Pairs>>,
+            F32<INVERSE_ROOT>,
+            { Strategy::Items },
+            { Flash::SinglePass },
+        >::default()
+        .forward(device, (query, key, value, (visible, keys)));
         result
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
@@ -2644,7 +2035,6 @@ mod tests {
     async fn run<Spans: AxisName, Pairs: AxisName>(
         (q, k, v): (&[bf16], &[bf16], &[bf16]),
         live: usize,
-        single_pass: bool,
     ) -> Vec<bf16> {
         let heads = Pairs::SIZE * Duo::SIZE;
         let keys = Spans::SIZE * Span::SIZE;
@@ -2673,10 +2063,6 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let variant = count(usize::from(single_pass))
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
         let count = KeyCount::upload(&mut device, live).await.unwrap();
         let mut output: Queries<Rows, Pairs> =
             HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::zero()
@@ -2693,7 +2079,6 @@ mod tests {
                 &visible,
                 &count,
                 &mut output,
-                &variant,
             ),
         )
         .await
@@ -2731,51 +2116,49 @@ mod tests {
                 bf16::from_f32(x.to_f32() * if absent { 4.0 } else { 1.0 })
             })
             .collect();
-        for single_pass in [false, true] {
-            let got = run::<Spans, Pairs>((&q, &k, &v), live, single_pass).await;
-            let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
-            let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
-            for row in (0..Rows::SIZE).step_by(stride) {
-                for head in 0..heads {
-                    let at = |t: &[bf16], r: usize, d: usize| {
-                        t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
-                    };
-                    // The kernel rounds each score to BF16 before scaling it.
-                    let scores: Vec<f64> = (0..live)
-                        .map(|key| {
-                            let dot: f64 = (0..Head::SIZE)
-                                .map(|d| at(&q, row, d) * at(&k, key, d))
-                                .sum();
-                            scale * bf16::from_f32(dot as f32).to_f32() as f64
-                        })
-                        .collect();
-                    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
-                    let mass: f64 = weights.iter().sum();
-                    for d in 0..Head::SIZE {
-                        let want = weights
-                            .iter()
-                            .enumerate()
-                            .map(|(key, w)| w * at(&v, key, d))
-                            .sum::<f64>()
-                            / mass;
-                        let found = at(&got, row, d);
-                        assert!(
-                            found.is_finite(),
-                            "row {row} head {head} channel {d}: {found}"
-                        );
-                        error += (found - want).powi(2);
-                        norm += want.powi(2);
-                        worst = worst.max((found - want).abs());
-                    }
+        let got = run::<Spans, Pairs>((&q, &k, &v), live).await;
+        let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
+        let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
+        for row in (0..Rows::SIZE).step_by(stride) {
+            for head in 0..heads {
+                let at = |t: &[bf16], r: usize, d: usize| {
+                    t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
+                };
+                // The kernel rounds each score to BF16 before scaling it.
+                let scores: Vec<f64> = (0..live)
+                    .map(|key| {
+                        let dot: f64 = (0..Head::SIZE)
+                            .map(|d| at(&q, row, d) * at(&k, key, d))
+                            .sum();
+                        scale * bf16::from_f32(dot as f32).to_f32() as f64
+                    })
+                    .collect();
+                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                let mass: f64 = weights.iter().sum();
+                for d in 0..Head::SIZE {
+                    let want = weights
+                        .iter()
+                        .enumerate()
+                        .map(|(key, w)| w * at(&v, key, d))
+                        .sum::<f64>()
+                        / mass;
+                    let found = at(&got, row, d);
+                    assert!(
+                        found.is_finite(),
+                        "row {row} head {head} channel {d}: {found}"
+                    );
+                    error += (found - want).powi(2);
+                    norm += want.powi(2);
+                    worst = worst.max((found - want).abs());
                 }
             }
-            let relative = (error / norm).sqrt();
-            eprintln!(
-                "flash attention {heads} heads x {live} keys: relative L2 {relative:.3e}, worst {worst:.3e}"
-            );
-            assert!(relative < 1e-2, "relative L2 {relative}");
         }
+        let relative = (error / norm).sqrt();
+        eprintln!(
+            "flash attention {heads} heads x {live} keys: relative L2 {relative:.3e}, worst {worst:.3e}"
+        );
+        assert!(relative < 1e-2, "relative L2 {relative}");
     }
 
     #[test]

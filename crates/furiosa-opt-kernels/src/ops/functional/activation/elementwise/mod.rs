@@ -8,7 +8,7 @@ use crate::ops::primitives::{Contramap, ZipWith};
 pub(crate) use crate::tensor::mapping::Flat;
 pub use accumulate::AccumulateTile;
 pub use add::{Add, Zero};
-pub use arithmetic::{Divide, ScaleAdd};
+pub use arithmetic::ScaleAdd;
 pub use cast::Convert;
 use furiosa_opt_std::prelude::*;
 pub use multiply::Multiply;
