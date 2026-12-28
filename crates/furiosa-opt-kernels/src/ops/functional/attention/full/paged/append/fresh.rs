@@ -3,7 +3,8 @@ use crate::Module;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::Packets;
 use crate::ops::primitives::Routed;
-use crate::ops::primitives::method::Sub;
+use crate::ops::primitives::Turn;
+use crate::ops::primitives::method::{Main, Sub};
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
 
@@ -78,7 +79,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             Cluster<KvHeads>,
             Switched<KvHeads, Head>,
             m![Cache % 8, Head % 32],
-        > = SwitchKeys::switched(&mut context.main, keys).commit();
+        > = SwitchPanel::<KvHeads, Head, _>::new().forward(&mut *context, (keys, SWITCH_PANEL));
         Module::forward(&RegisterKeys::<Groups>(PhantomData), context, keys.view())
     }
 }
@@ -105,38 +106,29 @@ impl<KvHeads: AxisName, Head: AxisName, E: M, O: M>
             DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, O>,
         ),
     ) {
-        Self::switched::<KvHeads, Head, E>(&mut context.main, keys).commit_view(output);
+        SwitchPanel::<KvHeads, Head, m![1]>::new().forward(context, (keys, SWITCH_PANEL, output));
     }
 }
 
-impl SwitchKeys {
-    /// One panel's staged keys switched into the slices their fills read, ready to commit.
-    fn switched<'a, KvHeads: AxisName, Head: AxisName, E: M>(
-        main: &'a mut TuContext<{ Tu::Main }>,
-        keys: DmTensorView<'a, bf16, Chip, Cluster<KvHeads>, KeyStage<KvHeads>, E>,
-    ) -> CommitTrimTensor<
-        'a,
-        { Tu::Main },
-        bf16,
-        Chip,
-        Cluster<KvHeads>,
-        Switched<KvHeads, Head>,
-        m![Cache % 2, Head % 32 / 16, Cache / 2 % 4],
-        m![Head % 16],
-    > {
-        main.begin(keys)
-            .fetch::<m![Cache % 2, Head / 16], m![Head % 16]>()
-            .switch::<Switched<KvHeads, Head>, m![Cache % 2, Head % 32 / 16, Cache / 2 % 4]>(
-                SwitchConfig::InterTranspose {
-                    slice1: 4,
-                    slice0: 1,
-                    time0: 2,
-                },
-            )
-            .collect::<m![Cache % 2, Head % 32 / 16, Cache / 2 % 4], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-    }
-}
+/// One panel's staged keys switched into the slices their fills read.
+type SwitchPanel<KvHeads, Head, Elem> = Contramap<
+    DmTensor<bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, Elem>,
+    Routed<
+        Packets<
+            m![Cache % 2, Head % 32 / 16, Cache / 2 % 4],
+            m![Head % 16],
+            m![Head % 16],
+            m![Cache % 2, Head / 16],
+            m![Head % 16],
+        >,
+    >,
+>;
+
+const SWITCH_PANEL: SwitchConfig = SwitchConfig::InterTranspose {
+    slice1: 4,
+    slice0: 1,
+    time0: 2,
+};
 
 /// Fills the register file with one panel's switched keys.
 pub(crate) struct RegisterKeys<Groups>(pub(crate) PhantomData<Groups>);
@@ -359,32 +351,15 @@ impl<KvHeads: AxisName, Head: AxisName, E: M, O: M>
             DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, O>,
         ),
     ) {
-        Self::transposed(&mut context.main, values).commit_view(output);
+        TransposeTile::<KvHeads, Head, m![1]>::new().forward(context, (values, output));
     }
 }
 
-impl TransposeValues {
-    /// Each slice's 16 x 16 value tile transposed, ready to commit.
-    fn transposed<'a, KvHeads: AxisName, Head: AxisName, E: M>(
-        main: &'a mut TuContext<{ Tu::Main }>,
-        values: DmTensorView<'a, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>,
-    ) -> CommitTrimTensor<
-        'a,
-        { Tu::Main },
-        bf16,
-        Chip,
-        Cluster<KvHeads>,
-        ValueSlice<KvHeads, Head>,
-        m![Cache % 16 / 4, Head % 16],
-        m![Cache % 4],
-    > {
-        main.begin(values)
-            .fetch::<m![Cache % 16], m![Head % 16]>()
-            .collect::<m![Cache % 16], m![Head % 16]>()
-            .transpose::<m![Cache % 16 / 4, Head % 16], m![Cache % 4 # 16]>()
-            .commit_trim::<m![Cache % 4]>()
-    }
-}
+/// Each slice's 16 x 16 value tile transposed.
+type TransposeTile<KvHeads, Head, Elem> = Contramap<
+    DmTensor<bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, Elem>,
+    Turn<m![1], m![Head % 16], m![Cache % 16], Main>,
+>;
 
 /// Fills the register file with one panel's transposed values.
 pub(crate) struct RegisterValues<Groups>(pub(crate) PhantomData<Groups>);
@@ -447,7 +422,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             Cluster<KvHeads>,
             ValueSlice<KvHeads, Head>,
             m![Head % 16, Cache % 16],
-        > = TransposeValues::transposed(&mut context.main, values).commit();
+        > = TransposeTile::<KvHeads, Head, _>::new().forward(&mut *context, values);
         Module::forward(
             &RegisterValues::<Groups>(PhantomData),
             context,

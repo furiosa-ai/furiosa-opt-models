@@ -5,8 +5,8 @@ use crate::ops::primitives::Fold;
 use crate::ops::primitives::Monoid;
 use crate::ops::primitives::Packets;
 use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Through};
-use crate::ops::primitives::method::{Direct, Sub};
-use crate::ops::primitives::{Contramap, Routed};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Routed, Turn};
 use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
 
@@ -65,14 +65,11 @@ pub(super) fn order<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
         .to_dm_view(&mut device.tdma, remapped.view_mut());
     let mut ordered: DmTensor<bf16, Chip, m![2], KeySlice<KvHeads, Head>, m![Rows, Head % 4]> =
         DmTensor::new();
-    device
-        .main
-        .begin(remapped.view())
-        .fetch::<m![{ RowFrame<Rows> } / 16, Head % 4], m![{ RowFrame<Rows> } % 16]>()
-        .collect::<m![{ RowFrame<Rows> } / 16, Head % 4], m![{ RowFrame<Rows> } % 16]>()
-        .transpose::<m![Rows], m![Head % 4 # 16]>()
-        .commit_trim::<m![Head % 4]>()
-        .commit_view(ordered.view_mut());
+    Contramap::<
+        DmTensor<_, _, _, _, m![Rows, Head % 4]>,
+        Turn<m![1], RowFrame<Rows>, m![Head % 4], Main>,
+    >::new()
+    .forward(device, (remapped.view(), ordered.view_mut()));
     ordered
 }
 
