@@ -135,6 +135,21 @@ def validate_request(
         admit(input_ids, manager.model_config.vocab_size)
 
 
+def validate_sampling_mask_batch(_result: object, request: GenerateReqInput) -> None:
+    """Check per-request mask flags after native batch normalization and before indexing."""
+    masks = request.return_sampling_mask
+    if not isinstance(masks, list):
+        return
+    expected = 1 if request.is_single else request.batch_size * request.parallel_sample_num
+    if len(masks) != expected:
+        raise ValueError(
+            f"return_sampling_mask has {len(masks)} flags for expanded batch size {expected}."
+        )
+    if request.is_single:
+        # Single-request tokenization expects a scalar; SGLang leaves a one-item list unchanged.
+        request.return_sampling_mask = masks[0]
+
+
 def render(
     chat_template: str,
     *,

@@ -37,7 +37,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - LoRA and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
 - Non-default speculative accept thresholds, rejection sampling, block verification, token maps, speculative attention modes, draft attention/DSA/MoE backend overrides, draft load formats other than `auto` or `safetensors`, draft quantization, draft sliding windows or attention sinks, and draft W4A4 settings. The engine owns draft and verification attention; a draft-only KV dtype remains configurable as described below.
-- Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`) with a model whose calls return no scores (FP8 and NVFP4 checkpoints) or with speculative decoding.
+- Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`) with speculative decoding.
 - Explicit native quantization methods the plugin does not implement, online quantization, a draft model's quantization other than its checkpoint's own (`--speculative-draft-model-quantization`), and external quantization parameter files.
 - A checkpoint whose quantization SGLang reads from `text_config`, `compression_config` or a file beside config.json, which the engine does not read: the engine would load it as BF16.
 - Hierarchical cache storage backends, HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker.
@@ -115,6 +115,7 @@ A step whose requests are all plain greedy selects its tokens on the device inst
 The plugin answers a request that asks for any of these with HTTP 400 and the reason, before the scheduler runs it:
 
 - Beam search.
-- On a model whose calls return no scores (FP8 and NVFP4 checkpoints) or a server that decodes speculatively: sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), watermarks, logprobs, sampling masks and a request's own logit processor.
+- A `return_sampling_mask` list whose length is not the batch's.
+- On a server that decodes speculatively: sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), watermarks, logprobs, sampling masks and a request's own logit processor.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.

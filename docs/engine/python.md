@@ -58,12 +58,12 @@ A call attends the cache as it was before the call, so a request must not count 
 
 ```python
 request = engine.decoder.Request([[0]], 0, prompt)
-scores = decoder.forward(weights, cache, [request], scores=True)
+scores = decoder.logits(weights, cache, [request])
 print(scores.to_host().numpy().argmax(-1))
 ```
 
-With `scores=True` the call returns each kept row's scores of the whole vocabulary, FP32 `[rows, decoder.vocabulary]`, instead of its greedy token, whose ID it prints here.
-The BF16 causal models return them; `decoder.vocabulary` is `None` for every other decoder, whose call raises `NotImplementedError`.
+`logits` runs the request as `forward` does and returns each kept row's scores of the whole vocabulary, FP32 `[rows, decoder.vocabulary]`, instead of its greedy token, whose ID it prints here.
+Every causal model returns them, quantized ones included; `decoder.vocabulary` is `None` for a base model or a sequence classifier, whose `logits` raises `NotImplementedError`.
 A row takes `4 * decoder.vocabulary` bytes of device memory, 608 KB for Qwen3, and a compiled vocabulary wider than the checkpoint's holds the lowest finite value in the columns past it.
 
 ## Plan framework batches

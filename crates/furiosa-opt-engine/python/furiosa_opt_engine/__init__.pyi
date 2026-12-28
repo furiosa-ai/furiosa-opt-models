@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, encoder, minimax_h3
+from . import decoder, encoder, generation, minimax_h3
 
 __all__ = [
     "Checkpoint",
@@ -25,6 +25,7 @@ __all__ = [
     "Placement",
     "Transfer",
     "Weights",
+    "generation",
     "decoder",
     "encoder",
     "minimax_h3",
@@ -114,9 +115,9 @@ class Decoder:
     @property
     def vocabulary(self) -> builtins.int | None:
         r"""
-        Columns of the vocabulary scores `forward` returns with `scores`, or `None` for a model
-        that returns none. The compiled vocabulary may be wider than the checkpoint's; the columns
-        past it hold the lowest finite value.
+        Columns of the vocabulary scores `logits` returns, or `None` for a model without them.
+        The compiled vocabulary may be wider than the checkpoint's; the columns past it hold the
+        lowest finite value.
         """
     @property
     def adapters(self) -> decoder.AdapterSpec | None:
@@ -166,8 +167,6 @@ class Decoder:
         cache: decoder.Cache,
         requests: typing.Sequence[decoder.Request],
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
-        *,
-        scores: builtins.bool = False,
     ) -> HbmTensor:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
@@ -175,14 +174,30 @@ class Decoder:
         `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
         remaining columns are unspecified. They are returned once the device accepted the call;
         reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
-        list of at most `AdapterSpec.SLOTS`. With `scores`, a row is instead its FP32 scores
-        `[rows, vocabulary]`, whose maximum is the token `Output.TOKENS` names; they hold
-        `4 * vocabulary` bytes of device memory a row.
+        list of at most `AdapterSpec.SLOTS`.
 
         Raises:
             ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
                 loaded for another model, or a cache, tensor or adapter lies on another device.
             NotImplementedError: A request asks for what the model does not serve.
+            RuntimeError: The device refuses the call.
+        """
+    def logits(
+        self,
+        weights: Weights,
+        cache: decoder.Cache,
+        requests: typing.Sequence[decoder.Request],
+        adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
+    ) -> HbmTensor:
+        r"""
+        The FP32 vocabulary scores `[rows, vocabulary]` of the rows `requests` keep, in the order of
+        `forward`, returned once the launch completed. A row's maximum is the token `forward`
+        returns for it. The scores hold `4 * vocabulary` bytes of device memory a row, in rows
+        padded to a multiple of eight. A sequence classifier's label scores come from `forward`.
+
+        Raises:
+            ValueError: A request or adapter is invalid, or lies on another device or model.
+            NotImplementedError: The model has no causal vocabulary head.
             RuntimeError: The device refuses the call.
         """
 
@@ -491,7 +506,7 @@ class HostTensor:
         """
     def numpy(self) -> numpy.typing.NDArray[numpy.generic]:
         r"""
-        Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
+        Return a host snapshot; NumPy widens stored BF16 values to their exact F32 representation.
         """
     def to_hbm(self, device: Device) -> HbmTensor:
         r"""

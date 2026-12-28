@@ -41,7 +41,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The rows `model` keeps of `requests` on `cache` with `weights` and `adapters`, called without
 /// the GIL and returned once the device accepted it: `[rows]` for one-element rows, else
-/// `[rows, width]`; with `scores`, the rows' vocabulary scores.
+/// `[rows, width]`.
 pub(super) fn forward(
     py: Python<'_>,
     model: &decoder::Decoder,
@@ -49,7 +49,6 @@ pub(super) fn forward(
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
-    scores: bool,
 ) -> Result<HbmTensor, Error> {
     let context = &weights.context;
     if !Arc::ptr_eq(&cache.context, context) {
@@ -69,16 +68,49 @@ pub(super) fn forward(
     let rows = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        let (weights, cache) = (&weights.inner, &cache.inner);
-        runtime.block_on(match scores {
-            true => model.score(device, weights, cache, &requests, &adapters),
-            false => model.forward(device, weights, cache, &requests, &adapters),
-        })
+        runtime.block_on(model.forward(device, &weights.inner, &cache.inner, &requests, &adapters))
     })?;
     Ok(HbmTensor {
         buffer: rows.buffer,
         shape: rows.shape,
         dtype: rows.dtype,
+        context: context.clone(),
+    })
+}
+
+/// The vocabulary scores `model` keeps for `requests`, returned once the device accepts its calls.
+pub(super) fn logits(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &Weights,
+    cache: &Cache,
+    requests: Vec<PyRef<'_, Request>>,
+    adapters: Vec<Option<PyRef<'_, Adapter>>>,
+) -> Result<HbmTensor, Error> {
+    let context = &weights.context;
+    if !Arc::ptr_eq(&cache.context, context) {
+        return Err(PyValueError::new_err("the cache lies on another device").into());
+    }
+    let requests = (requests.iter())
+        .map(|request| request.on(context))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let adapters = (adapters.iter())
+        .map(|adapter| {
+            adapter
+                .as_ref()
+                .map(|adapter| adapter.on(context))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let logits = py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(model.logits(device, &weights.inner, &cache.inner, &requests, &adapters))
+    })?;
+    Ok(HbmTensor {
+        buffer: logits.buffer,
+        shape: logits.shape,
+        dtype: logits.dtype,
         context: context.clone(),
     })
 }

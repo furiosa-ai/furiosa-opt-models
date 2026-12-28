@@ -430,6 +430,24 @@ mod tests {
         Ok(())
     }
 
+    /// `Keep::None` drops result rows but retains the request's appended cache work.
+    #[test]
+    fn keeps_none_retains_appended_rows() -> io::Result<()> {
+        let device = device()?;
+        let limits = limits(16);
+        let cache = Cache::new(&device, &limits.cache, 8)?;
+        let mut request = request(&device, &[2], 0, 2)?;
+        request.keep = Keep::None;
+
+        let batch = plan(&[request], &limits, &cache)?;
+        assert!(batch.kept().is_empty());
+        assert_eq!(batch.tokens.len(), 1);
+        assert_eq!(batch.tokens[0].1, 0..2);
+        let (rows, _) = batch.row_segments(0);
+        assert_eq!(rows.len(), 2);
+        Ok(())
+    }
+
     /// One-row requests take the call's first rows and the others follow, each in request order.
     #[test]
     fn lays_out_one_row_requests_first() {

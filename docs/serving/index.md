@@ -14,16 +14,16 @@ Diffusion serving uses separate framework APIs; see [Diffusion serving](diffusio
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> (BF16 checkpoints) | <span class="support support-yes">Supported</span> (BF16 checkpoints) | [Sample and report logprobs](#sample-and-report-logprobs) |
+| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Sample and report logprobs](#sample-and-report-logprobs) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
 | Classification and rewards from a score head | <span class="support support-yes">Supported</span> (Qwen3 sequence score-head checkpoint only) | <span class="support support-yes">Supported</span> (raw scores from `/encode` for this checkpoint) | [Qwen3 sequence score head](../models/qwen3-reranker.md) |
 | Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Structured outputs | <span class="support support-yes">Supported</span> (BF16 checkpoints) | <span class="support support-yes">Supported</span> (BF16 checkpoints) | [Sample and report logprobs](#sample-and-report-logprobs) |
-| Tool calling and reasoning outputs | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | `tool_choice` `required` or a named function needs a BF16 checkpoint. [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
+| Structured outputs | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Sample and report logprobs](#sample-and-report-logprobs) |
+| Tool calling and reasoning outputs | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Custom logits processors | <span class="support support-yes">Supported</span> (BF16 checkpoints) | <span class="support support-yes">Supported</span> (BF16 checkpoints) | [Sample and report logprobs](#sample-and-report-logprobs) |
-| Watermarking | <span class="support support-yes">Supported</span> (BF16 checkpoints) | <span class="support support-yes">Supported</span> (BF16 checkpoints) | [Sample and report logprobs](#sample-and-report-logprobs) |
+| Custom logits processors | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Sample and report logprobs](#sample-and-report-logprobs) |
+| Watermarking | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Sample and report logprobs](#sample-and-report-logprobs) |
 | Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports ngram, suffix and draft-model decoding. SGLang supports `NGRAM` and `STANDALONE` draft-model decoding, with no built-in `SUFFIX`. [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting) | <span class="support support-yes">Supported</span> (parallel drafting only) | <span class="support support-yes">Supported</span> (parallel drafting only) | SGLang drafts parallel masks through `STANDALONE`; EAGLE, MTP, Medusa and MLP are not supported yet. [Parallel drafting](#speculate-with-a-draft-model) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
@@ -86,8 +86,8 @@ The response holds each input's vector in `data[i].embedding`.
 ## Sample and report logprobs
 
 Sampling, penalties, logit bias, logprobs of generated and prompt tokens, structured outputs, custom logits processors and watermarking run in the framework's own sampler, with the request fields and server options each framework documents.
-They need a BF16 checkpoint: the calls of an FP8 or NVFP4 model return no scores, so the plugins refuse these requests.
-SGLang also refuses them on a server that decodes speculatively, and beam search on any.
+Every served causal model takes them, FP8 and NVFP4 checkpoints included.
+SGLang refuses them on a server that decodes speculatively, and beam search on any.
 
 The sampler runs on the host.
 When any request of a step needs it, the step copies the whole vocabulary's scores of each request and samples them on the CPU, so it takes longer the more requests it holds.
@@ -115,7 +115,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tool-call-parser q
 ```
 
 Send `tools` with `/v1/chat/completions`; the parser returns the call the model writes, and the thinking is in `message.reasoning_content`.
-A `tool_choice` of `required` or a named function constrains the answer with a grammar, and `--enable-strict-thinking` constrains the thinking, so both need [a model that returns scores](#sample-and-report-logprobs).
+A `tool_choice` of `required` or a named function constrains the answer with a grammar, and `--enable-strict-thinking` constrains the thinking, so both [run the framework's sampler](#sample-and-report-logprobs).
 The parser names depend on the checkpoint's chat template.
 
 ## Speculate with ngram or suffix decoding
@@ -435,7 +435,6 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit changes on a quantized model**: with them structured outputs (and so a `required` or named tool choice), custom logits processors and watermarking. Reading scores takes a launch of the model without its head, which the engine compiles for the BF16 models alone.
 - **Other score heads**: only a Qwen3 sequence-classification head is served; [Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head) explains why `classifier_from_token` and the original Qwen3 reranker are not.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.

@@ -45,7 +45,7 @@ def upload(
 
 
 def forward(
-    runner: Runner, decoder: Decoder, call: Call[str], feed: Feed, *, scores: bool = False
+    runner: Runner, decoder: Decoder, call: Call[str], feed: Feed, *, logits: bool = False
 ) -> engine.HbmTensor:
     """`decoder`'s output of `call`'s rows, appended to the runner's cache with one engine request
     per run of a sequence's rows and one more for a run's device token, each with its sequence's
@@ -83,5 +83,6 @@ def forward(
             cached = request.cached + len(head)
             requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
     adapters = runner.adapters.slots if runner.adapters is not None else None
-    return decoder.model.forward(weights, cache, requests, adapters, scores=scores)
+    execute = decoder.model.logits if logits else decoder.model.forward
+    return execute(weights, cache, requests, adapters)
     # --8<-- [end:execute]

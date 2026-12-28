@@ -130,7 +130,7 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
-# The models whose calls return vocabulary scores, and the options that need them.
+# Servers with and without vocabulary scores, and the options that need them.
 BF16 = ("Qwen/Qwen3-1.7B", [])
 FP8 = ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", ["--disable-radix-cache"])
 SPECULATIVE = (
@@ -148,33 +148,32 @@ def resolve(served: tuple[str, list[str]], flags: list[str]) -> None:
     ).resolve_once()
 
 
+@pytest.mark.parametrize("served", [BF16, FP8], ids=["bf16", "fp8"])
 @pytest.mark.parametrize("flags", [[], ["--enable-watermark"], STRICT])
-def test_reads_scores(flags: list[str]) -> None:
-    """A BF16 model's steps read vocabulary scores, for requests and for the options that need
+def test_reads_scores(served: tuple[str, list[str]], flags: list[str]) -> None:
+    """A causal model's steps read vocabulary scores, for requests and for the options that need
     them."""
-    resolve(BF16, flags)
+    resolve(served, flags)
     assert os.environ[SCORES] == "1"
 
 
-@pytest.mark.parametrize("served", [FP8, SPECULATIVE], ids=["fp8", "speculative"])
 @pytest.mark.parametrize(
     ("flags", "option"),
     [(["--enable-watermark"], "enable_watermark"), (STRICT, "enable_strict_thinking")],
     ids=["watermark", "strict-thinking"],
 )
 def test_refuses_options_without_scores(
-    served: tuple[str, list[str]],
     flags: list[str],
     option: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A quantized model or a speculative server reads no scores: its requests stay greedy, and an
-    option that changes the scores stops startup."""
+    """A speculative server reads no scores: its requests stay greedy, and an option that changes
+    the scores stops startup."""
     monkeypatch.setenv(SCORES, "1")
-    resolve(served, [])
+    resolve(SPECULATIVE, [])
     assert os.environ[SCORES] == "0"
     with pytest.raises(Refused) as error:
-        resolve(served, flags)
+        resolve(SPECULATIVE, flags)
     assert error.value.option == option
 
 
@@ -441,6 +440,21 @@ def test_accepts_embedding_offload_options_without_the_offload() -> None:
 
 def test_uses_host_device_name() -> None:
     assert Platform().get_device() == "cpu"
+
+
+@pytest.mark.feature("Watermarking")
+def test_accepts_watermarking() -> None:
+    """The platform admits SGLang's host-side TextSeal selector."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--enable-watermark",
+            "--watermark-config",
+            '{"key":"1"}',
+        ]
+    )
+    arguments.resolve_once()
 
 
 def test_reports_host_memory_and_process_backend() -> None:

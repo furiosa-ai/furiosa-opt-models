@@ -150,7 +150,7 @@ def scored(
         and batch.forward_mode.is_extend()
         and scores.every(batch.extend_logprob_start_lens, lengths)
     )
-    calls = sequence.forward(runner, batch, inputs, every=every, feed=feed, scores=True)
+    calls = sequence.forward(runner, batch, inputs, every=every, feed=feed, logits=True)
     rows = scores.Rows(calls, lengths, runner.model_config.vocab_size)
     output = runner.processor.process(rows, forward)
     result = GenerationBatchResult(logits_output=output, can_run_cuda_graph=False)

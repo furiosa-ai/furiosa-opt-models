@@ -211,9 +211,9 @@ impl Decoder {
         Ok(self.inner.num_labels(&weights.inner)?)
     }
 
-    /// Columns of the vocabulary scores `forward` returns with `scores`, or `None` for a model
-    /// that returns none. The compiled vocabulary may be wider than the checkpoint's; the columns
-    /// past it hold the lowest finite value.
+    /// Columns of the vocabulary scores `logits` returns, or `None` for a model without them.
+    /// The compiled vocabulary may be wider than the checkpoint's; the columns past it hold the
+    /// lowest finite value.
     #[getter]
     fn vocabulary(&self) -> Option<usize> {
         self.inner.vocabulary()
@@ -251,20 +251,14 @@ impl Decoder {
     /// `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
     /// remaining columns are unspecified. They are returned once the device accepted the call;
     /// reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
-    /// list of at most `AdapterSpec.SLOTS`. With `scores`, a row is instead its FP32 scores
-    /// `[rows, vocabulary]`, whose maximum is the token `Output.TOKENS` names; they hold
-    /// `4 * vocabulary` bytes of device memory a row.
+    /// list of at most `AdapterSpec.SLOTS`.
     ///
     /// Raises:
     ///     ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
     ///         loaded for another model, or a cache, tensor or adapter lies on another device.
     ///     NotImplementedError: A request asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each part of a call has its own Python argument."
-    )]
-    #[pyo3(signature = (weights, cache, requests, adapters=None, *, scores=false))]
+    #[pyo3(signature = (weights, cache, requests, adapters=None))]
     fn forward(
         &self,
         py: Python<'_>,
@@ -276,7 +270,6 @@ impl Decoder {
             imports = ("collections.abc",)
         ))]
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
-        scores: bool,
     ) -> Result<HbmTensor, Error> {
         decoder::forward(
             py,
@@ -285,7 +278,38 @@ impl Decoder {
             cache,
             requests,
             adapters.unwrap_or_default(),
-            scores,
+        )
+    }
+
+    /// The FP32 vocabulary scores `[rows, vocabulary]` of the rows `requests` keep, in the order of
+    /// `forward`, returned once the launch completed. A row's maximum is the token `forward`
+    /// returns for it. The scores hold `4 * vocabulary` bytes of device memory a row, in rows
+    /// padded to a multiple of eight. A sequence classifier's label scores come from `forward`.
+    ///
+    /// Raises:
+    ///     ValueError: A request or adapter is invalid, or lies on another device or model.
+    ///     NotImplementedError: The model has no causal vocabulary head.
+    ///     RuntimeError: The device refuses the call.
+    #[pyo3(signature = (weights, cache, requests, adapters=None))]
+    fn logits(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        cache: &Cache,
+        requests: Vec<PyRef<'_, Request>>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[decoder.Adapter | None] | None",
+            imports = ("collections.abc",)
+        ))]
+        adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
+    ) -> Result<HbmTensor, Error> {
+        decoder::logits(
+            py,
+            &self.inner,
+            weights,
+            cache,
+            requests,
+            adapters.unwrap_or_default(),
         )
     }
 }

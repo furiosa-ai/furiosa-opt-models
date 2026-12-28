@@ -14,7 +14,7 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import SCORES, Refused
-from furiosa_opt_sglang.request import validate_request
+from furiosa_opt_sglang.request import validate_request, validate_sampling_mask_batch
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
 
@@ -333,3 +333,61 @@ def test_refuses_embedding_overrides(
         option,
         "takes token IDs, without embedding overrides",
     )
+
+
+@pytest.mark.feature("Text generation")
+def test_admits_mixed_native_controls_per_request(
+    manager: TokenizerManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A normalized input batch may give each row different native sampling controls."""
+    monkeypatch.setenv(SCORES, "1")
+    batch = GenerateReqInput(
+        input_ids=[[1, 2], [3, 4]],
+        sampling_params=[
+            {"frequency_penalty": 0.25, "min_new_tokens": 1},
+            {"repetition_penalty": 1.2, "logit_bias": {"5": 3.0}},
+        ],
+        return_sampling_mask=[False, True],
+    )
+    batch.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, batch)
+    validate_request(manager, batch[0], [1, 2])
+    validate_request(manager, batch[1], [3, 4])
+
+
+@pytest.mark.parametrize("flags", [[], [True], [True, False, True]], ids=["empty", "short", "long"])
+@pytest.mark.feature("Text generation")
+def test_refuses_mismatched_sampling_mask_batch(
+    flags: list[bool],
+) -> None:
+    """Malformed per-row mask flags fail before SGLang indexes a batch item."""
+    request = GenerateReqInput(
+        input_ids=[[1, 2], [3, 4]], sampling_params=GREEDY, return_sampling_mask=flags
+    )
+    request.normalize_batch_and_arguments()
+    with pytest.raises(ValueError, match=r"return_sampling_mask.*batch size 2"):
+        validate_sampling_mask_batch(None, request)
+
+
+@pytest.mark.feature("Text generation")
+def test_normalizes_single_row_sampling_mask_list() -> None:
+    """A one-item list is reduced to the scalar expected by single-request tokenization."""
+    request = GenerateReqInput(
+        input_ids=[1, 2], sampling_params=GREEDY, return_sampling_mask=[True]
+    )
+    request.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, request)
+    assert request.return_sampling_mask is True
+
+
+@pytest.mark.feature("Text generation")
+def test_expands_parallel_sampling_mask_flags() -> None:
+    """A scalar support flag expands with the requests created for parallel sampling."""
+    request = GenerateReqInput(
+        input_ids=[1, 2],
+        sampling_params=GREEDY | {"n": 2},
+        return_sampling_mask=True,
+    )
+    request.normalize_batch_and_arguments()
+    validate_sampling_mask_batch(None, request)
+    assert request.return_sampling_mask == [True, True]

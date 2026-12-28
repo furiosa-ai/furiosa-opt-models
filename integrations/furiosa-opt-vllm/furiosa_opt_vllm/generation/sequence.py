@@ -194,7 +194,7 @@ def forward(
                 if scoring or (final and greedy is None):
                     # vLLM's sampler and logprobs read every token's score on the host. The
                     # compiled vocabulary pads the checkpoint's.
-                    scores = paged.forward(runner, model, call, feed, scores=True)
+                    scores = paged.forward(runner, model, call, feed, logits=True)
                     vocabulary = torch.as_tensor(scores.to_host().numpy())[:, : model.vocabulary]
                     read = Scored(vocabulary)
                 else:

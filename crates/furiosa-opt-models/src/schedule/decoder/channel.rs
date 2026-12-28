@@ -3,11 +3,15 @@
 
 use super::{Decoder, Tokenwise};
 use crate::Begin;
-use crate::models::decoder::attention::{Geometry, Head, KvHeads, llama::fp8, qwen3::QueryHeads};
+use crate::models::decoder::attention::{
+    Geometry, Head, KvHeads,
+    llama::fp8,
+    qwen3::{self, QueryHeads},
+};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, Positioned, Projection};
-use crate::modules::language::{Backbone, Call};
+use crate::modules::language::{Backbone, Call, ReadoutInto};
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
@@ -23,6 +27,7 @@ use crate::ops::swiglu::spans::fp8::channel as mlp;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::live::{Fill, Spill};
+use crate::tensor::memory::Hbm;
 use crate::{Module, Sequential, Then};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
@@ -435,14 +440,16 @@ impl<'l, 'c, 'a, 'p, 's> Module<(Output<'p>, &'s Rows), Launched<'c, 'a>, &'s At
 
 /// A launch's rows through the catalog tree's leaves in the family's order: embedded, the first
 /// layer's stores over every tile, then each layer attended and, tile by tile, its work up to the
-/// next layer's store or the head, from whose rows the selected rows' tokens are read. Generic in
-/// its env, so only the launches that run it compile it.
-impl<'m, 'i, 'a, 's, 'b, Env>
+/// next layer's store or the head, from whose rows the selected rows' outputs are read. Generic in
+/// its env and output so only the launches and readout paths that use it compile it.
+impl<'m, 'i, 'a, 's, 'b, Env, O: DeviceSend>
     Module<
         &'i mut launch::Input<'a, S>,
         Env,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>, O>,
     > for Decoder<&'m launch::Model<S, TokenScaled>>
+where
+    qwen3::LmHead<S, Hbm>: ReadoutInto<Width, <S as Geometry>::Vocabulary, Capacity, O, ()>,
 {
     type Output = ();
 
@@ -450,7 +457,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
         &self,
         device: &mut Device,
         _: Env,
-        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>, O>,
         input: &'i mut launch::Input<'a, S>,
     ) {
         const LAYERS: usize = <S as Geometry>::LAYERS;
@@ -465,7 +472,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
             },
             live,
         };
-        let (((embedded, (blocks, _)), ()), tokens) = state;
+        let (((embedded, (blocks, _)), ()), output) = state;
         let range = blocks.tokens.len() / LAYERS;
         let Then(Backbone { embedding, body }, norm) = &causal.model.body;
         let launch = embedding::Launch {
@@ -578,7 +585,7 @@ impl<'m, 'i, 'a, 's, 'b, Env>
                 |device, head| {
                     causal
                         .lm_head
-                        .read_gathered(device, head, call.context.1, tokens)
+                        .read_into(device, head, call.context.1, output, ())
                 },
             ),
         );
@@ -586,12 +593,14 @@ impl<'m, 'i, 'a, 's, 'b, Env>
 }
 
 /// Native channel-scaled FP8 Llama 3.1's launch runs its catalog model by the decoder family's loops.
-impl<'i, 'a, 's, 'b, Env>
+impl<'i, 'a, 's, 'b, Env, O: DeviceSend>
     Module<
         &'i mut launch::Input<'a, S>,
         Env,
-        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>, O>,
     > for fp8::ForCausalLM
+where
+    qwen3::LmHead<S, Hbm>: ReadoutInto<Width, <S as Geometry>::Vocabulary, Capacity, O, ()>,
 {
     type Output = ();
 
@@ -599,7 +608,7 @@ impl<'i, 'a, 's, 'b, Env>
         &self,
         device: &mut Device,
         env: Env,
-        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
+        state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>, O>,
         input: &'i mut launch::Input<'a, S>,
     ) {
         Decoder(&self.model).forward(device, env, state, input)

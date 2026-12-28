@@ -2,9 +2,10 @@
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
+use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*, qwen3};
 use crate::models::decoder::launch;
 use crate::modules::language::Backbone;
+use crate::modules::language::ReadoutInto;
 use crate::modules::residual::Residual;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
@@ -16,7 +17,7 @@ use crate::ops::normalization::{
 use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::parallel::Chip;
+use crate::tensor::{memory::Hbm, parallel::Chip};
 use crate::{Module, Op, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 
@@ -25,36 +26,40 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, M: Mode, Env>
+impl<'i, 'a, 's, 'b, M: Mode, Env, O: DeviceSend>
     Module<
         &'i mut launch::Input<'a, Size>,
         Env,
-        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
     > for ForCausalLM<M>
+where
+    for<'n> qwen3::LmHead<Size, Hbm>: ReadoutInto<Hidden, Vocabulary, Capacity, O, &'n Norm>,
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
         _: Env,
-        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
         input: &'i mut launch::Input<'a, Size>,
     ) {
         if const { M::INVARIANT } {
-            self.run::<true>(device, state, input);
+            self.run::<O, true>(device, state, input);
         } else {
-            self.run::<false>(device, state, input);
+            self.run::<O, false>(device, state, input);
         }
     }
 }
 
 impl<M: Mode> ForCausalLM<M> {
-    fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
+    fn run<'i, 'a, 's, 'b, O: DeviceSend, const INVARIANT: bool>(
         &self,
         device: &mut Device,
-        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>, O>,
         input: &'i mut launch::Input<'a, Size>,
-    ) {
+    ) where
+        for<'n> qwen3::LmHead<Size, Hbm>: ReadoutInto<Hidden, Vocabulary, Capacity, O, &'n Norm>,
+    {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);
         let (context, selected) = Op::forward(
@@ -62,7 +67,7 @@ impl<M: Mode> ForCausalLM<M> {
             &mut *device,
             (live, &mut input.cache),
         );
-        let (((hidden, (blocks, _)), ()), tokens) = state;
+        let (((hidden, (blocks, _)), ()), output) = state;
         let range = blocks.tokens.len() / DEPTH;
         let Then(Backbone { embedding, body }, norm) = &causal.model.body;
         Op::forward(
@@ -243,7 +248,7 @@ impl<M: Mode> ForCausalLM<M> {
         }
         causal
             .lm_head
-            .read_normalized(device, hidden, selected, tokens, &norm.0);
+            .read_into(device, hidden, selected, output, &norm.0);
     }
 }
 

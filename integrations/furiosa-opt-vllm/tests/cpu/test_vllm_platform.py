@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final, Literal, TypedDict, get_args
@@ -821,17 +820,15 @@ def test_keeps_quantization(named: QuantizationMethods | None, tmp_path: Path) -
 def test_samples_with_scores(
     quantization: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A BF16 model's calls return vocabulary scores, so its requests may sample; the same
-    checkpoint quantized at load returns none, so they are refused."""
-    monkeypatch.setenv(SCORES, "0" if quantization is None else "1")
+    """A causal model's calls return vocabulary scores, quantized at load or not, so its requests
+    may sample."""
+    monkeypatch.setenv(SCORES, "0")
     model = "Qwen/Qwen3-1.7B"
     AutoConfig.from_pretrained(model, revision=INVENTORY.revisions[model]).save_pretrained(tmp_path)
     _ = EngineArgs(
         model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, quantization=quantization
     ).create_engine_config()
-    admitted = nullcontext() if quantization is None else pytest.raises(RefusedRequest)
-    with admitted:
-        FuriosaPlatform.validate_request(tokens_input([1, 2]), SamplingParams(temperature=1.0))
+    FuriosaPlatform.validate_request(tokens_input([1, 2]), SamplingParams(temperature=1.0))
 
 
 @pytest.mark.usefixtures("platform_env")

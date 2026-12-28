@@ -45,7 +45,7 @@ acceptance and commit remain framework-owned.
 | Prompt logprobs or pooling | `Keep.ALL`: every appended row |
 
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `Decoder.forward` and keeps them on the device for the next step.
-Every other step calls `Decoder.forward(..., scores=True)` and hands the kept rows' vocabulary scores to the framework's own sampler on the host, so it waits for the device.
+Every other step calls `Decoder.logits` and hands the kept rows' vocabulary scores to the framework's own sampler on the host, so it waits for the device.
 The plugins refuse such requests for a model whose `Decoder.vocabulary` is `None`.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) and [`device_argmax` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py).
 
