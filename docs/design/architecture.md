@@ -38,7 +38,7 @@ Each term varies independently of the others.
 | Term | Meaning | Examples | Owner |
 | --- | --- | --- | --- |
 | `model_kind` | Execution contract, one per public struct | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
-| `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `mistral`, `gemma4`, `wan` | `furiosa-opt-kernels` |
+| `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `mistral`, `gemma4`, `flux` | `furiosa-opt-kernels` |
 | `architecture` | Upstream concrete class (`architectures` / `_class_name`) | `Qwen3ForCausalLM`, `ExaoneMoEForCausalLM`, `MiniMaxH3Pipeline` | `furiosa-opt-models` registry |
 | `task` | Serving or benchmark workload | `text`, `embedding`, `reranking`, `audio`, `video` | Frontends, docs, CI |
 

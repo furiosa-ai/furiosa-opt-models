@@ -50,7 +50,6 @@ pub mod bamba;
 pub mod catalog;
 pub(crate) mod channel_fp8;
 pub mod deepseek_v2;
-pub mod exaone_moe;
 pub mod gemma4;
 pub(crate) mod launch;
 pub mod llama;
