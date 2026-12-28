@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from math import prod
 
 from ...machine import Chip
+from ...machine.chip import Drain
 from .. import work as wk
 from ..mapping import Scalar, to_factors
 from .broadcast import parse_broadcast
@@ -92,11 +93,25 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
         chip = Chip()
         fetch = fsrc.fs_output_shape if fsrc else None
         reads = fetch.mappings.get(VisaAxisLevel.IN_SLICE) if fetch else None
+        drain = Drain()
+        if ca.output_shape and va and va.is_inter_slice():
+            mapping = ca.output_shape.mappings
+            partition = mapping.get(VisaAxisLevel.PARTITIONING)
+            order = mapping.get(VisaAxisLevel.IN_SLICE)
+            spatial = to_factors(partition, partition.axis_sizes()) if partition else None
+            temporal = to_factors(order, order.axis_sizes()) if order else None
+            if spatial and temporal:
+                ring = prod(f.extent for f in spatial[1:])
+                if ring in (2, 4, 8, 16, 32, 64):
+                    columns = temporal[-1].extent if len(temporal) > 1 else 1
+                    groups = temporal[-2].extent if len(temporal) > 1 else 1
+                    drain = Drain(ring, columns, groups, ta is not None, va.vau is not None)
         dpe = wk.Dpe(
             origin,
             elems_of(c_sh),
             c_dt,
             unit,
+            drain=drain,
             active_slices=act_sl if 0 < act_sl < chip.slices else None,
             axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
             inter_slice=bool(va and va.is_inter_slice()),

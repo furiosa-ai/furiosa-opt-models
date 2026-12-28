@@ -14,6 +14,7 @@ __all__ = [
     "ComputeUnit",
     "Dma",
     "Dpe",
+    "Drain",
     "Engine",
     "Hbm",
     "MemoryContention",
@@ -92,6 +93,15 @@ class ComputeUnit(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class Drain:
+    ring: int = 1
+    columns: int = 2
+    interleave: int = 1
+    transposed: bool = False
+    scaled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Dpe:
     """Dot-product engine physical rates and systolic array tile minimums."""
 
@@ -101,14 +111,15 @@ class Dpe:
     peak_fp8: float = 256e12
     peak_bf16: float = 128e12
     launch: Overhead = field(default_factory=lambda: Overhead(Duration(0.25), Duration(0.05)))
-    # Completion minus array cycles includes issue; the CP is free before drain.
-    broadcast_tail: Duration = Duration(0.560)
-    reduce_tail: Duration = Duration(0.800)
-    narrow_tail: Duration = Duration(0.848)
-    fp8_reduce_tail: Duration = Duration(1.184)
+    half_clock: int = 870
     mac_rows: int = 8
     fp8_cols: int = 64
     bf16_cols: int = 32
+
+    def tail(self, drain: Drain) -> int:
+        reduce = {1: 0, 2: 42, 4: 79, 8: 151, 16: 295, 32: 505, 64: 1073}[drain.ring]
+        release = 2 * (drain.columns - 1) * drain.interleave
+        return 171 + reduce + release + 6 * drain.transposed + 40 * drain.scaled + self.half_clock
 
     @property
     def array_rows(self) -> int:

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..ir import work
 from ..ir.mapping import DpePrecision, Scalar
-from ..machine import Interval, Machine, MemoryContention, Overhead, Rate
+from ..machine import Duration, Interval, Machine, MemoryContention, Overhead, Rate
 from . import hbm
 
 __all__ = ["Pricing", "duration"]
@@ -35,12 +35,7 @@ class Pricing:
             cols = dpe.fp8_cols if is_fp8 else dpe.bf16_cols
             peak = slices * dpe.mac_rows * cols * chip.tcp_clock
             rate = Rate(peak, chip.clock_tolerance, peak)
-            if item.dtype is Scalar.F8E4M3 and item.inter_slice:
-                tail = dpe.fp8_reduce_tail
-            elif item.dtype is Scalar.BF16 and item.inter_slice:
-                tail = dpe.reduce_tail if item.output is Scalar.F32 else dpe.narrow_tail
-            elif item.dtype is Scalar.BF16 and item.fetch_packets and not item.occupies_ve:
-                tail = dpe.broadcast_tail
+            tail = Duration(dpe.tail(item.drain) * 1e6 / chip.core_clock)
         completion = Overhead(tail, dpe.launch.tolerance).interval
         rows = dpe.mac_rows * (dpe.fp8_cols // dpe.bf16_cols if is_fp8 else 1)
         padding = self.pad(item.rows, rows) if item.rows else 1.0

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal
 
 from ...machine import Chip
+from ...machine.chip import Drain
 from ..mapping import DpePrecision, Scalar
 from .enums import (
     Allocation,
@@ -53,6 +54,7 @@ class Dpe:
     output: Scalar | None = None
     fetch_bytes: int = 0
     commit_bytes: int = 0
+    drain: Drain = Drain()
 
     def mapped(self, chip: Chip, rows: int) -> Dpe:
         return replace(self.issued(chip, rows), rows=rows)
@@ -64,7 +66,15 @@ class Dpe:
             width = chip.cluster.switch.packet_bytes
             packets = (fetch.slice_bytes + width - 1) // width * fetch.slice0 * fetch.slice1
         reads = self.dtype.byte_size((self.macs + lanes - 1) // lanes)
-        return replace(self, fetch_packets=packets, read_bytes=reads)
+        drain = self.drain
+        if self.inter_slice and drain.ring == 1:
+            dpe = chip.cluster.pe.tu.dpe
+            wide = self.dtype.dpe_precision == DpePrecision.FP8
+            ring = dpe.fp8_cols if wide else dpe.bf16_cols
+            narrow = self.output is not Scalar.F32
+            columns = (dpe.mac_rows // (2 if wide else 1)) if narrow else 2
+            drain = Drain(ring, columns, max(1, lanes // columns), narrow, wide)
+        return replace(self, fetch_packets=packets, read_bytes=reads, drain=drain)
 
     @property
     def engine(self) -> Engine:

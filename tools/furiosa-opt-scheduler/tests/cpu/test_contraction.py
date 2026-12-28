@@ -8,6 +8,7 @@ from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.plan import Kind, Op, Partition, Tensor, Undecided
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Dpe, MemorySpace
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
+from furiosa_opt_scheduler.machine.chip import Drain
 from furiosa_opt_scheduler.search.space.choices import Choices
 from furiosa_opt_scheduler.search.space.legality import Limits
 
@@ -29,9 +30,17 @@ def test_array_utilization(dtype: Scalar, rows: int, cycles: float) -> None:
     chip = machine.chip
     item = Dpe("dot", chip.slices * 512_000, dtype, ComputeUnit.MAIN).mapped(chip, rows)
     cost = duration(item, MemoryContention.UNCONTENDED, machine)
-    body = cost.lower - chip.cluster.pe.tu.dpe.launch.interval.lower
-    assert isclose(body.microseconds, cycles / 1000)
+    dpe = chip.cluster.pe.tu.dpe
+    body = cost.lower.microseconds - dpe.tail(item.drain) * 1e6 / chip.core_clock + 0.05
+    assert isclose(body, cycles / 1000)
     assert item.rows == rows
+
+
+def test_array_drain() -> None:
+    dpe = Machine().chip.cluster.pe.tu.dpe
+    assert dpe.tail(Drain(32, 2, 17)) == 1580
+    assert dpe.tail(Drain(32, 8, 8, transposed=True)) == 1664
+    assert dpe.tail(Drain(64, 4, 32, transposed=True, scaled=True)) == 2352
 
 
 @pytest.mark.parametrize(
