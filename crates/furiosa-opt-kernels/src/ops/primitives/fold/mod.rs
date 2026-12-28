@@ -905,22 +905,6 @@ where
     }
 }
 
-fn turn_rows<
-    const T: Tu,
-    D: MaterializableScalar + VeScalar,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Row: M,
->(
-    stream: VectorFinalTensor<'_, T, D, Chip, Cluster, Slice, Row, m![1 # 8]>,
-) -> DmTensor<D, Chip, Cluster, Slice, Row> {
-    stream
-        .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
-        .commit_trim::<m![{ Row } % 2]>()
-        .commit()
-}
-
 /// The slices a reduction over `Width` in `Part` chunks reduces across.
 pub trait SliceReduce<Width: AxisName, Part: Count>: M {
     /// `Self` with the feature slices replaced by copies of their reduced value.
@@ -1044,4 +1028,20 @@ where
         rows.vector_widen_pad::<m![1 # 8]>()
     };
     rows.vector_clip(const { BY.seed() }, seed)
+}
+
+fn turn_rows<
+    const T: Tu,
+    D: MaterializableScalar + VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Row: M,
+>(
+    stream: VectorFinalTensor<'_, T, D, Chip, Cluster, Slice, Row, m![1 # 8]>,
+) -> DmTensor<D, Chip, Cluster, Slice, Row> {
+    stream
+        .transpose::<m![{ Row } / 2], m![{ Row } % 2 # 8]>()
+        .commit_trim::<m![{ Row } % 2]>()
+        .commit()
 }
