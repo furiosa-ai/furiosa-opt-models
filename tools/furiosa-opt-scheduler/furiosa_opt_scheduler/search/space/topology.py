@@ -25,6 +25,7 @@ class Region:
     limits: Limits
     identifiers: frozenset[str]
     scan: Scan | None
+    runtime: frozenset[str] = frozenset()
 
     @staticmethod
     def members(order: Order, axis: str, updates: dict[str, str]) -> set[str]:
@@ -44,13 +45,13 @@ class Region:
         outside = {n for o in source.ops if o.id not in names for n in (*o.inputs, *o.outputs)}
         used = {n for o in order for n in (*o.inputs, *o.outputs)}
         values = {t.id: t for t in source.tensors if t.id in used}
+        views = {v for o in source.ops for v in o.windows.values()}
         for n in used & outside:
-            if values[n].memory not in (None, Mem.HBM):
+            if n in views or values[n].memory not in (None, Mem.HBM):
                 return None
             values[n] = values[n].model_copy(update={"memory": Mem.HBM})
-        common = frozenset(graph.axes).intersection(
-            *(values[n].axes for o in order for n in o.outputs)
-        )
+        outputs = (values[n].axes for o in order for n in o.outputs)
+        common = frozenset(graph.axes).intersection(*outputs)
         carries: dict[str, dict[str, str]] = {}
         for axis, updates in graph.carries.items():
             members = cls.members(source.ops, axis, updates)
@@ -68,6 +69,7 @@ class Region:
             limits,
             frozenset(t.id for t in source.tensors) | frozenset(o.id for o in source.ops),
             graph.scan,
+            frozenset(graph.runtime),
         )
 
     @staticmethod
@@ -155,7 +157,7 @@ class Region:
         shared = {n for n, count in uses.items() if count > 1}
         if shared and not self.carries:
             yield from collectives(distribute(self.stage(loop, shared)))
-        for plan in forms(distribute(pad_shard(self.stage(loop, set()), loop))):
+        for plan in forms(distribute(pad_shard(self.stage(loop, set()), loop, self.runtime))):
             yield from collectives(plan)
 
     def stage(self, loop: Loop[Undecided], shared: set[str]) -> Plan[Undecided]:
@@ -236,9 +238,7 @@ class Region:
                             fills[src] = local(src, Mem.TRF)
                             body.append(move(src, fills[src], "body"))
                         args[i] = fills[src]
-            carry = {
-                aliases.get(s, s): aliases.get(v, v) for s, v in state.items() if s in op.inputs
-            }
+            carry = {s: v for s, v in state.items() if s in op.inputs}
             windows = op.windows.copy()
             if op.kind == Kind.GATHER and values[args[0]].memory == Mem.HBM:
                 windows = {args[0]: aliases.get(op.outputs[0], op.outputs[0])}
@@ -247,7 +247,7 @@ class Region:
                     update={
                         "loop": loop.id,
                         "inputs": tuple(args),
-                        "carry": carry,
+                        "carry": {aliases.get(s, s): aliases.get(v, v) for s, v in carry.items()},
                         "windows": windows,
                         "outputs": tuple(aliases.get(n, n) for n in op.outputs),
                     }

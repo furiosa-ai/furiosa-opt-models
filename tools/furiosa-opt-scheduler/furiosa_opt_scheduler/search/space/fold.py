@@ -54,9 +54,11 @@ def forms(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
     yield plan
 
 
-def pad_shard(plan: Plan[Undecided], loop: Loop[Undecided]) -> Plan[Undecided]:
+def pad_shard(
+    plan: Plan[Undecided], loop: Loop[Undecided], runtime: frozenset[str]
+) -> Plan[Undecided]:
     axis = loop.shard
-    if not axis or axis not in loop.tile:
+    if not axis or axis not in loop.tile or axis in runtime:
         return plan
     width = plan.chips * Machine(plan.chips).chip.clusters
     tensors = tuple(

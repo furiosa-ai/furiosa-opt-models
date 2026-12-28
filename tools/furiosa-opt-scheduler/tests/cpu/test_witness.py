@@ -9,7 +9,7 @@ from furiosa_opt_scheduler.ir.plan import Method, Partition, PlanError, Tensor, 
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.search.certificate import Certificate
-from furiosa_opt_scheduler.search.curve import Point
+from furiosa_opt_scheduler.search.curve import Curve, Point
 from furiosa_opt_scheduler.search.partitions import Partitions
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.geometry import Geometry
@@ -108,6 +108,48 @@ def test_window_budget() -> None:
     inverted = result.proof.model_copy(update={"lower_us": result.proof.upper_us + 1})
     with pytest.raises(PlanError, match="inverted"):
         result.model_copy(update={"proof": inverted}).verify(graph)
+
+
+def test_window_consumer() -> None:
+    tensors = [
+        dict(id="x", axes=["N"], dtype="bf16"),
+        dict(id="v", axes=["M"], dtype="bf16"),
+        dict(id="y", axes=["M"], dtype="bf16", memory="Dm"),
+    ]
+    ops = [
+        dict(
+            id="read",
+            kind="Contramap",
+            mapping="Window",
+            windows=dict(x="v"),
+            inputs=["x"],
+            outputs=["v"],
+            dtype="bf16",
+        ),
+        dict(id="f", kind="Map", inputs=["v"], outputs=["y"], dtype="bf16"),
+    ]
+    graph = Graph.model_validate_json(
+        json.dumps(dict(chips=1, axes=dict(M=512, N=1048576), tensors=tensors, ops=ops))
+    )
+    result = witness(graph)
+    assert next(t.memory for t in result.plan.tensors if t.id == "v") == MemorySpace.DM
+    assert Search(graph, {}, Limits(Machine(chips=1)), {}).winner(
+        round(result.proof.upper_us * 1e6) + 1
+    )
+
+
+def test_padded_extent() -> None:
+    tensors = [dict(id=n, axes=["M"], dtype="bf16", memory="Dm") for n in "xy"]
+    op = dict(id="f", kind="Map", inputs=["x"], outputs=["y"], dtype="bf16", linear=16)
+    graph = Graph.model_validate_json(
+        json.dumps(dict(chips=2, axes=dict(M=[4095, 4096]), tensors=tensors, ops=[op]))
+    )
+    curve = solve(graph)
+    assert isinstance(curve, Curve)
+    assert [p.count for p in curve.points] == [4095, 4096]
+    for p in curve.points:
+        assert all(t.axes["M"] == p.count for t in p.plan.tensors)
+        Point.model_validate_json(p.model_dump_json()).verify(graph)
 
 
 def test_generated_carry() -> None:

@@ -144,6 +144,11 @@ class Search:
             for plan in (
                 p
                 for stage in region.stages(loop)
+                if all(
+                    t.axes[a] == self.point[a]
+                    for t in stage.tensors
+                    for a in t.axes.keys() & self.point.keys()
+                )
                 for p in Projection(stage, self.limits, region.common, self.split).layouts()
             ):
                 key = plan.model_dump_json()
