@@ -2,12 +2,36 @@ from __future__ import annotations
 
 from math import prod
 
-from ..ir.plan import Kind, Plan, Undecided
+from ..ir.plan import Kind, Op, Plan, Tensor, Undecided
 from ..ir.schema import StrictModel
 from ..ir.work import MemorySpace
 from ..machine import Machine
 
-__all__ = ["Floor"]
+__all__ = ["Floor", "access", "compulsory"]
+
+
+def access(op: Op[Undecided], name: str) -> str:
+    return op.windows.get(name, name)
+
+
+def compulsory(plan: Plan[Undecided]) -> dict[str, Tensor[Undecided]]:
+    tensors = {t.id: t for t in plan.tensors}
+    reads: dict[str, Tensor[Undecided]] = {}
+    for op in plan.ops:
+        names = (*op.inputs, *op.outputs)
+        if op.kind == Kind.VIEW or (
+            op.kind == Kind.TRANSFER and all(tensors[n].memory == MemorySpace.HBM for n in names)
+        ):
+            continue
+        for name in names:
+            if tensors[name].memory != MemorySpace.HBM:
+                continue
+            if op.kind == Kind.GATHER and name == op.inputs[0]:
+                continue
+            view = tensors[access(op, name)]
+            if name not in reads or reads[name].volume < view.volume:
+                reads[name] = view
+    return reads
 
 
 class Floor(StrictModel):
@@ -26,6 +50,8 @@ class Floor(StrictModel):
         tensors = {t.id: t for t in plan.tensors}
         array = vector = 0.0
         for op in plan.ops:
+            if op.windows:
+                continue
             shape = {a: n for name in op.inputs for a, n in tensors[name].axes.items()}
             count = prod(shape.values())
             match op.kind:
@@ -52,23 +78,7 @@ class Floor(StrictModel):
                 case Kind.VIEW | Kind.TRANSFER:
                     continue
         scale = repeat * 1e6 / (plan.chips * chip.slices * chip.tcp_clock)
-        compulsory = {
-            n
-            for o in plan.ops
-            if o.kind not in (Kind.VIEW, Kind.TRANSFER)
-            for n in (*o.inputs, *o.outputs)
-        }
-        gathered = {o.inputs[0] for o in plan.ops if o.kind == Kind.GATHER}
-        for o in plan.ops:
-            if o.kind == Kind.TRANSFER and any(
-                tensors[n].memory != MemorySpace.HBM for n in (*o.inputs, *o.outputs)
-            ):
-                compulsory.update((*o.inputs, *o.outputs))
-        volume = sum(
-            t.volume
-            for t in plan.tensors
-            if t.memory == MemorySpace.HBM and t.id in compulsory - gathered
-        )
+        volume = sum(t.volume for t in compulsory(plan).values())
         return cls(
             array_us=array * scale,
             vector_us=vector * scale,
