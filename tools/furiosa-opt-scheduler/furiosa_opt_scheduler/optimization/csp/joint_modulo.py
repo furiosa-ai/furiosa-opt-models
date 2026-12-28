@@ -117,12 +117,12 @@ class Joint:
             sum(p * a.service[k] for a, p in alternatives)
             for k in range(len(alternatives[0][0].service))
         ]
+        self.orders: dict[tuple[str, str, int], cp.IntVar] = {}
+        self.constrain()
         self.cost = launch.objective(self) if launch else None
         if self.cost is not None:
             model.minimize(self.cost)
         self.bound = 1 << 61
-        self.orders: dict[tuple[str, str, int], cp.IntVar] = {}
-        self.constrain()
 
     def exclude(self, result: Solution) -> bool:
         """Cut one periodic order, ignoring free literals for nonconflicting alternatives."""

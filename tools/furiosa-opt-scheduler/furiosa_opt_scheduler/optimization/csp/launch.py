@@ -86,6 +86,41 @@ class Launch(NamedTuple):
                 start = before + release * TICK
                 model.add(finish >= start + load * trips)
                 enforce_if(model.add(finish >= (start + load * self.trips) * self.outer), drain)
+                if index and len(group) > 1:
+                    self.backlog(joint, group, release, ends, drain)
         cost = model.new_int_var(0, ceiling, "midpoint")
         model.add(2 * cost + 1 >= sum(endpoints))
         return cost
+
+    def backlog(
+        self,
+        joint: Joint,
+        group: list[int],
+        release: cp.IntVar,
+        ends: dict[str, cp.IntVar],
+        drain: cp.IntVar,
+    ) -> None:
+        model = joint.master.model
+        rows = [(n, a, p) for n, row in joint.rows.items() for a, p in row]
+        owners = {rows[i][0] for i in group}
+        lengths = {
+            i: rows[i][1].endpoints[1] if rows[i][1].endpoints else rows[i][1].ps for i in group
+        }
+        load = sum(lengths[i] * rows[i][2] for i in group)
+        period = joint.ii * TICK
+        for target in sorted(owners):
+            selected = [rows[i][2] for i in group if rows[i][0] == target]
+            if len(selected) != len(joint.rows[target]):
+                continue
+            # Only copies ordered after the last target may be absent from its serialized prefix.
+            missing: list[cp.LinearExpr] = []
+            for k in range(joint.depth + 1):
+                for src in sorted(owners - {target}):
+                    order = joint.orders.get((target, src, -k))
+                    late = order if order is not None else joint.orders[src, target, k].negated()
+                    maximum = max(lengths[i] for i in group if rows[i][0] == src)
+                    missing.append(maximum * late)
+            for trips, mode in ((self.trips, drain), (self.trips * self.outer, drain.negated())):
+                loss = sum(missing[: trips * (len(owners) - 1)])
+                end = release * TICK + trips * load - loss - (trips - 1) * period
+                enforce_if(model.add(ends[target] >= end), mode)

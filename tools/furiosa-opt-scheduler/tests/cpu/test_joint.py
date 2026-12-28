@@ -142,6 +142,16 @@ def test_delayed_clique() -> None:
     assert joint.solve(5200) is None
 
 
+def test_clique_consumer() -> None:
+    tasks = [
+        Task("a", [Alternative(500, 2, {}, endpoints=(300, 700))], {}),
+        Task("b", [Alternative(500, 2, {}, endpoints=(300, 700))], {}),
+        Task("join", [Alternative(0, 0, {}, after=900)], {}, tail=("a", "b")),
+    ]
+    joint = Joint(tasks, (), launch=Launch(4))
+    assert joint.solve(5600) is None
+
+
 def test_alternate_clock() -> None:
     """A rejected issue order leaves the reverse order of the same binding feasible."""
     tasks = [Task(n, [Alternative(500, 1, {})], {}) for n in ("a", "b")]
