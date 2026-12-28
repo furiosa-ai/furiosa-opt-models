@@ -229,7 +229,7 @@ class Runner(OmniConnectorModelRunnerMixin):
         return blocks * sum(layer.page_size_bytes for layer in spec.values())
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
-        self.cache = engine.decoder.Cache(self._speaker().cache, config.num_blocks)
+        self.cache = engine.decoder.Cache(self._speaker().cache, self.device, config.num_blocks)
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> OmniModelRunnerOutput:
         speaker, cache = self._speaker(), self.cache
