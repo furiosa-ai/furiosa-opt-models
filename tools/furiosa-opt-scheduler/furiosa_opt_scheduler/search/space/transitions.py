@@ -1,14 +1,27 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 from ...ir.graph import Order
-from ...ir.plan import Collective, Kind, Layout, Loop, Op, Plan, PlanError, Tensor, Undecided
+from ...ir.plan import (
+    Collective,
+    Decided,
+    Kind,
+    Layout,
+    Loop,
+    Op,
+    Plan,
+    PlanError,
+    Tensor,
+    Undecided,
+)
 from ...ir.work import MemorySpace as Mem
 from .legality import Limits
 from .tiles import Block, blocks
 
-__all__ = ["Transition", "rename", "regions"]
+__all__ = ["Transition", "Path", "Boundary", "regions"]
+Boundary = frozenset[tuple[str, Layout]]
 
 
 def rename(op: Op[Undecided], names: dict[str, str]) -> Op[Undecided]:
@@ -118,3 +131,42 @@ def regions(
     if pending or aliases.keys() - {n for o in plan.ops for n in o.inputs}:
         raise PlanError("incomplete graph or unused transition")
     return result
+
+
+class Path(NamedTuple):
+    cost: int
+    blocks: list[Block]
+    aliases: dict[str, str]
+
+    def connect(self, live: Boundary, block: Block, limits: Limits) -> Path | None:
+        aliases = self.aliases.copy()
+        moves: list[Block] = []
+        values: dict[str, Tensor[Decided]] = {}
+        for name, src in sorted(live):
+            if name not in block.tensors:
+                continue
+            tensor = block.tensors[name]
+            dst = tensor.space
+            assert dst
+            if src != dst:
+                value = Tensor[Undecided](
+                    id=aliases.get(name, name),
+                    axes=tensor.axes,
+                    dtype=tensor.dtype,
+                    memory=Mem.HBM,
+                    space=src,
+                )
+                edge = Transition(value, src, dst)
+                move = edge.price(limits)
+                if not move:
+                    return None
+                aliases[name] = edge.output
+                moves.append(move)
+        if aliases.keys() & block.tensors.keys():
+            for name, tensor in block.tensors.items():
+                key = aliases.get(name, name)
+                values[key] = tensor.model_copy(update={"id": key})
+            rows = tuple(replace(r, op=rename(r.op, aliases)) for r in block.rows)
+            block = replace(block, rows=rows, tensors=values)
+        cost = self.cost + block.cost + sum(m.cost for m in moves)
+        return Path(cost, [*self.blocks, *moves, block], aliases)
