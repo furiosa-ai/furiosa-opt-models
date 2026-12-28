@@ -195,7 +195,6 @@ impl<M: Mode> ForCausalLM<M> {
                 let entry = mlp::stage(device, &mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
                 let (output, entry) = attention
                     .output
-                    .0
                     .prepared_window_with_next::<_, _, _, INVARIANT>(
                         device,
                         Live::<(), Span>::all().subrange(0, tile.rows()),

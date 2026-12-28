@@ -288,11 +288,9 @@ fn end(
             |device| gate_up.forward(device, Begin(())),
         )
     } else {
-        let input = output
-            .0
-            .begin_span(device, landed, &attended.value().0, tile, |device| {
-                tile.with(super::rows::load::<S>(device, residual, tile))
-            });
+        let input = output.begin_span(device, landed, &attended.value().0, tile, |device| {
+            tile.with(super::rows::load::<S>(device, residual, tile))
+        });
         let mut step =
             |device: &mut Device| output.forward(device, (&mut *landed, &attended.value().0, tile));
         let ahead = gate_up.forward(&mut *device, Begin(()));
