@@ -2,8 +2,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from math import ceil, prod
 
-from ...cost.logical import Floor
-from ...ir.plan import Factors, Kind, Loop, Undecided
+from ...cost.logical import Floor, compulsory
+from ...ir.plan import Factors, Kind, Loop, Plan, Undecided
 from ...ir.work import MemorySpace as Mem
 from .topology import Region
 
@@ -12,9 +12,11 @@ __all__ = ["Geometry"]
 
 @dataclass(order=True, frozen=True, slots=True)
 class Estimate:
+    deferred: bool
     us: float
     traffic: int
     loop: Loop[Undecided] = field(compare=False)
+    lower: int = field(compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,28 @@ class Geometry:
     shard: str | None
 
     def ranked(self) -> Iterator[Loop[Undecided]]:
+        return (item.loop for item in self.estimates())
+
+    def fits(self, plan: Plan[Undecided]) -> bool:
+        loop = plan.loops[0]
+        chip = self.region.limits.machine.chip
+        sram = chip.cluster.pe.sram
+        views = {op.outputs[0] for op in plan.ops if op.kind == Kind.VIEW}
+        used = dict.fromkeys(Mem, 0)
+        for t in plan.tensors:
+            if not t.memory or t.memory == Mem.HBM or t.id in views or not t.partitions:
+                continue
+            (part,) = t.partitions
+            elements = prod(loop.tile.get(a) or n for a, n in t.axes.items())
+            copies = part.cluster.get("_", 1) * part.slice.get("_", 1)
+            used[t.memory] += t.dtype.byte_size(elements * copies // prod(part.chip.values()))
+        return (
+            self.region.limits.fits(used[Mem.DM])
+            and used[Mem.TRF] <= chip.slices * sram.trf
+            and used[Mem.VRF] <= chip.slices * sram.vrf_usable
+        )
+
+    def estimates(self) -> list[Estimate]:
         region = self.region
         plan = region.plan
         chip = region.limits.machine.chip
@@ -31,7 +55,7 @@ class Geometry:
         capacity = region.limits.compiler.dm_limit(region.limits.machine)
         dims = {a: n for t in plan.tensors for a, n in t.axes.items()}
         tensors = {t.id: t for t in plan.tensors}
-        hbm = {t.id for t in plan.tensors if t.memory == Mem.HBM}
+        hbm = compulsory(plan)
         streamed = {o.inputs[1] for o in plan.ops if o.kind == Kind.CONTRACT and region.carries}
         floor = Floor.of(plan)
         estimates: list[Estimate] = []
@@ -46,9 +70,8 @@ class Geometry:
             trips = ceil(dims[loop.axis] / tile[loop.axis])
             outer = prod(ceil(dims[a] / n) for a, n in tile.items() if a != loop.axis)
             sizes = {t.id: t.dtype.byte_size(prod(local[a] for a in t.axes)) for t in plan.tensors}
-            if sum(sizes.values()) > capacity:
-                continue
-            traffic = sum(sizes[n] * (trips if loop.axis in tensors[n].axes else 1) for n in hbm)
+            deferred = False
+            traffic = sum(sizes[t.id] * (trips if loop.axis in t.axes else 1) for t in hbm.values())
             padding = prod(ceil(dims[a] / n) * n / dims[a] for a, n in tile.items())
             work = floor.us * padding
             service = traffic * outer * 1e6 / chip.hbm.sequential.nominal
@@ -56,14 +79,12 @@ class Geometry:
             pressure = 0
             if region.carries:
                 stripes = chip.cluster.pes * pe.slices
-                if not any(local[a] % (stripes * pe.tu.ve.ways) == 0 for a in region.common):
-                    continue
-                if local[loop.axis] % stripes:
-                    continue
+                deferred = bool(local[loop.axis] % stripes) or not any(
+                    local[a] % (stripes * pe.tu.ve.ways) == 0 for a in region.common
+                )
                 copies = chip.cluster.pes
                 fills = sum(sizes[n] * copies for n in streamed if loop.axis in tensors[n].axes)
-                if fills > pe.sram.trf * chip.slices:
-                    continue
+                deferred |= fills > pe.sram.trf * chip.slices
                 pressure = fills + sum(
                     sizes[o.outputs[0]] for o in plan.ops if o.kind == Kind.CONTRACT
                 )
@@ -79,13 +100,17 @@ class Geometry:
                         for n in sizes
                         if replicas not in tensors[n].axes
                     )
-            if sum(sizes.values()) + pressure > capacity:
-                continue
-            if not region.carries and any(sizes[n] > pe.sram.trf * chip.slices for n in registers):
-                continue
-            startup = sum(sizes[n] for n in hbm if loop.axis not in tensors[n].axes)
+            deferred |= sum(sizes.values()) + pressure > capacity
+            deferred |= not region.carries and any(
+                sizes[n] > pe.sram.trf * chip.slices for n in registers
+            )
+            startup = sum(sizes[t.id] for t in hbm.values() if loop.axis not in t.axes)
             exposed = startup * outer * 1e6 / chip.hbm.sequential.nominal
             cost = max(work + exposed, service) + issue
-            estimates.append(Estimate(cost, traffic * outer, loop))
-        for estimate in sorted(estimates):
-            yield estimate.loop
+            lower = floor.array_us * prod(
+                ceil(dims[a] / tile[a]) * tile[a] / dims[a] for a in region.common
+            )
+            if not any(t.space for t in plan.tensors):
+                lower = max(lower, traffic * outer * 1e6 / chip.hbm.peak)
+            estimates.append(Estimate(deferred, cost, traffic * outer, loop, int(lower * 1e6)))
+        return sorted(estimates)

@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from math import ceil, prod
 
-from ..cost.logical import Floor
+from ..cost.logical import Floor, compulsory
 from ..ir.fusion import variants
 from ..ir.graph import Graph
 from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
@@ -41,29 +41,38 @@ class Search:
 
         if self.frontier.policy is Policy.CANONICAL:
             geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
-            policy = Policy.CANONICAL if region.carries else Policy.EARLIEST
-            frontier = replace(self.frontier, policy=policy)
-            trips: int | None = None
-            for loop in geometry.ranked():
+            whole = len(region.plan.ops) == len(self.graph.expand()[1])
+            shortest: dict[str, int] = {}
+            for estimate in geometry.estimates():
+                if estimate.lower >= ceiling():
+                    self.frontier.counts["bounded"] += 1
+                    continue
+                loop = estimate.loop
                 count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
-                if trips is not None and count >= trips:
+                if loop.axis in shortest and count >= shortest[loop.axis]:
                     continue
                 for stage in region.stages(loop):
+                    carried = any(o.carry for o in stage.ops)
+                    policy = Policy.CANONICAL if carried or whole else Policy.EARLIEST
+                    frontier = replace(self.frontier, policy=policy)
                     priced = False
                     for plan in Projection(stage, self.limits, region.common, self.split).layouts():
+                        if not geometry.fits(plan):
+                            continue
                         for block in blocks(plan, loop, self.limits, frontier):
                             self.frontier.counts["replayed"] += 1
                             priced = True
                             if block.cost < ceiling():
                                 best = block
-                        if priced and not region.carries:
+                        if priced and not carried and not whole:
                             return best
                     if priced:
-                        trips = count
+                        shortest[loop.axis] = count
                         break
             return best
         chip = self.limits.machine.chip
         floor = Floor.of(region.plan)
+        accesses = compulsory(region.plan)
         tensors = {t.id: t for t in region.plan.tensors}
         fp8 = all(
             tensors[o.inputs[0]].dtype.bits <= 8 for o in region.plan.ops if o.kind == Kind.CONTRACT
@@ -100,14 +109,7 @@ class Search:
             trips = counts[loop.axis]
             outer = prod(counts.values()) // trips
             traffic = 0.0
-            for t in tensors.values():
-                if t.memory != Mem.HBM or not any(
-                    o.kind != Kind.TRANSFER
-                    and t.id in (*o.inputs, *o.outputs)
-                    and not (o.kind == Kind.GATHER and t.id == o.inputs[0])
-                    for o in region.plan.ops
-                ):
-                    continue
+            for t in accesses.values():
                 size = t.dtype.byte_size(prod(loop.tile.get(a) or n for a, n in t.axes.items()))
                 repeat = outer * (trips if loop.axis in t.axes or loop.repeat > 1 else 1)
                 traffic += repeat * (
@@ -125,7 +127,7 @@ class Search:
                 )
                 if op.kind == Kind.CONTRACT:
                     array += repeat * tu.dpe.launch.interval.lower.microseconds
-                elif op.kind not in (Kind.VIEW, Kind.TRANSFER, Kind.GATHER):
+                elif not op.windows and op.kind not in (Kind.VIEW, Kind.TRANSFER, Kind.GATHER):
                     vector += repeat * tu.ve.reduction_latency.interval.lower.microseconds
             bound = max(
                 traffic,
@@ -145,12 +147,13 @@ class Search:
                 if key in seen:
                     continue
                 seen.add(key)
-                for b in blocks(plan, loop, self.limits, self.frontier, ceiling):
+                frontier = self.frontier
+                if region.scan:
+                    frontier = replace(frontier, policy=Policy.CANONICAL)
+                for b in blocks(plan, loop, self.limits, frontier, ceiling):
                     self.frontier.counts["replayed"] += 1
                     if b.cost < ceiling():
                         best = b
-                        if region.scan:
-                            return best
             if reusable:
                 self.memo[signature] = best if best and best is not initial else ceiling()
         return best
@@ -188,7 +191,7 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
             if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
                 selected, winner = path, candidate
     if not selected:
-        raise SearchError("no feasible graph partition")
+        raise SearchError("no witness found in searched domain")
     tensors: dict[str, Tensor[Decided]] = {}
     for b in selected:
         for name, t in b.tensors.items():
@@ -207,6 +210,10 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
     fixed = Plan[Undecided].model_validate_json(plan.model_dump_json())
     floor = Floor.of(winner.bind(point), graph.scan.count if graph.scan else 1)
     result = serial(fixed, (0,) * len(selected), floor)
+    if result.proof.lower_us > result.proof.upper_us:
+        raise SearchError("replayed cost below compulsory work")
     if result.proof.upper_us != sum(b.cost for b in selected) / 1e6:
         raise SearchError("selected price differs from fixed replay")
+    if graph.scan or graph.runtime:
+        result.verify(graph)
     return result.model_copy(update={"counts": dict(frontier.counts)})
