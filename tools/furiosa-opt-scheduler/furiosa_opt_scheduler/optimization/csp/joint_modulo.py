@@ -140,7 +140,7 @@ class Joint:
             if self.cost is not None:
                 model.add(self.cost - self.overlap < ceiling)
             self.bound = ceiling
-        solver = configure_solver(len(self.jobs), float("inf"))
+        solver = configure_solver(len(self.tasks), float("inf"))
         status = solver.solve(model)
         if status == cp.INFEASIBLE:
             return None
