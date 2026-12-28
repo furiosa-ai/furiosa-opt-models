@@ -2,15 +2,32 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from math import gcd, prod
+from math import ceil, gcd, prod
 
+from ...cost.atoms import divisors
 from ...cost.logical import Floor
 from ...ir.graph import Graph
 from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
 
-__all__ = ["Projection", "project", "splits"]
+__all__ = ["Projection", "project", "splits", "extents"]
+
+
+def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:
+    chip = limits.machine.chip
+    sizes = {d for d in divisors(n) if not d % gcd(n, quantum)}
+    if shard:
+        width = limits.machine.chips * chip.clusters
+        sizes.update(
+            (width, ceil(n / width) * width, ceil(n / (width * quantum)) * width * quantum)
+        )
+    packet = chip.cluster.pe.tu.ve.ways
+    stripe = chip.slices // chip.clusters
+    step = stripe // chip.cluster.pe.tu.dpe.mac_rows * packet
+    if n >= step:
+        sizes.update(range(step, n + 1, step))
+    return sorted(sizes, reverse=True)
 
 
 def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
@@ -18,7 +35,8 @@ def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
         yield {}
         return
     written = {n for o in graph.ops for n in o.outputs}
-    shared = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
+    common = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
+    shared = common.copy()
     plan = graph.bind(point)
     shared.update(a for op in plan.ops for a in op.reduce_axes if a not in graph.carries)
     if graph.scan:
@@ -35,7 +53,7 @@ def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
     for axis in sorted(
         shared, key=lambda a: (-work_by_axis[a], -sum(a in t.axes for t in graph.tensors), a)
     ):
-        if not graph.extents[axis] % graph.chips:
+        if not graph.extents[axis] % graph.chips or axis in common:
             yield {axis: graph.chips}
     yield {}
 
@@ -80,7 +98,10 @@ class Projection:
                     return
                 sizes[a] //= count
         chip = self.limits.machine.chip
-        shared = [a for a in sizes if a in self.common and sizes[a] % chip.clusters == 0]
+        shared = sorted(
+            (a for a in sizes if a in self.common and sizes[a] % chip.clusters == 0),
+            key=lambda a: (a not in self.split, sizes[a]),
+        )
         if loop.repeat > 1 and not self.common and sizes[loop.axis] % chip.clusters == 0:
             shared = [loop.axis]
         for axis in [loop.cluster] if loop.cluster else shared or [""]:

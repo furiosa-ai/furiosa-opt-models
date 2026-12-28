@@ -149,3 +149,14 @@ def test_final_state() -> None:
     loop = next(t for t in region.tiles(graph.extents) if t.tile["K"] != graph.extents["K"])
     plan = next(region.stages(loop))
     assert next(o for o in plan.ops if o.id == "Mean").phase == "after"
+
+
+def test_packet_tiles() -> None:
+    graph = Graph.model_validate_json(Path(__file__).with_name("h3_block.json").read_bytes())
+    order = graph.bind({}).ops
+    names = Region.members(order, "K", graph.carries["K"]) | {"Score"}
+    region = Region.cut(graph, tuple(o for o in order if o.id in names), Limits(Machine(4)), {})
+    assert region
+    first = next(region.tiles(graph.extents, "Heads"))
+    assert {2560, 4096} <= set(first.sizes["K"])
+    assert {56, 64} <= set(first.sizes["Heads"])

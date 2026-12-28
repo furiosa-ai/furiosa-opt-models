@@ -10,8 +10,9 @@ from ...cost.atoms import divisors
 from ...ir.graph import Graph, Order, Scan
 from ...ir.plan import Factors, Kind, Loop, Op, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
-from .fold import collectives, distribute
+from .fold import collectives, distribute, pad_shard
 from .legality import Limits
+from .projection import extents
 
 __all__ = ["Region"]
 
@@ -125,9 +126,8 @@ class Region:
             choices[a] = [n]
             if a in self.common or a in self.carries or a == reduction:
                 choices[a] = self.domain(n, quantum)
-            if self.carries and a in self.common and n > chip.slices:
-                padded = {1 << i for i in range(chip.slices.bit_length(), n.bit_length())}
-                choices[a] = sorted(padded.union(choices[a]), reverse=True)
+            if self.carries and (a in self.common or a in self.carries):
+                choices[a] = extents(n, quantum, self.limits, a == shard)
             if a == reduction:
                 choices[a] = choices[a][1:]
         for sizes in product(*choices.values()):
@@ -155,7 +155,7 @@ class Region:
         shared = {n for n, count in uses.items() if count > 1}
         if shared and not self.carries:
             yield from collectives(distribute(self.stage(loop, shared)))
-        yield from collectives(distribute(self.stage(loop, set())))
+        yield from collectives(distribute(pad_shard(self.stage(loop, set()), loop)))
 
     def stage(self, loop: Loop[Undecided], shared: set[str]) -> Plan[Undecided]:
         values = {t.id: t for t in self.plan.tensors}

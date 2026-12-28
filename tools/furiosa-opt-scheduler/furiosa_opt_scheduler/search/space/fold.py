@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from math import ceil
 
 from ...ir import work
 from ...ir.graph import Graph, Stage
@@ -9,13 +10,25 @@ from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
 from .legality import Placement
 
-__all__ = ["distribute", "exchange", "collectives", "verify_shards"]
+__all__ = ["distribute", "exchange", "collectives", "verify_shards", "pad_shard"]
+
+
+def pad_shard(plan: Plan[Undecided], loop: Loop[Undecided]) -> Plan[Undecided]:
+    axis = loop.shard
+    if not axis or axis not in loop.tile:
+        return plan
+    width = plan.chips * Machine(plan.chips).chip.clusters
+    tensors = tuple(
+        t.model_copy(update={"axes": t.axes | {axis: ceil(t.axes[axis] / width) * width}})
+        if axis in t.axes and t.axes[axis] % width and not t.space
+        else t
+        for t in plan.tensors
+    )
+    return plan.model_copy(update={"tensors": tensors})
 
 
 def verify_shards(graph: Graph, plan: Plan[Undecided], loop: Loop[Undecided]) -> None:
-    if loop.shard and (
-        plan.chips == 1 or loop.shard not in graph.axes or graph.extents[loop.shard] % plan.chips
-    ):
+    if loop.shard and (plan.chips == 1 or loop.shard not in graph.axes):
         raise PlanError("invalid chip shard")
     rows = [op for op in plan.ops if op.loop == loop.id]
     scattered = {o.outputs[0] for o in rows if o.collective == Collective.REDUCE_SCATTER}
