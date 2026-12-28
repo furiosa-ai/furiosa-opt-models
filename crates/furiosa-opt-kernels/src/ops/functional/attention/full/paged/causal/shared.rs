@@ -229,48 +229,6 @@ impl<
     }
 }
 
-/// Stores block `block` of `rows` into `spill` by tiles of 256 rows, half heads first.
-pub(super) fn store_rows<
-    Chips: M + 'static,
-    C: M,
-    S: M,
-    E: M,
-    All: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    B: AxisName,
-    Q: AxisName,
->(
-    device: &mut Device,
-    rows: &DmTensor<f8e4m3, Chips, C, S, E>,
-    spill: &mut HeadSpill<Chips, All, KvHeads, Groups, Head>,
-    block: usize,
-) {
-    // SAFETY: a block is consecutive tiles of 256 rows.
-    let to = unsafe {
-        spill.view_mut().reshape::<Chips, m![
-            { Symbol<B> },
-            { Symbol<Q> } / 256,
-            KvHeads,
-            Groups,
-            Head / 64,
-            { Symbol<Q> } % 256,
-            Head % 64
-        ]>()
-    }
-    .tile::<m![{ Symbol<B> }], 1, m![
-        { Symbol<B> } = 1 #{!} ({ Symbol<B> }),
-        { Symbol<Q> } / 256,
-        KvHeads,
-        Groups,
-        Head / 64,
-        { Symbol<Q> } % 256,
-        Head % 64
-    ]>(block);
-    rows.view().to_hbm_view(&mut device.tdma, to);
-}
-
 /// Holds a block's per-row statistics as a vector operand.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct PeakOperand;
@@ -341,4 +299,46 @@ impl<Chips: M + 'static, C: M, S: M, R1: ConstMapping, R2: ConstMapping, Ch: Axi
         )
         .forward(device, (earlier.view(), product.view(), ()))
     }
+}
+
+/// Stores block `block` of `rows` into `spill` by tiles of 256 rows, half heads first.
+pub(super) fn store_rows<
+    Chips: M + 'static,
+    C: M,
+    S: M,
+    E: M,
+    All: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    B: AxisName,
+    Q: AxisName,
+>(
+    device: &mut Device,
+    rows: &DmTensor<f8e4m3, Chips, C, S, E>,
+    spill: &mut HeadSpill<Chips, All, KvHeads, Groups, Head>,
+    block: usize,
+) {
+    // SAFETY: a block is consecutive tiles of 256 rows.
+    let to = unsafe {
+        spill.view_mut().reshape::<Chips, m![
+            { Symbol<B> },
+            { Symbol<Q> } / 256,
+            KvHeads,
+            Groups,
+            Head / 64,
+            { Symbol<Q> } % 256,
+            Head % 64
+        ]>()
+    }
+    .tile::<m![{ Symbol<B> }], 1, m![
+        { Symbol<B> } = 1 #{!} ({ Symbol<B> }),
+        { Symbol<Q> } / 256,
+        KvHeads,
+        Groups,
+        Head / 64,
+        { Symbol<Q> } % 256,
+        Head % 64
+    ]>(block);
+    rows.view().to_hbm_view(&mut device.tdma, to);
 }
