@@ -94,7 +94,8 @@ class Ve:
     fetch_bytes: int = 0
     interleaved_owner: bool = False
     run: int | None = None
-    scale_lines: int | None = 0
+    registers: tuple[range, ...] = ()
+    scratch: int | None = None
     packets: int | None = None
     route_first: bool = True
 

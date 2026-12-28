@@ -37,7 +37,7 @@ def test_owner_order(unit: ComputeUnit, alternate: bool, cycles: int) -> None:
     assert PRICE.price(item).lower.microseconds == pytest.approx(0.28 + 5120 * cycles / 2000)
 
 
-@pytest.mark.parametrize("run,period", [(1, 20), (2, 26), (4, 36), (7, 60), (8, 68), (16, 132)])
+@pytest.mark.parametrize("run,period", [(1, 20), (2, 26), (3, 32), (4, 36), (7, 60), (8, 68)])
 def test_swap_period(run: int, period: int) -> None:
     item = Ve(
         "zip",
@@ -46,16 +46,35 @@ def test_swap_period(run: int, period: int) -> None:
         MAIN,
         slice_ops=run * 80,
         run=run,
-        scale_lines=32 - run,
     )
     assert PRICE.price(item).lower.microseconds == pytest.approx(0.16 + 10 * period / 2000)
 
 
-def test_cache_limit() -> None:
-    ve = PRICE.machine.chip.cluster.pe.tu.ve
-    assert ve.period(7, 21) == 60
-    assert ve.period(21, 21) is None
-    assert ve.period(3, 0) is None
+@pytest.mark.parametrize(
+    "run,starts,scratch,cycles",
+    [
+        (3, [0], 16, 42),
+        (3, [0, 32], 16, 60),
+        (8, [0, 64], 16, 160),
+        (8, [0], 32, 232),
+        (1, [0], 32, 30),
+        (16, [], 0, 132),
+    ],
+)
+def test_register_conflicts(run: int, starts: list[int], scratch: int, cycles: int) -> None:
+    """Register tags alias by set, not by total footprint."""
+    registers = tuple(range(i, i + run) for i in starts)
+    item = Ve(
+        "zip",
+        run * 8,
+        len(starts),
+        MAIN,
+        run=run,
+        packets=run,
+        registers=registers,
+        scratch=scratch,
+    )
+    assert PRICE.ve(item).lower.microseconds == pytest.approx(0.16 + cycles / 2000)
 
 
 def test_vector_clock() -> None:
@@ -88,5 +107,5 @@ def test_interleaved_fetch() -> None:
     registers.record(3, Allocation("scale", MemorySpace.VRF, 672, 672, slice_allocated=672))
     (item,) = registers.bind(lower_tu(op, "zip"), op.read_vars())
     assert isinstance(item, Ve)
-    assert (item.run, item.packets, item.scale_lines, item.fetch_bytes) == (7, 7, 21, 224)
-    assert PRICE.price(item).lower.microseconds == pytest.approx(0.16 + 60 / 2000)
+    assert (item.run, item.packets, item.registers, item.fetch_bytes) == (7, 7, (range(21),), 224)
+    assert PRICE.price(item).lower.microseconds == pytest.approx(0.16 + 98 / 2000)

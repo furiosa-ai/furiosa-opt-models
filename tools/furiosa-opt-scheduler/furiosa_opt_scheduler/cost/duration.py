@@ -64,10 +64,8 @@ class Pricing:
         sl_ops = item.slice_ops or math.ceil(item.ops / chip.slices)
         packets = item.packets or (sl_ops + ve.ways - 1) // ve.ways
         core = Rate(chip.core_clock, tol, chip.core_clock)
-        if item.run is not None:
-            period = ve.period(item.run, item.scale_lines) if item.scale_lines is not None else None
-            if period and not packets % item.run:
-                return (packets // item.run * period) / core + oh
+        if item.run and not packets % item.run:
+            return ve.cycles(packets, item.run, item.registers, item.scratch) / core + oh
         elif item.inter_slice and item.route_first:
             cycles = 2 if item.interleaved_owner else 4
             return packets * (8 if item.unit is work.ComputeUnit.SUB else cycles) / core + oh

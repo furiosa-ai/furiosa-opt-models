@@ -145,10 +145,36 @@ class Ve:
         return self.fp_ways if elem_bits >= 32 else self.ways
 
     @staticmethod
-    def period(run: int, scale_lines: int) -> int | None:
-        if run < 1 or run == 3 or scale_lines < 0 or run + scale_lines > 32:
-            return None
-        return 20 if run == 1 else 26 if run == 2 else 8 * run + 4
+    def period(run: int, misses: int = 0) -> int:
+        hit = {1: 20, 2: 26, 3: 32}.get(run, 8 * run + 4)
+        return max(hit, 8 * run + 6 * misses)
+
+    def cycles(
+        self, packets: int, run: int, registers: tuple[range, ...], scratch: int | None
+    ) -> int:
+        if not registers:
+            return packets // run * self.period(run)
+        tags: dict[int, int] = {}
+        kept = {(scratch + i) % 32 for i in range(run)} if scratch is not None else set[int]()
+        total = 0
+        for start in range(0, packets, run):
+            misses = 0
+            conflicts: set[int] = set()
+            for lines in registers:
+                for i in range(start, start + run):
+                    line = lines[i % len(lines)]
+                    index = line % 32
+                    misses += tags.get(index) != line
+                    tags[index] = line
+                    if index in kept:
+                        conflicts.add(index)
+            if conflicts:
+                total += 30 if run == 1 else 8 * run + 20 * len(conflicts) + 8
+                for index in conflicts:
+                    del tags[index]
+            else:
+                total += self.period(run, misses)
+        return total
 
 
 @dataclass(frozen=True, slots=True)

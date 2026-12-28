@@ -23,10 +23,15 @@ class Registers:
             self.lines[var] = (alloc.slice_allocated + 31) // 32
 
     def bind(self, items: tuple[wk.Item, ...], uses: tuple[int, ...]) -> tuple[wk.Item, ...]:
-        lines = [self.lines[n] for n in uses if n in self.lines]
+        registers: list[range] = []
+        start = 0
+        for n in uses:
+            if size := self.lines.get(n):
+                registers.append(range(start, start + size))
+                start += size
         return tuple(
-            replace(item, scale_lines=sum(lines))
-            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(lines)
+            replace(item, registers=tuple(registers))
+            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(registers)
             else item
             for item in items
         )
@@ -163,7 +168,6 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 run=run,
                 packets=packets,
                 route_first=va.execution_order != "VauFirst",
-                scale_lines=None if run and vrf_slots else 0,
                 interleaved_owner=alternate,
                 axes=shape_axes(sig_sh, args.output_shape),
                 fetch_bytes=(
