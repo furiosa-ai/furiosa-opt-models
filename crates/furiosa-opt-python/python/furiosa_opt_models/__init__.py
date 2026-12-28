@@ -1,6 +1,5 @@
 """Load checkpoints onto a device and call their computations from Python."""
 
-import importlib
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -10,9 +9,6 @@ from ._native import Tensor, checkpoint, host
 from ._native import __all__ as _exports
 
 __all__ = [*_exports, "Checkpoint"]
-
-# Bind the package ahead of `_native.diffusion` so subpackage imports keep `__path__`.
-diffusion = importlib.import_module(f"{__name__}.diffusion")
 
 
 @dataclass

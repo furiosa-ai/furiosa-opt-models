@@ -9,13 +9,12 @@
 //!   their registers. The output and down projections, whose outputs cross both clusters, take them
 //!   tile by tile.
 //! - [`map`] is how each tensor of a layer lies over clusters, slices and a slice's memory.
-use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
 use super::{Capacity, ClDown, ClInter, ClO, Intermediate, MlpWeight, OWeight, Reach, Spec, Stack};
 use crate::Module;
-use crate::models::decoder::catalog::Head;
+use crate::models::decoder::Head;
 use crate::models::decoder::serve::{HiddenHbm, Launch, RotHbm};
 use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::attention::full::paged;
@@ -81,7 +80,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         type R = Rows8;
         use map::narrow::*;
         let t = 0;
-        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query.0, 0));
+        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -99,8 +98,8 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key.0, l));
-            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value.0, l));
+            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key, l));
+            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value, l));
 
             let x = HiddenNorm::<EPSILON>::new(()).forward(device, (&x, &gain));
             let x = HiddenCodes::<R>::new().forward(device, &x);
@@ -136,7 +135,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 read: &Gather,
             };
             let guest = Guest {
-                weight: &stack.self_attn.output.0,
+                weight: &stack.self_attn.output,
                 layer: l,
             };
             let mut w_o = OWeightDm::unwritten();
@@ -197,7 +196,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let codes = Move::<InterRoute<C, R>>::new().forward(device, &codes);
             let rows = Fill::<InterTrf<C, R>>::new().forward(device, &codes);
             ahead = if l + 1 < DEPTH {
-                Move::<QWeightDm>::new().forward(device, (&weights.query.0, l + 1))
+                Move::<QWeightDm>::new().forward(device, (&weights.query, l + 1))
             } else {
                 QWeightDm::unwritten()
             };
@@ -217,7 +216,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         type R = Rows32;
         use map::narrow::*;
         let t = 0;
-        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query.0, 0));
+        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -235,8 +234,8 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key.0, l));
-            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value.0, l));
+            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key, l));
+            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value, l));
 
             let x = HiddenNorm::<EPSILON>::new(()).forward(device, (&x, &gain));
             let x = HiddenCodes::<R>::new().forward(device, &x);
@@ -271,7 +270,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 read: &Gather,
             };
             let guest = Guest {
-                weight: &stack.self_attn.output.0,
+                weight: &stack.self_attn.output,
                 layer: l,
             };
             let mut w_o = OWeightDm::unwritten();
@@ -332,7 +331,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let codes = Move::<InterParts<C, R>>::new().forward(device, &codes);
             let rows = Spread::<InterTrf<C, R>>::new().forward(device, &codes);
             ahead = if l + 1 < DEPTH {
-                Move::<QWeightDm>::new().forward(device, (&weights.query.0, l + 1))
+                Move::<QWeightDm>::new().forward(device, (&weights.query, l + 1))
             } else {
                 QWeightDm::unwritten()
             };
@@ -352,7 +351,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         type R = Rows64;
         use map::narrow::*;
         let t = 0;
-        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query.0, 0));
+        let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query, 0));
         for l in 0..DEPTH {
             let w_q = ahead;
 
@@ -370,8 +369,8 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             // Not with the query's, behind the last layer's down projection: its rows would
             // wait for them.
-            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key.0, l));
-            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value.0, l));
+            let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key, l));
+            let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value, l));
 
             let x = HiddenNorm::<EPSILON>::new(()).forward(device, (&x, &gain));
             let x = HiddenCodes::<R>::new().forward(device, &x);
@@ -406,7 +405,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 read: &Gather,
             };
             let guest = Guest {
-                weight: &stack.self_attn.output.0,
+                weight: &stack.self_attn.output,
                 layer: l,
             };
             let mut w_o = OWeightDm::unwritten();
@@ -467,7 +466,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let codes = Move::<InterParts<C, R>>::new().forward(device, &codes);
             let rows = Spread::<InterTrf<C, R>>::new().forward(device, &codes);
             ahead = if l + 1 < DEPTH {
-                Move::<QWeightDm>::new().forward(device, (&weights.query.0, l + 1))
+                Move::<QWeightDm>::new().forward(device, (&weights.query, l + 1))
             } else {
                 QWeightDm::unwritten()
             };
@@ -488,9 +487,9 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
 
         let t = 0;
         let mut ahead = (
-            Move::<QWeightDm>::new().forward(device, (&weights.query.0, 0)),
-            Move::<KvWeightDm>::new().forward(device, (&weights.key.0, 0)),
-            Move::<KvWeightDm>::new().forward(device, (&weights.value.0, 0)),
+            Move::<QWeightDm>::new().forward(device, (&weights.query, 0)),
+            Move::<KvWeightDm>::new().forward(device, (&weights.key, 0)),
+            Move::<KvWeightDm>::new().forward(device, (&weights.value, 0)),
         );
         for l in 0..DEPTH {
             let (w_q, w_k, w_v) = ahead;
@@ -509,7 +508,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let x = HiddenNorm::<EPSILON>::new(()).forward(device, (&x, &gain));
             let x = HiddenCodes::new().forward(device, &x);
             let codes = Move::<HiddenRoute>::new().forward(device, &x.codes);
-            let w_o = Move::<OWeightDm>::new().forward(device, (&stack.self_attn.output.0, l));
+            let w_o = Move::<OWeightDm>::new().forward(device, (&stack.self_attn.output, l));
             let gain = Move::<NormGain>::new()
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             let rows = Spread::<HiddenTrf>::new().forward(device, &codes);
@@ -594,9 +593,9 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let scales = Move::<DownScales>::new().forward(device, (&scales_hbm, t));
             ahead = if l + 1 < DEPTH {
                 (
-                    Move::<QWeightDm>::new().forward(device, (&weights.query.0, l + 1)),
-                    Move::<KvWeightDm>::new().forward(device, (&weights.key.0, l + 1)),
-                    Move::<KvWeightDm>::new().forward(device, (&weights.value.0, l + 1)),
+                    Move::<QWeightDm>::new().forward(device, (&weights.query, l + 1)),
+                    Move::<KvWeightDm>::new().forward(device, (&weights.key, l + 1)),
+                    Move::<KvWeightDm>::new().forward(device, (&weights.value, l + 1)),
                 )
             } else {
                 (
@@ -639,9 +638,9 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         let last = rows.div_ceil(R::SIZE) - 1;
         let before = last - 1;
         let mut ahead = (
-            Move::<pair::QWeightDm>::new().forward(device, (&weights.query.0, 0)),
-            Move::<pair::KvWeightDm>::new().forward(device, (&weights.key.0, 0)),
-            Move::<pair::KvWeightDm>::new().forward(device, (&weights.value.0, 0)),
+            Move::<pair::QWeightDm>::new().forward(device, (&weights.query, 0)),
+            Move::<pair::KvWeightDm>::new().forward(device, (&weights.key, 0)),
+            Move::<pair::KvWeightDm>::new().forward(device, (&weights.value, 0)),
         );
         for l in 0..DEPTH {
             // # Query, key and value heads
@@ -719,8 +718,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let k = Rotary::<Head, Head>::new().forward(device, (&k, &low_before, &high_before));
             k_hbm = Move::<KvRowsHbm>::new().forward(device, (k_hbm, before, &k));
 
-            let w_o =
-                Move::<pair::OWeightDm>::new().forward(device, (&stack.self_attn.output.0, l));
+            let w_o = Move::<pair::OWeightDm>::new().forward(device, (&stack.self_attn.output, l));
             let gain = Move::<NormGain>::new()
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             let by_q = Fill::<ByHead<pair::QScaleS>>::new().forward(device, &scales);
@@ -877,9 +875,9 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
             let residual_last = Move::<OutHidden<R>>::new().forward(device, (&middle, last));
             ahead = if l + 1 < DEPTH {
                 (
-                    Move::<pair::QWeightDm>::new().forward(device, (&weights.query.0, l + 1)),
-                    Move::<pair::KvWeightDm>::new().forward(device, (&weights.key.0, l + 1)),
-                    Move::<pair::KvWeightDm>::new().forward(device, (&weights.value.0, l + 1)),
+                    Move::<pair::QWeightDm>::new().forward(device, (&weights.query, l + 1)),
+                    Move::<pair::KvWeightDm>::new().forward(device, (&weights.key, l + 1)),
+                    Move::<pair::KvWeightDm>::new().forward(device, (&weights.value, l + 1)),
                 )
             } else {
                 (
@@ -907,7 +905,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         const BEFORE: usize = LAST - 1;
         // Half `half` of a layer's query weights.
         let query_half = |device: &mut Device, layer: usize, half: usize| -> QWeightHalf {
-            let codes = weights.query.0.codes.layer(layer);
+            let codes = weights.query.codes.layer(layer);
             // SAFETY: a pair of query groups, its first one in front.
             let halves = unsafe { (codes.view()).reshape::<Chip, QWeightPairs>() };
             halves
@@ -984,11 +982,11 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 let gain = Move::<NormGain>::new()
                     .forward(device, (&stack.input_layernorm.weight.tensor, l));
                 let q_scales =
-                    Move::<QScales>::new().forward(device, &weights.query.0.scales.layer(l));
+                    Move::<QScales>::new().forward(device, &weights.query.scales.layer(l));
                 let k_scales =
-                    Move::<KvScales>::new().forward(device, &weights.key.0.scales.layer(l));
+                    Move::<KvScales>::new().forward(device, &weights.key.scales.layer(l));
                 let v_scales =
-                    Move::<KvScales>::new().forward(device, &weights.value.0.scales.layer(l));
+                    Move::<KvScales>::new().forward(device, &weights.value.scales.layer(l));
 
                 let query = |device: &mut Device, (sums, by): (&QSums, &ByRow), half: usize| {
                     let out = Fill::<QByOut>::new().forward(device, (&q_scales, half));
@@ -1053,9 +1051,9 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                     .to_dm(&mut device.tdma);
                 let w_high = query_half(device, l, 1);
                 let w_k =
-                    Move::<KvWeightHalves>::new().forward(device, &weights.key.0.codes.layer(l));
+                    Move::<KvWeightHalves>::new().forward(device, &weights.key.codes.layer(l));
                 let w_v =
-                    Move::<KvWeightHalves>::new().forward(device, &weights.value.0.codes.layer(l));
+                    Move::<KvWeightHalves>::new().forward(device, &weights.value.codes.layer(l));
                 let ((low_q, high_q), (low_k, high_k)) = turns(device, 0);
 
                 // The first wave, beside the second one's norm.
@@ -1080,7 +1078,7 @@ pub(crate) fn forward<C: Spec, const DEPTH: usize, const EPSILON: usize>(
                 let rows = Load::<RowsTrf>::new().forward(device, &staged.rows);
                 let by_next = Fill::<ByRow>::new().forward(device, &staged.scales);
                 let w_o =
-                    Move::<pair::OWeightDm>::new().forward(device, (&stack.self_attn.output.0, l));
+                    Move::<pair::OWeightDm>::new().forward(device, (&stack.self_attn.output, l));
                 let q_low = Contract::<QSums, Switch<Main>>::new().forward(device, (&rows, &w_low));
                 let high = Target::<Rotary<Head, Head>, QHalf, Direct<Sub>>::default()
                     .forward(device, (&high, &low_q, &high_q));

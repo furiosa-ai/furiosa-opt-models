@@ -4,8 +4,7 @@
 //! - A text-only prompt gives every interleaved rotation section the token's index, so the text
 //!   model rotates as one rotation over the whole head.
 
-use crate::models::decoder::catalog::{Geometry, Head, KvHeads, PaddedVocabulary};
-use crate::modules::{attention, language, multimodal, transformer};
+use crate::models::decoder::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::functional::normalization::RmsNorm;
@@ -39,45 +38,3 @@ impl Geometry for Size<"32B"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
-
-/// Source: vLLM `vllm/model_executor/models/qwen3_vl.py`.
-pub type Qwen3VLForConditionalGeneration<
-    Embedding,
-    VisionEncoder,
-    VideoEncoder,
-    ProjectMedia,
-    MergeMedia,
-    Inject,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Head,
-    const DEEP_LAYERS: usize,
-    const TEXT_TAIL: usize,
-> = language::Readout<
-    language::Normalized<
-        multimodal::DeepFusion<
-            Embedding,
-            (VisionEncoder, VideoEncoder),
-            ProjectMedia,
-            MergeMedia,
-            transformer::PreNorm<
-                attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
-                Mlp,
-                Norm,
-                Add,
-            >,
-            Inject,
-            DEEP_LAYERS,
-            TEXT_TAIL,
-        >,
-        Norm,
-    >,
-    Head,
->;

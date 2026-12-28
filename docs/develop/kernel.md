@@ -80,14 +80,14 @@ The test body runs on the host:
 4. Compute the expected values on the host from the doc comment's mathematics: `adds_elementwise` sums the bf16 terms in f32.
 5. `launch` the entry, read the output back with `to_host`, and compare each element within a tolerance that the contract's rounding allows ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
-When the contract fixes the rounding, compare bits, as `sigmoid_rounds_once` in `ops/functional/pointwise/activation.rs` does.
+When the contract fixes the rounding, compare bits, as `sigmoid_rounds_once` in `ops/functional/activation/mod.rs` does.
 Hold `crate::tests::DEVICE` while a test uses the chip, as that test does, because device tests share one chip and run one at a time.
 
 To run the test, use an RNGD device with `cargo-furiosa-opt` on your `PATH` ([Installation](../getting-started/installation.md#install-the-compiler)) and name the test's path:
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  ops::functional::pointwise::add::tests::adds_elementwise -- --test-threads 1
+  ops::functional::activation::elementwise::add::tests::adds_elementwise -- --test-threads 1
 ```
 
 - The first run compiles every `#[device]` entry the crate's tests reach; later runs recompile only the entries that changed.

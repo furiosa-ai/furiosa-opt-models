@@ -30,15 +30,6 @@ impl<Args, M: Module<Args> + ?Sized> Module<Args> for &M {
 #[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct Optimized<M>(pub M);
 
-/// A choice of value or module; a module choice is fixed when its parameters load.
-#[derive(Clone)]
-pub enum Either<A, B> {
-    /// Selects the first alternative.
-    Left(A),
-    /// Selects the second alternative.
-    Right(B),
-}
-
 /// A module's input taken up to its first boundary, where it returns its state; given back, the
 /// state runs the next step, and the state types refuse any other order at compile time.
 pub(crate) struct Begin<T>(pub(crate) T);

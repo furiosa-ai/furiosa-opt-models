@@ -1,13 +1,13 @@
 //! Row contractions over checked contiguous prefixes or runtime intervals of a tiled gather.
 
 use super::{
-    Bs, Chunked, InDm, Lines, Matrix, Offset, Passes, Register, Result, Rounding, RowBlock, Sink,
-    Source, Weight,
+    Chunked, InDm, Matrix, Offset, Passes, Register, Result, Rounding, RowBlock, Sink, Source,
+    Weight,
 };
 use crate::Module;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::BlockPrefix;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

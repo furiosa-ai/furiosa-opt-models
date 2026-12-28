@@ -1,15 +1,15 @@
 # Architecture
 
 How a checkpoint becomes a serving call, from the serving framework down to the device, and which way dependencies point.
-Each concept has one owner. For API details, see [Python reference](../reference/python.md) and [Model composition](../develop/compose.md).
+Each concept has one owner. For API details, see the [models reference](../reference/models.md) and [Model composition](../develop/compose.md).
 
 ## Overview
 
 A serving call enters at the top and descends one layer at a time.
 Weights take the same path once, at load.
 
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](../assets/stack-light.svg#only-light)
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on furiosa-opt-models directly. The plugins, the Python package and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](../assets/stack-dark.svg#only-dark)
+![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-light.svg#only-light)
+![Layer stack: vLLM runs on the vLLM plugin, furiosa-opt-vllm, and SGLang on the SGLang plugin, furiosa-opt-sglang; Furiosa LLM, coming soon, runs on the models, furiosa-opt-models, directly. The models run on the kernels, furiosa-opt-kernels. The plugins, the models and the kernels make up the furiosa-opt-models repository; the kernels run on the RNGD accelerator.](../assets/stack-dark.svg#only-dark)
 
 Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
 A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
@@ -93,23 +93,24 @@ Batch planning and root wiring belong here too.
 - **Checkpoint** is plain data, JSON documents under their Hugging Face file names and named stored tensors, that names no architecture. `open` composes `checkpoint::configs`, which opens no weight file, with `checkpoint::tensors`, and a caller may build one from tensors already in memory.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
   No weight bytes are read until a load converts and stages them ([`store.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/store.rs)).
-- **Stage 1, `checkpoint::Load`** maps a checkpoint to the weight tree of a `host::Storage` root. It parses unstructured tensors into kernel layouts (packing, sharding, tied storage, stacked layer backings, and online quantization), failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
-- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `host::Storage`, `host::Dram`, and `device::Dram`.
+- **Stage 1, `checkpoint::Load`** maps a checkpoint to the weight tree of a `host::Storage` root. It checks each tensor's name, dtype and shape and records how the leaf reads it, failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
+- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `host::Storage`, `host::Dram`, and `device::Dram`. Reading a leaf from storage converts it to its kernel layout (packing, sharding, tied storage, stacked layer backings, and online quantization).
   Both traits are crate-internal.
 
 #### Registry and pre-weight sizing
 
 - **Single source of truth:** every upstream architecture appears once, with its compiled implementations or an explicit refusal ([The model registry](../develop/compose.md#the-model-registry)).
 - **Pre-weight sizing:** a root's `new` fixes the exact chip count and a `cache::Spec` for each cache its calls take while HBM is still empty.
-  A spec gives the entries that fit a memory budget (`fit`) and the most a cache can address (`capacity`), so callers can allocate contiguous KV caches before any weight is uploaded.
+  A spec gives the entries that fit a memory budget (`fit`) and the most a cache can address (`capacity`), so callers can allocate caches before any weight is uploaded.
+  `Cache::new` places a spec's layers back to back in one HBM allocation, paged or recurrent, so a kernel addresses every layer from the first at a constant stride.
 
 #### Memory lifecycle
 
 - **Transitions:** `to_host` and `to_device` are inherent methods that move already kernel-laid-out values losslessly between `host::Dram` and `device::Dram`.
 - **Weight updates:** `replace` and `overwrite` take tensors by checkpoint name, without a config. `replace` builds a new handle and aliases untouched leaves zero-copy, so in-flight models never mutate.
   `overwrite` changes existing backings in place with zero extra HBM.
-- **Runtime memory:** a `Tensor<M>` is a runtime dtype and shape over the buffer of its memory: `StorageBuffer`, `HostBuffer`, or `DramBuffer`. Cloning one shares its bytes.
-  Page-locked `HostBuffer` arenas slice without re-registration for offload and RDMA.
+- **Runtime memory:** a `Tensor<M>` is a runtime dtype and shape over bytes in the memory `M` names. Cloning one shares its bytes, and so does slicing its leading axis on a device; Python slices host tensors too.
+  A page-locked host tensor slices without re-registration for offload and RDMA.
 
 #### Execution contracts
 
@@ -118,15 +119,15 @@ Batch planning and root wiring belong here too.
 - **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors and, per sequence, its cached positions, a `cache::Table` for each cache, and its LoRA adapter (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
 - **Async execution:** buffer dependencies order later launches without host stalls. A Rust `Tensor` copy between a host and a device is `Prepared` work: `.await` runs it, `.submit()` starts it as `Submitted`, and `.output(&mut target)` writes into an existing tensor.
-  A Python copy starts at once. An allocating one returns its result, and in-place `out=` and batched ones return `Submitted`. `wait` and `done` of a handle, a buffer, or a `Dram` tensor observe the same work.
-- **Host exports:** a `Tensor[host.Dram]` shares its memory over DLPack (`torch.from_dlpack`), and a `HostBuffer` over the buffer protocol (`memoryview`).
+  A Python copy starts at once. An allocating one returns its result, and in-place `out=` and batched ones return `Submitted`. `wait` and `done` of a handle or a `Dram` tensor observe the same work.
+- **Host exports:** a `Tensor[host.Dram]` shares its memory over DLPack (`torch.from_dlpack`) and the buffer protocol (`memoryview`).
   While Python holds such an export, a transfer of that memory is refused with `BufferError`, so no DMA races the host's reads and writes.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`: paged blocks of keys and values, or recurrent states. A hybrid model lists several specs, and a call takes one cache for each.
-  A cache allocates its layers or shares buffers the framework owns (`from_layers`), and exposes them for offload and RDMA. Physical lane packing stays private.
+  A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA. Physical lane packing stays private.
 - **Media and diffusion:** `Vision` and `Audio` validate domain inputs (`Image`, `Clip`) into hidden rows.
-  `Diffusion` validates, stages, and places a multi-component pipeline whose component views retain the shared owner.
-  A component's `forward` takes the device and `host::Dram` tensors and returns finished `host::Dram` tensors: a denoiser a `StepInput` for a `StepOutput`, and a video decoder latents and a `VideoTarget`.
-  The plugin turns its framework's own call metadata into these types before the call.
+  `Diffusion` validates, stages, updates (`replace`, `overwrite`), and places a multi-component pipeline whose component views retain the shared owner.
+  Every component's `forward` takes the device and `device::Dram` tensors and returns `device::Dram` tensors: a stateless `Denoiser` maps `Input` (`time`, `condition`, `Latent`) to `Output` and exposes `embed`, `blocks`, and `head` views; `Text` embeds device token IDs; and `Vae` decodes video or audio latents.
+  The plugin adapts framework metadata, solver steps, and caching hooks over these primitives.
 
 #### Python surface
 
@@ -161,8 +162,8 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
-- **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, `Layers`, and `Interleave`. `models/` holds sized definitions that fix constants and bind an upstream architecture to modules.
-- **Execution order:** `models/decoder/schedule.rs` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
+- **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and `Backbone`. `models/` holds only the implemented models: sized definitions that fix constants and compose modules. An upstream architecture without one is listed in the registry alone.
+- **Execution order:** `models/decoder/tokenwise.rs` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
 - **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
 - **Launch boundary:** a kernel meets the host at the `#[device]` entry.
 

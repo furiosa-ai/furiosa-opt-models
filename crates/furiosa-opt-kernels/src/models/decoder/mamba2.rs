@@ -1,10 +1,8 @@
-//! Mamba2, by published size: a size's [`Geometry`] declares its dimensions and catalog
-//! composition.
+//! Mamba2, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every size's mixer is twice as wide as its rows, in heads of 64 features scanned over one
 //!   group's 128-feature state, after a 4-tap causal convolution; no time step is clamped.
 //! - The published size's head reads its embedding's table, and its residual rows stay in FP32.
-//! - [`Model`] is the catalog's composition, over the [`Mamba2ForCausalLM`] template.
 
 use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
@@ -227,34 +225,3 @@ impl Geometry for Size<"130m"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = true;
 }
-
-/// Source: vLLM `vllm/model_executor/models/mamba2.py`.
-pub type Mamba2ForCausalLM<
-    Embedding,
-    Norm,
-    InputProjection,
-    Time,
-    Convolution,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = language::Decoder<
-    Embedding,
-    [residual::Residual<
-        Norm,
-        recurrent::Mamba2<
-            InputProjection,
-            Time,
-            Convolution,
-            Recurrence,
-            OutputGate,
-            OutputProjection,
-        >,
-        Add,
-    >; DEPTH],
-    Norm,
-    Head,
->;

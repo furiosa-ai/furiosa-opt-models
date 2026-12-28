@@ -4,12 +4,12 @@
 //! - Stage 2 streams `Lazy -> Hbm` one leaf at a time, performs direct PDMA for `Staged <-> Hbm`,
 //!   deduplicates tied leaves through [`TieCache`], and manages contiguous `StackedTensor`
 //!   backings for rolled layer stacks.
+//! - A [`StagedTensor`] every chip replicates is repeated for its own upload and freed after it.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::{Hbm, StackedTensor};
 use furiosa_opt_std::prelude::{
@@ -19,8 +19,8 @@ use tokio::task;
 
 use super::{LeafOp, Load, Loader, PatchOp, Path, Transfer};
 use crate::Error;
-use crate::model::diffusion::block_on;
-use crate::tensor::{Delta, Lazy, Source, Staged};
+use crate::tensor::{Delta, Lazy, Source, Staged, StagedTensor};
+use crate::work::block_on;
 
 /// Stage 1: validates the tensor or config at `loader`'s current name and captures a lazy
 /// [`Source`], resolving tied leaves through `loader`'s tie table.
@@ -42,9 +42,9 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Load for Option<So
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
-    /// Materializes this leaf into a shared host tensor laid out as `m![{ C }, { S }]`.
-    pub(crate) fn to_host(&self) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
-        self.read().map(Arc::new)
+    /// Materializes this leaf into shared host memory.
+    pub(crate) fn to_host(&self) -> Result<StagedTensor<D, C, S>, Error> {
+        self.read().map(StagedTensor::new)
     }
 
     /// Streams this leaf (`mmap -> pack -> PDMA`) into a fresh HBM allocation and drops the
@@ -155,44 +155,6 @@ impl TieCache {
     }
 }
 
-/// Materializes `source` through `build`, deduplicating tied leaves via `ties`.
-pub(crate) fn map_source<D, C, S, V>(
-    source: &Source<D, C, S>,
-    ties: &mut TieCache,
-    build: impl FnOnce(HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
-) -> Result<V, Error>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    match source.tie_group() {
-        Some(group) => ties.get_or_try_init(group, || build(source.read()?)),
-        None => build(source.read()?),
-    }
-}
-
-/// Materializes an `N`-layer stack of [`Source`] leaves one layer at a time through `build`.
-pub(crate) fn map_stacked_sources<D, C, S, V, const N: usize>(
-    sources: &[Source<D, C, S>; N],
-    ties: &mut TieCache,
-    mut build: impl FnMut(usize, HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
-) -> Result<[V; N], Error>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    let built = sources
-        .iter()
-        .enumerate()
-        .map(|(layer, source)| map_source(source, ties, |host| build(layer, host)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(built.try_into().ok().expect("one value per layer"))
-}
-
 /// Uploads `host` into a fresh HBM allocation on `device`.
 pub(crate) fn host_to_hbm<D: MaterializableScalar, C: M, S: M>(
     host: &HostTensor<D, m![{ C }, { S }]>,
@@ -223,17 +185,17 @@ pub(crate) fn write_hbm<D: MaterializableScalar, C: M, S: M>(
     })
 }
 
-/// Downloads `hbm` into a shared host tensor laid out as `m![{ C }, { S }]`.
+/// Downloads `hbm` into shared host memory.
 pub(crate) fn hbm_to_host<D: MaterializableScalar, C: M, S: M>(
     hbm: &HbmTensor<D, C, S>,
     device: &mut Device,
     path: &str,
-) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
+) -> Result<StagedTensor<D, C, S>, Error> {
     let read = hbm
         .to_host::<m![{ C }, { S }]>(&mut device.pdma)
         .into_future();
     block_on(task::unconstrained(read))
-        .map(Arc::new)
+        .map(StagedTensor::new)
         .map_err(|source| Error::Device {
             path: path.into(),
             source,
@@ -264,17 +226,15 @@ fn hbm_addr<D: MaterializableScalar, C: M, S: M>(tensor: &HbmTensor<D, C, S>) ->
     alias_hbm(tensor).into_buffer().addr()
 }
 
-fn copy_hbm_into<D: MaterializableScalar, C: M, S: M>(
-    src: &HbmTensor<D, C, S>,
-    dst: &mut HbmTensor<D, C, S>,
+/// Copies the bytes of `src` into `dst` on every chip, without the host.
+fn copy_hbm_into(
+    src: &HbmBuffer,
+    dst: &mut HbmBuffer,
     device: &mut Device,
     path: &str,
 ) -> Result<(), Error> {
-    let transfer = async {
-        let host = src.to_host::<m![{ C }, { S }]>(&mut device.pdma).await?;
-        host.to_hbm::<C, S>(&mut device.pdma).output(dst).await
-    };
-    block_on(task::unconstrained(transfer)).map_err(|source| Error::Device {
+    let copy = src.copy(&mut device.pdma).output(dst).into_future();
+    block_on(task::unconstrained(copy)).map_err(|source| Error::Device {
         path: path.into(),
         source,
     })
@@ -317,7 +277,7 @@ impl StorageToHost {
     fn materialize<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         source: &Source<D, C, S>,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
+    ) -> Result<StagedTensor<D, C, S>, Error> {
         match source.tie_group() {
             Some(group) => self.ties.get_or_try_init(group, || source.to_host()),
             None => source.to_host(),
@@ -330,7 +290,7 @@ impl<'a> LeafOp<'a, Lazy, Staged> for StorageToHost {
         &mut self,
         from: &'a Source<D, C, S>,
         _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
+    ) -> Result<StagedTensor<D, C, S>, Error> {
         self.materialize(from)
     }
 
@@ -338,7 +298,7 @@ impl<'a> LeafOp<'a, Lazy, Staged> for StorageToHost {
         &mut self,
         from: &'a [Source<D, C, S>; N],
         _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
+    ) -> Result<[StagedTensor<D, C, S>; N], Error> {
         let layers = from
             .iter()
             .map(|source| self.materialize(source))
@@ -418,29 +378,28 @@ impl<'d> HostToHbm<'d> {
 impl<'a> LeafOp<'a, Staged, Hbm> for HostToHbm<'_> {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
+        from: &'a StagedTensor<D, C, S>,
         path: &Path,
     ) -> Result<HbmTensor<D, C, S>, Error> {
         let name = path.join();
-        if Arc::strong_count(from) > 1 {
-            let group = Arc::as_ptr(from).addr() as u64;
-            return self
-                .ties
-                .get_or_try_hbm(group, || host_to_hbm(from, self.device, &name));
+        let device = &mut *self.device;
+        let mut upload = || from.with_chips(|host| host_to_hbm(host, device, &name));
+        match from.shared() {
+            Some(group) => self.ties.get_or_try_hbm(group, upload),
+            None => upload(),
         }
-        host_to_hbm(from, self.device, &name)
     }
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
-        from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
+        from: &'a [StagedTensor<D, C, S>; N],
         path: &Path,
     ) -> Result<StackedTensor<D, C, S, N>, Error> {
         let (backing, bytes) = alloc_stacked::<D, C, S, N>(self.device, &path.join())?;
         for (layer, host) in from.iter().enumerate() {
             let layer_path = path.layer(layer);
             let mut slice = stacked_slice::<D, C, S>(&backing, layer, bytes, &layer_path)?;
-            write_hbm(host, &mut slice, self.device, &layer_path)?;
+            host.with_chips(|host| write_hbm(host, &mut slice, self.device, &layer_path))?;
         }
         StackedTensor::try_from(backing).map_err(|source| Error::Device {
             path: path.join(),
@@ -468,7 +427,7 @@ impl<'a> LeafOp<'a, Hbm, Staged> for HbmToHost<'_> {
         &mut self,
         from: &'a HbmTensor<D, C, S>,
         path: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
+    ) -> Result<StagedTensor<D, C, S>, Error> {
         let group = hbm_addr(from) as u64;
         let name = path.join();
         self.ties
@@ -479,7 +438,7 @@ impl<'a> LeafOp<'a, Hbm, Staged> for HbmToHost<'_> {
         &mut self,
         from: &'a StackedTensor<D, C, S, N>,
         path: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
+    ) -> Result<[StagedTensor<D, C, S>; N], Error> {
         let layers = (0..N)
             .map(|layer| {
                 let slice = from.layer(layer);
@@ -506,26 +465,6 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
         from: &'a StackedTensor<D, C, S, N>,
         _: &Path,
     ) -> Result<&'a StackedTensor<D, C, S, N>, Error> {
-        Ok(from)
-    }
-}
-
-pub(super) struct BorrowHostOp;
-
-impl<'a> LeafOp<'a, Staged, &'a Staged> for BorrowHostOp {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
-        _: &Path,
-    ) -> Result<&'a Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
-        Ok(from)
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
-        _: &Path,
-    ) -> Result<&'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
         Ok(from)
     }
 }
@@ -558,18 +497,18 @@ pub(super) struct CloneHostOp;
 impl<'a> LeafOp<'a, Staged, Staged> for CloneHostOp {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        from: &'a Arc<HostTensor<D, m![{ C }, { S }]>>,
+        from: &'a StagedTensor<D, C, S>,
         _: &Path,
-    ) -> Result<Arc<HostTensor<D, m![{ C }, { S }]>>, Error> {
-        Ok(Arc::clone(from))
+    ) -> Result<StagedTensor<D, C, S>, Error> {
+        Ok(from.clone())
     }
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
-        from: &'a [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
+        from: &'a [StagedTensor<D, C, S>; N],
         _: &Path,
-    ) -> Result<[Arc<HostTensor<D, m![{ C }, { S }]>>; N], Error> {
-        Ok(std::array::from_fn(|layer| Arc::clone(&from[layer])))
+    ) -> Result<[StagedTensor<D, C, S>; N], Error> {
+        Ok(from.clone())
     }
 }
 
@@ -614,7 +553,7 @@ impl<'a> PatchOp<'a, Hbm, Delta> for ReplaceHbm<'_> {
             match delta {
                 Some(source) => source.write_hbm(&mut dst, self.upload.device, &layer_path)?,
                 None => {
-                    let src = target.layer(layer);
+                    let (src, mut dst) = (target.layer(layer).into_buffer(), dst.into_buffer());
                     copy_hbm_into(&src, &mut dst, self.upload.device, &layer_path)?;
                 }
             }
@@ -694,7 +633,7 @@ pub(super) struct OverwriteHost {
 impl<'a> PatchOp<'a, Staged, Delta> for OverwriteHost {
     fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
-        target: &mut Arc<HostTensor<D, m![{ C }, { S }]>>,
+        target: &mut StagedTensor<D, C, S>,
         patch: &'a Option<Source<D, C, S>>,
         _: &Path,
     ) -> Result<(), Error> {
@@ -706,7 +645,7 @@ impl<'a> PatchOp<'a, Staged, Delta> for OverwriteHost {
 
     fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
         &mut self,
-        target: &mut [Arc<HostTensor<D, m![{ C }, { S }]>>; N],
+        target: &mut [StagedTensor<D, C, S>; N],
         patch: &'a [Option<Source<D, C, S>>; N],
         _: &Path,
     ) -> Result<(), Error> {
@@ -714,6 +653,214 @@ impl<'a> PatchOp<'a, Staged, Delta> for OverwriteHost {
             if let Some(source) = delta {
                 *slot = self.stage.materialize(source)?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hbm_addr, hbm_to_host};
+    use crate::Error;
+    use crate::checkpoint::{
+        Children, Load, Loader, View, download, load, replace, to_hbm, to_host, upload,
+    };
+    use crate::tensor::{Dtype, Source, StagedTensor, Tensor, host};
+    use furiosa_opt_kernels::tensor::memory::StackedTensor;
+    use furiosa_opt_kernels::tensor::parallel::Shard;
+    use furiosa_opt_std::prelude::*;
+    use std::collections::BTreeMap;
+
+    axes![Out = 8, In = 6];
+
+    type Stored = BTreeMap<String, Tensor<host::Storage>>;
+    type One = m![1];
+    type Table = m![Out, In];
+    /// Rows padded to whole packets, as a kernel lays them out.
+    type Padded = m![Out, In # 8];
+
+    /// A table, a rolled stack of two layers, and a head tied to the table.
+    struct Tree<T, L> {
+        table: T,
+        layers: L,
+        head: T,
+    }
+
+    leaves! {
+        Tree<T, L> { table: T, layers: L, head: T }
+    }
+
+    impl<T: Load, L: Load> Load for Tree<T, L> {
+        fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+            loader.strict(|l| {
+                l.ties(&["table"], |l| {
+                    let mut children = Children::default();
+                    let table = children.ask(l.field("table", "table", T::load))?;
+                    let layers =
+                        children.ask(l.layered("layers", "layers", |l| {
+                            l.field("weight", "weight", L::load)
+                        }))?;
+                    let head = children.ask(l.tied("head", "head", "table", T::load))?;
+                    let ((table, layers), head) = children.node(table.zip(layers).zip(head))?;
+                    Ok(Self {
+                        table,
+                        layers,
+                        head,
+                    })
+                })
+            })
+        }
+    }
+
+    type Resident = Tree<HbmTensor<bf16, One, Table>, StackedTensor<bf16, One, Padded, 2>>;
+    type Sources = Tree<Source<bf16, One, Table>, [Source<bf16, One, Padded>; 2]>;
+
+    /// A BF16 `[Out, In]` tensor whose element at `index` has the bits `first + index`.
+    fn values(first: u16) -> Tensor<host::Storage> {
+        let bits = first..first + (Out::SIZE * In::SIZE) as u16;
+        let bytes = bits.flat_map(u16::to_le_bytes).collect();
+        Tensor::<host::Storage>::from_bytes(bytes, vec![Out::SIZE, In::SIZE], Dtype::Bf16).unwrap()
+    }
+
+    fn stored() -> Stored {
+        let entries = [
+            ("table", 0),
+            ("layers.0.weight", 100),
+            ("layers.1.weight", 200),
+        ];
+        entries
+            .map(|(name, first)| (name.to_owned(), values(first)))
+            .into()
+    }
+
+    fn bytes<C: M, S: M>(tensor: &StagedTensor<bf16, C, S>) -> Vec<u8> {
+        tensor.with_chips(|host| host.clone().into_buffer().into())
+    }
+
+    /// The bytes of a layer: each stored row, then the zeros that pad it to a packet.
+    fn padded(layer: &Tensor<host::Storage>) -> Vec<u8> {
+        let row = In::SIZE * size_of::<bf16>();
+        let mut bytes = Vec::new();
+        for row in layer.bytes().chunks_exact(row) {
+            bytes.extend_from_slice(row);
+            bytes.resize(bytes.len().next_multiple_of(8 * size_of::<bf16>()), 0);
+        }
+        bytes
+    }
+
+    /// Two padded layers and a tied pair keep their bytes from storage through the host to HBM and
+    /// back; layers lie one after another in HBM, and the pair shares one backing in every memory.
+    #[test]
+    fn moves_stacked_and_tied_weights_between_memories() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let stored = stored();
+        let expected = ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
+        let sources = load::<Sources>(View::from_tensors(&stored))?;
+        let staged = to_host::<Resident>(&sources)?;
+        let uploaded = upload::<Resident>(&staged, &mut device)?;
+        let streamed = to_hbm::<Resident>(&sources, &mut device)?;
+        for resident in [&uploaded, &streamed] {
+            assert_eq!(hbm_addr(&resident.table), hbm_addr(&resident.head));
+            let first = hbm_addr(&resident.layers.layer(0));
+            for (at, expected) in expected.iter().enumerate() {
+                let layer = resident.layers.layer(at);
+                assert_eq!(hbm_addr(&layer), first + at * expected.len());
+                assert_eq!(
+                    &bytes(&hbm_to_host(&layer, &mut device, "layer")?),
+                    expected
+                );
+            }
+        }
+        for host in [&staged, &download::<Resident>(&uploaded, &mut device)?] {
+            assert_eq!(bytes(&host.table), stored["table"].bytes());
+            assert!(host.table.shared().is_some());
+            assert_eq!(host.table.shared(), host.head.shared());
+            assert_eq!([bytes(&host.layers[0]), bytes(&host.layers[1])], expected);
+        }
+        Ok(())
+    }
+
+    /// A stack with one changed layer becomes a new one that holds the other layer's bytes too; the
+    /// old stack keeps its own.
+    #[test]
+    fn replaces_one_layer_of_a_stack() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let stored = stored();
+        let [first, second] =
+            ["layers.0.weight", "layers.1.weight"].map(|name| padded(&stored[name]));
+        let sources = load::<Sources>(View::from_tensors(&stored))?;
+        let base = to_hbm::<Resident>(&sources, &mut device)?;
+        let [changed, _] = sources.layers;
+        let delta = Tree {
+            table: None,
+            layers: [None, Some(changed)],
+            head: None,
+        };
+        let replaced = replace::<Resident>(&base, &delta, &mut device)?;
+        for (resident, expected) in [(&base, [&first, &second]), (&replaced, [&first, &first])] {
+            for (at, expected) in expected.into_iter().enumerate() {
+                let layer = resident.layers.layer(at);
+                assert_eq!(
+                    &bytes(&hbm_to_host(&layer, &mut device, "layer")?),
+                    expected
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A load of a stack reports every absent layer together, and a stored copy of a tied weight
+    /// loads only when it equals its target.
+    #[test]
+    fn refuses_missing_layers_and_conflicting_ties() {
+        let mut missing = stored();
+        missing.retain(|name, _| !name.starts_with("layers."));
+        assert!(matches!(
+            load::<Sources>(View::from_tensors(&missing)),
+            Err(Error::Missing(names)) if names == ["layers.0.weight", "layers.1.weight"]
+        ));
+
+        let mut copied = stored();
+        copied.insert("head".into(), values(0));
+        assert!(load::<Sources>(View::from_tensors(&copied)).is_ok());
+        copied.insert("head".into(), values(1));
+        assert!(matches!(
+            load::<Sources>(View::from_tensors(&copied)),
+            Err(Error::InvalidData { name, .. }) if name == "head"
+        ));
+    }
+
+    /// The host keeps one image of a weight four chips replicate and each chip's own of a sharded
+    /// one, and both return from HBM as they were.
+    #[test]
+    fn keeps_one_host_image_of_a_replicated_weight() -> Result<(), Error> {
+        fn moved<C: M + 'static, S: M + 'static>(
+            stored: &Stored,
+            device: &mut Device,
+        ) -> Result<[StagedTensor<bf16, C, S>; 2], Error> {
+            type Leaf<C, S> = HbmTensor<bf16, C, S>;
+            let source = Loader::new(View::from_tensors(stored))
+                .strict(|l| l.field("table", "table", Source::<bf16, C, S>::load))?;
+            let staged = to_host::<Leaf<C, S>>(&source)?;
+            let resident = upload::<Leaf<C, S>>(&staged, device)?;
+            let returned = download::<Leaf<C, S>>(&resident, device)?;
+            Ok([staged, returned])
+        }
+
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
+        let mut stored = stored();
+        stored.retain(|name, _| name == "table");
+        let expected = stored["table"].bytes();
+        for replicated in moved::<m![{ Symbol<Shard<4>> }], Table>(&stored, &mut device)? {
+            assert!(matches!(
+                &replicated,
+                StagedTensor::Replicated(image) if ***image == *expected
+            ));
+            assert_eq!(bytes(&replicated), expected.repeat(4));
+        }
+        for sharded in moved::<m![Out / 2], m![Out % 2, In]>(&stored, &mut device)? {
+            assert!(matches!(sharded, StagedTensor::Sharded(_)));
+            assert_eq!(bytes(&sharded), expected);
         }
         Ok(())
     }

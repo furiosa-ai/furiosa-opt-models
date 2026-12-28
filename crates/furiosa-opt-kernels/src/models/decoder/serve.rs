@@ -1,16 +1,10 @@
 //! Generic launch driver for decoders whose layer stack runs under [`Optimized`]: embedded rows,
 //! the layers, the final norm and the greedy head.
 
-use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::models::decoder::{
-    self, Decode,
-    catalog::{Geometry, Head, KvHeads},
-};
-use crate::modules::generic::Named;
+use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads};
 use crate::modules::language::{Backbone, Normalized, Selected};
 use crate::ops::functional::attention::{full::paged, geometry};
 use crate::ops::functional::embedding::{self, Embedding};
@@ -29,10 +23,8 @@ use crate::tensor::{
 };
 
 pub type Hidden<S> = <S as Geometry>::Hidden;
-pub type Intermediate<S> = <S as Geometry>::Intermediate;
 pub type Vocabulary<S> = <S as Geometry>::Vocabulary;
 pub type Groups<S> = <S as Geometry>::Groups;
-pub type QWidth<S> = <S as Geometry>::Queries;
 pub type Capacity<S> = decoder::Capacity<S>;
 pub type Reach<S> = <S as Decode>::Reach;
 pub type Sequences<S> = <S as Decode>::Sequences;
@@ -96,24 +88,19 @@ type RowsDm<S> = DmTensor<
     m![RowTile128 % 8, { Symbol<Hidden<S>> } % ({ Symbol<Hidden<S>> } / 8)],
 >;
 
-type Embed<S> = Named<
-    "embed_tokens",
-    Embedding<
-        Vocabulary<S>,
-        Hidden<S>,
+type Embed<S> = Embedding<
+    Vocabulary<S>,
+    Hidden<S>,
+    Chip,
+    Weight<
+        m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
         Chip,
-        Weight<
-            m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
-            Chip,
-            HbmTensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
-        >,
+        HbmTensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
     >,
 >;
 
-pub(crate) type DecoderBody<S, Stack, const EPSILON: usize> = Normalized<
-    Backbone<Embed<S>, crate::modules::generic::Layers<Stack>>,
-    Norm<Hidden<S>, EPSILON>,
->;
+pub(crate) type DecoderBody<S, Stack, const EPSILON: usize> =
+    Normalized<Backbone<Embed<S>, Stack>, Norm<Hidden<S>, EPSILON>>;
 /// Runs embedding, the layer stack, and the final norm over the base model, returning the
 /// normalized rows and the selected row mask for the head.
 #[inline]
@@ -149,7 +136,7 @@ where
         body: Backbone { embedding, body },
         norm,
     } = &base.body;
-    embedding.0.forward(
+    embedding.forward(
         &mut *device,
         embedding::Launch {
             ids: &input.tokens,
@@ -171,12 +158,13 @@ where
         cache,
         work: &work_ctx,
     };
-    let out = run_stack(&mut *device, &body.layers, hidden, launch);
+    let out = run_stack(&mut *device, &body, hidden, launch);
     let head = normalize_to_blocked::<S, EPSILON>(&mut *device, norm, &out, live);
     (head, selected)
 }
 
-/// Runs a layer stack alone over the live `rows` of `input`.
+/// Runs a layer stack alone over the live `rows` of `input`. The driver lowers no function item
+/// passed as a value, so `run_stack` is a closure.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_layers<S, Stack, const DEPTH: usize>(

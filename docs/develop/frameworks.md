@@ -18,7 +18,7 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     sequence = furiosa_opt_models.decoder.Sequence(
         tokens.shape[0],
         20,
-        [furiosa_opt_models.decoder.Table.paged(blocks)],
+        [furiosa_opt_models.decoder.cache.Table.paged(blocks)],
         keep=furiosa_opt_models.decoder.Keep.LAST,
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
@@ -30,14 +30,14 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     A page's start location divided by the block size is its block ID:
 
     ```python
-    (spec,) = model.spec.limits.cache
+    (spec,) = model.spec.cache
     block = spec.block_size  # tokens one cache block holds
     pages = [32, 80]  # page-start locations from SGLang's request table
     blocks = [location // block for location in pages]  # [2, 5] for blocks of 16 tokens
     sequence = furiosa_opt_models.decoder.Sequence(
         tokens.shape[0],
         20,
-        [furiosa_opt_models.decoder.Table.paged(blocks)],
+        [furiosa_opt_models.decoder.cache.Table.paged(blocks)],
         keep=furiosa_opt_models.decoder.Keep.LAST,
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
@@ -77,7 +77,7 @@ The full step logic is in [`generation/sequence.py` of vLLM](https://github.com/
 
 The [encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/encoder/mod.rs) returns one BF16 `[rows, spec.output]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: furiosa-opt-models leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for item-count, rank, and output-width guarantees.
 
-`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [Python reference](../reference/python.md)); `to_device(device)` loads each encoder's weights, and `forward(device, inputs)` embeds `encoder.Image` and `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/admission.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder.py).
+`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, and `forward(device, inputs)` embeds `encoder.Image` and `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/admission.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder.py).
 
 Both encoder-only loaders use one chip. SGLang rejects `tp_size != 1` during platform config resolution; vLLM rejects `tensor_parallel_size != 1` before checkpoint verification. Neither silently drops a requested multi-chip layout.
 

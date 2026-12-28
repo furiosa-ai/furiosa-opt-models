@@ -93,7 +93,7 @@ pub(crate) mod gemma4_unified {
 
 pub(crate) mod llava {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+    use furiosa_opt_kernels::models::decoder::Geometry;
     use furiosa_opt_kernels::models::vision_language::llava::Size;
     use serde::Deserialize;
     use std::io;
@@ -821,7 +821,7 @@ pub(crate) mod mllama {
 
 pub(crate) mod qwen3_vl {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+    use furiosa_opt_kernels::models::decoder::Geometry;
     use furiosa_opt_kernels::models::vision_language::qwen3_vl::Size;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;

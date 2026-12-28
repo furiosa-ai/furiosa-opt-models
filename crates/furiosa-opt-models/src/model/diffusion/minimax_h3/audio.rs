@@ -5,15 +5,14 @@
 
 use super::flight::{self, Flight};
 use crate::Error;
-use crate::checkpoint::{borrow, download};
-use crate::model::diffusion::block_on;
-use crate::tensor::{Dtype, Staged, Tensor, alias, host};
+use crate::checkpoint::{borrow, download, overwrite, replace};
+use crate::tensor::{Delta, Dtype, Staged, Tensor, alias, host};
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::functional::convolution::frames::{Stereo, Window};
 use furiosa_opt_kernels::ops::functional::convolution::input::Latent as Channels;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
-use std::sync::Arc;
 
 /// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
 pub(super) const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
@@ -23,13 +22,13 @@ pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SA
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: Arc<audio::Decoder<Chips, Hbm>>,
+    model: audio::Decoder<Chips, Hbm>,
 }
 
 impl Decoder {
     /// Primes the four-chip audio decoder entry on `device` for already uploaded weights.
     pub(super) fn new(
-        model: Arc<audio::Decoder<Chips, Hbm>>,
+        model: audio::Decoder<Chips, Hbm>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
@@ -95,13 +94,33 @@ impl Decoder {
         download::<audio::Decoder>(&self.model, device)
     }
 
+    pub(super) fn replace(
+        &self,
+        delta: &audio::Decoder<Chips, Delta>,
+        device: &mut Device,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            model: replace::<audio::Decoder>(&self.model, delta, device)?,
+        })
+    }
+
+    pub(super) fn overwrite(
+        &mut self,
+        delta: &audio::Decoder<Chips, Delta>,
+        device: &mut Device,
+    ) -> Result<(), Error> {
+        overwrite::<audio::Decoder>(&mut self.model, delta, device)
+    }
+
     /// The same typed input and output allocations as a call; the entry is already primed.
     pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
-        super::memory::measure(device, |device| {
+        let workspace = super::memory::measure(device, |device| {
             let input =
                 audio::Input::<Chips>::alloc(device).map_err(Error::device("audio decoder"))?;
             Workspace::allocate(device, input)
-        })
+        })?;
+        let output = OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
+        Ok(workspace.max(output))
     }
 }
 
@@ -119,7 +138,7 @@ impl Latents {
             ));
         }
         Ok(Self {
-            values: bytemuck::pod_collect_to_vec(latents.bytes()),
+            values: bytemuck::pod_collect_to_vec(latents.bytes()?),
         })
     }
 

@@ -1,4 +1,4 @@
-//! Qwen3 with BF16 weights over the shared BF16 schedule, a module a size: the catalog's tree and
+//! Qwen3 with BF16 weights over the shared BF16 schedule, a module a size: the weight tree and
 //! storage, and how a size's projections divide over a cluster's 256 slices.
 //!
 //! - `HiddenHalf` and `InterHalf` are a cluster's outputs of the hidden and of the feed-forward's
@@ -11,9 +11,9 @@
 use furiosa_opt_std::prelude::*;
 
 use super::EPSILON;
+use crate::Module;
 use crate::models::decoder::{
-    self,
-    catalog::{Geometry, Head, KvHeads},
+    self, Geometry, Head,
     dense::{HeadGainDm, affine},
     form::Affine,
     qwen3,
@@ -27,7 +27,6 @@ use crate::tensor::{
     memory::{Hbm, Layered},
     parallel::Chip,
 };
-use crate::{Module, Optimized, modules::generic::Named};
 
 /// Maps a Qwen3 size marker onto its BF16 tiling [`affine::Config`].
 trait QwenConfig<const DEPTH: usize>:
@@ -44,7 +43,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
-    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             qwen3::Size<N>,
             Affine,
             bf16,
@@ -86,7 +85,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
-    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             qwen3::Size<N>,
             Affine,
             bf16,
@@ -133,7 +132,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     qwen3::Size<N>: QwenConfig<DEPTH>,
     SwiGluDown<<qwen3::Size<N> as Geometry>::Intermediate>: AxisName,
-    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <qwen3::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             qwen3::Size<N>,
             Affine,
             bf16,
@@ -173,8 +172,8 @@ pub mod b0_6 {
         Affine, EPSILON, HeadGainDm, QwenConfig, affine, decoder, head_gains, normalize_head,
     };
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
-    use crate::ops::functional::attention::full::head::Stored;
+    use crate::models::decoder::{Geometry, Head};
+
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -265,8 +264,7 @@ pub mod b0_6 {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,
@@ -309,8 +307,8 @@ pub mod b1_7 {
         Affine, EPSILON, HeadGainDm, QwenConfig, affine, decoder, head_gains, normalize_head,
     };
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
-    use crate::ops::functional::attention::full::head::Stored;
+    use crate::models::decoder::{Geometry, Head};
+
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -401,8 +399,7 @@ pub mod b1_7 {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,
@@ -445,8 +442,8 @@ pub mod b4 {
         Affine, EPSILON, HeadGainDm, QwenConfig, affine, decoder, head_gains, normalize_head,
     };
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
-    use crate::ops::functional::attention::full::head::Stored;
+    use crate::models::decoder::{Geometry, Head};
+
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -537,8 +534,7 @@ pub mod b4 {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,
@@ -581,8 +577,8 @@ pub mod b8 {
         Affine, EPSILON, HeadGainDm, QwenConfig, affine, decoder, head_gains, normalize_head,
     };
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
-    use crate::ops::functional::attention::full::head::Stored;
+    use crate::models::decoder::{Geometry, Head};
+
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -673,8 +669,7 @@ pub mod b8 {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,
@@ -728,11 +723,8 @@ where
 }
 
 #[inline]
-fn gain<S: M, const NAME: &'static str>(
-    device: &mut Device,
-    norm: &Named<NAME, Stored<Head, EPSILON>>,
-) -> HeadGainDm<S> {
-    let gain: Scale<Head> = norm.0.weight.tensor.to_dm(&mut device.tdma);
+fn gain<S: M>(device: &mut Device, norm: &Stored<Head, EPSILON>) -> HeadGainDm<S> {
+    let gain: Scale<Head> = norm.weight.tensor.to_dm(&mut device.tdma);
     // SAFETY: every slice holds the same gain, whatever its coordinates are called.
     unsafe { gain.reshape() }
 }

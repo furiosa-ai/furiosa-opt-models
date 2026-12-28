@@ -138,11 +138,10 @@ mod tests {
         crate::tensor::tests::run_on_device(
             c"
 Clip, Image = engine.encoder.Clip, engine.encoder.Image
-buffer = engine.DramBuffer(device, 16)
-rows = engine.Tensor.from_buffer(buffer, [2, 4], 'bfloat16')
+rows = engine.Tensor.empty([2, 4], 'bfloat16', device=device)
 Clip(rows)
 Image(rows, [(0, 0), (1, 0)])
-flat = engine.Tensor.from_buffer(buffer, [2], 'bfloat16')
+flat = engine.Tensor.empty([2], 'bfloat16', device=device)
 for call, error in (
     (lambda: Clip(flat), ValueError),
     (lambda: Image(rows, [(0, 0)]), ValueError),

@@ -12,14 +12,8 @@ pub use crate::models::decoder::channel_fp8::{
     Projections, QCodes, QE, QS, QWeight, QWidth, Reach, Sequences, Slots, Waves, Windows,
 };
 use crate::models::decoder::serve::{self as driver, SCALE};
-use crate::models::decoder::{
-    self,
-    catalog::{Geometry, Head},
-    form::BlockScaled,
-    qwen3::LmHead,
-};
+use crate::models::decoder::{self, Geometry, Head, form::BlockScaled, qwen3::LmHead};
 use crate::modules::attention::NormalizedQkv;
-use crate::modules::generic::Named;
 use crate::ops::functional::normalization::RmsNorm;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
@@ -59,11 +53,7 @@ impl channel_fp8::Spec for Spec {
     type Inter32nd = Inter32nd;
     type Inter64th = Inter64th;
     type DownRegister<R: AxisName> = m![R / 8, Intermediate % Inter64th];
-    type Qkv<X: Memory> = NormalizedQkv<
-        Projections<X>,
-        Named<"q_norm", Norm<Head, X>>,
-        Named<"k_norm", Norm<Head, X>>,
-    >;
+    type Qkv<X: Memory> = NormalizedQkv<Projections<X>, Norm<Head, X>, Norm<Head, X>>;
     type HeadGain<S: M> = HeadGainDm<S>;
 
     #[inline]
@@ -85,9 +75,9 @@ impl channel_fp8::Spec for Spec {
         Contramap<HeadGainDm<K>, Tdma>:
             for<'a> Module<&'a HbmTensor<bf16, Chip, m![Head]>, Output = HeadGainDm<K>>,
     {
-        let query = qkv.query_norm.0.weight.tensor.layer(layer);
+        let query = qkv.query_norm.weight.tensor.layer(layer);
         let query = Contramap::<HeadGainDm<Q>, Tdma>::new().forward(device, &query);
-        let key = qkv.key_norm.0.weight.tensor.layer(layer);
+        let key = qkv.key_norm.weight.tensor.layer(layer);
         let key = Contramap::<HeadGainDm<K>, Tdma>::new().forward(device, &key);
         (query, key)
     }
@@ -132,7 +122,7 @@ pub type Qkv<X = Hbm> = <Spec as channel_fp8::Spec>::Qkv<X>;
 pub type Ffn<X = Hbm> = channel_fp8::Ffn<Spec, X>;
 pub type Layer<X = Hbm> = channel_fp8::Layer<Spec, EPSILON, X>;
 pub type Stack<const L: usize> = channel_fp8::Stack<Spec, L, EPSILON>;
-pub type Catalog<X = Hbm> = channel_fp8::Catalog<Spec, DEPTH, EPSILON, X>;
+pub type Tree<X = Hbm> = channel_fp8::Tree<Spec, DEPTH, EPSILON, X>;
 pub type Body<X = Hbm> = channel_fp8::Body<Spec, DEPTH, EPSILON, X>;
 pub type Base = channel_fp8::Base<Spec, DEPTH, EPSILON>;
 
@@ -163,10 +153,7 @@ impl<'i, 'a, 's, 'b>
 
 pub mod serve {
     use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Spec, Stack, Work};
-    use crate::models::decoder::{
-        catalog::{Head, KvHeads},
-        channel_fp8,
-    };
+    use crate::models::decoder::{Head, KvHeads, channel_fp8};
     use crate::ops::functional::rotary::Rotation;
     use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
     use furiosa_opt_std::prelude::*;

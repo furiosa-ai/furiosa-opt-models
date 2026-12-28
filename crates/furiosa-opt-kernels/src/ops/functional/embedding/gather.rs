@@ -4,9 +4,7 @@ use crate::Module;
 use crate::ops::functional::attention::table::{self, Access, Offsets};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::{
-    axis::Tile, live::Live, mapping::RowGroups as Layout, parallel::Chip, scalar::Value,
-};
+use crate::tensor::{live::Live, mapping::RowGroups as Layout, parallel::Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};
 
@@ -168,10 +166,6 @@ impl<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static> Rows<'a, D, W,
     /// The rows the source holds, read by the device from the uploaded count.
     pub(crate) fn live(&self) -> Live<(), R> {
         Live::<(), R>::read(&self.count)
-    }
-
-    pub(crate) fn source(&self) -> &'a RowStorage<W, D, Chips> {
-        self.source
     }
 }
 

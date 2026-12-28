@@ -53,13 +53,12 @@ pub(crate) type Pairs<G, Heads, Head> =
 
 #[cfg(test)]
 mod tests {
-    use super::group::{TilePair, Tiles};
+    use super::group::{PairOrTile, TilePair, Tiles};
     use super::launch::Normalized;
     use super::matrix::Dense;
     use super::*;
     use crate::Module;
     use crate::module::Begin;
-    use crate::module::Either;
     use crate::modules::attention::{KeyValue, Projection};
     use crate::ops::functional::attention::full::head;
     use crate::ops::functional::attention::geometry::Hidden;
@@ -70,7 +69,7 @@ mod tests {
     use crate::ops::functional::rotary::{Rotary, Row, SplitHalf};
     use crate::tensor::Weight;
     use crate::tensor::live::{self, Fill, Live, Spill};
-    use crate::tensor::quant::fp8::Cancelled;
+
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -85,7 +84,8 @@ mod tests {
     type KeyRows = HbmTensor<bf16, Chip, m![All, KvHeads, Head]>;
     type Single = Tiles<1>;
     /// A period's projected queries, keys and values: a pair's or a single tile's.
-    type Projected<QP, QS, KP, KS, VP, VS> = (Either<QP, QS>, Either<KP, KS>, Either<VP, VS>);
+    type Projected<QP, QS, KP, KS, VP, VS> =
+        (PairOrTile<QP, QS>, PairOrTile<KP, KS>, PairOrTile<VP, VS>);
 
     type Matrices = Projection<
         Affine<Dense<H, QueryHeads, Head>, ()>,
@@ -143,7 +143,7 @@ mod tests {
                     rows.spill(&mut *device, &spanned, (tile, live.rows()));
                 }
                 let mut outputs = (QueryRows::new(), KeyRows::new(), KeyRows::new());
-                let mut project = |device: &mut Device, period: Live<Either<_, _>, All>| {
+                let mut project = |device: &mut Device, period: Live<PairOrTile<_, _>, All>| {
                     let rows = period.value();
                     let projected = (
                         query.forward(&mut *device, (rows, live, &mut ())),
@@ -158,19 +158,24 @@ mod tests {
                     let begin = Begin(launch.period::<TilePair>(&rows, 0));
                     value.forward(&mut *device, (begin, live));
                 }
-                for at in 0..pairs {
-                    let next = launch.period::<TilePair>(&rows, at);
-                    let period = value.forward(&mut *device, (next, live));
-                    project(
-                        &mut *device,
-                        live.tile::<Pair>(at).with(Either::Left(period)),
-                    );
+                // The pairs of each span in turn, in one launch.
+                for span in 0..live.count::<Span>() {
+                    let first = span * (Span::SIZE / Pair::SIZE);
+                    for at in 0..(pairs - first.min(pairs)).min(Span::SIZE / Pair::SIZE) {
+                        let at = first + at;
+                        let next = launch.period::<TilePair>(&rows, at);
+                        let period = value.forward(&mut *device, (next, live));
+                        project(
+                            &mut *device,
+                            live.tile::<Pair>(at).with(PairOrTile::Pair(period)),
+                        );
+                    }
                 }
                 for _ in 0..live.count::<Tile>() % 2 {
                     let next = launch.period::<Single>(&rows, pairs);
                     let period = value.forward(&mut *device, (next, live));
                     let single = live.tile::<Tile>(2 * pairs);
-                    project(&mut *device, single.with(Either::Right(period)));
+                    project(&mut *device, single.with(PairOrTile::Tile(period)));
                 }
                 outputs
             }
@@ -260,7 +265,7 @@ mod tests {
     >;
     /// A launch's queries, `G` for each key and value head, as attention reads them.
     type Grouped<G> = HbmTensor<bf16, Chip, m![All, KvHeads, G, Head]>;
-    type Period = Either<
+    type Period = PairOrTile<
         super::matrix::Period<Narrow, TilePair, All>,
         super::matrix::Period<Narrow, Single, All>,
     >;
@@ -297,16 +302,16 @@ mod tests {
         let start = period.start();
         let (query, key, value) = period.into_value();
         match query {
-            Either::Left(rows) => store(&mut *device, &rows.rows(), queries, start),
-            Either::Right(rows) => store(&mut *device, &rows.rows(), queries, start),
+            PairOrTile::Pair(rows) => store(&mut *device, &rows.rows(), queries, start),
+            PairOrTile::Tile(rows) => store(&mut *device, &rows.rows(), queries, start),
         }
         match key {
-            Either::Left(rows) => store(&mut *device, &rows.rows(), keys, start),
-            Either::Right(rows) => store(&mut *device, &rows.rows(), keys, start),
+            PairOrTile::Pair(rows) => store(&mut *device, &rows.rows(), keys, start),
+            PairOrTile::Tile(rows) => store(&mut *device, &rows.rows(), keys, start),
         }
         match value {
-            Either::Left(rows) => store(&mut *device, &rows.rows(), values, start),
-            Either::Right(rows) => store(device, &rows.rows(), values, start),
+            PairOrTile::Pair(rows) => store(&mut *device, &rows.rows(), values, start),
+            PairOrTile::Tile(rows) => store(device, &rows.rows(), values, start),
         }
     }
 
@@ -495,13 +500,13 @@ mod tests {
             let period = value.forward(&mut *device, (next, live));
             store(
                 &mut *device,
-                live.tile::<Pair>(at).with(Either::Left(period)),
+                live.tile::<Pair>(at).with(PairOrTile::Pair(period)),
             );
         }
         for _ in 0..live.count::<Tile>() % 2 {
             let next = launch.period::<Single>(rows, pairs);
             let period = value.forward(&mut *device, (next, live));
-            let single = live.tile::<Tile>(2 * pairs).with(Either::Right(period));
+            let single = live.tile::<Tile>(2 * pairs).with(PairOrTile::Tile(period));
             store(&mut *device, single);
         }
         retained

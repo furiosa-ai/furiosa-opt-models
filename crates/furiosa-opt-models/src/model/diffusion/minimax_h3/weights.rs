@@ -6,15 +6,70 @@
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{
-    Children, Load, Loader, Transfer, View, clone_host, to_hbm, to_host, upload,
+    Children, Load, Loader, Transfer, View, clone_host, replace_host, to_hbm, to_host, upload,
 };
-use crate::tensor::{Lazy, Staged};
+use crate::tensor::{self, Lazy, Staged};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::DEFAULT_MAX_TEXT;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::Device;
+
+/// Partial weight updates parsed from a tensor map under the pipeline's component prefixes.
+pub(crate) struct Delta {
+    pub(super) denoiser: Denoiser<tensor::Delta>,
+    pub(super) video: video::Decoder<Chips, tensor::Delta>,
+    pub(super) audio: audio::Decoder<Chips, tensor::Delta>,
+    pub(super) text: super::text::Delta,
+}
+
+impl Delta {
+    pub(crate) fn from_inputs(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
+        Loader::delta(updates).strict(|loader| {
+            let text = super::text::Weights::load_delta(loader, inputs)?;
+            let layout = inputs.layout();
+            let mut children = Children::default();
+            let denoiser = children.ask(loader.field(
+                "denoiser",
+                layout.transformer().tensor_prefix(),
+                |l| {
+                    l.ignore("rope.inv_freq");
+                    Denoiser::<tensor::Delta>::load(l)
+                },
+            ))?;
+            let video =
+                children.ask(
+                    loader.field("video", layout.video_vae().tensor_prefix(), |l| {
+                        l.strict(|l| {
+                            l.ignore("encoder");
+                            l.ignore("quant_conv");
+                            l.ignore("decoder.mask_token");
+                            video::Decoder::<Chips, tensor::Delta>::load(l)
+                        })
+                    }),
+                )?;
+            let audio =
+                children.ask(
+                    loader.field("audio", layout.audio_vae().tensor_prefix(), |l| {
+                        l.strict(|l| {
+                            for prefix in ["encoder", "pre_block", "logs_proj", "mean_proj"] {
+                                l.ignore(prefix);
+                            }
+                            audio::Decoder::<Chips, tensor::Delta>::load(l)
+                        })
+                    }),
+                )?;
+            let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;
+            Ok(Self {
+                denoiser,
+                video,
+                audio,
+                text,
+            })
+        })
+    }
+}
 
 /// A memory on the host whose trees a device takes.
 pub(crate) trait Placeable: Memory + Sized {
@@ -52,6 +107,19 @@ impl Clone for Prepared {
             audio: clone_host::<audio::Decoder>(&self.audio),
             text: self.text.clone(),
         }
+    }
+}
+
+impl Prepared {
+    pub(crate) fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
+        let delta = Delta::from_inputs(updates, &self.inputs)?;
+        Ok(Self {
+            inputs: self.inputs.clone(),
+            denoiser: replace_host::<Denoiser>(&self.denoiser, &delta.denoiser)?,
+            video: replace_host::<video::Decoder>(&self.video, &delta.video)?,
+            audio: replace_host::<audio::Decoder>(&self.audio, &delta.audio)?,
+            text: self.text.replace(&delta.text)?,
+        })
     }
 }
 

@@ -2,7 +2,7 @@
 
 Diffusion support uses each framework's native API, and furiosa-opt-models runs supported model computation on RNGD.
 The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
-To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/python.md#diffusion-pipelines).
+To run a pipeline's components without a framework, see [Diffusion pipelines](../reference/models.md#diffusion-pipelines).
 
 ## Framework integrations
 
@@ -67,7 +67,7 @@ Each framework uses one control worker to drive four selected chips; replace the
     --cache-backend tea_cache --cache-config '{"rel_l1_thresh": 0.17}'
     ```
 
-    furiosa-opt-models retains H3 probe and residual rows; Omni applies the scalar policy and resets retained rows for each generation.
+    The vLLM-Omni hook owns probe and residual state in framework memory and drives the denoiser's stateless `embed()`, `blocks()`, and `head()` stages over device tensors.
 
 === "SGLang Diffusion"
 
@@ -123,7 +123,7 @@ Extra encoder chips and separate resident text stages are also outside scope.
 
 SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. furiosa-opt-models serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
-furiosa-opt-models refuses still-image decoding (`VideoTarget.Image`), KV-cache options, batch-invariant attention tiling, and partial-layer loading.
+furiosa-opt-models refuses still-image decoding, KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
 ### Tests
@@ -141,13 +141,6 @@ hf download MiniMaxAI/MiniMax-H3 \
 #### furiosa-opt-models tests
 
 The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
-To run the four-chip attention and exchange case, make four free chips available before starting.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  ops::functional::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
-  -- --exact --test-threads 1
-```
 
 #### Framework generation
 
@@ -173,14 +166,14 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
 #### Native binding reference and lifecycle
 
-A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and admission/callback/cache checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
+A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The callback failure, cache recovery, and queued reset cases use deterministic synthetic conditioning and require only the local checkpoint; only the raw-reference case requires private capture assets.
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The submodule equivalence case uses deterministic synthetic conditioning and verifies that `embed -> blocks -> head` matches `Denoiser.forward` with only the local checkpoint; only the raw-reference case requires private capture assets.
 Keep reference files and test logs in private storage. The reference oracle is independent of the two frontend generation contracts; neither frontend requires a separate SGLang-specific oracle.
 
 ### Checkpoint access

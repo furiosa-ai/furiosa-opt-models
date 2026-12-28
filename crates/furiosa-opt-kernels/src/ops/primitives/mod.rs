@@ -40,7 +40,6 @@ pub(crate) use zip_with::Term;
 pub use zip_with::{Interleave, Unzip, ZipWith};
 
 pub(crate) mod contramap;
-pub mod copy;
 mod flat_map;
 mod float;
 pub(crate) mod fold;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::mapping::{
-    AdalnLayout, Chip, DownLayout, FullMod, Head, HeadNormLayout, NormLayout, OutLayout, QkvLayout,
+    self, AdalnLayout, Chip, DownLayout, FullMod, HeadNormLayout, NormLayout, OutLayout, QkvLayout,
     TimeFeatures, UpLayout, Width,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{BlockWeights, host};
@@ -15,18 +15,17 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
     BlockedHeadProjection, DeferredQkv,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
+    RefinerBlock, RefinerStack, Unpositioned,
 };
-use furiosa_opt_kernels::modules::diffusion::PairedHead;
-use furiosa_opt_kernels::modules::generic::Named;
+use furiosa_opt_kernels::modules::diffusion::{Head, PairedHead};
 use furiosa_opt_kernels::tensor::mapping::Reshape;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
+use super::super::{HostReader, Target, load_host, load_pair};
 use crate::Error;
 use crate::checkpoint::view::StoredEntry;
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::{Lazy, Source};
 
 parameters! {
     Model<E, R, B, H> {
@@ -39,18 +38,38 @@ parameters! {
 
 // TiedHeads
 
-impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>> {
+fn head<Modulation: Load, Norm: Load, Projection: Load>(
+    loader: &mut Loader<'_>,
+    projection: &str,
+) -> Result<Head<Modulation, Norm, Projection>, Error> {
+    let mut children = Children::default();
+    let modulation =
+        children.ask(loader.field("modulation", "adaln_proj.linear", Modulation::load))?;
+    let norm = children.ask(loader.field("norm", "norm", Norm::load))?;
+    let projection = children.ask(loader.field("projection", projection, Projection::load))?;
+    children
+        .node(modulation.zip(norm).zip(projection))
+        .map(|((modulation, norm), projection)| Head {
+            modulation,
+            norm,
+            projection,
+        })
+}
+
+impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
+    for TiedHeads<PairedHead<Head<VM, VN, VP>, Head<AM, AN, AP>>>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("final_layer", "final_layer", |l| {
                 // Both heads read these checkpoint subtrees at the same physical prefix.
                 l.ties(&["adaln_proj.linear", "norm"], |l| {
                     let mut children = Children::default();
-                    let video = children.ask(l.field("video", "", V::load))?;
-                    let audio = children.ask(l.tied("audio", "", "", A::load))?;
+                    let video = children.ask(l.field("video", "", |l| head(l, "video_out")))?;
+                    let audio = children.ask(l.tied("audio", "", "", |l| head(l, "audio_out")))?;
                     children
                         .node(video.zip(audio))
-                        .map(|(video, audio)| Self(Named(PairedHead { video, audio })))
+                        .map(|(video, audio)| Self(PairedHead { video, audio }))
                 })
             })
         })
@@ -66,22 +85,8 @@ leaves! {
 const ATTENDED: usize = 7168;
 const INTERMEDIATE: usize = 14336;
 
-/// A joint block's tensors as its checkpoint stores them, `[outputs, inputs]`.
-const STORED: [(&str, &[usize]); 10] = [
-    (
-        "adaln_proj.linear.weight",
-        &[FullMod::SIZE, TimeFeatures::SIZE],
-    ),
-    ("adaln_proj.linear.bias", &[FullMod::SIZE]),
-    ("norm1.weight", &[Width::SIZE]),
-    ("norm2.weight", &[Width::SIZE]),
-    ("attn.qkv_proj.weight", &[3 * ATTENDED, Width::SIZE]),
-    ("attn.q_norm.weight", &[Head::SIZE]),
-    ("attn.k_norm.weight", &[Head::SIZE]),
-    ("attn.out_proj.weight", &[Width::SIZE, ATTENDED]),
-    ("mlp.fc1.weight", &[2 * INTERMEDIATE, Width::SIZE]),
-    ("mlp.fc2.weight", &[Width::SIZE, INTERMEDIATE]),
-];
+/// A leaf in the layout `E` its kernel reads.
+type Packed<E> = HostReader<bf16, m![{ Chip }, { E }]>;
 
 /// A stored BF16 tensor, read when a leaf that takes from it is packed.
 struct Stored {
@@ -90,8 +95,10 @@ struct Stored {
 }
 
 impl Stored {
-    fn find(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Arc<Self>, Error> {
-        let (name, (dtype, stored)) = loader.header()?;
+    /// The tensor `[outputs, inputs]` stored as `segment` below the current name.
+    fn find(loader: &mut Loader<'_>, segment: &str, shape: &[usize]) -> Result<Arc<Self>, Error> {
+        let header = loader.field(segment, segment, |l| l.header());
+        let (name, (dtype, stored)) = header?;
         Checkpoint::admit_bf16(dtype, &name)?;
         if stored != shape {
             return Err(Error::InvalidData {
@@ -123,51 +130,123 @@ impl Stored {
     fn leaf<E: M + 'static>(
         self: &Arc<Self>,
         pack: impl Fn(&[bf16]) -> HostTensor<bf16, m![{ Chip }, { E }]> + Send + Sync + 'static,
-    ) -> Source<bf16, Chip, E> {
+    ) -> Packed<E> {
         let stored = Arc::clone(self);
-        Source::new(move || stored.read(&pack))
+        Arc::new(move || stored.read(&pack))
     }
 }
 
-/// Every leaf is packed from the mapped checkpoint on its own, when a later stage takes it.
-impl Load for BlockWeights<Lazy> {
+/// Two stored tensors that one leaf holds, refused together when either is absent.
+fn both(
+    loader: &mut Loader<'_>,
+    [first, second]: [(&str, &[usize]); 2],
+) -> Result<[Arc<Stored>; 2], Error> {
+    let mut children = Children::default();
+    let first = children.ask(Stored::find(loader, first.0, first.1))?;
+    let second = children.ask(Stored::find(loader, second.0, second.1))?;
+    let (first, second) = children.node(first.zip(second))?;
+    Ok([first, second])
+}
+
+/// The halves of the tensor stored as `segment`, each a leaf that `pack` lays out.
+fn halves<X: Memory, E: M + 'static>(
+    loader: &mut Loader<'_>,
+    segment: &str,
+    shape: &[usize],
+    pack: fn(&[bf16], usize) -> HostTensor<bf16, m![{ Chip }, { E }]>,
+) -> Result<[X::Tensor<bf16, Chip, E>; 2], Error>
+where
+    (X::Tensor<bf16, Chip, E>, X::Tensor<bf16, Chip, E>): Target<(Packed<E>, Packed<E>)>,
+{
+    let (first, second) = load_pair(loader, |l| {
+        let stored = Stored::find(l, segment, shape)?;
+        let half = |half| stored.leaf(move |weight| pack(weight, half));
+        Ok((half(0), half(1)))
+    })?;
+    Ok([first, second])
+}
+
+/// Every leaf is packed from the checkpoint on its own, when a later stage takes it.
+impl<X: Memory> Load for BlockWeights<X>
+where
+    X::Tensor<bf16, Chip, AdalnLayout>: Target<Packed<AdalnLayout>>,
+    X::Tensor<bf16, Chip, NormLayout>: Target<Packed<NormLayout>>,
+    X::Tensor<bf16, Chip, QkvLayout>: Target<Packed<QkvLayout>>,
+    X::Tensor<bf16, Chip, HeadNormLayout>: Target<Packed<HeadNormLayout>>,
+    X::Tensor<bf16, Chip, OutLayout>: Target<Packed<OutLayout>>,
+    (
+        X::Tensor<bf16, Chip, UpLayout>,
+        X::Tensor<bf16, Chip, UpLayout>,
+    ): Target<(Packed<UpLayout>, Packed<UpLayout>)>,
+    (
+        X::Tensor<bf16, Chip, DownLayout>,
+        X::Tensor<bf16, Chip, DownLayout>,
+    ): Target<(Packed<DownLayout>, Packed<DownLayout>)>,
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let stored = STORED
-                .iter()
-                .map(|(name, shape)| children.ask(l.field(name, name, |l| Stored::find(l, shape))))
-                .collect::<Result<Vec<_>, _>>()?;
-            let stored = children.node(stored.into_iter().collect::<Option<Vec<_>>>())?;
-            let [
-                adaln,
-                bias,
-                norm1,
-                norm2,
-                qkv,
-                q_norm,
-                k_norm,
-                out_proj,
-                fc1,
-                fc2,
-            ] = <[Arc<Stored>; STORED.len()]>::try_from(stored)
-                .ok()
-                .expect("one tensor per name");
-            Ok(Self {
-                adaln: Source::new(move || {
-                    bias.read(|bias| adaln.read(|weight| host::pack_adaln(weight, bias)))?
-                }),
-                norm1: norm1.leaf(host::pack_norm),
-                qkv_proj: qkv.leaf(host::pack_qkv),
-                qk_norm: Source::new(move || {
-                    q_norm.read(|query| k_norm.read(|key| host::pack_head_norms(query, key)))?
-                }),
-                out_proj: out_proj.leaf(host::pack_out),
-                norm2: norm2.leaf(host::pack_norm),
-                gate_proj: [0, 1].map(|half| fc1.leaf(move |weight| host::pack_gate(weight, half))),
-                up_proj: [0, 1].map(|half| fc1.leaf(move |weight| host::pack_up(weight, half))),
-                down_proj: [0, 1].map(|half| fc2.leaf(move |weight| host::pack_down(weight, half))),
-            })
+            let adaln = children.ask(load_host(l, |l| {
+                let weight: &[usize] = &[FullMod::SIZE, TimeFeatures::SIZE];
+                let [weight, bias] = both(
+                    l,
+                    [
+                        ("adaln_proj.linear.weight", weight),
+                        ("adaln_proj.linear.bias", &[FullMod::SIZE]),
+                    ],
+                )?;
+                Ok(Arc::new(move || {
+                    bias.read(|bias| weight.read(|weight| host::pack_adaln(weight, bias)))?
+                }))
+            }))?;
+            let mut norm = |name| {
+                children.ask(load_host(l, |l| {
+                    Ok(Stored::find(l, name, &[Width::SIZE])?.leaf(host::pack_norm))
+                }))
+            };
+            let norm1 = norm("norm1.weight")?;
+            let norm2 = norm("norm2.weight")?;
+            let qkv_proj = children.ask(load_host(l, |l| {
+                let shape = [3 * ATTENDED, Width::SIZE];
+                Ok(Stored::find(l, "attn.qkv_proj.weight", &shape)?.leaf(host::pack_qkv))
+            }))?;
+            let qk_norm = children.ask(load_host(l, |l| {
+                let gain: &[usize] = &[mapping::Head::SIZE];
+                let names = ["attn.q_norm.weight", "attn.k_norm.weight"];
+                let [query, key] = both(l, names.map(|name| (name, gain)))?;
+                Ok(Arc::new(move || {
+                    query.read(|query| key.read(|key| host::pack_head_norms(query, key)))?
+                }))
+            }))?;
+            let out_proj = children.ask(load_host(l, |l| {
+                let shape = [Width::SIZE, ATTENDED];
+                Ok(Stored::find(l, "attn.out_proj.weight", &shape)?.leaf(host::pack_out))
+            }))?;
+            let fc1 = [2 * INTERMEDIATE, Width::SIZE];
+            let gate_proj =
+                children.ask(halves::<X, _>(l, "mlp.fc1.weight", &fc1, host::pack_gate))?;
+            let up_proj = children.ask(halves::<X, _>(l, "mlp.fc1.weight", &fc1, host::pack_up))?;
+            let fc2 = [Width::SIZE, INTERMEDIATE];
+            let down_proj =
+                children.ask(halves::<X, _>(l, "mlp.fc2.weight", &fc2, host::pack_down))?;
+            let attention = adaln.zip(norm1).zip(qkv_proj.zip(qk_norm).zip(out_proj));
+            let mlp = norm2.zip(gate_proj.zip(up_proj).zip(down_proj));
+            children.node(attention.zip(mlp)).map(
+                |(
+                    ((adaln, norm1), ((qkv_proj, qk_norm), out_proj)),
+                    (norm2, ((gate_proj, up_proj), down_proj)),
+                )| Self {
+                    adaln,
+                    norm1,
+                    qkv_proj,
+                    qk_norm,
+                    out_proj,
+                    norm2,
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                },
+            )
         })
     }
 }
@@ -198,7 +277,7 @@ parameters! {
 }
 
 parameters! {
-    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "", 1: FinalNorm = "" }
+    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "blocks", 1: FinalNorm = "final_norm" }
 }
 
 parameters! {
@@ -217,10 +296,6 @@ parameters! {
 }
 
 parameters! {
-    UnrolledRange => Self,
-}
-
-parameters! {
     [Projection; View] BlockedHeadProjection<Projection, View>;
     In<X> = BlockedHeadProjection<Projection::In<X>, View>;
     { projection: Projection = ""; reshape: Reshape::new() }
@@ -236,7 +311,7 @@ mod tests {
 
     use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::BlockWeights;
 
-    use super::STORED;
+    use super::{ATTENDED, INTERMEDIATE};
     use crate::checkpoint::{View, load_at};
     use crate::tensor::{Lazy, TensorMeta};
     use crate::{Dtype, Error};
@@ -245,8 +320,20 @@ mod tests {
     /// refuses a tensor of another shape.
     #[test]
     fn a_joint_block_takes_the_tensors_its_checkpoint_stores() {
-        let headers: BTreeMap<String, TensorMeta> = STORED
-            .iter()
+        let stored: [(&str, &[usize]); 10] = [
+            ("adaln_proj.linear.weight", &[96768, 2688]),
+            ("adaln_proj.linear.bias", &[96768]),
+            ("norm1.weight", &[5376]),
+            ("norm2.weight", &[5376]),
+            ("attn.qkv_proj.weight", &[3 * ATTENDED, 5376]),
+            ("attn.q_norm.weight", &[128]),
+            ("attn.k_norm.weight", &[128]),
+            ("attn.out_proj.weight", &[5376, ATTENDED]),
+            ("mlp.fc1.weight", &[2 * INTERMEDIATE, 5376]),
+            ("mlp.fc2.weight", &[5376, INTERMEDIATE]),
+        ];
+        let headers: BTreeMap<String, TensorMeta> = stored
+            .into_iter()
             .map(|(name, shape)| {
                 let meta = TensorMeta {
                     dtype: Dtype::Bf16,

@@ -9,8 +9,8 @@ use std::time::Instant;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
+use furiosa_opt_std::prelude::{Device, Topology};
 
 /// The hub repository and revision of Llama-3-8B this test reads.
 const LLAMA: (&str, &str) = (
@@ -72,11 +72,10 @@ fn checkpoint(hub: (&str, &str)) -> Checkpoint {
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
 async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
-    let buffer = HostBufferSlice::from(&token.to_le_bytes()[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
+    let stored =
+        Tensor::<host::Storage>::from_bytes(token.to_le_bytes().to_vec(), vec![1], Dtype::I32)
+            .unwrap();
+    let ids = stored.to_device(device).await.unwrap();
     let sequence = Sequence {
         len: NonZeroUsize::MIN,
         past: position,
@@ -90,14 +89,8 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
 
 /// The I32 token of a one-row output, read back once its call completed.
 async fn token(device: &mut Device, tokens: Tensor) -> i32 {
-    let mut host = [0; 4];
-    tokens
-        .buffer()
-        .to_host(&mut device.pdma)
-        .output(&mut host[..])
-        .await
-        .unwrap();
-    i32::from_le_bytes(host)
+    let host = tokens.to_host(device).await.unwrap();
+    i32::from_le_bytes(host.bytes().unwrap().try_into().unwrap())
 }
 
 /// The `count` tokens the checkpoint of `hub`, loaded by the options' selection and decoded one
@@ -114,7 +107,7 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);

@@ -81,7 +81,7 @@ class Decoder:
         located = checkpoint.located(settings, config.load_config.download_dir)
         mapped = located.mapped()
         model = root(mapped, options)
-        window = model.spec.limits.window
+        window = model.spec.window
         if settings.max_model_len > window:
             raise Refused("max_model_len", f"requires max_model_len at most {window}")
         tensor = config.parallel_config.tensor_parallel_size
@@ -99,4 +99,4 @@ class Decoder:
     @property
     def rows(self) -> int:
         """Rows one call runs at most."""
-        return self.model.spec.limits.rows
+        return self.model.spec.rows

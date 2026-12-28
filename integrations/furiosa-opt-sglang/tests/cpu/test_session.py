@@ -31,10 +31,10 @@ VOCABULARY = 5
 class Device:
     """Copies between arrays that stand in for device buffers."""
 
-    def copy(self, pairs: Sequence[tuple[NDArray[np.int32], NDArray[np.int32]]]) -> None:
+    def copy(self, pairs: Sequence[tuple[Tensor, Tensor]]) -> None:
         for source, target in pairs:
-            assert source.shape == target.shape
-            target[:] = source
+            assert source.buffer.shape == target.buffer.shape
+            target.buffer[:] = source.buffer
 
 
 DEVICE = cast(engine.Device, cast(object, Device()))
@@ -52,9 +52,10 @@ class Tensor:
         return Tensor(value.copy())
 
     @staticmethod
-    def from_buffer(buffer: NDArray[np.int32], shape: list[int], dtype: str) -> Tensor:
-        assert dtype == "int32" and shape == [buffer.size]
-        return Tensor(buffer)
+    def empty(shape: list[int], dtype: str, *, device: object) -> Tensor:
+        assert dtype == "int32" and device is DEVICE
+        # Rows no copy fills hold an ID the recorder refuses.
+        return Tensor(np.full(shape, -1, dtype=np.int32))
 
     def to_device(self, device: object) -> Tensor:
         assert device is DEVICE
@@ -86,13 +87,15 @@ class Seq:
 
     len: int
     past: int
-    cache: list[engine.decoder.Table]
+    cache: list[engine.decoder.cache.Table]
     keep: range
 
     @property
     def blocks(self) -> tuple[tuple[int, ...], ...]:
         """The block table of each cache."""
-        tables = [table for table in self.cache if isinstance(table, engine.decoder.Table.Paged)]
+        tables = [
+            table for table in self.cache if isinstance(table, engine.decoder.cache.Table.Paged)
+        ]
         assert len(tables) == len(self.cache)
         return tuple(tuple(table.blocks) for table in tables)
 
@@ -107,21 +110,21 @@ class Batch:
 class Cache:
     """Allocation metadata only; the host stand-in stores no cache pages."""
 
-    spec: engine.decoder.CacheSpec.Paged
+    spec: engine.decoder.cache.Spec.Paged
     device: object
     count: int
 
 
-def cache_layout(block_sizes: tuple[int, ...]) -> list[engine.decoder.CacheSpec]:
+def cache_layout(block_sizes: tuple[int, ...]) -> list[engine.decoder.cache.Spec]:
     """A paged cache for each of the request block sizes."""
     return [
-        engine.decoder.CacheSpec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
+        engine.decoder.cache.Spec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
     ]
 
 
-def recurrent_layout() -> list[engine.decoder.CacheSpec]:
+def recurrent_layout() -> list[engine.decoder.cache.Spec]:
     """A cache no block table addresses."""
-    return [engine.decoder.CacheSpec.recurrent([0], 64)]
+    return [engine.decoder.cache.Spec.recurrent([0], 64)]
 
 
 @dataclass(slots=True)
@@ -133,12 +136,12 @@ class Model:
     window: int = 2048
     rows: int = 8
     prompt_slots: int | None = None
-    cache: list[engine.decoder.CacheSpec] = field(default_factory=lambda: cache_layout((16,)))
+    cache: list[engine.decoder.cache.Spec] = field(default_factory=lambda: cache_layout((16,)))
     calls: list[list[Seq]] = field(default_factory=list)
 
     @property
-    def spec(self) -> SimpleNamespace:
-        return SimpleNamespace(limits=self)
+    def spec(self) -> Model:
+        return self
 
     def forward(self, device: object, caches: list[Cache], batch: Batch) -> Tensor:
         assert device is DEVICE
@@ -170,10 +173,8 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A host-only decoder call recorder; it does not model or execute an RNGD kernel."""
     fake = SimpleNamespace(
         Tensor=Tensor,
-        # Rows no copy fills hold an ID the recorder refuses.
-        DramBuffer=lambda _device, size: np.full(size // 4, -1, dtype=np.int32),
         decoder=SimpleNamespace(
-            Batch=Batch, Sequence=Seq, Table=engine.decoder.Table, Input=Input, Cache=Cache
+            Batch=Batch, Sequence=Seq, Input=Input, Cache=Cache, cache=engine.decoder.cache
         ),
     )
     monkeypatch.setattr(drafting, "engine", fake)
@@ -380,9 +381,9 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
     assert [request.blocks for request in model.calls[1]] == [((5, 7),)]
 
 
-def limits(cache: list[engine.decoder.CacheSpec], window: int = 2048) -> engine.decoder.Limits:
+def limits(cache: list[engine.decoder.cache.Spec], window: int = 2048) -> engine.decoder.Spec:
     """Decoder limits without a loaded model."""
-    return cast(engine.decoder.Limits, cast(object, SimpleNamespace(cache=cache, window=window)))
+    return cast(engine.decoder.Spec, cast(object, SimpleNamespace(cache=cache, window=window)))
 
 
 def test_validates_vocabulary_cache_layout_and_context() -> None:

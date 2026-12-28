@@ -1,7 +1,7 @@
 //! The `dlpack.h` C ABI: the copy of an exporter's capsule into a host tensor, and the capsule that
 //! shares a host tensor's memory with a consumer.
 
-use super::buffer::{HostBuffer, HostMemory};
+use super::host::{HostMemory, HostView};
 use super::{Dtype, Element};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::IntoPyDict;
@@ -72,21 +72,24 @@ pub(super) struct Export {
 }
 
 impl Export {
-    /// Begins the export of the values of `shape` and `dtype` that `buffer` holds, once the copies
-    /// on them ended.
+    /// Begins the export of the values of `shape` and `dtype` that `host` holds, once the copies on
+    /// them ended.
     pub(super) fn new(
         py: Python<'_>,
-        buffer: &HostBuffer,
+        host: &HostView,
         shape: &[usize],
         dtype: Dtype,
     ) -> PyResult<Self> {
         let dtype = Element(dtype).to_dlpack()?;
+        // Nothing fails between the start of the export and the value whose drop ends it.
+        let strides = contiguous(shape)?;
+        let shape = shape.iter().copied().map(axis).collect::<PyResult<_>>()?;
         Ok(Self {
-            data: buffer.export(py)?,
-            memory: Arc::clone(&buffer.memory),
+            data: host.export(py)?,
+            memory: Arc::clone(&host.memory),
             dtype,
-            shape: shape.iter().map(|&axis| axis as i64).collect(),
-            strides: contiguous(shape),
+            shape,
+            strides,
         })
     }
 
@@ -199,12 +202,23 @@ impl Exchange for Versioned {
 }
 
 /// The strides, in elements, of a C-contiguous tensor of `shape`.
-fn contiguous(shape: &[usize]) -> Vec<i64> {
+fn contiguous(shape: &[usize]) -> PyResult<Vec<i64>> {
     let mut strides = vec![1_i64; shape.len()];
-    for axis in (1..shape.len()).rev() {
-        strides[axis - 1] = strides[axis].saturating_mul(shape[axis].max(1) as i64);
+    for at in (1..shape.len()).rev() {
+        strides[at - 1] = strides[at]
+            .checked_mul(axis(shape[at])?.max(1))
+            .ok_or_else(too_large)?;
     }
-    strides
+    Ok(strides)
+}
+
+/// `size` as DLPack counts an axis.
+fn axis(size: usize) -> PyResult<i64> {
+    i64::try_from(size).map_err(|_| too_large())
+}
+
+fn too_large() -> PyErr {
+    PyValueError::new_err("the tensor's shape exceeds DLPack's 64-bit axes")
 }
 
 #[repr(C)]
@@ -270,27 +284,30 @@ impl Tensor {
         let start = isize::try_from(self.offset)
             .map_err(|_| PyValueError::new_err("invalid dlpack byte offset"))?;
         let width = dtype.size();
-        let contiguous = contiguous(&shape);
+        let contiguous = contiguous(&shape)?;
         let strides = if self.strides.is_null() {
             contiguous.as_slice()
         } else {
             // SAFETY: a non-null `strides` holds `ndim` axes, by this function's contract.
             unsafe { Self::axes(self.strides, ndim) }?
         };
-        // The last element's end bounds every element's offset, so the copies cannot overflow.
+        // The lowest and the highest element bound every offset, so the copies cannot overflow.
         shape
             .iter()
             .zip(strides)
-            .try_fold(0isize, |last, (&axis, &stride)| {
+            .try_fold((0isize, 0isize), |(low, high), (&axis, &stride)| {
                 let step = isize::try_from(stride)
                     .ok()?
                     .checked_mul(isize::try_from(axis).ok()? - 1)?;
-                last.checked_add(step).filter(|_| step >= 0)
+                Some((
+                    low.checked_add(step.min(0))?,
+                    high.checked_add(step.max(0))?,
+                ))
             })
-            .and_then(|last| {
-                last.checked_add(1)?
-                    .checked_mul(width as isize)?
-                    .checked_add(start)
+            .and_then(|(low, high)| {
+                let first = self.data.addr().checked_add_signed(start)?;
+                first.checked_add_signed(low.checked_mul(width as isize)?)?;
+                first.checked_add_signed(high.checked_add(1)?.checked_mul(width as isize)?)
             })
             .ok_or_else(|| PyValueError::new_err("invalid dlpack strides"))?;
         // SAFETY: `data` is not null, and the exporter's memory spans its byte offset.
@@ -454,7 +471,7 @@ def data(tensor):
 def offset(tensor):
     tensor.offset = 2**63
 def backward(tensor):
-    tensor.strides = (ctypes.c_int64 * 1)(-1)
+    tensor.strides = (ctypes.c_int64 * 1)(-(2**60))
 def overflow(tensor):
     tensor.strides = (ctypes.c_int64 * 1)(2**62)
 
@@ -481,14 +498,15 @@ for exporter, reason in (
 ");
     }
 
-    /// A strided DLPack source is copied in logical element order.
+    /// A strided DLPack source is copied in logical element order, a reversed axis from its end.
     #[test]
     fn copies_strided_dlpack_in_order() {
         run(c"
-source = np.arange(12, dtype=np.float32).reshape(3, 4).T
-host = Tensor.from_dlpack(source)
-assert host.shape == [4, 3]
-np.testing.assert_array_equal(host.numpy(), source)
+values = np.arange(12, dtype=np.float32).reshape(3, 4)
+for source in (values.T, np.flip(values), np.flip(values, 0), values[::-2, 1:], values.T[:, ::-1]):
+    host = Tensor.from_dlpack(source)
+    assert host.shape == list(source.shape)
+    np.testing.assert_array_equal(host.numpy(), source)
 ");
     }
 
@@ -509,7 +527,7 @@ for host in (
     Tensor([0.5], dtype='float64'),
     Tensor([True, False], dtype='bool'),
     Tensor(7),
-    Tensor.empty([2, 0, 3], dtype='float32'),
+    Tensor.empty([2, 0, 3], 'float32'),
 ):
     assert host.__dlpack_device__() == (1, 0)
     for exporter in (host, Legacy(host)):
@@ -540,6 +558,27 @@ shared, copied = np.from_dlpack(host), np.from_dlpack(Host(Fresh()))
 host.write(np.array([4, 5, 6], dtype=np.int32).tobytes())
 assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
 ");
+    }
+
+    /// An axis or a stride past DLPack's signed 64 bits is refused with `ValueError`, and leaves the
+    /// memory free for transfers and later exports.
+    #[test]
+    fn refuses_axes_past_dlpack() {
+        run_on_device(
+            c"
+for shape in ([0, 2**63], [2**63, 0], [0, 2**62, 4]):
+    host = engine.Tensor.empty(shape, 'uint8')
+    for version in (None, (1, 0)):
+        try:
+            host.__dlpack__(max_version=version)
+        except ValueError as error:
+            assert str(error) == \"the tensor's shape exceeds DLPack's 64-bit axes\", error
+        else:
+            raise AssertionError(f'{shape} must be refused')
+    device.to_device([(host, engine.Tensor.empty([0], 'uint8', device=device))]).wait()
+engine.Tensor.empty([0, 2**62, 1], 'uint8').__dlpack__()
+",
+        );
     }
 
     /// A stream, another device, and a tensor outside host memory are refused, each with why.

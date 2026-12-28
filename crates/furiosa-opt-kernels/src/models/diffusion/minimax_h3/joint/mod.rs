@@ -28,8 +28,8 @@ use crate::tensor::mapping::name_copies;
 use crate::tensor::memory::{self, Memory};
 use mapping::*;
 pub use mapping::{
-    Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, Packed as PackedHbm, PackedCap,
-    TimeFeatures, TimeStep, TimeTable as TimeHbm, Width,
+    Chip, EmbeddedTime as EmbeddedTimeHbm, Hidden as HiddenHbm, HiddenLayout, Packed as PackedHbm,
+    PackedCap, TimeFeatures, TimeStep, TimeTable as TimeHbm, Width,
 };
 
 pub mod host;
@@ -49,6 +49,15 @@ const AUDIO: (usize, usize) = (1, 2);
 
 /// Bytes of a chip's hidden rows.
 pub const HIDDEN_BYTES: usize = LocalCap::SIZE * Width::SIZE * size_of::<bf16>();
+
+/// The hidden rows of every chip as an array in the order of [`HiddenLayout`].
+pub const HIDDEN_SHAPE: [usize; 5] = [
+    ChipAxis::SIZE,
+    LocalGroups::SIZE,
+    Width::SIZE / 168,
+    Row::SIZE,
+    168,
+];
 
 /// What one request fixes for all its blocks and steps.
 #[derive(DeviceSend)]
@@ -87,11 +96,6 @@ pub struct Enter;
 /// What returns the last block's rows to the layout of the stages around the blocks.
 #[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct Leave;
-
-/// The normed and modulated rows that the block of these weights attends, in the layout of the
-/// stages around the blocks: a step cache compares the first block's between two steps.
-#[derive(Clone, Copy, Debug, DeviceSend)]
-pub struct Probe<Weights>(pub Weights);
 
 impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
     type Output = Hidden;
@@ -1987,272 +1991,6 @@ impl Module<(&Request, &Hidden)> for Leave {
         let mut packed = Packed::new();
         for tile in 0..row_tiles {
             let rows = Contramap::<Rows, Tdma>::new().forward(device, (input, tile));
-            // SAFETY: row tiles are contiguous.
-            let to = unsafe {
-                packed
-                    .view_mut()
-                    .reshape::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
-            }
-            .tile::<m![PackedCap / 256], 1, PackedTileMut>(tile);
-            rows.view().to_hbm_view(&mut device.tdma, to);
-        }
-        packed
-    }
-}
-
-impl Module<(&Request, &Hidden, &TimeTable)> for Probe<&BlockWeights> {
-    type Output = Packed;
-
-    const TOPOLOGY: Topology = TOPOLOGY;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (request, input, time): (&Request, &Hidden, &TimeTable),
-    ) -> Packed {
-        let Probe(weights) = *self;
-        let row_tiles = request
-            .local_rows
-            .extent::<m![LocalCap]>()
-            .div_ceil(RowTile::SIZE);
-        let text_groups = request.text_groups.extent::<m![LocalGroups]>();
-
-        // # Adaptive modulation
-        let mods: Modulation = {
-            // The six modulation chunks (shift, scale and gate of each half) of every modality, a
-            // chip's share at a time.
-            let t_dm = Contramap::<TimeParts, Tdma>::new().forward(device, time);
-            let t_trf = Contramap::<TimeRegister, Direct<Sub>>::new().forward(device, &t_dm);
-            let mut local = LocalModulation::new();
-            for tile in 0..const { LocalMod::SIZE / 2688 } {
-                let w_adaln =
-                    Contramap::<AdalnPanel, Tdma>::new().forward(device, (&weights.adaln, tile));
-                let mods = Fold::<{ Monoid::Sum }, ModulationPart>::dot(Direct::<Main>::new())
-                    .forward(device, (&t_trf, &w_adaln));
-                let to = local
-                    .view_mut()
-                    .tile::<m![LocalMod / 2688], 1, LocalModTile>(tile);
-                mods.view().to_hbm_view(&mut device.tdma, to);
-            }
-            let mods = Contramap::<FullModulation, AllGather<Tdma>>::new().forward(device, &local);
-
-            // Spread over the row groups of the tiles that hold text or audio, and of a video tile.
-            // SAFETY: `ModRows` is four copies a timestep, and `FullMod == Modality * ModChunks *
-            // Width`.
-            let of_runs = unsafe {
-                mods.view().reshape::<Chip, m![
-                    1,
-                    ModRows / GroupRun,
-                    GroupTile % GroupRun,
-                    Modality,
-                    ModChunks,
-                    Width
-                ]>()
-            };
-            // SAFETY: as above, a group at a time.
-            let of_groups = unsafe {
-                mods.view().reshape::<Chip, m![
-                    1,
-                    ModRows / GroupOne,
-                    GroupTile % GroupOne,
-                    Modality,
-                    ModChunks,
-                    Width
-                ]>()
-            };
-            let audio = text_groups.min(MAX_TEXT_GROUPS);
-            let video_tile = (audio + AUDIO_GROUPS).div_ceil(GroupTile::SIZE);
-            let mut tiles = ModulationTiles::new();
-            for run in 0..(video_tile + 1) * const { GroupTile::SIZE / GroupRun::SIZE } {
-                let runs = const { GroupTile::SIZE / GroupRun::SIZE };
-                let to = at_mut::<
-                    m![1],
-                    m![SpanTile],
-                    m![ModChunks],
-                    m![GroupTile / GroupRun],
-                    m![GroupTile % GroupRun, Width],
-                    _,
-                    _,
-                    _,
-                >(tiles.view_mut(), (run / runs, run % runs));
-                let (step, modality) = VIDEO;
-                let from = at::<
-                    m![1],
-                    m![ModRows / GroupRun],
-                    m![GroupTile % GroupRun],
-                    m![Modality],
-                    m![ModChunks, Width],
-                    _,
-                    _,
-                    _,
-                >(
-                    of_runs.clone(),
-                    (step * const { 4 / GroupRun::SIZE }, modality),
-                );
-                from.to_hbm_view(&mut device.tdma, to);
-            }
-            for group in 0..audio {
-                let to = at_mut::<
-                    m![1],
-                    m![SpanTile],
-                    m![ModChunks],
-                    m![GroupTile / GroupOne],
-                    m![GroupTile % GroupOne, Width],
-                    _,
-                    _,
-                    _,
-                >(
-                    tiles.view_mut(),
-                    (group / GroupTile::SIZE, group % GroupTile::SIZE),
-                );
-                let (step, modality) = TEXT;
-                let from = at::<
-                    m![1],
-                    m![ModRows / GroupOne],
-                    m![GroupTile % GroupOne],
-                    m![Modality],
-                    m![ModChunks, Width],
-                    _,
-                    _,
-                    _,
-                >(
-                    of_groups.clone(),
-                    (step * const { 4 / GroupOne::SIZE }, modality),
-                );
-                from.to_hbm_view(&mut device.tdma, to);
-            }
-            for group in 0..AUDIO_GROUPS {
-                let group = audio + group;
-                let to = at_mut::<
-                    m![1],
-                    m![SpanTile],
-                    m![ModChunks],
-                    m![GroupTile / GroupOne],
-                    m![GroupTile % GroupOne, Width],
-                    _,
-                    _,
-                    _,
-                >(
-                    tiles.view_mut(),
-                    (group / GroupTile::SIZE, group % GroupTile::SIZE),
-                );
-                let (step, modality) = AUDIO;
-                let from = at::<
-                    m![1],
-                    m![ModRows / GroupOne],
-                    m![GroupTile % GroupOne],
-                    m![Modality],
-                    m![ModChunks, Width],
-                    _,
-                    _,
-                    _,
-                >(
-                    of_groups.clone(),
-                    (step * const { 4 / GroupOne::SIZE }, modality),
-                );
-                from.to_hbm_view(&mut device.tdma, to);
-            }
-            (tiles, video_tile)
-        };
-        let (mods, video_tile) = &mods;
-
-        // # Input norm, with the exchanges that the block starts beside it
-        let normed = {
-            // The exchanges of the first two tiles run under the others, so both windows are there
-            // when the projections start.
-            let gain = Contramap::<ParamCopies, Tdma>::new().forward(device, &weights.norm1);
-            let gain: RowsParam = name_copies(gain);
-            let last = row_tiles - 1;
-            let load = |device: &mut Device, tile: usize| {
-                let at = tile.min(*video_tile);
-                let shift = Contramap::<RowsParam, Tdma>::new().forward(device, (mods, (at, 0)));
-                let scale = Contramap::<RowsParam, Tdma>::new().forward(device, (mods, (at, 1)));
-                let keep =
-                    Contramap::<KeepTile, Tdma>::new().forward(device, (&request.keep, tile));
-                let rows = Contramap::<Rows, Tdma>::new().forward(device, (input, tile));
-                (rows, shift, scale, keep)
-            };
-            // `(x / rms(x) * gain * (1 + scale) + shift) * keep`.
-            let norm = |device: &mut Device,
-                        (rows, shift, scale, keep): &(Rows, RowsParam, RowsParam, KeepTile)|
-             -> Rows {
-                let keep = Contramap::<KeepCopies, Direct<Sub>>::new().forward(device, keep);
-                // SAFETY: every lane and every feature part holds the same copy.
-                let keep: KeepRegister = unsafe { keep.reshape() };
-                let rows: Rows = {
-                    let squares =
-                        Fold::<{ Monoid::Mean }, RowsMean, m![Width % 168]>::on(Main, |x| {
-                            x.square()
-                        })
-                        .forward(device, (rows.view(), const { EPSILON / 32.0 }));
-                    let inverse = Map::<RowsRoot>::on(Sub, |square| square.rsqrt())
-                        .forward(device, squares.view());
-                    let gain =
-                        Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, &gain);
-                    ZipWith::<Rows>::on(Main, |x, (inverse, gain)| x.mul(inverse).mul1(gain))
-                        .forward(device, (rows.view(), (&inverse, &gain)))
-                };
-                let gain = Map::<ParamRegister>::on(Sub, |scale| scale.add(1.0))
-                    .forward(device, scale.view());
-                let bias =
-                    Contramap::<ParamRegister, Direct<Sub>>::new().forward(device, shift.view());
-                ZipWith::<Rows>::on(Main, |row, (gain, bias, keep)| {
-                    row.mul(gain).add(bias).mul1(keep)
-                })
-                .forward(device, (rows.view(), (&gain, &bias, &keep)))
-            };
-            let first = load(device, 0);
-            let first = norm(device, &first);
-            let normed =
-                Contramap::<Hidden, Tdma>::new().forward(device, (Hidden::new(), 0, &first));
-            let second = load(device, 1.min(last));
-            let second = norm(device, &second);
-            let mut normed =
-                Contramap::<Hidden, Tdma>::new().forward(device, (normed, 1.min(last), &second));
-            // The rows of an early exchange lie in a buffer of their own, which no later store
-            // touches.
-            let _even_window: Window = {
-                let alone = RowGroups::<GroupTile>::new();
-                let alone = Contramap::<RowGroups<GroupTile>, Tdma>::new()
-                    .forward(device, (alone, 0, &first));
-                let window = TileWindow::<{ GroupTile::SIZE }>(0);
-                Contramap::<Window, AllGather<Pdma>>::new().forward(device, (&alone, window))
-            };
-            let _odd_window: Window = {
-                let alone = RowGroups::<GroupTile>::new();
-                let alone = Contramap::<RowGroups<GroupTile>, Tdma>::new()
-                    .forward(device, (alone, 0, &second));
-                let window = TileWindow::<{ GroupTile::SIZE }>(0);
-                Contramap::<Window, AllGather<Pdma>>::new().forward(device, (&alone, window))
-            };
-            // The next tile loads while this one is normed.
-            let mut even = load(device, 2.min(last));
-            for pair in 1..row_tiles / 2 {
-                let odd = load(device, 2 * pair + 1);
-                let rows = norm(device, &even);
-                normed =
-                    Contramap::<Hidden, Tdma>::new().forward(device, (normed, 2 * pair, &rows));
-                even = load(device, last.min(2 * pair + 2));
-                let rows = norm(device, &odd);
-                normed =
-                    Contramap::<Hidden, Tdma>::new().forward(device, (normed, 2 * pair + 1, &rows));
-            }
-            for _ in 0..row_tiles % 2 {
-                let rows = norm(device, &even);
-                normed = Contramap::<Hidden, Tdma>::new().forward(device, (normed, last, &rows));
-            }
-            normed
-        };
-
-        // # Packed rows, whose count is read once more
-        let row_tiles = request
-            .local_rows
-            .extent::<m![LocalCap]>()
-            .div_ceil(RowTile::SIZE);
-
-        let mut packed = Packed::new();
-        for tile in 0..row_tiles {
-            let rows = Contramap::<Rows, Tdma>::new().forward(device, (&normed, tile));
             // SAFETY: row tiles are contiguous.
             let to = unsafe {
                 packed

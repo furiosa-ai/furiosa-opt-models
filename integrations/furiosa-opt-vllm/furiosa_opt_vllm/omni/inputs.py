@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from math import isfinite
 from operator import index
 from typing import Any, Final, Protocol, SupportsIndex, TypedDict, cast
 
 import numpy as np
+import torch
 from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
@@ -48,7 +50,7 @@ class Metadata(TypedDict):
 
 
 class NormalizedMetadata(TypedDict):
-    """The checked metadata of a `StepInput`, with effective times and output masks."""
+    """The checked metadata of one H3 step, with effective times and output masks."""
 
     text_rows: list[int]
     audio_rows: list[int]
@@ -58,6 +60,48 @@ class NormalizedMetadata(TypedDict):
     times: tuple[float, float]
     video_mask: list[bool]
     audio_mask: list[bool]
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedStep:
+    """Checked unpacked H3 operands on host, with framework output selection and masks."""
+
+    time: engine.Tensor[engine.host.Dram]
+    condition: engine.Tensor[engine.host.Dram]
+    video: engine.Tensor[engine.host.Dram]
+    audio: engine.Tensor[engine.host.Dram]
+    position: engine.Tensor[engine.host.Dram]
+    video_indices: list[int]
+    video_mask: list[bool]
+    audio_mask: list[bool]
+
+    def to_device(self, device: engine.Device) -> engine.diffusion.Input:
+        """Upload unpacked operands to `device` as a model-agnostic `diffusion.Input`."""
+        latent = engine.diffusion.Latent.audio_video(
+            self.video.to_device(device),
+            self.audio.to_device(device),
+            self.position.to_device(device),
+        )
+        return engine.diffusion.Input(
+            time=self.time.to_device(device),
+            condition=self.condition.to_device(device),
+            latent=latent,
+        )
+
+    def select(
+        self, output: engine.diffusion.Output, device: engine.Device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Download step velocities from `device`, then apply framework row selection and masks."""
+        if output.audio is None:
+            raise ValueError("H3 denoiser returned no audio velocity tensor")
+        video = torch.from_dlpack(output.video.to_host(device))
+        audio = torch.from_dlpack(output.audio.to_host(device))
+        selected = video[self.video_indices] if self.video_indices else video[:0]
+        video_mask = torch.tensor(self.video_mask, dtype=torch.bool).unsqueeze(1)
+        out_video = torch.where(video_mask, selected, torch.zeros_like(selected))
+        audio_mask = torch.tensor(self.audio_mask, dtype=torch.bool).unsqueeze(1)
+        out_audio = torch.where(audio_mask, audio, torch.zeros_like(audio))
+        return out_video, out_audio
 
 
 def normalize_metadata(metadata: Metadata) -> NormalizedMetadata:
@@ -165,8 +209,8 @@ def transformer_inputs(
     skip_mask_out_condition: object = False,
     video_token_layout: object | None = None,
     rope_table: object | None = None,
-) -> engine.diffusion.StepInput:
-    """The engine step of a framework's native H3 transformer call.
+) -> PreparedStep:
+    """The unpacked host operands and output selection of a framework's native H3 call.
 
     Raises:
         ValueError: A tensor has another shape or dtype, or the metadata breaks the contract
@@ -258,20 +302,26 @@ def transformer_inputs(
     )
 
     def host(value: NDArray[np.generic]) -> engine.Tensor[engine.host.Dram]:
+        contiguous = np.ascontiguousarray(value)
         try:
-            return engine.Tensor.from_dlpack(cast("object", value))
+            return engine.Tensor.from_dlpack(cast("object", contiguous))
         except BufferError:
             # NumPy before versioned DLPack cannot export its read-only borrowed views.
-            if value.flags.writeable:
+            if contiguous.flags.writeable:
                 raise
-            return engine.Tensor.from_dlpack(cast("object", value.copy()))
+            return engine.Tensor.from_dlpack(cast("object", contiguous.copy()))
 
-    return engine.diffusion.StepInput(
-        prompt=prompt,
-        video=host(video[0]),
-        audio=host(audio[0]),
-        positions=host(positions[0]),
-        **normalized,
+    order = [*normalized["text_rows"], *normalized["audio_rows"], *normalized["video_rows"]]
+    row_to_index = {row: position for position, row in enumerate(normalized["video_rows"])}
+    return PreparedStep(
+        time=host(np.array(normalized["times"], dtype=np.float32)),
+        condition=prompt,
+        video=host(video[0, normalized["video_rows"]]),
+        audio=host(audio[0, normalized["audio_rows"]]),
+        position=host(positions[0, order]),
+        video_indices=[row_to_index[row] for row in normalized["selected_video"]],
+        video_mask=normalized["video_mask"],
+        audio_mask=normalized["audio_mask"],
     )
 
 

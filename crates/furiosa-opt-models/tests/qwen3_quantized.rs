@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, Input, Keep, Mask, Position, Quantization, Sequence, cache,
+    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Quantization, Tensor, host};
 use furiosa_opt_std::prelude::*;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
@@ -62,11 +62,10 @@ fn device() -> Device {
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
 async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
-    let buffer = HostBufferSlice::from(&token.to_le_bytes()[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    let ids = Tensor::<device::Dram>::new(buffer, vec![1], Dtype::I32).unwrap();
+    let stored =
+        Tensor::<host::Storage>::from_bytes(token.to_le_bytes().to_vec(), vec![1], Dtype::I32)
+            .unwrap();
+    let ids = stored.to_device(device).await.unwrap();
     let sequence = Sequence {
         len: NonZeroUsize::MIN,
         past: position,
@@ -80,14 +79,8 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
 
 /// The I32 token of a one-row output, read back once its call completed.
 async fn token(device: &mut Device, tokens: Tensor) -> i32 {
-    let mut host = [0; 4];
-    tokens
-        .buffer()
-        .to_host(&mut device.pdma)
-        .output(&mut host[..])
-        .await
-        .unwrap();
-    i32::from_le_bytes(host)
+    let host = tokens.to_host(device).await.unwrap();
+    i32::from_le_bytes(host.bytes().unwrap().try_into().unwrap())
 }
 
 /// Qwen3-0.6B, loaded from its BF16 checkpoint with each quantization and decoded one position a
@@ -105,7 +98,7 @@ fn continues_the_prompt_quantized_at_load() {
         .to_device(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
+            let cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);

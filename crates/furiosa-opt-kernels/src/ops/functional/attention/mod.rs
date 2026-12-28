@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::ops::functional::linear;
-use crate::tensor::axis::{Single, Tile};
+use crate::tensor::axis::Tile;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::parallel::Chip;

@@ -90,7 +90,7 @@ def drafter(
     *, shared_device: bool, available: int, capacity: int = 1000, utilization: float = 0.8
 ) -> Drafter:
     """A drafter whose cache spans 32 bytes a block."""
-    cache = [engine.decoder.CacheSpec.paged([0, 1], 16, 16)]
+    cache = [engine.decoder.cache.Spec.paged([0, 1], 16, 16)]
     target_placement = engine.Placement([0], range(8))
     target_device = SimpleNamespace(
         available=available, capacity=capacity, placement=target_placement
@@ -101,7 +101,7 @@ def drafter(
         if shared_device
         else SimpleNamespace(available=available, capacity=capacity, placement=placement)
     )
-    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
+    model = SimpleNamespace(spec=SimpleNamespace(cache=cache))
     decoder = SimpleNamespace(model=model, device=device)
     return Drafter(
         cast(Decoder, cast(object, decoder)),
@@ -130,12 +130,12 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
     fake = SimpleNamespace(
         decoder=SimpleNamespace(
             Cache=lambda _spec, _device, blocks: SimpleNamespace(count=blocks),
-            CacheSpec=engine.decoder.CacheSpec,
+            cache=engine.decoder.cache,
         )
     )
     monkeypatch.setattr(draft_session, "engine", fake)
-    cache = [engine.decoder.CacheSpec.paged([0], 16, 16)]
-    model = SimpleNamespace(spec=SimpleNamespace(limits=SimpleNamespace(cache=cache)))
+    cache = [engine.decoder.cache.Spec.paged([0], 16, 16)]
+    model = SimpleNamespace(spec=SimpleNamespace(cache=cache))
     decoder = SimpleNamespace(model=model, device=None, vocabulary=32)
     prior = Drafting(
         Drafter(

@@ -59,7 +59,7 @@ class _Plan(Generic[SequenceId]):
 
     def sequence(self, run: _Run, kept: int) -> engine.decoder.Sequence:
         """`run` of this plan in a call that returns its last `kept` rows."""
-        tables = [engine.decoder.Table.paged(table) for table in self.request.blocks]
+        tables = [engine.decoder.cache.Table.paged(table) for table in self.request.blocks]
         keep = range(run.length - kept, run.length)
         return engine.decoder.Sequence(run.length, run.start, tables, keep=keep)
 
@@ -93,7 +93,7 @@ class DraftSession(Generic[SequenceId]):
 
     def __init__(
         self,
-        specs: Sequence[engine.decoder.CacheSpec],
+        specs: Sequence[engine.decoder.cache.Spec],
         device: engine.Device,
         blocks: int,
         vocabulary: int,
@@ -114,7 +114,7 @@ class DraftSession(Generic[SequenceId]):
     ) -> tuple[tuple[int, ...], ...]:
         """Each request's drafts by `model` in input order, bounded by cache and window
         capacity."""
-        limits = model.spec.limits
+        limits = model.spec
         if limits.cache != self._specs:
             raise ValueError("the draft model's cache layout differs from the session's")
         plans = self._plan(requests, limits)
@@ -140,7 +140,7 @@ class DraftSession(Generic[SequenceId]):
         self._held.clear()
 
     def _plan(
-        self, requests: Sequence[DraftRequest[SequenceId]], limits: engine.decoder.Limits
+        self, requests: Sequence[DraftRequest[SequenceId]], limits: engine.decoder.Spec
     ) -> dict[int, _Plan[SequenceId]]:
         if len({request.sequence for request in requests}) != len(requests):
             raise ValueError("a drafting batch must contain each sequence at most once")
@@ -170,7 +170,7 @@ class DraftSession(Generic[SequenceId]):
         self,
         plans: Mapping[int, _Plan[SequenceId]],
         runs: Sequence[_Run],
-        limits: engine.decoder.Limits,
+        limits: engine.decoder.Spec,
     ) -> Iterator[tuple[_Run, ...]]:
         """`runs` split into the calls the model takes in order: within its rows and prompt slots,
         and each cache slot written once a call, as requests sharing a prefix block would not."""
@@ -208,7 +208,7 @@ class DraftSession(Generic[SequenceId]):
         self,
         plans: Mapping[int, _Plan[SequenceId]],
         model: Model,
-        limits: engine.decoder.Limits,
+        limits: engine.decoder.Spec,
     ) -> dict[int, list[_Row]]:
         """Append each plan's unwritten tokens, then its masks, keeping the rows that draft."""
         drafted: dict[int, list[_Row]] = {index: [] for index in plans}
@@ -246,7 +246,7 @@ class DraftSession(Generic[SequenceId]):
         plans: Mapping[int, _Plan[SequenceId]],
         drafted: dict[int, list[_Row]],
         model: Model,
-        limits: engine.decoder.Limits,
+        limits: engine.decoder.Spec,
     ) -> None:
         """Feed each plan's last draft into its next call until every plan has its drafts."""
         widest = max((plan.count for plan in plans.values()), default=0)

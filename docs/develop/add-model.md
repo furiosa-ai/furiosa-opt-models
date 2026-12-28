@@ -4,6 +4,8 @@ Add a model whose leaf operations already have kernels.
 If one is missing, add it first, as the conditional first step below describes.
 The composition example is Mistral NeMo, and the later steps follow the Qwen3 files; to write the composition itself, see [Model composition](compose.md).
 
+A model whose family is already scheduled takes three edits: its file in `models/`, its checks and loads in `checkpoint/`, and its row in `registry/mod.rs`.
+
 | Step | File |
 |---|---|
 | Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
@@ -25,7 +27,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 
 ## Define the composition
 
-Create the model type's file in its family's directory of `models/`, declare it in that directory's `mod.rs` with `pub mod <model type>;`, and bind the checkpoint's catalog architecture to existing modules at the checkpoint's dimensions:
+Create the model type's file in its family's directory of `models/`, declare it in that directory's `mod.rs` with `pub mod <model type>;`, and compose existing modules at the checkpoint's dimensions:
 
 ```rust
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
@@ -34,11 +36,11 @@ Create the model type's file in its family's directory of `models/`, declare it 
 The config lives apart from the composition, in [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
 A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) does:
 
-- Its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
+- `Size<const N: &'static str>` names each published size by its hub spelling, such as `Size<"0.6B">`, and its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
 - Each size implements `Geometry`, the values its checkpoints declare, and `Decode`, how a call of it compiles.
 - Converting the parsed `Config` to a size checks every value the size fixes, and refuses a feature the model type does not serve as `Unsupported`.
 
-Keep two conventions in model and catalog files:
+Keep two conventions in model files:
 
 - Declare items top-down, in this order:
     1. The model type the file defines, with its doc.
@@ -47,7 +49,9 @@ Keep two conventions in model and catalog files:
     4. Geometry axes and constants.
     5. `Config` and its parsing.
     6. Tests.
-- Give every catalog template a `/// Source: <URL>` line that names the vLLM or Transformers file it follows, at a pinned commit.
+- Give a composition that follows an upstream file a `/// Source: <URL>` line that names the vLLM or Transformers file, at a pinned commit.
+
+A decoder that mixes attention with recurrent layers holds them as `language::HybridLayers { attention, recurrent }`, each kind in checkpoint order, and its `forward` runs them in the order the checkpoint interleaves them.
 
 ## Schedule it
 

@@ -7,7 +7,7 @@ use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets};
 use crate::tensor::live::Live;
-use crate::tensor::parallel::{Parallel, Part, Shard};
+use crate::tensor::parallel::{Parallel, Shard};
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
 use std::marker::PhantomData;
@@ -249,7 +249,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
     }
 }
 
-/// The chips whose parts make up the rows, as an axis of the rows.
+// The chips whose parts make up the rows, as an axis of the rows.
 axes![Two = 2];
 
 pub(crate) type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
@@ -345,9 +345,8 @@ pub(crate) const fn rounds(chips: usize) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tensor::{axis, scalar::Value};
-    use crate::tests::DEVICE;
-    use furiosa_opt_std::runtime::{HbmBuffer, launch};
+
+    use furiosa_opt_std::runtime::launch;
     use std::iter;
 
     axes![Hidden = 5120, Attended = 7168, Width = 7168, Narrow = 512];
@@ -362,14 +361,6 @@ pub(crate) mod tests {
 
     /// A chip's part of the rows.
     pub(crate) type Small = Part4<1024>;
-    type Local = Part<Attended, 4>;
-
-    pub(super) type Chips = m![{ Symbol<Shard<4>> }];
-    pub(super) type Input<C, W> =
-        HbmTensor<bf16, Chips, m![{ Symbol<Pieces<C, 4>> }, { Symbol<Part<W, 4>> }]>;
-    pub(super) type Output<C, W> = HbmTensor<bf16, Chips, m![C, W]>;
-    type SourceRoots<A, B, E, W> = (Input<A, W>, Input<B, W>, Input<E, W>);
-    type DestinationRoots<A, B, E, W> = (Output<A, W>, Output<B, W>, Output<E, W>);
 
     /// Element `(row, column)` of the rows of every chip: a value each neighbor differs in.
     pub(crate) fn value(row: usize, column: usize) -> bf16 {

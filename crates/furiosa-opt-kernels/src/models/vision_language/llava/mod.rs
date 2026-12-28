@@ -1,5 +1,5 @@
-//! LLaVA, by published size: a [`Size`] fixes what its checkpoint declares, and the catalog
-//! composition below it replaces placeholder embeddings with selected image features before its
+//! LLaVA, by published size: a [`Size`] fixes what its checkpoint declares, and the
+//! model replaces placeholder embeddings with selected image features before its
 //! causal decoder.
 //!
 //! - Checkpoint scopes follow llava-hf/llava-1.5-7b-hf's model.safetensors.index.json: the image
@@ -9,7 +9,7 @@
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
-use crate::models::decoder::catalog::Geometry;
+use crate::models::decoder::Geometry;
 use crate::modules::{attention, language as text, multimodal};
 use crate::ops::functional::attention::geometry::QueryGroups;
 use crate::ops::functional::attention::gqa::Read;
@@ -29,12 +29,8 @@ pub mod language;
 pub mod vision;
 
 /// Image-conditioned causal decoder with a vocabulary projection.
-pub type Model = text::CausalLm<
-    Embedding,
-    crate::modules::generic::Layers<[language::Layer; LAYERS]>,
-    language::Norm,
-    language::HeadProjection,
->;
+pub type Model =
+    text::CausalLm<Embedding, [language::Layer; LAYERS], language::Norm, language::HeadProjection>;
 
 impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>> for Model {
     type Output = HbmTensor<bf16, m![1], m![Vocabulary]>;

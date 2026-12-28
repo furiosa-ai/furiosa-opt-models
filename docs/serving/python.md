@@ -1,7 +1,7 @@
 # Using furiosa-opt-models from Python
 
 This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving framework.
-Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_models` package, and the [Python reference](../reference/python.md) lists every signature.
+Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_models` package, and the [models reference](../reference/models.md) lists every signature.
 
 ## Load a model
 
@@ -31,21 +31,21 @@ The root names what a call returns of each row it keeps, and refuses a checkpoin
 | `Decoder` | A base model, such as `architecture="Qwen3Model"` on a causal checkpoint | Hidden values |
 | `Classifier` | `Qwen3ForSequenceClassification` | Scores, whose leading `spec.num_labels` columns are the labels |
 
-`model.spec` holds what the root serves: one call takes at most `spec.limits.rows` rows, and a request reaches at most `spec.limits.window` positions.
-It is the same before the weights load, so a caller can allocate a large contiguous `Cache(spec, device, count)` for each `spec` of `stored.spec.limits.cache` on clean HBM before calling `stored.to_device(device)`.
+`model.spec` holds what the root serves: one call takes at most `spec.rows` rows, and a request reaches at most `spec.window` positions.
+It is the same before the weights load, so a caller can allocate a large contiguous `Cache(spec, device, count)` for each `spec` of `stored.spec.cache` on clean HBM before calling `stored.to_device(device)`.
 
-No model, tensor or buffer keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
+No model or tensor keeps its `Device`: every call and transfer takes the device, and the caller keeps it for as long as anything lies on it.
 Dropping `model` frees its device memory while `stored` stays reusable for later loads.
 
-All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share a constructor over a checkpoint and options, `spec`, `to_host` and `to_device`.
+All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffusion`) share a constructor over a checkpoint and options, `spec`, `to_host`, `to_device`, `replace` and `overwrite`.
 
 ## Run a prompt
 
 ```python
-(spec,) = model.spec.limits.cache
+(spec,) = model.spec.cache
 cache = furiosa_opt_models.decoder.Cache(spec, device, 1)  # (1)!
 prompt = furiosa_opt_models.Tensor([642, 643, 644]).to_device(device)  # (2)!
-table = furiosa_opt_models.decoder.Table.paged([0])
+table = furiosa_opt_models.decoder.cache.Table.paged([0])
 batch = furiosa_opt_models.decoder.Batch(
     furiosa_opt_models.decoder.Input.ids(prompt),
     [furiosa_opt_models.decoder.Sequence(3, 0, [table])],
@@ -76,28 +76,28 @@ The second sequence appends `token` after the three positions the first call wro
 furiosa-opt-models cannot check what the block holds: `past` must count positions this sequence already wrote.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
-A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token.buffer, ids[row : row + 1].buffer)])` copies the one-row `token` over row `row` of `ids` in place, on a device of one chip.
-Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [EmbeddingOverride(row, embeddings)])`.
+A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token, ids[row : row + 1])])` copies the one-row `token` over row `row` of `ids` in place.
+Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [(row, embeddings)])`.
 
 ## Run calls asynchronously
 
 Allocating calls (`forward`, `to_host(device)`, `to_device(device)`) return their result directly once the device accepts the call, before the device finishes, as PyTorch and JAX calls do.
 Pass a `Tensor[device.Dram]` output straight to the next call; reading what `to_host(device)` returned waits for the calls that write it, and `device.synchronize()` waits for every call submitted before it.
-A `Tensor` in `device.Dram` or `host.Dram`, a `DramBuffer` and a `HostBuffer` each have `wait()`, which waits for the work submitted on their bytes without a copy, and `done()`, which returns whether that work ended.
+A `Tensor` in `device.Dram` or `host.Dram` has `wait()`, which waits for the work submitted on its bytes without a copy, and `done()`, which returns whether that work ended.
 
-A transfer into an existing buffer or tensor (or a batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` copy), such as a host snapshot of a cache layer into a pre-allocated `HostBuffer`, returns a `Submitted` handle (`.done()`, `.wait()`) once submitted:
+A transfer into an existing tensor (or a batched `device.to_host(pairs)` / `device.to_device(pairs)` / `device.copy(pairs)` copy), such as a host snapshot of a cache layer into a pre-allocated host tensor, returns a `Submitted` handle (`.done()`, `.wait()`) once submitted:
 
 ```python
 layer = cache.layers[0]  # (1)!
-host = furiosa_opt_models.HostBuffer(len(layer))  # (2)!
+host = furiosa_opt_models.Tensor.empty(layer.shape, layer.dtype)  # (2)!
 submitted = layer.to_host(device, host)
 submitted.wait()
 ```
 
-1. The first cached layer's device storage, a `DramBuffer`.
-2. `len(layer)` bytes for each chip of the device, here one.
+1. The first cached layer's entries, a `uint8` tensor `[count, entry_bytes]` in `device.Dram`.
+2. `to_host` copies the first chip's values. The batched `device.to_host(pairs)` copies every chip's in turn, into a host tensor of `layer.nbytes` for each chip.
 
-`torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and `memoryview(host)` that of a `HostBuffer`: each reads and writes the bytes in place once the copies on them ended.
+`torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and so does `memoryview(tensor)`: each reads and writes the bytes in place once the copies on them ended.
 While such an export is held, a copy from or into that memory raises `BufferError`; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
 NumPy has no `bfloat16`, so `tensor.numpy()` copies those values as `float32` instead.
 `torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
@@ -117,7 +117,7 @@ A model in `host.Dram` runs no device copy, so its `replace(updates)` and `overw
 
 ## Run sequences with LoRA adapters
 
-A model whose projections take LoRA adapters runs `spec.limits.adapters.slots` distinct ones a call, and any other model has `None` for `spec.limits.adapters`; `CausalLM(checkpoint, adapters=True)` refuses such a model from its config.
+A model whose projections take LoRA adapters runs `spec.adapters.slots` distinct ones a call, and any other model has `None` for `spec.adapters`; `CausalLM(checkpoint, adapters=True)` refuses such a model from its config.
 `model.adapter(checkpoint)` validates a PEFT checkpoint against the model, `to_device` loads it, and each `Sequence` binds its own adapter:
 
 ```python
@@ -128,10 +128,10 @@ batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(pr
 token = model.forward(device, [cache], batch)
 ```
 
-1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `spec.limits.adapters.rank`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
+1. The directory holds `adapter_model.safetensors` and its `adapter_config.json`; an adapter of a rank above `spec.adapters.rank`, or of a module other than an attention or MLP projection, raises before any factor reaches the device.
 2. The sequence runs with `adapter`; one with `adapter=None` runs the base model alone.
 
-A batch holds at most `spec.limits.adapters.slots` distinct adapters, and each costs its updates on every row of the call.
+A batch holds at most `spec.adapters.slots` distinct adapters, and each costs its updates on every row of the call.
 An adapter never changes: a call reads it where it lies, so binding it on a sequence copies nothing, and distinct sequences can reuse or swap adapters between calls.
 
 ## Errors and limits

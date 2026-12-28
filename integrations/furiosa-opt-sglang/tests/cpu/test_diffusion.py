@@ -87,6 +87,22 @@ for path in paths:
     assert result.returncode == 0, result.stderr
 
 
+_REAL_FROM_DLPACK = engine.Tensor.from_dlpack
+
+
+class _FakeTensor:
+    def __init__(self, value: torch.Tensor, *, on: object | None = None) -> None:
+        self.value = value
+        self.on = on
+
+    def to_device(self, device: object) -> _FakeTensor:
+        return _FakeTensor(self.value.clone(), on=device)
+
+    def to_host(self, device: object) -> engine.Tensor[engine.host.Dram]:
+        assert self.on is device
+        return _REAL_FROM_DLPACK(self.value)
+
+
 class _Component:
     def __init__(self, output: object) -> None:
         self.output = output
@@ -102,43 +118,53 @@ def _decoded(component: _Component, device: object) -> list[tuple[object, dict[s
     calls: list[tuple[object, dict[str, object]]] = []
     for (used, latents), options in component.calls:
         assert used is device
-        assert isinstance(latents, engine.Tensor)
-        calls.append((latents.numpy().tolist(), options))
+        assert isinstance(latents, _FakeTensor) and latents.on is device
+        calls.append((latents.value.tolist(), options))
     return calls
 
 
-def test_component_ownership() -> None:
+def test_component_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(engine.Tensor, "from_dlpack", staticmethod(_FakeTensor))
     device = object()
     ids = torch.tensor([1, 2], dtype=torch.int64)
     rows = [[1.0, -1.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 0.0]]
-    text_component = _Component(engine.Tensor(rows, dtype="bfloat16"))
+    text_component = _Component(_FakeTensor(torch.tensor(rows, dtype=torch.bfloat16), on=device))
     text = _TextEncoderModule(text_component, device)
     encoded = text.encode_ids(ids)
     assert isinstance(encoded, torch.Tensor) and encoded.dtype == torch.bfloat16
     assert encoded.tolist() == rows
-    assert text_component.calls == [((device, [1, 2]), {})]
+    (((used, token_tensor), options),) = text_component.calls
+    assert used is device and not options
+    assert isinstance(token_tensor, _FakeTensor) and token_tensor.on is device
+    assert token_tensor.value.dtype == torch.int32 and token_tensor.value.tolist() == [1, 2]
 
     latents = torch.tensor([[0.5, 1.5]])
-    video_component = _Component(engine.Tensor.empty([1, 3, 2, 2, 2], dtype="float32"))
+    frames = torch.arange(1 * 3 * 4 * 2 * 2, dtype=torch.float32).reshape(1, 3, 4, 2, 2)
+    video_component = _Component(_FakeTensor(frames, on=device))
     video = _VideoDecoderModule(video_component, device, processor=object())
     assert video.prepare_decoder_autocast_weights(torch.bfloat16) == 0
     with pytest.raises(ValueError, match="fp16 or bf16"):
         video.prepare_decoder_autocast_weights(torch.float32)
-    _ = video.decode_base(latents, frame_num=2)
-    _ = video.decode_base(latents, process_image=True)
-    _ = video.decode_base(latents, on_frames=None)
-    targets = engine.diffusion.VideoTarget
+    trimmed = video.decode_base(latents, frame_num=2)
+    assert isinstance(trimmed, torch.Tensor) and torch.equal(trimmed, frames[:, :, -2:])
+    full = video.decode_base(latents, on_frames=None)
+    assert isinstance(full, torch.Tensor) and torch.equal(full, frames)
     assert _decoded(video_component, device) == [
-        ([[0.5, 1.5]], {"target": targets.Video(frames=2)}),
-        ([[0.5, 1.5]], {"target": targets.Image()}),
-        ([[0.5, 1.5]], {"target": targets.Video()}),
+        ([[0.5, 1.5]], {}),
+        ([[0.5, 1.5]], {}),
     ]
+    with pytest.raises(NotImplementedError, match="image decoding is not supported"):
+        video.decode_base(latents, process_image=True)
+    with pytest.raises(ValueError, match="frame_num"):
+        video.decode_base(latents, frame_num=0)
     with pytest.raises(NotImplementedError, match="does not stream frames"):
         video.decode_base(latents, on_frames=lambda _: None)
     with pytest.raises(NotImplementedError, match="video decoder options"):
         video.decode_base(latents, unsupported=True)
 
-    audio_component = _Component(engine.Tensor.empty([1, 2, 4], dtype="float32"))
+    audio_component = _Component(
+        _FakeTensor(torch.zeros((1, 2, 4), dtype=torch.float32), on=device)
+    )
     audio = _AudioDecoderModule(audio_component, device, sample_rate=32_000)
     decoded = audio.decode(latents)
     assert isinstance(decoded, torch.Tensor) and decoded.shape == (1, 2, 4)
@@ -151,10 +177,30 @@ def test_component_ownership() -> None:
 def test_transformer_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The operand tests check the conversion; this one reads what the adapter passes on.
-    monkeypatch.setattr(h3_modules, "transformer_inputs", dict)
+    captured: list[dict[str, object]] = []
+
+    class _Step:
+        def to_device(self, dev: object) -> dict[str, object]:
+            return {"dev": dev, **captured[-1]}
+
+        def select(self, output: SimpleNamespace, dev: object) -> tuple[torch.Tensor, torch.Tensor]:
+            return (
+                torch.from_dlpack(output.video.to_host(dev)),
+                torch.from_dlpack(output.audio.to_host(dev)),
+            )
+
+    def _prepare(**kwargs: object) -> _Step:
+        captured.append(kwargs)
+        return _Step()
+
+    monkeypatch.setattr(h3_modules, "transformer_inputs", _prepare)
     device = object()
-    component = _Component(SimpleNamespace(video=engine.Tensor([0.25]), audio=engine.Tensor([0.5])))
+    component = _Component(
+        SimpleNamespace(
+            video=_FakeTensor(torch.tensor([0.25], dtype=torch.float32), on=device),
+            audio=_FakeTensor(torch.tensor([0.5], dtype=torch.float32), on=device),
+        )
+    )
     transformer = _TransformerModule(component, device)
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)

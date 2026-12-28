@@ -9,7 +9,6 @@
 
 use super::Placement;
 use crate::modules::diffusion;
-use crate::modules::generic::Named;
 use crate::ops::functional::linear::{Linear, modulation, split};
 use crate::ops::functional::normalization::adaptive;
 use crate::tensor::memory::{Hbm, Memory};
@@ -66,8 +65,8 @@ pub type Timesteps<Hidden = Width, Out = Time, C = Chips, X = Hbm> = split::Time
     Hidden,
     Out,
     C,
-    Named<"proj_in", TimestepProjection<split::Sinusoid, Hidden, C, X>>,
-    Named<"proj_out", TimestepProjection<Hidden, Out, C, X>>,
+    TimestepProjection<split::Sinusoid, Hidden, C, X>,
+    TimestepProjection<Hidden, Out, C, X>,
     <X as Memory>::Tensor<f32, C, m![{ Symbol<split::Frequency> }]>,
 >;
 
@@ -88,20 +87,14 @@ type TimestepProjection<In, Out, C, X> = split::Embedding<
 /// Video uses timestep 0 and projects to a 2×2 patch of the 24-channel latent.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Hbm> = diffusion::Head<
-    Named<"adaln_proj.linear", Modulation<0, T, W, C, X>>,
-    Named<"norm", Norm<W, C, X>>,
-    Named<"video_out", Output<O, W, C, X>>,
->;
+pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Hbm> =
+    diffusion::Head<Modulation<0, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// Audio uses timestep 1 and projects to the stereo decoder's 32-channel latent.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Hbm> = diffusion::Head<
-    Named<"adaln_proj.linear", Modulation<1, T, W, C, X>>,
-    Named<"norm", Norm<W, C, X>>,
-    Named<"audio_out", Output<O, W, C, X>>,
->;
+pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Hbm> =
+    diffusion::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// One timestep's final shift/scale: FP32 SiLU, BF16 rounding, biased BF16 projection, BF16 result.
 ///

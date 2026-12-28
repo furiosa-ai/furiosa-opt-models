@@ -49,9 +49,6 @@ if TYPE_CHECKING:
     import furiosa_opt_models as engine
     from furiosa_opt_vllm.additional import Placement, Section
 
-# The engine's name of the quantization a load gives a BF16 checkpoint's projections.
-Quantization: TypeAlias = Literal["fp8_per_tensor"]
-
 Stateless = TypeVar("Stateless")
 
 
@@ -63,7 +60,7 @@ class DecoderOptions(TypedDict, total=False):
     architecture: str
     layers: range
     batch_invariant: bool
-    quantization: Quantization
+    quantization: engine.Quantization
     adapters: bool
 
 
@@ -452,7 +449,7 @@ QUANTIZATION: Final = (
 )
 
 
-def quantization(config: ModelConfig, scope: str = "") -> Quantization | None:
+def quantization(config: ModelConfig, scope: str = "") -> engine.Quantization | None:
     """The quantization vLLM's `--quantization` and `--quantization-config` ask a load of
     `config`'s BF16 checkpoint for, or none to load the checkpoint's own weights; refuses what the
     engine does not apply, naming the option within `scope`."""
@@ -461,6 +458,8 @@ def quantization(config: ModelConfig, scope: str = "") -> Quantization | None:
         kFp8StaticChannelSym,
         kFp8StaticTensorSym,
     )
+
+    import furiosa_opt_models as engine
 
     if config.model_arch_config.quantization_config is not None:
         # vLLM itself refuses a --quantization other than the checkpoint's own method.
@@ -499,7 +498,7 @@ def quantization(config: ModelConfig, scope: str = "") -> Quantization | None:
         )
     if config.is_moe and settings.moe is not None:
         raise Refused(f"{scope}quantization", "quantizes no routed experts at load")
-    return "fp8_per_tensor"
+    return engine.Quantization.FP8_PER_TENSOR
 
 
 ROLLBACK: Final = (

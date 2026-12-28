@@ -3,7 +3,6 @@
 pub(crate) use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 
 mod audio;
-mod cache;
 mod components;
 mod condition;
 mod denoiser;

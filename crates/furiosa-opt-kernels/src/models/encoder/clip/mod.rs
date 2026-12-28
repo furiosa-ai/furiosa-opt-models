@@ -180,27 +180,3 @@ pub type CLIPTextModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, co
         NormalizedEncoder<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, DEPTH>,
         Pool,
     >;
-
-/// Source: Transformers `src/transformers/models/clip/modeling_clip.py`.
-pub type CLIPTextModelWithProjection<
-    Embedding,
-    Qkv,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    Projection,
-    const DEPTH: usize,
-> = CLIPTextModel<
-    Embedding,
-    Qkv,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    language::SequenceHead<Pool, Projection>,
-    DEPTH,
->;

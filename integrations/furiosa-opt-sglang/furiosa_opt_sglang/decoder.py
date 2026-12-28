@@ -83,12 +83,8 @@ def gather(
     """The token operand of a call whose rows are `tokens`, one token each, already on `device`."""
     if len(tokens) == 1:
         return tokens[0]
-    joined = engine.Tensor.from_buffer(
-        engine.DramBuffer(device, len(tokens) * np.int32().itemsize), [len(tokens)], "int32"
-    )
-    _ = device.copy(
-        [(token.buffer, joined[row : row + 1].buffer) for row, token in enumerate(tokens)]
-    )
+    joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
+    _ = device.copy([(token, joined[row : row + 1]) for row, token in enumerate(tokens)])
     return joined
 
 
@@ -117,7 +113,7 @@ class Decoder:
     checkpoint: Location
     device: engine.Device
     vocabulary: int
-    cache: engine.decoder.CacheSpec.Paged
+    cache: engine.decoder.cache.Spec.Paged
 
     @classmethod
     def load(
@@ -127,27 +123,29 @@ class Decoder:
         device: engine.Device,
         vocabulary: int,
         *,
-        options: Options | None = None,
+        options: Options,
         backup: bool = False,
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses caches other than one paged full-history one."""
-        match model.spec.limits.cache:
-            case [engine.decoder.CacheSpec.Paged(window=engine.decoder.Window.Full()) as cache]:
+        `options` are those `model` was opened with: a backup, a resume and a reload open it again
+        with them. Refuses caches other than one paged full-history one."""
+        match model.spec.cache:
+            case [
+                engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
+            ]:
                 pass
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
-        resolved: Options = {} if options is None else options
         copy = checkpoint.mapped().read() if backup else None
-        source = model if copy is None else type(model)(copy, **resolved)
+        source = model if copy is None else type(model)(copy, **options)
         loaded = source.to_device(device)
-        return cls(model, loaded, resolved, copy, checkpoint, device, vocabulary, cache)
+        return cls(model, loaded, options, copy, checkpoint, device, vocabulary, cache)
 
     @property
     def rows(self) -> int:
         """Rows one call runs at most."""
-        return self.model.spec.limits.rows
+        return self.model.spec.rows
 
     @property
     def num_labels(self) -> int | None:

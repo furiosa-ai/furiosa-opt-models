@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use memmap2::Mmap;
@@ -91,8 +91,9 @@ pub fn configs(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Value>, Error> 
 /// The tensors of a model's or a pipeline's directory `dir` by name, their bytes mapped; reads no
 /// config.
 ///
-/// A malformed file, a dtype no tensor stores and a name in two files are [`Error::InvalidData`];
-/// [`Error::Io`] is a failure to open or map a file.
+/// A malformed file, a dtype no tensor stores, a name in two files and an index that names a file
+/// outside the checkpoint are [`Error::InvalidData`]; [`Error::Io`] is a failure to open or map a
+/// file.
 pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::Storage>>, Error> {
     let dir = dir.as_ref();
     let places: Vec<(PathBuf, String)> = match components(dir)? {
@@ -104,7 +105,7 @@ pub fn tensors(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Tensor<host::St
     };
     let mut tensors = BTreeMap::new();
     for (place, prefix) in places {
-        for path in shards(&place)? {
+        for path in shards(dir, &place)? {
             for (name, stored) in map_tensors(&path)? {
                 let name = format!("{prefix}{name}");
                 if tensors.insert(name.clone(), stored).is_some() {
@@ -165,8 +166,9 @@ fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
     }
 }
 
-/// The safetensors files of the folder `place`: those its index names, else all it holds.
-fn shards(place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
+/// The safetensors files of the folder `place` of the checkpoint `root`: those its index names, each
+/// inside the checkpoint, else all it holds.
+fn shards(root: &Path, place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
     // A hub snapshot may also hold the indexed weights under another layout, which Transformers
     // does not read (`consolidated.safetensors`).
     let index = place.join("model.safetensors.index.json");
@@ -184,13 +186,42 @@ fn shards(place: &Path) -> Result<BTreeSet<PathBuf>, Error> {
     let shards = document["weight_map"]
         .as_object()
         .ok_or_else(|| invalid(&index, "holds no weight_map of names to files"))?;
-    shards
+    let root = root.canonicalize()?;
+    let blobs = blobs(&root);
+    let files: BTreeSet<&str> = shards
         .values()
         .map(|file| {
             file.as_str()
-                .map(|file| place.join(file))
                 .ok_or_else(|| invalid(&index, format!("{file} is no file name")))
         })
+        .collect::<Result<_, _>>()?;
+    files
+        .into_iter()
+        .map(|file| {
+            let outside = || invalid(&index, format!("{file:?} is outside the checkpoint"));
+            let mut parts = Path::new(file).components().peekable();
+            if parts.peek().is_none() || !parts.all(|part| matches!(part, Component::Normal(_))) {
+                return Err(outside());
+            }
+            let shard = place.join(file).canonicalize()?;
+            let inside = |folder: &PathBuf| shard.starts_with(folder);
+            match inside(&root) || blobs.iter().any(inside) {
+                true => Ok(shard),
+                false => Err(outside()),
+            }
+        })
+        .collect()
+}
+
+/// Where the Hugging Face cache keeps the files that the snapshot `root` links to: the `blobs` of its
+/// repository, `<cache>/<repository>/snapshots/<revision>`, and those the cache's repositories share.
+fn blobs(root: &Path) -> Vec<PathBuf> {
+    let snapshots = root.parent();
+    let Some(snapshots) = snapshots.filter(|folder| folder.ends_with("snapshots")) else {
+        return Vec::new();
+    };
+    (snapshots.ancestors().skip(1).take(2))
+        .filter_map(|folder| folder.join("blobs").canonicalize().ok())
         .collect()
 }
 
@@ -322,6 +353,55 @@ mod tests {
         let Checkpoint { configs, tensors } = Checkpoint::open(root)?;
         assert_eq!(configs, BTreeMap::from(expected));
         assert!(tensors.keys().eq(["vae.source.w"]));
+        Ok(())
+    }
+
+    /// An index names files inside its checkpoint, or that a Hugging Face snapshot links to in its
+    /// repository's or its cache's blobs; a path or a link that leaves them is refused.
+    #[test]
+    fn refuses_a_shard_outside_the_checkpoint() -> Result<(), Error> {
+        let folder = tempfile::tempdir()?;
+        let repository = folder.path().join("models--a--b");
+        let root = repository.join("snapshots/0");
+        let index = |file: &str| {
+            let document = json!({"weight_map": {"w": file}}).to_string();
+            write(&root, "model.safetensors.index.json", document)
+        };
+        write(folder.path(), "outside.safetensors", weights())?;
+        write(&repository, "blobs/1", weights())?;
+        write(&root, "part/inside.safetensors", weights())?;
+        std::os::unix::fs::symlink("../../blobs/1", root.join("blob.safetensors"))?;
+        write(folder.path(), "blobs/ab/2", weights())?;
+        std::os::unix::fs::symlink("../../blobs/ab/2", repository.join("blobs/2"))?;
+        std::os::unix::fs::symlink("../../blobs/2", root.join("shared.safetensors"))?;
+        std::os::unix::fs::symlink(
+            folder.path().join("outside.safetensors"),
+            root.join("link.safetensors"),
+        )?;
+        for file in [
+            "part/inside.safetensors",
+            "blob.safetensors",
+            "shared.safetensors",
+        ] {
+            index(file)?;
+            assert!(tensors(&root)?.keys().eq(["w"]), "{file}");
+        }
+        let absolute = root.join("part/inside.safetensors");
+        let refused = [
+            "../../../outside.safetensors",
+            "part/../part/inside.safetensors",
+            absolute.to_str().expect("a UTF-8 path"),
+            "link.safetensors",
+            "",
+        ];
+        for file in refused {
+            index(file)?;
+            let error = tensors(&root).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidData { reason, .. } if reason.contains("outside")),
+                "{file}: {error:?}"
+            );
+        }
         Ok(())
     }
 

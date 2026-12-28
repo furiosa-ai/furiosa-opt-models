@@ -12,6 +12,8 @@ import furiosa_opt_models as engine
 
 from .inputs import transformer_inputs
 
+_MAX_VIDEO_FRAMES = 124
+
 
 class _EngineModule(nn.Module):
     """Retain one native component and the device its calls run on, which it does not hold."""
@@ -30,8 +32,10 @@ class _TextEncoderModule(_EngineModule):
         if kwargs:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
         component = cast("engine.diffusion.Text", self.component)
-        tokens = cast("list[int]", cast(torch.Tensor, args[0]).tolist())
-        return torch.from_dlpack(component.forward(self.engine_device, tokens))
+        ids = cast(torch.Tensor, args[0]).to(dtype=torch.int32).reshape(-1).contiguous()
+        tokens = engine.Tensor.from_dlpack(ids).to_device(self.engine_device)
+        output = component.forward(self.engine_device, tokens)
+        return torch.from_dlpack(output.to_host(self.engine_device))
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -59,15 +63,19 @@ class _VideoDecoderModule(_EngineModule):
         unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
         if unsupported:
             raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
-        component = cast("engine.diffusion.VideoVae", self.component)
-        latents = engine.Tensor.from_dlpack(args[0])
-        targets = engine.diffusion.VideoTarget
-        target = (
-            targets.Image()
-            if kwargs.get("process_image")
-            else targets.Video(frames=cast("int | None", kwargs.get("frame_num")))
+        if kwargs.get("process_image"):
+            raise NotImplementedError("image decoding is not supported")
+        frame_num = cast("int | None", kwargs.get("frame_num"))
+        if frame_num is not None and not 1 <= frame_num <= _MAX_VIDEO_FRAMES:
+            raise ValueError(f"video frame_num must be in 1..={_MAX_VIDEO_FRAMES}")
+        component = cast("engine.diffusion.Vae", self.component)
+        latents = engine.Tensor.from_dlpack(args[0]).to_device(self.engine_device)
+        frames = torch.from_dlpack(
+            component.forward(self.engine_device, latents).to_host(self.engine_device)
         )
-        return torch.from_dlpack(component.forward(self.engine_device, latents, target=target))
+        if frame_num is not None:
+            return frames[:, :, -frame_num:].contiguous()
+        return frames
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -86,9 +94,10 @@ class _AudioDecoderModule(_EngineModule):
             raise TypeError("audio decoder requires one latents argument")
         if kwargs:
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        component = cast("engine.diffusion.AudioVae", self.component)
-        latents = engine.Tensor.from_dlpack(args[0])
-        return torch.from_dlpack(component.forward(self.engine_device, latents))
+        component = cast("engine.diffusion.Vae", self.component)
+        latents = engine.Tensor.from_dlpack(args[0]).to_device(self.engine_device)
+        output = component.forward(self.engine_device, latents)
+        return torch.from_dlpack(output.to_host(self.engine_device))
 
     def decode(self, z: object) -> object:
         return self.forward(z)
@@ -156,9 +165,10 @@ class _TransformerModule(_EngineModule):
                 f"Furiosa MiniMax H3 does not accept SGLang transformer options {unsupported}"
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
+        step = transformer_inputs(**call)
         component = cast("engine.diffusion.Denoiser", self.component)
-        output = component.forward(self.engine_device, transformer_inputs(**call))
-        return torch.from_dlpack(output.video), torch.from_dlpack(output.audio)
+        output = component.forward(self.engine_device, step.to_device(self.engine_device))
+        return step.select(output, self.engine_device)
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""

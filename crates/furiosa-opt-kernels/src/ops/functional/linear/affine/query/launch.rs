@@ -3,10 +3,9 @@
 //! projection's form begins the pairs, if any, and stages each period its own way.
 
 use super::Tile;
-use super::group::TilePair;
+use super::group::{PairOrTile, TilePair};
 use crate::Module;
 use crate::module::Begin;
-use crate::module::Either;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::tensor::live::{Live, Spill};
@@ -78,22 +77,22 @@ impl<W, Hidden: AxisName, All: AxisName>
 }
 
 /// A projection of a period of a pair of tiles or of a single tile.
-impl<'r, 'x, W, P, S, OP, OS, All: AxisName> Module<(&'r Either<P, S>, Live<(), All>, &'x mut ())>
-    for Affine<W, ()>
+impl<'r, 'x, W, P, S, OP, OS, All: AxisName>
+    Module<(&'r PairOrTile<P, S>, Live<(), All>, &'x mut ())> for Affine<W, ()>
 where
     Self: for<'s> Module<(&'r P, Live<(), All>, &'s mut ()), Output = OP>
         + for<'s> Module<(&'r S, Live<(), All>, &'s mut ()), Output = OS>,
 {
-    type Output = Either<OP, OS>;
+    type Output = PairOrTile<OP, OS>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (period, live, ()): (&'r Either<P, S>, Live<(), All>, &'x mut ()),
+        (period, live, ()): (&'r PairOrTile<P, S>, Live<(), All>, &'x mut ()),
     ) -> Self::Output {
         match period {
-            Either::Left(rows) => Either::Left(self.forward(device, (rows, live, &mut ()))),
-            Either::Right(rows) => Either::Right(self.forward(device, (rows, live, &mut ()))),
+            PairOrTile::Pair(rows) => PairOrTile::Pair(self.forward(device, (rows, live, &mut ()))),
+            PairOrTile::Tile(rows) => PairOrTile::Tile(self.forward(device, (rows, live, &mut ()))),
         }
     }
 }

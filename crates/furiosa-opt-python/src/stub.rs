@@ -41,9 +41,16 @@ mod tests {
                     .chain(module.variables.keys().copied())
                     .map(str::to_string)
                     .chain(module.submodules.iter().cloned())
+                    .chain(
+                        (module.module_re_exports.iter())
+                            .flat_map(|exports| exports.items.iter().cloned()),
+                    )
                     .collect::<BTreeSet<_>>();
                 let registered = match name.strip_prefix("engine.") {
-                    Some(name) => registered.getattr(name)?,
+                    Some(name) => (name.split('.'))
+                        .try_fold(registered.clone().into_any(), |module, name| {
+                            module.getattr(name)
+                        })?,
                     None => registered.clone().into_any(),
                 };
                 assert_eq!(

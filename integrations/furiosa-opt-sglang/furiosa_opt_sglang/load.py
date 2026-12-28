@@ -199,7 +199,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
         model = root(model_config)(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
-    window = model.spec.limits.window
+    window = model.spec.window
     if model_config.context_len > window:
         raise Refused("context_length", f"requires context_length at most {window}")
     if isinstance(model, engine.Classifier) and model_config.is_generation:

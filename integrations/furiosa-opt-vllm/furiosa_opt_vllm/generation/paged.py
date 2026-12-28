@@ -46,7 +46,7 @@ def operand(
     if fed:
         _ = decoder.device.copy(
             [
-                (output[index : index + 1].buffer, known[row : row + 1].buffer)
+                (output[index : index + 1], known[row : row + 1])
                 for row, (output, index) in fed.items()
             ]
         )
@@ -69,7 +69,7 @@ def forward(
     for req_id, run in groupby(range(len(call.requests)), key=call.requests.__getitem__):
         rows = list(run)
         tables = [
-            engine.decoder.Table.paged(blocks) for blocks in runner.requests[req_id].block_ids
+            engine.decoder.cache.Table.paged(blocks) for blocks in runner.requests[req_id].block_ids
         ]
         past = call.positions[rows[0]]
         keep = range(len(rows) - sum(call.kept[row] for row in rows), len(rows))

@@ -112,8 +112,8 @@ def _propose_parallel_drafts(
     _ = gc.collect()
     target = Decoder.load(config)
     assert target.model.spec.architecture == "Qwen3ForCausalLM"
-    (cache,) = target.model.spec.limits.cache
-    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    (cache,) = target.model.spec.cache
+    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)

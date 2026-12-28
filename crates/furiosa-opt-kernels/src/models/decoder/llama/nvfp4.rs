@@ -6,26 +6,22 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::models::decoder::{
-    self,
-    catalog::{self, Geometry},
-    dense::restored,
-    form, qwen3,
-};
+use crate::models::decoder::{self, Geometry, dense::restored, form, qwen3};
 use crate::tensor::{
     memory::{Hbm, Memory},
     quant::nvfp4::W4A16,
 };
 use crate::{Module, Optimized};
 
-pub type Size = super::Size31<"NVFP4">;
-pub type Hidden = <Size as Geometry>::Hidden;
-pub type Intermediate = <Size as Geometry>::Intermediate;
-pub type Vocabulary = <Size as Geometry>::Vocabulary;
-pub type Groups = <Size as Geometry>::Groups;
-pub type QWidth = <Size as Geometry>::Queries;
-pub const DEPTH: usize = <Size as Geometry>::LAYERS;
-pub const EPSILON: usize = <Size as Geometry>::EPSILON;
+/// A published Llama 3.1 checkpoint size of this form, by its hub spelling.
+pub type Size<const N: &'static str> = super::Size31<"NVFP4", N>;
+pub type Hidden = <Size<"8B"> as Geometry>::Hidden;
+pub type Intermediate = <Size<"8B"> as Geometry>::Intermediate;
+pub type Vocabulary = <Size<"8B"> as Geometry>::Vocabulary;
+pub type Groups = <Size<"8B"> as Geometry>::Groups;
+pub type QWidth = <Size<"8B"> as Geometry>::Queries;
+pub const DEPTH: usize = <Size<"8B"> as Geometry>::LAYERS;
+pub const EPSILON: usize = <Size<"8B"> as Geometry>::EPSILON;
 
 axes![
     KvWidth = 1024,
@@ -43,7 +39,7 @@ axes![
 pub struct Spec;
 
 impl restored::Config<EPSILON> for Spec {
-    type Size = Size;
+    type Size = Size<"8B">;
     type KvWidth = KvWidth;
     type HiddenHalf = HiddenHalf;
     type OPart = OPart;
@@ -65,19 +61,19 @@ impl restored::Config<EPSILON> for Spec {
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-pub type Catalog<Mem = Hbm> = restored::Catalog<Spec, DEPTH, EPSILON, Mem>;
+pub type Tree<Mem = Hbm> = restored::Tree<Spec, DEPTH, EPSILON, Mem>;
 pub type Layer<X = Hbm> = restored::Layer<Spec, EPSILON, X>;
 pub type Body<Mem = Hbm> = restored::Body<Spec, DEPTH, EPSILON, Mem>;
 pub type Qkv<X = Hbm> = restored::Qkv<Spec, EPSILON, X>;
 pub type Norm<X = Hbm> = restored::Norm<Spec, EPSILON, X>;
 
-/// The served causal model: a native catalog tree and validated, unused cache calibration.
+/// The served causal model: a native weight tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<X: Memory = Hbm> {
-    pub model: catalog::ForCausalLM<
-        Size,
-        decoder::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-        qwen3::LmHead<Size, X>,
+    pub model: decoder::ForCausalLM<
+        Size<"8B">,
+        decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+        qwen3::LmHead<Size<"8B">, X>,
         form::Nvfp4BlockScaled<W4A16>,
     >,
     pub calibration: Calibration,
@@ -89,14 +85,14 @@ pub struct Calibration;
 
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Size<"8B">>,
+        decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )>
     for Optimized<
-        &catalog::ForCausalLM<
-            Size,
-            decoder::Over<Size, Body<Hbm>, form::Nvfp4BlockScaled<W4A16>, Hbm>,
-            qwen3::LmHead<Size, Hbm>,
+        &decoder::ForCausalLM<
+            Size<"8B">,
+            decoder::Over<Size<"8B">, Body<Hbm>, form::Nvfp4BlockScaled<W4A16>, Hbm>,
+            qwen3::LmHead<Size<"8B">, Hbm>,
             form::Nvfp4BlockScaled<W4A16>,
         >,
     >
@@ -108,8 +104,8 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         args: (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Size<"8B">>,
+            decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         restored::forward_lm::<Spec, DEPTH, EPSILON>(device, self.0, args);
@@ -118,8 +114,8 @@ impl<'i, 'a, 's, 'b>
 
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Size<"8B">>,
+        decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM
 {
     type Output = ();
@@ -129,8 +125,8 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         args: (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Size<"8B">>,
+            decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         Optimized(&self.model).forward(device, args);
@@ -141,8 +137,7 @@ pub mod stack {
     pub mod serve {
         use super::super::{DEPTH, EPSILON, Size, Spec};
         use crate::models::decoder::{
-            self, Decode,
-            catalog::{Head, KvHeads},
+            self, Decode, Head, KvHeads,
             dense::restored,
             serve::{HiddenHbm, Work},
         };
@@ -158,12 +153,12 @@ pub mod stack {
             device: &mut Device,
             stack: &Stack,
             rows: &Value,
-            input: &HiddenHbm<Size>,
-            rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
+            input: &HiddenHbm<Size<"8B">>,
+            rotation: &Rotation<Head, Chip, decoder::Capacity<Size<"8B">>>,
             blocks: &mut Blocks<KvHeads, Head>,
-            slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-            work: &Work<Size>,
-        ) -> HiddenHbm<Size> {
+            slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size<"8B"> as Decode>::Reach> }]>,
+            work: &Work<Size<"8B">>,
+        ) -> HiddenHbm<Size<"8B">> {
             restored::run_layers::<Spec, DEPTH, EPSILON>(
                 device, stack, rows, input, rotation, blocks, slots, work,
             )

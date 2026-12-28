@@ -2,13 +2,11 @@ use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
-use crate::model::decoder::Rows;
 use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
-use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device};
+use crate::tensor::{Delta, Lazy, Rows, Staged, Tensor, alias, copy_buffers};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
-use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -458,7 +456,9 @@ impl<Text: M> Launch<Text> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::device("encoder"))?;
         let sources = items.iter().map(|rows| rows.buffer());
-        copy(&mut *device, sources.zip(&mut targets))?;
+        copy_buffers(device, sources.zip(&mut targets))
+            .map(drop)
+            .map_err(Error::device("encoder"))?;
         let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())
             .map_err(Error::device("encoder"))?;
         Ok(Self {
@@ -546,7 +546,9 @@ fn keep_rows<Text: M>(
         }
     }
     if !sources.is_empty() {
-        copy(&mut *device, sources.iter().zip(&mut targets))?;
+        copy_buffers(device, sources.iter().zip(&mut targets))
+            .map(drop)
+            .map_err(Error::device("encoder"))?;
     }
     Ok(())
 }
@@ -565,8 +567,7 @@ fn output_tensors<Text: M>(slots: Vec<OutputSlot>, counts: &[usize]) -> Result<V
                 OutputSlot::Single(buffer) => buffer.expect("an encoder item has no output rows"),
                 OutputSlot::Split(buffer) => buffer,
             };
-            let rows = Rows::<bf16, Text>::new(&buffer, 0..count)?;
-            Tensor::<device::Dram>::new(rows.into_buffer(), vec![count, Text::SIZE], Dtype::Bf16)
+            Rows::<bf16, Text>::new(&buffer, 0..count)?.into_tensor::<Chip>()
         })
         .collect()
 }
@@ -579,9 +580,8 @@ mod tests {
     };
     use crate::Error;
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer};
-    use crate::model::decoder::Rows;
     use crate::registry::ErasedEncoder;
-    use crate::tensor::{Dtype, Tensor};
+    use crate::tensor::{Dtype, Rows, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -628,7 +628,7 @@ mod tests {
     fn a_refused_delta_does_not_poison_hbm_weights() -> Result<(), Error> {
         let checkpoint = |len: usize| {
             let bytes = vec![0; len * size_of::<f32>()];
-            let weight = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
+            let weight = Tensor::<host::Storage>::from_bytes(bytes, vec![len], Dtype::F32)?;
             let tensors = [("weight".to_owned(), weight)].into();
             Ok::<_, Error>(Checkpoint {
                 tensors,

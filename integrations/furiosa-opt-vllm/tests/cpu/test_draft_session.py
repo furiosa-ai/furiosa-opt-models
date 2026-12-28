@@ -27,10 +27,10 @@ Stored: TypeAlias = engine.CausalLM[engine.host.Storage]
 class Device:
     """Copies between arrays that stand in for device buffers."""
 
-    def copy(self, pairs: Sequence[tuple[NDArray[np.int32], NDArray[np.int32]]]) -> None:
+    def copy(self, pairs: Sequence[tuple[Tensor, Tensor]]) -> None:
         for source, target in pairs:
-            assert source.shape == target.shape
-            target[:] = source
+            assert source.buffer.shape == target.buffer.shape
+            target.buffer[:] = source.buffer
 
 
 NPU = cast(engine.Device, cast(object, Device()))
@@ -48,9 +48,9 @@ class Tensor:
         return Tensor(value.copy())
 
     @staticmethod
-    def from_buffer(buffer: NDArray[np.int32], shape: list[int], dtype: str) -> Tensor:
-        assert dtype == "int32" and shape == [buffer.size]
-        return Tensor(buffer)
+    def empty(shape: list[int], dtype: str, *, device: object) -> Tensor:
+        assert dtype == "int32" and device is NPU
+        return Tensor(np.full(shape, 0, dtype=np.int32))
 
     def to_device(self, npu: object) -> Tensor:
         assert npu is NPU
@@ -73,13 +73,15 @@ class Row:
 
     len: int
     past: int
-    cache: list[engine.decoder.Table]
+    cache: list[engine.decoder.cache.Table]
     keep: engine.decoder.Keep | range
 
     @property
     def blocks(self) -> list[tuple[int, ...]]:
         """The block table of each cache."""
-        tables = [table for table in self.cache if isinstance(table, engine.decoder.Table.Paged)]
+        tables = [
+            table for table in self.cache if isinstance(table, engine.decoder.cache.Table.Paged)
+        ]
         assert len(tables) == len(self.cache)
         return [tuple(table.blocks) for table in tables]
 
@@ -90,10 +92,10 @@ class Batch:
     sequences: list[Row]
 
 
-def layout(*block_sizes: int) -> list[engine.decoder.CacheSpec]:
+def layout(*block_sizes: int) -> list[engine.decoder.cache.Spec]:
     """A paged cache for each block size."""
     return [
-        engine.decoder.CacheSpec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
+        engine.decoder.cache.Spec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
     ]
 
 
@@ -106,13 +108,13 @@ class Model:
     window: int = 2048
     rows: int = 8
     prompt_slots: int | None = None
-    cache: list[engine.decoder.CacheSpec] = field(default_factory=lambda: layout(16))
+    cache: list[engine.decoder.cache.Spec] = field(default_factory=lambda: layout(16))
     fails: bool = False
     calls: list[list[Row]] = field(default_factory=list)
 
     @property
-    def spec(self) -> SimpleNamespace:
-        return SimpleNamespace(limits=self)
+    def spec(self) -> Model:
+        return self
 
     def forward(self, npu: object, caches: list[SimpleNamespace], batch: Batch) -> Tensor:
         assert npu is NPU
@@ -147,14 +149,12 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A recorder, in a session module whose engine is these stand-ins."""
     fake = SimpleNamespace(
         Tensor=Tensor,
-        DramBuffer=lambda _npu, size: np.zeros(size // 4, dtype=np.int32),
         decoder=SimpleNamespace(
             Batch=Batch,
             Sequence=Row,
-            Table=engine.decoder.Table,
             Input=SimpleNamespace(ids=lambda ids: ids),
             Cache=lambda spec, _npu, blocks: SimpleNamespace(spec=spec, count=blocks),
-            CacheSpec=engine.decoder.CacheSpec,
+            cache=engine.decoder.cache,
             Keep=engine.decoder.Keep,
         ),
     )
@@ -249,7 +249,7 @@ def test_refuses_another_cache(model: Model) -> None:
 
 
 def test_refuses_recurrent_state(model: Model) -> None:
-    model.cache.append(engine.decoder.CacheSpec.recurrent([1], 64))
+    model.cache.append(engine.decoder.cache.Spec.recurrent([1], 64))
     with pytest.raises(ValueError, match="requires paged attention caches"):
         _ = session(model)
 

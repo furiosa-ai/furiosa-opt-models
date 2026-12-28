@@ -1,6 +1,6 @@
 //! Sequence classifier root (`Classifier`): a decoder that scores batches on caches.
 
-use super::decoder::decoder_options;
+use super::decoder::{Quantization, decoder_options};
 use super::{Adapter, Checkpoint, ClassifierModel, ModelMemory};
 use crate::Error;
 use crate::decoder::{self, Batch, Cache, ClassifierSpec};
@@ -50,7 +50,7 @@ impl Classifier {
         architecture: Option<String>,
         #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
-        quantization: Option<String>,
+        quantization: Option<Quantization>,
         adapters: bool,
     ) -> Result<Self, Error> {
         let options = decoder_options(
@@ -79,7 +79,7 @@ impl Classifier {
     ///     ValueError: The configuration is malformed.
     ///     NotImplementedError: This sequence classifier runs no adapters, or the configuration
     ///         asks for an update no term holds, such as DoRA, a bias or a rank past
-    ///         `spec.limits.adapters.rank`.
+    ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
         let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
@@ -153,7 +153,7 @@ impl Classifier {
         self.0.overwrite(py, args, kwargs)
     }
 
-    /// Run `batch` on `caches`, one for each of the limits' `cache` in order, returning
+    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning
     /// `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
     /// accepted the call; reading them waits for it.
     ///

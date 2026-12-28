@@ -193,27 +193,15 @@ def _host_rows(
     import furiosa_opt_models as engine
 
     # Vision and Audio encoders guarantee BF16 [rows, width] tensors.
-    parts = [(row.buffer, len(row.buffer), row.shape[0]) for row in rows]
-    row_count = sum(rows for _, _, rows in parts)
-    total_size = sum(size for _, size, _ in parts)
-
-    if total_size == 0:
-        return torch.empty((row_count, width), dtype=torch.bfloat16)
-
-    host = engine.HostBuffer(total_size)
-    transfers = []
-    # Retain each destination view until its asynchronous transfer finishes.
-    host_slices = []
+    host = engine.Tensor.empty([sum(part.shape[0] for part in rows), width], "bfloat16")
+    transfers: list[engine.Submitted] = []
     offset = 0
-    for buffer, size, _ in parts:
-        if size:
-            target = host.slice(offset, size)
-            host_slices.append(target)
-            transfers.append(buffer.to_host(device, target))
-        offset += size
-
+    for part in rows:
+        count = part.shape[0]
+        transfers.append(part.to_host(device, host[offset : offset + count]))
+        offset += count
     for transfer in transfers:
         transfer.wait()
 
-    # The tensor retains the buffer owner while SGLang consumes its host rows.
-    return torch.frombuffer(memoryview(host), dtype=torch.bfloat16).reshape(row_count, width)
+    # PyTorch shares the host tensor's memory while SGLang consumes its rows.
+    return torch.from_dlpack(host)

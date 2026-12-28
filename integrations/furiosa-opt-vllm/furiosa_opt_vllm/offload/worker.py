@@ -123,10 +123,13 @@ class Host(OffloadingWorker):
         self.device = device
         self.layers = cache.layers
         # Bytes one block of each layer takes on each chip.
-        self.sizes = [len(layer) // cache.count for layer in self.layers]
+        self.sizes = [cache.spec.entry_bytes] * len(self.layers)
         self.chips = len(device.placement.chips)
         self.blocks = blocks
-        self.rows = [engine.HostBuffer(chunks * blocks * size * self.chips) for size in self.sizes]
+        self.rows = [
+            engine.Tensor.empty([chunks * blocks, size * self.chips], "uint8")
+            for size in self.sizes
+        ]
         self.jobs = Jobs()
 
     @override
@@ -134,15 +137,15 @@ class Host(OffloadingWorker):
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
         pieces = self.pieces(src_spec, dst_spec)
-        transfers = (block.to_host(self.device, row) for block, row in pieces)
-        self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
+        transfers = (self.device.to_host([piece]) for piece in pieces)
+        self.jobs.submit(job_id, transfers, sum(row.nbytes for _, row in pieces))
         return True
 
     @override
     def submit_load(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: GPULoadStoreSpec) -> bool:
         pieces = self.pieces(dst_spec, src_spec)
-        transfers = (row.to_device(self.device, block) for block, row in pieces)
-        self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
+        transfers = (self.device.to_device([(row, block)]) for block, row in pieces)
+        self.jobs.submit(job_id, transfers, sum(row.nbytes for _, row in pieces))
         return True
 
     @override
@@ -159,7 +162,7 @@ class Host(OffloadingWorker):
 
     def pieces(
         self, device: GPULoadStoreSpec, host: LoadStoreSpec
-    ) -> list[tuple[engine.DramBuffer, engine.HostBuffer]]:
+    ) -> list[tuple[engine.Tensor[engine.device.Dram], engine.Tensor[engine.host.Dram]]]:
         """Each layer's runs of the cache blocks that `device` names, beside the host rows `host`
         holds them in, in order: a group's first block takes its chunk's row of the block's index
         in the request."""
@@ -183,11 +186,8 @@ class Host(OffloadingWorker):
         assert len(rows) == len(blocks) == count
         moved = runs(blocks, rows, self.chips)
         return [
-            (
-                layer.slice(block * size, length * size),
-                buffer.slice(row * size * self.chips, length * size * self.chips),
-            )
-            for layer, size, buffer in zip(self.layers, self.sizes, self.rows, strict=True)
+            (layer[block : block + length], held[row : row + length])
+            for layer, held in zip(self.layers, self.rows, strict=True)
             for block, row, length in moved
         ]
 

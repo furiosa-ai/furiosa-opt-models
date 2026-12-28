@@ -12,8 +12,8 @@ use super::super::{
     ClDown, ClInter, ClO, ClQ, DownE, DownS, Groups, Hidden, Inter16th, Inter32nd, InterHalf,
     Intermediate, MlpE, MlpS, OE, OS, QE, QS, Reach,
 };
-use crate::models::decoder::catalog::{Head, KvHeads};
 use crate::models::decoder::serve::SCALE;
+use crate::models::decoder::{Head, KvHeads};
 use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::attention;
 use crate::ops::functional::linear::dot::Contract;

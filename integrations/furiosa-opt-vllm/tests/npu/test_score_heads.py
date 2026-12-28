@@ -8,6 +8,7 @@ vLLM's semantics, not a model's quality.
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
@@ -69,7 +70,7 @@ class Served(NamedTuple):
 
 def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Write a classifier of `head` in `directory`: the frame's configuration with the head's
-    labels and problem, its tokenizer, the decoder's weights linked in place and a seeded head."""
+    labels and problem, its tokenizer, a copy of the decoder's weights and a seeded head."""
     import torch
     from huggingface_hub import hf_hub_download
     from safetensors import safe_open
@@ -92,7 +93,8 @@ def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor 
     tensors = {"score.weight": weight} | ({} if bias is None else {"score.bias": bias})
     save_file(tensors, directory / "head.safetensors")
     decoder = hf_hub_download(DECODER, "model.safetensors", revision=DECODER_REVISION)
-    (directory / "decoder.safetensors").symlink_to(decoder)
+    # An indexed shard lies inside its checkpoint, so a link to the cache would be refused.
+    _ = shutil.copyfile(decoder, directory / "decoder.safetensors")
     with safe_open(decoder, "pt") as weights:
         names = list(weights.keys())
     index = dict.fromkeys(names, "decoder.safetensors") | dict.fromkeys(tensors, "head.safetensors")

@@ -14,8 +14,8 @@ use std::process::{Command, Stdio};
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, device, host};
-use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, host};
+use furiosa_opt_std::prelude::Topology;
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -63,7 +63,7 @@ fn measure((repo, revision): (&str, &str)) {
         .unwrap()
         .to_device(&mut device)
         .unwrap();
-    let limits = &model.spec().limits;
+    let limits = model.spec();
     let chunk = limits.rows;
     let spec = &limits.cache[0];
     let &cache::Spec::Paged {
@@ -106,16 +106,11 @@ fn measure((repo, revision): (&str, &str)) {
     let _trace = trace(repo);
     runtime.block_on(async {
         let cache = Cache::new(&device, spec, blocks * rows).unwrap();
-        let zeros = vec![0_u8; chunk * size_of::<i32>()];
-        let ids = HostBufferSlice::from(&zeros[..])
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
+        let zeros = Tensor::<host::Dram>::empty(vec![chunk], Dtype::I32).unwrap();
+        let ids = zeros.to_device(&mut device).await.unwrap();
         for (case, cached, tokens, count) in cases {
             let total = count * tokens;
-            let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
-            let input =
-                Input::Ids(Tensor::<device::Dram>::new(buffer, vec![total], Dtype::I32).unwrap());
+            let input = Input::Ids(ids.slice(0..total).unwrap());
             let sequences = (0..count)
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),

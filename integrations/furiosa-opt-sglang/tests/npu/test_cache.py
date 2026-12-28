@@ -42,7 +42,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     device = engine.Device(engine.Placement.visible([0], PES))
     location = Location(directory, None)
     model = engine.CausalLM(location.mapped())
-    decoder = Decoder.load(model, location, device, config.vocab_size)
+    decoder = Decoder.load(model, location, device, config.vocab_size, options={})
     heads, head = config.num_key_value_heads, config.head_dim
     block, layers = decoder.cache.block_size, len(decoder.cache.layers)
     pages = Pages.parse(decoder, heads, head)
@@ -104,7 +104,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
             engine.decoder.Input.ids(tokens),
             [
                 engine.decoder.Sequence(
-                    len(ids), past, [engine.decoder.Table.paged(blocks)], keep=keep
+                    len(ids), past, [engine.decoder.cache.Table.paged(blocks)], keep=keep
                 )
             ],
         )

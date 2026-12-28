@@ -5,13 +5,16 @@ use super::{
 };
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::Inputs;
-use crate::model::diffusion::block_on;
+use crate::checkpoint::{View, download, overwrite, replace};
+use crate::tensor::{Dtype, Tensor, device};
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, Plan};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser as model_denoiser, video as model_video,
 };
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
@@ -20,6 +23,7 @@ pub(super) struct Components<const N: usize, R, K, T: AxisName, A, V> {
     inputs: Inputs,
     envelope: Envelope<R, K>,
     encoder: text::Encoder,
+    denoiser_weights: model_denoiser::Denoiser<Hbm>,
     conditioner: Conditioner<N, T>,
     denoiser: denoiser::Denoiser<R, K, T, A, V>,
     video: video::Decoder,
@@ -57,17 +61,14 @@ impl<
             audio: host_audio,
             text,
         } = prepared;
-        let denoiser_weights = Arc::new(X::place::<model_denoiser::Denoiser>(
-            &host_denoiser,
-            device,
-        )?);
+        let denoiser_weights = X::place::<model_denoiser::Denoiser>(&host_denoiser, device)?;
         drop(host_denoiser);
-        let video_weights = Arc::new(X::place::<model_video::Decoder>(&host_video, device)?);
+        let video_weights = X::place::<model_video::Decoder>(&host_video, device)?;
         drop(host_video);
-        let audio_weights = Arc::new(X::place::<model_audio::Decoder>(&host_audio, device)?);
+        let audio_weights = X::place::<model_audio::Decoder>(&host_audio, device)?;
         drop(host_audio);
-        let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device)?;
-        let denoiser = denoiser::Denoiser::new(denoiser_weights, device)?;
+        let conditioner = Conditioner::new(device)?;
+        let denoiser = denoiser::Denoiser::new(device)?;
         let video = video::Decoder::new(video_weights, device)?;
         let audio = audio::Decoder::new(audio_weights, device)?;
         let reserved = {
@@ -94,9 +95,7 @@ impl<
         };
         let memory = memory::Budget {
             condition: conditioner.workspace_bytes(device)?,
-            denoising: denoiser
-                .workspace_bytes(device, &reserved)?
-                .max(denoiser.workspace_bytes_cached(device, &reserved)?),
+            denoising: denoiser.workspace_bytes(device, &reserved)?,
             video: video.workspace_bytes(device)?,
             audio: audio.workspace_bytes(device)?,
         };
@@ -110,6 +109,7 @@ impl<
             inputs,
             envelope,
             encoder,
+            denoiser_weights,
             conditioner,
             denoiser,
             video,
@@ -121,6 +121,10 @@ impl<
         &self.denoiser
     }
 
+    pub(super) fn denoiser_weights(&self) -> &model_denoiser::Denoiser<Hbm> {
+        &self.denoiser_weights
+    }
+
     pub(super) fn video(&self) -> &video::Decoder {
         &self.video
     }
@@ -129,36 +133,28 @@ impl<
         &self.audio
     }
 
-    /// Encodes formatted prompt tokens into the bytes of contiguous BF16 rows of `Condition::SIZE`
-    /// values each.
+    /// Encodes formatted prompt tokens into a `[tokens, Condition::SIZE]` BF16 device tensor.
     pub(super) async fn encode(
         &self,
         device: &mut Device,
         tokens: &[i32],
-    ) -> Result<Vec<u8>, Error> {
-        let rows = self.encoder.encode(device, tokens).await?;
-        let bytes_per_row = Condition::SIZE * std::mem::size_of::<bf16>();
-        let mut bytes = vec![0_u8; rows.len() * bytes_per_row];
-        // Every chip holds the same rows, so one batched download reads the first replica.
-        let sources = rows
-            .iter()
-            .map(|row| row.slice(0..1, ..).map_err(Error::device("pipeline")))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let copies = sources
-            .into_iter()
-            .zip(bytes.chunks_exact_mut(bytes_per_row));
-        block_on(device.pdma.to_host(copies).into_future()).map_err(Error::device("pipeline"))?;
-        Ok(bytes)
+    ) -> Result<Tensor<device::Dram>, Error> {
+        let buffer = self.encoder.encode(device, tokens).await?;
+        Tensor::<device::Dram>::new(
+            device,
+            buffer,
+            vec![tokens.len(), Condition::SIZE],
+            Dtype::Bf16,
+        )
     }
 
-    /// Conditions one checked plan on the framework's contiguous BF16 prompt rows, without
-    /// running the encoder again. The result serves every denoising step of that prompt.
+    /// Conditions one checked plan on device-resident BF16 prompt rows without re-uploading them.
     pub(super) async fn prepare(
         &self,
         device: &mut Device,
         plan: Plan,
         positions: &[[f64; 3]],
-        encoded: &[bf16],
+        condition: &Tensor<device::Dram>,
     ) -> Result<Arc<denoiser::State<R, K, T, A, V>>, Error> {
         let prepared = request::Prepared::<R, K, T, A, V>::new(
             &self.envelope,
@@ -166,30 +162,69 @@ impl<
             positions,
             self.inputs.transformer().rope_theta(),
         )?;
-        // One replicated upload supplies a view of each prompt row.
-        let rows = {
-            let source = HostBuffer::from(bf16::to_buf(encoded).repeat(PARTS));
-            let buffer = block_on(source.to_hbm(&mut device.pdma).into_future())
-                .map_err(Error::device("pipeline"))?;
-            let bytes = Condition::SIZE * std::mem::size_of::<bf16>();
-            (0..plan.text_tokens())
-                .map(|row| {
-                    buffer
-                        .alias(row * bytes..(row + 1) * bytes)
-                        .map_err(Error::device("pipeline"))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let bytes = Condition::SIZE * size_of::<bf16>();
+        let rows = (0..plan.text_tokens())
+            .map(|row| {
+                condition
+                    .buffer()
+                    .alias(row * bytes..(row + 1) * bytes)
+                    .map_err(Error::device("pipeline"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let request = block_on(request::Request::upload(prepared, device))?;
-        let text = self.conditioner.prepare(device, plan, rows).await?;
+        let text = self
+            .conditioner
+            .prepare(&self.denoiser_weights, device, plan, rows)
+            .await?;
         Ok(Arc::new(denoiser::State::new(request, text)?))
+    }
+
+    /// Parses a partial weight update against this pipeline's component prefixes before touching HBM.
+    pub(super) fn parse_delta(&self, updates: View<'_>) -> Result<weights::Delta, Error> {
+        weights::Delta::from_inputs(updates, &self.inputs)
+    }
+
+    /// Builds a new placed component set from `delta`, aliasing every unchanged HBM leaf zero-copy.
+    pub(super) fn replace(
+        &self,
+        device: &mut Device,
+        delta: &weights::Delta,
+    ) -> Result<Self, Error> {
+        let envelope = Envelope::<R, K>::new(Capacity::new(N)?)?;
+        let denoiser_weights =
+            replace::<model_denoiser::Denoiser>(&self.denoiser_weights, &delta.denoiser, device)?;
+        let video = self.video.replace(&delta.video, device)?;
+        let audio = self.audio.replace(&delta.audio, device)?;
+        let encoder = self.encoder.replace(&delta.text, device)?;
+        Ok(Self {
+            inputs: self.inputs.clone(),
+            envelope,
+            encoder,
+            denoiser_weights,
+            conditioner: self.conditioner,
+            denoiser: self.denoiser,
+            video,
+            audio,
+        })
+    }
+
+    /// Writes `delta` into existing HBM allocations in place.
+    pub(super) fn overwrite(
+        &mut self,
+        device: &mut Device,
+        delta: &weights::Delta,
+    ) -> Result<(), Error> {
+        overwrite::<model_denoiser::Denoiser>(&mut self.denoiser_weights, &delta.denoiser, device)?;
+        self.video.overwrite(&delta.video, device)?;
+        self.audio.overwrite(&delta.audio, device)?;
+        self.encoder.overwrite(&delta.text, device)
     }
 
     /// Downloads every component's weights into the host form they were placed from.
     pub(super) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
         Ok(weights::Prepared {
             inputs: self.inputs.clone(),
-            denoiser: self.denoiser.to_host(device)?,
+            denoiser: download::<model_denoiser::Denoiser>(&self.denoiser_weights, device)?,
             video: self.video.to_host(device)?,
             audio: self.audio.to_host(device)?,
             text: self.encoder.to_host(device)?,

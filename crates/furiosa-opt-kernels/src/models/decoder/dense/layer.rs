@@ -22,8 +22,8 @@ use super::{
     Mode, OutputS, QWidth, QueryS, Reach, Spec,
 };
 use crate::Module;
-use crate::models::decoder::catalog::{Head, KvHeads};
 use crate::models::decoder::serve::{HiddenHbm, Launch, SCALE};
+use crate::models::decoder::{Head, KvHeads};
 use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::activation::elementwise::Convert;
 use crate::ops::functional::activation::elementwise::add::Add;

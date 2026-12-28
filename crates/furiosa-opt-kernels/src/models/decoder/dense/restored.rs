@@ -15,14 +15,11 @@ use super::{
 };
 use crate::Module;
 use crate::models::decoder::{
-    self, Decode,
-    catalog::{self, Geometry, Head, KvHeads},
-    form, qwen3,
+    self, Decode, Geometry, Head, KvHeads, form, qwen3,
     serve::{HiddenHbm, SCALE},
 };
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::generic::Named;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::functional::activation::Silu;
@@ -211,19 +208,15 @@ pub type Norm<C, const E: usize, X = Hbm> = RmsNorm<
     >,
 >;
 
-pub type Qkv<C, const E: usize, X = Hbm> = Projection<
-    Named<"q_proj", Query<C, E, X>>,
-    Named<"k_proj", Key<C, E, X>>,
-    Named<"v_proj", Key<C, E, X>>,
->;
+pub type Qkv<C, const E: usize, X = Hbm> = Projection<Query<C, E, X>, Key<C, E, X>, Key<C, E, X>>;
 
-pub type Layer<C, const E: usize, X = Hbm> = catalog::Qwen2Layer<
+pub type Layer<C, const E: usize, X = Hbm> = decoder::Qwen2Layer<
     Qkv<C, E, X>,
     Rotary<Head, Head, bf16>,
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups<Restored<C, E>>, Head)>, F32<SCALE>>,
-    Named<"o_proj", Output<C, E, X>>,
+    Output<C, E, X>,
     Glu<Gate<C, E, X>, Silu, Gate<C, E, X>, ElemMul, Down<C, E, X>>,
     Norm<C, E, X>,
     Add,
@@ -231,27 +224,24 @@ pub type Layer<C, const E: usize, X = Hbm> = catalog::Qwen2Layer<
 
 pub type Stack<C, const L: usize, const E: usize> = Layer<C, E, Layered<L, Hbm>>;
 
-pub type Catalog<C, const DEPTH: usize, const E: usize, X = Hbm> = language::Decoder<
-    Named<
-        "embed_tokens",
-        Embedding<
-            <<C as Config<E>>::Size as Geometry>::Vocabulary,
-            <<C as Config<E>>::Size as Geometry>::Hidden,
+pub type Tree<C, const DEPTH: usize, const E: usize, X = Hbm> = language::Decoder<
+    Embedding<
+        <<C as Config<E>>::Size as Geometry>::Vocabulary,
+        <<C as Config<E>>::Size as Geometry>::Hidden,
+        Chip,
+        Weight<
+            m![
+                { Symbol<<<C as Config<E>>::Size as Geometry>::Vocabulary> },
+                { Symbol<<<C as Config<E>>::Size as Geometry>::Hidden> }
+            ],
             Chip,
-            Weight<
+            <X as Memory>::Tensor<
+                bf16,
+                Chip,
                 m![
                     { Symbol<<<C as Config<E>>::Size as Geometry>::Vocabulary> },
                     { Symbol<<<C as Config<E>>::Size as Geometry>::Hidden> }
                 ],
-                Chip,
-                <X as Memory>::Tensor<
-                    bf16,
-                    Chip,
-                    m![
-                        { Symbol<<<C as Config<E>>::Size as Geometry>::Vocabulary> },
-                        { Symbol<<<C as Config<E>>::Size as Geometry>::Hidden> }
-                    ],
-                >,
             >,
         >,
     >,
@@ -260,7 +250,7 @@ pub type Catalog<C, const DEPTH: usize, const E: usize, X = Hbm> = language::Dec
     qwen3::LmHead<<C as Config<E>>::Size, X>,
 >;
 
-pub type Body<C, const DEPTH: usize, const E: usize, X = Hbm> = Catalog<C, DEPTH, E, X>::Body;
+pub type Body<C, const DEPTH: usize, const E: usize, X = Hbm> = Tree<C, DEPTH, E, X>::Body;
 
 pub type Base<C, const DEPTH: usize, const E: usize> =
     decoder::Over<<C as Config<E>>::Size, Body<C, DEPTH, E, Hbm>, form::Nvfp4BlockScaled<W4A16>>;
@@ -292,7 +282,7 @@ impl<C: Config<E>, const E: usize>
             OutputB<C, E>,
         >,
     ) {
-        let weights = &self.0.self_attn.output.0;
+        let weights = &self.0.self_attn.output;
         let codes = weights.weight.view();
         codes.to_dm_view(&mut device.tdma, place.codes.view_mut());
         let scales = weights.weight_scale.view();
@@ -394,10 +384,10 @@ impl<C: Config<EPSILON>, const EPSILON: usize> Spec for Restored<C, EPSILON> {
             ]>(kind as usize);
             factors.layers().view().to_dm_view(&mut device.tdma, place);
         };
-        land(Kind::Query, &heads.query.0.contract.output);
-        land(Kind::Key, &heads.key.0.contract.output);
-        land(Kind::Value, &heads.value.0.contract.output);
-        land(Kind::Output, &stack.self_attn.output.0.contract.output);
+        land(Kind::Query, &heads.query.contract.output);
+        land(Kind::Key, &heads.key.contract.output);
+        land(Kind::Value, &heads.value.contract.output);
+        land(Kind::Output, &stack.self_attn.output.contract.output);
         land(Kind::Gate, &stack.mlp.gate_proj.contract.output);
         land(Kind::Up, &stack.mlp.up_proj.contract.output);
         land(Kind::Down, &stack.mlp.down_proj.contract.output);
@@ -478,15 +468,15 @@ impl<C: Config<EPSILON>, const EPSILON: usize> Spec for Restored<C, EPSILON> {
     ) -> (Self::StagedQuery, Self::StagedKey, Self::StagedKey) {
         let heads = &layer.self_attn.qkv.projection;
         (
-            stage(device, &heads.query.0, 0),
-            stage(device, &heads.key.0, 0),
-            stage(device, &heads.value.0, 0),
+            stage(device, &heads.query, 0),
+            stage(device, &heads.key, 0),
+            stage(device, &heads.value, 0),
         )
     }
 
     #[inline]
     fn stage_output(device: &mut Device, layer: &Self::Layer) -> Self::StagedOutput {
-        stage(device, &layer.self_attn.output.0, 0)
+        stage(device, &layer.self_attn.output, 0)
     }
 
     #[inline]
@@ -748,7 +738,7 @@ impl<C: Config<EPSILON>, const EPSILON: usize> Mode<Restored<C, EPSILON>> for Ma
 #[inline]
 pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
-    model: &catalog::ForCausalLM<
+    model: &decoder::ForCausalLM<
         C::Size,
         Base<C, DEPTH, EPSILON>,
         qwen3::LmHead<C::Size, Hbm>,
@@ -769,7 +759,11 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
         device,
         &model.model,
         (input, body),
-        super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     );
     model.lm_head.read(device, &head, selected, tokens);
 }
@@ -796,7 +790,11 @@ pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
         blocks,
         slots,
         work,
-        super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     )
 }
 
@@ -896,9 +894,9 @@ fn slice_layer<C: Config<E>, X: StackedMemory, const N: usize, const E: usize>(
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;
     let projection = Projection {
-        query: Named(slice_weights(&qkv.query.0, index)),
-        key: Named(slice_weights(&qkv.key.0, index)),
-        value: Named(slice_weights(&qkv.value.0, index)),
+        query: slice_weights(&qkv.query, index),
+        key: slice_weights(&qkv.key, index),
+        value: slice_weights(&qkv.value, index),
     };
     let self_attn = Attention {
         qkv: Positioned {
@@ -910,7 +908,7 @@ fn slice_layer<C: Config<E>, X: StackedMemory, const N: usize, const E: usize>(
             read: Gather,
         },
         attend: full::Attention::default(),
-        output: Named(slice_weights(&attn.output.0, index)),
+        output: slice_weights(&attn.output, index),
     };
     let mlp = Glu {
         gate_proj: slice_weights(&stack.mlp.gate_proj, index),

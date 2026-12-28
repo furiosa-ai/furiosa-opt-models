@@ -1,11 +1,10 @@
 //! Synthetic FP8 checkpoint, launch cells and their device state.
 
-use furiosa_opt_kernels::models::decoder::catalog::{Head, KvHeads};
 use furiosa_opt_kernels::models::decoder::qwen3::fp8::{
     Capacity, DEPTH, DownCodes, Groups, Hidden, Intermediate, KvCodes, MlpCodes, OCodes, QCodes,
     QWidth, Reach, Sequences, Stack, Waves, Windows, Work,
 };
-use furiosa_opt_kernels::modules::generic::Named;
+use furiosa_opt_kernels::models::decoder::{Head, KvHeads};
 use furiosa_opt_kernels::modules::{
     attention::{Attention, KeyValue, NormalizedQkv, Positioned, Projection},
     feedforward::glu::Glu,
@@ -469,12 +468,12 @@ pub async fn build_stack(device: &mut Device, layers: &[SynthLayer]) -> Stack<DE
             qkv: Positioned {
                 projection: NormalizedQkv {
                     projection: Projection {
-                        query: Named(Scaled::<_, _, Fp8Channel>::new(q_codes, q_scales)),
-                        key: Named(Scaled::<_, _, Fp8Channel>::new(k_codes, k_scales)),
-                        value: Named(Scaled::<_, _, Fp8Channel>::new(v_codes, v_scales)),
+                        query: Scaled::<_, _, Fp8Channel>::new(q_codes, q_scales),
+                        key: Scaled::<_, _, Fp8Channel>::new(k_codes, k_scales),
+                        value: Scaled::<_, _, Fp8Channel>::new(v_codes, v_scales),
                     },
-                    query_norm: Named(RmsNorm::new(Weight::new(q_norm))),
-                    key_norm: Named(RmsNorm::new(Weight::new(k_norm))),
+                    query_norm: RmsNorm::new(Weight::new(q_norm)),
+                    key_norm: RmsNorm::new(Weight::new(k_norm)),
                 },
                 positions: Rotary::new(),
             },
@@ -483,7 +482,7 @@ pub async fn build_stack(device: &mut Device, layers: &[SynthLayer]) -> Stack<DE
                 read: Gather,
             },
             attend: attention::Attention::default(),
-            output: Named(Scaled::<_, _, Fp8Channel>::new(o_codes, o_scales)),
+            output: Scaled::<_, _, Fp8Channel>::new(o_codes, o_scales),
         },
         attention_add: Add,
         post_attention_layernorm: RmsNorm::new(Weight::new(post_norm)),

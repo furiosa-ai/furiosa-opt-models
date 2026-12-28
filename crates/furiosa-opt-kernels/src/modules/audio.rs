@@ -1,7 +1,6 @@
 //! BigVGAN waveform decoders: residual snake units, upsampling stages and their chain to samples.
 
 use crate::Module;
-use crate::modules::generic::Named;
 use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
@@ -67,53 +66,17 @@ where
 /// convolution: checkpoint `activations`, dilated `convs1` and undilated `convs2`, unit by unit.
 #[derive(Clone, DeviceSend)]
 pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
-    pub first: AmpUnit<
-        Named<"activations.0", Activation>,
-        Named<"convs1.0", First>,
-        Named<"activations.1", Activation>,
-        Named<"convs2.0", Undilated>,
-        Add,
-    >,
-    pub second: AmpUnit<
-        Named<"activations.2", Activation>,
-        Named<"convs1.1", Second>,
-        Named<"activations.3", Activation>,
-        Named<"convs2.1", Undilated>,
-        Add,
-    >,
-    pub third: AmpUnit<
-        Named<"activations.4", Activation>,
-        Named<"convs1.2", Third>,
-        Named<"activations.5", Activation>,
-        Named<"convs2.2", Undilated>,
-        Add,
-    >,
+    pub first: AmpUnit<Activation, First, Undilated, Add>,
+    pub second: AmpUnit<Activation, Second, Undilated, Add>,
+    pub third: AmpUnit<Activation, Third, Undilated, Add>,
 }
 
 impl<I, Y, Z, O, Activation, First, Second, Third, Undilated, Add> Module<I>
     for AmpBlock<Activation, First, Second, Third, Undilated, Add>
 where
-    AmpUnit<
-        Named<"activations.0", Activation>,
-        Named<"convs1.0", First>,
-        Named<"activations.1", Activation>,
-        Named<"convs2.0", Undilated>,
-        Add,
-    >: Module<I, Output = Y>,
-    AmpUnit<
-        Named<"activations.2", Activation>,
-        Named<"convs1.1", Second>,
-        Named<"activations.3", Activation>,
-        Named<"convs2.1", Undilated>,
-        Add,
-    >: for<'y> Module<&'y Y, Output = Z>,
-    AmpUnit<
-        Named<"activations.4", Activation>,
-        Named<"convs1.2", Third>,
-        Named<"activations.5", Activation>,
-        Named<"convs2.2", Undilated>,
-        Add,
-    >: for<'z> Module<&'z Z, Output = O>,
+    AmpUnit<Activation, First, Undilated, Add>: Module<I, Output = Y>,
+    AmpUnit<Activation, Second, Undilated, Add>: for<'y> Module<&'y Y, Output = Z>,
+    AmpUnit<Activation, Third, Undilated, Add>: for<'z> Module<&'z Z, Output = O>,
 {
     type Output = O;
 
@@ -125,22 +88,21 @@ where
 }
 
 /// An activation and dilated convolution, then the next activation and an undilated convolution,
-/// added to the input; the two activations differ in their checkpoint names only.
+/// added to the input.
 #[derive(Clone, DeviceSend)]
-pub struct AmpUnit<Activation, Dilated, Next, Undilated, Add> {
+pub struct AmpUnit<Activation, Dilated, Undilated, Add> {
     pub activation: Activation,
     pub dilated: Dilated,
-    pub next: Next,
+    pub next: Activation,
     pub undilated: Undilated,
     pub add: Add,
 }
 
-impl<X, A1, D, A2, U, O, Activation, Dilated, Next, Undilated, Add> Module<X>
-    for AmpUnit<Activation, Dilated, Next, Undilated, Add>
+impl<X, A1, D, A2, U, O, Activation, Dilated, Undilated, Add> Module<X>
+    for AmpUnit<Activation, Dilated, Undilated, Add>
 where
-    Activation: for<'x> Module<&'x X, Output = A1>,
+    Activation: for<'x> Module<&'x X, Output = A1> + for<'d> Module<&'d D, Output = A2>,
     Dilated: for<'a> Module<&'a A1, Output = D>,
-    Next: for<'d> Module<&'d D, Output = A2>,
     Undilated: for<'a> Module<&'a A2, Output = U>,
     Add: for<'x, 'u> Module<(&'x X, &'u U), Output = O>,
 {

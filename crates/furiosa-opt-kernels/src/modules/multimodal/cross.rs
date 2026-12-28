@@ -1,25 +1,7 @@
 //! Encoder-decoder memory: cross layers write the encoded source once and read it on later calls.
 
 use crate::Module;
-use crate::modules::generic::{Branch, Interleave, Layers, Rolled};
-use crate::modules::language::Backbone;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-
-impl<Embedding, Text, Cross, const TEXT: usize, const CROSS: usize, const ORDER: &'static [Branch]>
-    Backbone<Embedding, Interleave<([Text; TEXT], [Cross; CROSS]), ORDER>>
-{
-    /// The backbone without its cross layers, for a call without encoder memory: the text layers
-    /// run in their order and no cross layer's state is read or written.
-    pub fn text(&self) -> Backbone<&Embedding, Layers<&[Text; TEXT], Rolled>> {
-        Backbone {
-            embedding: &self.embedding,
-            body: Layers {
-                layers: &self.body.layers.0,
-                kind: Rolled,
-            },
-        }
-    }
-}
 
 /// Encodes a source and runs the decoder while populating caller-owned encoder memory.
 #[derive(Clone, DeviceSend)]
@@ -52,6 +34,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::language::Backbone;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
 

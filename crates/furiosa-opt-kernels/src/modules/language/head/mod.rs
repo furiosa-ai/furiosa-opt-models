@@ -3,9 +3,9 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::functional::embedding::gather::{self, Rows};
+use crate::ops::functional::embedding::gather::Rows;
 use crate::ops::functional::embedding::scatter::Store;
-use crate::ops::functional::linear::affine::{self};
+use crate::ops::functional::linear::affine;
 use crate::ops::functional::linear::argmax::{self, Argmax};
 use crate::ops::functional::linear::stream::{Columns, ToDm};
 use crate::ops::functional::linear::{Affine, Biased};
@@ -13,7 +13,7 @@ use crate::ops::functional::normalization::span::Span;
 use crate::ops::functional::normalization::{Blocked, Spread};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::tensor::{axis::Tile, parallel::Chip};
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -26,10 +26,10 @@ mod readout;
 pub struct Readout<Body, Head>(pub Body, pub Head);
 
 impl<Body, Head> Readout<Body, Head> {
-    /// The body whose output the head reads, so a family names it through its catalog binding.
+    /// The body whose output the head reads, so a family names it through its binding.
     pub type Body = Body;
 
-    /// The head that reads the body's output, so a family names it through its catalog binding.
+    /// The head that reads the body's output, so a family names it through its binding.
     pub type Head = Head;
 
     pub const fn body(&self) -> &Body {
@@ -199,26 +199,6 @@ where
     }
 }
 
-/// Projects hidden features to token logits and pools them with the supplied sparse operand.
-#[derive(DeviceSend)]
-pub struct SparseHead<Projection, Pool> {
-    pub projection: Projection,
-    pub pool: Pool,
-}
-
-impl<X, C, Y, O, Projection, Pool> Module<(&X, C)> for SparseHead<Projection, Pool>
-where
-    Projection: for<'x> Module<&'x X, Output = Y>,
-    Pool: for<'b> Module<(&'b Y, C), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (hidden, operand): (&X, C)) -> O {
-        let logits = self.projection.forward(&mut *device, hidden);
-        self.pool.forward(device, (&logits, operand))
-    }
-}
-
 /// Selects hidden rows with a stored offset operand.
 #[derive(DeviceSend)]
 pub struct SelectRow<Selection, Offset> {
@@ -319,8 +299,7 @@ where
 }
 
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
-/// [`COLUMNS`](crate::ops::functional::linear::affine::COLUMNS) labels, whose scores are dot products plus any
-/// loaded per-label bias.
+/// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend)]
 pub struct Classifier<H: AxisName, X: Memory = Hbm>(
     pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,

@@ -6,44 +6,42 @@
 //!   `block_size`.
 //! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
 //!   refuses one its decoder does not serve as unsupported.
-//! - A call takes one `Cache` for each `cache::Spec` its limits list, and each request a
-//!   `cache::Table` for each; it borrows the views its decoder keeps of them, and reads no token ID
-//!   on the host.
+//! - A call takes one `Cache` for each `cache::Spec` its spec lists, and each request a
+//!   `cache::Table` for each; it borrows the views its decoder keeps of them. Only a decoder that
+//!   keeps an embedding table on the host reads token IDs there.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
 //!   onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
-//! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
-//!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
-//!   selected rows' outputs in kept order.
+//! - A `Root` of the decoder family is a decoder of one launch a call: the host plans the rows'
+//!   positions, cache slots, attention work and selected rows, and the launch writes the selected
+//!   rows' outputs in kept order.
 
 mod adapters;
 mod batch;
 pub mod cache;
 mod kinds;
 
-pub use crate::checkpoint::quantization::Quantization;
 pub use adapters::Adapter;
 pub use cache::Cache;
-pub use furiosa_opt_kernels::models::decoder::Tiling;
 pub use kinds::{CausalLM, Classifier, Decoder};
 
 use adapters::{Binding, SLOTS};
-pub(crate) use batch::{Plan, Rows};
+pub(crate) use batch::Plan;
 
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
+use crate::checkpoint::{self, Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
-use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device, dtype, host};
+use crate::tensor::{Delta, Dtype, Lazy, Rows, Staged, Tensor, alias, device, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
     self, BlockIndex, COLUMNS, Columns, Decode, ForCausalLM, ForSequenceClassification, Head,
-    KvHeads, Masks, RANK, Rank, States, form, llama,
+    KvHeads, Masks, RANK, Rank, States, Tiling, form, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -74,9 +72,9 @@ pub enum Keep {
     Range(Range<usize>),
 }
 
-/// What one call of a decoder may hold.
+/// What one call of a decoder may hold; a [`Spec`] states it flat.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Limits {
+pub(crate) struct Limits {
     /// Positions a request reaches at most: the context the decoder attends.
     pub window: usize,
     /// Rows of a call, across its requests.
@@ -118,8 +116,16 @@ pub struct Spec {
     pub precision: Dtype,
     pub kv_cache: Dtype,
     pub chips: usize,
-    pub tiling: Tiling,
-    pub limits: Limits,
+    /// Positions a request reaches at most: the context the decoder attends.
+    pub window: usize,
+    /// Rows of a call, across its requests.
+    pub rows: usize,
+    /// Multi-row requests per call, or none when only the row budget applies.
+    pub prompt_slots: Option<usize>,
+    /// The caches the calls take, in order.
+    pub cache: Vec<cache::Spec>,
+    /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
+    pub adapters: Option<AdapterLimits>,
 }
 
 /// Capabilities and compiled limits of a [`Classifier`]: those of a [`Spec`], and its labels.
@@ -131,29 +137,30 @@ pub struct ClassifierSpec {
     pub precision: Dtype,
     pub kv_cache: Dtype,
     pub chips: usize,
-    pub tiling: Tiling,
-    pub limits: Limits,
+    /// Positions a request reaches at most: the context the decoder attends.
+    pub window: usize,
+    /// Rows of a call, across its requests.
+    pub rows: usize,
+    /// Multi-row requests per call, or none when only the row budget applies.
+    pub prompt_slots: Option<usize>,
+    /// The caches the calls take, in order.
+    pub cache: Vec<cache::Spec>,
+    /// What adapters a call may run; none for a decoder whose projections take no adapter terms.
+    pub adapters: Option<AdapterLimits>,
     /// Labels each kept row is scored on.
     pub num_labels: usize,
 }
 
-/// Embeddings, BF16 `[count, hidden]`, that `count` appended rows from `offset` take instead of
-/// those of their token IDs.
-#[derive(Clone, Debug)]
-pub struct EmbeddingOverride {
-    pub offset: usize,
-    pub embeddings: Tensor,
-}
-
-/// Flat batch input: I32 token IDs `[tokens]`, token IDs with multimodal overrides, or BF16
-/// embeddings `[tokens, hidden]`.
+/// Flat batch input: I32 token IDs `[tokens]`, token IDs of which some rows take embeddings
+/// instead, or BF16 embeddings `[tokens, hidden]`.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
     Ids(Tensor),
     Mixed {
         ids: Tensor,
-        overrides: Vec<EmbeddingOverride>,
+        /// Embeddings, BF16 `[count, hidden]`, that the `count` rows from each offset take.
+        overrides: Vec<(usize, Tensor)>,
     },
     Embeddings(Tensor),
 }
@@ -200,19 +207,6 @@ pub struct Batch {
     input: Input,
     position: Position,
     sequences: Vec<Sequence>,
-}
-
-/// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
-impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor {
-    type Error = Error;
-
-    fn try_from(rows: Rows<T, Row>) -> Result<Self, Error> {
-        let shape = match Row::SIZE {
-            1 => vec![rows.len()],
-            width => vec![rows.len(), width],
-        };
-        Tensor::<device::Dram>::new(rows.into_buffer(), shape, dtype::<T>()?)
-    }
 }
 
 pub(crate) fn serve<D>(
@@ -378,13 +372,13 @@ where
                 unreachable!("a planned call holds the one cache its limits list");
             };
             let mut blocks = cache.lend(|layers| {
-                let layers = (layers.iter())
-                    .map(|layer| layer.alias(..).map_err(cache::device_error))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let layers: Vec<_> = (layers.iter())
+                    .map(|layer| layer.clone().into_buffer())
+                    .collect();
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
             let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
-            Tensor::<device::Dram>::try_from(rows)
+            rows.into_tensor::<Chip>()
         })
     }
 }
@@ -441,7 +435,8 @@ impl Options {
         }
     }
 
-    /// Tile each row's attention by its own history alone (`Tiling::Fixed`).
+    /// Tile each row's attention by its own history alone, so its bits do not change with
+    /// the rows beside it.
     pub fn batch_invariant(self) -> Self {
         Self {
             tiling: Tiling::Fixed,
@@ -592,8 +587,11 @@ impl Describe for ClassifierSpec {
             precision,
             kv_cache,
             chips,
-            tiling,
-            limits,
+            window,
+            rows,
+            prompt_slots,
+            cache,
+            adapters,
         } = spec;
         Ok(Self {
             architecture,
@@ -601,8 +599,11 @@ impl Describe for ClassifierSpec {
             precision,
             kv_cache,
             chips,
-            tiling,
-            limits,
+            window,
+            rows,
+            prompt_slots,
+            cache,
+            adapters,
             num_labels: labels(source, scope)?,
         })
     }
@@ -689,14 +690,24 @@ impl<S: Describe> Served<host::Storage, S> {
                     reason: format!("checkpoint does not serve {served}"),
                 });
             }
+            let Limits {
+                window,
+                rows,
+                prompt_slots,
+                cache,
+                adapters,
+            } = backend.limits();
             let spec = Spec {
                 architecture,
                 size: implementation.size(),
                 precision,
                 kv_cache: Dtype::Bf16,
                 chips,
-                tiling: options.tiling,
-                limits: backend.limits(),
+                window,
+                rows,
+                prompt_slots,
+                cache,
+                adapters,
             };
             Ok(Self {
                 scope,
@@ -767,7 +778,7 @@ impl<S: Describe> Served<device::Dram, S> {
     }
 }
 
-/// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
+/// A root of the decoder family, which a call launches once: of the size `Size`, writing
 /// each selected row's output in order, its projections running with the adapters `Adapting` gives.
 pub(crate) trait Root: Send + Sync {
     type Size: Geometry + Decode + 'static;
@@ -941,10 +952,10 @@ impl Root for fp8::ForCausalLM {
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
 impl Root for llama::nvfp4::ForCausalLM {
-    type Size = llama::nvfp4::Size;
+    type Size = llama::nvfp4::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::nvfp4::Size>> }];
+    type Selected = m![{ Symbol<decoder::Capacity<llama::nvfp4::Size<"8B">>> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -952,10 +963,10 @@ impl Root for llama::nvfp4::ForCausalLM {
 
 /// FP8 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
 impl Root for llama::fp8::ForCausalLM {
-    type Size = llama::fp8::Size;
+    type Size = llama::fp8::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::fp8::Size>> }];
+    type Selected = m![{ Symbol<decoder::Capacity<llama::fp8::Size<"8B">>> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -1261,7 +1272,12 @@ mod tests {
             let total: usize = sequences.iter().map(|s| s.len.get()).sum();
             let ids = HbmBuffer::alloc(&device, total * size_of::<i32>())
                 .map_err(Error::device("decoder"))?;
-            let input = Input::Ids(Tensor::<device::Dram>::new(ids, vec![total], Dtype::I32)?);
+            let input = Input::Ids(Tensor::<device::Dram>::new(
+                &device,
+                ids,
+                vec![total],
+                Dtype::I32,
+            )?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
             let planned = Plan::<Infallible>::new(&batch, &limits, &[&cache])?;
             planned.operands::<
@@ -1313,9 +1329,8 @@ mod tests {
         assert_eq!(decoder.spec().precision, Dtype::Bf16);
         assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.spec().chips, 1);
-        assert_eq!(decoder.spec().tiling, Tiling::Adaptive);
-        assert_eq!(decoder.spec().limits.adapters, ADAPTED);
-        let [cache] = decoder.spec().limits.cache.as_slice() else {
+        assert_eq!(decoder.spec().adapters, ADAPTED);
+        let [cache] = decoder.spec().cache.as_slice() else {
             panic!("a dense decoder lists one cache");
         };
         assert!(matches!(cache, cache::Spec::Paged { .. }));
@@ -1339,8 +1354,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
-        assert_eq!(quantized.spec().tiling, Tiling::Fixed);
-        assert_eq!(quantized.spec().limits.adapters, None);
+        assert_eq!(quantized.spec().adapters, None);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
@@ -1407,8 +1421,8 @@ mod tests {
         let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
         let spec = decoder.spec();
         assert_eq!(spec.chips, 1);
-        assert_eq!(spec.limits.adapters, ADAPTED);
-        assert!(spec.limits.prompt_slots.is_some());
+        assert_eq!(spec.adapters, ADAPTED);
+        assert!(spec.prompt_slots.is_some());
 
         let fixed = CausalLM::<host::Storage>::new(
             &checkpoint,
@@ -1417,8 +1431,8 @@ mod tests {
                 .batch_invariant(),
         )
         .unwrap();
-        assert_eq!(fixed.spec().limits.adapters, None);
-        assert_eq!(fixed.spec().limits.prompt_slots, None);
+        assert_eq!(fixed.spec().adapters, None);
+        assert_eq!(fixed.spec().prompt_slots, None);
     }
 
     /// A delta whose label count no head compiles is refused before any resident weight changes.
@@ -1478,15 +1492,20 @@ mod tests {
                 precision: Dtype::Bf16,
                 kv_cache: Dtype::Bf16,
                 chips: 1,
-                tiling: Tiling::Adaptive,
-                limits: Untouched.limits(),
+                window: 64,
+                rows: 16,
+                prompt_slots: None,
+                cache: Vec::new(),
+                adapters: None,
                 num_labels: 2,
             },
             backend: Box::new(Untouched),
             _memory: PhantomData,
         };
         let labels = COLUMNS + 1;
-        let score = Tensor::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16).unwrap();
+        let score =
+            Tensor::<host::Storage>::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16)
+                .unwrap();
         let updates = std::collections::BTreeMap::from([("score.weight".to_owned(), score)]);
         assert!(matches!(
             decoder.overwrite(&mut device, View::from_tensors(&updates)),
@@ -1526,7 +1545,7 @@ mod tests {
         let checkpoint = |tensors: &[(&str, usize)]| {
             let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];
-                let stored = Tensor::from_bytes(bytes, vec![len], Dtype::F32)?;
+                let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![len], Dtype::F32)?;
                 Ok((name.to_owned(), stored))
             });
             Ok::<_, Error>(Checkpoint {
@@ -1565,56 +1584,40 @@ mod tests {
     #[test]
     fn clones_flat_batch() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> Result<Tensor, Error> {
-            Tensor::<device::Dram>::new(
-                HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?,
-                shape,
-                dtype,
-            )
-        };
+        let make = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
 
-        let host_tensor = Tensor::<host::Dram>::new(
-            crate::HostBuffer::new(HostBuffer::from(vec![0u8; 16])),
-            vec![4],
-            Dtype::I32,
-        )?;
+        let host_tensor = Tensor::<host::Dram>::empty(vec![4], Dtype::I32)?;
         let cloned_host = host_tensor.clone();
-        assert!(std::ptr::eq(
-            cloned_host.buffer().as_std(),
-            host_tensor.buffer().as_std()
-        ));
+        assert!(std::ptr::eq(cloned_host.bytes()?, host_tensor.bytes()?));
         assert_eq!(cloned_host.shape(), [4]);
         assert_eq!(cloned_host.dtype(), Dtype::I32);
 
-        let ids = make(16, vec![4], Dtype::I32)?;
+        let ids = make(vec![4], Dtype::I32)?;
         let ids_addr = ids.buffer().addr();
         let cloned_ids = ids.clone();
         assert_eq!(cloned_ids.buffer().addr(), ids_addr);
         assert_eq!(cloned_ids.shape(), [4]);
         assert_eq!(cloned_ids.dtype(), Dtype::I32);
 
-        let embeddings = make(64, vec![2, 16], Dtype::Bf16)?;
+        let embeddings = make(vec![2, 16], Dtype::Bf16)?;
         let embeddings_addr = embeddings.buffer().addr();
         let mixed = Input::Mixed {
             ids: ids.clone(),
-            overrides: vec![EmbeddingOverride {
-                offset: 2,
-                embeddings,
-            }],
+            overrides: vec![(2, embeddings)],
         };
         assert!(matches!(
             mixed.clone(),
             Input::Mixed { ref overrides, .. }
                 if overrides.len() == 1
-                    && overrides[0].offset == 2
-                    && overrides[0].embeddings.buffer().addr() == embeddings_addr
+                    && overrides[0].0 == 2
+                    && overrides[0].1.buffer().addr() == embeddings_addr
         ));
         assert!(matches!(
             Input::Ids(ids.clone()).clone(),
             Input::Ids(ref tensor) if tensor.buffer().addr() == ids_addr
         ));
         assert!(matches!(
-            Input::Embeddings(make(64, vec![2, 16], Dtype::Bf16)?).clone(),
+            Input::Embeddings(make(vec![2, 16], Dtype::Bf16)?).clone(),
             Input::Embeddings(_)
         ));
 
@@ -1682,11 +1685,7 @@ mod tests {
             adapters: ADAPTED,
         };
         let cache = Cache::new(&device, &limits.cache[0], 4)?;
-        let host_ids = Tensor::<host::Dram>::new(
-            crate::HostBuffer::new(HostBuffer::from(vec![0u8; 24])),
-            vec![6],
-            Dtype::I32,
-        )?;
+        let host_ids = Tensor::<host::Dram>::empty(vec![6], Dtype::I32)?;
         let hbm_ids = host_ids.to_device(&mut device).await?;
         let a1 = Adapter::new(1u32);
         let a2 = Adapter::new(2u32);
@@ -1747,10 +1746,7 @@ mod tests {
             adapters: None,
         };
         let cache = Cache::new(&device, &limits.cache[0], 4)?;
-        let hbm = |bytes: usize, shape: Vec<usize>, dtype: Dtype| {
-            let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("decoder"))?;
-            Tensor::<device::Dram>::new(buffer, shape, dtype)
-        };
+        let hbm = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
         let seq = |mask: Mask, table: cache::Table| Sequence {
             len: NonZeroUsize::new(2).unwrap(),
             past: 4,
@@ -1764,8 +1760,8 @@ mod tests {
             read: Some(0),
             write: vec![0],
         };
-        let ids = Input::Ids(hbm(8, vec![2], Dtype::I32)?);
-        let embeddings = Input::Embeddings(hbm(64, vec![2, 16], Dtype::Bf16)?);
+        let ids = Input::Ids(hbm(vec![2], Dtype::I32)?);
+        let embeddings = Input::Embeddings(hbm(vec![2, 16], Dtype::Bf16)?);
         for (input, sequence, reason) in [
             (
                 embeddings,

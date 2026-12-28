@@ -97,7 +97,9 @@ pub(super) type BlockCluster = m![GroupBlock / 4];
 pub type RowCount = HbmTensor<i32, Chip, m![1]>;
 /// `Groups` of 16 rows by 32 parts of the features.
 pub(super) type RowGroups<Groups> = Hbm<m![Groups, Width / 168, Row, Width % 168]>;
-pub type Hidden = RowGroups<LocalGroups>;
+/// A chip's hidden rows between the blocks.
+pub type HiddenLayout = m![LocalGroups, Width / 168, Row, Width % 168];
+pub type Hidden = Hbm<HiddenLayout>;
 /// One row tile of every chip, in the chips' order.
 pub(super) type WindowRows = RowGroups<WindowGroups>;
 /// One row tile of every chip.

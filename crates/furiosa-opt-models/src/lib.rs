@@ -13,12 +13,13 @@
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
 //! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
-//!   launch compiled device work and return once the runtime accepted it. A component of a
-//!   [`Diffusion`] pipeline instead returns finished values in host memory.
+//!   run compiled device work over [`device::Dram`] tensors.
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
 //!   [`output`](PreparedExt::output) writes it into an existing tensor.
-//! - [`copy`] moves bytes between [`DramBuffer`]s of one device without the host.
+//! - A [`Tensor`] on a device names where its elements lie with [`Mapping`]s, as `mapping` returns
+//!   them.
+//! - [`copy`] moves bytes between tensors of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
@@ -46,15 +47,17 @@ mod error;
 pub(crate) mod model;
 pub(crate) mod registry;
 pub(crate) mod tensor;
+pub(crate) mod work;
 
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, quantization::Quantization};
 pub use error::Error;
+pub use furiosa_opt_std::prelude::Mapping;
 pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
-    DramBuffer, Dtype, HostBuffer, HostMemory, Memory, PreparedExt, StorageBuffer, Tensor,
-    ToDevice, ToHost, copy, device, host,
+    Dtype, HostMemory, Memory, PreparedExt, Replicated, Tensor, ToDevice, ToHost, copy, device,
+    download, host, into_host, upload,
 };

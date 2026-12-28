@@ -11,7 +11,7 @@ use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::Optimized;
-use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
@@ -19,8 +19,8 @@ use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
 pub(super) const LLAMA: &[Implementation] = &[
-    Implementation::of::<llama::nvfp4::ForCausalLM>(llama::nvfp4::Size::SIZE, llama_nvfp4),
-    Implementation::of::<llama::fp8::ForCausalLM>(llama::fp8::Size::SIZE, llama_fp8),
+    Implementation::of::<llama::nvfp4::ForCausalLM>(<llama::nvfp4::Size<"8B">>::SIZE, llama_nvfp4),
+    Implementation::of::<llama::fp8::ForCausalLM>(<llama::fp8::Size<"8B">>::SIZE, llama_fp8),
     Implementation::of::<llama3_8b::ForCausalLM>(
         <llama::Size<"8B">>::SIZE,
         root::<llama::Size<"8B">, form::Affine>,
@@ -258,11 +258,11 @@ fn qwen3_fp8(source: View<'_>) -> Result<&'static str, Error> {
 }
 
 fn llama_fp8(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::fp8::Size, form::TokenScaled>(source)
+    root::<llama::fp8::Size<"8B">, form::TokenScaled>(source)
 }
 
 fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::nvfp4::Size, form::Nvfp4BlockScaled<W4A16>>(source)
+    root::<llama::nvfp4::Size<"8B">, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
@@ -273,8 +273,9 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
-    use crate::model::decoder::{Output, Plan, Root, Rows};
-    use crate::{Dtype, Error, Tensor};
+    use crate::model::decoder::{Output, Plan, Root};
+    use crate::tensor::Rows;
+    use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::cache::Blocks;
     use furiosa_opt_kernels::tensor::memory::Memory;
@@ -456,7 +457,8 @@ pub(super) mod tests {
             })
         };
         let scope = |config: Value, names: &[&str]| {
-            let stored = Tensor::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
+            let stored =
+                Tensor::<host::Storage>::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
             let source = Checkpoint {
                 configs: [("config.json".into(), config)].into(),

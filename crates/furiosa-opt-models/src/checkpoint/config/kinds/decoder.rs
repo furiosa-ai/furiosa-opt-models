@@ -2,7 +2,7 @@
 
 pub(crate) mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
-    use furiosa_opt_kernels::models::decoder::{catalog::Geometry, qwen3::Size};
+    use furiosa_opt_kernels::models::decoder::{Geometry, qwen3::Size};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -118,7 +118,7 @@ pub(crate) mod qwen3 {
         use crate::checkpoint::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::{Positions, catalog::Geometry, qwen3::Size};
+        use furiosa_opt_kernels::models::decoder::{Geometry, Positions, qwen3::Size};
         use furiosa_opt_std::prelude::AxisName;
         use std::io;
 
@@ -194,7 +194,7 @@ pub(crate) mod qwen3 {
 
 pub(crate) mod llama {
     use crate::checkpoint::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::{catalog::Geometry, llama::Size};
+    use furiosa_opt_kernels::models::decoder::{Geometry, llama::Size};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -317,7 +317,7 @@ pub(crate) mod llama {
         #[serde(transparent)]
         pub(crate) struct Config(decoder::Config<Spectrum>);
 
-        impl Family for Size {
+        impl Family for Size<"8B"> {
             type Hf = Config;
 
             fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
@@ -381,7 +381,7 @@ pub(crate) mod llama {
         #[serde(transparent)]
         pub(crate) struct Config(decoder::Config<Spectrum>);
 
-        impl Family for Size {
+        impl Family for Size<"8B"> {
             type Hf = Config;
 
             fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
@@ -438,9 +438,9 @@ pub(crate) mod mistral {
         scaling,
     };
     use furiosa_opt_kernels::models::decoder::mistral::{
-        LAYERS, NORM_EPSILON, Quantized, SCORE_SCALE, Sizes,
+        LAYERS, NORM_EPSILON, Quantized, SCORE_SCALE,
     };
-    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape};
+    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, mistral};
     use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
     use furiosa_opt_kernels::tensor::{axis::Single, parallel::Parallel};
     use furiosa_opt_std::prelude::AxisName;
@@ -453,7 +453,7 @@ pub(crate) mod mistral {
     /// Compiled projection options and rotary limits parsed from the checkpoint, of a composition
     /// that compiles the placements `T` and whose calls run the rows of `R`.
     pub(crate) struct Config<
-        G: Shape = Sizes,
+        G: Shape = mistral::Size<"Nemo-12B">,
         F = Quantized,
         const N: usize = LAYERS,
         const EPSILON: usize = NORM_EPSILON,
@@ -665,8 +665,7 @@ pub(crate) mod mistral {
 pub(crate) mod mixtral {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks,
-        catalog::Geometry,
+        Chunks, Geometry,
         mixtral::{ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
@@ -794,8 +793,7 @@ pub(crate) mod mixtral {
 pub(crate) mod olmoe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks,
-        catalog::Geometry,
+        Chunks, Geometry,
         olmoe::{ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
@@ -940,8 +938,7 @@ pub(crate) mod olmoe {
 pub(crate) mod qwen3_moe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks,
-        catalog::Geometry,
+        Chunks, Geometry,
         qwen3_moe::{EXPERTS, ExpertCount, Selected, Size},
     };
     use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
@@ -1099,7 +1096,7 @@ pub(crate) mod qwen3_moe {
 pub(crate) mod deepseek_v2 {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::{
-        catalog::Geometry,
+        Geometry,
         deepseek_v2::{
             Content, DENSE_LAYERS, ExpertCount, ExpertWidth, Latent, Rotary, Selected, SharedWidth,
             Size, Tokens,
@@ -1362,9 +1359,8 @@ pub(crate) mod gemma4 {
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
     };
-    use furiosa_opt_kernels::models::decoder::gemma4::{FULL, ORDER, Quantized, SLIDING, Sizes};
-    use furiosa_opt_kernels::models::decoder::{Attention, Shape};
-    use furiosa_opt_kernels::modules::generic::Branch;
+    use furiosa_opt_kernels::models::decoder::gemma4::{FULL, PERIOD, Quantized, SLIDING};
+    use furiosa_opt_kernels::models::decoder::{Attention, Shape, gemma4};
     use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
     use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
     use furiosa_opt_std::prelude::{AxisName, bf16};
@@ -1383,13 +1379,12 @@ pub(crate) mod gemma4 {
     type Bound<A> = PairFrequencies<<A as Attention>::Rotated>;
 
     /// Supported context lengths, rotary frequencies and head constants for the two compiled
-    /// attention groups of geometry `G`, projection forms `P` and layer order `O`.
+    /// attention groups of geometry `G` and projection forms `P`.
     pub(crate) struct Config<
-        G: Shape = Sizes,
+        G: Shape = gemma4::Size<"12B">,
         P = Quantized,
         const S: usize = SLIDING,
         const F: usize = FULL,
-        const O: &'static [Branch] = ORDER,
     > {
         /// Maximum token positions for full attention.
         pub(crate) positions: usize,
@@ -1407,9 +1402,7 @@ pub(crate) mod gemma4 {
         compiled: PhantomData<fn() -> (G, P)>,
     }
 
-    impl<G: Shape, P, const S: usize, const F: usize, const O: &'static [Branch]> Clone
-        for Config<G, P, S, F, O>
-    {
+    impl<G: Shape, P, const S: usize, const F: usize> Clone for Config<G, P, S, F> {
         fn clone(&self) -> Self {
             Self {
                 rotary: self.rotary.clone(),
@@ -1452,9 +1445,7 @@ pub(crate) mod gemma4 {
         quantization_config: Option<serde_json::Value>,
     }
 
-    impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]>
-        TryFrom<Hf<G>> for Config<G, P, S, F, O>
-    {
+    impl<G: Shape, P: Required, const S: usize, const F: usize> TryFrom<Hf<G>> for Config<G, P, S, F> {
         type Error = io::Error;
 
         /// Refuses checkpoint geometry, layer order or rotary options outside the compiled
@@ -1462,7 +1453,7 @@ pub(crate) mod gemma4 {
         fn try_from(Hf { text }: Hf<G>) -> io::Result<Self> {
             const {
                 assert!(G::CONSISTENT);
-                assert!(O.len() == S + F);
+                assert!(S + F == F * PERIOD);
             }
             let geometry = &text.geometry;
             let Text {
@@ -1483,11 +1474,7 @@ pub(crate) mod gemma4 {
             let [sliding, full] = LAYER_TYPES;
             let (own, global) = (text.group(sliding), text.group(full));
             for (field, found, expected) in [
-                (
-                    "num_hidden_layers",
-                    geometry.num_hidden_layers.get(),
-                    O.len(),
-                ),
+                ("num_hidden_layers", geometry.num_hidden_layers.get(), S + F),
                 (
                     "num_key_value_heads",
                     own.num_key_value_heads,
@@ -1512,9 +1499,8 @@ pub(crate) mod gemma4 {
                 compiled(field, found, expected)?;
             }
             compiled("rms_norm_eps", geometry.rms_norm_eps, Some(1e-6))?;
-            let order: Vec<String> = O
-                .iter()
-                .map(|branch| LAYER_TYPES[*branch as usize].to_owned())
+            let order: Vec<String> = (1..=S + F)
+                .map(|layer| LAYER_TYPES[usize::from(layer % PERIOD == 0)].to_owned())
                 .collect();
             compiled("layer_types", text.layer_types(), order.as_slice())?;
             let positions = text.extra.max_position_embeddings.get();
@@ -1596,9 +1582,7 @@ pub(crate) mod gemma4 {
         }
     }
 
-    impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]> Family
-        for Config<G, P, S, F, O>
-    {
+    impl<G: Shape, P: Required, const S: usize, const F: usize> Family for Config<G, P, S, F> {
         type Hf = Hf<G>;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
@@ -1610,10 +1594,9 @@ pub(crate) mod gemma4 {
 pub(crate) mod bamba {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::decoder::bamba::{
-        ATTENTION_LAYERS, Size,
-        nine_billion::{Groups, Head, Heads, Intermediate, Kernel, Rotated, State},
+        ATTENTION_LAYERS, Groups, Head, Heads, Intermediate, Kernel, Rotated, Size, State,
     };
-    use furiosa_opt_kernels::models::decoder::catalog::{Chunks, Geometry};
+    use furiosa_opt_kernels::models::decoder::{Chunks, Geometry};
     use furiosa_opt_kernels::ops::functional::attention::gqa;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;

@@ -1,4 +1,4 @@
-//! BF16 weights as the catalog stores them, an output row at a time: how each reaches the slices
+//! BF16 weights as the family stores them, an output row at a time: how each reaches the slices
 //! that multiply it.
 
 use core::marker::PhantomData;
@@ -14,11 +14,7 @@ use super::{
 };
 use crate::Module;
 use crate::models::decoder::{
-    self, Decode,
-    catalog::{Geometry, Head, KvHeads},
-    form::Affine,
-    qwen3,
-    serve::HiddenHbm,
+    self, Decode, Geometry, Head, KvHeads, form::Affine, qwen3, serve::HiddenHbm,
 };
 use crate::ops::functional::activation::swiglu::Down as SwiGluDown;
 use crate::ops::functional::normalization::RmsNorm;
@@ -30,7 +26,7 @@ use crate::tensor::{
 
 axes![Term = 2];
 
-/// Tiling and optional head-norm configuration for a BF16 catalog decoder.
+/// Tiling and optional head-norm configuration for a BF16 decoder.
 pub trait Config<const EPSILON: usize>: Sized + 'static {
     type Size: Geometry<
             Hidden = Self::HiddenAxis,
@@ -86,7 +82,7 @@ pub trait Config<const EPSILON: usize>: Sized + 'static {
         RmsNorm<Head, E, Chip, ()>: for<'a> Module<(&'a T, &'a HeadGainDm<S>), Output = T>;
 }
 
-/// [`Spec`] adapter for any BF16 catalog decoder implementing [`Config`].
+/// [`Spec`] adapter for any BF16 decoder implementing [`Config`].
 pub struct Plain<C, const EPSILON: usize>(PhantomData<fn() -> C>);
 
 /// A weight whose transfer is queued; BF16 is multiplied as it lands.
@@ -119,7 +115,7 @@ where
             OutputE<Plain<C, EPSILON>>,
         >,
     ) {
-        let output = self.0.self_attn.output.0.weight.view();
+        let output = self.0.self_attn.output.weight.view();
         output.to_dm_view(&mut device.tdma, place.view_mut());
     }
 }
@@ -256,19 +252,19 @@ where
         let heads = &layer.self_attn.qkv.projection.projection;
         // SAFETY: a query head is its group of its KV head, in the same order.
         let query = unsafe {
-            let query = heads.query.0.weight.view();
+            let query = heads.query.weight.view();
             query.reshape::<Chip, m![KvHeads, { Symbol<Groups<Self>> }, Head, { Symbol<Hidden<Self>> }]>()
         };
         (
             query.to_dm(&mut device.tdma),
-            heads.key.0.weight.to_dm(&mut device.tdma),
-            heads.value.0.weight.to_dm(&mut device.tdma),
+            heads.key.weight.to_dm(&mut device.tdma),
+            heads.value.weight.to_dm(&mut device.tdma),
         )
     }
 
     #[inline]
     fn stage_output(device: &mut Device, layer: &Self::Layer) -> Self::StagedOutput {
-        let output = &layer.self_attn.output.0.weight;
+        let output = &layer.self_attn.output.weight;
         output.to_dm(&mut device.tdma)
     }
 
@@ -464,7 +460,7 @@ where
     }
 }
 
-/// Runs a BF16 catalog causal LM through its dense layer stack.
+/// Runs a BF16 causal LM through its dense layer stack.
 #[inline]
 pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -475,7 +471,7 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
     ),
 ) where
     SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
-    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <C::Size as Geometry>::Layers<()>: qwen3::depth::Depth<
             C::Size,
             Affine,
             bf16,
@@ -498,12 +494,16 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
         device,
         &model.model,
         (input, body),
-        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     );
     model.lm_head.read(device, &head, selected, tokens);
 }
 
-/// Runs a BF16 catalog base model through its dense layer stack.
+/// Runs a BF16 base model through its dense layer stack.
 #[inline]
 pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
     device: &mut Device,
@@ -519,7 +519,7 @@ pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, cons
     ),
 ) where
     SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
-    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <C::Size as Geometry>::Layers<()>: qwen3::depth::Depth<
             C::Size,
             Affine,
             bf16,
@@ -542,12 +542,16 @@ pub fn forward_base<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, cons
         device,
         base,
         (input, body),
-        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     );
     selected.hidden(device, &head, rows);
 }
 
-/// Runs a BF16 catalog sequence classifier through its dense layer stack.
+/// Runs a BF16 sequence classifier through its dense layer stack.
 #[inline]
 pub fn forward_classifier<
     'i,
@@ -571,7 +575,7 @@ pub fn forward_classifier<
     ),
 ) where
     SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
-    <C::Size as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <C::Size as Geometry>::Layers<()>: qwen3::depth::Depth<
             C::Size,
             Affine,
             bf16,
@@ -594,12 +598,16 @@ pub fn forward_classifier<
         device,
         &classifier.model,
         (input, body),
-        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     );
     classifier.score.read(device, &head, selected, scores);
 }
 
-/// Runs a BF16 catalog layer stack alone.
+/// Runs a BF16 layer stack alone.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
@@ -628,6 +636,10 @@ where
         blocks,
         slots,
         work,
-        super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>(
+                device, stack, hidden, launch,
+            )
+        },
     )
 }

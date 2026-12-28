@@ -2,7 +2,7 @@
 //! [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`], [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use furiosa_opt_kernels::models::decoder::{Head, KvHeads, llama, qwen3};
 use furiosa_opt_kernels::ops::functional::linear::grouped::{self, Chunk, Grouped};
@@ -22,14 +22,15 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use super::{
-    HostReader, Target, load_host, load_host_const, load_pair, load_triple, ready_bytes, ready_vec,
+    HostReader, RawReader, Target, host_vec, load_host, load_host_const, load_pair, load_triple,
+    mapped, ready_vec, replicated,
 };
 use crate::Error;
 use crate::checkpoint::quantization::{
-    fp8_block_layout, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, fp8_rows, nvfp4_codes,
-    nvfp4_factor, nvfp4_scales,
+    Quantized, fp8_block_layout, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, fp8_rows,
+    nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::Source;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
@@ -132,8 +133,8 @@ where
                 fp8_rows::<<W::Codes as Fp8ChannelShape>::In, <W::Codes as Fp8ChannelShape>::Out>,
             )?;
             Ok((
-                ready_vec(codes.repeat(Chip::SIZE)),
-                ready_vec(scales.repeat(Chip::SIZE)),
+                replicated::<Chip, _, _>(codes),
+                replicated::<Chip, _, _>(scales),
             ))
         })?;
         Ok(Scaled::new(codes, scales))
@@ -206,16 +207,37 @@ where
                 let (weight, weight_scale) = load_pair(l, |l| {
                     let finite =
                         l.field("weight", "weight", |l| l.source().unquantized::<In, Out>(l))?;
-                    let (codes, scales) = l.source().channel_scaled::<In, Out, Chips>(l, finite)?;
+                    let (codes, scales) =
+                        halves(l.source().channel_scaled::<In, Out, Chips>(l, finite)?);
                     Ok((
-                        ready_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(codes.into_vec()),
-                        ready_vec::<f32, m![{ Chips }, { m![Out, 1 # 8] }]>(scales.into_vec()),
+                        host_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(codes),
+                        host_vec::<f32, m![{ Chips }, { m![Out, 1 # 8] }]>(scales),
                     ))
                 })?;
                 Ok(Self::new(weight, weight_scale, ()))
             }
         })
     }
+}
+
+/// Readers of a quantized weight's codes and of its row scales. A read of the codes keeps the
+/// scales for their own read, so loading both quantizes the weight once.
+fn halves(read: Reader<Quantized>) -> (RawReader<f8e4m3>, RawReader<f32>) {
+    let kept = Arc::new(Mutex::new(None));
+    let (quantized, keep) = (Arc::clone(&read), Arc::clone(&kept));
+    let codes: RawReader<f8e4m3> = Arc::new(move || {
+        let (codes, scales) = quantized()?;
+        *keep.lock().unwrap_or_else(PoisonError::into_inner) = Some(scales);
+        Ok(codes)
+    });
+    let scales: RawReader<f32> = Arc::new(move || {
+        let kept = kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match kept {
+            Some(scales) => Ok(scales),
+            None => read().map(|(_, scales)| scales),
+        }
+    });
+    (codes, scales)
 }
 
 /// Joins `N` checkpoint projections in output-row order into one channel-scaled FP8 `BlockScaled`.
@@ -268,7 +290,10 @@ where
                                 m![{ Chips }, { m![{ Symbol<ProjectionPart<Out, N>> }, 1 # 8] }],
                             >(l)
                         }))?;
-                        pair.node(codes.zip(scales))
+                        let (codes, scales) = pair.node(codes.zip(scales))?;
+                        let stored: Reader<Quantized> =
+                            Arc::new(move || Ok((codes()?.into_vec(), scales()?.into_vec())));
+                        Ok(stored)
                     }
                     Some(_) => {
                         let weight = l.field("weight", "weight", |l| {
@@ -282,22 +307,21 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
         let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-        let (codes, scales): (Vec<_>, Vec<_>) = parts
-            .into_iter()
-            .map(|(codes, scales)| (codes.into_vec(), scales.into_vec()))
-            .unzip();
         let rows = ProjectionPart::<Out, N>::SIZE;
+        let (codes, scales) = halves(Arc::new(move || {
+            let parts = parts
+                .iter()
+                .map(|read| read())
+                .collect::<Result<Vec<_>, _>>()?;
+            let (codes, scales): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            Ok((
+                joined(&codes, Chips::SIZE, rows * In::SIZE),
+                joined(&scales, Chips::SIZE, rows * 8),
+            ))
+        }));
         Ok((
-            ready_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(joined(
-                &codes,
-                Chips::SIZE,
-                rows * In::SIZE,
-            )),
-            ready_vec::<f32, m![{ Chips }, { m![Out, 1 # 8] }]>(joined(
-                &scales,
-                Chips::SIZE,
-                rows * 8,
-            )),
+            host_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(codes),
+            host_vec::<f32, m![{ Chips }, { m![Out, 1 # 8] }]>(scales),
         ))
     })?;
     Ok(BlockScaled::new(weight, weight_scale, ()))
@@ -312,9 +336,8 @@ fn fp8_block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
         scope => format!("{scope}.{spelling}"),
     });
     let grid = fp8_grid::<m![In], m![Out]>(loader, names)?;
-    Ok(ready_vec(
-        fp8_block_layout::<In, Out>(&grid).repeat(C::SIZE),
-    ))
+    let scales = mapped(grid, |grid: Vec<f32>| fp8_block_layout::<In, Out>(&grid));
+    Ok(replicated::<C, _, _>(scales))
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load
@@ -341,13 +364,6 @@ where
     }
 }
 
-pub(super) fn nvfp4_code_reader<C: M + 'static, In: AxisName, Out: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f4e2m1, m![{ C }, { m![Out, In] }]>, Error> {
-    let host = nvfp4_codes::<C, In, Out>(loader)?;
-    Ok(ready_bytes(loader.name(), host.into_buffer().into()))
-}
-
 fn load_nvfp4_block_scaled<In, Out, C, X: Memory>(
     loader: &mut Loader<'_>,
     codes_name: &str,
@@ -362,7 +378,7 @@ where
     loader.strict(|l| {
         let mut children = Children::default();
         let weight = children.ask(l.field("weight", codes_name, |l| {
-            load_host(l, nvfp4_code_reader::<Chip, In, Out>)
+            load_host(l, nvfp4_codes::<Chip, In, Out>)
         }))?;
         let weight_scale = children.ask(l.field(
             "weight_scale",
@@ -427,35 +443,43 @@ fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>, Error> {
     let (codes, rows) = fp8_folded::<In, Out>(loader)?;
-    let exact = |(index, code): (usize, f8e4m3)| {
-        let value = f64::from(code.to_f32()) * f64::from(rows[index / In::SIZE]);
-        let folded = f8e4m3::from_f32(value as f32);
-        (f64::from(folded.to_f32()) == value).then_some(folded)
-    };
-    let codes = codes
-        .into_iter()
-        .enumerate()
-        .map(exact)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::InvalidData {
-            name: loader.name(),
-            reason: "a row's block scale does not fold into its E4M3 codes exactly, and the form holds no row scales".into(),
-        })?;
-    Ok(ready_vec(codes.repeat(Chip::SIZE)))
+    let name = loader.name();
+    let exact: RawReader<f8e4m3> = Arc::new(move || {
+        let rows = rows()?;
+        let exact = |(index, code): (usize, f8e4m3)| {
+            let value = f64::from(code.to_f32()) * f64::from(rows[index / In::SIZE]);
+            let folded = f8e4m3::from_f32(value as f32);
+            (f64::from(folded.to_f32()) == value).then_some(folded)
+        };
+        codes()?
+            .into_iter()
+            .enumerate()
+            .map(exact)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::InvalidData {
+                name: name.clone(),
+                reason: "a row's block scale does not fold into its E4M3 codes exactly, and the form holds no row scales".into(),
+            })
+    });
+    Ok(replicated::<Chip, _, _>(exact))
 }
 
 fn cancelled_folded_reader<In: M + 'static, Heads: AxisName, Head: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>, Error> {
     let (codes, rows) = fp8_folded::<In, m![Heads, Head]>(loader)?;
-    let shared = |head: &[f32]| head.iter().all(|&row| row == head[0]);
-    if !rows.chunks_exact(Head::SIZE).all(shared) {
-        return Err(Error::InvalidData {
-            name: loader.name(),
-            reason: "the rows of a head hold different block scales".into(),
-        });
-    }
-    Ok(ready_vec(codes.repeat(Chip::SIZE)))
+    let name = loader.name();
+    let shared: RawReader<f8e4m3> = Arc::new(move || {
+        let shared = |head: &[f32]| head.iter().all(|&row| row == head[0]);
+        match rows()?.chunks_exact(Head::SIZE).all(shared) {
+            true => codes(),
+            false => Err(Error::InvalidData {
+                name: name.clone(),
+                reason: "the rows of a head hold different block scales".into(),
+            }),
+        }
+    });
+    Ok(replicated::<Chip, _, _>(shared))
 }
 
 fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
@@ -469,8 +493,8 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
 > {
     let (codes, rows) = fp8_folded::<In, Out>(loader)?;
     Ok((
-        ready_vec(codes.repeat(Chip::SIZE)),
-        ready_vec(rows.repeat(Chip::SIZE)),
+        replicated::<Chip, _, _>(codes),
+        replicated::<Chip, _, _>(rows),
     ))
 }
 
@@ -562,8 +586,8 @@ fn channel_f32_reader<In: M + 'static, Out: M + 'static>(
 > {
     let (codes, rows) = fp8_channels::<In, Out>(loader)?;
     Ok((
-        ready_vec(codes.repeat(Chip::SIZE)),
-        ready_vec(rows.repeat(Chip::SIZE)),
+        replicated::<Chip, _, _>(codes),
+        replicated::<Chip, _, _>(rows),
     ))
 }
 
@@ -578,8 +602,8 @@ fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
 > {
     let (codes, rows) = fp8_channels_bf16::<In, Out>(loader)?;
     Ok((
-        ready_vec(codes.repeat(Chip::SIZE)),
-        ready_vec(rows.repeat(Chip::SIZE)),
+        replicated::<Chip, _, _>(codes),
+        replicated::<Chip, _, _>(rows),
     ))
 }
 
@@ -1153,6 +1177,176 @@ leaves! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::{Quantization, View, download, load_at, to_hbm};
+    use crate::tensor::{Dtype, Lazy, StagedTensor, TensorMeta};
+    use std::collections::BTreeMap;
+    use std::process::{Command, Stdio};
+
+    axes![
+        Hidden = 1024,
+        Intermediate = 3072,
+        GateUp = 6144,
+        Queries = 2048,
+        Pairs = 1024
+    ];
+
+    /// Qwen3-0.6B's key and value heads.
+    const KV_HEADS: usize = 8;
+
+    /// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
+    /// quantization, as torch's quantizer of each framework gives them: of the joined query, key
+    /// and value projection (rows joined head by head), the output, gate, up and down projections.
+    const LAYER: [[(u64, u64); 5]; 2] = [
+        [
+            (9294998295025189955, 11282888862993146661),
+            (8538269687551517631, 9586696893038224165),
+            (9750773197714196190, 16690636256519172901),
+            (6311568669608634275, 16690636256519172901),
+            (17378256406554666565, 9711946953892844325),
+        ],
+        [
+            (7689942180726729397, 312498989827055998),
+            (18129886945720467249, 10671502234385792847),
+            (15669421129021200064, 6572636871194389929),
+            (18030556371742531049, 6349145977851510309),
+            (12342923209435713515, 671045855503459192),
+        ],
+    ];
+
+    /// A channel-scaled projection of `In`-wide rows to `Out` features.
+    type Projection<In, Out, X = Hbm> =
+        BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>;
+
+    /// A weight's codes and the FP32 bytes of its row scales.
+    type Held = (Vec<u8>, Vec<u8>);
+
+    /// Qwen3-0.6B's checkpoint, fetched into the hub cache once.
+    fn checkpoint() -> Checkpoint {
+        let output = Command::new("uvx")
+            .args(["--from", "huggingface-hub", "hf", "download"])
+            .args(["Qwen/Qwen3-0.6B", "--revision"])
+            .args(["c1899de289a04d12100db370d81485cdf75e47ca", "--quiet"])
+            .args(["--include", "*.json", "--include", "*.safetensors"])
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("uvx fetches the test checkpoint");
+        assert!(output.status.success(), "the Qwen3-0.6B download failed");
+        Checkpoint::open(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
+    }
+
+    /// FNV-1a 64 of `bytes`.
+    fn digest(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// What HBM holds once `projection` is loaded, read back.
+    fn held<In: AxisName, Out: AxisName>(
+        projection: &Projection<In, Out, Lazy>,
+        device: &mut Device,
+    ) -> Held {
+        fn bytes<D: MaterializableScalar, S: M>(tensor: &StagedTensor<D, Chip, S>) -> Vec<u8> {
+            tensor.with_chips(|host| host.clone().into_buffer().into())
+        }
+
+        let resident = to_hbm::<Projection<In, Out>>(projection, device).unwrap();
+        let host = download::<Projection<In, Out>>(&resident, device).unwrap();
+        let lanes = bytes(&host.weight_scale);
+        let scales = lanes.chunks_exact(8 * size_of::<f32>());
+        let scales = scales.flat_map(|lanes| &lanes[..size_of::<f32>()]);
+        (bytes(&host.weight), scales.copied().collect())
+    }
+
+    /// The projection `name` of layer 0, loaded alone from `source` and read back from HBM.
+    fn layer<In: AxisName, Out: AxisName>(
+        source: View<'_>,
+        name: &str,
+        device: &mut Device,
+    ) -> Held {
+        let name = format!("model.layers.0.{name}");
+        held(
+            &load_at::<Projection<In, Out, Lazy>>(source, &name).unwrap(),
+            device,
+        )
+    }
+
+    /// A quantized projection parses from headers alone: its codes and scales, and the weights
+    /// fused with it, are read when its leaves are.
+    #[test]
+    fn parses_a_quantized_projection_from_its_headers() {
+        let headers: BTreeMap<_, _> = [("q_proj", 2048), ("k_proj", 1024), ("v_proj", 1024)]
+            .map(|(name, rows)| {
+                let (dtype, shape) = (Dtype::Bf16, vec![rows, Hidden::SIZE]);
+                (format!("{name}.weight"), TensorMeta { dtype, shape })
+            })
+            .into();
+        let source = View::from_tensors(&headers).quantized(Quantization::Fp8PerTensor);
+        let projection =
+            load_at::<Projection<Hidden, Pairs, Lazy>>(source.unwrap(), "k_proj").unwrap();
+        let codes = projection.weight.read().map(drop);
+        let scales = projection.weight_scale.read().map(drop);
+        for read in [codes, scales] {
+            assert!(matches!(read, Err(Error::InvalidInput(_))), "{read:?}");
+        }
+    }
+
+    /// The rows of the query, key and value projections' `parts` joined head by head, as vLLM joins
+    /// them: each key and value head's query rows, then its key rows and its value rows.
+    fn joined(parts: [&[u8]; 3]) -> Vec<u8> {
+        (0..KV_HEADS)
+            .flat_map(|at| {
+                parts.map(|part| {
+                    let share = part.len() / KV_HEADS;
+                    &part[at * share..][..share]
+                })
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Layer 0's projections, quantized at load, hold torch's codes and scales in HBM: vLLM's
+    /// tensor scale shared by the query, key and value rows and by gate and up, SGLang's channel
+    /// scales.
+    /// The gate and up projections a decoder joins hold the rows of both in turn.
+    #[test]
+    fn holds_the_codes_and_scales_of_each_quantizer() {
+        let checkpoint = checkpoint();
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let device = &mut device;
+        for (quantization, expected) in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel]
+            .into_iter()
+            .zip(LAYER)
+        {
+            let source = checkpoint.view().quantized(quantization).unwrap();
+            let query = layer::<Hidden, Queries>(source, "self_attn.q_proj", device);
+            let key = layer::<Hidden, Pairs>(source, "self_attn.k_proj", device);
+            let value = layer::<Hidden, Pairs>(source, "self_attn.v_proj", device);
+            let joint = (
+                joined([&query.0, &key.0, &value.0]),
+                joined([&query.1, &key.1, &value.1]),
+            );
+            let output = layer::<Queries, Hidden>(source, "self_attn.o_proj", device);
+            let gate = layer::<Hidden, Intermediate>(source, "mlp.gate_proj", device);
+            let up = layer::<Hidden, Intermediate>(source, "mlp.up_proj", device);
+            let down = layer::<Intermediate, Hidden>(source, "mlp.down_proj", device);
+            let digests = [&joint, &output, &gate, &up, &down]
+                .map(|(codes, scales)| (digest(codes), digest(scales)));
+            assert_eq!(digests, expected, "{quantization}");
+
+            let fused = Loader::new(source).field("", "model.layers.0.mlp", |l| {
+                l.strict(|l| {
+                    l.ignore("down_proj");
+                    let names = ["gate_proj", "up_proj"];
+                    load_joined_block_scaled::<Hidden, GateUp, Chip, Lazy, 2>(l, names)
+                })
+            });
+            let (codes, scales) = held(&fused.unwrap(), device);
+            assert!(codes == [gate.0, up.0].concat(), "{quantization}");
+            assert!(scales == [gate.1, up.1].concat(), "{quantization}");
+        }
+    }
 
     #[test]
     fn packing_preserves_coefficients_on_each_chip() {

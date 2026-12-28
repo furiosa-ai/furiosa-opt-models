@@ -11,7 +11,7 @@ use furiosa_opt_models::decoder::{
     self, Adapter, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Decoder, Dtype, Error, Tensor, device, host};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
+use furiosa_opt_std::prelude::{Device, Topology, bf16};
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
 
@@ -176,7 +176,9 @@ impl Peft {
                         .to_le_bytes()
                 })
                 .collect();
-            *stored = Tensor::from_bytes(data, stored.shape().to_vec(), stored.dtype()).unwrap();
+            *stored =
+                Tensor::<host::Storage>::from_bytes(data, stored.shape().to_vec(), stored.dtype())
+                    .unwrap();
         }
         merged
     }
@@ -216,21 +218,20 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
         });
     }
     let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();
-    let buffer = HostBufferSlice::from(&bytes[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    let ids = Tensor::<device::Dram>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
+    let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32).unwrap();
+    let ids = stored.to_device(device).await.unwrap();
     Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
 async fn hidden(device: &mut Device, rows: Tensor) -> Vec<f32> {
-    let mut host = vec![0; rows.buffer().size()];
-    (rows.into_buffer().to_host(&mut device.pdma))
-        .output(&mut host[..])
+    let host = rows
+        .to_host(device)
         .await
-        .unwrap();
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .to_vec();
     (host.as_chunks::<2>().0.iter())
         .map(|&bytes| bf16::from_bits(u16::from_le_bytes(bytes)).to_f32())
         .collect()
@@ -276,7 +277,7 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().limits.cache[0], 4).unwrap();
+        let cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
@@ -289,7 +290,7 @@ fn adapted_rows_match_merged_weights() {
                            model: &Decoder<device::Dram>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.spec().limits.cache[0], 4).unwrap();
+            let cache = Cache::new(device, &model.spec().cache[0], 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
             let rows = model.forward(device, &[&cache], &call).await.unwrap();
             hidden(device, rows).await

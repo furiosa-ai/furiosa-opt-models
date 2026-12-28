@@ -1,13 +1,12 @@
-//! Qwen3 MoE, by published size: a size's [`Geometry`] declares its dimensions and catalog
-//! composition.
+//! Qwen3 MoE, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every layer is sparse: a size's `Intermediate` is its experts' width, and every size routes
 //!   each row to 8 of 128 SwiGLU experts, the row's top eight router probabilities renormalized.
 //! - Every size normalizes its queries and keys head by head, over 128-feature heads.
-//! - [`Model`] and [`Body`] are the catalog's composition, over the [`Qwen3Moe`] template.
+//! - [`Model`] and [`Body`] are over the [`Qwen3Moe`] template.
 
+use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::catalog::Geometry;
 use crate::models::decoder::mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead};
 use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::{attention, feedforward};

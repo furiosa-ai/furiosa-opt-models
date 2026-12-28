@@ -40,12 +40,12 @@ def budget(available: int, capacity: int, utilization: float, workspace: int = 0
     return max(0, min(available, capacity) - workspace - headroom)
 
 
-def block_bytes(caches: Sequence[engine.decoder.CacheSpec]) -> int:
+def block_bytes(caches: Sequence[engine.decoder.cache.Spec]) -> int:
     """Bytes per chip that one block of every cache of `caches` takes together."""
     return sum(cache.total_entry_bytes for cache in caches)
 
 
-def fit(caches: Sequence[engine.decoder.CacheSpec], memory: int) -> int:
+def fit(caches: Sequence[engine.decoder.cache.Spec], memory: int) -> int:
     """Blocks each cache of `caches` may hold when they share `memory` bytes per chip."""
     return min(memory // block_bytes(caches), *(cache.capacity for cache in caches))
 

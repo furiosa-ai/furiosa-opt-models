@@ -1,31 +1,110 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
 //! MiniMax H3 audio decoder and BigVGAN structs.
 
+use std::sync::Arc;
+
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
 use furiosa_opt_kernels::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
-use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::ops::functional::convolution::Coefficients;
 use furiosa_opt_kernels::ops::functional::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
-use super::super::{HostReader, Target, load_host, ready_vec};
+use super::super::{HostReader, Target, load_host, normed, replicated};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
 const PROJECTED: usize = 2048;
 
-parameters! {
+/// A stage of the chain, whose checkpoint names count it and its children across the chain.
+trait Indexed: Sized {
+    fn load(loader: &mut Loader<'_>, stage: usize) -> Result<Self, Error>;
+}
+
+impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Indexed
+    for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
+{
+    fn load(loader: &mut Loader<'_>, stage: usize) -> Result<Self, Error> {
+        loader.field(&format!("stage{stage}"), "", |l| {
+            let block = |kernel: usize| format!("resblocks.{}", 3 * stage + kernel);
+            let mut children = Children::default();
+            let upsample =
+                children.ask(l.field("upsample", &format!("ups.{stage}.0"), Upsample::load))?;
+            let narrow = children.ask(l.field("narrow", &block(0), Narrow::load))?;
+            let medium = children.ask(l.field("medium", &block(1), Medium::load))?;
+            let wide = children.ask(l.field("wide", &block(2), Wide::load))?;
+            let average = children.ask(l.field("average", "", Average::load))?;
+            let blocks = narrow.zip(medium).zip(wide);
+            children.node(upsample.zip(blocks).zip(average)).map(
+                |((upsample, ((narrow, medium), wide)), average)| Self {
+                    upsample,
+                    narrow,
+                    medium,
+                    wide,
+                    average,
+                },
+            )
+        })
+    }
+}
+
+impl<S0, S1, S2, S3, S4, S5, S6> Load for StageChain<S0, S1, S2, S3, S4, S5, S6>
+where
+    S0: Indexed,
+    S1: Indexed,
+    S2: Indexed,
+    S3: Indexed,
+    S4: Indexed,
+    S5: Indexed,
+    S6: Indexed,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let stages = (
+                children.ask(S0::load(l, 0))?,
+                children.ask(S1::load(l, 1))?,
+                children.ask(S2::load(l, 2))?,
+                children.ask(S3::load(l, 3))?,
+                children.ask(S4::load(l, 4))?,
+                children.ask(S5::load(l, 5))?,
+                children.ask(S6::load(l, 6))?,
+            );
+            children.node(match stages {
+                (
+                    Some(stage0),
+                    Some(stage1),
+                    Some(stage2),
+                    Some(stage3),
+                    Some(stage4),
+                    Some(stage5),
+                    Some(stage6),
+                ) => Some(Self {
+                    stage0,
+                    stage1,
+                    stage2,
+                    stage3,
+                    stage4,
+                    stage5,
+                    stage6,
+                }),
+                _ => None,
+            })
+        })
+    }
+}
+
+leaves! {
     StageChain<S0, S1, S2, S3, S4, S5, S6> {
-        stage0: S0 = "",
-        stage1: S1 = "",
-        stage2: S2 = "",
-        stage3: S3 = "",
-        stage4: S4 = "",
-        stage5: S5 = "",
-        stage6: S6 = "",
+        stage0: S0,
+        stage1: S1,
+        stage2: S2,
+        stage3: S3,
+        stage4: S4,
+        stage5: S5,
+        stage6: S6,
     }
 }
 
@@ -76,38 +155,21 @@ fn folded_coefficients<C: M + 'static>(
         normed(l, &[C1024::SIZE, PROJECTED, K7::SIZE])
     }))?;
     let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
-    let folded = Fold { projection, bias }.apply(pre);
-    let coefficients: Vec<bf16> = folded.into_iter().map(bf16::from_f32).collect();
-    Ok(ready_vec(coefficients.repeat(C::SIZE)))
+    Ok(Arc::new(move || {
+        let fold = Fold {
+            projection: projection()?,
+            bias: bias()?,
+        };
+        let folded = fold.apply(pre()?);
+        let coefficients: Vec<bf16> = folded.into_iter().map(bf16::from_f32).collect();
+        Ok(HostTensor::from_vec(coefficients.repeat(C::SIZE)))
+    }))
 }
 
 fn folded_bias<C: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ C }, { BiasLayout }]>, Error> {
-    let bias = loader.floats(&[C1024::SIZE])?;
-    Ok(ready_vec(bias.repeat(C::SIZE)))
-}
-
-fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<Vec<f64>, Error> {
-    let rows = shape[0];
-    let mut children = Children::default();
-    let magnitude =
-        children.ask(loader.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
-    let direction = children.ask(loader.field("weight_v", "weight_v", |l| l.floats(shape)))?;
-    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
-    let row = direction.len() / rows;
-    let normed = direction
-        .chunks_exact(row)
-        .zip(magnitude)
-        .flat_map(|(row, g)| {
-            let norm = row
-                .iter()
-                .map(|&v| f64::from(v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
-        });
-    Ok(normed.collect())
+    loader.floats(&[C1024::SIZE]).map(replicated::<C, _, _>)
 }
 
 struct Fold {
@@ -148,53 +210,81 @@ parameters! {
     BigVGAN<Normalization, Convolution, Stages, Waveform> {
         normalization: Normalization = "",
         convolution: Convolution = "",
-        stages: Stages = "",
-        waveform: Waveform = "",
+        stages: Stages = "decoder",
+        waveform: Waveform = "decoder",
     }
 }
 
-parameters! {
+leaves! {
     BigVganStage<Upsample, Narrow, Medium, Wide, Average> {
-        upsample: Upsample = "",
-        narrow: Narrow = "",
-        medium: Medium = "",
-        wide: Wide = "",
-        average: Average = "",
+        upsample: Upsample,
+        narrow: Narrow,
+        medium: Medium,
+        wide: Wide,
+        average: Average,
     }
 }
 
-parameters! {
+fn unit<Activation: Load, Dilated: Load, Undilated: Load, Add: Load>(
+    loader: &mut Loader<'_>,
+    index: usize,
+) -> Result<AmpUnit<Activation, Dilated, Undilated, Add>, Error> {
+    let activation = |at: usize| format!("activations.{}", 2 * index + at);
+    let mut children = Children::default();
+    let first = children.ask(loader.field("activation", &activation(0), Activation::load))?;
+    let dilated = &format!("convs1.{index}");
+    let dilated = children.ask(loader.field("dilated", dilated, Dilated::load))?;
+    let next = children.ask(loader.field("next", &activation(1), Activation::load))?;
+    let undilated = &format!("convs2.{index}");
+    let undilated = children.ask(loader.field("undilated", undilated, Undilated::load))?;
+    let add = children.ask(loader.field("add", "", Add::load))?;
+    children
+        .node(first.zip(dilated).zip(next.zip(undilated)).zip(add))
+        .map(
+            |(((activation, dilated), (next, undilated)), add)| AmpUnit {
+                activation,
+                dilated,
+                next,
+                undilated,
+                add,
+            },
+        )
+}
+
+impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, Add: Load> Load
+    for AmpBlock<Activation, First, Second, Third, Undilated, Add>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let mut children = Children::default();
+            let first = children.ask(l.field("first", "", |l| unit(l, 0)))?;
+            let second = children.ask(l.field("second", "", |l| unit(l, 1)))?;
+            let third = children.ask(l.field("third", "", |l| unit(l, 2)))?;
+            children
+                .node(first.zip(second).zip(third))
+                .map(|((first, second), third)| Self {
+                    first,
+                    second,
+                    third,
+                })
+        })
+    }
+}
+
+leaves! {
     AmpBlock<Activation, First, Second, Third, Undilated, Add> {
-        first: AmpUnit<
-            Named<"activations.0", Activation>,
-            Named<"convs1.0", First>,
-            Named<"activations.1", Activation>,
-            Named<"convs2.0", Undilated>,
-            Add,
-        > = "",
-        second: AmpUnit<
-            Named<"activations.2", Activation>,
-            Named<"convs1.1", Second>,
-            Named<"activations.3", Activation>,
-            Named<"convs2.1", Undilated>,
-            Add,
-        > = "",
-        third: AmpUnit<
-            Named<"activations.4", Activation>,
-            Named<"convs1.2", Third>,
-            Named<"activations.5", Activation>,
-            Named<"convs2.2", Undilated>,
-            Add,
-        > = "",
+        first: AmpUnit<Activation, First, Undilated, Add>,
+        second: AmpUnit<Activation, Second, Undilated, Add>,
+        third: AmpUnit<Activation, Third, Undilated, Add>,
     }
 }
 
-parameters! {
-    AmpUnit<Activation, Dilated, Next, Undilated, Add> {
-        activation: Activation = "",
-        dilated: Dilated = "",
-        next: Next = "",
-        undilated: Undilated = "",
-        add: Add = "",
+leaves! {
+    AmpUnit<Activation, Dilated, Undilated, Add> {
+        activation: Activation,
+        dilated: Dilated,
+        next: Activation,
+        undilated: Undilated,
+        add: Add,
     }
 }

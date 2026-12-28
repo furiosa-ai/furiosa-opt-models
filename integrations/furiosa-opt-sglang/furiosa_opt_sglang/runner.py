@@ -51,7 +51,7 @@ class Storage:
     """A KV cache's storage the memory saver released: the spec and block count resuming
     allocates."""
 
-    spec: engine.decoder.CacheSpec
+    spec: engine.decoder.cache.Spec
     blocks: int
 
 

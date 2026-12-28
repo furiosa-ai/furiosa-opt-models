@@ -107,7 +107,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::generic::{Layers, Rolled};
     use crate::modules::language::Normalized;
     use crate::tests::DEVICE;
 
@@ -162,7 +161,7 @@ mod tests {
         }
     }
 
-    /// An ID and the post-scale row its embedding makes enter one normalized catalog and leave it
+    /// An ID and the post-scale row its embedding makes enter one normalized backbone and leave it
     /// as the same row, each pass through the body's layers recording its effect.
     #[test]
     fn accepts_ids_and_embedded_rows() {
@@ -172,10 +171,7 @@ mod tests {
         let model = Normalized::new(
             Backbone {
                 embedding: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
-                body: Layers {
-                    layers: [Layer(5), Layer(11)],
-                    kind: Rolled,
-                },
+                body: [Layer(5), Layer(11)],
             },
             Norm(2),
         );

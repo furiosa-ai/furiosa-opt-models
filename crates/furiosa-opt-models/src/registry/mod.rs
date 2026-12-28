@@ -6,8 +6,17 @@
 //! - `Implementation::listed` finds the first of some architecture names that the list holds, with
 //!   its implementations; `choose_decoder`, `choose_encoder` and `choose_diffusion` select the
 //!   entry of that kind that matches a checkpoint, from its config and names alone.
-//! - A refused name is `Unsupported`; an unknown one is `InvalidData` from a config and
-//!   `InvalidInput` from a caller.
+//! - A listed name without implementations is `Unsupported`; an unlisted one is `InvalidData` from a
+//!   config and `InvalidInput` from a caller.
+//! - The names are those of the registries at the revisions below, which are also the sources of
+//!   `furiosa_opt_kernels::models`. Whoever moves a revision there moves it here, adds the names it
+//!   introduces with `&[]`, and drops the ones no registry holds any more:
+//!   - [vLLM](https://github.com/vllm-project/vllm/blob/153242a314153637999eb6ebe8dd830e63433bb6/vllm/model_executor/models/registry.py)
+//!   - [vLLM-Omni models](https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/registry.py)
+//!     and [diffusion](https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/registry.py)
+//!   - [SGLang](https://github.com/sgl-project/sglang/blob/81cb895b85c1ac3361bfd9a241f362b48b75301f/python/sglang/srt/models/registry.py)
+//!     and its [generation components](https://github.com/sgl-project/sglang/blob/81cb895b85c1ac3361bfd9a241f362b48b75301f/python/sglang/multimodal_gen/runtime/models/registry.py)
+//!   - [Diffusers](https://github.com/huggingface/diffusers/tree/e0118ade2f60234c41bacf40330a7e2f61108849/src/diffusers/models)
 //! - `decoder`, `encoder` and `diffusion` hold the implementations of their kind, the checkpoints
 //!   each one serves, and how one is chosen and built.
 

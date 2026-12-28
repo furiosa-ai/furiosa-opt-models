@@ -1,4 +1,4 @@
-//! Llama 3, by published size: Qwen3's catalog binding over a [`Size`] whose front takes each
+//! Llama 3, by published size: Qwen3's binding over a [`Size`] whose front takes each
 //! row's query, key and value heads as projected, e.g.
 //! `decoder::Model<Size<"8B">, form::Affine>`.
 //!
@@ -7,9 +7,8 @@
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
-use super::catalog::{Geometry, Head, KvHeads};
 use super::qwen3::{self, Front};
-use crate::models::decoder::Decode;
+use crate::models::decoder::{Decode, Geometry, Head, KvHeads};
 use crate::ops::functional::activation::swiglu;
 use crate::ops::functional::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::functional::normalization::RmsNorm;
@@ -62,10 +61,11 @@ impl Decode for Size<"8B"> {
     type Slots = <qwen3::Size<"8B"> as Decode>::Slots;
 }
 
-/// Llama 3.1 8B with weights in form `FORM`: Llama 3 8B's sizes, under a scaled rotary spectrum.
-pub struct Size31<const FORM: &'static str>;
+/// A published Llama 3.1 checkpoint size with weights in form `FORM`: that Llama 3 size's axes,
+/// under a scaled rotary spectrum.
+pub struct Size31<const FORM: &'static str, const N: &'static str>;
 
-impl<const FORM: &'static str> Geometry for Size31<FORM> {
+impl<const FORM: &'static str> Geometry for Size31<FORM, "8B"> {
     const SIZE: &'static str = "8B";
     const MODEL_TYPE: &'static str = "llama";
     type Queries = <Size<"8B"> as Geometry>::Queries;
@@ -83,7 +83,7 @@ impl<const FORM: &'static str> Geometry for Size31<FORM> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-impl<const FORM: &'static str> Decode for Size31<FORM> {
+impl<const FORM: &'static str> Decode for Size31<FORM, "8B"> {
     type Rows = <Size<"8B"> as Decode>::Rows;
     type Windows = <Size<"8B"> as Decode>::Windows;
     type Capacity = <Size<"8B"> as Decode>::Capacity;
@@ -127,7 +127,7 @@ impl<const N: &'static str> Front for Size<N> {
     fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
 }
 
-impl<const FORM: &'static str> Front for Size31<FORM> {
+impl<const FORM: &'static str, const N: &'static str> Front for Size31<FORM, N> {
     type HeadNorm<Norm> = ();
 
     fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}

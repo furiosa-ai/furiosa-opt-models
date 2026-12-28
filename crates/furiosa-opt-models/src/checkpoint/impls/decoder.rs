@@ -1,34 +1,26 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! decoder root structs and config-derived rotary/paging tables.
+//! decoder root structs and config-derived rotary tables.
 
-use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 
 use furiosa_opt_kernels::Optimized;
-use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
-    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, Over, ProjectedHeads, Scaled,
-    form, llama, qwen3,
+    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
+    ProjectedHeads, Scaled, form, llama, qwen3,
 };
-use furiosa_opt_kernels::modules::attention::key_value;
-use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
-use furiosa_opt_kernels::ops::functional::attention::table::BlockIndex;
 use furiosa_opt_kernels::ops::functional::rotary::group::{InputHalf, OutputHalf};
-use furiosa_opt_kernels::ops::functional::rotary::{self, PairFrequencies, SplitHalf};
-use furiosa_opt_kernels::tensor::mapping::Packets;
+use furiosa_opt_kernels::ops::functional::rotary::{self, SplitHalf};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 
 use crate::Error;
 use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, Load, Loader};
-use crate::tensor::{Delta, Lazy, Source};
+use crate::tensor::Source;
 
 // ForCausalLM
 
@@ -67,9 +59,9 @@ leaves! {
 }
 
 parameters! {
-    [Body, Rotary; G: Geometry, P] Model<G, Body, Rotary, P>;
-    In<X> = Model<G, Body::In<X>, Rotary::In<X>, P>;
-    Model::new { body: Body = "", rotary_emb: Rotary }
+    [Body, Rotary; G: Geometry, P] BaseModel<G, Body, Rotary, P>;
+    In<X> = BaseModel<G, Body::In<X>, Rotary::In<X>, P>;
+    BaseModel::new { body: Body = "", rotary_emb: Rotary }
 }
 
 parameters! {
@@ -105,9 +97,9 @@ parameters! {
 // llama::nvfp4::Calibration & ForCausalLM
 
 type Nvfp4Inner<X> = ForCausalLM<
-    llama::nvfp4::Size,
-    Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-    qwen3::LmHead<llama::nvfp4::Size, X>,
+    llama::nvfp4::Size<"8B">,
+    Over<llama::nvfp4::Size<"8B">, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    qwen3::LmHead<llama::nvfp4::Size<"8B">, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
 

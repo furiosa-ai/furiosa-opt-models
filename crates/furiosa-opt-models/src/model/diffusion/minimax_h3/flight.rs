@@ -1,7 +1,7 @@
 //! Accepted row launches keep their input and request buffers until every reader ends.
 
 use crate::Error;
-use crate::model::diffusion::Completion;
+use crate::work::Completion;
 use furiosa_opt_std::prelude::{Device, DeviceError, DeviceFn, DeviceSend, HbmBuffer, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;

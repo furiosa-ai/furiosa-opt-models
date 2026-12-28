@@ -11,12 +11,10 @@ use super::{
     transformer,
 };
 use crate::modules::diffusion::PairedHead;
-use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
 use crate::{Module, Optimized};
 use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
-pub mod cache;
 pub mod launch;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
@@ -25,7 +23,7 @@ pub mod launch;
 pub type Denoiser<X = Hbm> = Model<
     Embeddings<X>,
     transformer::Refiner<embeddings::Width, transformer::Attended, transformer::Expanded, X>,
-    Layers<[BlockWeights<X>; DEPTH], Rolled>,
+    [BlockWeights<X>; DEPTH],
     Heads<X>,
 >;
 
@@ -42,23 +40,20 @@ pub type Embeddings<X = Hbm> = embeddings::Embeddings<
 /// Final heads sharing the modulation and norm parameters from the checkpoint.
 pub type Heads<X = Hbm> = TiedHeads<Readout<X>>;
 
-pub(super) type Readout<X> = Named<
-    "final_layer",
-    PairedHead<
-        embeddings::VideoHead<
-            embeddings::Width,
-            embeddings::Time,
-            embeddings::Patch,
-            embeddings::Chips,
-            X,
-        >,
-        embeddings::AudioHead<
-            embeddings::Width,
-            embeddings::Time,
-            embeddings::Latent,
-            embeddings::Chips,
-            X,
-        >,
+pub(super) type Readout<X> = PairedHead<
+    embeddings::VideoHead<
+        embeddings::Width,
+        embeddings::Time,
+        embeddings::Patch,
+        embeddings::Chips,
+        X,
+    >,
+    embeddings::AudioHead<
+        embeddings::Width,
+        embeddings::Time,
+        embeddings::Latent,
+        embeddings::Chips,
+        X,
     >,
 >;
 
@@ -75,8 +70,8 @@ impl<T> TiedHeads<T> {
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
-/// Callers borrow the children for separately launched embeddings, blocks and heads,
-/// including TeaCache's first-block probe, from this one weight tree.
+/// Callers borrow the children for separately launched embeddings, blocks and heads from this one
+/// weight tree.
 #[derive(Debug, DeviceSend)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub embeddings: Embeddings,
@@ -100,7 +95,7 @@ impl Module<(&joint::Request, &joint::PackedHbm, &joint::EmbeddedTimeHbm)>
         (request, input, time): (&joint::Request, &joint::PackedHbm, &joint::EmbeddedTimeHbm),
     ) -> joint::PackedHbm {
         let (mut hidden, table) = Enter.forward(device, (request, input, time));
-        for block in &self.0.blocks.layers {
+        for block in &self.0.blocks {
             hidden = block.forward(device, (request, &hidden, &table));
         }
         Leave.forward(device, (request, &hidden))

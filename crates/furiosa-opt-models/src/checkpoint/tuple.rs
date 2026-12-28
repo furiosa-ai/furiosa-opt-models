@@ -1,10 +1,8 @@
 //! Structural [`Load`] and [`Transfer`] impls for weightless markers,
-//! [`Named`], fixed-size arrays, optional subtrees, and tuples up to arity 6.
+//! fixed-size arrays, optional subtrees, and tuples up to arity 6.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
-
-use furiosa_opt_kernels::modules::generic::Named;
 
 use super::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
 use crate::Error;
@@ -60,36 +58,6 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
         _: &mut Path,
     ) -> Result<(), Error> {
         Ok(())
-    }
-}
-
-impl<const NAME: &'static str, T: Load> Load for Named<NAME, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.field(NAME, NAME, T::load).map(Named))
-    }
-}
-
-impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
-    type In<X: Memory> = Named<NAME, T::In<X>>;
-
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        path.push(NAME, |p| T::map::<From, To, O>(&from.0, op, p))
-            .map(Named)
-    }
-
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push(NAME, |p| {
-            T::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
-        })
     }
 }
 

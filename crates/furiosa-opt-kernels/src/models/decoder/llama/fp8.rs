@@ -14,12 +14,7 @@ pub use crate::models::decoder::channel_fp8::{
     Projections, QCodes, QE, QS, QWeight, QWidth, Reach, Sequences, Slots, Waves, Windows,
 };
 use crate::models::decoder::serve as driver;
-use crate::models::decoder::{
-    self,
-    catalog::{Geometry, Head},
-    form::TokenScaled,
-    qwen3::LmHead,
-};
+use crate::models::decoder::{self, Geometry, Head, form::TokenScaled, qwen3::LmHead};
 use crate::ops::functional::normalization::RmsNorm;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
@@ -30,15 +25,16 @@ use crate::tensor::{
 use crate::{Module, Optimized};
 pub use serve::layers;
 
-pub type Size = super::Size31<"FP8">;
-pub type Intermediate = <Size as Geometry>::Intermediate;
-pub type Vocabulary = <Size as Geometry>::Vocabulary;
-pub const DEPTH: usize = <Size as Geometry>::LAYERS;
-pub const EPSILON: usize = <Size as Geometry>::EPSILON;
+/// A published Llama 3.1 checkpoint size of this form, by its hub spelling.
+pub type Size<const N: &'static str> = super::Size31<"FP8", N>;
+pub type Intermediate = <Size<"8B"> as Geometry>::Intermediate;
+pub type Vocabulary = <Size<"8B"> as Geometry>::Vocabulary;
+pub const DEPTH: usize = <Size<"8B"> as Geometry>::LAYERS;
+pub const EPSILON: usize = <Size<"8B"> as Geometry>::EPSILON;
 pub type Norm<W, X = Hbm> = driver::Norm<W, EPSILON, X>;
-pub type HiddenHbm = driver::HiddenHbm<Size>;
-pub type RotHbm = driver::RotHbm<Size>;
-pub type Work = driver::Work<Size>;
+pub type HiddenHbm = driver::HiddenHbm<Size<"8B">>;
+pub type RotHbm = driver::RotHbm<Size<"8B">>;
+pub type Work = driver::Work<Size<"8B">>;
 
 // A cluster's half of the feed-forward's hidden features, then their 16th, 32nd and 64th parts.
 axes![
@@ -52,7 +48,7 @@ axes![
 pub struct Spec;
 
 impl channel_fp8::Spec for Spec {
-    type Size = Size;
+    type Size = Size<"8B">;
     type Form = TokenScaled;
     type InterHalf = InterHalf;
     type Inter16th = Inter16th;
@@ -122,18 +118,19 @@ pub type Qkv<X = Hbm> = <Spec as channel_fp8::Spec>::Qkv<X>;
 pub type Ffn<X = Hbm> = channel_fp8::Ffn<Spec, X>;
 pub type Layer<X = Hbm> = channel_fp8::Layer<Spec, EPSILON, X>;
 pub type Stack<const L: usize> = channel_fp8::Stack<Spec, L, EPSILON>;
-pub type Catalog<X = Hbm> = channel_fp8::Catalog<Spec, DEPTH, EPSILON, X>;
+pub type Tree<X = Hbm> = channel_fp8::Tree<Spec, DEPTH, EPSILON, X>;
 pub type Body<X = Hbm> = channel_fp8::Body<Spec, DEPTH, EPSILON, X>;
 pub type Base = channel_fp8::Base<Spec, DEPTH, EPSILON>;
 
 /// The model's Hugging Face causal LM, its projections E4M3 codes under one scale an output row.
-pub type ForCausalLM<Model = decoder::ForCausalLM<Size, Base, LmHead<Size, Hbm>, TokenScaled>> =
-    Optimized<Model>;
+pub type ForCausalLM<
+    Model = decoder::ForCausalLM<Size<"8B">, Base, LmHead<Size<"8B">, Hbm>, TokenScaled>,
+> = Optimized<Model>;
 
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Size<"8B">>,
+        decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM
 {
     type Output = ();
@@ -143,8 +140,8 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         args: (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Size<"8B">>,
+            decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         channel_fp8::forward_lm::<Spec, DEPTH, EPSILON>(device, &self.0, args);
@@ -153,10 +150,7 @@ impl<'i, 'a, 's, 'b>
 
 pub mod serve {
     use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Spec, Stack, Work};
-    use crate::models::decoder::{
-        catalog::{Head, KvHeads},
-        channel_fp8,
-    };
+    use crate::models::decoder::{Head, KvHeads, channel_fp8};
     use crate::ops::functional::rotary::Rotation;
     use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
     use furiosa_opt_std::prelude::*;

@@ -1,7 +1,7 @@
 use super::HeadNorm;
 use crate::Module;
 use crate::module::Begin;
-use crate::module::Either;
+use crate::ops::functional::linear::query::group::PairOrTile;
 use crate::ops::functional::normalization::Scaled;
 use crate::ops::functional::normalization::span::kernel;
 use crate::ops::functional::normalization::tiling::whole;
@@ -58,10 +58,14 @@ impl<Cap: AxisName> Module<(Begin<()>, Live<(), Cap>)> for () {
 }
 
 /// ...and leaves the head rows of a period as projected.
-impl<A, B, Cap: AxisName> Module<(Either<A, B>, Live<(), Cap>)> for () {
-    type Output = Either<A, B>;
+impl<A, B, Cap: AxisName> Module<(PairOrTile<A, B>, Live<(), Cap>)> for () {
+    type Output = PairOrTile<A, B>;
 
-    fn forward(&self, _: &mut Device, (rows, _): (Either<A, B>, Live<(), Cap>)) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        (rows, _): (PairOrTile<A, B>, Live<(), Cap>),
+    ) -> Self::Output {
         rows
     }
 }
@@ -174,20 +178,20 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize
 
 /// The head rows of a period of a pair of tiles or of a single tile.
 impl<Head: AxisName, A, B, OA, OB, Cap: AxisName, const EPSILON: usize>
-    Module<(Either<A, B>, Live<(), Cap>)> for Staged<Head, EPSILON>
+    Module<(PairOrTile<A, B>, Live<(), Cap>)> for Staged<Head, EPSILON>
 where
     Self: Module<(A, Live<(), Cap>), Output = OA> + Module<(B, Live<(), Cap>), Output = OB>,
 {
-    type Output = Either<OA, OB>;
+    type Output = PairOrTile<OA, OB>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (rows, tile): (Either<A, B>, Live<(), Cap>),
+        (rows, tile): (PairOrTile<A, B>, Live<(), Cap>),
     ) -> Self::Output {
         match rows {
-            Either::Left(rows) => Either::Left(self.forward(device, (rows, tile))),
-            Either::Right(rows) => Either::Right(self.forward(device, (rows, tile))),
+            PairOrTile::Pair(rows) => PairOrTile::Pair(self.forward(device, (rows, tile))),
+            PairOrTile::Tile(rows) => PairOrTile::Tile(self.forward(device, (rows, tile))),
         }
     }
 }

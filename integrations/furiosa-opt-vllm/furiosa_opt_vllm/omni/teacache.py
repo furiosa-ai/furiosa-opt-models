@@ -1,17 +1,17 @@
-"""The stock TeaCache policy over the selected H3 FL2VA engine's retained rows.
+"""Pure framework TeaCache hook over stateless `Denoiser::{embed, blocks, head}` stages.
 
-The CFG-distilled pipeline uses only the positive context. The engine owns probe
-and residual storage; Python receives completed means and chooses full blocks.
+The CFG-distilled H3 pipeline uses only the positive context. All probe and residual state lives
+in framework memory; the engine runs stateless device-tensor stages with no callbacks or cache.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Protocol, TypeAlias, cast, final
+from typing import cast, final
 
 import torch
 from torch import nn
 from typing_extensions import override
+from vllm_omni.diffusion.cache.teacache.config import TeaCacheConfig
 from vllm_omni.diffusion.cache.teacache.hook import (
     TeaCacheHook,
     _average_l1_stats_across_sp,  # pyright: ignore[reportPrivateUsage] -- retain the stock reduction.
@@ -19,41 +19,29 @@ from vllm_omni.diffusion.cache.teacache.hook import (
 from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
+import furiosa_opt_models as engine
+
+from . import inputs as h3_inputs
 from .components import Adapter
 
 _TRANSFORMER = "MiniMaxH3DiTModel"
 _HOOK = "teacache"
-_Statistics: TypeAlias = tuple[float, float] | None
+_CONTEXT = "teacache_positive"
 
 
-class _CachedTransformer(Protocol):
-    """The native component's decision and reset contract.
-
-    The callback runs exactly once, with None when prior rows are invalid or
-    with distance/norm means already rounded to BF16 and represented in FP32.
-    True requests full blocks. Reset drains accepted readers before clearing rows.
-    """
-
-    def cached_forward(
-        self, decide: Callable[[_Statistics], bool], /, **kwargs: object
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-    def reset_cache(self) -> None: ...
-
-
-def _component(module: nn.Module) -> _CachedTransformer:
+def _adapter(module: nn.Module) -> Adapter:
     if not isinstance(module, Adapter):
         raise TypeError("engine TeaCache requires an Adapter")
-    return cast(_CachedTransformer, module)
+    return module
 
 
 @final
 class Hook(TeaCacheHook):
-    """Keep the original scalar policy while native code retains all tensor rows.
+    """Run stock TeaCache decisions over `Denoiser::{embed, blocks, head}` without engine state."""
 
-    Inherited initialization configures the policy and extractor; the extractor
-    is never invoked. The selected pipeline sets state.do_true_cfg=False.
-    """
+    def __init__(self, config: TeaCacheConfig) -> None:
+        super().__init__(config)
+        self._residuals: dict[str, torch.Tensor] = {}
 
     @override
     def new_forward(
@@ -61,23 +49,58 @@ class Hook(TeaCacheHook):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
-        component = _component(module)
-        self.state_manager.set_context("teacache_positive")
+        adapter = _adapter(module)
+        denoiser = cast("engine.diffusion.Denoiser", adapter.component)
+        device = adapter.npu
+        step = h3_inputs.transformer_inputs(**kwargs)
+        step_input = step.to_device(device)
+
+        self.state_manager.set_context(_CONTEXT)
         state = cast(TeaCacheState, self.state_manager.get_state())
-        output = component.cached_forward(lambda means: self._decide(state, means), **kwargs)
+        blocks = denoiser.blocks()
+        hidden, context = denoiser.embed().forward(device, step_input)
+        if not blocks:
+            output = denoiser.head().forward(device, hidden, context)
+            result = step.select(output, device)
+            state.cnt += 1
+            self._forward_cnt += 1
+            return result
+
+        after_first = blocks[0].forward(device, hidden, context)
+        probe = torch.from_dlpack(after_first.to_host(device)).clone()
+        should_compute = self._decide(state, probe)
+        if should_compute:
+            # Clear any prior anchor before computing so a failure forces a fresh anchor next step.
+            state.previous_modulated_input = None
+            _ = self._residuals.pop(_CONTEXT, None)
+            current = after_first
+            for layer in blocks[1:]:
+                current = layer.forward(device, current, context)
+            final_host = torch.from_dlpack(current.to_host(device))
+            residual = (final_host - probe).clone()
+            output = denoiser.head().forward(device, current, context)
+            result = step.select(output, device)
+            state.previous_modulated_input = probe
+            self._residuals[_CONTEXT] = residual
+        else:
+            reused = (probe + self._residuals[_CONTEXT]).contiguous()
+            _ = engine.Tensor.from_dlpack(reused).to_device(device, out=after_first).wait()
+            output = denoiser.head().forward(device, after_first, context)
+            result = step.select(output, device)
+            state.previous_modulated_input = probe
+
         state.cnt += 1
         self._forward_cnt += 1
-        return output
+        return result
 
-    def _decide(self, state: TeaCacheState, means: _Statistics) -> bool:
-        if state.cnt == 0 or means is None:
-            # A failed or cancelled native call invalidates its rows. The required full
-            # computation establishes a new residual anchor, just as the first call does.
+    def _decide(self, state: TeaCacheState, probe: torch.Tensor) -> bool:
+        previous = state.previous_modulated_input
+        if state.cnt == 0 or previous is None or _CONTEXT not in self._residuals:
             state.accumulated_rel_l1_distance = 0.0
             return True
 
-        mean_diff = torch.tensor(means[0], dtype=torch.bfloat16)
-        mean_prev = torch.tensor(means[1], dtype=torch.bfloat16)
+        mean_diff = (probe - previous).abs().mean()
+        mean_prev = previous.abs().mean()
         mean_diff, mean_prev = _average_l1_stats_across_sp(mean_diff, mean_prev)
         rel_distance = (mean_diff / (mean_prev + 1e-8)).item()
         state.accumulated_rel_l1_distance += abs(float(self.rescale_func(rel_distance)))
@@ -90,7 +113,7 @@ class Hook(TeaCacheHook):
 
     @override
     def reset_state(self, module: nn.Module) -> nn.Module:
-        _component(module).reset_cache()
+        self._residuals.clear()
         return super().reset_state(module)
 
 

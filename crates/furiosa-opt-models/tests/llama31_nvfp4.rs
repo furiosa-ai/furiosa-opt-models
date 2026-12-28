@@ -2,8 +2,8 @@
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, device, host};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
+use furiosa_opt_std::prelude::{Device, Topology};
 use std::process::{Command, Stdio};
 
 const REPO: &str = "nvidia/Llama-3.1-8B-Instruct-NVFP4";
@@ -57,22 +57,19 @@ fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
 }
 
 async fn batch(device: &mut Device, ids: &[i32], sequences: Vec<Sequence>) -> Batch {
-    let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-    let buffer = HostBufferSlice::from(&bytes[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    let ids = Tensor::<device::Dram>::new(buffer, vec![ids.len()], Dtype::I32).unwrap();
+    let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32).unwrap();
+    let ids = stored.to_device(device).await.unwrap();
     Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
 }
 async fn tokens(device: &mut Device, buffer: Tensor) -> Vec<i32> {
-    let mut bytes = vec![0; buffer.buffer().size()];
-    buffer
-        .buffer()
-        .to_host(&mut device.pdma)
-        .output(&mut bytes[..])
+    let bytes = buffer
+        .to_host(device)
         .await
-        .unwrap();
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .to_vec();
     bytes
         .chunks_exact(4)
         .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
@@ -93,7 +90,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
         for chunk in [1, PROMPT.len()] {
             let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let cache = Cache::new(&device, &model.spec().limits.cache[0], count).unwrap();
+            let cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
                 let call = batch(
@@ -142,7 +139,7 @@ fn batch_invariant_tokens_keep_their_bits() {
     runtime.block_on(async {
         let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
         let blocks: Vec<u32> = (0..count as u32).collect();
-        let cache = Cache::new(&device, &model.spec().limits.cache[0], count).unwrap();
+        let cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
         let first = batch(
             &mut device,
             &PROMPT,
@@ -166,7 +163,7 @@ fn batch_invariant_tokens_keep_their_bits() {
 
         let others = 15;
         let followed: Vec<u32> = (others as u32..(others + count) as u32).collect();
-        let cache = Cache::new(&device, &model.spec().limits.cache[0], others + count).unwrap();
+        let cache = Cache::new(&device, &model.spec().cache[0], others + count).unwrap();
         let (mut ids, mut sequences) = (Vec::new(), Vec::with_capacity(others + 1));
         for index in 0..others {
             ids.extend_from_slice(&[128000, 300 + index as i32, 9]);

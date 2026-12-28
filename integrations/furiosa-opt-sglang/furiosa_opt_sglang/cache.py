@@ -27,7 +27,7 @@ class Pages:
     of each block on every one of `chips` chips, where a token's row holds `heads` keys, then as
     many values, of `width` elements of `dtype` each, which the engine does not report."""
 
-    spec: engine.decoder.CacheSpec.Paged
+    spec: engine.decoder.cache.Spec.Paged
     chips: int
     dtype: torch.dtype
     heads: int
@@ -185,13 +185,14 @@ def copy(
     integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
     if cache.storage is None:
         raise RuntimeError(RELEASED)
-    size, storage = pages.spec.block_bytes, cache.storage.layers[layer]
-    windows = [storage.slice(block * size, size) for block in integers(blocks)]
+    storage = cache.storage.layers[layer]
+    windows = [storage[block : block + 1] for block in integers(blocks)]
 
-    def read(window: engine.DramBuffer) -> torch.Tensor:
-        host = engine.HostBuffer(len(window))
-        window.to_host(cache.accelerator, host).wait()
-        return torch.frombuffer(host, dtype=torch.uint8)
+    # The batched copies refuse a cache on several chips, whose first chip alone is no snapshot.
+    def read(window: engine.Tensor[engine.device.Dram]) -> torch.Tensor:
+        host = engine.Tensor.empty(window.shape, "uint8")
+        cache.accelerator.to_host([(window, host)]).wait()
+        return torch.from_dlpack(host)
 
     data = torch.cat([read(window) for window in windows])
     data = data.reshape(-1, page, 2 * pages.heads * pages.width * dtype.itemsize)
@@ -201,5 +202,5 @@ def copy(
             raise ValueError("snapshot shape or dtype differs from the cache")
         data[inverse, offsets] = values.contiguous().view(torch.uint8).reshape(indices.numel(), -1)
         for window, value in zip(windows, data, strict=True):
-            _ = engine.HostBuffer(value.numpy().data).to_device(cache.accelerator, window)
+            _ = cache.accelerator.to_device([(engine.Tensor.from_dlpack(value), window)])
     return data[inverse, offsets].contiguous().view(dtype).reshape(-1, *shape)

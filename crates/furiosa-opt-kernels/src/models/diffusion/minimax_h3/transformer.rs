@@ -7,7 +7,6 @@ use super::Placement;
 use super::embeddings::{EPSILON, Width};
 
 use crate::Module;
-use crate::modules::generic::{Collection, Layers, Named};
 
 use crate::modules::{attention, feedforward};
 use crate::ops::functional::activation::SwiGlu;
@@ -28,70 +27,9 @@ use std::marker::PhantomData;
 
 type ChipsOf<P> = <P as Parallelism>::Chip;
 
-/// Unroll an explicit constant range when the device compiler cannot unroll enumeration.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct UnrolledRange;
-
-impl<X, C, Ctx: Copy> Module<(X, Ctx)> for Layers<C, UnrolledRange>
-where
-    C: Collection<(X, Ctx), Output = X>,
-{
-    type Output = X;
-
-    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
-        if C::COUNT > 0 {
-            #[unroll]
-            for index in 0..C::COUNT {
-                hidden = self.layers.apply(&mut *device, (hidden, ctx), index);
-            }
-        }
-        hidden
-    }
-}
-
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
-    for Layers<C, UnrolledRange>
-where
-    C: Collection<(X, Env, &'s mut LayerState), Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
-    ) -> X {
-        const { assert!(C::COUNT == N, "one state slot for each layer") };
-        if N > 0 {
-            let mut slots = state.iter_mut();
-            #[unroll]
-            for index in 0..N {
-                // The explicit constant range is the device compiler's unroll boundary. The
-                // iterator lends disjoint state slots for the full call lifetime.
-                let slot = slots.next().expect("one state slot for each layer");
-                hidden = self.layers.apply(&mut *device, (hidden, env, slot), index);
-            }
-        }
-        hidden
-    }
-}
-
 /// Refiner layer stack followed by its final normalization.
 #[derive(Debug, DeviceSend)]
 pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
-
-impl<Args, Y, Z, Blocks, FinalNorm> Module<Args> for RefinerStack<Blocks, FinalNorm>
-where
-    Blocks: Module<Args, Output = Y>,
-    FinalNorm: for<'y> Module<&'y Y, Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(&self, device: &mut Device, args: Args) -> Z {
-        let hidden = self.0.forward(&mut *device, args);
-        self.1.forward(device, &hidden)
-    }
-}
 
 /// Pre-norm attention and feed-forward residuals with `norm1`/`attn`/`norm2`/`mlp` weights.
 #[derive(Debug, DeviceSend)]
@@ -143,10 +81,8 @@ where
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = RefinerStack<
-    Named<"blocks", Layers<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], UnrolledRange>>,
-    Named<"final_norm", Norm<W, X, P>>,
->;
+pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
+    RefinerStack<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], Norm<W, X, P>>;
 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
@@ -160,31 +96,25 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placem
 pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
-            Named<
-                "qkv_proj",
-                full::Projection<
-                    Dense<W, full::Joint<A>, X, P>,
-                    flash::Head,
-                    Unrotated,
-                    { full::QkvSource::Replicated },
-                >,
+            full::Projection<
+                Dense<W, full::Joint<A>, X, P>,
+                flash::Head,
+                Unrotated,
+                { full::QkvSource::Replicated },
             >,
-            Named<"q_norm", HeadNorm<Unrotated, X, P>>,
-            Named<"k_norm", HeadNorm<Unrotated, X, P>>,
+            HeadNorm<Unrotated, X, P>,
+            HeadNorm<Unrotated, X, P>,
         >,
     >,
     Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Named<"out_proj", Dense<A, W, X, P>>,
+    Dense<A, W, X, P>,
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm, P = Placement> = feedforward::Mlp<
-    Named<"fc1", Dense<W, GateUp<F>, X, P>>,
-    SwiGlu,
-    Named<"fc2", Dense<F, W, X, P>>,
->;
+pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm, P = Placement> =
+    feedforward::Mlp<Dense<W, GateUp<F>, X, P>, SwiGlu, Dense<F, W, X, P>>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
 pub type HeadNorm<R = Rotated, X = Hbm, P = Placement> = full::HeadNorm<

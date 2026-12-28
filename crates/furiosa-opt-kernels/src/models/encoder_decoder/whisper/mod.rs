@@ -1,5 +1,5 @@
-//! Whisper, by published size: a [`Size`] fixes what its checkpoints declare, and the catalog
-//! composition below the sizes encodes a spectrogram and decodes tokens against it.
+//! Whisper, by published size: a [`Size`] fixes what its checkpoints declare, and the
+//! model encodes a spectrogram and decodes tokens against it.
 //!
 //! - Checkpoint names follow Transformers; framework audio preprocessing stays outside this model.
 //! - The vocabulary projection `proj_out` is the decoder's token table: checkpoints do not store

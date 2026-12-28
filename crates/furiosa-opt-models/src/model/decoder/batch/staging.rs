@@ -1,11 +1,10 @@
 //! A call's operands in device buffers of its own: its compact history, live row count and
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
-use super::{Plan, Rows};
+use super::Plan;
 use crate::Error;
-use crate::tensor::alias;
+use crate::tensor::{Rows, alias, copy_buffers};
 use furiosa_opt_kernels::models::decoder::{FIELDS, History};
-use furiosa_opt_kernels::ops::primitives::copy::copy;
 use furiosa_opt_kernels::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, ops::Range};
@@ -57,21 +56,13 @@ impl<A> Plan<'_, A> {
             reads.iter().map(|(values, words)| (&values[..], *words)),
         );
         let bytes = R::SIZE * Rows::<i32, m![1]>::bytes();
-        // A lone request of the envelope's rows is read in place, sparing a copy launch.
+        // A lone request of the envelope's rows is read in place, sparing a copy.
         let lone = match &self.tokens[..] {
             [(tokens, _)] if tokens.buffer().size() == bytes => {
                 Some(tokens.buffer().alias(..).map_err(Error::device("batch"))?)
             }
             _ => None,
         };
-        // The copy launch that places several requests' rows runs on one chip.
-        if lone.is_none() && Chips::SIZE > 1 {
-            return Err(Error::Unsupported {
-                name: "batch".into(),
-                reason: "a call on several chips reads one request of the compiled rows in place"
-                    .into(),
-            });
-        }
         let mut target = match lone {
             Some(_) => None,
             None => Some(HbmBuffer::alloc(device, bytes).map_err(Error::device("batch"))?),
@@ -100,7 +91,9 @@ impl<A> Plan<'_, A> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(Error::device("batch"))?;
                 let sources = self.tokens.iter().map(|(tokens, _)| tokens.buffer());
-                copy(&mut *device, sources.zip(&mut targets))?;
+                copy_buffers(device, sources.zip(&mut targets))
+                    .map(drop)
+                    .map_err(Error::device("batch"))?;
                 target
             }
             None => {
@@ -192,8 +185,8 @@ impl Staging {
             .map(|range| buffer.alias(range.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::device("batch"))?;
-        let zeros = vec![0; zeroed.as_ref().map_or(0, |target| target.size())];
         // A transfer to every chip of a buffer reads one copy of the bytes for each chip in turn.
+        let zeros = vec![0; zeroed.as_ref().map_or(0, |to| to.size() * Chips::SIZE)];
         let copies: Vec<Cow<'_, [u8]>> = (self.filled.iter())
             .scan(&self.host[..], |host, range| {
                 let (bytes, rest) = host.split_at(range.len());
@@ -233,31 +226,33 @@ mod tests {
     use super::super::super::cache::{Spec, Table, Window};
     use super::super::super::{Batch, Cache, Input, Keep, Limits, Mask, Position, Sequence};
     use super::*;
-    use crate::tensor::{Dtype, Tensor, device};
-    use furiosa_opt_kernels::tensor::parallel::Chip;
+    use crate::tensor::{Dtype, Tensor, host};
+    use furiosa_opt_kernels::tensor::parallel::{Chip, Parallel, Parallelism};
     use std::num::NonZeroUsize;
 
     axes![Envelope = 8, Tables = 64];
 
-    /// The I32 words of `buffer`, read back once the writes submitted before it completed.
-    async fn words(device: &mut Device, buffer: &HbmBuffer) -> Result<Vec<i32>, Error> {
-        let mut host = vec![0; buffer.size()];
+    /// Each chip's I32 words of `buffer`, read back once the writes submitted before it completed.
+    async fn words(device: &mut Device, buffer: &HbmBuffer) -> Result<Vec<Vec<i32>>, Error> {
+        let mut host = vec![0; buffer.size() * usize::from(device.topology().chips)];
         (buffer.to_host(&mut device.pdma).output(&mut host[..]).await)
             .map_err(Error::device("batch"))?;
-        Ok((host.as_chunks::<4>().0.iter())
-            .map(|&word| i32::from_le_bytes(word))
+        Ok((host.chunks(buffer.size()))
+            .map(|chip| {
+                (chip.as_chunks::<4>().0.iter())
+                    .map(|&word| i32::from_le_bytes(word))
+                    .collect()
+            })
             .collect())
     }
 
-    /// Each request's token IDs fill its call rows of the staged tokens, the rows past them hold
-    /// token 0, the live count is the call's rows, and a read array's view leads with its values.
-    #[test]
-    fn stages_each_request_at_its_rows() -> Result<(), Error> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
-            let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+    /// On every chip, each request's token IDs fill its call rows of the staged tokens, the rows past
+    /// them hold token 0, the live count is the call's rows, and a read array's view leads with its
+    /// values.
+    #[tokio::test]
+    async fn stages_each_request_at_its_rows() -> Result<(), Error> {
+        async fn stage<Chips: M>(chips: u8) -> Result<(), Error> {
+            let mut device = furiosa_opt_kernels::tests::open(Topology { chips, pes: 8 });
             let limits = Limits {
                 window: 64,
                 rows: Envelope::SIZE,
@@ -272,17 +267,11 @@ mod tests {
             };
             let cache = Cache::new(&device, &limits.cache[0], 4)?;
             let ids = [11i32, 12, 13, 21, 22];
-            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let tokens = (HostBufferSlice::from(&bytes[..])
-                .to_hbm(&mut device.pdma)
-                .await)
-                .map_err(Error::device("batch"))?;
+            let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32)?;
+            let tokens = stored.to_device(&mut device).await?;
             let batch = Batch::new(
-                Input::Ids(Tensor::<device::Dram>::new(
-                    tokens,
-                    vec![ids.len()],
-                    Dtype::I32,
-                )?),
+                Input::Ids(tokens),
                 Position::Sequential,
                 vec![
                     Sequence {
@@ -306,15 +295,17 @@ mod tests {
             let plan = Plan::<()>::new(&batch, &limits, &[&cache])?;
             let read = vec![5, 6, 7];
             let (staged, views) = plan
-                .stage::<Envelope, Tables, Chip>(&mut device, &[(read.clone(), 70)], 0)
+                .stage::<Envelope, Tables, Chips>(&mut device, &[(read.clone(), 70)], 0)
                 .await?;
             let tokens = words(&mut device, &staged.tokens).await?;
-            assert_eq!(tokens, [11, 12, 13, 21, 22, 0, 0, 0]);
+            assert_eq!(tokens, vec![[11, 12, 13, 21, 22, 0, 0, 0]; Chips::SIZE]);
             let count = words(&mut device, &staged.count.into_buffer()).await?;
-            assert_eq!(count, [5]);
+            assert_eq!(count, vec![[5]; Chips::SIZE]);
             let view = words(&mut device, &views[0]).await?;
-            assert_eq!(view[..read.len()], read);
+            assert!(view.iter().all(|chip| chip.starts_with(&read)), "{view:?}");
             Ok(())
-        })
+        }
+        stage::<Chip>(1).await?;
+        stage::<<Parallel<2> as Parallelism>::Chip>(2).await
     }
 }

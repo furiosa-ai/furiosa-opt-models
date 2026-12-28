@@ -1,7 +1,7 @@
 //! Mistral NeMo's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::catalog::Qwen2ForCausalLM;
+use crate::models::decoder::Qwen2ForCausalLM;
 use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
 use crate::modules::attention;
 use crate::ops::functional::activation::Silu;
@@ -18,12 +18,12 @@ use furiosa_opt_std::prelude::*;
 pub mod nemo;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection form `F`, `N`
+/// Mistral's decoder: cache scalar `D`, placement `P`, size `G`, projection form `F`, `N`
 /// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
 pub type Model<
     D = bf16,
     P = Parallel<1>,
-    G = Sizes,
+    G = Size<"Nemo-12B">,
     F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
@@ -49,7 +49,7 @@ pub type Model<
 pub type Body<
     D = bf16,
     P = Parallel<1>,
-    G = Sizes,
+    G = Size<"Nemo-12B">,
     F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
@@ -133,8 +133,18 @@ axes![Queries = 32, Vocabulary = 131072, Windows = 32];
 /// The served checkpoint's attention group.
 pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, Windows>;
 
-/// The served checkpoint's geometry.
-pub type Sizes = decoder::Geometry<Hidden, Intermediate, Vocabulary, Queries, Group>;
+/// A published Mistral checkpoint size, by its hub spelling.
+pub struct Size<const N: &'static str>;
+
+impl Shape for Size<"Nemo-12B"> {
+    type Hidden = Hidden;
+    type Intermediate = Intermediate;
+    type Vocabulary = Vocabulary;
+    type Compiled = Vocabulary;
+    type Queries = Queries;
+    type First = Group;
+    type Second = Group;
+}
 
 /// Static per-tensor FP8 projections, as the served checkpoint stores them.
 pub type Quantized = form::TensorScaled;

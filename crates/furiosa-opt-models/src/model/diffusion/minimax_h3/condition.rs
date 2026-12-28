@@ -4,8 +4,9 @@
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::borrow;
-use crate::model::{diffusion::block_on, forward};
+use crate::model::forward;
 use crate::tensor::alias;
+use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},
@@ -33,15 +34,22 @@ pub(super) struct Text<T: AxisName> {
     pub(super) rows: HbmTensor<bf16, Chips, m![T, Width]>,
 }
 
-/// An internal view. External component views additionally retain the complete pipeline owner.
+/// Stateless conditioning launcher; weights are borrowed from the pipeline owner on each call.
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
-    model: Arc<Denoiser<Hbm>>,
     shape: std::marker::PhantomData<T>,
 }
 
+impl<const N: usize, T: AxisName> Copy for Conditioner<N, T> {}
+
+impl<const N: usize, T: AxisName> Clone for Conditioner<N, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
-    /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
-    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: &mut Device) -> Result<Self, Error> {
+    /// Validates text capacity and primes conditioning entries on `device`.
+    pub(super) fn new(device: &mut Device) -> Result<Self, Error> {
         let capacity = Capacity::new(N)?;
         if N > DEFAULT_MAX_TEXT || !N.is_multiple_of(64) || T::SIZE < capacity.plan(N)?.text_rows()
         {
@@ -73,7 +81,6 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(forward, device)
             .map_err(Error::device("text conditioner"))?;
         Ok(Self {
-            model,
             shape: std::marker::PhantomData,
         })
     }
@@ -83,6 +90,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// four parts once per request. The checked plan determines each part's valid text rows.
     pub(super) async fn prepare(
         &self,
+        weights: &Denoiser<Hbm>,
         device: &mut Device,
         plan: Plan,
         rows: Vec<HbmBuffer>,
@@ -94,10 +102,10 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 .map_err(Error::device("text conditioner"))?;
         }
         let workspace = Workspace::allocate(device, metadata)?;
-        let layers = self.model.refiner.0.0.layers.len();
+        let layers = weights.refiner.0.len();
         let mut flight = Flight::new(workspace, layers + 2);
         let accepted = {
-            let model = borrow::<Projection>(&self.model.embeddings.text);
+            let model = borrow::<Projection>(&weights.embeddings.text);
             let work = flight.held_mut();
             let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
             flight::submit_into(
@@ -111,7 +119,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         flight.submitted(accepted);
         for at in 0..layers {
             let accepted = {
-                let model = borrow::<Layer>(&self.model.refiner.0.0.layers[at]);
+                let model = borrow::<Layer>(&weights.refiner.0[at]);
                 let work = flight.held_mut();
                 let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
                 let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
@@ -126,7 +134,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             flight.submitted(accepted);
         }
         let (output, accepted) = {
-            let model = borrow::<Norm>(&self.model.refiner.1.0);
+            let model = borrow::<Norm>(&weights.refiner.1);
             let work = flight.held_mut();
             let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
             let mut output: Hidden<N> = alias(&work.refined, ..)?;

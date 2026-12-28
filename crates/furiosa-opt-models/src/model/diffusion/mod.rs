@@ -2,15 +2,15 @@
 //!
 //! - [`Diffusion`] places a checkpoint's text encoder, denoiser and decoders together, as they
 //!   share one memory budget, and lends each as a component view in its own memory.
-//! - A component's `forward` borrows the device until its values are a [`Tensor`] in
-//!   [`host::Dram`].
-//! - Schedules, solver steps and media packaging stay in the framework.
+//! - Every component's `forward` runs strictly from [`Tensor`] in [`device::Dram`] to [`Tensor`]
+//!   in [`device::Dram`].
+//! - Schedules, solver steps, caching hooks and media packaging stay in the framework.
 
 use crate::Error;
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, View};
 use crate::registry::{self, Implementation};
 use crate::tensor::Lazy;
-use crate::{Tensor, device, host};
+use crate::{HostMemory, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,10 +18,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 pub(crate) mod minimax_h3;
-mod work;
-
-pub use minimax_h3::model::{Input as StepInput, Output as StepOutput};
-pub(crate) use work::{Completion, block_on};
 
 /// Choices for opening a [`Diffusion`] pipeline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,21 +62,46 @@ pub struct Spec {
     pub boundary: Option<f32>,
 }
 
-/// What a [`VideoVae`] decodes latents into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum VideoTarget {
-    /// Video frames, the last `frames` of them when given.
-    Video { frames: Option<usize> },
-    /// A single still image.
-    Image,
+/// Noisy latent operand of one denoising step, in device memory.
+#[derive(Clone, Debug)]
+pub enum Latent {
+    /// Single video latent tensor.
+    Video(Tensor),
+    /// Video latent conditioned on image and reference tensors.
+    Guided {
+        latent: Tensor,
+        image: Tensor,
+        reference: Tensor,
+    },
+    /// Joint video and audio latents with packed sequence positions.
+    AudioVideo {
+        video: Tensor,
+        audio: Tensor,
+        position: Tensor,
+    },
 }
 
-/// Every video frame.
-impl Default for VideoTarget {
-    fn default() -> Self {
-        Self::Video { frames: None }
-    }
+/// Device operands of one denoising step.
+#[derive(Clone, Debug)]
+pub struct Input {
+    pub time: Tensor,
+    pub condition: Tensor,
+    pub latent: Latent,
 }
+
+/// Velocity outputs of one denoising step, in device memory.
+#[derive(Clone, Debug)]
+pub enum Output {
+    /// Video velocity tensor.
+    Video(Tensor),
+    /// Joint video and audio velocity tensors.
+    AudioVideo { video: Tensor, audio: Tensor },
+}
+
+/// Per-step conditioning and embedded-timestep context shared across [`Embedder`], [`Layer`], and
+/// [`Head`].
+#[derive(Clone, Debug)]
+pub struct Context(Arc<minimax_h3::model::StepContext>);
 
 #[derive(Clone)]
 enum Backing {
@@ -160,17 +181,24 @@ impl<M> Diffusion<M> {
 
     /// Named denoiser expert views retaining this pipeline.
     pub fn experts(&self) -> BTreeMap<String, Denoiser<M>> {
-        BTreeMap::from([("default".to_owned(), Denoiser(self.shared.clone()))])
+        let denoiser = Denoiser::new(self.shared.clone());
+        BTreeMap::from([("default".to_owned(), denoiser)])
     }
 
     /// Video VAE decoder view retaining this pipeline.
-    pub fn video(&self) -> VideoVae<M> {
-        VideoVae(self.shared.clone())
+    pub fn video(&self) -> Vae<M> {
+        Vae {
+            shared: self.shared.clone(),
+            media: Media::Video,
+        }
     }
 
     /// Optional audio VAE decoder view retaining this pipeline.
-    pub fn audio(&self) -> Option<AudioVae<M>> {
-        Some(AudioVae(self.shared.clone()))
+    pub fn audio(&self) -> Option<Vae<M>> {
+        Some(Vae {
+            shared: self.shared.clone(),
+            media: Media::Audio,
+        })
     }
 
     /// Validate whether `placement` satisfies this pipeline's device topology.
@@ -261,6 +289,32 @@ impl Diffusion<host::Dram> {
         };
         self.place(minimax_h3::Prepared::clone(prepared), device)
     }
+
+    /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
+    /// every other leaf zero-copy.
+    pub fn replace<M: HostMemory>(
+        &self,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<Self, Error> {
+        let Backing::Host(prepared) = &self.shared.backing else {
+            unreachable!("host memory holds prepared weights")
+        };
+        let next = prepared.replace(View::from_tensors(updates))?;
+        Ok(self.with_backing(Backing::Host(Arc::new(next))))
+    }
+
+    /// Overwrite this host pipeline atomically with the tensors of `updates`.
+    pub fn overwrite<M: HostMemory>(
+        &mut self,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<(), Error> {
+        let Backing::Host(prepared) = &self.shared.backing else {
+            unreachable!("host memory holds prepared weights")
+        };
+        let next = prepared.replace(View::from_tensors(updates))?;
+        self.shared = Shared::new(Backing::Host(Arc::new(next)));
+        Ok(())
+    }
 }
 
 impl Diffusion<device::Dram> {
@@ -269,46 +323,132 @@ impl Diffusion<device::Dram> {
         let prepared = self.shared.model().to_host(device)?;
         Ok(self.with_backing(Backing::Host(Arc::new(prepared))))
     }
+
+    /// Build a new device pipeline from the tensors of `updates`, by their checkpoint names,
+    /// aliasing every other leaf zero-copy.
+    pub fn replace<M: HostMemory>(
+        &self,
+        device: &mut Device,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<Self, Error> {
+        let next = self
+            .shared
+            .model()
+            .replace(device, View::from_tensors(updates))?;
+        Ok(self.with_backing(Backing::Device(next)))
+    }
+
+    /// Overwrite this device pipeline in place with the tensors of `updates`, refusing shared
+    /// aliases and component views.
+    pub fn overwrite<M: HostMemory>(
+        &mut self,
+        device: &mut Device,
+        updates: &BTreeMap<String, Tensor<M>>,
+    ) -> Result<(), Error> {
+        let Backing::Device(model) = &mut self.shared.backing else {
+            unreachable!("device memory holds a placed model")
+        };
+        let Some(model) = Arc::get_mut(model) else {
+            return Err(Error::InvalidInput(
+                "HBM weights are shared with another handle; use replace instead".into(),
+            ));
+        };
+        model.overwrite(device, View::from_tensors(updates))
+    }
 }
 
 /// Denoiser expert component view in memory `M`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Denoiser<M = device::Dram>(Shared<M>);
+pub struct Denoiser<M = device::Dram> {
+    shared: Shared<M>,
+    blocks: Vec<Layer<M>>,
+}
+
+impl<M> Denoiser<M> {
+    fn new(shared: Shared<M>) -> Self {
+        let blocks = (0..minimax_h3::Model::DEPTH)
+            .map(|index| Layer {
+                shared: shared.clone(),
+                index,
+            })
+            .collect();
+        Self { shared, blocks }
+    }
+
+    /// Embedding stage view retaining this pipeline.
+    pub fn embed(&self) -> Embedder<M> {
+        Embedder(self.shared.clone())
+    }
+
+    /// Ordered transformer block views retaining this pipeline.
+    pub fn blocks(&self) -> &[Layer<M>] {
+        &self.blocks
+    }
+
+    /// Output head stage view retaining this pipeline.
+    pub fn head(&self) -> Head<M> {
+        Head(self.shared.clone())
+    }
+}
 
 impl Denoiser<device::Dram> {
-    /// Evaluate one denoising step on `device`, computing every block and retaining no rows.
-    pub async fn forward(&self, device: &mut Device, step: StepInput) -> Result<StepOutput, Error> {
-        self.0
-            .model()
-            .denoise(
-                device,
-                step,
-                None::<fn(Option<(f32, f32)>) -> Result<bool, Error>>,
-            )
-            .await
+    /// Evaluate one denoising step on `device`, computing every block.
+    pub async fn forward(&self, device: &mut Device, input: &Input) -> Result<Output, Error> {
+        self.shared.model().denoise(device, input).await
     }
+}
 
-    /// Evaluate one denoising step on `device`, retaining its rows for the next cached step.
-    ///
-    /// `decide` runs once with the mean distance to the prior step's probe and that probe's mean
-    /// norm, or `None` without a prior step; `true` computes every block and `false` reuses the
-    /// residual. An error it returns fails the step and discards the retained rows.
-    pub async fn forward_cached<F>(
+/// Embedding stage view of a [`Denoiser`] in memory `M`, retaining its pipeline.
+#[derive(Clone, Debug)]
+pub struct Embedder<M = device::Dram>(Shared<M>);
+
+impl Embedder<device::Dram> {
+    /// Project media, timesteps, and condition into joint hidden rows and step context on `device`.
+    pub async fn forward(
         &self,
         device: &mut Device,
-        step: StepInput,
-        decide: F,
-    ) -> Result<StepOutput, Error>
-    where
-        F: FnMut(Option<(f32, f32)>) -> Result<bool, Error> + Send,
-    {
-        self.0.model().denoise(device, step, Some(decide)).await
+        input: &Input,
+    ) -> Result<(Tensor, Context), Error> {
+        let (hidden, context) = self.0.model().embed(device, input).await?;
+        Ok((hidden, Context(context)))
     }
+}
 
-    /// Discard the rows retained by [`Self::forward_cached`] before a new generation, once a
-    /// running step ends. Refused inside that step's `decide`, which would wait for itself.
-    pub async fn reset_cache(&self) -> Result<(), Error> {
-        self.0.model().reset_cache().await
+/// One transformer block view of a [`Denoiser`] in memory `M`, retaining its pipeline.
+#[derive(Clone, Debug)]
+pub struct Layer<M = device::Dram> {
+    shared: Shared<M>,
+    index: usize,
+}
+
+impl Layer<device::Dram> {
+    /// Run this transformer block on `device` over `hidden` and `context`.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        hidden: &Tensor,
+        context: &Context,
+    ) -> Result<Tensor, Error> {
+        self.shared
+            .model()
+            .block(device, self.index, hidden, &context.0)
+            .await
+    }
+}
+
+/// Output head stage view of a [`Denoiser`] in memory `M`, retaining its pipeline.
+#[derive(Clone, Debug)]
+pub struct Head<M = device::Dram>(Shared<M>);
+
+impl Head<device::Dram> {
+    /// Project final `hidden` rows with `context` into velocity outputs on `device`.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        hidden: &Tensor,
+        context: &Context,
+    ) -> Result<Output, Error> {
+        self.0.model().head(device, hidden, &context.0).await
     }
 }
 
@@ -317,52 +457,42 @@ impl Denoiser<device::Dram> {
 pub struct Text<M = device::Dram>(Shared<M>);
 
 impl Text<device::Dram> {
-    /// Encode formatted prompt `tokens` on `device` into BF16 rows `[tokens, width]`, one for each
-    /// token in order. This discards the rows a cached denoising step retained.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        tokens: &[i32],
-    ) -> Result<Tensor<host::Dram>, Error> {
+    /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` on
+    /// `device`.
+    pub async fn forward(&self, device: &mut Device, tokens: &Tensor) -> Result<Tensor, Error> {
         self.0.model().encode(device, tokens).await
     }
 }
 
-/// Video VAE decoder component view in memory `M`, retaining its pipeline.
-#[derive(Clone, Debug)]
-pub struct VideoVae<M = device::Dram>(Shared<M>);
-
-impl VideoVae<device::Dram> {
-    /// Decode FP32 `latents` on `device` into channel-first FP32 frames
-    /// `[batch, channel, frame, row, column]`, as `target` asks.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        latents: &Tensor<host::Dram>,
-        target: VideoTarget,
-    ) -> Result<Tensor<host::Dram>, Error> {
-        self.0.model().decode_video(device, latents, target).await
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Media {
+    Video,
+    Audio,
 }
 
-/// Audio VAE decoder component view in memory `M`, retaining its pipeline.
+/// VAE decoder component view in memory `M`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct AudioVae<M = device::Dram>(Shared<M>);
+pub struct Vae<M = device::Dram> {
+    shared: Shared<M>,
+    media: Media,
+}
 
-impl AudioVae<device::Dram> {
-    /// Decode FP32 `latents` on `device` into FP32 waveform samples for each audio channel.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        latents: &Tensor<host::Dram>,
-    ) -> Result<Tensor<host::Dram>, Error> {
-        self.0.model().decode_audio(device, latents).await
+impl Vae<device::Dram> {
+    /// Decode FP32 `latents` on `device` into FP32 media samples on `device`.
+    pub async fn forward(&self, device: &mut Device, latents: &Tensor) -> Result<Tensor, Error> {
+        match self.media {
+            Media::Video => self.shared.model().decode_video(device, latents).await,
+            Media::Audio => self.shared.model().decode_audio(device, latents).await,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioVae, Denoiser, Diffusion, Options, Spec, Text, VideoVae};
+    use super::{
+        Context, Denoiser, Diffusion, Embedder, Head, Input, Latent, Layer, Options, Output, Spec,
+        Text, Vae,
+    };
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::{device, host};
@@ -381,12 +511,20 @@ mod tests {
         assert_handle_traits::<Diffusion<host::Dram>>();
         assert_handle_traits::<Diffusion<device::Dram>>();
         assert_handle_traits::<Denoiser>();
+        assert_handle_traits::<Denoiser<host::Storage>>();
+        assert_handle_traits::<Embedder>();
+        assert_handle_traits::<Layer>();
+        assert_handle_traits::<Head>();
         assert_handle_traits::<Text>();
         assert_handle_traits::<Text<host::Storage>>();
         assert_handle_traits::<Text<host::Dram>>();
-        assert_handle_traits::<VideoVae>();
-        assert_handle_traits::<AudioVae>();
+        assert_handle_traits::<Vae>();
+        assert_handle_traits::<Vae<host::Storage>>();
         assert_data_traits::<Spec>();
+        assert_data_traits::<Input>();
+        assert_data_traits::<Latent>();
+        assert_data_traits::<Output>();
+        assert_data_traits::<Context>();
 
         let spec = Spec {
             architecture: "MiniMaxH3Pipeline",

@@ -457,8 +457,6 @@ pub(super) mod tests {
 
     /// A fixture describes the supported layout independently of the packing plan.
     pub(in super::super) struct RequestRows {
-        text_tokens: usize,
-        text_rows: usize,
         pub(in super::super) work: usize,
     }
 
@@ -466,40 +464,7 @@ pub(super) mod tests {
         pub(in super::super) fn new(text_tokens: usize) -> Self {
             let text_rows = text_tokens.div_ceil(4 * 16) * 16;
             let work = (text_rows + 112 + 9328).next_multiple_of(256);
-            Self {
-                text_tokens,
-                text_rows,
-                work,
-            }
-        }
-
-        pub(in super::super) fn modality(&self, local: usize) -> Option<Modality> {
-            if local < self.text_rows {
-                Some(Modality::Text)
-            } else if local < self.text_rows + 112 {
-                Some(Modality::Audio)
-            } else if local < self.text_rows + 112 + 9328 {
-                Some(Modality::Video)
-            } else {
-                None
-            }
-        }
-
-        /// The key order is video, audio, text. Within each stream, consecutive
-        /// token ranges occupy successive chips' slots in text/audio/video query order.
-        pub(in super::super) fn keys(&self) -> impl Iterator<Item = (Modality, usize, usize)> + '_ {
-            [
-                (Modality::Video, 37296, 9328, self.text_rows + 112),
-                (Modality::Audio, 414, 112, self.text_rows),
-                (Modality::Text, self.text_tokens, self.text_rows, 0),
-            ]
-            .into_iter()
-            .flat_map(move |(modality, count, stride, start)| {
-                (0..count).map(move |token| {
-                    let query = (token / stride) * self.work + start + token % stride;
-                    (modality, token, query)
-                })
-            })
+            Self { work }
         }
     }
 

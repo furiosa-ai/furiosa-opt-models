@@ -82,33 +82,51 @@ def _engine_transformer_inputs() -> dict[str, object]:
 def test_transformer_converts_omni_metadata_to_typed_operands(
     transformer_kwargs: dict[str, object],
 ) -> None:
+    import torch
+
     inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs.times == (0.75, 0.25)
-    assert inputs.bounds == [0, 3, 4]
-    assert (inputs.video_rows, inputs.audio_rows, inputs.text_rows) == ([0], [1], [2])
-    assert inputs.selected_video == [0]
+    assert inputs.time.numpy().tolist() == [0.75, 0.25]
+    assert inputs.video_indices == [0]
     assert inputs.video_mask == [False]
     assert inputs.audio_mask == [True]
-    assert inputs.prompt.dtype == "bfloat16"
-    assert inputs.video.shape == [4, 96]
-    assert inputs.audio.shape == [4, 32]
+    assert inputs.condition.dtype == "bfloat16"
+    assert inputs.video.shape == [1, 96]
+    assert inputs.audio.shape == [1, 32]
+    assert inputs.position.shape == [3, 3]
     np.testing.assert_array_equal(
-        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
+        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0, [0]]
     )
     np.testing.assert_array_equal(
-        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
+        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0, [1]]
     )
-    assert inputs.positions.numpy().tolist() == [
-        [0.0, 4.0, 8.0],
-        [1.0, 5.0, 9.0],
+    assert inputs.position.numpy().tolist() == [
         [2.0, 6.0, 10.0],
-        [3.0, 7.0, 11.0],
+        [1.0, 5.0, 9.0],
+        [0.0, 4.0, 8.0],
     ]
     transformer_kwargs["update_audio_mask"] = np.array([False], dtype=np.bool_)
     assert transformer_inputs(**transformer_kwargs).audio_mask == [False]
     transformer_kwargs["skip_mask_out_condition"] = True
     overridden = transformer_inputs(**transformer_kwargs)
     assert (overridden.video_mask, overridden.audio_mask) == ([True], [True])
+
+    class _Out:
+        def __init__(self, v: torch.Tensor, a: torch.Tensor) -> None:
+            self.video = _Dev(v)
+            self.audio = _Dev(a)
+
+    class _Dev:
+        def __init__(self, value: torch.Tensor) -> None:
+            self._value = value
+
+        def to_host(self, _device: object) -> engine.Tensor[engine.host.Dram]:
+            return engine.Tensor.from_dlpack(self._value)
+
+    nan_video = torch.full((1, 96), float("nan"), dtype=torch.float32)
+    audio_vel = torch.full((1, 32), 3.0, dtype=torch.float32)
+    out_video, out_audio = inputs.select(_Out(nan_video, audio_vel), object())
+    assert torch.equal(out_video, torch.zeros((1, 96)))
+    assert torch.equal(out_audio, audio_vel)
 
 
 def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
@@ -130,18 +148,15 @@ def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str,
 
 def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
     inputs = transformer_inputs(**_engine_transformer_inputs())
-    assert inputs.times == (1.0, 2.0)
-    assert inputs.text_rows == [0]
-    assert inputs.audio_rows == [2]
-    assert inputs.video_rows == [1]
-    assert inputs.selected_video == [1]
+    assert inputs.time.numpy().tolist() == [1.0, 2.0]
+    assert inputs.video_indices == [0]
     assert inputs.video_mask == [True]
     assert inputs.audio_mask == [True]
 
     without_request_count = _engine_transformer_inputs()
     packed = cast(dict[str, object], without_request_count["packed_seq_params"])
     packed.pop("num_requests")
-    assert transformer_inputs(**without_request_count).bounds == [0, 3, 4]
+    assert transformer_inputs(**without_request_count).position.shape == [3, 3]
 
     class CorruptRequestCount:
         @property

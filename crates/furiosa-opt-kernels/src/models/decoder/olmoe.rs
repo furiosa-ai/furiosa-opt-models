@@ -1,13 +1,12 @@
-//! OLMoE, by published size: a size's [`Geometry`] declares its dimensions and catalog
-//! composition.
+//! OLMoE, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every size normalizes its queries and keys over their whole projection width, and routes each
 //!   row to 8 of 64 SwiGLU experts, weighed by their router probabilities as they are.
-//! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
+//! - [`Model`] is over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
+use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::catalog::Geometry;
 use crate::models::decoder::mixtral::{DbrxForCausalLM, RowHead, TopKRouter};
 use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::{attention, feedforward};

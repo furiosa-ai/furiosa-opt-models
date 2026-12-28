@@ -6,7 +6,6 @@
 use crate::Module;
 use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
-use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::activation::{NewGelu, Silu};

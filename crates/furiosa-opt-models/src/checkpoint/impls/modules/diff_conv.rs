@@ -2,11 +2,8 @@
 //! diffusion, tensor-parallel, and convolution modules.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
-use furiosa_opt_kernels::modules::convolution::{
-    AntiAliased, Branch, ConvNext, Normalized, Scale, Stack, Stage,
-};
+use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Normalized, Stack, Stage};
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
 use furiosa_opt_kernels::modules::parallel::RowParallel;
 use furiosa_opt_kernels::ops::functional::convolution::Convolution;
@@ -15,31 +12,27 @@ use furiosa_opt_kernels::ops::functional::convolution::transpose::ConvolutionTra
 use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
-use super::super::{RawReader, Target, load_raw_pair};
+use super::super::{RawReader, Target, load_raw_pair, mapped};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
 parameters! {
     Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm> {
-        modulation: Modulation = "",
-        attention: Attention = "",
-        feedforward: FeedForward = "",
-        norm: Norm = "",
-        feedforward_norm: FeedForwardNorm = "",
+        modulation: Modulation = "adaln_proj.linear",
+        attention: Attention = "attn",
+        feedforward: FeedForward = "mlp",
+        norm: Norm = "norm1",
+        feedforward_norm: FeedForwardNorm = "norm2",
         gate: Gate = "",
     }
 }
 
-parameters! {
-    Head<Modulation, Norm, Projection> {
-        modulation: Modulation = "",
-        norm: Norm = "",
-        projection: Projection = "",
-    }
+leaves! {
+    Head<Modulation, Norm, Projection> { modulation: Modulation, norm: Norm, projection: Projection }
 }
 
-parameters! {
-    PairedHead<Video, Audio> { video: Video = "", audio: Audio = "" }
+leaves! {
+    PairedHead<Video, Audio> { video: Video, audio: Audio }
 }
 
 parameters! {
@@ -70,24 +63,7 @@ parameters! {
 }
 
 parameters! {
-    Scale<Downsample, Inner, Upsample> {
-        downsample: Downsample = "",
-        inner: Inner = "",
-        upsample: Upsample = "",
-    }
-}
-
-parameters! {
     Stage<Layers, Resample> { layers: Layers = "", resample: Resample = "" }
-}
-
-parameters! {
-    ConvNext<Conv, Norm, FeedForward, Add> {
-        convolution: Conv = "",
-        norm: Norm = "",
-        feedforward: FeedForward = "",
-        add: Add = "",
-    }
 }
 
 parameters! {
@@ -98,22 +74,29 @@ parameters! {
 
 // AntiAliased
 
-fn filter_bands<X: M>(
+fn filter_bands<X: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<(RawReader<bf16>, RawReader<bf16>), Error> {
-    let taps = |l: &mut Loader<'_>| -> Result<[f32; 12], Error> {
-        let taps = l.floats(&[1, 1, 12])?;
-        Ok(taps.try_into().expect("twelve taps, the shape checked"))
-    };
     let mut children = Children::default();
-    let up = children.ask(loader.field("up", "upsample.filter", taps))?;
-    let down = children.ask(loader.field("down", "downsample.lowpass.filter", taps))?;
+    let shape = [1, 1, 12];
+    let up = children.ask(loader.field("up", "upsample.filter", |l| l.floats(&shape)))?;
+    let down =
+        children.ask(loader.field("down", "downsample.lowpass.filter", |l| l.floats(&shape)))?;
     let (up, down) = children.node(up.zip(down))?;
-    let part = |weight: f32, split: usize| {
-        let high = bf16::from_f32(weight);
-        [high, bf16::from_f32(weight - high.to_f32())][split]
-    };
-    let mut upsampling = Vec::with_capacity(512);
+    Ok((
+        mapped(up, |taps: Vec<f32>| upsampling(&taps).repeat(X::SIZE)),
+        mapped(down, |taps: Vec<f32>| lowpass(&taps).repeat(X::SIZE)),
+    ))
+}
+
+/// The high (`split` 0) or the low half of `weight` in two BF16 values.
+fn part(weight: f32, split: usize) -> bf16 {
+    let high = bf16::from_f32(weight);
+    [high, bf16::from_f32(weight - high.to_f32())][split]
+}
+
+fn upsampling(taps: &[f32]) -> Vec<bf16> {
+    let mut band = Vec::with_capacity(512);
     for quad in 0..4 {
         for phase in 0..2 {
             for pair in 0..2 {
@@ -123,39 +106,38 @@ fn filter_bands<X: M>(
                             let m = (8 * term + lag) as isize - (4 * pair + quad) as isize;
                             let tap = 15 + phase as isize - 2 * m;
                             let weight = if (2..=8).contains(&m) && (0..12).contains(&tap) {
-                                2.0 * up[tap as usize]
+                                2.0 * taps[tap as usize]
                             } else {
                                 0.0
                             };
-                            upsampling.push(part(weight, split));
+                            band.push(part(weight, split));
                         }
                     }
                 }
             }
         }
     }
-    let mut lowpass = Vec::with_capacity(512);
+    band
+}
+
+fn lowpass(taps: &[f32]) -> Vec<bf16> {
+    let mut band = Vec::with_capacity(512);
     for lane in 0..8 {
         for split in 0..2 {
             for term in 0..2 {
                 for reach in 0..16 {
                     let tap = (16 * term + reach) as isize - 2 * lane as isize;
                     let weight = if (0..12).contains(&tap) {
-                        down[tap as usize]
+                        taps[tap as usize]
                     } else {
                         0.0
                     };
-                    lowpass.push(part(weight, split));
+                    band.push(part(weight, split));
                 }
             }
         }
     }
-    let upsampling = upsampling.repeat(X::SIZE);
-    let lowpass = lowpass.repeat(X::SIZE);
-    Ok((
-        Arc::new(move || Ok(upsampling.clone())),
-        Arc::new(move || Ok(lowpass.clone())),
-    ))
+    band
 }
 
 impl<C: AxisName, X: M + 'static, U, D, I, F> Load for AntiAliased<C, X, U, D, I, F>

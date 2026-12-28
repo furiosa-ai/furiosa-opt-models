@@ -74,31 +74,3 @@ where
         self.add.forward(device, (&hidden, &condition))
     }
 }
-
-/// Adds history-dependent n-gram features to the current token embeddings.
-#[derive(DeviceSend)]
-pub struct NgramEmbedding<Embedding, Ngram, Add> {
-    pub embedding: Embedding,
-    pub ngram: Ngram,
-    pub add: Add,
-}
-
-impl<'s, 'x, T, X, Y, O, NgramState, Embedding, Ngram, Add, Env>
-    Module<(&'x T, Env, &'s mut NgramState)> for NgramEmbedding<Embedding, Ngram, Add>
-where
-    Embedding: Module<&'x T, Output = X>,
-    Ngram: Module<(&'x T, Env, &'s mut NgramState), Output = Y>,
-    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (tokens, env, ngram): (&'x T, Env, &'s mut NgramState),
-    ) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, tokens);
-        let ngram = self.ngram.forward(&mut *device, (tokens, env, ngram));
-        self.add.forward(device, (&hidden, &ngram))
-    }
-}

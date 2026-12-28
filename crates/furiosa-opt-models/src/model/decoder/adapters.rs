@@ -11,7 +11,7 @@
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, Load, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, Loader, Transfer};
 use crate::tensor::{Dtype, Lazy, Staged, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -191,12 +191,18 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
             .into_iter()
             .flat_map(|value| (times * value).to_le_bytes())
             .collect();
-        *stored = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
+        *stored = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32)?;
     }
     Ok(Checkpoint {
         tensors,
         ..Default::default()
     })
+}
+
+/// Stage 1 of an adapter's layers; every key PEFT saves outside them is refused.
+fn parse<T: Load>(source: &Checkpoint) -> Result<T, Error> {
+    const LAYERS: &str = "base_model.model.model.layers";
+    Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, T::load))
 }
 
 fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
@@ -205,7 +211,7 @@ where
     T::In<Lazy>: Load,
 {
     let source = scaled(checkpoint)?;
-    let staged = checkpoint::load::<T::In<Lazy>>(source.view())?;
+    let staged = parse::<T::In<Lazy>>(&source)?;
     checkpoint::to_hbm::<T>(&staged, device)
 }
 
@@ -253,7 +259,7 @@ where
             unreachable!("storage memory holds a checkpoint");
         };
         let source = scaled(checkpoint)?;
-        let staged = checkpoint::load::<T::In<Lazy>>(source.view())?;
+        let staged = parse::<T::In<Lazy>>(&source)?;
         let tree = checkpoint::to_host::<T>(&staged)?;
         Ok(Arc::new(Self(AdapterState::Host(tree))))
     }

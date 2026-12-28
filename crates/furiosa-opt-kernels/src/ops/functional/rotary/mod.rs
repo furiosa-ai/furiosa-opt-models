@@ -17,8 +17,6 @@ use crate::tensor::live::Live;
 use crate::tensor::map::{ConstMap, ConstMapping};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::tensor::parallel::Chip;
-use core::borrow::Borrow;
-use core::f32::consts::TAU;
 use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -79,12 +77,10 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::Chip;
-    use crate::Module;
-    use crate::ops::functional::attention::tests::{Head, KvHeads};
+
+    use crate::ops::functional::attention::tests::Head;
     use crate::tensor::axis::Single;
     use crate::tests::DEVICE;
-    use std::f32::consts::FRAC_PI_2;
-    use std::iter;
 
     mod live_heads {
         //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
@@ -1517,8 +1513,7 @@ impl<R: AxisName> PairFrequencies<R> {
 pub mod group {
     use super::SplitHalf;
     use crate::Module;
-    use crate::module::Either;
-    use crate::ops::functional::linear::query::group::Group;
+    use crate::ops::functional::linear::query::group::{Group, PairOrTile};
     use crate::ops::functional::linear::query::{self, Cluster, SpreadCopies, Tile};
     use crate::ops::primitives::fold::dot::products::{Plain, Products, Stay, Turned};
     use crate::ops::primitives::method::{Main, Sub};
@@ -1786,14 +1781,17 @@ pub mod group {
     >
         Module<(
             (
-                Either<query::Queries<P, QueryHeads, Head>, query::Queries<G, QueryHeads, Head>>,
-                Either<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
+                PairOrTile<
+                    query::Queries<P, QueryHeads, Head>,
+                    query::Queries<G, QueryHeads, Head>,
+                >,
+                PairOrTile<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
             ),
             &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
         )> for super::Rotary<Head>
     {
         type Output = (
-            Either<
+            PairOrTile<
                 Rotated<
                     Cluster<QueryHeads>,
                     query::QuerySlices<P, QueryHeads>,
@@ -1807,7 +1805,7 @@ pub mod group {
                     Half,
                 >,
             >,
-            Either<
+            PairOrTile<
                 Rotated<
                     Cluster<KvHeads>,
                     query::PairSlices<P, KvHeads>,
@@ -1829,11 +1827,11 @@ pub mod group {
             device: &mut Device,
             ((queries, keys), &(rotation, rows)): (
                 (
-                    Either<
+                    PairOrTile<
                         query::Queries<P, QueryHeads, Head>,
                         query::Queries<G, QueryHeads, Head>,
                     >,
-                    Either<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
+                    PairOrTile<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
                 ),
                 &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
             ),
@@ -1847,7 +1845,7 @@ pub mod group {
                     .forward(device, (rotation, rows.start() / (G::SIZE * Tile::SIZE)))
             };
             match (queries, keys) {
-                (Either::Left(queries), Either::Left(keys)) => {
+                (PairOrTile::Pair(queries), PairOrTile::Pair(keys)) => {
                     let coefficients = paired(&mut *device);
                     let (q, k) = (
                         Stage.forward(&mut *device, &coefficients),
@@ -1855,11 +1853,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Left(queries),
-                        Either::Left(self.forward(device, (&keys, &k))),
+                        PairOrTile::Pair(queries),
+                        PairOrTile::Pair(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Right(queries), Either::Right(keys)) => {
+                (PairOrTile::Tile(queries), PairOrTile::Tile(keys)) => {
                     let coefficients = grouped(&mut *device);
                     let (q, k) = (
                         Stage.forward(&mut *device, &coefficients),
@@ -1867,11 +1865,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Right(queries),
-                        Either::Right(self.forward(device, (&keys, &k))),
+                        PairOrTile::Tile(queries),
+                        PairOrTile::Tile(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Left(queries), Either::Right(keys)) => {
+                (PairOrTile::Pair(queries), PairOrTile::Tile(keys)) => {
                     let (q, k) = (paired(&mut *device), grouped(&mut *device));
                     let (q, k) = (
                         Stage.forward(&mut *device, &q),
@@ -1879,11 +1877,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Left(queries),
-                        Either::Right(self.forward(device, (&keys, &k))),
+                        PairOrTile::Pair(queries),
+                        PairOrTile::Tile(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Right(queries), Either::Left(keys)) => {
+                (PairOrTile::Tile(queries), PairOrTile::Pair(keys)) => {
                     let (q, k) = (grouped(&mut *device), paired(&mut *device));
                     let (q, k) = (
                         Stage.forward(&mut *device, &q),
@@ -1891,8 +1889,8 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Right(queries),
-                        Either::Left(self.forward(device, (&keys, &k))),
+                        PairOrTile::Tile(queries),
+                        PairOrTile::Pair(self.forward(device, (&keys, &k))),
                     )
                 }
             }

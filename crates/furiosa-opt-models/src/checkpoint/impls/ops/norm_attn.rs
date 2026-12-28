@@ -17,7 +17,6 @@ use furiosa_opt_kernels::ops::functional::normalization::{
 };
 use furiosa_opt_kernels::ops::functional::rotary::{Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
-use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -25,7 +24,7 @@ use rayon::prelude::*;
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::{Dtype, dtype};
+use crate::tensor::Dtype;
 
 parameters! {
     [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
@@ -417,7 +416,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            l.field("0", "weight", |l| {
+            l.field("0", "qkv_proj.weight", |l| {
                 load_host(l, joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>)
             })
             .map(Self::new)

@@ -4,7 +4,7 @@
 
 mod common;
 
-use furiosa_opt_models::{Dtype, Error, Tensor};
+use furiosa_opt_models::{Dtype, Error, Tensor, host};
 
 use common::{Published, size};
 
@@ -47,7 +47,7 @@ fn missing_tensor_is_missing() {
 fn extra_tensor_is_unexpected() {
     let mut checkpoint = OLMOE_1B_7B.declared();
     let name = "model.layers.3.mlp.experts.5.extra.weight";
-    let extra = Tensor::from_bytes(vec![0; 4], vec![1], Dtype::F32).unwrap();
+    let extra = Tensor::<host::Storage>::from_bytes(vec![0; 4], vec![1], Dtype::F32).unwrap();
     checkpoint.tensors.insert(name.into(), extra);
     match size("OlmoeForCausalLM", &checkpoint) {
         Err(Error::Unexpected(names)) => assert_eq!(names, [name]),

@@ -1,5 +1,5 @@
 //! Llama 3 and Mistral with BF16 weights over the shared BF16 schedule, a module a size: the
-//! catalog's tree and storage, and how a size's projections divide over a cluster's 256 slices.
+//! weight tree and storage, and how a size's projections divide over a cluster's 256 slices.
 //!
 //! - `HiddenHalf` and `InterHalf` are a cluster's outputs of the hidden and of the feed-forward's
 //!   width; a group of slices puts out one `Part` of them, a weight tile holds one `Tile` of that.
@@ -15,18 +15,13 @@ use furiosa_opt_std::prelude::*;
 use super::EPSILON;
 use crate::Module;
 use crate::models::decoder::{
-    self,
-    catalog::{Geometry, Head},
+    self, Geometry,
     dense::{HeadGainDm, affine},
     form::Affine,
     qwen3,
 };
 use crate::ops::functional::activation::swiglu::Down as SwiGluDown;
-use crate::ops::functional::normalization::RmsNorm;
-use crate::tensor::{
-    memory::{Hbm, Layered},
-    parallel::Chip,
-};
+use crate::tensor::memory::{Hbm, Layered};
 
 /// Maps a Llama/Mistral size marker onto its BF16 tiling [`affine::Config`].
 trait LlamaConfig<const DEPTH: usize>:
@@ -43,7 +38,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
-    <super::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <super::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             super::Size<N>,
             Affine,
             bf16,
@@ -85,7 +80,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
-    <super::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <super::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             super::Size<N>,
             Affine,
             bf16,
@@ -132,7 +127,7 @@ impl<'i, 'a, 's, 'b, const N: &'static str, const DEPTH: usize>
 where
     super::Size<N>: LlamaConfig<DEPTH>,
     SwiGluDown<<super::Size<N> as Geometry>::Intermediate>: AxisName,
-    <super::Size<N> as Geometry>::Layers<()>: qwen3::catalog::Depth<
+    <super::Size<N> as Geometry>::Layers<()>: qwen3::depth::Depth<
             super::Size<N>,
             Affine,
             bf16,
@@ -170,7 +165,7 @@ where
 pub mod llama3_8b {
     use super::{Affine, EPSILON, HeadGainDm, LlamaConfig, PhantomData, affine, decoder};
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
+    use crate::models::decoder::{Geometry, Head};
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -257,8 +252,7 @@ pub mod llama3_8b {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,
@@ -299,7 +293,7 @@ pub mod llama3_8b {
 pub mod mistral_7b {
     use super::{Affine, EPSILON, HeadGainDm, LlamaConfig, PhantomData, affine, decoder};
     use crate::Module;
-    use crate::models::decoder::catalog::{Geometry, Head};
+    use crate::models::decoder::{Geometry, Head};
     use crate::ops::functional::normalization::RmsNorm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -386,8 +380,7 @@ pub mod mistral_7b {
         pub mod serve {
             use super::super::{DEPTH, EPSILON, Size, Spec};
             use crate::models::decoder::{
-                self, Decode,
-                catalog::{Head, KvHeads},
+                self, Decode, Head, KvHeads,
                 dense::affine,
                 form::Affine,
                 qwen3,

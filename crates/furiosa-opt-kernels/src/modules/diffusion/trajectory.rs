@@ -2,7 +2,6 @@
 //! cascades of trajectories.
 
 use crate::Module;
-use crate::modules::generic::Either;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 values of a sample, a prediction or a schedule coefficient.
@@ -132,111 +131,6 @@ where
                 .forward(&mut *device, ((latent, (condition, branch)), env, slot))
         });
         self.combine.forward(device, (predictions, guidance))
-    }
-}
-
-/// Applies the high- or low-noise expert that the input's regime selects.
-#[derive(DeviceSend)]
-pub struct Experts<High, Low> {
-    pub high: High,
-    pub low: Low,
-}
-
-/// The state holds the high expert's slot and the low expert's; the selected one is used.
-impl<'s, 'c, X, C, H, L, O, HighState, LowState, High, Low, Env: Copy>
-    Module<(
-        (&X, (&'c C, Either<H, L>)),
-        Env,
-        &'s mut (HighState, LowState),
-    )> for Experts<High, Low>
-where
-    High: for<'x> Module<((&'x X, (&'c C, H)), Env, &'s mut HighState), Output = O>,
-    Low: for<'x> Module<((&'x X, (&'c C, L)), Env, &'s mut LowState), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((latent, (condition, regime)), env, (high, low)): (
-            (&X, (&'c C, Either<H, L>)),
-            Env,
-            &'s mut (HighState, LowState),
-        ),
-    ) -> Self::Output {
-        match regime {
-            Either::Left(operands) => self
-                .high
-                .forward(device, ((latent, (condition, operands)), env, high)),
-            Either::Right(operands) => self
-                .low
-                .forward(device, ((latent, (condition, operands)), env, low)),
-        }
-    }
-}
-
-/// Runs two conditioned trajectories separated by resampling, sharing the encoded condition.
-#[derive(DeviceSend)]
-pub struct Cascade<First, Resample, Second> {
-    pub first: First,
-    pub resample: Resample,
-    pub second: Second,
-}
-
-/// The state holds the first trajectory's slot, the resampling's and the second trajectory's.
-impl<
-    's,
-    'c,
-    X,
-    Y,
-    Z,
-    O,
-    C,
-    J,
-    U,
-    K,
-    FirstState,
-    ResampleState,
-    SecondState,
-    First,
-    Resample,
-    Second,
-    Env: Copy,
->
-    Module<(
-        (X, (&'c C, (J, U, K))),
-        Env,
-        &'s mut (FirstState, ResampleState, SecondState),
-    )> for Cascade<First, Resample, Second>
-where
-    First: Module<((X, (&'c C, J)), Env, &'s mut FirstState), Output = Y>,
-    Resample: for<'x> Module<((&'x Y, U), Env, &'s mut ResampleState), Output = Z>,
-    Second: Module<((Z, (&'c C, K)), Env, &'s mut SecondState), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (
-            (latent, (condition, (first, resample, second))),
-            env,
-            (first_state, resample_state, second_state),
-        ): (
-            (X, (&'c C, (J, U, K))),
-            Env,
-            &'s mut (FirstState, ResampleState, SecondState),
-        ),
-    ) -> Self::Output {
-        let latent = self.first.forward(
-            &mut *device,
-            ((latent, (condition, first)), env, first_state),
-        );
-        let latent = self
-            .resample
-            .forward(&mut *device, ((&latent, resample), env, resample_state));
-        self.second
-            .forward(device, ((latent, (condition, second)), env, second_state))
     }
 }
 

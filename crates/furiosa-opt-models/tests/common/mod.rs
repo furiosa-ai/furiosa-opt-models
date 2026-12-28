@@ -58,6 +58,11 @@ impl Published {
         }
     }
 
+    /// The folder's config, as a checkpoint reads it.
+    pub fn config(&self) -> Value {
+        self.checkpoint().configs.remove("config.json").unwrap()
+    }
+
     /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
     /// every tensor of the files its index names, else of its `model.safetensors`, read from the
     /// headers. A choice of model reads no value, so the zeros' pages stay untouched.
@@ -101,7 +106,8 @@ impl Published {
                     other => panic!("{name} is stored as {other:?}"),
                 };
                 let bytes = vec![0; dtype.size() * info.shape.iter().product::<usize>()];
-                let zeros = Tensor::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
+                let zeros =
+                    Tensor::<host::Storage>::from_bytes(bytes, info.shape.clone(), dtype).unwrap();
                 checkpoint.tensors.insert(name, zeros);
             }
         }

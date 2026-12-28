@@ -1,17 +1,17 @@
-//! An FP8 (`W8A8`) decoder of separate projections under channel scales: its catalog tree, the
+//! An FP8 (`W8A8`) decoder of separate projections under channel scales: its weight tree, the
 //! layer [`layer`] and the launch that runs it.
 
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::models::decoder::catalog::{Geometry, Head, KvHeads, Qwen2Layer};
+use crate::Module;
 use crate::models::decoder::qwen3::{self, LmHead};
 use crate::models::decoder::serve::{Norm, SCALE};
 use crate::models::decoder::{self, Decode};
+use crate::models::decoder::{Geometry, Head, KvHeads, Qwen2Layer};
 use crate::modules::attention::Projection;
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::generic::Named;
 use crate::modules::language;
 use crate::ops::functional::activation::Silu;
 use crate::ops::functional::activation::elementwise::add::Add;
@@ -26,12 +26,10 @@ use crate::ops::primitives::Contramap;
 use crate::ops::primitives::fold::dot::ActTrfElem;
 use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
 use crate::tensor::Weight;
-use crate::tensor::map::ConstMapping;
 use crate::tensor::memory::{Hbm, Layered, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::scaled::{Fp8Channel, Scaled};
 use crate::tensor::scalar::F32;
-use crate::{Module, Optimized};
 
 pub mod layer;
 
@@ -109,11 +107,7 @@ pub type DownWeight<C, X = Hbm> = Scaled<
 >;
 
 /// The query, key and value projections of a layer.
-pub type Projections<X = Hbm> = Projection<
-    Named<"q_proj", QWeight<X>>,
-    Named<"k_proj", KvWeight<X>>,
-    Named<"v_proj", KvWeight<X>>,
->;
+pub type Projections<X = Hbm> = Projection<QWeight<X>, KvWeight<X>, KvWeight<X>>;
 
 pub type Ffn<C, X = Hbm> = Glu<MlpWeight<C, X>, Silu, MlpWeight<C, X>, Multiply, DownWeight<C, X>>;
 
@@ -123,7 +117,7 @@ pub type Layer<C, const EPSILON: usize, X = Hbm> = Qwen2Layer<
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", OWeight<X>>,
+    OWeight<X>,
     Ffn<C, X>,
     Norm<Hidden, EPSILON, X>,
     Add,
@@ -131,18 +125,15 @@ pub type Layer<C, const EPSILON: usize, X = Hbm> = Qwen2Layer<
 
 pub type Stack<C, const L: usize, const EPSILON: usize> = Layer<C, EPSILON, Layered<L, Hbm>>;
 
-pub type Catalog<C, const DEPTH: usize, const EPSILON: usize, X = Hbm> = language::Decoder<
-    Named<
-        "embed_tokens",
-        Embedding<
-            Vocabulary<C>,
-            Hidden,
+pub type Tree<C, const DEPTH: usize, const EPSILON: usize, X = Hbm> = language::Decoder<
+    Embedding<
+        Vocabulary<C>,
+        Hidden,
+        Chip,
+        Weight<
+            m![{ Symbol<Vocabulary<C>> }, Hidden],
             Chip,
-            Weight<
-                m![{ Symbol<Vocabulary<C>> }, Hidden],
-                Chip,
-                <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<C>> }, Hidden]>,
-            >,
+            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<C>> }, Hidden]>,
         >,
     >,
     Layer<C, EPSILON, Layered<DEPTH, X>>,
@@ -151,7 +142,7 @@ pub type Catalog<C, const DEPTH: usize, const EPSILON: usize, X = Hbm> = languag
 >;
 
 pub type Body<C, const DEPTH: usize, const EPSILON: usize, X = Hbm> =
-    Catalog<C, DEPTH, EPSILON, X>::Body;
+    Tree<C, DEPTH, EPSILON, X>::Body;
 
 pub type Base<C, const DEPTH: usize, const EPSILON: usize> =
     decoder::Over<<C as Spec>::Size, Body<C, DEPTH, EPSILON, Hbm>, <C as Spec>::Form, Hbm>;
@@ -226,7 +217,9 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Spec, const DEPTH: usize, const EPSILON: us
             device,
             &model.model,
             (input, body),
-            layer::forward::<C, DEPTH, EPSILON>,
+            |device, stack, hidden, launch| {
+                layer::forward::<C, DEPTH, EPSILON>(device, stack, hidden, launch)
+            },
         );
     model.lm_head.read(device, &head, selected, tokens);
 }
@@ -253,6 +246,8 @@ pub fn run_layers<C: Spec, const DEPTH: usize, const EPSILON: usize>(
         blocks,
         slots,
         work,
-        layer::forward::<C, DEPTH, EPSILON>,
+        |device, stack, hidden, launch| {
+            layer::forward::<C, DEPTH, EPSILON>(device, stack, hidden, launch)
+        },
     )
 }

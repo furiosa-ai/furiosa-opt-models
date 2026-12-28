@@ -115,35 +115,15 @@ pub trait ChipPermutation: sealed::Sealed + Copy + Default + 'static {
     const ORDER: &'static [usize];
 }
 
-/// Four-chip cross-pair swap `[2, 3, 0, 1]`.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
-pub struct Cross4;
-
 /// Two-chip peer swap `[1, 0]`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
 pub struct Swap2;
 
-/// Four-chip adjacent-pair swap `[1, 0, 3, 2]`.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
-pub struct Swap4;
-
-impl sealed::Sealed for Cross4 {}
 impl sealed::Sealed for Swap2 {}
-impl sealed::Sealed for Swap4 {}
-
-impl ChipPermutation for Cross4 {
-    const CHIPS: usize = 4;
-    const ORDER: &'static [usize] = &[2, 3, 0, 1];
-}
 
 impl ChipPermutation for Swap2 {
     const CHIPS: usize = 2;
     const ORDER: &'static [usize] = &[1, 0];
-}
-
-impl ChipPermutation for Swap4 {
-    const CHIPS: usize = 4;
-    const ORDER: &'static [usize] = &[1, 0, 3, 2];
 }
 
 /// Pure inter-chip permutation (`Tdma` DM->DM, `Pdma` HBM->HBM).

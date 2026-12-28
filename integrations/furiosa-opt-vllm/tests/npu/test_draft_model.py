@@ -107,8 +107,8 @@ def test_proposes_greedy_drafts(
     take more than one call's rows."""
     spec = target.model.spec
     assert spec.architecture == "Qwen3ForCausalLM"
-    (cache,) = spec.limits.cache
-    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    (cache,) = spec.cache
+    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
@@ -188,8 +188,8 @@ def test_stops_at_request_block_table_end(
     """Drafts stop when the request has no cache slots beyond its block table."""
     spec = target.model.spec
     assert spec.architecture == "Qwen3ForCausalLM"
-    (cache,) = spec.limits.cache
-    assert isinstance(cache, engine.decoder.CacheSpec.Paged)
+    (cache,) = spec.cache
+    assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
     capacity = 2 * block
     runner = Runner(config)
@@ -233,7 +233,7 @@ def test_stops_at_request_block_table_end(
 
 def test_refuses_shorter_window(config: VllmConfig, draft: Draft, target: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    shorter = replace(draft, max_model_len=target.model.spec.limits.window + 1)
+    shorter = replace(draft, max_model_len=target.model.spec.window + 1)
     refused = refusal(lambda: Drafter.load(shorter, target, config.model_config))
     assert refused == "speculative_config.model"
 

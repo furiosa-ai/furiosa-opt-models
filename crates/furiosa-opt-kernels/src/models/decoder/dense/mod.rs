@@ -8,10 +8,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::models::decoder::{
-    self, Decode,
-    catalog::{Geometry, Head, KvHeads},
-};
+use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads};
 use crate::ops::{
     functional::linear::dot::Contract,
     functional::normalization::RmsNorm,
@@ -26,7 +23,6 @@ pub mod restored;
 
 pub type Hidden<D> = <<D as Spec>::Size as Geometry>::Hidden;
 pub type Intermediate<D> = <<D as Spec>::Size as Geometry>::Intermediate;
-pub type Vocabulary<D> = <<D as Spec>::Size as Geometry>::Vocabulary;
 pub type Groups<D> = <<D as Spec>::Size as Geometry>::Groups;
 pub type QWidth<D> = <<D as Spec>::Size as Geometry>::Queries;
 pub type Capacity<D> = decoder::Capacity<<D as Spec>::Size>;

@@ -15,9 +15,9 @@ use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
-use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
+use furiosa_opt_std::prelude::{AxisName, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, Loader, lay_out};
+use super::{Children, Loader, Reader, lay_out};
 use crate::Error;
 use crate::tensor::Source;
 
@@ -28,33 +28,67 @@ mod modules;
 mod ops;
 pub(crate) mod quant;
 
-/// Lazy host-tensor builder producing scalar `D` in host layout `E`.
-pub(super) type HostReader<D, E> = Arc<dyn Fn() -> Result<HostTensor<D, E>, Error> + Send + Sync>;
+/// Reads a leaf's scalars `D` as a host tensor in layout `E`.
+pub(super) type HostReader<D, E> = Reader<HostTensor<D, E>>;
 
-/// Wraps an already-computed vector into a reusable [`HostReader`].
+/// Reads a leaf's scalars whose order is already the target tensor's.
+pub(super) type RawReader<D> = Reader<Vec<D>>;
+
+/// A reader of `values`, a constant of the leaf's type or config rather than checkpoint weights.
 pub(super) fn ready_vec<D: MaterializableScalar + Copy + Send + Sync + 'static, E: M + 'static>(
     values: Vec<D>,
 ) -> HostReader<D, E> {
     Arc::new(move || Ok(HostTensor::from_vec(values.clone())))
 }
 
-/// Wraps raw little-endian bytes into a reusable [`HostReader`].
-pub(super) fn ready_bytes<D: MaterializableScalar, E: M + 'static>(
-    name: String,
-    bytes: Vec<u8>,
+/// The values of `read` as a host tensor in layout `E`.
+pub(super) fn host_vec<D: MaterializableScalar + 'static, E: M + 'static>(
+    read: RawReader<D>,
 ) -> HostReader<D, E> {
-    Arc::new(move || {
-        HostTensor::try_from(HostBuffer::from_vec(bytes.clone())).map_err(|error| {
-            Error::InvalidData {
-                name: name.clone(),
-                reason: error.to_string(),
-            }
-        })
-    })
+    Arc::new(move || Ok(HostTensor::from_vec(read()?)))
 }
 
-/// Lazy flat element-vector builder for leaves whose target memory order matches the vector.
-pub(super) type RawReader<D> = Arc<dyn Fn() -> Result<Vec<D>, Error> + Send + Sync>;
+/// The values of `read` once for each chip of `C`, as a host tensor in layout `E`.
+pub(super) fn replicated<C: M + 'static, D, E: M + 'static>(read: RawReader<D>) -> HostReader<D, E>
+where
+    D: MaterializableScalar + Copy + 'static,
+{
+    Arc::new(move || Ok(HostTensor::from_vec(read()?.repeat(C::SIZE))))
+}
+
+/// What `read` reads, changed by `change`.
+pub(super) fn mapped<T: 'static, U: 'static>(
+    read: Reader<T>,
+    change: impl Fn(T) -> U + Send + Sync + 'static,
+) -> Reader<U> {
+    Arc::new(move || read().map(&change))
+}
+
+/// A weight-normalized convolution's coefficients of `shape`: each row of `weight_v` scaled to the
+/// norm `weight_g` holds for it.
+pub(super) fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f64>, Error> {
+    let rows = shape[0];
+    let mut children = Children::default();
+    let magnitude =
+        children.ask(loader.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
+    let direction = children.ask(loader.field("weight_v", "weight_v", |l| l.floats(shape)))?;
+    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
+    Ok(Arc::new(move || {
+        let direction = direction()?;
+        let normed = direction
+            .chunks_exact(direction.len() / rows)
+            .zip(magnitude()?)
+            .flat_map(|(row, g)| {
+                let norm = row
+                    .iter()
+                    .map(|&v| f64::from(v).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
+            });
+        Ok(normed.collect())
+    }))
+}
 
 /// Adapts single-layer checkpoint parsers across `Lazy`, `Delta`, `Layered<N, Lazy>`,
 /// `Layered<N, Delta>`, and layout-converting wrappers.

@@ -33,7 +33,7 @@ macro_rules! root {
             }
 
             /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run
-            /// with; a model whose limits hold no adapter refuses it as unsupported.
+            /// with; a model whose spec holds no adapter refuses it as unsupported.
             pub fn adapter(
                 &self,
                 checkpoint: &Checkpoint,
@@ -116,7 +116,7 @@ macro_rules! root {
             }
 
             #[doc = concat!(
-                "Run a flat [`Batch`] on `caches`, one for each spec of the limits' `cache` in \
+                "Run a flat [`Batch`] on `caches`, one for each cache of the root's `spec` in \
                  order, returning ",
                 $rows,
                 " of the kept rows once the device accepted the call."
@@ -254,7 +254,8 @@ mod tests {
             };
             if let Some(shape) = score_shape {
                 let bytes = vec![0; shape.iter().product::<usize>() * 2];
-                let score = Tensor::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
+                let score = Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::Bf16)
+                    .unwrap();
                 checkpoint.tensors.insert("score.weight".into(), score);
             }
             Classifier::<host::Storage>::new(&checkpoint, Options::new())

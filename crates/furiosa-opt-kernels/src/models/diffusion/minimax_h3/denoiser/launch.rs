@@ -198,7 +198,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
         let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
         plan.extract_into::<2, V, _, _>(device, hidden, &mut video);
         plan.extract_into::<1, A, _, _>(device, hidden, &mut audio);
-        let heads = &self.model.0;
+        let heads = &self.model;
         let video = heads.video.forward(device, (&video, time));
         let audio = heads.audio.forward(device, (&audio, time));
         (video, audio)

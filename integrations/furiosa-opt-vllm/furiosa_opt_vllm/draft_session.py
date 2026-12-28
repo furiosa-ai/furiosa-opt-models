@@ -66,7 +66,7 @@ class DraftSession:
 
     def __init__(
         self,
-        specs: Sequence[engine.decoder.CacheSpec],
+        specs: Sequence[engine.decoder.cache.Spec],
         device: engine.Device,
         blocks: int,
         vocabulary: int,
@@ -95,9 +95,9 @@ class DraftSession:
     ) -> list[list[int]]:
         """Each request's drafts by `model` in input order, bounded by its blocks and the model's
         window."""
-        if model.spec.limits.cache != self._specs:
+        if model.spec.cache != self._specs:
             raise ValueError("the draft model's caches differ from the session's")
-        plans = self._plan(requests, model.spec.limits.window)
+        plans = self._plan(requests, model.spec.window)
         # A failed call may leave partial writes, so a retry rebuilds the prefix.
         for plan in plans.values():
             self.retire(plan.request.sequence)
@@ -130,7 +130,7 @@ class DraftSession:
         return plans
 
     def _calls(
-        self, plans: Mapping[int, _Plan], runs: Sequence[_Run], limits: engine.decoder.Limits
+        self, plans: Mapping[int, _Plan], runs: Sequence[_Run], limits: engine.decoder.Spec
     ) -> Iterator[tuple[_Run, ...]]:
         """`runs` split into the calls that `limits` allows, in order: within its rows and prompt
         slots, and each cache slot written once a call, as requests sharing a prefix block would
@@ -179,7 +179,7 @@ class DraftSession:
             )
             for index, plan in plans.items()
         ]
-        for call in self._calls(plans, runs, model.spec.limits):
+        for call in self._calls(plans, runs, model.spec):
             ids: list[int] = []
             sequences: list[engine.decoder.Sequence] = []
             kept: list[int] = []
@@ -213,7 +213,7 @@ class DraftSession:
                 for index, plan in plans.items()
                 if plan.count > step
             ]
-            for call in self._calls(plans, runs, model.spec.limits):
+            for call in self._calls(plans, runs, model.spec):
                 tokens = gather([drafted[run.index][-1] for run in call], self._device)
                 sequences = [
                     _sequence(plans[run.index], run, engine.decoder.Keep.LAST) for run in call
@@ -225,13 +225,13 @@ class DraftSession:
 
 
 def _sequence(plan: _Plan, run: _Run, keep: engine.decoder.Keep | range) -> engine.decoder.Sequence:
-    tables = [engine.decoder.Table.paged(table) for table in plan.request.blocks]
+    tables = [engine.decoder.cache.Table.paged(table) for table in plan.request.blocks]
     return engine.decoder.Sequence(run.length, run.start, tables, keep=keep)
 
 
-def _block_sizes(specs: Sequence[engine.decoder.CacheSpec], role: str) -> list[int]:
+def _block_sizes(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[int]:
     """The block size of each paged cache, refusing any other kind of cache."""
-    sizes = [spec.block_size for spec in specs if isinstance(spec, engine.decoder.CacheSpec.Paged)]
+    sizes = [spec.block_size for spec in specs if isinstance(spec, engine.decoder.cache.Spec.Paged)]
     if not sizes or len(sizes) != len(specs):
         raise ValueError(f"{role} decoder requires paged attention caches")
     return sizes
@@ -242,13 +242,13 @@ def validate_draft_decoder(
 ) -> None:
     """Require paged caches of the same block sizes, whose block tables both can read, and a draft
     window of `context` positions."""
-    wanted = _block_sizes(target.spec.limits.cache, "target")
-    blocks = _block_sizes(draft.spec.limits.cache, "draft")
+    wanted = _block_sizes(target.spec.cache, "target")
+    blocks = _block_sizes(draft.spec.cache, "draft")
     if blocks != wanted:
         raise ValueError(
             f"target and draft cache block sizes differ (target {wanted}, draft {blocks})"
         )
-    window = draft.spec.limits.window
+    window = draft.spec.window
     if window < context:
         raise ValueError(
             f"draft context window {window} is shorter than required context {context}"

@@ -14,7 +14,6 @@ use super::embeddings::Chips;
 use crate::Module;
 use crate::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
-use crate::modules::generic::Named;
 use crate::ops::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
 use crate::ops::functional::convolution::input::Lift;
 use crate::ops::functional::convolution::output::{Lag, Lane, Term, Waveform};
@@ -36,8 +35,7 @@ pub mod input;
 /// `X` selects the storage of every retained coefficient, bias, filter and SnakeBeta parameter;
 /// `&X` borrows those same leaves. The default mapping replicates the decoder over the
 /// deployment's four chips.
-pub type Decoder<C = Chips, X = Hbm> =
-    BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
+pub type Decoder<C = Chips, X = Hbm> = BigVGAN<Lift, input::Input<C, X>, Stages<C, X>, Head<C, X>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
 #[derive(Debug, DeviceSend)]
@@ -77,52 +75,50 @@ where
 
 /// The seven stages at widths 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8.
 ///
-/// Each stage reads sibling checkpoint paths: `ups.I.0` and `resblocks.(3*I+K)`.
-/// Naming each child directly keeps ordinary tree loading, borrowing and in-place updates;
-/// stage containers add no checkpoint segment. Only the final average repeats
-/// its edge samples, preparing the post activation; earlier averages zero their padding rows.
+/// Only the final average repeats its edge samples, preparing the post activation; earlier averages
+/// zero their padding rows.
 pub type Stages<C = Chips, X = Hbm> = StageChain<
     Stage<
-        Named<"ups.0.0", Upsample<C1024, C512, 5, C, X>>,
-        Named<"resblocks.0", Block<C512, K3, C, X>>,
-        Named<"resblocks.1", Block<C512, K7, C, X>>,
-        Named<"resblocks.2", Block<C512, K11, C, X>>,
+        Upsample<C1024, C512, 5, C, X>,
+        Block<C512, K3, C, X>,
+        Block<C512, K7, C, X>,
+        Block<C512, K11, C, X>,
     >,
     Stage<
-        Named<"ups.1.0", Upsample<C512, C256, 5, C, X>>,
-        Named<"resblocks.3", Block<C256, K3, C, X>>,
-        Named<"resblocks.4", Block<C256, K7, C, X>>,
-        Named<"resblocks.5", Block<C256, K11, C, X>>,
+        Upsample<C512, C256, 5, C, X>,
+        Block<C256, K3, C, X>,
+        Block<C256, K7, C, X>,
+        Block<C256, K11, C, X>,
     >,
     Stage<
-        Named<"ups.2.0", Upsample<C256, C128, 2, C, X>>,
-        Named<"resblocks.6", Block<C128, K3, C, X>>,
-        Named<"resblocks.7", Block<C128, K7, C, X>>,
-        Named<"resblocks.8", Block<C128, K11, C, X>>,
+        Upsample<C256, C128, 2, C, X>,
+        Block<C128, K3, C, X>,
+        Block<C128, K7, C, X>,
+        Block<C128, K11, C, X>,
     >,
     Stage<
-        Named<"ups.3.0", Upsample<C128, C64, 2, C, X>>,
-        Named<"resblocks.9", Block<C64, K3, C, X>>,
-        Named<"resblocks.10", Block<C64, K7, C, X>>,
-        Named<"resblocks.11", Block<C64, K11, C, X>>,
+        Upsample<C128, C64, 2, C, X>,
+        Block<C64, K3, C, X>,
+        Block<C64, K7, C, X>,
+        Block<C64, K11, C, X>,
     >,
     Stage<
-        Named<"ups.4.0", Upsample<C64, C32, 2, C, X>>,
-        Named<"resblocks.12", Block<C32, K3, C, X>>,
-        Named<"resblocks.13", Block<C32, K7, C, X>>,
-        Named<"resblocks.14", Block<C32, K11, C, X>>,
+        Upsample<C64, C32, 2, C, X>,
+        Block<C32, K3, C, X>,
+        Block<C32, K7, C, X>,
+        Block<C32, K11, C, X>,
     >,
     Stage<
-        Named<"ups.5.0", Upsample<C32, C16, 2, C, X>>,
-        Named<"resblocks.15", Block<C16, K3, C, X>>,
-        Named<"resblocks.16", Block<C16, K7, C, X>>,
-        Named<"resblocks.17", Block<C16, K11, C, X>>,
+        Upsample<C32, C16, 2, C, X>,
+        Block<C16, K3, C, X>,
+        Block<C16, K7, C, X>,
+        Block<C16, K11, C, X>,
     >,
     Stage<
-        Named<"ups.6.0", Upsample<C16, C8, 2, C, X>>,
-        Named<"resblocks.18", Block<C8, K3, C, X>>,
-        Named<"resblocks.19", Block<C8, K7, C, X>>,
-        Named<"resblocks.20", Block<C8, K11, C, X>>,
+        Upsample<C16, C8, 2, C, X>,
+        Block<C8, K3, C, X>,
+        Block<C8, K7, C, X>,
+        Block<C8, K11, C, X>,
         Edge,
     >,
 >;
@@ -148,7 +144,6 @@ pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Hbm> =
     >;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
-/// The public block already binds `activations.0..5`, `convs1.0..2` and `convs2.0..2`.
 pub type Block<Channels, Tap, C = Chips, X = Hbm> = AmpBlock<
     Activation<Channels, C, X>,
     Dilated<Channels, Tap, 1, C, X>,
@@ -158,11 +153,10 @@ pub type Block<Channels, Tap, C = Chips, X = Hbm> = AmpBlock<
     Sum,
 >;
 
-/// An unnamed residual unit; checkpoint names for its two activations differ in `AmpBlock`.
+/// A residual unit of [`Block`].
 pub type Unit<Channels, Tap, const DILATION: usize, C = Chips, X = Hbm> = AmpUnit<
     Activation<Channels, C, X>,
     Dilated<Channels, Tap, DILATION, C, X>,
-    Activation<Channels, C, X>,
     Dilated<Channels, Tap, 1, C, X>,
     Sum,
 >;

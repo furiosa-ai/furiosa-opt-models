@@ -18,8 +18,8 @@ pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, View};
-use crate::model::decoder::Rows;
 use crate::registry::{self, ErasedEncoder, Implementation};
+use crate::tensor::Rows;
 use crate::{Dtype, HostMemory, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 use std::collections::BTreeMap;
@@ -435,9 +435,7 @@ mod tests {
     fn refuses_media_that_are_not_rows() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let hold = |shape: &[usize], dtype: Dtype| {
-            let bytes = shape.iter().product::<usize>() * dtype.size();
-            let buffer = HbmBuffer::alloc(&device, bytes).map_err(Error::device("encoder"))?;
-            Tensor::<device::Dram>::new(buffer, shape.to_vec(), dtype)
+            Tensor::<device::Dram>::empty(&device, shape.to_vec(), dtype)
         };
         let rows = hold(&[2, 4], Dtype::Bf16)?;
         let image = Image::new(rows.clone(), vec![[0, 0], [1, 0]])?;

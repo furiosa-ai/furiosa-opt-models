@@ -5,8 +5,6 @@
 //! - The slices of an input group sum their FP32 partials in the inter-slice reduction of the
 //!   same command, and each output rounds to BF16 once.
 
-use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
 
 use super::Rounded;

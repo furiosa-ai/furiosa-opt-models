@@ -78,10 +78,6 @@ impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
     fn extent(&self) -> usize {
         self.count.extent::<m![Spans, Span]>()
     }
-
-    pub(crate) fn as_value(&self) -> &scalar::Value<Chips> {
-        &self.count
-    }
 }
 
 /// A span step over `H`-wide heads: a span's keys against a cluster's query groups, each group's
@@ -259,7 +255,19 @@ trait Unit<Pairs: AxisName> {
         tokens: &Tokens<Spans, Pairs, Chips>,
         unit: usize,
         span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS>;
+    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        let mut in_dm = Key::new();
+        Self::to_dm::<_, _, _, KEYS, WIDTH>(device, tokens, (unit, span), &mut in_dm);
+        in_dm
+    }
+
+    /// [`Self::tokens`] of `(unit, span)`, written over `in_dm`.
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+        device: &mut Device,
+        tokens: &Tokens<Spans, Pairs, Chips>,
+        at: (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    );
 
     /// Unit `unit`'s attended rows into the tile from row `to` of `output`, given as
     /// `(output, to)`.
@@ -292,12 +300,12 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
             .to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
-        pair: usize,
-        span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        (pair, span): (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
         let keys = tokens
             .view()
@@ -314,10 +322,13 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
         let keys = unsafe {
             keys.reshape::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
         };
-        let in_dm: DmTensor<bf16, Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]> =
-            keys.to_dm(&mut device.tdma);
-        // SAFETY: every query group holds the same keys; only the broadcast axis is named.
-        unsafe { in_dm.reshape() }
+        // SAFETY: every query group holds the same keys; only the broadcast axis is unnamed.
+        let in_dm = unsafe {
+            in_dm
+                .view_mut()
+                .reshape::<Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]>()
+        };
+        keys.to_dm_view(&mut device.tdma, in_dm);
     }
 
     fn store<O: AxisName, Chips: M>(
@@ -364,12 +375,12 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         tile.to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn to_dm<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
         device: &mut Device,
         tokens: &Tokens<Spans, Pairs, Chips>,
-        unit: usize,
-        span: usize,
-    ) -> Key<Chips, Groups, Head, K, KEYS> {
+        (unit, span): (usize, usize),
+        in_dm: &mut Key<Chips, Groups, Head, K, KEYS>,
+    ) {
         const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
         let pairs = tokens
             .view()
@@ -392,15 +403,16 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         let keys = unsafe {
             keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
         };
-        let in_dm: DmTensor<
-            bf16,
-            Chips,
-            Cluster,
-            m![Rows / 1024, 2, K / { KEYS }],
-            m![K % { KEYS }, Head],
-        > = keys.to_dm(&mut device.tdma);
-        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is named.
-        unsafe { in_dm.reshape() }
+        // SAFETY: a pair's two query groups hold the same keys; only the broadcast axis is unnamed.
+        let in_dm = unsafe {
+            in_dm.view_mut().reshape::<
+                Chips,
+                Cluster,
+                m![Rows / 1024, 2, K / { KEYS }],
+                m![K % { KEYS }, Head],
+            >()
+        };
+        keys.to_dm_view(&mut device.tdma, in_dm);
     }
 
     fn store<O: AxisName, Chips: M>(

@@ -27,7 +27,7 @@ impl Module<(&mut Input, &mut [text::Storage; 8])> for Encoder<'_> {
             reason = "device unrolling requires index ranges"
         )]
         for index in 0..8 {
-            let cross = &self.text.body.body.layers.1[index].0.self_attn;
+            let cross = &self.text.body.body.cross[index].0.self_attn;
             let mut view = (&mut memory[index], &input.writes[index]);
             cross.cache.forward(&mut *device, (&hidden, &mut &mut view));
         }

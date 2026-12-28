@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::functional::activation::elementwise::add::Add;
 use crate::ops::functional::activation::elementwise::{Flat, Float};
-use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
+use crate::ops::primitives::method::{Direct, Main, Target, TensorUnit};
 use crate::ops::primitives::{Along, Dense, Fold, Interleave, Monoid, Packets, Slices, ZipWith};
 use crate::tensor::map::ConstMapping;
 

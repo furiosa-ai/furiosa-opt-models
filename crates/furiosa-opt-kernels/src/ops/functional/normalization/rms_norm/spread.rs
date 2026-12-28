@@ -157,10 +157,6 @@ type Reduced = m![256];
 type RowEights<Width, Rows> =
     Packets<m![Rows, Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>;
 
-/// Per-feature FP32 operands of the normalized rows' pass.
-pub(in super::super) type Features<Width, Chips> =
-    VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
-
 /// The packets a gain multiplies in: each row's features four at a time.
 type Normalized<Width, Rows, Chips> = VeTensorShape<
     Chips,

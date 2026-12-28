@@ -7,12 +7,15 @@ run, as a line of `allocations.jsonl` beside this file.
 from __future__ import annotations
 
 import json
+from itertools import cycle
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Final, final
 
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import torch
 
     from furiosa_opt_sglang.cache import Cache, Pages
@@ -21,56 +24,23 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
 SCRATCH: Final = 1 << 30
-# Each copy into host pages, beside the pages it writes.
-Copies: TypeAlias = list[tuple[range, engine.Submitted]]
 
 
 @final
-class View:
-    """A view of a layer's host buffer and the pages it covers."""
+class Recorder:
+    """A device whose copies to host pages record their transfers, in submission order."""
 
-    def __init__(self, host: engine.HostBuffer, pages: range) -> None:
-        self.host = host
-        self.pages = pages
+    def __init__(self, device: engine.Device) -> None:
+        self.device = device
+        self.transfers: list[engine.Submitted] = []
 
-
-@final
-class Buffer:
-    """A layer's host buffer of pages `stride` bytes long, whose views name the pages they cover."""
-
-    def __init__(self, buffer: engine.HostBuffer, stride: int) -> None:
-        self.buffer = buffer
-        self.stride = stride
-
-    def slice(self, offset: int, size: int) -> View:
-        pages = range(offset // self.stride, (offset + size) // self.stride)
-        return View(self.buffer.slice(offset, size), pages)
-
-
-@final
-class Window:
-    """A view of a layer's device buffer whose copies to host pages record their transfers."""
-
-    def __init__(self, window: engine.DramBuffer, copies: Copies) -> None:
-        self.window = window
-        self.copies = copies
-
-    def to_host(self, device: engine.Device, view: View) -> engine.Submitted:
-        transfer = self.window.to_host(device, view.host)
-        self.copies.append((view.pages, transfer))
+    def to_host(
+        self,
+        pairs: Sequence[tuple[engine.Tensor[engine.device.Dram], engine.Tensor[engine.host.Dram]]],
+    ) -> engine.Submitted:
+        transfer = self.device.to_host(pairs)
+        self.transfers.append(transfer)
         return transfer
-
-
-@final
-class Layer:
-    """A layer's device buffer whose views record their copies to host pages."""
-
-    def __init__(self, layer: engine.DramBuffer, copies: Copies) -> None:
-        self.layer = layer
-        self.copies = copies
-
-    def slice(self, offset: int, size: int) -> Window:
-        return Window(self.layer.slice(offset, size), self.copies)
 
 
 def register() -> None:
@@ -81,7 +51,7 @@ def register() -> None:
     written: dict[int, list[engine.Submitted]] = {}
     # The device of each token pool lent, which its host tier's scratch copies run on.
     devices: list[engine.Device] = []
-    scratch: list[tuple[engine.DramBuffer, engine.HostBuffer]] = []
+    scratch: list[tuple[engine.Tensor[engine.device.Dram], engine.Tensor[engine.host.Dram]]] = []
     host, tokens = offload.Host, paging.tokens
     init, alloc, backup = host.__init__, host.alloc, host.backup_from_device_all_layer
 
@@ -93,8 +63,8 @@ def register() -> None:
         self: offload.Host, cache: Cache, ratio: float, size: int, page_size: int
     ) -> None:
         init(self, cache, ratio, size, page_size)
-        device = engine.DramBuffer(devices[-1], SCRATCH)
-        scratch.append((device, engine.HostBuffer(SCRATCH * cache.pages.chips)))
+        source = engine.Tensor.empty([SCRATCH], "uint8", device=devices[-1])
+        scratch.append((source, engine.Tensor.empty([SCRATCH * cache.pages.chips], "uint8")))
 
     def watched(
         self: offload.Host,
@@ -104,22 +74,23 @@ def register() -> None:
         io_backend: str,
     ) -> None:
         # The device runs copies in submission order, so this backup's pages wait behind it.
-        source, target = scratch[0]
-        _ = source.to_host(self.accelerator, target)
-        copies: Copies = []
-        layers, buffers = self.layers, self.buffers
-        # The backup copies through these views as through the buffers they wrap.
-        self.layers = [Layer(layer, copies) for layer in layers]  # pyright: ignore[reportAttributeAccessIssue]
-        self.kv_buffer = [
-            Buffer(buffer, size * self.chips)
-            for buffer, size in zip(buffers, self.sizes, strict=True)
-        ]
+        device = self.accelerator
+        _ = device.to_host(scratch[:1])
+        recorder = Recorder(device)
+        self.accelerator = recorder  # pyright: ignore[reportAttributeAccessIssue]
         try:
             backup(self, device_pool, host_indices, device_indices, io_backend)
         finally:
-            self.layers, self.kv_buffer = layers, buffers
-        for pages, transfer in copies:
-            for page in pages:
+            self.accelerator = device
+        # The backup copies the same runs of pages for each layer in turn.
+        moved = offload.runs(
+            offload.pages(device_indices, self.page_size),
+            offload.pages(host_indices, self.page_size),
+            self.chips,
+        )
+        assert len(recorder.transfers) == len(moved) * len(self.layers)
+        for (_, first, length), transfer in zip(cycle(moved), recorder.transfers, strict=False):
+            for page in range(first, first + length):
                 written.setdefault(page, []).append(transfer)
 
     def allocate(self: offload.Host, need_size: int) -> torch.Tensor | None:

@@ -4,6 +4,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
+use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
@@ -11,6 +12,10 @@ use super::view::StoredEntry;
 use super::{Checkpoint, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView};
+
+/// What Stage 1 returns in place of a tensor's values once it checked the header: a read of them
+/// that Stage 2 runs, which owns a handle to the stored bytes and no copy.
+pub(crate) type Reader<T> = Arc<dyn Fn() -> Result<T, Error> + Send + Sync>;
 
 /// One host-only traversal of a checkpoint's [`View`]: where it is, what it read, which keys are
 /// tied, and whether absent leaves resolve to `None` (delta mode).
@@ -104,11 +109,6 @@ impl<'a> Loader<'a> {
         Self::join(&self.cursor.path)
     }
 
-    /// The tree path of the current position.
-    pub(crate) fn path(&self) -> String {
-        Self::join(&self.cursor.tree)
-    }
-
     /// The checkpoint name `name` beside the current name, under the same parent.
     pub(crate) fn sibling(&self, name: &str) -> String {
         match self.name().rsplit_once('.') {
@@ -125,12 +125,6 @@ impl<'a> Loader<'a> {
     /// Whether a rolled layer stack has registered an index slot above the current position.
     pub(crate) fn has_layer_slot(&self) -> bool {
         self.cursor.layer_slot.is_some()
-    }
-
-    /// Whether the checkpoint holds any tensor under the current checkpoint name.
-    pub(crate) fn has_under(&self) -> bool {
-        let prefix = self.name();
-        self.source.names().any(|name| Self::under(name, &prefix))
     }
 
     /// Runs `visit` one field down: `tree` and `checkpoint` segments, both restored after it.
@@ -321,7 +315,8 @@ impl<'a> Loader<'a> {
         self.read.push(name.into());
     }
 
-    /// The tensor at the current name and that name; recorded as read, `Missing` under it.
+    /// The tensor at the current name and that name; recorded as read, `Missing` under it. Only a
+    /// scalar's value is read this early: a weight's are left to a [`Reader`].
     pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), Error> {
         let source = self.source;
         let (name, entry) = self.find(|name| source.entry(name))?;
@@ -341,23 +336,54 @@ impl<'a> Loader<'a> {
         self.find(|name| source.header(name))
     }
 
-    /// The values of the float tensor of `shape` at the current name, as FP32.
-    pub(crate) fn floats(&mut self, shape: &[usize]) -> Result<Vec<f32>, Error> {
-        let (name, view) = self.tensor()?;
-        let invalid = |reason: String| Error::InvalidData {
-            name: name.clone(),
-            reason,
+    /// Checks the header at the current name with `admit` and leaves the values to `read`; both
+    /// refuse with the reason alone.
+    pub(crate) fn reader<T: 'static>(
+        &mut self,
+        admit: impl FnOnce(Dtype, &[usize]) -> Result<(), String>,
+        read: impl Fn(&TensorView<'_>) -> Result<T, String> + Send + Sync + 'static,
+    ) -> Result<Reader<T>, Error> {
+        let name = self.name();
+        self.reader_of(name, admit, read)
+    }
+
+    /// [`Self::reader`] of the tensor `name`, wherever this loader is.
+    pub(crate) fn reader_of<T: 'static>(
+        &mut self,
+        name: String,
+        admit: impl FnOnce(Dtype, &[usize]) -> Result<(), String>,
+        read: impl Fn(&TensorView<'_>) -> Result<T, String> + Send + Sync + 'static,
+    ) -> Result<Reader<T>, Error> {
+        self.read(&name);
+        let Some((dtype, shape)) = self.source.header(&name) else {
+            return Err(Error::Missing(vec![name]));
         };
-        if view.shape() != shape {
-            let stored = view.shape();
-            return Err(invalid(format!(
-                "shape {stored:?}, the leaf holds {shape:?}"
-            )));
+        if let Err(reason) = admit(dtype, shape) {
+            return Err(Error::InvalidData { name, reason });
         }
-        Checkpoint::floats(&view).ok_or_else(|| {
-            let stored = view.dtype();
-            invalid(format!("stored as {stored}, the leaf holds FP32 values"))
-        })
+        let stored = self.stored(&name);
+        Ok(Arc::new(move || {
+            read(&stored.view(&name)?).map_err(|reason| Error::InvalidData {
+                name: name.clone(),
+                reason,
+            })
+        }))
+    }
+
+    /// A reader of the float tensor of `shape` at the current name, as FP32.
+    pub(crate) fn floats(&mut self, shape: &[usize]) -> Result<Reader<Vec<f32>>, Error> {
+        self.reader(
+            |dtype, stored| {
+                if stored != shape {
+                    return Err(format!("shape {stored:?}, the leaf holds {shape:?}"));
+                }
+                match dtype.is_float() {
+                    true => Ok(()),
+                    false => Err(format!("stored as {dtype}, the leaf holds FP32 values")),
+                }
+            },
+            |view| Ok(Checkpoint::floats(view).expect("a float dtype was admitted")),
+        )
     }
 
     /// The config value at `key` in the current scope and its config name.
