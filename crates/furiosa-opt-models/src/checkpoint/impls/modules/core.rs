@@ -149,13 +149,10 @@ leaves! {
 
 parameters! {
     generic::Rolled => Self,
-    generic::Unrolled => Self,
 }
 
-parameters! {
-    [C; const ORDER: &'static [generic::Branch]] generic::Interleave<C, ORDER>;
-    In<X> = generic::Interleave<C::In<X>, ORDER>;
-    { layers: C = "" }
+leaves! {
+    language::HybridLayers<Attention, Recurrent> { attention: Attention, recurrent: Recurrent }
 }
 
 parameters! {

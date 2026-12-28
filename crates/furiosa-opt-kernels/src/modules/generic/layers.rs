@@ -1,11 +1,9 @@
-//! Layers applied in order: one fold over a collection of layers, rolled or unrolled.
+//! Layers applied in order, rolled or unrolled.
 //!
-//! - A collection holds a fixed number of layers and applies the one at an index: `[L; N]` gives
-//!   each layer its own parameters, `Repeat` one body to every layer.
 //! - Stateful layers receive one state slot per layer (`&mut [S; N]`); stateless layers take the
 //!   hidden value and context alone.
-//! - The loop kind is a kernel difference: [`Rolled`] runs one copy of a layer's code every trip,
-//!   [`Unrolled`] places every layer's code before scheduling.
+//! - The loop is a kernel difference: an array `[L; N]` places every layer's code before
+//!   scheduling, [`Layers`] of it runs one copy of a layer's code every trip.
 
 use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
@@ -17,12 +15,14 @@ where
 {
     type Output = X;
 
-    fn forward(&self, device: &mut Device, (hidden, ctx): (X, Ctx)) -> X {
-        Layers {
-            layers: self,
-            kind: Unrolled,
+    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
+        if N > 0 {
+            #[unroll]
+            for index in 0..N {
+                hidden = self.apply(&mut *device, (hidden, ctx), index);
+            }
         }
-        .forward(device, (hidden, ctx))
+        hidden
     }
 }
 
@@ -37,17 +37,19 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, env, state): (X, Env, &'s mut [LayerState; N]),
+        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
     ) -> X {
-        Layers {
-            layers: self,
-            kind: Unrolled,
+        if N > 0 {
+            #[unroll]
+            for (index, slot) in state.iter_mut().enumerate() {
+                hidden = self.apply(&mut *device, (hidden, env, slot), index);
+            }
         }
-        .forward(device, (hidden, env, state))
+        hidden
     }
 }
 
-/// The layers of a collection applied in order; the kind `K` rolls or unrolls the loop.
+/// The layers of a collection applied in order by the loop `K`, a device loop by default.
 #[derive(DeviceSend)]
 pub struct Layers<C, K = Rolled> {
     pub layers: C,
@@ -57,10 +59,6 @@ pub struct Layers<C, K = Rolled> {
 /// A device loop over the layers: one copy of a layer's code runs every trip.
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Rolled;
-
-/// Every layer's code in place: the loop unrolls before scheduling.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Unrolled;
 
 impl<X, C, Ctx: Copy> Module<(X, Ctx)> for Layers<C, Rolled>
 where
@@ -100,48 +98,8 @@ where
     }
 }
 
-impl<X, C, Ctx: Copy> Module<(X, Ctx)> for Layers<C, Unrolled>
-where
-    C: Collection<(X, Ctx), Output = X>,
-{
-    type Output = X;
-
-    fn forward(&self, device: &mut Device, (mut hidden, ctx): (X, Ctx)) -> X {
-        if C::COUNT > 0 {
-            #[unroll]
-            for index in 0..C::COUNT {
-                hidden = self.layers.apply(&mut *device, (hidden, ctx), index);
-            }
-        }
-        hidden
-    }
-}
-
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
-    for Layers<C, Unrolled>
-where
-    C: Collection<(X, Env, &'s mut LayerState), Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
-    ) -> X {
-        const { assert!(C::COUNT == N, "one state slot for each layer") };
-        if N > 0 {
-            #[unroll]
-            for (index, slot) in state.iter_mut().enumerate() {
-                hidden = self.layers.apply(&mut *device, (hidden, env, slot), index);
-            }
-        }
-        hidden
-    }
-}
-
-/// A fixed number of layers; a trait, as an array, a repeated body and stacked views hold layers
-/// differently and `Layers` takes any.
+/// A fixed number of layers; a trait, as an array and a loop's one body hold layers differently and
+/// `Layers` takes either.
 pub(crate) trait Collection<Args> {
     /// What a layer returns for `Args`: the next hidden value in a loop.
     type Output;
@@ -161,33 +119,6 @@ impl<Args, L: Module<Args>, const N: usize> Collection<Args> for [L; N] {
 
     fn apply(&self, device: &mut Device, args: Args, index: usize) -> L::Output {
         self[index].forward(device, args)
-    }
-}
-
-/// A borrowed collection applies its layers in place.
-impl<Args, C: Collection<Args>> Collection<Args> for &C {
-    type Output = C::Output;
-
-    const COUNT: usize = C::COUNT;
-
-    fn apply(&self, device: &mut Device, args: Args, index: usize) -> C::Output {
-        (**self).apply(device, args, index)
-    }
-}
-
-/// One body for each of `N` layers.
-#[derive(DeviceSend)]
-pub struct Repeat<Body, const N: usize> {
-    pub body: Body,
-}
-
-impl<Args, Body: Module<Args>, const N: usize> Collection<Args> for Repeat<Body, N> {
-    type Output = Body::Output;
-
-    const COUNT: usize = N;
-
-    fn apply(&self, device: &mut Device, args: Args, _: usize) -> Body::Output {
-        self.body.forward(device, args)
     }
 }
 
@@ -254,36 +185,6 @@ mod tests {
         assert_eq!(rolled.forward(device, (1, (), &mut state)), 1);
         assert_eq!(rolled.forward(device, (2, (), &mut state)), 4);
         assert_eq!(state, [vec![1, 2], vec![1, 3]]);
-    }
-
-    /// Repeated parameters consume independent iteration states in order.
-    #[test]
-    fn preserves_iteration_states() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        struct Accumulate;
-        impl Module<(i32, (), &mut i32)> for Accumulate {
-            type Output = i32;
-
-            fn forward(&self, _: &mut Device, (hidden, (), state): (i32, (), &mut i32)) -> i32 {
-                *state += hidden;
-                *state
-            }
-        }
-
-        let graph = Layers {
-            layers: Repeat::<_, 2> {
-                body: Layers {
-                    layers: [Accumulate, Accumulate],
-                    kind: Rolled,
-                },
-            },
-            kind: Unrolled,
-        };
-        let mut states = [[1, 10], [100, 1000]];
-        let output = graph.forward(device, (2, (), &mut states));
-        assert_eq!(output, 1113);
-        assert_eq!(states, [[3, 13], [113, 1113]]);
     }
 
     /// A decoder layer of an attention and a stateless MLP composite writes only its own layer's

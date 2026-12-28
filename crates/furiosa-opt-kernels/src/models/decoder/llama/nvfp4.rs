@@ -1,11 +1,7 @@
 //! Llama 3.1 8B with NVFP4 weights, BF16 activations and BF16 KV cache.
-//! The catalog tree uses resident QKV, tiled MLP and input-partitioned O kernels.
+//! Its layers use resident QKV, tiled MLP and input-partitioned O kernels.
 
-use crate::models::decoder::{
-    self, Decode,
-    catalog::{self, Geometry, Head, KvHeads},
-    form, qwen3,
-};
+use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form, qwen3};
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::generic::Named;
 use crate::modules::language;
@@ -50,13 +46,13 @@ impl Mode for Invariant {
     const INVARIANT: bool = true;
 }
 
-/// The served causal model: a native catalog tree and validated, unused cache calibration.
+/// The served causal model: a native weight tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
-    pub model: catalog::ForCausalLM<
-        Size,
-        decoder::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-        qwen3::LmHead<Size, X>,
+    pub model: decoder::ForCausalLM<
+        Size<"8B">,
+        decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+        qwen3::LmHead<Size<"8B">, X>,
         form::Nvfp4BlockScaled<W4A16>,
     >,
     pub calibration: Calibration,
@@ -64,7 +60,7 @@ pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-pub type Catalog<Mem = Hbm> = language::Decoder<
+type Tree<Mem> = language::Decoder<
     Named<
         "embed_tokens",
         Embedding<
@@ -80,9 +76,9 @@ pub type Catalog<Mem = Hbm> = language::Decoder<
     >,
     Layer<Layered<DEPTH, Mem>>,
     Norm<Mem>,
-    qwen3::LmHead<Size, Mem>,
+    qwen3::LmHead<Size<"8B">, Mem>,
 >;
-pub type Layer<X = Hbm> = catalog::Qwen2Layer<
+pub type Layer<X = Hbm> = decoder::Qwen2Layer<
     Qkv<X>,
     Rotary<Head, Head, bf16>,
     Scatter,
@@ -93,7 +89,7 @@ pub type Layer<X = Hbm> = catalog::Qwen2Layer<
     Norm<X>,
     Add,
 >;
-pub type Body<Mem = Hbm> = Catalog<Mem>::Body;
+pub type Body<Mem = Hbm> = Tree<Mem>::Body;
 pub type Qkv<X = Hbm> = Projection<
     Named<"q_proj", QkvProjection<Hidden, QWidth, X>>,
     Named<"k_proj", QkvProjection<Hidden, KvWidth, X>>,
@@ -118,8 +114,8 @@ impl Layer<Layered<DEPTH, &Hbm>> {
     }
 }
 
-/// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
-pub struct Size;
+/// A published NVFP4 Llama 3.1 checkpoint size, by its hub spelling.
+pub struct Size<const N: &'static str>;
 type Original = super::Size<"8B">;
 pub type Hidden = <Original as Geometry>::Hidden;
 pub type Intermediate = <Original as Geometry>::Intermediate;
@@ -131,7 +127,7 @@ pub const DEPTH: usize = 32;
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
 
-impl Geometry for Size {
+impl Geometry for Size<"8B"> {
     const SIZE: &'static str = "8B";
     const MODEL_TYPE: &'static str = "llama";
     type Queries = QWidth;
@@ -148,7 +144,7 @@ impl Geometry for Size {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-impl Decode for Size {
+impl Decode for Size<"8B"> {
     type Rows = <Original as Decode>::Rows;
     type Windows = <Original as Decode>::Windows;
     type Capacity = <Original as Decode>::Capacity;

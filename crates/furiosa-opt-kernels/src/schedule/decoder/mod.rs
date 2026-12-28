@@ -27,12 +27,12 @@
 //!   doing nothing in them.
 
 use crate::Module;
-use crate::models::decoder::catalog::{
-    ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
-};
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
-use crate::models::decoder::{self, Decode, Form, HeadMajorForm, SliceForm};
+use crate::models::decoder::{
+    self, Decode, ForCausalLM, ForSequenceClassification, Form, Geometry, Head, HeadMajorForm,
+    KvHeads, Qwen2Layer, SliceForm,
+};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
@@ -69,12 +69,12 @@ struct Tokenwise<A, B>(A, B);
 /// A decoder run by its family's loops over its layers and its row tiles.
 struct Decoder<M>(M);
 
-/// The catalog's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
+/// The family's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
 /// form's leaves.
-type Catalog<P, Z> = qwen3::Layer<Z, P, bf16, Hbm>;
+type SizedLayer<P, Z> = qwen3::Layer<Z, P, bf16, Hbm>;
 /// A pre-norm layer of the size `Z` over the leaves its form chooses: the query, key and value
 /// projections `Q`, `K`, `V`, their head norms `QN`, `KN`, the attention `A`, the output projection
-/// `O` and the MLP's gate/up and down projections `G`, `D`; the catalog's layer in every form.
+/// `O` and the MLP's gate/up and down projections `G`, `D`; the family's layer in every form.
 type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
     NormalizedQkv<Projection<Q, K, V>, QN, KN>,
     Rotary<Head>,
@@ -86,9 +86,9 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
     Norm<Z>,
     Add,
 >;
-/// The catalog layer's output projection in form `P`.
+/// The layer's output projection in form `P`.
 type OutputProjection<P, Z> = <P as HeadMajorForm>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
-/// The catalog layer's down projection in form `P`.
+/// The layer's down projection in form `P`.
 type DownProjection<P, Z> = <P as HeadMajorForm>::Down<Width<Z>, Intermediate<Z>, Hbm>;
 type Capacity<Z> = decoder::Capacity<Z>;
 type Reach<Z> = <Z as Decode>::Reach;
@@ -793,7 +793,7 @@ where
     }
 }
 
-/// A launch's rows through the catalog base model's leaves in the family's order, at any size and
+/// A launch's rows through the base model's leaves in the family's order, at any size and
 /// in any projection form whose leaves run the cut: embedded, the first layer's stores over every
 /// tile, then each layer attended and, tile by tile, its work up to the next layer's store or the
 /// head; the head's rows and the rows the launch selects among them. Each layer's projections run
@@ -842,7 +842,7 @@ where
     P: SliceForm,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,
-    Catalog<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
+    SizedLayer<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
     OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
     DownProjection<P, Z>:
         Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
@@ -880,7 +880,7 @@ where
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
-                      layer: &Catalog<P, Z>,
+                      layer: &SizedLayer<P, Z>,
                       mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
                       places: &mut Places<Z>| {
             let PreNorm {
@@ -983,7 +983,7 @@ where
 /// The base model's loops over a launch of size `Z`: the head's rows and the rows it selects.
 type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity<Z>>);
 
-/// A launch of the catalog's causal model: its base model's loops, then the selected rows' greedy
+/// A launch of a causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
@@ -1005,7 +1005,7 @@ where
     }
 }
 
-/// A launch of the catalog's base model: its loops, then the selected rows' hidden values.
+/// A launch of a base model: its loops, then the selected rows' hidden values.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(
         &'i mut decoder::Input<'a, Z>,
@@ -1031,7 +1031,7 @@ where
     }
 }
 
-/// A launch of the catalog's sequence classifier: its base model's loops, then the selected rows'
+/// A launch of a sequence classifier: its base model's loops, then the selected rows'
 /// scores.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(
@@ -1058,7 +1058,7 @@ where
     }
 }
 
-/// Block-scaled FP8 Qwen3-8B's launch runs its catalog model.
+/// Block-scaled FP8 Qwen3-8B's launch runs its model.
 impl<'i, 'a, 's, L>
     Module<(
         &'i mut decoder::Input<'a, qwen3::Size<"8B">>,
@@ -1093,7 +1093,7 @@ mod tests {
     use crate::models::decoder::form::{Affine, ChannelScaled};
     use crate::models::decoder::llama;
 
-    /// Each catalog root, of every size and projection form a registry row serves, runs by the
+    /// Each root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head
     /// writes: the causal model's tokens, the base model's hidden values, the classifier's scores.
     #[test]

@@ -5,10 +5,9 @@ use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
-use furiosa_opt_kernels::models::decoder::catalog::{Geometry, Model};
 use furiosa_opt_kernels::models::decoder::{
-    ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, Over, ProjectedHeads, Scaled,
-    form, llama, qwen3,
+    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
+    ProjectedHeads, Scaled, form, llama, qwen3,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::attention::gqa::Cache;
@@ -68,9 +67,9 @@ leaves! {
 }
 
 parameters! {
-    [Body, Rotary; G: Geometry, P] Model<G, Body, Rotary, P>;
-    In<X> = Model<G, Body::In<X>, Rotary::In<X>, P>;
-    Model::new { body: Body = "", rotary_emb: Rotary }
+    [Body, Rotary; G: Geometry, P] BaseModel<G, Body, Rotary, P>;
+    In<X> = BaseModel<G, Body::In<X>, Rotary::In<X>, P>;
+    BaseModel::new { body: Body = "", rotary_emb: Rotary }
 }
 
 parameters! {
@@ -110,9 +109,9 @@ parameters! {
 // llama::nvfp4::Calibration & ForCausalLM
 
 type Nvfp4Inner<X> = ForCausalLM<
-    llama::nvfp4::Size,
-    Over<llama::nvfp4::Size, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-    qwen3::LmHead<llama::nvfp4::Size, X>,
+    llama::nvfp4::Size<"8B">,
+    Over<llama::nvfp4::Size<"8B">, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    qwen3::LmHead<llama::nvfp4::Size<"8B">, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
 

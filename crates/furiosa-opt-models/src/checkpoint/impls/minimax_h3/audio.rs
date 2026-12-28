@@ -7,7 +7,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
-use furiosa_opt_kernels::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
+use furiosa_opt_kernels::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_kernels::modules::generic::Named;
 use furiosa_opt_kernels::ops::convolution::Coefficients;
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};

@@ -41,12 +41,12 @@ The shape of the API follows from four choices.
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `Interleave` |
+| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `HybridLayers` |
 | Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.
-- Structural modules hold no model constants; they take their children as type parameters. Layer stacks such as `Layers` and `Interleave` live in `modules/generic/`.
+- Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` or `Layers` stacks one kind of layer; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
@@ -106,7 +106,7 @@ NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
-`MistralForCausalLM` is the catalog's name for the upstream architecture: a template of generic modules, which NeMo's alias fills with sized leaves.
+`Qwen2ForCausalLM` is the decoder family's shared composition of generic modules, which NeMo's alias fills with sized leaves.
 It expands to this nesting:
 
 - `Readout`: `Normalized` over `Backbone`, then the head

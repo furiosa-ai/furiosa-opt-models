@@ -27,10 +27,10 @@ mod readout;
 pub struct Readout<Body, Head>(pub Body, pub Head);
 
 impl<Body, Head> Readout<Body, Head> {
-    /// The body whose output the head reads, so a family names it through its catalog binding.
+    /// The body whose output the head reads, so a family names it through its binding.
     pub type Body = Body;
 
-    /// The head that reads the body's output, so a family names it through its catalog binding.
+    /// The head that reads the body's output, so a family names it through its binding.
     pub type Head = Head;
 
     pub const fn body(&self) -> &Body {

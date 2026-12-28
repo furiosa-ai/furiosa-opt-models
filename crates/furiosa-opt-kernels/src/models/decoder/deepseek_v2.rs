@@ -1,18 +1,16 @@
-//! DeepSeek-V2, by published size: a size's [`Geometry`] declares its dimensions and
-//! catalog composition.
+//! DeepSeek-V2, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every size's attention is latent: keys and values are read from one compressed row a token
 //!   ([`Latent`]) and a shared rotated key ([`Rotary`]).
 //! - Its first layer's feed-forward is dense; every later one routes each row to 6 of 64 SwiGLU
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
-//! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
+//! - [`Model`] is over the [`AXK1ForCausalLM`] template.
 
 use crate::Module;
-use crate::models::decoder::catalog::Geometry;
+use crate::models::decoder::Geometry;
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
-use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{attention, feedforward, feedforward::glu::Glu};
 use crate::modules::{language, transformer};
 use crate::ops::attention::geometry;
@@ -52,7 +50,6 @@ pub type Model = AXK1ForCausalLM<
     Linear<Hidden, Vocabulary>,
     DENSE_LAYERS,
     { LAYERS - DENSE_LAYERS },
-    ORDER,
 >;
 
 pub type Body = Model::Body;
@@ -165,6 +162,36 @@ where
     }
 }
 
+/// The leading dense layers, then the routed ones.
+#[derive(DeviceSend)]
+pub struct Layers<Dense, Routed> {
+    pub dense: Dense,
+    pub routed: Routed,
+}
+
+/// The env and the state hold one part for the dense layers and one for the routed.
+impl<'s, X, DenseEnv, RoutedEnv, DenseState, RoutedState, Dense, Routed>
+    Module<(X, (DenseEnv, RoutedEnv), &'s mut (DenseState, RoutedState))> for Layers<Dense, Routed>
+where
+    Dense: Module<(X, DenseEnv, &'s mut DenseState), Output = X>,
+    Routed: Module<(X, RoutedEnv, &'s mut RoutedState), Output = X>,
+{
+    type Output = X;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, (dense_env, routed_env), (dense, routed)): (
+            X,
+            (DenseEnv, RoutedEnv),
+            &'s mut (DenseState, RoutedState),
+        ),
+    ) -> X {
+        let hidden = self.dense.forward(&mut *device, (hidden, dense_env, dense));
+        self.routed.forward(device, (hidden, routed_env, routed))
+    }
+}
+
 type Embedding = OffsetEmbedding<Hidden, embedding::Embedding<Vocabulary, Hidden>>;
 
 type Projection = attention::LatentProjection<
@@ -216,18 +243,6 @@ pub const LAYERS: usize = 27;
 
 /// The leading layers whose feed-forward is dense: `first_k_dense_replace`.
 pub const DENSE_LAYERS: usize = 1;
-
-pub const ORDER: &[Branch] = &{
-    let mut order = [Branch::Second; LAYERS];
-    let mut layer = 0;
-    while layer < DENSE_LAYERS {
-        order[layer] = Branch::First;
-        layer += 1;
-    }
-    order
-};
-
-pub type Layers<A, B> = Interleave<([A; DENSE_LAYERS], [B; LAYERS - DENSE_LAYERS]), ORDER>;
 
 pub type Hidden = geometry::Hidden<2048>;
 pub type DenseWidth = swiglu::Intermediate<10944>;
@@ -300,8 +315,8 @@ type LatentLayer<Projection, Write, Attend, Project, FeedForward, Norm, Add> = t
 >;
 
 /// Source: vLLM `vllm/model_executor/models/AXK1.py`.
-/// A layer is routed when experts are configured, it is past `first_k_dense_replace` and its index
-/// divides by `moe_layer_freq`; `ORDER` records that, the dense branch first.
+/// The leading `first_k_dense_replace` layers' feed-forward is dense, that of every later layer
+/// routed: `moe_layer_freq` is one.
 pub type AXK1ForCausalLM<
     Embedding,
     Projection,
@@ -318,23 +333,19 @@ pub type AXK1ForCausalLM<
     Head,
     const DENSE_LAYERS: usize,
     const ROUTED_LAYERS: usize,
-    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
-    Interleave<
-        (
-            [LatentLayer<Projection, Write, Attend, Project, Mlp, Norm, Add>; DENSE_LAYERS],
-            [LatentLayer<
-                Projection,
-                Write,
-                Attend,
-                Project,
-                feedforward::Moe<feedforward::Routed<Router, Experts, Weighting>, SharedMlp, Add>,
-                Norm,
-                Add,
-            >; ROUTED_LAYERS],
-        ),
-        ORDER,
+    Layers<
+        [LatentLayer<Projection, Write, Attend, Project, Mlp, Norm, Add>; DENSE_LAYERS],
+        [LatentLayer<
+            Projection,
+            Write,
+            Attend,
+            Project,
+            feedforward::Moe<feedforward::Routed<Router, Experts, Weighting>, SharedMlp, Add>,
+            Norm,
+            Add,
+        >; ROUTED_LAYERS],
     >,
     Norm,
     Head,

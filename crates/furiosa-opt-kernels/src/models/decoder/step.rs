@@ -8,10 +8,7 @@
 //! - The envelope a launch is compiled for is the size's [`Decode`]: its rows, and the context its
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
-use super::Decode;
-use crate::models::decoder::catalog::{
-    self, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
-};
+use super::{BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::modules::attention::{self, key_value};
 use crate::modules::generic::Named;
@@ -104,15 +101,15 @@ type Position<S, X = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<He
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-pub type Over<S, B, P, X = Hbm> = catalog::Model<S, B, Position<S, X>, P>;
+pub type Over<S, B, P, X = Hbm> = BaseModel<S, B, Position<S, X>, P>;
 
-/// The catalog's base model of size `S` in form `P`.
+/// The base model of size `S` in form `P`.
 pub type Base<S, P, X = Hbm> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
 
-/// The catalog's causal model of size `S` in form `P`: the base model and the greedy head.
+/// The causal model of size `S` in form `P`: the base model and the greedy head.
 pub type Model<S, P, X = Hbm> = ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P>;
 
-/// The catalog's sequence classifier of size `S` in form `P`: the base model and its score head.
+/// The sequence classifier of size `S` in form `P`: the base model and its score head.
 pub type Classifier<S, P, X = Hbm> =
     ForSequenceClassification<S, Base<S, P, X>, language::Classifier<Hidden<S>, X>, P>;
 
@@ -145,7 +142,7 @@ pub type State<'s, S, L, O = Tokens<S>> = &'s mut (
     O,
 );
 
-/// A LoRA adapter of the catalog's size `S` as PEFT saves it, over memory `X`: each layer's
+/// A LoRA adapter of the size `S` as PEFT saves it, over memory `X`: each layer's
 /// updates of its query, key, value and output projections and of its feed-forward's packed
 /// gate/up and down projections.
 pub type Adapter<S, X> = Named<

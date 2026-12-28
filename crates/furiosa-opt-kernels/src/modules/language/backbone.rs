@@ -162,7 +162,7 @@ mod tests {
         }
     }
 
-    /// An ID and the post-scale row its embedding makes enter one normalized catalog and leave it
+    /// An ID and the post-scale row its embedding makes enter one normalized backbone and leave it
     /// as the same row, each pass through the body's layers recording its effect.
     #[test]
     fn accepts_ids_and_embedded_rows() {

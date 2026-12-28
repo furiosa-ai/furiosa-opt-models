@@ -1,5 +1,5 @@
-//! T5, by published size: a [`Size`] fixes what its checkpoints declare, and the catalog
-//! composition below the sizes encodes and decodes with relative-position attention.
+//! T5, by published size: a [`Size`] fixes what its checkpoints declare, and the
+//! model encodes and decodes with relative-position attention.
 //!
 //! - v1.0 and v1.1 share size words but not geometry: v1.0's `"small"` has a ReLU feed-forward and
 //!   reads its head from the shared token table, scaling the decoder's rows first; v1.1's

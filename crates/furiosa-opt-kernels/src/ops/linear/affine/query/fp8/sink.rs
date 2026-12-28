@@ -1,5 +1,5 @@
 use super::*;
-use crate::modules::generic::Either;
+use crate::ops::linear::query::group::PairOrTile;
 use crate::ops::rotary::group::{OutputHalf, Rotated};
 use crate::tensor::live::Spill;
 
@@ -50,14 +50,14 @@ impl<
 
 /// The rotated queries of a period of a pair of tiles or of a single tile.
 impl<'r, P, S, All: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Spill<Device, &'r Either<P, S>, usize> for QueryRows<All, KvHeads, Groups, Head>
+    Spill<Device, &'r PairOrTile<P, S>, usize> for QueryRows<All, KvHeads, Groups, Head>
 where
     Self: Spill<Device, &'r P, usize> + Spill<Device, &'r S, usize>,
 {
-    fn spill(&mut self, context: &mut Device, rows: &'r Either<P, S>, start: usize) {
+    fn spill(&mut self, context: &mut Device, rows: &'r PairOrTile<P, S>, start: usize) {
         match rows {
-            Either::Left(rows) => self.spill(context, rows, start),
-            Either::Right(rows) => self.spill(context, rows, start),
+            PairOrTile::Pair(rows) => self.spill(context, rows, start),
+            PairOrTile::Tile(rows) => self.spill(context, rows, start),
         }
     }
 }
@@ -106,7 +106,7 @@ impl<'r, G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisN
 /// The values and rotated keys of a period of a pair of tiles or of a single tile; a period's
 /// keys and values share its geometry, so no other pairing occurs.
 impl<'r, KP, KS, VP, VS, All: AxisName, KvHeads: AxisName, Head: AxisName>
-    Spill<Device, (&'r Either<KP, KS>, &'r Either<VP, VS>), usize>
+    Spill<Device, (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>), usize>
     for (HeadRows<All, KvHeads, Head>, HeadRows<All, KvHeads, Head>)
 where
     Self: Spill<Device, (&'r KP, &'r VP), usize> + Spill<Device, (&'r KS, &'r VS), usize>,
@@ -114,14 +114,14 @@ where
     fn spill(
         &mut self,
         context: &mut Device,
-        rows: (&'r Either<KP, KS>, &'r Either<VP, VS>),
+        rows: (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>),
         start: usize,
     ) {
         match rows {
-            (Either::Left(keys), Either::Left(values)) => {
+            (PairOrTile::Pair(keys), PairOrTile::Pair(values)) => {
                 self.spill(context, (keys, values), start)
             }
-            (Either::Right(keys), Either::Right(values)) => {
+            (PairOrTile::Tile(keys), PairOrTile::Tile(values)) => {
                 self.spill(context, (keys, values), start)
             }
             _ => {}

@@ -4,7 +4,7 @@
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
-use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
 };

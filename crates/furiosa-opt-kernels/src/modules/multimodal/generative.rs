@@ -1,8 +1,13 @@
 //! Modality-routed generation: text or image input runs one shared body and that modality's head.
 
 use crate::Module;
-use crate::modules::generic::Either;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
+
+/// A value of the text or of the image modality.
+pub enum Modality<Text, Image> {
+    Text(Text),
+    Image(Image),
+}
 
 /// Embeds text or image input, runs the shared body and applies that modality's head.
 #[derive(DeviceSend)]
@@ -16,7 +21,7 @@ pub struct Generative<Text, Image, Body, TextHead, ImageHead> {
 /// Either modality's input beside its head's operand, the env telling the body to write or read
 /// its shared memory; the state holds the shared body's slot.
 impl<'s, T, I, X, Y, U, V, H, L, O, P, BodyState, Text, Image, Body, TextHead, ImageHead, Env>
-    Module<(Either<(T, H), (I, L)>, Env, &'s mut BodyState)>
+    Module<(Modality<(T, H), (I, L)>, Env, &'s mut BodyState)>
     for Generative<Text, Image, Body, TextHead, ImageHead>
 where
     Text: Module<T, Output = X>,
@@ -26,23 +31,23 @@ where
     TextHead: for<'x> Module<(&'x U, H), Output = O>,
     ImageHead: for<'x> Module<(&'x V, L), Output = P>,
 {
-    type Output = Either<O, P>;
+    type Output = Modality<O, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, env, body): (Either<(T, H), (I, L)>, Env, &'s mut BodyState),
+        (input, env, body): (Modality<(T, H), (I, L)>, Env, &'s mut BodyState),
     ) -> Self::Output {
         match input {
-            Either::Left((input, head)) => {
+            Modality::Text((input, head)) => {
                 let hidden = self.text.forward(&mut *device, input);
                 let hidden = self.body.forward(&mut *device, (hidden, env, body));
-                Either::Left(self.heads.0.forward(device, (&hidden, head)))
+                Modality::Text(self.heads.0.forward(device, (&hidden, head)))
             }
-            Either::Right((input, head)) => {
+            Modality::Image((input, head)) => {
                 let hidden = self.image.forward(&mut *device, input);
                 let hidden = self.body.forward(&mut *device, (hidden, env, body));
-                Either::Right(self.heads.1.forward(device, (&hidden, head)))
+                Modality::Image(self.heads.1.forward(device, (&hidden, head)))
             }
         }
     }
@@ -119,15 +124,15 @@ mod tests {
             heads: (Text, Image),
         };
         let mut state = 10.0;
-        let text: Either<_, (f64, usize)> = Either::Left((3.0, ()));
+        let text: Modality<_, (f64, usize)> = Modality::Text((3.0, ()));
         assert!(matches!(
             model.forward(device, (text, &(), &mut state)),
-            Either::Left(16.0)
+            Modality::Text(16.0)
         ));
         for _ in 0..2 {
-            let image: Either<(f64, ()), _> = Either::Right((3.0, 2));
+            let image: Modality<(f64, ()), _> = Modality::Image((3.0, 2));
             assert!(
-                matches!(model.forward(device, (image, (), &mut state)), Either::Right(values) if values == [22.0, 22.0])
+                matches!(model.forward(device, (image, (), &mut state)), Modality::Image(values) if values == [22.0, 22.0])
             );
         }
         assert_eq!(state, 16.0);

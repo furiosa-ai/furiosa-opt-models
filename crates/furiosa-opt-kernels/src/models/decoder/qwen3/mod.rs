@@ -8,16 +8,16 @@
 //!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
 //!   E4M3 or block-scaled E4M3.
 //! - A size's [`Front`] is whether its family normalizes each query and key head; Llama's sizes
-//!   instantiate the catalog without the head norms.
+//!   instantiate it without the head norms.
 //! - Every size has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
 use std::fmt;
 use std::marker::PhantomData;
 
-use super::catalog::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
 use crate::models::decoder::{
-    self, Chunks, Decode, Head, HeadMajorForm, KvHeads, PaddedVocabulary, SliceForm, Windows,
+    self, Chunks, Decode, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, SliceForm,
+    Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::generic::Named;
@@ -39,7 +39,7 @@ use crate::tensor::axis::{self, Limit};
 use crate::tensor::memory::{Hbm, Layered, Memory, StackedMemory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use catalog::Depth;
+use depth::Depth;
 use furiosa_opt_std::prelude::*;
 
 pub mod fp8;
@@ -67,7 +67,7 @@ type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 /// Whether a family normalizes each query and key head of a row: Qwen3 does by `Norm`, Llama
 /// takes the heads as projected.
 pub trait Front {
-    /// The norm of each query or key head of the catalog's layer: `Norm`, or none, `()`.
+    /// The norm of each query or key head of a layer: `Norm`, or none, `()`.
     type HeadNorm<Norm>;
 
     fn slice_head_norm<T, U>(
@@ -228,104 +228,9 @@ impl Tiled for geometry::Hidden<4096> {
     type Last = axis::Rows<4>;
 }
 
-/// Source: vLLM `vllm/model_executor/models/qwen3.py`.
-pub type Qwen3ForCausalLM<
-    Embedding,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = Qwen2ForCausalLM<
-    Embedding,
-    attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Head,
-    DEPTH,
->;
-
-/// Source: SGLang `python/sglang/srt/models/qwen3_rm.py`.
-pub type Qwen3ForRewardModel<
-    Embedding,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    Score,
-    const DEPTH: usize,
-> = super::catalog::GPT2ForSequenceClassification<
-    Embedding,
-    attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    Score,
-    DEPTH,
->;
-
-/// Source: SGLang `python/sglang/srt/models/qwen3_embedding.py`.
-pub type Qwen3Model<
-    Embedding,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    const DEPTH: usize,
-> = LlamaEmbeddingModel<
-    Embedding,
-    attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Pool,
-    DEPTH,
->;
-
-/// What the one catalog binding is generic over, private to Qwen3.
-mod catalog {
-    /// The catalog binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
+/// What the one binding is generic over, private to Qwen3.
+mod depth {
+    /// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
     /// over `Mem`, at the layer count the size's layer array holds.
     pub trait Depth<ModelSize, Projection, Element, Mem> {
         type Body;
@@ -381,11 +286,11 @@ type Embed<S, X> = Named<
     >,
 >;
 
-/// The norms of a catalog layer's query and key heads, as the size's front takes them.
+/// The norms of a layer's query and key heads, as the size's front takes them.
 pub(crate) type QueryNorm<S, X> = <S as Front>::HeadNorm<Named<"q_norm", HeadNorm<S, X>>>;
 pub(crate) type KeyNorm<S, X> = <S as Front>::HeadNorm<Named<"k_norm", HeadNorm<S, X>>>;
 
-/// A catalog layer's query, key and value projections in form `P` and its head norms.
+/// A layer's query, key and value projections in form `P` and its head norms.
 type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, QueryNorm<S, X>, KeyNorm<S, X>>;
 
 type Qkv<S, P, X> = attention::Projection<
@@ -406,8 +311,8 @@ type Ffn<S, P, X> = swiglu::Mlp<
     <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, X>,
 >;
 
-/// One layer of the catalog binding, `model.layers.N`: a subtree that loads alone.
-pub type Layer<S, P, C, X> = super::catalog::Qwen2Layer<
+/// One layer of the binding, `model.layers.N`: a subtree that loads alone.
+pub type Layer<S, P, C, X> = decoder::Qwen2Layer<
     Heads<S, P, X>,
     Rotary<HeadOf<S>, HeadOf<S>, C>,
     Scatter,
@@ -441,7 +346,7 @@ where
     type Body = Bound<ModelSize, Projection, Element, Mem, N>::Body;
 }
 
-/// The catalog binding's body of `ModelSize` in `Projection` form, with `Element` rotary values over
+/// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values over
 /// memory `Mem`: the embedding, the layers and the final norm.
 pub type CatalogBody<ModelSize, Projection, Element, Mem> =
     <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Body;

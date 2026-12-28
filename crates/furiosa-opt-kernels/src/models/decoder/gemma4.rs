@@ -1,16 +1,13 @@
 //! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
 //! interleaved in checkpoint order, and a softcapped tied vocabulary head.
 //!
-//! - A size is a [`decoder::Geometry`] of the model axes with the sliding group first, and each
-//!   projection form is a [`decoder::Form`]; every default is the served 12B checkpoint, whose
-//!   axes this module declares.
+//! - A size's [`Shape`] declares its axes, the sliding group first, and each projection form is a
+//!   [`decoder::Form`]; every default is the served 12B checkpoint.
 
 use crate::Module;
 use crate::models::decoder::{self, Attention, Shape, form};
 use crate::modules::attention;
-use crate::modules::generic::Branch;
-use crate::modules::{language, multimodal, transformer};
-use crate::ops::attention::gqa::Cache;
+use crate::modules::{language, transformer};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
@@ -24,16 +21,15 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
-/// Scaled embedding, `S` sliding and `F` full attention layers in order `O`, final norm and
-/// softcapped vocabulary logits, at geometry `G` with attention projections in form `P` and
-/// feed-forward projections in form `Q`.
+/// Scaled embedding, `S` sliding and `F` full attention layers, final norm and softcapped
+/// vocabulary logits, at size `G` with attention projections in form `P` and feed-forward
+/// projections in form `Q`.
 pub type Model<
-    G = Sizes,
+    G = Size<"12B">,
     P = AttentionForm,
     Q = FeedForwardForm,
     const S: usize = SLIDING,
     const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
 > = Gemma4ForCausalLM<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
     Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
@@ -53,18 +49,16 @@ pub type Model<
     Head<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
     S,
     F,
-    O,
 >;
 
 /// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
 pub type Body<
-    G = Sizes,
+    G = Size<"12B">,
     P = AttentionForm,
     Q = FeedForwardForm,
     const S: usize = SLIDING,
     const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Model<G, P, Q, S, F, O>::Body;
+> = Model<G, P, Q, S, F>::Body;
 
 #[derive(DeviceSend)]
 pub struct ScaledEmbedding<Table, Scale> {
@@ -157,7 +151,7 @@ pub type Head<Vocabulary, Hidden> =
 pub type Context<
     'a,
     const ALIGNED: bool = true,
-    G = Sizes,
+    G = Size<"12B">,
     const S: usize = SLIDING,
     const F: usize = FULL,
 > = (
@@ -183,11 +177,8 @@ pub type Context<
 pub const SLIDING: usize = 40;
 pub const FULL: usize = 8;
 
-/// Every sixth layer of the served checkpoint attends over its full history.
-pub const ORDER: &[Branch] = &Branch::periodic::<{ SLIDING + FULL }>(6);
-
-/// The layer types a checkpoint names its sliding and full attention layers by.
-const LAYER_TYPES: [&str; 2] = ["sliding_attention", "full_attention"];
+/// Every sixth layer attends over its full history, the ones before it over a sliding window.
+pub const PERIOD: usize = 6;
 
 axes![
     Hidden = 3840,
@@ -196,9 +187,18 @@ axes![
     Queries = 16
 ];
 
-/// The served checkpoint's geometry.
-pub type Sizes =
-    decoder::Geometry<Hidden, Intermediate, Vocabulary, Queries, sliding::Group, full::Group>;
+/// A published Gemma 4 checkpoint size, by its hub spelling.
+pub struct Size<const N: &'static str>;
+
+impl Shape for Size<"12B"> {
+    type Hidden = Hidden;
+    type Intermediate = Intermediate;
+    type Vocabulary = Vocabulary;
+    type Compiled = Vocabulary;
+    type Queries = Queries;
+    type First = sliding::Group;
+    type Second = full::Group;
+}
 
 /// FP8 per-channel attention projections, as the served checkpoint stores them.
 pub type AttentionForm = form::ChannelScaled;
@@ -250,6 +250,59 @@ pub mod full {
     pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>;
 }
 
+/// The sliding and the full attention layers, each kind in checkpoint order.
+#[derive(DeviceSend)]
+pub struct Layers<Sliding, Full> {
+    pub sliding: Sliding,
+    pub full: Full,
+}
+
+/// The env and the state hold one part for the sliding layers and one for the full.
+impl<
+    X,
+    Sliding,
+    Full,
+    SlidingEnv: Copy,
+    FullEnv: Copy,
+    SlidingState,
+    FullState,
+    const S: usize,
+    const F: usize,
+>
+    Module<(
+        X,
+        (SlidingEnv, FullEnv),
+        &mut ([SlidingState; S], [FullState; F]),
+    )> for Layers<[Sliding; S], [Full; F]>
+where
+    Sliding: for<'l> Module<(X, SlidingEnv, &'l mut SlidingState), Output = X>,
+    Full: for<'l> Module<(X, FullEnv, &'l mut FullState), Output = X>,
+{
+    type Output = X;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut hidden, (sliding_env, full_env), (sliding, full)): (
+            X,
+            (SlidingEnv, FullEnv),
+            &mut ([SlidingState; S], [FullState; F]),
+        ),
+    ) -> X {
+        const { assert!(S == F * (PERIOD - 1)) };
+        for (period, slot) in full.iter_mut().enumerate() {
+            #[unroll]
+            for offset in 0..PERIOD - 1 {
+                let layer = period * (PERIOD - 1) + offset;
+                hidden = self.sliding[layer]
+                    .forward(&mut *device, (hidden, sliding_env, &mut sliding[layer]));
+            }
+            hidden = self.full[period].forward(&mut *device, (hidden, full_env, slot));
+        }
+        hidden
+    }
+}
+
 #[derive(DeviceSend)]
 pub struct ScaledLayer<Layer, Scale> {
     pub layer: Layer,
@@ -291,35 +344,35 @@ pub type Gemma4ForCausalLM<
     Head,
     const SLIDING_LAYERS: usize,
     const FULL_LAYERS: usize,
-    const ORDER: &'static [Branch],
-> = language::Hybrid<
+> = language::CausalLm<
     Embedding,
-    [ScaledLayer<
-        transformer::SandwichNorm<
-            attention::Cached<
-                SlidingQkv,
-                SlidingPosition,
-                Write,
-                Read,
-                SlidingAttend,
-                SlidingProject,
+    Layers<
+        [ScaledLayer<
+            transformer::SandwichNorm<
+                attention::Cached<
+                    SlidingQkv,
+                    SlidingPosition,
+                    Write,
+                    Read,
+                    SlidingAttend,
+                    SlidingProject,
+                >,
+                Mlp,
+                Norm,
+                Add,
             >,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; SLIDING_LAYERS],
-    [ScaledLayer<
-        transformer::SandwichNorm<
-            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
-            Mlp,
-            Norm,
-            Add,
-        >,
-        Scale,
-    >; FULL_LAYERS],
+            Scale,
+        >; SLIDING_LAYERS],
+        [ScaledLayer<
+            transformer::SandwichNorm<
+                attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+                Mlp,
+                Norm,
+                Add,
+            >,
+            Scale,
+        >; FULL_LAYERS],
+    >,
     Norm,
     Head,
-    ORDER,
 >;

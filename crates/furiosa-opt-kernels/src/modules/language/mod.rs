@@ -8,7 +8,7 @@ pub use head::{
 };
 
 use crate::Module;
-use crate::modules::generic::{Branch, Collection, Interleave, Layers};
+use crate::modules::generic::{Collection, Layers};
 use crate::tensor::{parallel::Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -113,9 +113,17 @@ pub type Features<Embedding, Body, Head> = FeatureHead<Backbone<Embedding, Body>
 pub type Decoder<Embedding, Collection, Norm, Head> =
     CausalLm<Embedding, Layers<Collection>, Norm, Head>;
 
-/// A causal language readout over attention and recurrent layers in a fixed shared order.
-pub type Hybrid<Embedding, Attention, Recurrent, Norm, Head, const ORDER: &'static [Branch]> =
-    CausalLm<Embedding, Interleave<(Attention, Recurrent), ORDER>, Norm, Head>;
+/// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
+/// model's `forward` runs them in the order its checkpoint interleaves them.
+#[derive(DeviceSend)]
+pub struct HybridLayers<Attention, Recurrent> {
+    pub attention: Attention,
+    pub recurrent: Recurrent,
+}
+
+/// A causal language readout over attention and recurrent layers.
+pub type Hybrid<Embedding, Attention, Recurrent, Norm, Head> =
+    CausalLm<Embedding, HybridLayers<Attention, Recurrent>, Norm, Head>;
 
 /// Embeds and runs layers before applying a head to their final hidden output.
 pub type Encoder<Embedding, Collection, Head> =
@@ -124,7 +132,7 @@ pub type Encoder<Embedding, Collection, Head> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::generic::Unrolled;
+    use crate::modules::generic::Rolled;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
 
@@ -159,7 +167,7 @@ mod tests {
                 body: Step,
                 norms: [Scale(2), Scale(3)],
             },
-            kind: Unrolled,
+            kind: Rolled,
         };
         let mut state = [10, 20];
         assert_eq!(iterations.forward(device, (1, (), &mut state)), 135);

@@ -1,4 +1,4 @@
-//! Llama 3, by published size: Qwen3's catalog binding over a [`Size`] whose front takes each
+//! Llama 3, by published size: Qwen3's binding over a [`Size`] whose front takes each
 //! row's query, key and value heads as projected, e.g.
 //! `decoder::Model<Size<"8B">, form::Affine>`.
 //!
@@ -7,9 +7,8 @@
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
-use super::catalog::{Geometry, Head, KvHeads};
 use super::qwen3::{self, Front};
-use crate::models::decoder::Decode;
+use crate::models::decoder::{Decode, Geometry, Head, KvHeads};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;

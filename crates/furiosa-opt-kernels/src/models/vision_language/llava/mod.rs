@@ -1,5 +1,5 @@
-//! LLaVA, by published size: a [`Size`] fixes what its checkpoint declares, and the catalog
-//! composition below it replaces placeholder embeddings with selected image features before its
+//! LLaVA, by published size: a [`Size`] fixes what its checkpoint declares, and the
+//! model replaces placeholder embeddings with selected image features before its
 //! causal decoder.
 //!
 //! - Checkpoint scopes follow llava-hf/llava-1.5-7b-hf's model.safetensors.index.json: the image
@@ -18,7 +18,7 @@ use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
-use crate::models::decoder::catalog::Geometry;
+use crate::models::decoder::Geometry;
 use crate::ops::attention::geometry::QueryGroups;
 use crate::ops::normalization::RmsNorm;
 use crate::tensor::Weight;

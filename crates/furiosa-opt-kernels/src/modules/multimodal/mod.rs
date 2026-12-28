@@ -4,7 +4,7 @@
 pub use cross::EncoderDecoder;
 pub use embedding::{InputEmbedding, Replace, TokenEmbedding};
 pub use fusion::DeepFusion;
-pub use generative::Generative;
+pub use generative::{Generative, Modality};
 
 /// Fuses token and media embeddings before running a context-bearing language body.
 pub use super::language::Backbone as Multimodal;

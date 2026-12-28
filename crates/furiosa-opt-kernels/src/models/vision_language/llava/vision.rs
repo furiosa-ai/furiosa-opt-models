@@ -91,6 +91,3 @@ axes![
     Intermediate = 4096,
     Heads = 16,
 ];
-
-/// `layer_norm_eps` of the tower's norms.
-const EPSILON: f32 = 1e-5;

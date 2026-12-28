@@ -4,10 +4,10 @@
 use super::{Decoder, Tokenwise};
 use crate::Module;
 use crate::models::decoder;
-use crate::models::decoder::catalog::{Geometry, Head, KvHeads};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::llama::fp8;
 use crate::models::decoder::qwen3::{self, QueryHeads};
+use crate::models::decoder::{Geometry, Head, KvHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;
@@ -29,12 +29,12 @@ use crate::tensor::live::{Fill, Spill};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
-type S = fp8::Size;
+type S = fp8::Size<"8B">;
 type Width = super::Width<S>;
 type Queries = <S as Geometry>::Queries;
 type Intermediate = <S as Geometry>::Intermediate;
 type Capacity = super::Capacity<S>;
-type Layer = super::Catalog<TokenScaled, S>;
+type Layer = super::SizedLayer<TokenScaled, S>;
 type Rows = super::Rows<S>;
 struct Stored {
     queries: super::QueryRows<S>,
@@ -452,7 +452,7 @@ impl<'l, 'c, 'a, 'p, 's> Module<((Output<'p>, &'s Rows), Launched<'c, 'a>, &'s A
     }
 }
 
-/// A launch's rows through the catalog tree's leaves in the family's order: embedded, the first
+/// A launch's rows through the model's leaves in the family's order: embedded, the first
 /// layer's stores over every tile, then each layer attended and, tile by tile, its work up to the
 /// next layer's store or the head, from whose rows the selected rows' tokens are read.
 impl<'m, 'i, 'a, 's, 'b>
@@ -602,7 +602,7 @@ impl<'m, 'i, 'a, 's, 'b>
     }
 }
 
-/// Native channel-scaled FP8 Llama 3.1's launch runs its catalog model by the decoder family's loops.
+/// Native channel-scaled FP8 Llama 3.1's launch runs its model by the decoder family's loops.
 impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,

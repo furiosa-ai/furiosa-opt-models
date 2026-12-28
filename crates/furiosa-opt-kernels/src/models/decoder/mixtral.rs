@@ -1,13 +1,12 @@
-//! Mixtral, by published size: a size's [`Geometry`] declares its dimensions and catalog
-//! composition.
+//! Mixtral, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every size routes each row to 2 of 8 SwiGLU experts, the row's top two router probabilities
 //!   renormalized.
-//! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
+//! - [`Model`] is over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::catalog::{Chunks, Geometry, Qwen2ForCausalLM};
+use crate::models::decoder::{Geometry, Qwen2ForCausalLM};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -21,7 +20,7 @@ use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::ops::{
-    attention::{geometry, gqa::Cache},
+    attention::geometry,
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };

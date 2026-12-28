@@ -1,4 +1,4 @@
-//! Llama's NVFP4 catalog tree in the original tiled decode order. QKV restoration is
+//! Llama's NVFP4 weight tree in the original tiled decode order. QKV restoration is
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
@@ -20,14 +20,14 @@ use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;
-type Capacity = decoder::Capacity<Size>;
-type Reach = <Size as crate::models::decoder::Decode>::Reach;
-type Slots = <Size as crate::models::decoder::Decode>::Slots;
+type Capacity = decoder::Capacity<Size<"8B">>;
+type Reach = <Size<"8B"> as crate::models::decoder::Decode>::Reach;
+type Slots = <Size<"8B"> as crate::models::decoder::Decode>::Slots;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(
-        &'i mut decoder::Input<'a, Size>,
-        decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Size<"8B">>,
+        decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM<M>
 {
     type Output = ();
@@ -35,8 +35,8 @@ impl<'i, 'a, 's, 'b, M: Mode>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Size>,
-            decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Size<"8B">>,
+            decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         if const { M::INVARIANT } {
@@ -51,8 +51,8 @@ impl<M: Mode> ForCausalLM<M> {
     fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
         &self,
         device: &mut Device,
-        state: decoder::State<'s, Size, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-        input: &'i mut decoder::Input<'a, Size>,
+        state: decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        input: &'i mut decoder::Input<'a, Size<"8B">>,
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);

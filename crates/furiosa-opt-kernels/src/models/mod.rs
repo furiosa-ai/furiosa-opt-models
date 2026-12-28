@@ -1,6 +1,5 @@
-//! Sized model compositions of upstream architectures.
+//! Sized models of upstream architectures.
 //!
-//! - Catalog membership follows the pinned upstream registries and implementations below.
 //! - An item's `Source:` names a file of its project at the revision linked below.
 //!
 //! - [vLLM registry](https://github.com/vllm-project/vllm/blob/153242a314153637999eb6ebe8dd830e63433bb6/vllm/model_executor/models/registry.py)

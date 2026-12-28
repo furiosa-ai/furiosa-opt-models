@@ -2,14 +2,9 @@
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
 use crate::Module;
-use crate::modules::generic::{Layers, Unrolled};
 use crate::ops::image::Vector;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-/// Embeds the latent, conditions a layer stack and applies its head without geometry restoration.
-pub type Denoiser<Embedding, Conditioning, Collection, Head> =
-    Transformer<Embedding, Conditioning, Layers<Collection, Unrolled>, Head>;
 
 /// Embeds the input and the condition, runs the body and applies the head.
 #[derive(DeviceSend)]

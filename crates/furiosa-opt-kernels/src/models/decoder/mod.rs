@@ -1,19 +1,21 @@
 //! A compiled decoder's geometry and cache support.
 //!
-//! - A decoder's sizes are type data: a [`Geometry`] holds the model axes and the [`Group`] of
-//!   each attention group, and [`Projections`] holds each projection's parameter [`Form`].
+//! - A family's published sizes implement [`Geometry`] or, with their attention groups as types,
+//!   [`Shape`]; [`Projections`] holds each projection's parameter [`Form`].
 //! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
-//! - [`catalog`] holds the decoder families' shared catalog types and architecture aliases.
+//! - [`ForCausalLM`], [`ForSequenceClassification`] and [`BaseModel`] are the roots every size
+//!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
 #[doc(inline)]
 pub use crate::modules::attention::key_value::History;
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::language::Greedy;
+use crate::modules::language::{self, Greedy};
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank, States};
 use crate::modules::parallel::RowParallel;
+use crate::modules::{attention, transformer};
 use crate::ops;
 use crate::ops::attention::Strategy;
 #[doc(inline)]
@@ -37,10 +39,6 @@ use crate::tensor::{
     parallel::{Parallel, Parallelism},
     scalar::F32,
 };
-pub use catalog::{
-    Chunks, ForCausalLM, ForSequenceClassification, Head, KvHeads, NoPosition, PaddedVocabulary,
-    Windows,
-};
 use furiosa_opt_std::prelude::*;
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
@@ -52,7 +50,6 @@ pub use step::{
 pub use step::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 
 pub mod bamba;
-pub mod catalog;
 pub mod deepseek_v2;
 pub mod gemma4;
 pub mod llama;
@@ -65,8 +62,202 @@ pub mod qwen3;
 pub mod qwen3_moe;
 mod step;
 
+axes![
+    KvHeads = 8,
+    Head = 128,
+    Chunks = 80,
+    PaddedVocabulary = 152064
+];
+
+/// `N` windows of 512 cached keys: the history a row attends at most, for a model compiled for
+/// another context than the shared [`Chunks`].
+#[derive(Clone, Debug)]
+pub struct Windows<const N: usize>;
+
+impl<const N: usize> AxisName for Windows<N> {
+    const NAME: Ident = Ident::new("Windows");
+    const SIZE: usize = N;
+}
+
+/// A published size of an attention decoder: its axes and the config values its type fixes.
+pub trait Geometry {
+    /// Features of a row: `hidden_size`.
+    type Hidden: AxisName;
+
+    /// Features of the feed-forward: `intermediate_size`.
+    type Intermediate: AxisName;
+
+    /// Rows of the embedding and of the head as compiled: `vocab_size` tokens at most.
+    type Vocabulary: AxisName;
+
+    /// Key and value heads: `num_key_value_heads`.
+    type KvHeads: AxisName;
+
+    /// Query heads each key and value head serves: `num_attention_heads / num_key_value_heads`.
+    type Groups: AxisName;
+
+    /// Features of a head: `head_dim`.
+    type Head: AxisName;
+
+    /// Features of every query head together: `num_attention_heads * head_dim`.
+    type Queries: AxisName;
+
+    /// `num_hidden_layers` layers of `L`.
+    type Layers<L>;
+
+    /// A norm of `W` features of memory `X` with the size's `rms_norm_eps`.
+    type Norm<W: AxisName, X: Memory>;
+
+    /// The hub spelling of the size, as `"0.6B"`.
+    const SIZE: &'static str;
+
+    /// The model type whose classes the size is of, as `"qwen3"`.
+    const MODEL_TYPE: &'static str;
+
+    /// `num_hidden_layers`.
+    const LAYERS: usize;
+
+    /// `rms_norm_eps`, as the bits of the FP32 nearest to it.
+    const EPSILON: usize;
+
+    /// `tie_word_embeddings`: the head reads the embedding's table.
+    const TIED_EMBEDDINGS: bool;
+}
+
+/// A causal language model of size `G` whose projections hold form `P`: the base model, then the
+/// head that reads its rows.
+#[derive(DeviceSend)]
+pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
+    size: PhantomData<G>,
+    /// The form of the body's projections, by which a line's scope admits a checkpoint.
+    form: PhantomData<P>,
+    pub model: Model,
+    pub lm_head: Head,
+}
+
+impl<G: Geometry, Model, Head, P> ForCausalLM<G, Model, Head, P> {
+    pub const fn new(model: Model, lm_head: Head) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            model,
+            lm_head,
+        }
+    }
+}
+
+impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
+    for ForCausalLM<G, Model, Head, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ForCausalLM")
+            .field("model", &self.model)
+            .field("lm_head", &self.lm_head)
+            .finish()
+    }
+}
+
+/// The base model of size `G` whose projections hold form `P`: the body, and the constants that
+/// prepare each call's attention context.
+#[derive(DeviceSend)]
+pub struct BaseModel<G: Geometry, Body, Rotary, P = form::Affine> {
+    size: PhantomData<G>,
+    /// The form of the body's projections, by which a line's scope admits a checkpoint.
+    form: PhantomData<P>,
+    pub body: Body,
+    pub rotary_emb: Rotary,
+}
+
+impl<G: Geometry, Body, Rotary, P> BaseModel<G, Body, Rotary, P> {
+    pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            body,
+            rotary_emb,
+        }
+    }
+}
+
+impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
+    for BaseModel<G, Body, Rotary, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BaseModel")
+            .field("body", &self.body)
+            .field("rotary_emb", &self.rotary_emb)
+            .finish()
+    }
+}
+
+/// A sequence classifier of size `G` whose projections hold form `P`: the base model, then the
+/// scores of its last row.
+#[derive(DeviceSend)]
+pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine> {
+    size: PhantomData<G>,
+    /// The form of the body's projections, by which a line's scope admits a checkpoint.
+    form: PhantomData<P>,
+    pub model: Model,
+    pub score: Score,
+}
+
+impl<G: Geometry, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
+    pub const fn new(model: Model, score: Score) -> Self {
+        Self {
+            size: PhantomData,
+            form: PhantomData,
+            model,
+            score,
+        }
+    }
+}
+
+impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
+    for ForSequenceClassification<G, Model, Score, P>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ForSequenceClassification")
+            .field("model", &self.model)
+            .field("score", &self.score)
+            .finish()
+    }
+}
+
+/// One Qwen2 decoder layer.
+pub type Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add> =
+    transformer::PreNorm<
+        attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
+        Mlp,
+        Norm,
+        Add,
+    >;
+
+/// Source: vLLM `vllm/model_executor/models/qwen2.py`.
+pub type Qwen2ForCausalLM<
+    Embedding,
+    Qkv,
+    Position,
+    Write,
+    Read,
+    Attend,
+    Project,
+    Mlp,
+    Norm,
+    Add,
+    Head,
+    const DEPTH: usize,
+> = language::Decoder<
+    Embedding,
+    [Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add>; DEPTH],
+    Norm,
+    Head,
+>;
+
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
-/// history each row attends, and the envelope one launch of the catalog model is compiled for.
+/// history each row attends, and the envelope one launch of the model is compiled for.
 pub trait Decode {
     /// The rows a call runs at most when each attends its whole history as a work item.
     type Rows: AxisName;
@@ -280,34 +471,8 @@ where
     type Windows = Windows;
 }
 
-/// A decoder's hidden, feed-forward and vocabulary widths, its query head count, its attention
-/// groups and the vocabulary rows its head computes; a decoder of one group uses `First` only.
-pub struct Geometry<
-    Hidden,
-    Intermediate,
-    Vocabulary,
-    Queries,
-    First,
-    Second = First,
-    Compiled = Vocabulary,
->(
-    PhantomData<(
-        Hidden,
-        Intermediate,
-        Vocabulary,
-        Queries,
-        First,
-        Second,
-        Compiled,
-    )>,
-);
-
-marker!(
-    [Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled]
-    Geometry<Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled>
-);
-
-/// A [`Geometry`]'s axes by role.
+/// A published size of a decoder of one or two attention groups: its hidden, feed-forward and
+/// vocabulary widths, its query head count and its groups; one group is both `First` and `Second`.
 pub trait Shape: 'static {
     type Hidden: AxisName;
     type Intermediate: AxisName;
@@ -326,26 +491,6 @@ pub trait Shape: 'static {
             == Self::Queries::SIZE
         && <Self::Second as Attention>::Heads::SIZE * <Self::Second as Attention>::Groups::SIZE
             == Self::Queries::SIZE;
-}
-
-impl<Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled> Shape
-    for Geometry<Hidden, Intermediate, Vocabulary, Queries, First, Second, Compiled>
-where
-    Hidden: AxisName,
-    Intermediate: AxisName,
-    Vocabulary: AxisName,
-    Queries: AxisName,
-    First: Attention,
-    Second: Attention,
-    Compiled: AxisName,
-{
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type Compiled = Compiled;
-    type Queries = Queries;
-    type First = First;
-    type Second = Second;
 }
 
 /// A projection's parameter form: the leaf that projects `In`-wide rows to `Out` features of

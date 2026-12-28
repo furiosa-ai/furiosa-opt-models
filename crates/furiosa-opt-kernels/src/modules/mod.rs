@@ -18,7 +18,6 @@ pub mod multimodal;
 pub mod parallel;
 pub mod recurrent;
 pub mod residual;
-pub mod sharing;
 pub mod speculative;
 pub mod transformer;
 pub mod vision;

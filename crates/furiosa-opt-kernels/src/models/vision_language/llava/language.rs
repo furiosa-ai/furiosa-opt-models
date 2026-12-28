@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::catalog::Qwen2Layer;
+use crate::models::decoder::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;
@@ -133,9 +133,3 @@ axes![Queries = 32, Vocabulary = 32064, Windows = 8];
 
 /// The `rms_norm_eps` the decoder is compiled with.
 pub(super) const EPSILON: f32 = 1e-5;
-
-/// `rope_theta`: the base of the decoder's rotation.
-const THETA: f64 = 10000.0;
-
-/// `max_position_embeddings`: the positions the decoder serves.
-const POSITIONS: usize = 4096;

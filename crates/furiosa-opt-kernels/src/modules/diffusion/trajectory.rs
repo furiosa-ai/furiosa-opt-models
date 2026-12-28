@@ -2,7 +2,6 @@
 //! cascades of trajectories.
 
 use crate::Module;
-use crate::modules::generic::Either;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 values of a sample, a prediction or a schedule coefficient.
@@ -135,6 +134,12 @@ where
     }
 }
 
+/// The noise regime of a step, with the operands of the expert it selects.
+pub enum Regime<High, Low> {
+    High(High),
+    Low(Low),
+}
+
 /// Applies the high- or low-noise expert that the input's regime selects.
 #[derive(DeviceSend)]
 pub struct Experts<High, Low> {
@@ -145,7 +150,7 @@ pub struct Experts<High, Low> {
 /// The state holds the high expert's slot and the low expert's; the selected one is used.
 impl<'s, 'c, X, C, H, L, O, HighState, LowState, High, Low, Env: Copy>
     Module<(
-        (&X, (&'c C, Either<H, L>)),
+        (&X, (&'c C, Regime<H, L>)),
         Env,
         &'s mut (HighState, LowState),
     )> for Experts<High, Low>
@@ -159,16 +164,16 @@ where
         &self,
         device: &mut Device,
         ((latent, (condition, regime)), env, (high, low)): (
-            (&X, (&'c C, Either<H, L>)),
+            (&X, (&'c C, Regime<H, L>)),
             Env,
             &'s mut (HighState, LowState),
         ),
     ) -> Self::Output {
         match regime {
-            Either::Left(operands) => self
+            Regime::High(operands) => self
                 .high
                 .forward(device, ((latent, (condition, operands)), env, high)),
-            Either::Right(operands) => self
+            Regime::Low(operands) => self
                 .low
                 .forward(device, ((latent, (condition, operands)), env, low)),
         }

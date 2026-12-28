@@ -178,8 +178,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::diffusion::{Denoiser, Guider, Sampler};
-    use crate::modules::generic::{Layers, Unrolled};
+    use crate::modules::diffusion::{Guider, Sampler, Transformer};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
 
@@ -255,7 +254,7 @@ mod tests {
 
     /// The denoiser under a trajectory's prediction contract: a branch's time conditions it, and
     /// the branch's slot is the denoiser's, each layer's prefix in its own slot.
-    struct Prediction(Denoiser<Embed, Time, [Layer; 1], Head>);
+    struct Prediction(Transformer<Embed, Time, [Layer; 1], Head>);
 
     type Slot = [f64; 1];
 
@@ -373,13 +372,10 @@ mod tests {
             prepare: Prepare,
             denoise: Sampler {
                 predict: Guider {
-                    predict: Prediction(Denoiser {
+                    predict: Prediction(Transformer {
                         embedding: Embed,
                         conditioning: Time,
-                        body: Layers {
-                            layers: [Layer],
-                            kind: Unrolled,
-                        },
+                        body: [Layer],
                         head: Head,
                     }),
                     combine: Combine,

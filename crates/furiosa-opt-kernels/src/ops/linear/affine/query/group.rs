@@ -74,6 +74,12 @@ impl Group for Tiles<1> {
     }
 }
 
+/// What a period of a launch holds: a pair of tiles, or the single tile an odd launch ends with.
+pub enum PairOrTile<Pair, Tile> {
+    Pair(Pair),
+    Tile(Tile),
+}
+
 #[derive(Debug, Clone)]
 pub struct TilePair;
 

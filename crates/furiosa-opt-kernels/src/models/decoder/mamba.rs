@@ -1,15 +1,12 @@
-//! Mamba, by published size: a size's [`Geometry`] declares its dimensions and catalog
-//! composition.
+//! Mamba, by published size: a size's [`Geometry`] declares its dimensions.
 //!
 //! - Every size's mixer is twice as wide as its rows, with a 16-feature state, a 4-tap causal
 //!   convolution, and time steps projected through `ceil(hidden_size / 16)` features.
 //! - Every size's head reads its embedding's table, and its residual rows stay in FP32.
-//! - [`Model`] is the catalog's composition, over the [`MambaForCausalLM`] template.
 
 use crate::Module;
 pub use crate::models::Ids;
 use crate::models::ScalarTensor;
-use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};
@@ -193,8 +190,8 @@ pub type Decoder<
 >;
 
 /// Embeds the tokens, runs the layers unrolled, each with its own state, and normalizes.
-pub type Body<Embedding, Collection, Norm> =
-    language::Normalized<language::Backbone<Embedding, Layers<Collection, Unrolled>>, Norm>;
+pub type Body<Embedding, Layers, Norm> =
+    language::Normalized<language::Backbone<Embedding, Layers>, Norm>;
 
 /// The cast and norm of the residual rows are composite, so they lead the branch: a residual's norm
 /// place holds one norm.
@@ -357,36 +354,3 @@ impl Geometry for Size<"2.8b"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = true;
 }
-
-/// Source: vLLM `vllm/model_executor/models/mamba.py`.
-pub type MambaForCausalLM<
-    Embedding,
-    Norm,
-    InputProjection,
-    Convolution,
-    Selection,
-    Time,
-    Recurrence,
-    OutputGate,
-    OutputProjection,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = language::Decoder<
-    Embedding,
-    [residual::Residual<
-        Norm,
-        recurrent::Mamba<
-            InputProjection,
-            Convolution,
-            Selection,
-            Time,
-            Recurrence,
-            OutputGate,
-            OutputProjection,
-        >,
-        Add,
-    >; DEPTH],
-    Norm,
-    Head,
->;

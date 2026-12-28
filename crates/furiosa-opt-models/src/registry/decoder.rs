@@ -10,7 +10,7 @@ use crate::checkpoint::config::{
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
-use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
@@ -19,8 +19,8 @@ pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
         llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Hbm>,
         llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
-    >(llama::nvfp4::Size::SIZE, llama_nvfp4),
-    Implementation::of::<llama::fp8::ForCausalLM>(llama::fp8::Size::SIZE, llama_fp8),
+    >(<llama::nvfp4::Size<"8B">>::SIZE, llama_nvfp4),
+    Implementation::of::<llama::fp8::ForCausalLM>(<llama::fp8::Size<"8B">>::SIZE, llama_fp8),
     Implementation::of::<Model<llama::Size<"8B">, form::Affine, Hbm>>(
         <llama::Size<"8B">>::SIZE,
         root::<llama::Size<"8B">, form::Affine>,
@@ -228,11 +228,11 @@ fn qwen3_fp8(source: View<'_>) -> Result<&'static str, Error> {
 }
 
 fn llama_fp8(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::fp8::Size, form::TokenScaled>(source)
+    root::<llama::fp8::Size<"8B">, form::TokenScaled>(source)
 }
 
 fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::nvfp4::Size, form::Nvfp4BlockScaled<W4A16>>(source)
+    root::<llama::nvfp4::Size<"8B">, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {

@@ -2367,8 +2367,7 @@ impl<R: AxisName> PairFrequencies<R> {
 pub mod group {
     use super::SplitHalf;
     use crate::Module;
-    use crate::modules::generic::Either;
-    use crate::ops::linear::query::group::Group;
+    use crate::ops::linear::query::group::{Group, PairOrTile};
     use crate::ops::linear::query::{Cluster, SpreadCopies, Tile, fp8};
     use crate::tensor::live::Live;
     use crate::tensor::memory::{Hbm, Memory};
@@ -2627,14 +2626,14 @@ pub mod group {
     >
         Module<(
             (
-                Either<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
-                Either<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
+                PairOrTile<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
+                PairOrTile<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
             ),
             &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
         )> for super::Rotary<Head>
     {
         type Output = (
-            Either<
+            PairOrTile<
                 Rotated<
                     Cluster<QueryHeads>,
                     fp8::QuerySlices<P, QueryHeads>,
@@ -2648,7 +2647,7 @@ pub mod group {
                     Half,
                 >,
             >,
-            Either<
+            PairOrTile<
                 Rotated<
                     Cluster<KvHeads>,
                     fp8::PairSlices<P, KvHeads>,
@@ -2670,8 +2669,11 @@ pub mod group {
             device: &mut Device,
             ((queries, keys), &(rotation, rows)): (
                 (
-                    Either<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
-                    Either<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
+                    PairOrTile<
+                        fp8::Queries<P, QueryHeads, Head>,
+                        fp8::Queries<G, QueryHeads, Head>,
+                    >,
+                    PairOrTile<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
                 ),
                 &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
             ),
@@ -2685,7 +2687,7 @@ pub mod group {
                     .forward(device, (rotation, rows.start() / (G::SIZE * Tile::SIZE)))
             };
             match (queries, keys) {
-                (Either::Left(queries), Either::Left(keys)) => {
+                (PairOrTile::Pair(queries), PairOrTile::Pair(keys)) => {
                     let coefficients = paired(&mut *device);
                     let (q, k) = (
                         Stage.forward(&mut *device, &coefficients),
@@ -2693,11 +2695,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Left(queries),
-                        Either::Left(self.forward(device, (&keys, &k))),
+                        PairOrTile::Pair(queries),
+                        PairOrTile::Pair(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Right(queries), Either::Right(keys)) => {
+                (PairOrTile::Tile(queries), PairOrTile::Tile(keys)) => {
                     let coefficients = grouped(&mut *device);
                     let (q, k) = (
                         Stage.forward(&mut *device, &coefficients),
@@ -2705,11 +2707,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Right(queries),
-                        Either::Right(self.forward(device, (&keys, &k))),
+                        PairOrTile::Tile(queries),
+                        PairOrTile::Tile(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Left(queries), Either::Right(keys)) => {
+                (PairOrTile::Pair(queries), PairOrTile::Tile(keys)) => {
                     let (q, k) = (paired(&mut *device), grouped(&mut *device));
                     let (q, k) = (
                         Stage.forward(&mut *device, &q),
@@ -2717,11 +2719,11 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Left(queries),
-                        Either::Right(self.forward(device, (&keys, &k))),
+                        PairOrTile::Pair(queries),
+                        PairOrTile::Tile(self.forward(device, (&keys, &k))),
                     )
                 }
-                (Either::Right(queries), Either::Left(keys)) => {
+                (PairOrTile::Tile(queries), PairOrTile::Pair(keys)) => {
                     let (q, k) = (grouped(&mut *device), paired(&mut *device));
                     let (q, k) = (
                         Stage.forward(&mut *device, &q),
@@ -2729,8 +2731,8 @@ pub mod group {
                     );
                     let queries = self.forward(&mut *device, (&queries, &q));
                     (
-                        Either::Right(queries),
-                        Either::Left(self.forward(device, (&keys, &k))),
+                        PairOrTile::Tile(queries),
+                        PairOrTile::Pair(self.forward(device, (&keys, &k))),
                     )
                 }
             }

@@ -7,17 +7,17 @@
 //! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
 //!   refuses one its decoder does not serve as unsupported.
 //! - A call takes one `Cache` for each `cache::Spec` its limits list, and each request a
-//!   `cache::Table` for each; it borrows the views its decoder keeps of them, and reads no token ID
-//!   on the host.
+//!   `cache::Table` for each; it borrows the views its decoder keeps of them. Only a decoder that
+//!   keeps an embedding table on the host reads token IDs there.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
 //!   onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
 //!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
-//! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
-//!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
-//!   selected rows' outputs in kept order.
+//! - A `Root` of the decoder family is a decoder of one launch a call: the host plans the rows'
+//!   positions, cache slots, attention work and selected rows, and the launch writes the selected
+//!   rows' outputs in kept order.
 
 mod adapters;
 mod batch;
@@ -39,7 +39,7 @@ use crate::model::{HbmWeights, forward};
 use crate::registry::{self, ErasedDecoder, Implementation};
 use crate::tensor::{Delta, Dtype, Lazy, Staged, Tensor, alias, device, dtype, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::catalog::Geometry;
+use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
     self, BlockIndex, COLUMNS, Columns, Decode, ForCausalLM, ForSequenceClassification, Head,
@@ -766,7 +766,7 @@ impl<S: Describe> Served<device::Dram, S> {
     }
 }
 
-/// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
+/// A root of the decoder family, which a call launches once: of the size `Size`, writing
 /// each selected row's output in order, its projections running with the adapters `Adapting` gives.
 pub(crate) trait Root: Send + Sync {
     type Size: Geometry + Decode + 'static;
@@ -927,17 +927,17 @@ where
                 'a,
                 's,
                 'b,
-                llama::nvfp4::Size,
+                llama::nvfp4::Size<"8B">,
                 decoder::Layer,
-                decoder::Tokens<llama::nvfp4::Size>,
+                decoder::Tokens<llama::nvfp4::Size<"8B">>,
             >,
             Output = (),
         >,
 {
-    type Size = llama::nvfp4::Size;
+    type Size = llama::nvfp4::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::nvfp4::Size>> }];
+    type Selected = m![{ Symbol<decoder::Capacity<llama::nvfp4::Size<"8B">>> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -945,10 +945,10 @@ where
 
 /// FP8 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
 impl Root for llama::fp8::ForCausalLM {
-    type Size = llama::fp8::Size;
+    type Size = llama::fp8::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::fp8::Size>> }];
+    type Selected = m![{ Symbol<decoder::Capacity<llama::fp8::Size<"8B">>> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();

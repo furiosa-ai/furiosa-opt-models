@@ -2,12 +2,9 @@
 use super::encoder;
 use super::*;
 use crate::Module;
-use crate::models::vision_language::mllama::CrossLanguage;
-use crate::models::vision_language::mllama::GatedCross;
 pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention;
-use crate::modules::generic::{Branch, Interleave};
-use crate::modules::{feedforward::glu::Glu, language, transformer};
+use crate::modules::{feedforward::glu::Glu, language, multimodal, residual, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::pointwise::cast::Convert;
@@ -21,7 +18,7 @@ use crate::ops::{
     linear::Affine,
     normalization::Rms,
     pointwise::{
-        activation::Silu,
+        activation::{Silu, Tanh},
         add::Add,
         gated,
         multiply::{Multiply, RowScale},
@@ -30,31 +27,21 @@ use crate::ops::{
 };
 use std::marker::PhantomData;
 
-/// Catalog composition specialized to the checkpoint's text and vision sizes.
-pub type Model = CrossLanguage<
-    vision::Model,
-    Embedding,
-    Layer,
-    CrossAttention,
-    Mlp,
-    Norm,
-    ScalarTensor,
-    RowScale,
-    gated::Add,
-    Logits,
-    32,
-    8,
-    { &ORDER },
->;
+/// The image encoder and the decoder whose cross-attention layers read its features.
+pub type Model = multimodal::EncoderDecoder<vision::Model, Decoder>;
 
 /// Normalized text body followed by its vocabulary head.
 pub type Decoder = language::Readout<Body, Logits>;
 
 /// Token decoder with interleaved gated image attention and final RMS normalization.
-pub type Body = language::Normalized<
-    language::Backbone<Embedding, Interleave<([Layer; 32], [CrossLayer; 8]), { &ORDER }>>,
-    Norm,
->;
+pub type Body = language::Normalized<language::Backbone<Embedding, Layers>, Norm>;
+
+/// The self-attention and the gated cross-attention layers, each kind in checkpoint order.
+#[derive(DeviceSend)]
+pub struct Layers {
+    pub text: [Layer; TEXT],
+    pub cross: [CrossLayer; CROSS.len()],
+}
 
 /// Self-attention layers read the step's positions, cross layers the rows their gates keep; a
 /// layer's slot holds its cache, writes and history read, or for a cross layer its memory read.
@@ -69,7 +56,7 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
             memory,
         } = input;
         // Indexed borrows, since `each_ref` builds raw pointers that device code cannot lower.
-        let cross = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| {
+        let mut cross = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| {
             let (offsets, count) = &memory.read[index];
             let read = Read {
                 count,
@@ -81,17 +68,27 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
         let mut histories = states
             .each_mut()
             .map(|(cache, write, offsets)| (cache, &*write, step.read(offsets)));
-        let text = histories
+        let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        self.forward(
-            device,
-            (
-                &*tokens,
-                ((&step.positions, ()), &memory.rows),
-                &mut (text, cross),
-            ),
-        )
+        let layers = &self.body.body;
+        let mut hidden = self.body.embedding.forward(&mut *device, &*tokens);
+        for (period, slot) in cross.iter_mut().enumerate() {
+            let first = period * (PERIOD - 1);
+            #[unroll]
+            for offset in 0..PERIOD {
+                if offset == CROSS[0] {
+                    hidden = layers.cross[period]
+                        .forward(&mut *device, (hidden, &memory.rows, &mut *slot));
+                } else {
+                    let layer = first + offset - (offset > CROSS[0]) as usize;
+                    let env = (&step.positions, ());
+                    hidden =
+                        layers.text[layer].forward(&mut *device, (hidden, env, &mut text[layer]));
+                }
+            }
+        }
+        self.norm.forward(device, &hidden)
     }
 }
 
@@ -112,10 +109,11 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
         let mut text = histories
             .each_mut()
             .map(|(cache, write, read)| (&mut **cache, *write, &*read));
-        let hidden = self
-            .body
-            .text()
-            .forward(&mut *device, (&*tokens, (&step.positions, ()), &mut text));
+        let mut hidden = self.body.embedding.forward(&mut *device, &*tokens);
+        for (layer, slot) in text.iter_mut().enumerate() {
+            hidden = self.body.body.text[layer]
+                .forward(&mut *device, (hidden, (&step.positions, ()), slot));
+        }
         self.norm.forward(device, &hidden)
     }
 }
@@ -158,7 +156,14 @@ pub type Mlp = Glu<
 
 pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, ScalarTensor>;
 
-pub type CrossLayer = GatedCross<CrossAttention, Mlp, Norm, ScalarTensor, RowScale, gated::Add>;
+pub type CrossLayer = transformer::Gated<
+    transformer::PreNorm<
+        CrossAttention,
+        Mlp,
+        Norm,
+        residual::Gated<ScalarTensor, Tanh, RowScale, gated::Add>,
+    >,
+>;
 
 /// Normalized text queries attending to cached projected image keys and values.
 pub type CrossAttention =
@@ -298,13 +303,17 @@ pub struct Input<Q: AxisName, M = Memory<Q>> {
 /// Decoder positions occupied by cross-attention rather than self-attention layers.
 pub const CROSS: [usize; 8] = [3, 8, 13, 18, 23, 28, 33, 38];
 
-/// Layer execution order, with image-memory layers marked as the second branch.
-pub const ORDER: [Branch; 40] = {
-    let mut order = [Branch::First; 40];
-    let mut i = 0;
-    while i < CROSS.len() {
-        order[CROSS[i]] = Branch::Second;
-        i += 1;
+/// Self-attention layers.
+const TEXT: usize = 32;
+
+/// One layer of every `PERIOD` reads the image memory.
+const PERIOD: usize = CROSS[1] - CROSS[0];
+
+const _: () = {
+    let mut at = 0;
+    while at < CROSS.len() {
+        assert!(CROSS[at] == PERIOD * at + CROSS[0]);
+        at += 1;
     }
-    order
+    assert!(TEXT == CROSS.len() * (PERIOD - 1));
 };
