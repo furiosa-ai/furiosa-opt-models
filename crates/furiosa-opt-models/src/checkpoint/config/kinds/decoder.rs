@@ -497,6 +497,18 @@ pub(crate) mod mistral {
         pub(crate) fn quantization(&self) -> Option<&Quantization> {
             self.quantization.as_ref()
         }
+
+        /// Refuses a rotation other than the unscaled one of base `theta`.
+        pub(crate) fn unscaled(&self, theta: f32) -> io::Result<()> {
+            type HeadOf<G> = <<G as Shape>::First as Attention>::Head;
+            match self.frequencies == PairFrequencies::unscaled::<HeadOf<G>>(theta)? {
+                true => Ok(()),
+                false => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("this composition rotates by the unscaled frequencies of base {theta}"),
+                )),
+            }
+        }
     }
 
     impl<G: Shape, F, const N: usize, const EPSILON: usize, const SCALE: usize, Q: Query, T, R>
@@ -1587,6 +1599,96 @@ pub(crate) mod gemma4 {
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
+        }
+    }
+}
+
+pub(crate) mod muse_glimmer {
+    use crate::checkpoint::config::decoder::{Language, bind_spectrum};
+    use crate::checkpoint::config::{
+        self, Disabled, Literal, Positive, Size, compiled, scaling::Spectra,
+    };
+    use furiosa_opt_kernels::models::decoder::muse_glimmer::{
+        EPSILON, FULL, FullWindows, Head, Hidden, Intermediate, KvHeads, PERIOD, Queries, SLIDING,
+        THETA, Vocabulary, WINDOW,
+    };
+    use furiosa_opt_kernels::ops::functional::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
+    use furiosa_opt_std::prelude::AxisName;
+    use serde::Deserialize;
+    use std::io;
+
+    #[derive(Deserialize)]
+    struct Hf {
+        #[serde(flatten, deserialize_with = "config::text")]
+        text: Language<Text>,
+    }
+
+    /// The fields only this language configuration has, and the sizes its kernel compiles.
+    #[derive(Deserialize)]
+    #[expect(dead_code, reason = "parsing a field checks it")]
+    struct Text {
+        hidden_size: Size<Hidden>,
+        intermediate_size: Size<Intermediate>,
+        num_attention_heads: Size<Queries>,
+        vocab_size: Size<Vocabulary>,
+        hidden_activation: Literal<"silu">,
+        attention_bias: Disabled,
+        tie_word_embeddings: Disabled,
+        qk_scale_factor: Positive,
+        post_norm_eps: Positive,
+        /// Both keep the order of the logits, whose greatest alone a launch returns.
+        output_multiplier: Positive,
+        final_logit_softcapping: Positive,
+        max_position_embeddings: usize,
+        sliding_window: usize,
+        layer_rope_theta: Vec<f32>,
+        #[serde(flatten, deserialize_with = "config::flattened")]
+        spectra: Spectra,
+    }
+
+    /// Refuses a configuration outside the compiled composition.
+    pub(crate) fn check(document: &serde_json::Value) -> io::Result<()> {
+        let Hf { text } = config::parse(document)?;
+        let own = &text.extra;
+        let (heads, head) = (KvHeads::SIZE, Head::SIZE);
+        compiled(
+            "num_hidden_layers",
+            text.geometry.num_hidden_layers.get(),
+            SLIDING + FULL,
+        )?;
+        compiled(
+            "num_key_value_heads",
+            text.geometry.num_key_value_heads.get(),
+            heads,
+        )?;
+        compiled("head_dim", text.geometry.head_dim(), head)?;
+        let epsilon = f32::from_bits(EPSILON as u32);
+        compiled("rms_norm_eps", text.geometry.rms_norm_eps, Some(epsilon))?;
+        compiled("sliding_window", own.sliding_window, WINDOW)?;
+        let layers = (1..=SLIDING + FULL).map(|layer| match layer % PERIOD {
+            0 => ("full_attention".to_owned(), 0.0),
+            _ => ("sliding_attention".to_owned(), THETA),
+        });
+        let (types, bases): (Vec<String>, Vec<f32>) = layers.unzip();
+        compiled("layer_types", text.layer_types(), &types[..])?;
+        compiled("layer_rope_theta", &own.layer_rope_theta, &bases)?;
+        let rotary = bind_spectrum::<Head, Head>(own.spectra.of("sliding_attention")?)?;
+        compiled(
+            "rope_parameters",
+            rotary,
+            PairFrequencies::unscaled::<Head>(THETA)?,
+        )?;
+        let maximum = FullWindows::SIZE * Cache::SIZE;
+        match own.max_position_embeddings <= maximum {
+            true => Ok(()),
+            false => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "max_position_embeddings: found {}, compiled maximum {maximum}",
+                    own.max_position_embeddings
+                ),
+            )),
         }
     }
 }

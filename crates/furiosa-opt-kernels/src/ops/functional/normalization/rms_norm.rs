@@ -6,7 +6,7 @@ use crate::tensor::Weight;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub use gain::{InDm, IntraGain, Learned};
-pub(super) use spread::normalize;
+pub(super) use spread::{Features, normalize};
 
 mod gain;
 mod kernel;

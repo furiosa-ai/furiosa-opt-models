@@ -23,6 +23,8 @@ mod adapters;
 mod batch;
 pub mod cache;
 mod kinds;
+mod nemo;
+mod rows;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
@@ -261,7 +263,7 @@ where
     D::In<Staged>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
-        limits::<D::Size>(D::ADAPTERS, self.tiling)
+        D::limits(self.tiling)
     }
 
     fn output(&self) -> Output {
@@ -366,18 +368,8 @@ where
         let tiling = self.tiling;
         Box::pin(async move {
             let decoder = weights.check()?;
-            let limits = limits::<D::Size>(D::ADAPTERS, tiling);
-            let plan = Plan::new(batch, &limits, caches)?;
-            let &[cache] = caches else {
-                unreachable!("a planned call holds the one cache its limits list");
-            };
-            let mut blocks = cache.lend(|layers| {
-                let layers: Vec<_> = (layers.iter())
-                    .map(|layer| layer.clone().into_buffer())
-                    .collect();
-                CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
-            })?;
-            let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
+            let plan = Plan::new(batch, &D::limits(tiling), caches)?;
+            let rows = decoder.call(device, caches, plan, tiling).await?;
             rows.into_tensor::<Chip>()
         })
     }
@@ -648,13 +640,17 @@ impl<S: Describe> Served<host::Storage, S> {
             if asked.is_some_and(|asked| asked.get() != chips) {
                 return Err(Error::Unsupported {
                     name: "chips".into(),
-                    reason: "every implementation runs on one chip".into(),
+                    reason: match chips {
+                        1 => "the implementation runs on one chip".into(),
+                        chips => format!("the implementation runs on {chips} chips"),
+                    },
                 });
             }
-            if options.kv_cache.is_some_and(|dtype| dtype != Dtype::Bf16) {
+            let kv_cache = implementation.kv_cache();
+            if options.kv_cache.is_some_and(|dtype| dtype != kv_cache) {
                 return Err(Error::Unsupported {
                     name: "kv_cache".into(),
-                    reason: "every implementation caches keys and values in BF16".into(),
+                    reason: format!("the implementation caches keys and values in {kv_cache}"),
                 });
             }
             if options.layers.is_some() {
@@ -701,7 +697,7 @@ impl<S: Describe> Served<host::Storage, S> {
                 architecture,
                 size: implementation.size(),
                 precision,
-                kv_cache: Dtype::Bf16,
+                kv_cache,
                 chips,
                 window,
                 rows,
@@ -781,7 +777,7 @@ impl<S: Describe> Served<device::Dram, S> {
 /// A root of the decoder family, which a call launches once: of the size `Size`, writing
 /// each selected row's output in order, its projections running with the adapters `Adapting` gives.
 pub(crate) trait Root: Send + Sync {
-    type Size: Geometry + Decode + 'static;
+    type Size: 'static;
     /// The element type of a row's output.
     type Scalar: Scalar;
     /// The elements of one row's output.
@@ -794,15 +790,20 @@ pub(crate) trait Root: Send + Sync {
     const OUTPUT: Output;
     /// Chips a call's launch runs on.
     const CHIPS: usize;
+    /// The element type of the cached keys and values.
+    const CACHE: Dtype = Dtype::Bf16;
     /// Adapters a call runs at most.
     const ADAPTERS: usize = <Self::Adapting as Adapting<Self::Size>>::ADAPTERS;
 
-    /// Launches the call `batch` plans on the cache `blocks`, its rows' attention tiled as `tiling`
+    /// What a call may hold, its rows' attention tiled as `tiling` says.
+    fn limits(tiling: Tiling) -> Limits;
+
+    /// Launches the call `batch` plans on `caches`, one for each spec of the limits, its rows' attention tiled as `tiling`
     /// says, returning the kept rows once the device accepted it.
     fn call(
         &self,
         device: &mut Device,
-        blocks: &mut CacheBlocks<KvHeads, Head>,
+        caches: &[&Cache],
         batch: Plan<'_, Tree<Self>>,
         tiling: Tiling,
     ) -> impl Future<Output = Result<Rows<Self::Scalar, Self::Row>, Error>> + Send;
@@ -812,7 +813,7 @@ pub(crate) trait Root: Send + Sync {
 type Tree<R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::Adapter;
 
 /// What each layer's projections of the root `R` run with in a call of adapters.
-type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::States<'t>;
+type Held<'t, R> = <<R as Root>::Adapting as Applying<<R as Root>::Size>>::States<'t>;
 
 /// The outputs a launch of the root `R` writes, one for each row it may select.
 type Place<R> = HbmTensor<<R as Root>::Scalar, Chip, <R as Root>::Selected>;
@@ -834,20 +835,24 @@ macro_rules! launches {
         >>::TOPOLOGY
             .chips as usize;
 
+        fn limits(tiling: Tiling) -> Limits {
+            limits::<Self::Size>(Self::ADAPTERS, tiling)
+        }
+
         fn call(
             &self,
             device: &mut Device,
-            blocks: &mut CacheBlocks<KvHeads, Head>,
+            caches: &[&Cache],
             batch: Plan<'_, Tree<Self>>,
             tiling: Tiling,
         ) -> impl Future<Output = Result<Rows<Self::Scalar, Self::Row>, Error>> + Send {
-            run(self, device, blocks, batch, tiling)
+            run(self, device, caches, batch, tiling)
         }
     };
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
+impl<S: Geometry + Decode + 'static, B, P: Applying<S>> Root
     for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Hbm>, P>
 where
     Self: DeviceSend + Send + Sync,
@@ -871,8 +876,9 @@ where
 }
 
 /// The causal model over its size's own schedule is that model to a caller.
-impl<R: Root> Root for furiosa_opt_kernels::Optimized<R>
+impl<R: Root<Size: Geometry + Decode>> Root for furiosa_opt_kernels::Optimized<R>
 where
+    R::Adapting: Applying<R::Size>,
     Self: DeviceSend + Send + Sync,
     Slots<R::Size, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'t> Slots<R::Size, decoder::Layer<Held<'t, R>>>:
@@ -893,7 +899,7 @@ where
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for decoder::Over<S, B, P>
+impl<S: Geometry + Decode + 'static, B, P: Applying<S>> Root for decoder::Over<S, B, P>
 where
     Self: DeviceSend + Send + Sync,
     Slots<S, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
@@ -976,16 +982,20 @@ type Size8B = furiosa_opt_kernels::models::decoder::qwen3::Size<"8B">;
 
 /// The adapters a call of a root of the size `S` may run its rows with: LoRA terms of every dense
 /// BF16 projection, or none.
-pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
+pub(crate) trait Adapting<S: 'static> {
     /// An adapter: a PEFT checkpoint loaded as the root's adapter tree, or `Infallible`.
     type Adapter: Send + Sync + 'static;
-    /// Each layer's projections' states in a call that runs [`SLOTS`] adapters.
-    type States<'t>: States;
     /// Adapters a call runs at most.
     const ADAPTERS: usize;
 
     /// Open `checkpoint` in `host::Storage` as a memory-typed adapter without opening a device.
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error>;
+}
+
+/// The states a launch of the size `S` runs its adapters with.
+pub(crate) trait Applying<S: Geometry + Decode + 'static>: Adapting<S> {
+    /// Each layer's projections' states in a call that runs [`SLOTS`] adapters.
+    type States<'t>: States;
 
     /// Layer `layer`'s states with the call's adapters `held` and their `selections`.
     fn states<'t>(
@@ -1004,12 +1014,19 @@ where
     <S as Geometry>::Layers<decoder::Terms<S, Hbm>>: AsRef<[decoder::Terms<S, Hbm>]>,
 {
     type Adapter = decoder::Adapter<S, Hbm>;
-    type States<'t> = decoder::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
         Adapter::<host::Storage>::stored::<decoder::Adapter<S, Hbm>>(checkpoint)
     }
+}
+
+impl<S: Geometry + Decode + 'static> Applying<S> for form::Affine
+where
+    Self: Adapting<S, Adapter = decoder::Adapter<S, Hbm>>,
+    <S as Geometry>::Layers<decoder::Terms<S, Hbm>>: AsRef<[decoder::Terms<S, Hbm>]>,
+{
+    type States<'t> = decoder::Adapted<'t, S, SLOTS>;
 
     fn states<'t>(
         held: [&'t Self::Adapter; SLOTS],
@@ -1023,12 +1040,15 @@ where
 /// Channel-scaled projections add no update: their roots run no adapter.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     type Adapter = Infallible;
-    type States<'t> = ();
     const ADAPTERS: usize = 0;
 
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
         <Infallible as Adapting<S>>::adapter(checkpoint)
     }
+}
+
+impl<S: Geometry + Decode + 'static> Applying<S> for form::ChannelScaled {
+    type States<'t> = ();
 
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
@@ -1040,9 +1060,8 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
 }
 
 /// A root that runs no adapter refuses a load of one; no call holds one.
-impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
+impl<S: 'static> Adapting<S> for Infallible {
     type Adapter = Infallible;
-    type States<'t> = ();
     const ADAPTERS: usize = 0;
 
     fn adapter(_: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
@@ -1051,6 +1070,10 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
             reason: "the decoder's projections take no adapter".into(),
         })
     }
+}
+
+impl<S: Geometry + Decode + 'static> Applying<S> for Infallible {
+    type States<'t> = ();
 
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
@@ -1076,12 +1099,13 @@ impl<R: AxisName, W: AxisName> AxisName for Tables<R, W> {
 fn run<R>(
     root: &R,
     device: &mut Device,
-    layers: &mut CacheBlocks<KvHeads, Head>,
+    caches: &[&Cache],
     batch: Plan<'_, Tree<R>>,
     tiling: Tiling,
 ) -> impl Future<Output = Result<Rows<R::Scalar, R::Row>, Error>> + Send
 where
-    R: Root + DeviceSend,
+    R: Root<Size: Geometry + Decode> + DeviceSend,
+    R::Adapting: Applying<R::Size>,
     Slots<R::Size, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'t> Slots<R::Size, decoder::Layer<Held<'t, R>>>:
         TryFrom<Vec<decoder::Layer<Held<'t, R>>>> + DeviceSend,
@@ -1094,6 +1118,16 @@ where
     // The root is captured and launched in place, never held across an await: that `Send` check
     // erases lifetimes and cannot prove the root's higher-ranked bounds.
     async move {
+        let &[cache] = caches else {
+            unreachable!("a planned call holds the one cache its limits list");
+        };
+        let mut layers = cache.lend(|layers| {
+            let layers = (layers.iter())
+                .map(|layer| layer.clone().into_buffer())
+                .collect::<Vec<_>>();
+            CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
+        })?;
+        let layers = &mut *layers;
         let mut reads = batch.operands::<
                 decoder::Capacity<R::Size>,
                 <R::Size as Decode>::Reach,
@@ -1153,7 +1187,7 @@ where
                 let slots = (0..<R::Size as Geometry>::LAYERS)
                     .map(|at| -> decoder::Layer<Held<'_, R>> {
                         let states =
-                            <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                            <R::Adapting as Applying<R::Size>>::states(held, at, &selections);
                         (Default::default(), states)
                     })
                     .collect();
@@ -1204,7 +1238,8 @@ fn submit<'i, 'a, 'b, R, L>(
     place: Place<R>,
 ) -> Result<Place<R>, Error>
 where
-    R: Root + DeviceSend,
+    R: Root<Size: Geometry + Decode> + DeviceSend,
+    R::Adapting: Applying<R::Size>,
     Slots<R::Size, L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<Args<'i, 'a, 's, 'b, R::Size, L, Place<R>>, Output = ()>,
 {
@@ -1527,10 +1562,14 @@ mod tests {
         const OUTPUT: Output = Output::Tokens;
         const CHIPS: usize = 1;
 
+        fn limits(tiling: Tiling) -> Limits {
+            limits::<Size8B>(0, tiling)
+        }
+
         async fn call(
             &self,
             _: &mut Device,
-            _: &mut CacheBlocks<KvHeads, Head>,
+            _: &[&Cache],
             _: Plan<'_, Infallible>,
             _: Tiling,
         ) -> Result<Rows<i32, m![1]>, Error> {

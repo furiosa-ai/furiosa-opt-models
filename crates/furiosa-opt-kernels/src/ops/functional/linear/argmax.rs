@@ -89,12 +89,14 @@ impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
     }
 }
 
-impl<V: AxisName, Indices: Borrow<HbmTensor<i32, Chip, m![V]>>> Argmax<V, Chip, Indices> {
+impl<V: AxisName, Chips: M + 'static, Indices: Borrow<HbmTensor<i32, Chips, m![V]>>>
+    Argmax<V, Chips, Indices>
+{
     /// This argmax with its ranks in data memory, as columns a projection's passes read.
     pub(crate) fn to_dm<Hidden: AxisName>(
         &self,
         device: &mut Device,
-    ) -> Argmax<V, Chip, Columns<Hidden, V, i32>> {
+    ) -> Argmax<V, Chips, Columns<Hidden, V, i32, Chips>> {
         Argmax::new(ToDm::<Hidden>(PhantomData).forward(device, self.indices.borrow()))
     }
 }

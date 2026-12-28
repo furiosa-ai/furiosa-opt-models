@@ -871,7 +871,7 @@ def test_refuses_fp8_cache(tmp_path: Path) -> None:
         )
     )
     assert refusal.option == "model"
-    assert "every implementation caches keys and values in BF16" in refusal.requirement
+    assert "the implementation caches keys and values in BF16" in refusal.requirement
 
 
 @pytest.mark.usefixtures("platform_env")

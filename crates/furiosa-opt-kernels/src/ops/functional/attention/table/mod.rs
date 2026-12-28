@@ -115,7 +115,6 @@ pub type BlockCounts<Rows, Windows, Chips = Chip> = HbmTensor<i32, Chips, m![Win
 
 /// Marks a token outside the visible history; masked attention assigns it zero mass.
 /// Kernels compare a staged bias with zero, so it masks as the device's own `-inf` masks do.
-#[cfg(test)]
 pub const PADDING_BIAS: f32 = -1e30;
 
 /// Caller-owned block IDs and visibility for one logical history.

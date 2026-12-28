@@ -41,13 +41,9 @@ use furiosa_opt_std::prelude::*;
 use crate::Error;
 use crate::checkpoint::impls::{
     HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, mapped,
-    normed, replicated,
+    normed, ready_raw, replicated,
 };
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-
-fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
-    Arc::new(move || Ok(values.clone()))
-}
 
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static>(
     loader: &mut Loader<'_>,

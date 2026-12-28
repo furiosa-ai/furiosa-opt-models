@@ -35,21 +35,29 @@ const WEIGHTS: usize = 9 * PAGE;
 /// The most vocabulary rows a pass holds.
 const ROWS: usize = 264;
 
+/// The most passes unrolled together: each keeps the address of its own slot in the scratchpad,
+/// which holds fewer than 64 of them.
+const RUN: usize = 48;
+
 /// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
 const STEP: usize = 8;
 
-/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS` and whole
-/// multiples of `STEP`, that split the slice's `Block` of rows into passes.
+/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS`, whole multiples of
+/// `STEP` and two passes within `WEIGHTS`, that split the slice's block of rows into passes.
 #[derive(Clone, Debug)]
-pub(crate) struct Pass<Block>(PhantomData<Block>);
+pub(crate) struct Pass<Hidden, V>(PhantomData<(Hidden, V)>);
 
-impl<Block: M + 'static> AxisName for Pass<Block> {
+impl<Hidden: AxisName, V: AxisName> AxisName for Pass<Hidden, V> {
     const NAME: Ident = Ident::new("Pass");
 
-    const SIZE: usize = pass(<Block as M>::SIZE, ROWS, STEP);
+    const SIZE: usize = {
+        let fit = WEIGHTS / (2 * 2 * <Chunk<Hidden> as M>::SIZE);
+        let most = if fit < ROWS { fit } else { ROWS };
+        pass(<Block<Hidden, V> as M>::SIZE, most, STEP)
+    };
 }
 
-pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Block<Hidden, V>>>;
+pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Hidden, V>>;
 
 /// The hidden features each slice contracts, its block of every hidden row.
 #[derive(Clone, Debug)]
@@ -58,7 +66,10 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = chunk(Hidden::SIZE);
+    const SIZE: usize = chunk(
+        Hidden::SIZE,
+        <normalization::Chunk<Hidden> as AxisName>::SIZE,
+    );
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
@@ -312,27 +323,41 @@ fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     weight: &HbmTensor<bf16, Chips, m![V, Hidden]>,
     mut pass: impl FnMut(&mut Device, &Weights<Chips, Hidden, V>, usize),
 ) {
-    let mut current: Weights<Chips, Hidden, V> = weight
-        .view()
-        .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-            V / ({ Block<Hidden, V> }),
-            V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-        ]>(0)
-        .to_dm(&mut device.tdma);
-    #[unroll]
-    for at in 0..<Passes<Hidden, V> as M>::SIZE {
-        let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
-        if at + 1 < <Passes<Hidden, V> as M>::SIZE {
-            weight
-                .view()
-                .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                    V / ({ Block<Hidden, V> }),
-                    V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-                ]>(at + 1)
-                .to_dm_view(&mut device.tdma, next.view_mut());
+    let mut run = |device: &mut Device, start: usize| {
+        let mut current: Weights<Chips, Hidden, V> = weight
+            .view()
+            .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
+                V / ({ Block<Hidden, V> }),
+                V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
+            ]>(start)
+            .to_dm(&mut device.tdma);
+        #[unroll]
+        for step in 0..const { together(<Passes<Hidden, V> as M>::SIZE) } {
+            let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
+            if step + 1 < const { together(<Passes<Hidden, V> as M>::SIZE) } {
+                weight
+                    .view()
+                    .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
+                        V / ({ Block<Hidden, V> }),
+                        V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
+                    ]>(start + step + 1)
+                    .to_dm_view(&mut device.tdma, next.view_mut());
+            }
+            pass(&mut *device, &current, start + step);
+            current = next;
         }
-        pass(&mut *device, &current, at);
-        current = next;
+    };
+    if const { <Passes<Hidden, V> as M>::SIZE <= RUN } {
+        run(device, 0);
+    } else {
+        for at in
+            0..const { <Passes<Hidden, V> as M>::SIZE / together(<Passes<Hidden, V> as M>::SIZE) }
+        {
+            run(
+                &mut *device,
+                at * const { together(<Passes<Hidden, V> as M>::SIZE) },
+            );
+        }
     }
 }
 
@@ -368,7 +393,7 @@ fn stage<
     type Slices<Hidden, V> = Slice<Hidden, V>;
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16], Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
         Contramap::<
             TrfTensor<_, _, _, _, _, _>,
             Routed<
@@ -465,12 +490,26 @@ fn stage<
     }
 }
 
-/// Hidden features each slice contracts.
-const fn chunk(hidden: usize) -> usize {
-    match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
+/// Hidden features each slice contracts: whole runs of the `feature` ones a slice of the input
+/// rows holds.
+const fn chunk(hidden: usize, feature: usize) -> usize {
+    let mut chunk = match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
         true => hidden / 16,
         false => hidden / 32,
+    };
+    while !chunk.is_multiple_of(feature) {
+        chunk *= 2;
     }
+    chunk
+}
+
+/// The passes unrolled together of `passes`: the most, at most [`RUN`], that split them evenly.
+const fn together(passes: usize) -> usize {
+    let mut run = if passes < RUN { passes } else { RUN };
+    while !passes.is_multiple_of(run) {
+        run -= 1;
+    }
+    run
 }
 
 /// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a

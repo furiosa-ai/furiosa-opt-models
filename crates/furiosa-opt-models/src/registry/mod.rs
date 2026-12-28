@@ -27,9 +27,9 @@ pub(crate) mod erased;
 
 pub(crate) use erased::{Decoder as ErasedDecoder, Encoder as ErasedEncoder};
 
-use crate::Error;
 use crate::checkpoint::{Checkpoint, Quantization, View};
 use crate::model::encoder::{Clip, Image};
+use crate::{Dtype, Error};
 use furiosa_opt_kernels::models::decoder::Tiling;
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -128,8 +128,8 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForCausalLM", &[]),
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
-    ("Gemma4ForCausalLM", &[]),
-    ("Gemma4ForConditionalGeneration", &[]),
+    ("Gemma4ForCausalLM", decoder::GEMMA4),
+    ("Gemma4ForConditionalGeneration", decoder::GEMMA4),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
     ("GemmaForCausalLM", &[]),
@@ -238,7 +238,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MossTTSNanoForCausalLM", &[]),
     ("MossTTSRealtime", &[]),
     ("MuseGlimmerAssistantModel", &[]),
-    ("MuseGlimmerForCausalLM", &[]),
+    ("MuseGlimmerForCausalLM", decoder::MUSE_GLIMMER),
     ("NanbeigeForCausalLM", &[]),
     ("NanbeigeForSequenceClassification", &[]),
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/audex/audex_thinker.py>.
@@ -515,7 +515,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MiniCPMV", &[]),
     ("MiniCPMV4_6ForConditionalGeneration", &[]),
     ("MiniMaxM3SparseForConditionalGeneration", &[]),
-    ("Mistral3ForConditionalGeneration", &[]),
+    ("Mistral3ForConditionalGeneration", decoder::MISTRAL3),
     // Cross attention keeps immutable encoder memory and independently gated, masked residuals.
     // Source: <https://github.com/sgl-project/sglang/blob/v0.5.19/python/sglang/srt/models/mllama.py#L563>.
     ("MllamaForConditionalGeneration", &[]),
@@ -527,7 +527,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MossTranscribeDiarizeForConditionalGeneration", &[]),
     ("MossVLForConditionalGeneration", &[]),
     ("MultiModalityCausalLM", &[]),
-    ("MuseGlimmerForConditionalGeneration", &[]),
+    ("MuseGlimmerForConditionalGeneration", decoder::MUSE_GLIMMER),
     ("NVILAForConditionalGeneration", &[]),
     ("NVILALiteForConditionalGeneration", &[]),
     ("NVLM_D", &[]),
@@ -789,6 +789,7 @@ pub(crate) struct Implementation {
 enum Entry {
     Decoder {
         chips: usize,
+        kv_cache: Dtype,
         adapters: usize,
         /// The decoder a tiling selects, in a load for adapters when the flag is set.
         serve: fn(

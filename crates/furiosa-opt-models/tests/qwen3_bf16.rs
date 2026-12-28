@@ -802,7 +802,7 @@ fn refusals_read_no_weight() {
             (
                 "unsupported",
                 "chips",
-                "every implementation runs on one chip".into(),
+                "the implementation runs on one chip".into(),
             ),
         ),
         (
@@ -810,7 +810,7 @@ fn refusals_read_no_weight() {
             (
                 "unsupported",
                 "kv_cache",
-                "every implementation caches keys and values in BF16".into(),
+                "the implementation caches keys and values in BF16".into(),
             ),
         ),
         (

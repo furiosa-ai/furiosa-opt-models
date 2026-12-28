@@ -635,13 +635,13 @@ def test_refuses_scored_requests(
         ),
         pytest.param(
             DEFAULT | {"serve": [CACHE_DTYPE, "fp8_e4m3"]},
-            "kv_cache: unsupported, every implementation caches keys and values in BF16",
+            "kv_cache: unsupported, the implementation caches keys and values in BF16",
             marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
-            "chips: unsupported, every implementation runs on one chip",
+            "chips: unsupported, the implementation runs on one chip",
             marks=pytest.mark.feature(
                 "Tensor parallelism over a compiled chip count", when="unsupported"
             ),

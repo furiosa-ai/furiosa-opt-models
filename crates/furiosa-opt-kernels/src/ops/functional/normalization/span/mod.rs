@@ -226,11 +226,6 @@ mod tests {
         type Last = Rows<4>;
     }
 
-    impl Tiled for Hidden<5120> {
-        type Capacity = Rows<125>;
-        type Last = Rows<6>;
-    }
-
     impl Tiled for Hidden<6656> {
         type Capacity = Rows<125>;
         type Last = Rows<6>;

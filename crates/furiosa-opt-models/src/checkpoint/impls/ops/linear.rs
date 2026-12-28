@@ -25,8 +25,8 @@ use super::super::{
 };
 use crate::Error;
 use crate::checkpoint::quantization::{nvfp4_codes, nvfp4_scales};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::{Dtype, Source};
+use crate::checkpoint::{Children, Load, Loader};
+use crate::tensor::Source;
 
 parameters! {
     Affine<Matrix, Offset> { weight: Matrix, bias: Offset }
@@ -288,22 +288,6 @@ leaves! {
     { weight: T, bias: B; shape: PhantomData }
 }
 
-fn tiled_blocks_reader<I: AxisName, O: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
-    let shape = [O::SIZE, I::SIZE / 16];
-    loader.reader(
-        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
-            true => Ok(()),
-            false => Err(format!("expected F8_E4M3 {shape:?}")),
-        },
-        |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
-            true => Err("block scales must be finite and nonnegative".into()),
-            false => Checkpoint::packed(view.data().to_vec()),
-        },
-    )
-}
-
 // nvfp4::tiled::Scales
 
 fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, Error> {
@@ -351,7 +335,7 @@ where
                 load_host(l, nvfp4_codes::<Chip, I, O>)
             }))?;
             let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
-                load_host(l, tiled_blocks_reader::<I, O>)
+                load_host(l, quant::nvfp4_scale_reader::<I, O>)
             }))?;
             let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
             let ((weight, weight_scale), contract) =

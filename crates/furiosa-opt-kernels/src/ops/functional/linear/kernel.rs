@@ -1,7 +1,7 @@
 use crate::ops::primitives::fold::dot::products::{
     Before, Between, Finish, Products, Stay, Through, Turned,
 };
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, SLICES, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -14,6 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
+use crate::ops::functional::normalization::{self, Part};
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -263,25 +264,54 @@ impl<D: Scalar> AxisName for Step<D> {
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
+/// The inputs a transposed route spreads: all of them, or one packet's where none can take it.
+#[derive(Clone, Debug)]
+struct Routable<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Routable<In, Out, Rows> {
+    const NAME: Ident = Ident::new("Routable");
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => In::SIZE,
+        false => 16,
+    };
+}
+
+/// The inputs of a part on a transposed route.
+#[derive(Clone, Debug)]
+struct RoutedPart<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for RoutedPart<In, Out, Rows> {
+    const NAME: Ident = Ident::new("RoutedPart");
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => <Chunked<In, Out> as M>::SIZE,
+        false => 16,
+    };
+}
+
 /// A part's inputs rounded up to whole packets.
 #[derive(Clone, Debug)]
 struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Whole<In, Out, Rows> {
     const NAME: Ident = Ident::new("Whole");
-    const SIZE: usize = <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE);
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE),
+        false => 16 * SLICES,
+    };
 }
 
 /// A part's inputs in whole packets. The compiler checks this mapping for every tiling, though
-/// only a part that needs no padding routes transposed.
-type Packeted<In, Out, Rows> = m![{ Chunked<In, Out> } # ({ Symbol<Whole<In, Out, Rows>> })];
+/// only a part that needs no padding routes transposed, so any other fills the slices with padding.
+type Packeted<In, Out, Rows> = m![
+    In % ({ Symbol<RoutedPart<In, Out, Rows>> }) # ({ Symbol<Whole<In, Out, Rows>> })
+];
 
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
     m![
-        { Parts<In, Out> },
+        In % ({ Symbol<Routable<In, Out, Rows>> }) / ({ Symbol<RoutedPart<In, Out, Rows>> }),
         { Layout<Rows>::Lanes },
         { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
     ],
@@ -712,32 +742,32 @@ impl<Rows: AxisName, In: AxisName> Stored for HbmTensor<bf16, m![1], m![Rows, In
     }
 }
 
-/// Rows stored in groups of eight, sixteen features a block: a lane group's rows of one block
+/// Rows stored in groups of eight, a norm's feature chunk a block: a lane group's rows of one block
 /// are contiguous.
 impl<Rows: AxisName, In: AxisName> Stored
-    for HbmTensor<bf16, m![1], m![Rows / 8, In / 16, Rows % 8, In % 16]>
+    for HbmTensor<bf16, m![1], m![Rows / 8, { Part<In> }, Rows % 8, { normalization::Offset<In> }]>
 {
     type Rows = Rows;
     type Band = m![
         { Of<Rows> } = 1 # ({ Of<Rows> }),
         { Layout<Line>::Groups },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
     type BandMut = m![
         { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
         { Layout<Line>::Groups },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
     type Group = m![
         { Of<Rows> } = 1 # ({ Of<Rows> }),
         { Layout<Line>::Selected },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
@@ -747,9 +777,9 @@ impl<Rows: AxisName, In: AxisName> Stored
             self.view().reshape::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
-                In / 16,
+                { Part<In> },
                 { Layout<Line>::Lanes },
-                In % 16
+                { normalization::Offset<In> }
             ]>()
         }
         .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
@@ -766,9 +796,9 @@ impl<Rows: AxisName, In: AxisName> Stored
             self.view_mut().reshape::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
-                In / 16,
+                { Part<In> },
                 { Layout<Line>::Lanes },
-                In % 16
+                { normalization::Offset<In> }
             ]>()
         }
         .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
@@ -1279,6 +1309,12 @@ impl<In: AxisName, Out: AxisName> Linear<In, Out> {
     }
 }
 
+/// Whether a part's lanes and whole packets fill the slices, as a transposed route needs.
+const fn transposes<In: AxisName, Out: AxisName, Rows: AxisName>() -> bool {
+    let (chunk, packet) = (<Chunked<In, Out> as M>::SIZE, <Packet<Rows> as M>::SIZE);
+    <Parts<In, Out> as M>::SIZE * axis::Lanes::<Rows>::SIZE * chunk.div_ceil(packet) == SLICES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,7 +1327,11 @@ mod tests {
     axes![Envelope = 256, Hidden = 4096, Narrow = 1024, Wide = 6144];
 
     type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
-    type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
+    type Grouped<W> = HbmTensor<
+        bf16,
+        m![1],
+        m![Envelope / 8, { Part<W> }, Envelope % 8, { normalization::Offset<W> }],
+    >;
     type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.

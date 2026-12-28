@@ -1,20 +1,25 @@
 //! The decoder implementations, one per size, and the checkpoints each one serves.
 
 use super::{Entry, ErasedDecoder, Implementation, Matcher, PREFIX};
-use crate::Error;
 use crate::checkpoint::config::{
-    Family,
+    Family, compiled,
     decoder::{Required, admits},
-    kinds, refusal_load,
+    kinds, language, refusal_load,
 };
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
+use crate::{Dtype, Error};
 use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::Geometry;
+use furiosa_opt_kernels::models::decoder::gemma4::{self, large};
 use furiosa_opt_kernels::models::decoder::llama::dense::{llama3_8b, mistral_7b};
 use furiosa_opt_kernels::models::decoder::qwen3::dense;
-use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
+use furiosa_opt_kernels::models::decoder::{
+    Base, Classifier, Model, Tiling, form, llama, mistral, muse_glimmer, qwen3,
+};
+use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::QueryScale;
+use furiosa_opt_kernels::ops::functional::rotary::PairFrequencies;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
@@ -27,10 +32,26 @@ pub(super) const LLAMA: &[Implementation] = &[
     ),
 ];
 
-pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<mistral_7b::ForCausalLM>(
-    <llama::Size<"Mistral-7B">>::SIZE,
-    root::<llama::Size<"Mistral-7B">, form::Affine>,
-)];
+pub(super) const MISTRAL: &[Implementation] = &[
+    Implementation::of::<mistral_7b::ForCausalLM>(
+        <llama::Size<"Mistral-7B">>::SIZE,
+        root::<llama::Size<"Mistral-7B">, form::Affine>,
+    ),
+    Implementation::of::<mistral::nemo::ForCausalLM>("Mistral-Nemo-12B", mistral_nemo),
+];
+
+pub(super) const MISTRAL3: &[Implementation] =
+    &[Implementation::nested::<mistral::ministral::ForCausalLM>(
+        <mistral::ministral::Size<"14B">>::SIZE,
+        ministral,
+    )];
+
+pub(super) const GEMMA4: &[Implementation] =
+    &[Implementation::nested::<large::ForCausalLM>("31B", gemma4)];
+
+pub(super) const MUSE_GLIMMER: &[Implementation] = &[Implementation::nested::<
+    muse_glimmer::ForCausalLM,
+>("30B", muse_glimmer)];
 
 pub(super) const QWEN3: &[Implementation] = &[
     Implementation::of::<dense::b0_6::ForCausalLM>(
@@ -129,18 +150,44 @@ impl Implementation {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
             assert!(A::CHIPS == F::CHIPS);
+            assert!(A::CACHE as usize == F::CACHE as usize);
         }
         Self {
             size,
             match_checkpoint,
             entry: Entry::Decoder {
                 chips: A::CHIPS,
+                kv_cache: A::CACHE,
                 adapters: A::ADAPTERS,
                 serve: |tiling, _, checkpoint, scope, quantization| match tiling {
                     Tiling::Adaptive => {
                         decoder::serve::<A>(tiling, checkpoint, scope, quantization)
                     }
                     Tiling::Fixed => decoder::serve::<F>(tiling, checkpoint, scope, quantization),
+                },
+            },
+        }
+    }
+
+    /// The decoder `D` of a multimodal checkpoint, which nests the language model's config: a load
+    /// reads that part alone.
+    const fn nested<D>(size: &'static str, match_checkpoint: Matcher) -> Self
+    where
+        D: Transfer<In<Hbm> = D> + Root + 'static,
+        D::In<Lazy>: Load,
+        D::In<Delta>: Load,
+        D::In<Staged>: Send + Sync + 'static,
+    {
+        Self {
+            size,
+            match_checkpoint,
+            entry: Entry::Decoder {
+                chips: D::CHIPS,
+                kv_cache: D::CACHE,
+                adapters: D::ADAPTERS,
+                serve: |tiling, _, checkpoint, scope, quantization| {
+                    let checkpoint = language_part(checkpoint);
+                    decoder::serve::<D>(tiling, checkpoint, scope, quantization)
                 },
             },
         }
@@ -164,6 +211,7 @@ impl Implementation {
             match_checkpoint,
             entry: Entry::Decoder {
                 chips: D::CHIPS,
+                kv_cache: D::CACHE,
                 adapters: D::ADAPTERS,
                 serve: |tiling, adapters, checkpoint, scope, quantization| match adapters {
                     true => decoder::serve::<D>(tiling, checkpoint, scope, quantization),
@@ -221,6 +269,14 @@ impl Implementation {
         }
     }
 
+    /// The element type of the decoder's cached keys and values.
+    pub(crate) fn kv_cache(&self) -> Dtype {
+        match self.entry {
+            Entry::Decoder { kv_cache, .. } => kv_cache,
+            _ => unreachable!("choose_decoder selects a decoder implementation"),
+        }
+    }
+
     /// Adapters a call of the decoder runs at most: none when its projections take none.
     pub(crate) fn adapters(&self) -> usize {
         match self.entry {
@@ -265,6 +321,64 @@ fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
     root::<llama::nvfp4::Size<"8B">, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
+fn mistral_nemo(source: View<'_>) -> Result<&'static str, Error> {
+    let config = <kinds::decoder::mistral::Config>::parse(source.config()).map_err(refusal_load)?;
+    config
+        .unscaled(mistral::nemo::THETA)
+        .map_err(refusal_load)?;
+    admits::<mistral::Quantized>(source).map(|()| "")
+}
+
+/// `checkpoint` with its nested language config as its config: untied where it declares no tying, as
+/// the class defaults.
+fn language_part(mut checkpoint: Checkpoint) -> Checkpoint {
+    if let Some(config) = checkpoint.configs.get_mut("config.json")
+        && let Ok(text) = language(config)
+    {
+        let mut text = text.into_owned();
+        if let Some(fields) = text.as_object_mut() {
+            fields.entry("tie_word_embeddings").or_insert(false.into());
+        }
+        *config = text;
+    }
+    checkpoint
+}
+
+/// Matches Ministral 3's language model beside an image encoder, which the load leaves unread.
+fn ministral(source: View<'_>) -> Result<&'static str, Error> {
+    use mistral::{LAYERS, NORM_EPSILON, SCORE_SCALE, ministral};
+    type Config = kinds::decoder::mistral::Config<
+        ministral::Size<"14B">,
+        form::Affine,
+        LAYERS,
+        NORM_EPSILON,
+        SCORE_SCALE,
+        QueryScale,
+    >;
+    let text = language(source.config()).map_err(refusal_load)?;
+    Config::parse(&text).map_err(refusal_load)?;
+    admits::<form::Affine>(source).map(|()| "language_model")
+}
+
+/// Matches Gemma 4 31B's language model beside its vision tower, which the load leaves unread.
+fn gemma4(source: View<'_>) -> Result<&'static str, Error> {
+    use large::{FULL, Projections, SLIDING, THETA, WINDOW, full, sliding};
+    type Config = kinds::decoder::gemma4::Config<gemma4::Size<"31B">, Projections, SLIDING, FULL>;
+    let text = language(source.config()).map_err(refusal_load)?;
+    let config = Config::parse(&text).map_err(refusal_load)?;
+    compiled("sliding_window", config.window, WINDOW).map_err(refusal_load)?;
+    let bases = PairFrequencies::unscaled::<sliding::Head>(THETA[0])
+        .and_then(|own| Ok((own, PairFrequencies::unscaled::<full::Head>(THETA[1])?)));
+    let bases = bases.map_err(refusal_load)?;
+    compiled("rope_parameters", config.rotary, bases).map_err(refusal_load)?;
+    admits::<Projections>(source).map(|()| "")
+}
+
+fn muse_glimmer(source: View<'_>) -> Result<&'static str, Error> {
+    kinds::decoder::muse_glimmer::check(source.config()).map_err(refusal_load)?;
+    admits::<form::BlockScaled>(source).map(|()| "")
+}
+
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
     G::parse(config).map(drop).map_err(refusal_load)
 }
@@ -273,11 +387,10 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
-    use crate::model::decoder::{Output, Plan, Root};
+    use crate::model::decoder::{Cache, Limits, Output, Plan, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
-    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
-    use furiosa_opt_kernels::tensor::cache::Blocks;
+    use furiosa_opt_kernels::models::decoder::{Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_std::prelude::{Broadcast, Device, m};
     use serde_json::{Value, json};
@@ -342,10 +455,14 @@ pub(super) mod tests {
         };
         const CHIPS: usize = 2;
 
+        fn limits(_: Tiling) -> Limits {
+            unreachable!("a registry test plans no call")
+        }
+
         async fn call(
             &self,
             _: &mut Device,
-            _: &mut Blocks<KvHeads, Head>,
+            _: &[&Cache],
             _: Plan<'_, Infallible>,
             _: Tiling,
         ) -> Result<Rows<i32, m![1]>, Error> {
@@ -533,5 +650,71 @@ pub(super) mod tests {
             ..Default::default()
         };
         assert_eq!(llama_nvfp4(source.view()).unwrap(), "");
+    }
+
+    /// Ministral 3's language model reads every tensor its checkpoint stores for it and leaves the
+    /// image encoder's; an absent one is named.
+    #[test]
+    fn ministral_takes_the_language_tensors_of_its_checkpoint() {
+        use crate::checkpoint::load_at;
+        use crate::tensor::Lazy;
+        use furiosa_opt_kernels::models::decoder::mistral::ministral::ForCausalLM;
+
+        let zeros = |shape: &[usize]| {
+            let bytes = vec![0; 2 * shape.iter().product::<usize>()];
+            Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap()
+        };
+        let config = json!({"text_config": {
+            "vocab_size": 131072, "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1,
+                "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
+                "rope_theta": 1000000000.0, "rope_type": "yarn",
+            },
+        }});
+        let mut checkpoint = Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            ..Default::default()
+        };
+        let mut store = |name: String, shape: &[usize]| {
+            checkpoint.tensors.insert(name, zeros(shape));
+        };
+        store("vision_tower.ln_pre.weight".into(), &[1024]);
+        store("language_model.lm_head.weight".into(), &[131072, 5120]);
+        store(
+            "language_model.model.embed_tokens.weight".into(),
+            &[131072, 5120],
+        );
+        store("language_model.model.norm.weight".into(), &[5120]);
+        for layer in 0..40 {
+            for (name, shape) in [
+                ("input_layernorm", &[5120][..]),
+                ("post_attention_layernorm", &[5120]),
+                ("self_attn.q_proj", &[4096, 5120]),
+                ("self_attn.k_proj", &[1024, 5120]),
+                ("self_attn.v_proj", &[1024, 5120]),
+                ("self_attn.o_proj", &[5120, 4096]),
+                ("mlp.gate_proj", &[16384, 5120]),
+                ("mlp.up_proj", &[16384, 5120]),
+                ("mlp.down_proj", &[5120, 16384]),
+            ] {
+                store(
+                    format!("language_model.model.layers.{layer}.{name}.weight"),
+                    shape,
+                );
+            }
+        }
+        let mut checkpoint = super::language_part(checkpoint);
+        let load = |checkpoint: &Checkpoint| {
+            load_at::<<ForCausalLM as Transfer>::In<Lazy>>(checkpoint.view(), "language_model")
+                .map(drop)
+        };
+        load(&checkpoint).unwrap();
+        let name = "language_model.model.layers.3.mlp.down_proj.weight";
+        assert!(checkpoint.tensors.remove(name).is_some());
+        match load(&checkpoint) {
+            Err(Error::Missing(names)) => assert_eq!(names, [name]),
+            other => panic!("{other:?}"),
+        }
     }
 }

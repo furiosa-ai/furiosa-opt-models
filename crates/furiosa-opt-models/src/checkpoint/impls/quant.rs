@@ -31,7 +31,7 @@ use crate::checkpoint::quantization::{
     nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
-use crate::tensor::Source;
+use crate::tensor::{Dtype, Source};
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 const FP8_SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
@@ -364,6 +364,23 @@ where
     }
 }
 
+/// The E4M3 scales of a weight's rows, one for each sixteen of its inputs.
+pub(super) fn nvfp4_scale_reader<I: AxisName, O: AxisName>(
+    loader: &mut Loader<'_>,
+) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
+    let shape = [O::SIZE, I::SIZE / 16];
+    loader.reader(
+        |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
+            true => Ok(()),
+            false => Err(format!("expected F8_E4M3 {shape:?}")),
+        },
+        |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
+            true => Err("block scales must be finite and nonnegative".into()),
+            false => Checkpoint::packed(view.data().to_vec()),
+        },
+    )
+}
+
 fn load_nvfp4_block_scaled<In, Out, C, X: Memory>(
     loader: &mut Loader<'_>,
     codes_name: &str,
@@ -372,7 +389,8 @@ where
     In: AxisName,
     Out: AxisName,
     X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
+    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>:
+        Target<HostReader<f8e4m3, nvfp4::Scales<In, Out>>>,
     C: Load,
 {
     loader.strict(|l| {
@@ -380,11 +398,9 @@ where
         let weight = children.ask(l.field("weight", codes_name, |l| {
             load_host(l, nvfp4_codes::<Chip, In, Out>)
         }))?;
-        let weight_scale = children.ask(l.field(
-            "weight_scale",
-            "weight_scale",
-            <X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>> as Load>::load,
-        ))?;
+        let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
+            load_host(l, nvfp4_scale_reader::<In, Out>)
+        }))?;
         let contract = children.ask(l.field("contract", "", C::load))?;
         let ((weight, weight_scale), contract) =
             children.node(weight.zip(weight_scale).zip(contract))?;
@@ -396,7 +412,8 @@ impl<In: AxisName, Out: AxisName, A, X: Memory, Y: Memory> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Late<A, Y>, Chip, X>
 where
     X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
+    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>:
+        Target<HostReader<f8e4m3, nvfp4::Scales<In, Out>>>,
     Late<A, Y>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -408,7 +425,8 @@ impl<In: AxisName, Out: AxisName, A, X: Memory, Y: Memory> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Early<A, Y>, Chip, X>
 where
     X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
+    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>:
+        Target<HostReader<f8e4m3, nvfp4::Scales<In, Out>>>,
     Early<A, Y>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -420,7 +438,8 @@ impl<In: AxisName, Out: AxisName, A, X: Memory, Y: Memory> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Summed<A, Y>, Chip, X>
 where
     X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
+    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>:
+        Target<HostReader<f8e4m3, nvfp4::Scales<In, Out>>>,
     Summed<A, Y>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {

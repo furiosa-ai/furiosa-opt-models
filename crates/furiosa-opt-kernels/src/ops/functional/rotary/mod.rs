@@ -1517,8 +1517,9 @@ pub mod group {
     use crate::ops::functional::linear::query::{self, Cluster, SpreadCopies, Tile};
     use crate::ops::primitives::fold::dot::products::{Plain, Products, Stay, Turned};
     use crate::ops::primitives::method::{Main, Sub};
-    use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets};
+    use crate::ops::primitives::{Contramap, Fold, Map, Monoid, Ordered, Packets};
     use crate::tensor::live::Live;
+    use crate::tensor::mapping::{BroadcastClusters, BroadcastSlices};
     use crate::tensor::memory::{Hbm, Memory};
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
@@ -1897,9 +1898,33 @@ pub mod group {
         }
     }
 
+    /// Where the queries' own rotations of rows' positions lie in a table of `Position` rows, whose
+    /// second half holds them.
+    pub(crate) struct Tempered<Position>(pub(crate) PhantomData<Position>);
+
+    impl<Position: AxisName, R: AxisName> Module<&HbmTensor<i32, Chip, m![R]>> for Tempered<Position> {
+        type Output = HbmTensor<i32, Chip, m![R]>;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            positions: &HbmTensor<i32, Chip, m![R]>,
+        ) -> Self::Output {
+            type Positions<R> = DmTensor<i32, Chip, BroadcastClusters, BroadcastSlices, m![R]>;
+            let positions: Positions<R> = positions.to_dm(&mut device.tdma);
+            Map::<Positions<R>, Packets<m![R / 8], m![R % 8]>>::on(Main, |position| {
+                position.add(const { (Position::SIZE / 2) as i32 })
+            })
+            .forward(&mut *device, positions.view())
+            .to_hbm(&mut device.tdma)
+        }
+    }
+
     pub(crate) struct Gather<'a, All: AxisName, S: AxisName, Half: AxisName> {
         pub(crate) positions: &'a HbmTensor<i32, Chip, m![All]>,
         pub(crate) coefficients: &'a mut Rotation<S, Half>,
+        /// The slot the first tile's coefficients go to.
+        pub(crate) start: usize,
         pub(crate) live: usize,
     }
 
@@ -1914,12 +1939,13 @@ pub mod group {
             Gather {
                 positions,
                 coefficients,
+                start: slot,
                 live,
             }: Gather<'_, All, S, Half>,
         ) {
             const {
                 assert!(All::SIZE >= Tile::SIZE);
-                assert!(S::SIZE == All::SIZE.div_ceil(Tile::SIZE));
+                assert!(S::SIZE.is_multiple_of(All::SIZE.div_ceil(Tile::SIZE)));
                 assert!(Head::SIZE == 2 * Half::SIZE);
             }
             for wave in 0..live {
@@ -1969,7 +1995,7 @@ pub mod group {
                     rotation
                         .view_mut()
                         .tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half]>(
-                            wave,
+                            slot + wave,
                         ),
                 );
             }

@@ -107,7 +107,7 @@ parameters! {
 
 // Embedding
 
-fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
+pub(in super::super) fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, Error> {
     loader.compare()?;

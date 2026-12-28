@@ -21,6 +21,8 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
+pub mod large;
+
 /// Scaled embedding, `S` sliding and `F` full attention layers, final norm and softcapped
 /// vocabulary logits, at size `G` with attention projections in form `P` and feed-forward
 /// projections in form `Q`.
@@ -250,11 +252,32 @@ pub mod full {
     pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>;
 }
 
-/// The sliding and the full attention layers, each kind in checkpoint order.
+/// The sliding and the full attention layers, each kind in checkpoint order: a full layer follows
+/// each equal run of sliding ones.
 #[derive(DeviceSend)]
 pub struct Layers<Sliding, Full> {
     pub sliding: Sliding,
     pub full: Full,
+}
+
+impl<Sliding, Full, const S: usize, const F: usize> Layers<[Sliding; S], [Full; F]> {
+    /// Where the checkpoint holds the layers of each kind.
+    pub const POSITIONS: ([usize; S], [usize; F]) = {
+        assert!(S.is_multiple_of(F));
+        let run = S / F;
+        let (mut sliding, mut full) = ([0; S], [0; F]);
+        let mut at = 0;
+        while at < S {
+            sliding[at] = at + at / run;
+            at += 1;
+        }
+        let mut at = 0;
+        while at < F {
+            full[at] = at * (run + 1) + run;
+            at += 1;
+        }
+        (sliding, full)
+    };
 }
 
 /// The env and the state hold one part for the sliding layers and one for the full.
@@ -289,15 +312,16 @@ where
             &mut ([SlidingState; S], [FullState; F]),
         ),
     ) -> X {
-        const { assert!(S == F * (PERIOD - 1)) };
-        for (period, slot) in full.iter_mut().enumerate() {
+        const { assert!(S.is_multiple_of(F)) };
+        let run = const { S / F };
+        for period in 0..F {
             #[unroll]
-            for offset in 0..PERIOD - 1 {
-                let layer = period * (PERIOD - 1) + offset;
+            for offset in 0..run {
+                let layer = period * run + offset;
                 hidden = self.sliding[layer]
                     .forward(&mut *device, (hidden, sliding_env, &mut sliding[layer]));
             }
-            hidden = self.full[period].forward(&mut *device, (hidden, full_env, slot));
+            hidden = self.full[period].forward(&mut *device, (hidden, full_env, &mut full[period]));
         }
         hidden
     }

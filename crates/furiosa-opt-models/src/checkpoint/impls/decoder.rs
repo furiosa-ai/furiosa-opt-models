@@ -5,8 +5,8 @@ use std::marker::PhantomData;
 
 use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::{
-    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
-    ProjectedHeads, Scaled, form, llama, qwen3,
+    BaseModel, Decode, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm,
+    Over, Positions, ProjectedHeads, Rotations, Scaled, form, llama, qwen3,
 };
 use furiosa_opt_kernels::ops::functional::rotary::group::{InputHalf, OutputHalf};
 use furiosa_opt_kernels::ops::functional::rotary::{self, SplitHalf};
@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::config;
-use crate::checkpoint::config::scaling::Spectrum;
+use crate::checkpoint::config::scaling::{Rope, TEMPERATURE};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, Load, Loader};
 use crate::tensor::Source;
@@ -82,8 +82,25 @@ parameters! {
     ProjectedHeads::new { projection: Projection = "" }
 }
 
-parameters! {
-    HeadNorm<Heads, Norm> { heads: Heads = "", norm: Norm = "" }
+/// The norm of the heads that `*_proj` projects loads as the `*_norm` beside it.
+impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let name = l.name();
+            let own = name.rsplit('.').next().unwrap_or_default();
+            let beside = own.replace("_proj", "_norm");
+            let mut children = Children::default();
+            let heads = children.ask(l.field("heads", "", Heads::load))?;
+            let norm = children.ask(l.field("norm", "", |l| l.beside(&beside, Norm::load)))?;
+            children
+                .node(heads.zip(norm))
+                .map(|(heads, norm)| Self { heads, norm })
+        })
+    }
+}
+
+leaves! {
+    HeadNorm<Heads, Norm> { heads: Heads, norm: Norm }
 }
 
 parameters! {
@@ -156,16 +173,28 @@ leaves! {
 
 // Config-derived SplitHalf rotary table
 
-impl<Head: AxisName, Position: AxisName> Load
+impl<Head: AxisName, S: Decode + 'static> Load
     for SplitHalf<
         Head,
-        Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
+        Source<
+            bf16,
+            Chip,
+            m![{ Symbol<Rotations<S>> }, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf],
+        >,
     >
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let spectrum: Spectrum =
-                config::parse(l.source().config()).map_err(config::refusal_load)?;
+            let Rope {
+                spectrum,
+                temperature,
+            } = config::parse(l.source().config()).map_err(config::refusal_load)?;
+            if temperature.is_some() != S::TEMPERED {
+                return Err(Error::Unsupported {
+                    name: format!("config.json:{TEMPERATURE}"),
+                    reason: format!("found {temperature:?}, compiled tempered: {}", S::TEMPERED),
+                });
+            }
             let frequencies = spectrum
                 .bind::<Head, Head>()
                 .map_err(config::refusal_load)?;
@@ -173,11 +202,17 @@ impl<Head: AxisName, Position: AxisName> Load
                 Source::new(move || {
                     let amplitude = f64::from(frequencies.amplitude());
                     let pairs = frequencies.pairs();
-                    let table = (0..Position::SIZE).flat_map(|position| {
+                    let positions = 0..Positions::<S>::SIZE;
+                    let tempered = temperature.into_iter().flat_map(|temperature| {
+                        (positions.clone())
+                            .map(move |at| (at, f64::from(temperature.at(at).to_f32())))
+                    });
+                    let rows = (positions.clone().map(|at| (at, 1.0))).chain(tempered);
+                    let table = rows.flat_map(|(position, scale)| {
                         pairs.iter().flat_map(move |&frequency| {
                             let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
                             [cos, -sin, sin, cos]
-                                .map(|value| bf16::from_f32((amplitude * value) as f32))
+                                .map(|value| bf16::from_f32((scale * amplitude * value) as f32))
                         })
                     });
                     Ok(HostTensor::from_vec(
@@ -193,11 +228,15 @@ impl<Head: AxisName, Position: AxisName> Load
     }
 }
 
-impl<Head: AxisName, Position: AxisName> Load
+impl<Head: AxisName, S: Decode + 'static> Load
     for SplitHalf<
         Head,
         Option<
-            Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
+            Source<
+                bf16,
+                Chip,
+                m![{ Symbol<Rotations<S>> }, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf],
+            >,
         >,
     >
 {
@@ -208,5 +247,71 @@ impl<Head: AxisName, Position: AxisName> Load
                 head: PhantomData,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use furiosa_opt_kernels::models::decoder::mistral::ministral::Size;
+    use furiosa_opt_kernels::models::decoder::{Head, qwen3};
+
+    use super::*;
+    use crate::checkpoint::{Checkpoint, load_at};
+
+    type Table<S> = SplitHalf<
+        Head,
+        Source<
+            bf16,
+            Chip,
+            m![{ Symbol<Rotations<S>> }, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf],
+        >,
+    >;
+
+    fn checkpoint() -> Checkpoint {
+        let config = serde_json::json!({
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1,
+                "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
+                "rope_theta": 1000000000.0, "rope_type": "yarn",
+            },
+        });
+        Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            ..Default::default()
+        }
+    }
+
+    /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
+    #[test]
+    fn tempers_the_rotation_of_queries_alone() {
+        let table: Table<Size<"14B">> = load_at(checkpoint().view(), "").unwrap();
+        let table = table.frequency.read().unwrap().into_vec();
+        let (row, positions) = (2 * Head::SIZE, Positions::<Size<"14B">>::SIZE);
+        assert_eq!(table.len(), 2 * positions * row);
+        for (position, temperature) in [
+            (0, 1.0),
+            (16383, 1.0),
+            (16384, 1.069_314_7),
+            (40000, 1.109_861_2),
+            (131071, 1.207_944_2_f32),
+        ] {
+            let at = |position: usize| &table[position * row..][..row];
+            for (key, query) in at(position).iter().zip(at(positions + position)) {
+                let (key, query) = (key.to_f32(), query.to_f32());
+                // Each side rounds to BF16, eight bits of significand, and so does the temperature.
+                assert!(
+                    (query - temperature * key).abs() <= 0.0121 * key.abs(),
+                    "{position}: {query} of {key}"
+                );
+            }
+        }
+    }
+
+    /// A size of unscaled queries refuses a config that scales them.
+    #[test]
+    fn refuses_a_temperature_its_size_does_not_compile() {
+        let table = load_at::<Table<qwen3::Size<"8B">>>(checkpoint().view(), "");
+        assert!(matches!(table, Err(Error::Unsupported { .. })));
     }
 }

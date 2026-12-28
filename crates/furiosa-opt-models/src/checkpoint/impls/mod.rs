@@ -23,8 +23,11 @@ use crate::tensor::Source;
 
 mod decoder;
 mod encoder;
+mod gemma4;
 mod minimax_h3;
 mod modules;
+mod muse_glimmer;
+mod nemo;
 mod ops;
 pub(crate) mod quant;
 
@@ -88,6 +91,10 @@ pub(super) fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawRead
             });
         Ok(normed.collect())
     }))
+}
+
+fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
+    Arc::new(move || Ok(values.clone()))
 }
 
 /// Adapts single-layer checkpoint parsers across `Lazy`, `Delta`, `Layered<N, Lazy>`,

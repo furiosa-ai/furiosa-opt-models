@@ -13,6 +13,9 @@ mod flat;
 mod operands;
 mod staging;
 
+pub(super) use operands::Appended;
+pub(super) use staging::place;
+
 use super::{
     Adapter, Batch, Binding, Cache, Input, Keep, Limits, Mask, Position, SLOTS,
     cache::{Spec, Table},
@@ -231,6 +234,18 @@ impl<'a, A> Plan<'a, A> {
             tokens,
             kept,
             adapters: Binding::new(&resolved, slots),
+        })
+    }
+
+    /// Each request's appended rows in cache `cache`, in call row order, with its token IDs.
+    pub(in super::super) fn requests(
+        &self,
+        cache: usize,
+    ) -> impl Iterator<Item = (&Appended, &Rows<i32, m![1]>)> {
+        self.appended[cache].iter().map(|request| {
+            let held = self.tokens.iter().find(|(_, rows)| *rows == request.rows);
+            let (tokens, _) = held.unwrap_or_else(|| unreachable!("a request holds its tokens"));
+            (request, tokens)
         })
     }
 

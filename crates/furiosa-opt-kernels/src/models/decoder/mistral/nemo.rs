@@ -5,6 +5,7 @@ use super::{
     Vocabulary,
 };
 use crate::Module;
+use crate::modules::language::Greedy;
 use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::activation::elementwise::AccumulateTile;
 use crate::ops::functional::activation::elementwise::add::Add;
@@ -15,8 +16,11 @@ use crate::ops::functional::attention::full::paged::{
     Items, ItemsShape, LayerPool, PagedItems, ReadItemsShape, Records, Waves, WideTime128,
 };
 use crate::ops::functional::embedding::scatter::Scatter;
+use crate::ops::functional::linear::Affine;
+use crate::ops::functional::linear::argmax::Argmax;
 use crate::ops::functional::linear::dot::Contract;
 use crate::ops::functional::linear::scale::Encode;
+use crate::ops::functional::normalization::RmsNorm;
 use crate::ops::functional::normalization::moments::{InvNorm, SquareSum};
 use crate::ops::functional::rotary::turn::{
     LoadFirstTurns, LoadTurns, StoreCluster, StoreQueries, Turn,
@@ -28,6 +32,7 @@ use crate::ops::primitives::contramap::{
 };
 use crate::ops::primitives::method::{Direct, Main, Sub, Target, Tdma};
 use crate::tensor::{
+    Weight,
     cache::{Blocks, Layer},
     map::ConstMapping,
     memory::{Hbm, Memory},
@@ -35,8 +40,10 @@ use crate::tensor::{
     quant::scaled::Fp8Tensor,
 };
 use furiosa_opt_std::prelude::*;
+pub use step::{Input, Tokens};
 
 mod selected;
+mod step;
 
 axes![
     MaxRows = 2048,
@@ -52,6 +59,8 @@ axes![
 ];
 
 pub const DEPTH: usize = LAYERS;
+/// The rotary base the host's coefficients take.
+pub const THETA: f32 = 1e6;
 pub const EPSILON: usize = NORM_EPSILON;
 pub const SCALE: usize = SCORE_SCALE;
 
@@ -60,7 +69,7 @@ const ONE: bf16 = bf16::from_f32(1.0);
 
 pub type Chips = m![{ Symbol<Shard<2>> }];
 pub type HalfHidden = m![Hidden % 2560];
-pub type HalfVocab = Part<Vocabulary, 2>;
+pub type LocalHidden = Part<Hidden, 2>;
 pub type LocalKvHeads = Part<KvHeads, 2>;
 pub type LocalIntermediate = Part<Intermediate, 2>;
 
@@ -138,13 +147,27 @@ pub struct Layers<X: Memory = Hbm, const L: usize = DEPTH> {
     pub down_scale: X::Layered<L, f32, Chips, ScaleScalar>,
 }
 
-/// Mistral-NeMo 12B FP8 TP2 causal language model holding 40 distinct stacked layers.
+/// Mistral-NeMo 12B FP8 TP2 causal language model holding 40 distinct stacked layers. A chip embeds
+/// its half of the hidden features; both chips hold the final norm and the head whole.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<X: Memory = Hbm, const L: usize = DEPTH> {
-    pub embed_tokens: X::Tensor<bf16, Chips, m![Vocabulary, { HalfHidden }]>,
+    pub embed_tokens: X::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>,
     pub layers: Layers<X, L>,
-    pub final_norm: X::Tensor<bf16, Chips, HalfHidden>,
-    pub lm_head: X::Tensor<bf16, Chips, m![{ Symbol<HalfVocab> }, Hidden]>,
+    pub norm: RmsNorm<
+        Hidden,
+        EPSILON,
+        Chips,
+        Weight<m![Hidden], Chips, X::Tensor<bf16, Chips, m![Hidden]>>,
+    >,
+    pub lm_head: Greedy<
+        Hidden,
+        Vocabulary,
+        Affine<
+            X::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
+            X::Tensor<f32, Chips, m![Vocabulary]>,
+        >,
+        Argmax<Vocabulary, Chips, X::Tensor<i32, Chips, m![Vocabulary]>>,
+    >,
 }
 
 type HalfParts = m![Hidden % 2560 / 80];
