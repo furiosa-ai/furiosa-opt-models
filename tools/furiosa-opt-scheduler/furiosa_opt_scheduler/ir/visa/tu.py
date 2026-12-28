@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from math import prod
 
 from ...machine import Chip
@@ -17,22 +17,17 @@ __all__ = ["Registers", "lower_tu", "shape_axes"]
 
 @dataclass(slots=True)
 class Registers:
-    lines: dict[int, int] = field(default_factory=dict)
+    sizes: dict[int, int] = field(default_factory=dict)
 
     def record(self, var: int | None, alloc: wk.Allocation | None) -> None:
         if var is not None and alloc and alloc.memory is wk.MemorySpace.VRF:
-            self.lines[var] = (alloc.slice_allocated + 31) // 32
+            self.sizes[var] = alloc.slice_allocated
 
     def bind(self, items: tuple[wk.Item, ...], uses: tuple[int, ...]) -> tuple[wk.Item, ...]:
-        registers: list[range] = []
-        start = 0
-        for n in uses:
-            if size := self.lines.get(n):
-                registers.append(range(start, start + size))
-                start += size
+        sizes = [self.sizes[n] for n in uses if self.sizes.get(n)]
         return tuple(
-            replace(item, registers=tuple(registers))
-            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(registers)
+            item.allocate(sizes)
+            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(sizes)
             else item
             for item in items
         )

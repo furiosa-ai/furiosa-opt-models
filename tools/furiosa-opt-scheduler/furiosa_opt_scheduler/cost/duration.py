@@ -59,25 +59,25 @@ class Pricing:
         sl_ops = item.slice_ops or math.ceil(item.ops / chip.slices)
         packets = item.packets or (sl_ops + ve.ways - 1) // ve.ways
         core = Rate(chip.core_clock, tol, chip.core_clock)
+        period = None
         if item.run and not packets % item.run:
-            return ve.cycles(packets, item.run, item.registers, item.scratch) / core + oh
+            period = ve.cycles(packets, item.run, item.registers, item.scratch) / core
         elif item.inter_slice and item.route_first:
             cycles = 2 if item.interleaved_owner else 4
-            return packets * (8 if item.unit is work.ComputeUnit.SUB else cycles) / core + oh
+            period = packets * (8 if item.unit is work.ComputeUnit.SUB else cycles) / core
         elif (
             item.unit is work.ComputeUnit.MAIN
             and item.dtype in (Scalar.BF16, Scalar.F32)
-            and item.linear_stages == 1
+            and item.linear_stages <= 1
             and item.sfu_ops <= 1
         ):
-            return packets * 4 / core + oh
-        if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
-            peak = chip.slices * ve.ways_for(item.dtype.bits) * clk
-            return item.ops / Rate(peak, tol, peak) + ve.reduction_latency * passes + inter
+            period = packets * 4 / core
         sr, sf = ve.ways_for(item.dtype.bits) * clk, ve.sfu_ops_per_cycle * clk
         rr = ve.reduce_ops_per_cycle * clk
-        stages = max(1, item.linear_stages)
-        comp = (sl_ops * stages) / Rate(sr, tol, sr)
+        stages = item.linear_stages or int(period is None)
+        comp = period or Interval.ZERO
+        if stages:
+            comp = comp.max((sl_ops * stages) / Rate(sr, tol, sr))
         if item.sfu_ops > 0:
             comp = comp.max((sl_ops * item.sfu_ops) / Rate(sf, tol, sf))
             oh = oh + ve.sfu_overhead * item.sfu_ops

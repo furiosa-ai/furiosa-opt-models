@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal
 
@@ -99,7 +100,7 @@ class Ve:
     slice_ops: int | None = None
     sfu_ops: int = 0
     reduce_stages: int = 0
-    linear_stages: int = 1
+    linear_stages: int = 0
     axes: tuple[str, ...] = field(default=(), compare=False)
     commit_bytes: int = 0
     fetch_bytes: int = 0
@@ -110,6 +111,15 @@ class Ve:
     packets: int | None = None
     route_first: bool = True
     dwell: int = 1
+
+    def allocate(self, sizes: Iterable[int]) -> Ve:
+        registers: list[range] = []
+        start = 0
+        for size in sizes:
+            end = start + (size + 31) // 32
+            registers.append(range(start, end))
+            start = end
+        return replace(self, registers=tuple(registers), scratch=start if start else None)
 
     @property
     def engine(self) -> Engine:
