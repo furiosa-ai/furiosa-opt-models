@@ -66,10 +66,8 @@ const INCLUDES: &[&str] = &[
     "src/models/decoder/dense/layer.rs",
     "src/models/decoder/dense/mod.rs",
     "src/models/decoder/llama/dense.rs",
-    "src/models/decoder/llama/fp8.rs",
     "src/models/decoder/llama/nvfp4.rs",
     "src/models/decoder/qwen3/dense.rs",
-    "src/models/decoder/qwen3/fp8.rs",
 ];
 
 /// Files that still name an operator, and run their own passes.

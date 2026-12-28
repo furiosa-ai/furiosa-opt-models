@@ -5,16 +5,16 @@
 //! - A slice of the contraction holds 16 rows of half a key or value head. The switch gathers 8
 //!   rows' whole heads.
 
+use core::marker::PhantomData;
+
 use furiosa_opt_std::prelude::*;
 
-use super::super::super::super::{HeadGain, head_gains, normalize_aside, projections};
-use super::super::super::{
-    ClQ, DEPTH, Groups, Hidden, HiddenHbm, KvHeads, QWeight, Reach, RotHbm, Stack,
-};
+use super::super::super::{ClQ, Groups, Hidden, QWeight, Reach, Spec, Stack};
 use super::super::{map::*, tiled::pair::OWeightDm, whole::tile::*};
 use super::wave::*;
 use crate::Module;
-use crate::models::decoder::catalog::Head;
+use crate::models::decoder::catalog::{Head, KvHeads};
+use crate::models::decoder::launch::{HiddenHbm, RotHbm};
 use crate::ops::{
     functional::{
         linear::dot::{Contract, Descale},
@@ -73,9 +73,11 @@ impl Ahead {
 }
 
 /// Half `usize` of a layer's query weights.
-struct QueryHalf;
+struct QueryHalf<const DEPTH: usize>;
 
-impl Module<(&QWeight<Layered<DEPTH, Hbm>>, usize, usize)> for QueryHalf {
+impl<const DEPTH: usize> Module<(&QWeight<Layered<DEPTH, Hbm>>, usize, usize)>
+    for QueryHalf<DEPTH>
+{
     type Output = QWeightHalf;
 
     #[inline]
@@ -112,13 +114,19 @@ impl Module<(&QWeight<Layered<DEPTH, Hbm>>, usize, usize)> for QueryHalf {
 }
 
 /// Wave `usize` of the rows between layers.
-struct Between;
+struct Between<C>(PhantomData<fn() -> C>);
 
-impl Module<(&HiddenHbm, usize)> for Between {
+impl<C> Between<C> {
+    const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<C: Spec> Module<(&HiddenHbm<C::Size>, usize)> for Between<C> {
     type Output = NormRows;
 
     #[inline]
-    fn forward(&self, device: &mut Device, (rows, wave): (&HiddenHbm, usize)) -> NormRows {
+    fn forward(&self, device: &mut Device, (rows, wave): (&HiddenHbm<C::Size>, usize)) -> NormRows {
         // SAFETY: a launch's rows are its waves' tiles' in order.
         let waves = unsafe { rows.view().reshape::<Chip, m![Wave, Quarter, R, Hidden]>() };
         waves
@@ -128,23 +136,41 @@ impl Module<(&HiddenHbm, usize)> for Between {
 }
 
 /// Begins a layer once its first wave of rows is in HBM.
-pub(super) struct Begin;
+pub(super) struct Begin<C, const DEPTH: usize, const EPSILON: usize>(PhantomData<fn() -> C>);
 
-impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, Staged)> for Begin {
+impl<C, const DEPTH: usize, const EPSILON: usize> Begin<C, DEPTH, EPSILON> {
+    pub(super) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<C: Spec, const DEPTH: usize, const EPSILON: usize>
+    Module<(
+        &Stack<C, DEPTH, EPSILON>,
+        usize,
+        &HiddenHbm<C::Size>,
+        Staged,
+    )> for Begin<C, DEPTH, EPSILON>
+{
     type Output = Ahead;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (stack, l, rows, staged): (&Stack<DEPTH>, usize, &HiddenHbm, Staged),
+        (stack, l, rows, staged): (
+            &Stack<C, DEPTH, EPSILON>,
+            usize,
+            &HiddenHbm<C::Size>,
+            Staged,
+        ),
     ) -> Ahead {
-        let x = Between.forward(device, (rows, 0));
+        let x = Between::<C>::new().forward(device, (rows, 0));
         let gain =
             Move::<NormGain>::new().forward(device, (&stack.input_layernorm.weight.tensor, l));
-        let query = &projections(&stack.self_attn.qkv.projection).query.0;
-        let query = QueryHalf.forward(device, (query, l, 0));
-        let x = Normed.forward(device, (&x, &gain));
+        let query = &C::projections(&stack.self_attn.qkv.projection).query.0;
+        let query = QueryHalf::<DEPTH>.forward(device, (query, l, 0));
+        let x = Normed::<EPSILON>.forward(device, (&x, &gain));
         let codes = Coded.forward(device, (WaveCodes::new(), 0, &x));
         let staged = Stage.forward(device, (staged, &codes, 0));
         Ahead {
@@ -156,9 +182,23 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, Staged)> for Begin {
 }
 
 /// Every row's query, key and value heads, and the output projection's weight, loaded beside them.
-pub(super) struct Heads;
+pub(super) struct Heads<C, const DEPTH: usize, const EPSILON: usize>(PhantomData<fn() -> C>);
 
-impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for Heads {
+impl<C, const DEPTH: usize, const EPSILON: usize> Heads<C, DEPTH, EPSILON> {
+    pub(super) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<C: Spec, const DEPTH: usize, const EPSILON: usize>
+    Module<(
+        &Stack<C, DEPTH, EPSILON>,
+        usize,
+        &HiddenHbm<C::Size>,
+        (&RotHbm<C::Size>, &RotHbm<C::Size>),
+        Ahead,
+    )> for Heads<C, DEPTH, EPSILON>
+{
     type Output = ((QRowsHbm, KvRowsHbm, KvRowsHbm), OWeightDm);
 
     #[inline]
@@ -166,16 +206,17 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for H
         &self,
         device: &mut Device,
         (stack, l, rows_hbm, (low, high), ahead): (
-            &Stack<DEPTH>,
+            &Stack<C, DEPTH, EPSILON>,
             usize,
-            &HiddenHbm,
-            (&RotHbm, &RotHbm),
+            &HiddenHbm<C::Size>,
+            (&RotHbm<C::Size>, &RotHbm<C::Size>),
             Ahead,
         ),
     ) -> Self::Output {
         let qkv = &stack.self_attn.qkv.projection;
-        let weights = projections(qkv);
-        let (q_gain, k_gain): (HeadGain<QSlices>, HeadGain<Whole>) = head_gains(device, qkv, l);
+        let weights = C::projections(qkv);
+        let (q_gain, k_gain): (C::HeadGain<QSlices>, C::HeadGain<Whole>) =
+            C::head_gains(device, qkv, l);
         let gain =
             Move::<NormGain>::new().forward(device, (&stack.input_layernorm.weight.tensor, l));
         let q_scales = Move::<QScales>::new().forward(device, &weights.query.0.scales.layer(l));
@@ -186,7 +227,7 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for H
             let out = Fill::<VrfTensor<f32, Chip, ClRep, RowS, m![1, Head]>>::new()
                 .forward(device, (&q_scales, half));
             let q = Descale::<QHalf>::new().forward(device, (sums, by, &out));
-            normalize_aside(device, q, &q_gain)
+            C::normalize_aside::<_, _, EPSILON>(device, q, &q_gain)
         };
         let turn_query = |device: &mut Device, q: &QHalf, (low, high): (&QTurn, &QTurn)| {
             Target::<Rotary<Head, Head>, QHalf, Direct<Sub>>::default()
@@ -200,13 +241,13 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for H
         };
         let key = |device: &mut Device, sums: (&KvSums, &ByRow), (low, high): (&KTurn, &KTurn)| {
             let k = halves(device, sums, &k_scales);
-            let k = normalize_aside(device, k, &k_gain);
+            let k = C::normalize_aside::<_, _, EPSILON>(device, k, &k_gain);
             Target::<Rotary<Head, Head>, KvWhole, Direct<Sub>>::default()
                 .forward(device, (&k, low, high))
         };
         // A wave's rotations, for the queries' slices and for the keys'.
         let turns = |device: &mut Device, wave: usize| {
-            let of = |device: &mut Device, table: &RotHbm| -> (QTurn, KTurn) {
+            let of = |device: &mut Device, table: &RotHbm<C::Size>| -> (QTurn, KTurn) {
                 // SAFETY: a launch's rows are its waves' tiles' in order.
                 let rows = unsafe { table.view().reshape::<Chip, m![Wave, Quarter, R, Head]>() }
                     .tile::<m![Wave], 1, m![Wave = 1 # Wave, Quarter, R, Head]>(wave);
@@ -273,8 +314,8 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for H
             staged,
             query: w_low,
         } = ahead;
-        let x = Between.forward(device, (rows_hbm, 1));
-        let w_high = QueryHalf.forward(device, (&weights.query.0, l, 1));
+        let x = Between::<C>::new().forward(device, (rows_hbm, 1));
+        let w_high = QueryHalf::<DEPTH>.forward(device, (&weights.query.0, l, 1));
         let w_k = Move::<KvWeightDm>::new().forward(device, &weights.key.0.codes.layer(l));
         let w_v = Move::<KvWeightDm>::new().forward(device, &weights.value.0.codes.layer(l));
         let ((low_q, high_q), (low_k, high_k)) = turns(device, 0);
@@ -282,7 +323,7 @@ impl Module<(&Stack<DEPTH>, usize, &HiddenHbm, (&RotHbm, &RotHbm), Ahead)> for H
         // The first wave, beside the second one's norm.
         let (rows, by) = Register.forward(device, &staged);
         let q_low = queries(device, &rows, &w_low);
-        let x = Normed.forward(device, (&x, &gain));
+        let x = Normed::<EPSILON>.forward(device, (&x, &gain));
         let q_high = queries(device, &rows, &w_high);
         let codes = Coded.forward(device, (codes, 1, &x));
         let staged = Stage.forward(device, (staged, &codes, 1));

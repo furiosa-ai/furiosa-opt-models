@@ -2,12 +2,12 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::super::super::{super::HeadGain, ClO, ClQ, Groups, Hidden, KvHeads, QWidth};
+use super::super::super::{ClO, ClQ, Groups, Hidden, QWidth, Spec};
 use super::super::{
     map::*,
     whole::tile::{R, Tiles},
 };
-use crate::models::decoder::catalog::Head;
+use crate::models::decoder::catalog::{Head, KvHeads};
 use crate::tensor::parallel::Chip;
 
 axes![OutPairs = 4];
@@ -53,8 +53,8 @@ pub(crate) type OutHidden = Rows<bf16, ClO, OutHiddenS, R, m![Hidden % 128]>;
 pub(crate) type QOutFactors = OutFactors<ClRep, QScaleS, m![Head]>;
 pub(crate) type KvOutFactors = OutFactors<ClRep, KvScaleS, m![Head]>;
 pub(crate) type OOutFactors = OutFactors<ClO, OutHiddenS, m![Hidden % 128]>;
-pub(crate) type QNorm = HeadGain<QStoreS>;
-pub(crate) type KNorm = HeadGain<KvStoreS>;
+pub(crate) type QNorm<C> = <C as Spec>::HeadGain<QStoreS>;
+pub(crate) type KNorm<C> = <C as Spec>::HeadGain<KvStoreS>;
 pub(crate) type Turn = Rows<bf16, ClRep, m![{ Half }, 16, { Groups8 }], R, m![Head]>;
 /// A tile's scales in every slice.
 pub(crate) type Everywhere = RowScales<ClRep, m![{ Half }, 16, { Groups8 }], R>;

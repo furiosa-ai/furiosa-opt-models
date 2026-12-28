@@ -69,14 +69,15 @@ impl WaveCodes {
 }
 
 /// A wave's rows normed on `Sub`.
-pub(super) struct Normed;
+pub(super) struct Normed<const EPSILON: usize>;
 
-impl Module<(&NormRows, &NormGain)> for Normed {
+impl<const EPSILON: usize> Module<(&NormRows, &NormGain)> for Normed<EPSILON> {
     type Output = NormRows;
 
     #[inline]
     fn forward(&self, device: &mut Device, rows: (&NormRows, &NormGain)) -> NormRows {
-        Target::<_, NormRows, Direct<Sub>>::new(HiddenNorm::new(())).forward(device, rows)
+        Target::<_, NormRows, Direct<Sub>>::new(HiddenNorm::<EPSILON>::new(()))
+            .forward(device, rows)
     }
 }
 

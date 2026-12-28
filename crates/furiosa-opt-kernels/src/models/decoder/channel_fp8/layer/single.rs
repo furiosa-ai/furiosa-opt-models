@@ -5,11 +5,11 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::super::super::{head_gains, normalize_head, projections};
-use super::super::{ClInter, ClO, DEPTH, HiddenHbm, Intermediate, Launch, OWeight, Stack};
+use super::super::{ClInter, ClO, Intermediate, OWeight, Spec, Stack};
 use super::{Rows8, map::*};
 use crate::Module;
 use crate::models::decoder::catalog::Head;
+use crate::models::decoder::launch::{HiddenHbm, Launch};
 use crate::ops::functional::attention::full::paged;
 use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::embedding::scatter::Scatter;
@@ -29,15 +29,15 @@ mod tile {
     use furiosa_opt_std::prelude::*;
 
     use super::super::super::{
-        super::HeadGain, ClInter, ClO, Hidden, Inter64th, InterHalf, Intermediate, OS, QWidth,
+        ClInter, ClO, Hidden, Inter64th, InterHalf, Intermediate, OS, QWidth, Spec,
     };
     use super::super::map::*;
     use crate::tensor::parallel::Chip;
 
     pub(super) type NormGain<R> =
         DmTensor<bf16, Chip, ClRep, m![R / 8 # 8, Hidden / 128], m![Hidden % 128]>;
-    pub(super) type QNorm<R> = HeadGain<QStoreS<R>>;
-    pub(super) type KNorm<R> = HeadGain<KvStoreS<R>>;
+    pub(super) type QNorm<C, R> = <C as Spec>::HeadGain<QStoreS<R>>;
+    pub(super) type KNorm<C, R> = <C as Spec>::HeadGain<KvStoreS<R>>;
 
     // # Rows a projection multiplies
     type HiddenS<R> = m![R / 8 # 8, Hidden / 128];
@@ -65,44 +65,62 @@ mod tile {
         RowCodes<ClO, OS, R, m![QWidth % 128 / 32, R / 8, QWidth % 32]>;
 
     // # The down projection, split between the clusters by input
-    type DownInS = m![Hidden / 512, Intermediate % InterHalf / Inter64th];
+    type DownInS<C> = m![
+        Hidden / 512,
+        { Symbol<Intermediate<C>> } % ({ Symbol<InterHalf<C>> }) / ({ Symbol<Inter64th<C>> })
+    ];
     pub(super) type DownOutS<R> = m![Hidden / 256, R / 8 # 16];
-    pub(super) type DownWeightIn = Weight<
-        ClInter,
-        DownInS,
-        m![Hidden % 512, Intermediate % Inter64th],
+    pub(super) type DownWeightIn<C> = Weight<
+        ClInter<C>,
+        DownInS<C>,
+        m![Hidden % 512, { Symbol<Intermediate<C>> } % ({ Symbol<Inter64th<C>> })],
         m![Hidden / 256, 16],
         m![Hidden % 256],
     >;
-    pub(super) type DownOutFactors<R> = OutFactors<ClInter, DownOutS<R>, m![Hidden % 256]>;
-    pub(super) type InterRoute<R> = Rows<
+    pub(super) type DownOutFactors<C, R> = OutFactors<ClInter<C>, DownOutS<R>, m![Hidden % 256]>;
+    pub(super) type InterRoute<C, R> = Rows<
         f8e4m3,
-        ClInter,
-        DownInS,
+        ClInter<C>,
+        DownInS<C>,
         R,
-        m![Intermediate % Inter64th / 32, R / 8, Intermediate % 32],
+        m![
+            { Symbol<Intermediate<C>> } % ({ Symbol<Inter64th<C>> }) / 32,
+            R / 8,
+            { Symbol<Intermediate<C>> } % 32
+        ],
     >;
-    pub(super) type InterParts<R> = Rows<
+    pub(super) type InterParts<C, R> = Rows<
         f8e4m3,
-        ClInter,
-        m![R / 8 # 8, Intermediate % InterHalf / Inter64th],
+        ClInter<C>,
+        m![
+            R / 8 # 8,
+            { Symbol<Intermediate<C>> } % ({ Symbol<InterHalf<C>> }) / ({ Symbol<Inter64th<C>> })
+        ],
         R,
-        m![Intermediate % Inter64th],
+        m![{ Symbol<Intermediate<C>> } % ({ Symbol<Inter64th<C>> })],
     >;
-    pub(super) type InterTrf<R> =
-        RowCodes<ClInter, DownInS, R, m![Intermediate % Inter64th / 32, R / 8, Intermediate % 32]>;
-    pub(super) type DownPart<R> = Rows<bf16, ClInter, DownOutS<R>, R, m![Hidden % 256]>;
+    pub(super) type InterTrf<C, R> = RowCodes<
+        ClInter<C>,
+        DownInS<C>,
+        R,
+        m![
+            { Symbol<Intermediate<C>> } % ({ Symbol<Inter64th<C>> }) / 32,
+            R / 8,
+            { Symbol<Intermediate<C>> } % 32
+        ],
+    >;
+    pub(super) type DownPart<C, R> = Rows<bf16, ClInter<C>, DownOutS<R>, R, m![Hidden % 256]>;
     pub(super) type DownFull<R> = Rows<bf16, ClRep, DownOutS<R>, R, m![Hidden % 256]>;
 }
 
 /// The output projection's weights, which a layer's attention loads once its last history read is
 /// in flight: the scores that follow need no transfer.
-struct Guest<'w> {
+struct Guest<'w, const DEPTH: usize> {
     weight: &'w OWeight<Layered<DEPTH, Hbm>>,
     layer: usize,
 }
 
-impl Module<&mut OWeightDm> for Guest<'_> {
+impl<const DEPTH: usize> Module<&mut OWeightDm> for Guest<'_, DEPTH> {
     type Output = ();
 
     #[inline]
@@ -114,23 +132,35 @@ impl Module<&mut OWeightDm> for Guest<'_> {
     }
 }
 
-pub(super) struct Single<R>(PhantomData<fn() -> R>);
+pub(super) struct Single<C, R, const DEPTH: usize, const EPSILON: usize>(
+    PhantomData<fn() -> (C, R)>,
+);
 
-impl<R> Single<R> {
+impl<C, R, const DEPTH: usize, const EPSILON: usize> Single<C, R, DEPTH, EPSILON> {
     pub(super) const fn new() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
-    type Output = HiddenHbm;
+impl<C: Spec, R: AxisName, const DEPTH: usize, const EPSILON: usize>
+    Module<(
+        &Stack<C, DEPTH, EPSILON>,
+        HiddenHbm<C::Size>,
+        Launch<'_, C::Size>,
+    )> for Single<C, R, DEPTH, EPSILON>
+{
+    type Output = HiddenHbm<C::Size>;
 
     #[inline]
     fn forward(
         &self,
         device: &mut Device,
-        (stack, mut x_hbm, launch): (&Stack<DEPTH>, HiddenHbm, Launch<'_>),
-    ) -> HiddenHbm {
+        (stack, mut x_hbm, launch): (
+            &Stack<C, DEPTH, EPSILON>,
+            HiddenHbm<C::Size>,
+            Launch<'_, C::Size>,
+        ),
+    ) -> HiddenHbm<C::Size> {
         // DMA moves a flit of each row group at a time: one group spreads quicker so, and more
         // spread quicker around the switch.
         let one_group = const { R::SIZE == Rows8::SIZE };
@@ -141,7 +171,7 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             ..
         } = launch;
         let qkv = &stack.self_attn.qkv.projection;
-        let weights = projections(qkv);
+        let weights = C::projections(qkv);
         let t = 0;
         let mut ahead = Move::<QWeightDm>::new().forward(device, (&weights.query.0, 0));
         for l in 0..DEPTH {
@@ -154,7 +184,7 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             let residual = Move::<OutHidden<R>>::new().forward(device, (&x_hbm, t));
             let gain = Move::<NormGain<R>>::new()
                 .forward(device, (&stack.input_layernorm.weight.tensor, l));
-            let (q_gain, k_gain): (QNorm<R>, KNorm<R>) = head_gains(device, qkv, l);
+            let (q_gain, k_gain): (QNorm<C, R>, KNorm<C, R>) = C::head_gains(device, qkv, l);
             let mlp_gain = Move::<NormGain<R>>::new()
                 .forward(device, (&stack.post_attention_layernorm.weight.tensor, l));
             // Not with the query's, behind the last layer's down projection: its rows would wait
@@ -162,7 +192,7 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             let w_k = Move::<KvWeightDm>::new().forward(device, (&weights.key.0, l));
             let w_v = Move::<KvWeightDm>::new().forward(device, (&weights.value.0, l));
 
-            let x = HiddenNorm::new(()).forward(device, (&x, &gain));
+            let x = HiddenNorm::<EPSILON>::new(()).forward(device, (&x, &gain));
             let x = HiddenCodes::<R>::new().forward(device, &x);
             let rows = if one_group {
                 let codes = Move::<HiddenRoute<R>>::new().forward(device, &x.codes);
@@ -179,10 +209,10 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             let q = Project::<QStore<R>>::new().forward(device, (&rows, &by_q, &w_q, &out_q));
             let k = Project::<KvStore<R>>::new().forward(device, (&rows, &by_kv, &w_k, &out_k));
             let v = Project::<KvStore<R>>::new().forward(device, (&rows, &by_kv, &w_v, &out_v));
-            let q = normalize_head(device, q, &q_gain);
+            let q = C::normalize_head::<_, _, EPSILON>(device, q, &q_gain);
             let q = Rotary::<Head, Head>::new().forward(device, (&q, low, high, t));
             let q_hbm = Move::<QRowsHbm>::new().forward(device, (q_hbm, t, &q));
-            let k = normalize_head(device, k, &k_gain);
+            let k = C::normalize_head::<_, _, EPSILON>(device, k, &k_gain);
             let k = Rotary::<Head, Head>::new().forward(device, (&k, low, high, t));
             let k_hbm = Move::<KvRowsHbm>::new().forward(device, (k_hbm, t, &k));
             let v_hbm = Move::<KvRowsHbm>::new().forward(device, (v_hbm, t, &v));
@@ -209,7 +239,7 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
             );
 
             let a = Move::<AttendedRows<R>>::new().forward(device, (&attended, t));
-            let w_gate = Move::<InterWeightDm>::new().forward(device, (&stack.mlp.gate_proj, l));
+            let w_gate = Move::<InterWeightDm<C>>::new().forward(device, (&stack.mlp.gate_proj, l));
             let a = AttendedCodes::<R>::new().forward(device, &a);
             let rows = Spread::<AttendedTrf<R>>::new().forward(device, &a.codes);
             let scales = Spread::<Everywhere<ClO, R>>::new().forward(device, &a.scales);
@@ -220,39 +250,42 @@ impl<R: AxisName> Module<(&Stack<DEPTH>, HiddenHbm, Launch<'_>)> for Single<R> {
                 Residual::<OutHidden<R>, Sub>::default().forward(device, (&residual, &o));
 
             let m = Move::<HiddenRows<R>>::new().forward(device, &residual);
-            let w_up = Move::<InterWeightDm>::new().forward(device, (&stack.mlp.up_proj, l));
-            let w_down = Move::<DownWeightIn>::new().forward(device, (&stack.mlp.down_proj, l));
-            let m = HiddenNorm::new(()).forward(device, (&m, &mlp_gain));
+            let w_up = Move::<InterWeightDm<C>>::new().forward(device, (&stack.mlp.up_proj, l));
+            let w_down = Move::<DownWeightIn<C>>::new().forward(device, (&stack.mlp.down_proj, l));
+            let m = HiddenNorm::<EPSILON>::new(()).forward(device, (&m, &mlp_gain));
             let m = HiddenCodes::<R>::new().forward(device, &m);
             let rows = Spread::<HiddenTrf<R>>::new().forward(device, &m.codes);
             let scales = Spread::<Everywhere<ClRep, R>>::new().forward(device, &m.scales);
-            let by = Fill::<RowFactors<ClRep, InterScalesS<R>, R>>::new().forward(device, &scales);
-            let out = Fill::<InterOutFactors<R>>::new().forward(device, &w_gate);
-            let gate = Project::<InterOut<R>>::new().forward(device, (&rows, &by, &w_gate, &out));
-            let out = Fill::<InterOutFactors<R>>::new().forward(device, &w_up);
-            let up = Project::<InterOut<R>>::new().forward(device, (&rows, &by, &w_up, &out));
+            let by =
+                Fill::<RowFactors<ClRep, InterScalesS<C, R>, R>>::new().forward(device, &scales);
+            let out = Fill::<InterOutFactors<C, R>>::new().forward(device, &w_gate);
+            let gate =
+                Project::<InterOut<C, R>>::new().forward(device, (&rows, &by, &w_gate, &out));
+            let out = Fill::<InterOutFactors<C, R>>::new().forward(device, &w_up);
+            let up = Project::<InterOut<C, R>>::new().forward(device, (&rows, &by, &w_up, &out));
 
-            let (codes, _, scales) = Gated::<R>::new().forward(device, (&gate, &up));
+            let (codes, _, scales) = Gated::<C, R>::new().forward(device, (&gate, &up));
             let rows = if one_group {
-                let codes = Move::<InterRoute<R>>::new().forward(device, &codes);
-                Fill::<InterTrf<R>>::new().forward(device, &codes)
+                let codes = Move::<InterRoute<C, R>>::new().forward(device, &codes);
+                Fill::<InterTrf<C, R>>::new().forward(device, &codes)
             } else {
-                let codes = Move::<InterParts<R>>::new().forward(device, &codes);
-                Spread::<InterTrf<R>>::new().forward(device, &codes)
+                let codes = Move::<InterParts<C, R>>::new().forward(device, &codes);
+                Spread::<InterTrf<C, R>>::new().forward(device, &codes)
             };
             ahead = if l + 1 < DEPTH {
                 Move::<QWeightDm>::new().forward(device, (&weights.query.0, l + 1))
             } else {
                 QWeightDm::unwritten()
             };
-            let by = Fill::<RowFactors<ClInter, DownOutS<R>, R>>::new().forward(device, &scales);
-            let out = Fill::<DownOutFactors<R>>::new().forward(device, &w_down);
-            let part = Project::<DownPart<R>>::new().forward(device, (&rows, &by, &w_down, &out));
-            let peer = Contramap::<DownPart<R>, ClusterSwap>::new().forward(device, &part);
-            let down = Sum::<Intermediate, DownFull<R>>::new().forward(device, (&part, &peer));
+            let by = Fill::<RowFactors<ClInter<C>, DownOutS<R>, R>>::new().forward(device, &scales);
+            let out = Fill::<DownOutFactors<C, R>>::new().forward(device, &w_down);
+            let part =
+                Project::<DownPart<C, R>>::new().forward(device, (&rows, &by, &w_down, &out));
+            let peer = Contramap::<DownPart<C, R>, ClusterSwap>::new().forward(device, &part);
+            let down = Sum::<Intermediate<C>, DownFull<R>>::new().forward(device, (&part, &peer));
             let down = Move::<OutHidden<R>>::new().forward(device, &down);
             let x = Residual::<OutHidden<R>, Sub>::default().forward(device, (&residual, &down));
-            x_hbm = Move::<HiddenHbm>::new().forward(device, (x_hbm, t, &x));
+            x_hbm = Move::<HiddenHbm<C::Size>>::new().forward(device, (x_hbm, t, &x));
         }
         x_hbm
     }
