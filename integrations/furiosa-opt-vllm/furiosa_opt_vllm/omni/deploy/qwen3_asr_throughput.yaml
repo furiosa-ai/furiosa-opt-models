@@ -1,0 +1,25 @@
+# Qwen3-ASR-1.7B max-throughput / batch deployment profile (2x Furiosa RNGD via `vllm serve` + `asr_router`).
+# Each chip runs one 8-PE fused `FastAsr` `vllm serve` worker behind `furiosa_opt_vllm.omni.asr_router`.
+mode: max_throughput
+model: Qwen/Qwen3-ASR-1.7B-hf
+dtype: bfloat16
+fast_asr: true
+trust_remote_code: true
+enable_prefix_caching: false
+enable_chunked_prefill: true
+async_scheduling: false
+num_chips: 2
+max_model_len: 1024
+max_num_seqs_total: 128
+max_num_seqs: 64
+max_num_batched_tokens: 704
+default_max_tokens: 448
+vllm_serve_args:
+  - --trust-remote-code
+  - --max-model-len
+  - "1024"
+  - --max-num-seqs
+  - "64"
+  - --max-num-batched-tokens
+  - "704"
+  - --no-enable-prefix-caching

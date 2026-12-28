@@ -31,6 +31,7 @@ from furiosa_opt_vllm import cache, residency
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
+from furiosa_opt_vllm.fast_asr import FastAsrModel
 from furiosa_opt_vllm.model_runner import FuriosaModelRunner
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
@@ -140,6 +141,8 @@ class FuriosaWorker(WorkerBase):
         match model:
             case Encoder():
                 model.transfers.clear()
+            case FastAsrModel():
+                model.clear_audio_cache()
             case None | Decoder():
                 pass
             case _:

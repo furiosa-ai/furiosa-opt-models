@@ -12,6 +12,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_vllm import generation, multimodal
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
+from furiosa_opt_vllm.fast_asr import FastAsrModel
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -115,7 +116,7 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         if req_id not in scheduled or req_id in resent:
             _ = runner.input_batch.remove_request(req_id)
     match model:
-        case Encoder():
+        case Encoder() | FastAsrModel():
             has_encoder = True
         case Decoder(media=media_encoder):
             has_encoder = media_encoder is not None

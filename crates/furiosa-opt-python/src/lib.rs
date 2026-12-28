@@ -60,6 +60,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
     submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    submodule(module, "qwen3_asr", model::qwen3_asr::register)?;
     submodule(module, "qwen3_tts", model::qwen3_tts::register)?;
     Ok(())
 }

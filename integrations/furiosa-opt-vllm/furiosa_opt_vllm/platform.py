@@ -67,6 +67,9 @@ class FuriosaPlatform(Platform):
             from furiosa_opt_vllm.omni.speech import register
 
             register()
+        from furiosa_opt_vllm.fast_asr import install_rust_mel_hook
+
+        install_rust_mel_hook()
         from vllm.model_executor.models import ModelRegistry
 
         ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.recurrent:Bamba")
@@ -169,6 +172,9 @@ class FuriosaPlatform(Platform):
                     lambda ckpt: engine.Decoder(ckpt, **decoder_loads),
                 )
             adapters(vllm_config)
+            from furiosa_opt_vllm import fast_asr
+
+            _ = fast_asr.configure(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 

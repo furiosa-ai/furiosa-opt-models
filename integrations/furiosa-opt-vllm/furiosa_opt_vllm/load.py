@@ -8,11 +8,12 @@ from typing import TYPE_CHECKING
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import checkpoint, lora, selection
+from furiosa_opt_vllm import checkpoint, fast_asr, lora, selection
 from furiosa_opt_vllm.admission import encoder_options
 from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.encoder import Encoder
 from furiosa_opt_vllm.encoder_adapter import adapter_for
+from furiosa_opt_vllm.fast_asr import FastAsrModel
 from furiosa_opt_vllm.runner import Labels, Vocabulary
 
 if TYPE_CHECKING:
@@ -41,6 +42,10 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         )
         weights = encoder.load(mapped, device)
         runner.model = Encoder(encoder, weights, device, adapter)
+        runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
+        return
+    if fast_asr.eligible(config) and runner.pooler is None and runner.classifier is None:
+        runner.model = FastAsrModel.load(config)
         runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
         return
     decoder = Decoder.load(config)

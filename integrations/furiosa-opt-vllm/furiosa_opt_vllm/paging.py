@@ -12,6 +12,12 @@ from furiosa_opt_engine.speculative import cache_memory_budget
 from furiosa_opt_vllm.cache import assigned
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
+from furiosa_opt_vllm.fast_asr import (
+    FAST_ASR_HEAD_SIZE,
+    FAST_ASR_NUM_KV_HEADS,
+    FAST_ASR_NUM_LAYERS,
+    FastAsrModel,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -25,6 +31,15 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
             raise RuntimeError("load_model must precede cache configuration")
         case Encoder():
             return {}
+        case FastAsrModel():
+            block_size = runner.vllm_config.cache_config.block_size
+            spec = FullAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=FAST_ASR_NUM_KV_HEADS,
+                head_size=FAST_ASR_HEAD_SIZE,
+                dtype=torch.bfloat16,
+            )
+            return {f"layers.{index}": spec for index in range(FAST_ASR_NUM_LAYERS)}
         case Decoder(model=loaded):
             cache = loaded.cache
         case _:
@@ -62,6 +77,16 @@ def available(runner: Runner) -> int:
         return 0
     config = runner.vllm_config.cache_config
     block_bytes = sum(layer.page_size_bytes for layer in spec.values())
+    # A cache layer addresses its pages by I32 byte offsets.
+    max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
+    if isinstance(model, FastAsrModel):
+        # FastAsr owns its dense 64x1024 KV cache on HBM; advertise just enough logical blocks
+        # for vLLM's scheduler to admit `max_num_seqs` concurrent requests (plus reserved block 0).
+        scheduler = runner.vllm_config.scheduler_config
+        max_model_len = runner.vllm_config.model_config.max_model_len
+        blocks_per_req = (max_model_len + config.block_size - 1) // config.block_size
+        needed_blocks = min(scheduler.max_num_seqs, model.max_batch) * blocks_per_req + 1
+        return min(needed_blocks, max_blocks) * block_bytes
     device = model.device
     if config.kv_cache_memory_bytes is not None:
         memory = device.available - runner.state.workspace
@@ -75,8 +100,6 @@ def available(runner: Runner) -> int:
             config.gpu_memory_utilization,
             runner.state.workspace,
         )
-    # A cache layer addresses its pages by I32 byte offsets.
-    max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
     match model:
         case Decoder():
             blocks = min(max(0, memory) // block_bytes, max_blocks)
@@ -120,6 +143,10 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
         case Encoder():
             if config.kv_cache_groups:
                 raise ValueError("the encoder has no persistent cache")
+        case FastAsrModel():
+            if config.num_blocks <= 0:
+                raise ValueError("the scheduler must allocate at least one cache block")
+            runner.cache = None
         case Decoder(model=loaded, device=device):
             expected = describe(runner)
             # A request names its blocks group by group, as vLLM's block tables list them.

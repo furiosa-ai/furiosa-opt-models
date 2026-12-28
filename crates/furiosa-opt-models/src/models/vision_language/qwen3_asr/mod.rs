@@ -26,6 +26,8 @@ use crate::models::{Class, Family, Implements};
 use crate::specialize::attention::Decode;
 
 pub mod audio;
+pub mod fast_decoder;
+pub mod fast_encoder;
 
 /// HF `Qwen3ASRForConditionalGeneration` without its audio tower, of the Qwen3 size `S`: the text
 /// model, then its greedy head over the token table.
