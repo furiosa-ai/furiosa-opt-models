@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import ceil, prod
 
 from ..cost.logical import Floor
@@ -13,9 +13,10 @@ from ..optimization.csp.benders import SearchError
 from .certificate import Certificate, serial
 from .space.legality import DM_ALIGNMENT_BYTES, Limits
 from .space.projection import Projection, splits
-from .space.sequence import Binding, Frontier
+from .space.sequence import Frontier
 from .space.tiles import Block, blocks
 from .space.topology import Region
+from .space.transitions import Boundary, Path
 
 __all__ = ["synthesize", "Memo", "cuts"]
 Key = tuple[str, ...]
@@ -161,54 +162,64 @@ class Search:
             return int(max(floor.hbm_us, array + floor.vector_us) * 1e6)
 
         lower = {s: compulsory(s) for s in ordered}
-        states: dict[frozenset[str], dict[frozenset[tuple[str, Binding]], list[Block]]] = {
-            s: {} for s in ordered
-        }
-        states[empty][frozenset()] = []
+        states: dict[frozenset[str], dict[Boundary, Path]] = {s: {} for s in ordered}
+        states[empty][frozenset()] = Path(0, [], {})
+        prices: dict[Key, dict[str | None, Block | int]] = {}
         for start in ordered:
-            for key, path in states[start].items():
-                live = dict(key)
-                prefix = sum(b.cost for b in path)
-                for end in reversed(ordered):
-                    if not start < end:
-                        continue
-                    budget = incumbent - prefix - lower[end]
-                    # Within a fixed split, every unpinned HBM boundary has one canonical layout.
-                    if states[end] and not any(t.space for t in source.tensors):
-                        budget = min(
-                            budget,
-                            min(sum(b.cost for b in p) for p in states[end].values()) - prefix,
-                        )
-                    names = end - start
-                    members = tuple(o for o in source.ops if o.id in names)
-                    if int(Floor.of(source.model_copy(update={"ops": members})).us * 1e6) >= budget:
+            if not states[start]:
+                continue
+            prefix = min(p.cost for p in states[start].values())
+            for end in reversed(ordered):
+                if not start < end:
+                    continue
+                budget = incumbent - prefix - lower[end]
+                if states[end] and self.graph.chips == 1:
+                    budget = min(budget, min(p.cost for p in states[end].values()) - prefix)
+                names = end - start
+                members = tuple(o for o in source.ops if o.id in names)
+                if int(Floor.of(source.model_copy(update={"ops": members})).us * 1e6) >= budget:
+                    self.frontier.counts["cut_bound"] += 1
+                    continue
+                region = Region.cut(self.graph, members, self.limits, self.point)
+                if not region:
+                    continue
+                floor = int(Floor.of(region.plan).us * 1e6)
+                cache = prices.setdefault(tuple(o.id for o in members), {})
+                for split in splits(self.graph, self.point, region.plan):
+                    axis = next(iter(split), None)
+                    budget = min(budget, incumbent - prefix - lower[end])
+                    cached = cache.get(axis, 0)
+                    if floor >= budget or isinstance(cached, int) and cached >= budget:
                         self.frontier.counts["cut_bound"] += 1
                         continue
-                    region = Region.cut(self.graph, members, self.limits, self.point)
-                    if not region:
-                        continue
-                    if int(Floor.of(region.plan).us * 1e6) >= budget:
-                        self.frontier.counts["cut_bound"] += 1
-                        continue
-                    block = self.price(region, budget)
-                    if not block:
-                        continue
+                    if isinstance(cached, Block):
+                        block = cached
+                    else:
+                        block = replace(self, split=split).price(region, budget)
+                        cache[axis] = block or budget
+                        if not block:
+                            continue
                     bound = {
-                        n: Binding(t.memory, t.space)
+                        n: t.space
                         for n, t in block.tensors.items()
-                        if t.memory and t.space
+                        if t.memory == Mem.HBM and t.space
                     }
-                    if any(live[n] != bound[n] for n in live.keys() & bound.keys()):
-                        continue
-                    at = frozenset((n, v) for n, v in (live | bound).items() if n in future[end])
-                    previous = states[end].get(at)
-                    if previous and sum(b.cost for b in previous) <= prefix + block.cost:
-                        self.frontier.counts["cut_dominated"] += 1
-                        continue
-                    states[end][at] = [*path, block]
-                    if end == full:
-                        incumbent = prefix + block.cost
-        return states[full].get(frozenset(), [])
+                    for live, path in states[start].items():
+                        current = dict(live) | bound
+                        at = frozenset((n, v) for n, v in current.items() if n in future[end])
+                        previous = states[end].get(at)
+                        limit = incumbent - lower[end]
+                        if previous:
+                            limit = min(limit, previous.cost)
+                        if path.cost + block.cost >= limit:
+                            self.frontier.counts["cut_dominated"] += 1
+                            continue
+                        step = path.connect(live, block, self.limits)
+                        if step and step.cost < limit:
+                            states[end][at] = step
+                            if end == full:
+                                incumbent = step.cost
+        return states[full][frozenset()].blocks if states[full] else []
 
 
 def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certificate:
@@ -219,7 +230,7 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
     for candidate in variants(graph):
         frontier.counts["variants"] += 1
         cache = memo if candidate is graph and memo is not None else {}
-        for split in splits(candidate, point):
+        for split in splits(candidate, point) if candidate.scan else ({},):
             search = Search(candidate, point, limits, split, cache, frontier)
             if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
                 selected, winner = path, candidate

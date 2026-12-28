@@ -30,14 +30,16 @@ def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:
     return sorted(sizes, reverse=True)
 
 
-def splits(graph: Graph, point: Factors) -> Iterator[Factors]:
-    if graph.chips == 1 or any(t.space for t in graph.tensors):
+def splits(
+    graph: Graph, point: Factors, region: Plan[Undecided] | None = None
+) -> Iterator[Factors]:
+    plan = region or graph.bind(point)
+    if graph.chips == 1 or any(t.space for t in plan.tensors):
         yield {}
         return
-    written = {n for o in graph.ops for n in o.outputs}
-    common = set(graph.axes).intersection(*(t.axes for t in graph.tensors if t.id in written))
+    written = {n for o in plan.ops for n in o.outputs}
+    common = set(graph.axes).intersection(*(t.axes for t in plan.tensors if t.id in written))
     shared = common.copy()
-    plan = graph.bind(point)
     shared.update(a for op in plan.ops for a in op.reduce_axes if a not in graph.carries)
     if graph.scan:
         shared.difference_update(

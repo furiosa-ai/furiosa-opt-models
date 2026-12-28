@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from furiosa_opt_scheduler.ir.graph import Graph
-from furiosa_opt_scheduler.ir.plan import Partition, Plan, PlanError, Undecided
+from furiosa_opt_scheduler.ir.plan import Collective, Partition, Plan, PlanError, Undecided
 from furiosa_opt_scheduler.ir.work import Link, LinkKind
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.optimization.csp.joint_modulo import Alternative, Joint, Task
@@ -12,7 +13,35 @@ from furiosa_opt_scheduler.search.space.legality import Limits
 from furiosa_opt_scheduler.search.space.projection import splits
 from furiosa_opt_scheduler.search.space.topology import Region
 from furiosa_opt_scheduler.search.space.transitions import Transition
-from furiosa_opt_scheduler.search.synthesis import cuts
+from furiosa_opt_scheduler.search.synthesis import cuts, synthesize
+
+
+def test_region_shards() -> None:
+    data = {
+        "chips": 2,
+        "axes": {"a": 512, "b": 512, "k": 65536},
+        "tensors": [
+            dict(id=name, axes=list(axes), dtype="bf16")
+            for name, axes in [("x", "ak"), ("y", "a"), ("w", "ab"), ("z", "b")]
+        ],
+        "ops": [
+            dict(
+                id=name,
+                kind="Fold",
+                monoid={"op": "+", "identity": 0},
+                inputs=list(inputs),
+                outputs=[output],
+                reduce_axes=[axis],
+                dtype="bf16",
+            )
+            for name, inputs, output, axis in [("first", "x", "y", "k"), ("last", "yw", "z", "a")]
+        ],
+    }
+    graph = Graph.model_validate_json(json.dumps(data))
+    result = synthesize(graph, {})
+    result.verify(graph)
+    assert [loop.shard for loop in result.plan.loops] == ["a", None, "b"]
+    assert any(op.collective == Collective.ALL_GATHER for op in result.plan.ops)
 
 
 def test_exchange_payload() -> None:
