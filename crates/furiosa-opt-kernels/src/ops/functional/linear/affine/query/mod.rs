@@ -3,10 +3,10 @@ use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use group::Group;
 
-pub mod fp8;
 pub(crate) mod group;
 pub(crate) mod launch;
 pub mod matrix;
+mod sink;
 
 pub(crate) type Tile = axis::Rows<128>;
 pub(crate) type Cluster<Heads> = m![Heads / (Heads / 2)];
@@ -53,7 +53,6 @@ pub(crate) type Pairs<G, Heads, Head> =
 
 #[cfg(test)]
 mod tests {
-    use super::fp8::{HeadScales, Layout, Stored};
     use super::group::{TilePair, Tiles};
     use super::launch::Normalized;
     use super::matrix::Dense;
@@ -92,11 +91,6 @@ mod tests {
         Affine<Dense<H, QueryHeads, Head>, ()>,
         Affine<Dense<H, KvHeads, Head>, ()>,
         Affine<Dense<H, KvHeads, Head>, ()>,
-    >;
-    type Quantized = Projection<
-        Affine<super::fp8::Weights<H, QueryHeads, Head, Cancelled>, ()>,
-        Affine<super::fp8::Weights<H, KvHeads, Head, Cancelled>, ()>,
-        Affine<super::fp8::Weights<H, KvHeads, Head, HeadScales<KvHeads, Head>>, ()>,
     >;
 
     /// A period's projected rows without the factor a scaled form carries, which a norm cancels.
@@ -184,11 +178,7 @@ mod tests {
     }
 
     project!(dense, Matrices, |live| Live::read(live));
-    project!(quantized, Quantized, |live| Live::read(live));
     project!(dense_span, Matrices, |live| {
-        Live::read(live).tile::<Span>(1)
-    });
-    project!(quantized_span, Quantized, |live| {
         Live::read(live).tile::<Span>(1)
     });
 
@@ -248,45 +238,6 @@ mod tests {
                 query: Affine::new(upload::<QueryHeads>(device, self.logical(0)).await, ()),
                 key: Affine::new(upload::<KvHeads>(device, self.logical(1)).await, ()),
                 value: Affine::new(upload::<KvHeads>(device, self.logical(2)).await, ()),
-            }
-        }
-
-        async fn quantized(&self, device: &mut Device) -> Quantized {
-            async fn upload<Heads: AxisName>(
-                device: &mut Device,
-                codes: &[f8e4m3],
-            ) -> Stored<H, Heads, Head> {
-                HostTensor::<f8e4m3, m![Heads, Head, H]>::from_vec(codes.to_vec())
-                    .to_hbm::<Chip, Layout<H, Heads, Head>>(&mut device.pdma)
-                    .await
-                    .unwrap()
-            }
-            let scales = HostTensor::<f32, m![KvHeads, Head]>::from_vec(self.scales.clone())
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            Projection {
-                query: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
-                        upload::<QueryHeads>(device, &self.codes[0]).await,
-                        Cancelled,
-                    ),
-                    (),
-                ),
-                key: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[1]).await,
-                        Cancelled,
-                    ),
-                    (),
-                ),
-                value: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[2]).await,
-                        scales,
-                    ),
-                    (),
-                ),
             }
         }
     }
@@ -489,24 +440,6 @@ mod tests {
             launch(dense_span, (device, p, input, live)).await.unwrap()
         };
         check(&mut device, &matrices, run, &weights, (0.004, Span::SIZE)).await;
-        let quantized_weights = weights.quantized(&mut device).await;
-        let run = async |device: &mut Device, p: &Quantized, input: &Input, live: &Value| {
-            launch(quantized, (device, p, input, live)).await.unwrap()
-        };
-        check(&mut device, &quantized_weights, run, &weights, (0.04, 0)).await;
-        let run = async |device: &mut Device, p: &Quantized, input: &Input, live: &Value| {
-            launch(quantized_span, (device, p, input, live))
-                .await
-                .unwrap()
-        };
-        check(
-            &mut device,
-            &quantized_weights,
-            run,
-            &weights,
-            (0.04, Span::SIZE),
-        )
-        .await;
     }
 
     // # A period's heads through the query path

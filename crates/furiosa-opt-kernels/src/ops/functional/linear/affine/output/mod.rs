@@ -3,16 +3,13 @@
 
 use crate::Module;
 use crate::module::Begin;
-use crate::ops::functional::activation::elementwise::add::{Add, Term};
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
-use core::task::Poll;
 use furiosa_opt_std::prelude::*;
 
-pub mod fp8;
 pub mod matrix;
 mod tiles;
 
@@ -27,7 +24,6 @@ pub(crate) struct ToDm<'a, QWidth: AxisName, Capacity: AxisName, Reach: AxisName
 
 #[cfg(test)]
 mod tests {
-    use super::fp8::{Blocked, Stored};
     use super::*;
     use crate::ops::functional::attention::geometry::{Hidden, QueryGroups, QueryWidth};
     use crate::ops::functional::normalization::Blocked as Rows;
@@ -77,7 +73,6 @@ mod tests {
     }
 
     project!(dense, Dense);
-    project!(quantized, Stored<H, QWidth>);
 
     /// The dense projection into `W` hidden features of the live rows `count` names of a launch's
     /// attended rows, each span in its three steps, stored at its rows.
@@ -208,23 +203,6 @@ mod tests {
             launch(dense, (device, p, attended, live)).await.unwrap()
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
-        let quantized_weights = Affine::new(
-            crate::tensor::quant::fp8::ChannelScaled::new(
-                HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
-                    .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                HostTensor::<f32, m![H]>::from_vec(channels)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ),
-            (),
-        );
-        let run = async |device: &mut Device, p: &Stored<H, QWidth>, live: &Value, a: &Attended| {
-            launch(quantized, (device, p, a, live)).await.unwrap()
-        };
-        check(&mut device, &quantized_weights, run, &weights, 0.04).await;
     }
 
     /// The dense projection into each listed hidden width, padded feature slices included,

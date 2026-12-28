@@ -2268,7 +2268,7 @@ pub mod group {
     use crate::Module;
     use crate::module::Either;
     use crate::ops::functional::linear::query::group::Group;
-    use crate::ops::functional::linear::query::{Cluster, SpreadCopies, Tile, fp8};
+    use crate::ops::functional::linear::query::{self, Cluster, SpreadCopies, Tile};
     use crate::ops::primitives::fold::dot::products::{Plain, Products, Stay, Turned};
     use crate::ops::primitives::method::{Main, Sub};
     use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets};
@@ -2394,7 +2394,7 @@ pub mod group {
         Module<(&SplitHalf<Head, Rotation<S, Half>>, usize)> for ToDm<G, Heads>
     {
         type Output =
-            SplitHalf<Head, Coefficients<Cluster<Heads>, fp8::QuerySlices<G, Heads>, Half>>;
+            SplitHalf<Head, Coefficients<Cluster<Heads>, query::QuerySlices<G, Heads>, Half>>;
 
         fn forward(
             &self,
@@ -2405,7 +2405,7 @@ pub mod group {
                 bf16,
                 Chip,
                 Cluster<Heads>,
-                fp8::Reduced<G, Heads, SpreadCopies<G, Heads>>,
+                query::Reduced<G, Heads, SpreadCopies<G, Heads>>,
                 m![OutputHalf, Tile % 8, InputHalf, Half],
             > = G::stacked(&rotation.frequency, group).to_dm(&mut context.tdma);
             SplitHalf {
@@ -2423,13 +2423,13 @@ pub mod group {
         Module<(
             &SplitHalf<
                 Head,
-                Coefficients<Cluster<QueryHeads>, fp8::QuerySlices<G, QueryHeads>, Half>,
+                Coefficients<Cluster<QueryHeads>, query::QuerySlices<G, QueryHeads>, Half>,
             >,
             PhantomData<KvHeads>,
         )> for Stage
     {
         type Output =
-            SplitHalf<Head, Registers<Cluster<KvHeads>, fp8::PairSlices<G, KvHeads>, Half>>;
+            SplitHalf<Head, Registers<Cluster<KvHeads>, query::PairSlices<G, KvHeads>, Half>>;
 
         #[allow(clippy::type_complexity)]
         fn forward(
@@ -2438,7 +2438,7 @@ pub mod group {
             (coefficients, _): (
                 &SplitHalf<
                     Head,
-                    Coefficients<Cluster<QueryHeads>, fp8::QuerySlices<G, QueryHeads>, Half>,
+                    Coefficients<Cluster<QueryHeads>, query::QuerySlices<G, QueryHeads>, Half>,
                 >,
                 PhantomData<KvHeads>,
             ),
@@ -2447,7 +2447,7 @@ pub mod group {
             // ones the queries leave empty included; key row digits occupy the same slices.
             let frequency = unsafe {
                 coefficients.frequency.view().reshape::<Chip, Cluster<KvHeads>,
-                    fp8::PairSlices<G, KvHeads>, m![OutputHalf, Tile % 8, InputHalf, Half]>()
+                    query::PairSlices<G, KvHeads>, m![OutputHalf, Tile % 8, InputHalf, Half]>()
             };
             self.forward(
                 context,
@@ -2535,8 +2535,8 @@ pub mod group {
     >
         Module<(
             (
-                Either<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
-                Either<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
+                Either<query::Queries<P, QueryHeads, Head>, query::Queries<G, QueryHeads, Head>>,
+                Either<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
             ),
             &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
         )> for super::Rotary<Head>
@@ -2545,28 +2545,28 @@ pub mod group {
             Either<
                 Rotated<
                     Cluster<QueryHeads>,
-                    fp8::QuerySlices<P, QueryHeads>,
-                    fp8::QueryLocal<P, QueryHeads>,
+                    query::QuerySlices<P, QueryHeads>,
+                    query::QueryLocal<P, QueryHeads>,
                     Half,
                 >,
                 Rotated<
                     Cluster<QueryHeads>,
-                    fp8::QuerySlices<G, QueryHeads>,
-                    fp8::QueryLocal<G, QueryHeads>,
+                    query::QuerySlices<G, QueryHeads>,
+                    query::QueryLocal<G, QueryHeads>,
                     Half,
                 >,
             >,
             Either<
                 Rotated<
                     Cluster<KvHeads>,
-                    fp8::PairSlices<P, KvHeads>,
-                    fp8::PairLocal<KvHeads>,
+                    query::PairSlices<P, KvHeads>,
+                    query::PairLocal<KvHeads>,
                     Half,
                 >,
                 Rotated<
                     Cluster<KvHeads>,
-                    fp8::PairSlices<G, KvHeads>,
-                    fp8::PairLocal<KvHeads>,
+                    query::PairSlices<G, KvHeads>,
+                    query::PairLocal<KvHeads>,
                     Half,
                 >,
             >,
@@ -2578,8 +2578,11 @@ pub mod group {
             device: &mut Device,
             ((queries, keys), &(rotation, rows)): (
                 (
-                    Either<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
-                    Either<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
+                    Either<
+                        query::Queries<P, QueryHeads, Head>,
+                        query::Queries<G, QueryHeads, Head>,
+                    >,
+                    Either<query::Pairs<P, KvHeads, Head>, query::Pairs<G, KvHeads, Head>>,
                 ),
                 &(&'r SplitHalf<Head, Rotation<S, Half>>, Live<(), R>),
             ),

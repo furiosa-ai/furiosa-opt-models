@@ -435,7 +435,7 @@ pub mod form {
     use crate::tensor::memory::Hbm;
     use crate::tensor::parallel::Chip;
     use crate::tensor::quant::BlockScaled as BlockWeight;
-    use crate::tensor::quant::fp8::{Block, Cancelled, Scales};
+    use crate::tensor::quant::fp8::{Block, Scales};
     use crate::tensor::quant::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
     use furiosa_opt_std::prelude::*;
 
@@ -705,101 +705,6 @@ pub mod form {
             >;
     }
 
-    impl HeadMajorForm for TokenScaled {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, X>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::channel::StoredIn<Hidden, Queries, X>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl SliceForm for TokenScaled {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
-                    X::slice(&from.weight.0, index),
-                    X::slice(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, X, N>(from, index)
-        }
-
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, X, N>(from, index)
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
-            linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
-                    X::slice(&from.weight.0, index),
-                    X::slice(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
-            tensor::quant::fp8::ChannelScaled::new(
-                X::slice(&from.0, index),
-                X::slice(&from.1, index),
-            )
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
-            tensor::quant::fp8::ChannelScaled::new(
-                (X::slice(&from.0.0, index), X::slice(&from.0.1, index)),
-                X::slice(&from.1, index),
-            )
-        }
-    }
-
     impl Form for TensorScaled {
         type Stored = f8e4m3;
 
@@ -812,108 +717,6 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, X>;
-    }
-
-    impl HeadMajorForm for BlockScaled {
-        /// Each run of heads spread over the slices, the values' with their heads' scales (the head
-        /// norms cancel the queries' and keys'), in memory `X`.
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            query::fp8::WeightsIn<
-                Hidden,
-                Heads,
-                Head,
-                query::fp8::HeadScalesIn<Heads, Head, f32, X>,
-                X,
-            >,
-            (),
-        >;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::StoredIn<Hidden, Queries, Block, f32, X>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl SliceForm for BlockScaled {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(X::slice(&from.weight.0, index), Cancelled),
-                (),
-            )
-        }
-
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, X, N>(from, index)
-        }
-
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            X: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
-                    X::slice(&from.weight.0, index),
-                    X::slice(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
-            linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
-                    X::slice(&from.weight.0, index),
-                    X::slice(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
-            swiglu::spans::fp8::GateUpWeights(X::slice(&from.0, index), X::slice(&from.1, index))
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
-            swiglu::spans::fp8::DownWeights(X::slice(&from.0, index), X::slice(&from.1, index))
-        }
     }
 
     impl Form for Nvfp4 {

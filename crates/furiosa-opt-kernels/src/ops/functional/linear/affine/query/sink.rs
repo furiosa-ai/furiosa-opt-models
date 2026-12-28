@@ -1,3 +1,4 @@
+use super::group::Group;
 use super::*;
 use crate::module::Either;
 use crate::ops::functional::rotary::group::{OutputHalf, Rotated};
@@ -39,7 +40,7 @@ impl<
             self.view_mut()
                 .reshape::<Chip, m![All, Heads, OutputHalf, Half]>()
         };
-        // SAFETY: BF16 names the same reduced slices as the FP8 contraction.
+        // SAFETY: BF16 names the same reduced slices as the contraction.
         let rows = unsafe {
             rows.view().reshape::<Chip, Cluster<Heads>, Reduced<G, Heads, QuerySpread<G, Heads>>,
                 m![{ QueryLocal<G, Heads> }, Tile % 8, OutputHalf, Half]>()
@@ -83,7 +84,7 @@ impl<'r, G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisN
         start: usize,
     ) {
         let (key, value) = self;
-        // SAFETY: BF16 names the same reduced slices as the FP8 contraction.
+        // SAFETY: BF16 names the same reduced slices as the contraction.
         let values = unsafe {
             values.view().reshape::<Chip, Cluster<KvHeads>, Reduced<G, KvHeads, G::Copies>,
                 m![KvHeads % (KvHeads / 8), Tile % 8, Head]>()
@@ -94,7 +95,7 @@ impl<'r, G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisN
             key.view_mut()
                 .reshape::<Chip, m![All, KvHeads, OutputHalf, Half]>()
         };
-        // SAFETY: BF16 names the same reduced slices as the FP8 contraction.
+        // SAFETY: BF16 names the same reduced slices as the contraction.
         let keys = unsafe {
             keys.view().reshape::<Chip, Cluster<KvHeads>, Reduced<G, KvHeads, G::Copies>,
                 m![KvHeads % (KvHeads / 8), Tile % 8, OutputHalf, Half]>()

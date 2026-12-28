@@ -1,12 +1,8 @@
-//! The span MLP's stages over a span's normalized tiles, run by the weight forms, block-scaled
-//! E4M3 ([`fp8`]) or BF16 linears ([`linear`]).
+//! The span MLP's stages over a span's normalized tiles, run by the BF16 linear form ([`linear`]).
 
-use crate::ops::functional::linear::Groups;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use product::Halves;
 
-pub mod fp8;
 mod gate;
 mod linear;
 mod product;
@@ -31,7 +27,6 @@ type Projection<Intermediate, Rows> = DmTensor<
 
 #[cfg(test)]
 mod tests {
-    use super::fp8::{self, QuantizedMlp};
     use super::*;
     use crate::Module;
     use crate::ops::functional::activation::swiglu::{Down, GateUp, Intermediate, Mlp};
@@ -146,37 +141,6 @@ mod tests {
                 .map(|o| dot(&product, &self.down[o * width..][..width]))
                 .collect()
         }
-    }
-
-    /// The E4M3 MLP of `stored` coefficients, every channel scale the same.
-    async fn quantized<H: AxisName, I: AxisName>(
-        device: &mut Device,
-        stored: &[Vec<f8e4m3>; 3],
-    ) -> QuantizedMlp<H, I>
-    where
-        Down<I>: AxisName,
-    {
-        let packed = [stored[0].clone(), stored[1].clone()].concat();
-        let gate_up = HostTensor::<f8e4m3, m![Term, I, H]>::from_vec(packed)
-            .to_hbm::<Chip, fp8::Blocked<H, I>>(&mut device.pdma)
-            .await
-            .unwrap();
-        let channels = HostTensor::<f32, m![Term, I]>::from_vec(vec![Weights::GATE; 2 * I::SIZE])
-            .to_hbm::<Chip, m![Term, I]>(&mut device.pdma)
-            .await
-            .unwrap();
-        let down = HostTensor::<f8e4m3, m![H, I]>::from_vec(stored[2].clone())
-            .to_hbm::<Chip, fp8::Stored<H, I>>(&mut device.pdma)
-            .await
-            .unwrap();
-        let scales = HostTensor::<f32, m![H]>::from_vec(vec![Weights::DOWN; H::SIZE])
-            .to_hbm::<Chip, m![H]>(&mut device.pdma)
-            .await
-            .unwrap();
-        Mlp::new(
-            fp8::GateUpWeights(gate_up, channels),
-            fp8::DownWeights(down, scales),
-        )
     }
 
     /// The BF16 MLP of the same logical weights.
@@ -312,29 +276,12 @@ mod tests {
         .await;
     }
 
-    /// Both weight forms of the same MLP: the E4M3 one within its activation quantization of the
-    /// reference, the BF16 one within BF16 rounding.
+    /// The BF16 MLP at 4096x12288 within BF16 rounding of the reference.
     #[tokio::test(flavor = "current_thread")]
-    async fn matches_the_reference_in_both_forms() {
-        type H = Hidden<4096>;
-        type I = Intermediate<12288>;
+    async fn matches_the_reference() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let [base, changes @ ..] = weights::<H, I>();
-        let mlp = quantized::<H, I>(&mut device, &base.1).await;
-        let mut changed = Vec::new();
-        for (_, stored) in &changes {
-            changed.push(quantized::<H, I>(&mut device, stored).await);
-        }
-        check(
-            &mut device,
-            &mlp,
-            &base.0,
-            [&changed[0], &changed[1], &changed[2]],
-            0.06,
-        )
-        .await;
-        linears_match::<H, I>(&mut device).await;
+        linears_match::<Hidden<4096>, Intermediate<12288>>(&mut device).await;
     }
 
     /// The BF16 MLP at each listed hidden width and intermediate width, padded feature slices

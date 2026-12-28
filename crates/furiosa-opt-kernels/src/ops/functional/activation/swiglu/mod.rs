@@ -50,8 +50,7 @@ impl<const N: usize, const PADDED: usize> AxisName for Down<Intermediate<N, PADD
     };
 }
 
-/// A packed gate/up projection and a down projection, in a weight form each: BF16 linears or
-/// block-scaled E4M3 ([`spans::fp8`]).
+/// A packed gate/up projection and a down projection, in a weight form each.
 #[derive(DeviceSend)]
 pub struct Mlp<Hidden: AxisName, Intermediate: AxisName, GateUpProjection, DownProjection>
 where
