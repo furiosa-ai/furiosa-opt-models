@@ -6,8 +6,8 @@ use super::Float;
 use super::float::Stored;
 use super::method::{Main, Sub, TensorUnit};
 use super::pass::{
-    Alone, Call, Destination, Eights, Fetching, Fours, OfEights, OfFours, Order, Own, Plain, Sink,
-    Stages, read, run,
+    Alone, Call, Destination, Eights, Fetching, Fours, Looked, OfEights, OfFours, Order, Own,
+    Plain, Sink, Stages, read, run,
 };
 use crate::Module;
 use crate::tensor::mapping::Packet;
@@ -239,6 +239,31 @@ impl<Dst: Destination, O: Order> Map<Dst, O> {
     }
 }
 
+impl<Dst: Destination, Code, O: Order> Map<Dst, Looked<Code, O>> {
+    /// `f` of a stream of the codes' values, in a pass of `Main`.
+    pub const fn looked<F, Stage, Stashed>(
+        f: F,
+    ) -> Map<Dst, Looked<Code, O>, Main, Eights<F, Alone, Dst::Lane>>
+    where
+        F: OfEights<
+                { Tu::Main },
+                Dst::Chip,
+                Dst::Cluster,
+                Dst::Slice,
+                O::Time,
+                O::Packet,
+                Dst::Lane,
+                Dst::Lane,
+                Stage,
+                Stashed,
+            >,
+        Stage: stage::Stage,
+        Stashed: StashState,
+    {
+        Map(Main, Eights::new(None, f), PhantomData)
+    }
+}
+
 impl<Out: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Elem: M, O: Order>
     Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, O>
 {
@@ -386,5 +411,39 @@ where
                 .cast::<Out, m![{ O::Packet } # ({ Symbol<Packet<Out>> })]>()
                 .commit_trim::<O::Kept>(),
         )
+    }
+}
+
+impl<'a, Args, S, In, Code, Out, Chip, Cluster, Slice, Source, Elem, O, F> Module<Args>
+    for Map<DmTensor<Out, Chip, Cluster, Slice, Elem>, Looked<Code, O>, Main, F>
+where
+    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
+    S: Sink<{ Tu::Main }, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + TableLookupCast<Code>,
+    Code: MaterializableScalar + FetchCast<F::As>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    F: Stages<{ Tu::Main }, Chip, Cluster, Slice, O, Out::Lane, ()>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let (input, sink) = args.split();
+        let stream = device
+            .main
+            .begin(input)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_table_lookup::<Code>()
+            .fetch_cast::<F::As>()
+            .collect::<O::Time, O::Packet>()
+            .vector_init();
+        sink.store(Out::trim::<_, _, _, _, _, _, O::Kept>(
+            self.1.run(stream, ()),
+        ))
     }
 }

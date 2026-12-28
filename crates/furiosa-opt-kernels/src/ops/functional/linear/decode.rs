@@ -5,10 +5,9 @@ use super::kernel::Tiling;
 use super::sharded::Sharded;
 use super::tiling;
 use crate::Module;
-use crate::ops::functional::linear::vector::{self, Scaled};
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::scalar;
-use crate::ops::primitives::{Contramap, Ordered, Packets};
+use crate::ops::primitives::{Contramap, Lanes, Looked, Map, Ordered, Packets};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::BlockScaled;
@@ -106,16 +105,18 @@ where
                 T::Cluster,
                 T::Slices,
                 m![{ T::Restored }, { T::Inputs }],
-            > = device
-                .main
-                .begin(coded.view().tile::<T::Restorations, 1, m![
+            > = Contramap::<
+                _,
+                Ordered<
+                    Looked<bf16, Packets<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>>,
+                >,
+            >::new()
+            .forward(
+                &mut *device,
+                coded.view().tile::<T::Restorations, 1, m![
                     { Selected<T::Restorations> }, { T::Restored }, { T::Inputs }
-                ]>(part))
-                .fetch::<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>()
-                .fetch_table_lookup::<bf16>()
-                .collect::<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>()
-                .commit_trim::<m![In % 16]>()
-                .commit();
+                ]>(part),
+            );
             let scale: VrfTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Restored }, 1 # 8]> =
                 Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(
                     device,
@@ -123,30 +124,25 @@ where
                         { Selected<T::Restorations> }, { T::Restored }, 1 # 8
                     ]>(part),
                 );
-            let stream = device
-                .main
-                .begin(decoded.view())
-                .fetch::<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ T::Restored }, { T::Inputs } / 8], m![In % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ T::Restored }, { T::Inputs } / 4], m![In % 4]>();
-            vector::restore::<
-                m![{ T::Restored }, { T::Inputs } / 8],
-                m![In % 8],
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(stream, &scale, |values| values)
-            .commit_view(restored.view_mut().tile::<T::Restorations, 1, m![
-                { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs }
-            ]>(part));
+            Map::<
+                DmTensor<bf16, _, _, _, m![1]>,
+                Packets<
+                    m![{ T::Restored }, { T::Inputs } / 8],
+                    m![In % 8],
+                    m![In % 8],
+                    m![{ T::Restored }, { T::Inputs } / 16],
+                    m![In % 16],
+                >,
+            >::on(Main, |x| x.narrow().mul(&scale).widen())
+            .forward(
+                &mut *device,
+                (
+                    decoded.view(),
+                    restored.view_mut().tile::<T::Restorations, 1, m![
+                        { SelectedMut<T::Restorations> }, { T::Restored }, { T::Inputs }
+                    ]>(part),
+                ),
+            );
         }
         restored
     }
@@ -186,7 +182,7 @@ where
             m![{ T::Rows } % ({ Symbol<Pass<T, In, Out>> })],
             _,
             _,
-        >(device, coded, |values| values.vector_fp_div(&global))
+        >(device, coded, |values| values.div(&global))
     }
 }
 
@@ -220,8 +216,16 @@ pub(super) type Coded<C, S, Rows, Inputs> = (
 
 /// A [`Coded`] tile's `Rows` rows decoded to FP32 four lanes wide, times their block scales, at
 /// stage `Stage`.
-type Placed<'l, I, C, S, Rows, Inputs, Stage> =
-    Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
+type Placed<'l, I, C, S, Rows, Inputs, Stage> = Lanes<
+    'l,
+    { Tu::Main },
+    Stage,
+    Chip,
+    C,
+    S,
+    m![{ m![{ Rows }, { Inputs } / 8] }, { m![I % 8] } / 4],
+    m![{ m![I % 8] } % 4],
+>;
 
 impl<In: AxisName, Out: AxisName, Contract, X: Memory>
     BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, X>
@@ -263,24 +267,30 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16
                 ]>(part),
             );
-            let stream = device
-                .main
-                .begin(codes.view().tile::<Parts, 1, m![
-                    { Parts } = 1 # ({ Parts }), { Part }, { Inputs }
-                ]>(part))
-                .fetch::<m![{ Part }, { Inputs } / 32], m![In % 32]>()
-                .fetch_table_lookup::<f8e4m3>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Part }, { Inputs } / 8], m![In % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ Part }, { Inputs } / 4], m![In % 4]>();
-            vector::restore::<m![{ Part }, { Inputs } / 8], m![In % 8], _, _, _, _, _, _, _, _>(
-                stream, &scale, placement,
-            )
-            .commit_view(restored.view_mut().tile::<Parts, 1, m![
-                { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs }
-            ]>(part));
+            Map::<
+                DmTensor<bf16, _, _, _, m![1]>,
+                Looked<
+                    f8e4m3,
+                    Packets<
+                        m![{ Part }, { Inputs } / 8],
+                        m![In % 8],
+                        m![In % 8],
+                        m![{ Part }, { Inputs } / 32],
+                        m![In % 32],
+                    >,
+                >,
+            >::looked(|x| placement(x.narrow().mul(&scale)).widen())
+            .forward(
+                &mut *device,
+                (
+                    codes.view().tile::<Parts, 1, m![
+                        { Parts } = 1 # ({ Parts }), { Part }, { Inputs }
+                    ]>(part),
+                    restored.view_mut().tile::<Parts, 1, m![
+                        { Parts } = 1 #{!} ({ Parts }), { Part }, { Inputs }
+                    ]>(part),
+                ),
+            );
         }
         restored
     }

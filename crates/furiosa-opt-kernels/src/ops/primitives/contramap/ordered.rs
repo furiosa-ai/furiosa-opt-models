@@ -5,9 +5,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Contramap, Prefix};
 use crate::Module;
-use crate::ops::primitives::method::{Sub, TensorUnit};
+use crate::ops::primitives::method::{Main, Sub, TensorUnit};
 use crate::ops::primitives::pass::{
-    Alone, Beside, Call, Fetching, Ordered, Routed, Sink, Switched,
+    Alone, Beside, Call, Fetching, Looked, Order, Ordered, Routed, Sink, Switched,
 };
 
 impl<'a, const T: Tu, Args, S, D, V, Chip: M, Cluster: M, Slice: M, Source: M, Elem: M, O, Unit>
@@ -17,7 +17,7 @@ where
     S: Sink<T, V, Chip, Cluster, Slice, Elem>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
-    O: Fetching<D>,
+    O: Order + Fetching<D>,
     Unit: TensorUnit<Context = TuContext<T>>,
 {
     type Output = S::Output;
@@ -191,5 +191,31 @@ where
             .switch::<To, Route::Time>(route.config())
             .collect::<O::Time, O::Packet>()
             .to_trf()
+    }
+}
+
+impl<'a, D, V, Chip: M, Cluster: M, Slice: M, Source: M, Elem: M, O>
+    Module<DmTensorView<'a, D, Chip, Cluster, Slice, Source>>
+    for Contramap<DmTensor<V, Chip, Cluster, Slice, Elem>, Ordered<Looked<V, O>, Main>>
+where
+    D: MaterializableScalar + TableLookupCast<V>,
+    V: MaterializableScalar,
+    O: Fetching<D>,
+{
+    type Output = DmTensor<V, Chip, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        source: DmTensorView<'a, D, Chip, Cluster, Slice, Source>,
+    ) -> Self::Output {
+        device
+            .main
+            .begin(source)
+            .fetch::<O::FetchTime, O::Fetch>()
+            .fetch_table_lookup::<V>()
+            .collect::<O::Time, O::Packet>()
+            .commit_trim::<O::Kept>()
+            .commit()
     }
 }

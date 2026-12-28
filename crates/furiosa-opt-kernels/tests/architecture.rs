@@ -90,7 +90,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/linear/fp8/block.rs",
     "src/ops/functional/linear/nvfp4/rows.rs",
     "src/ops/functional/linear/nvfp4/summed.rs",
-    "src/ops/functional/linear/restore.rs",
     "src/ops/functional/linear/stream.rs",
     "src/ops/functional/linear/vector.rs",
     "src/ops/functional/rotary/mod.rs",
@@ -101,7 +100,6 @@ const PASSES: &[&str] = &[
     "src/ops/functional/attention/producer/mod.rs",
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",
-    "src/ops/functional/linear/decode.rs",
     "src/ops/functional/linear/kernel.rs",
     "src/ops/functional/linear/rows.rs",
 ];

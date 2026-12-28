@@ -50,6 +50,9 @@ pub type InOrder<D, Elem> = Packets<
 /// pass that names none.
 pub struct Own<Elem>(PhantomData<fn() -> Elem>);
 
+/// `Order`, each value read through the fetch's decode table to a `Code`. Only `Main` has the table.
+pub struct Looked<Code, Order>(PhantomData<fn() -> (Code, Order)>);
+
 /// The packets a pass reads, and what its destination keeps of each.
 pub trait Order {
     type Time: M;

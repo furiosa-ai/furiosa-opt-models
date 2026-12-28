@@ -2,9 +2,8 @@
 
 use crate::Module;
 use crate::ops::functional::activation::elementwise::Flat;
-use crate::ops::functional::linear::vector::{self, Scaled};
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::{Contramap, Lanes, Looked, Map, Packets};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -39,6 +38,21 @@ impl<E: M + 'static> AxisName for Span<E> {
 }
 
 type Window<E> = Symbol<Span<E>>;
+
+/// The codes one pass restores.
+type Values<E> = m![{ Codes<E> } % ({ Window<E> })];
+
+/// A pass's codes times their block scales, at stage `Stage`.
+type Restoring<'l, Stage, X, C, S, E> = Lanes<
+    'l,
+    { Tu::Main },
+    Stage,
+    X,
+    C,
+    S,
+    m![{ m![{ Values<E> } / 8] }, { m![{ Values<E> } % 8] } / 4],
+    m![{ m![{ Values<E> } % 8] } % 4],
+>;
 
 /// `code * block scale` of E2M1 codes and the E4M3 scales of their 16-feature blocks, exact in
 /// BF16; a tensor scale given beside them multiplies in FP32 before the one rounding. Each slice
@@ -88,9 +102,7 @@ impl<'c, 's, 'f, X: M, C: M, S: M, E: M + 'static, B: M>
             &'f VrfTensor<f32, X, C, S, m![1 # 8]>,
         ),
     ) -> Self::Output {
-        restore(device, operands, |values| {
-            values.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), factor)
-        })
+        restore(device, operands, |values| values.mul1(factor))
     }
 }
 
@@ -98,27 +110,7 @@ impl<'c, 's, 'f, X: M, C: M, S: M, E: M + 'static, B: M>
 fn restore<X: M, C: M, S: M, E: M + 'static, B: M, Stage>(
     device: &mut Device,
     (codes, scales): Operands<'_, '_, X, C, S, E, B>,
-    tensor: impl for<'l> Fn(
-        Scaled<
-            'l,
-            { Tu::Main },
-            stage::Fp,
-            X,
-            C,
-            S,
-            m![{ Codes<E> } % ({ Window<E> }) / 4],
-            m![{ Codes<E> } % 4],
-        >,
-    ) -> Scaled<
-        'l,
-        { Tu::Main },
-        Stage,
-        X,
-        C,
-        S,
-        m![{ Codes<E> } % ({ Window<E> }) / 4],
-        m![{ Codes<E> } % 4],
-    >,
+    tensor: impl for<'l> Fn(Restoring<'l, stage::Fp, X, C, S, E>) -> Restoring<'l, Stage, X, C, S, E>,
 ) -> DmTensor<bf16, X, C, S, E>
 where
     Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
@@ -130,7 +122,6 @@ where
         );
     }
     type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
-    type Values<E> = m![{ Codes<E> } % ({ Window<E> })];
     type Scales<E> = m![{ Values<E> } / 16];
     // SAFETY: flattening keeps each slice's codes, whole blocks at a time, in order.
     let codes = unsafe { codes.reshape::<X, C, S, m![{ Tile<E> }, { Values<E> }]>() };
@@ -146,30 +137,31 @@ where
                     .clone()
                     .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Scales<E> }]>(tile),
             );
-        vector::restore::<m![{ Values<E> } / 8], m![{ Values<E> } % 8], _, _, _, _, _, _, _, _>(
-            device
-                .main
-                .begin(
-                    codes
-                        .clone()
-                        .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(
-                            tile,
-                        ),
-                )
-                .fetch::<m![{ Values<E> } / 32], m![{ Values<E> } % 32]>()
-                .fetch_table_lookup::<f8e4m3>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Values<E> } / 8], m![{ Values<E> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ Values<E> } / 4], m![{ Codes<E> } % 4]>(),
-            &scales,
-            &tensor,
-        )
-        .commit_view(
-            restored
-                .view_mut()
-                .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(tile),
+        Map::<
+            DmTensor<bf16, _, _, _, m![1]>,
+            Looked<
+                f8e4m3,
+                Packets<
+                    m![{ Values<E> } / 8],
+                    m![{ Values<E> } % 8],
+                    m![{ Values<E> } % 8],
+                    m![{ Values<E> } / 32],
+                    m![{ Values<E> } % 32],
+                >,
+            >,
+        >::looked(|x| tensor(x.narrow().mul(&scales)).widen())
+        .forward(
+            &mut *device,
+            (
+                codes
+                    .clone()
+                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 # ({ Tile<E> }), { Values<E> }]>(tile),
+                restored
+                    .view_mut()
+                    .tile::<Tile<E>, 1, m![{ Tile<E> } = 1 #{!} ({ Tile<E> }), { Values<E> }]>(
+                        tile,
+                    ),
+            ),
         );
     }
     // SAFETY: inverse of the flattening above.

@@ -108,24 +108,6 @@ impl<Time: M, Narrow: M, Reduce: AxisName, Rows: M, Slices: M, Outer: M, Inner: 
     }
 }
 
-/// A stream narrowed to four lanes in stage `Stage`, from its FP32 values times their block
-/// scales on.
-pub(crate) type Scaled<'l, const T: Tu, Stage, Chip, Cluster, Slice, Narrow, Half> = VectorTensor<
-    'l,
-    T,
-    Stage,
-    f32,
-    Chip,
-    Cluster,
-    Slice,
-    Narrow,
-    Half,
-    Fresh,
-    { IntraFirst },
-    stage::Standalone,
-    { stage::Way::Way4 },
->;
-
 impl Add {
     /// Sum two DM views in FP32 without rounding or allocating. `Fetched` includes the
     /// two-term `Inputs` axis; `Time` omits it. The caller commits or rounds the stream,
@@ -493,48 +475,6 @@ pub(crate) fn quantize<
         .vector_widen_concat::<Time, Packet>()
         .vector_final()
         .cast::<f8e4m3, m![{ Packet } # 32]>()
-        .commit_trim::<Packet>()
-}
-
-/// BF16 values of `stream`'s FP32 codes: each times its `scale`, then through `tensor`, rounded
-/// once. `tensor` is the identity, or a tensor scale's division before the values round.
-pub(crate) fn restore<
-    'l,
-    Time: M,
-    Packet: M,
-    Scale: M,
-    Stage,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Narrow: M,
-    Half: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Narrow,
-        Half,
-        Fresh,
-        { IntraFirst },
-    >,
-    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
-    tensor: impl FnOnce(
-        Scaled<'l, T, stage::Fp, Chip, Cluster, Slice, Narrow, Half>,
-    ) -> Scaled<'l, T, Stage, Chip, Cluster, Slice, Narrow, Half>,
-) -> CommitTrimTensor<'l, T, bf16, Chip, Cluster, Slice, Time, Packet>
-where
-    Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
-{
-    tensor(stream.vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale))
-        .vector_widen_concat::<Time, Packet>()
-        .vector_final()
-        .cast::<bf16, m![{ Packet } # 16]>()
         .commit_trim::<Packet>()
 }
 
