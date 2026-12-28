@@ -8,6 +8,7 @@ use crate::ops::functional::activation::SwiGlu;
 use crate::ops::functional::activation::swiglu::GateUp;
 use crate::ops::functional::linear::lora;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
+use crate::ops::functional::normalization;
 use crate::ops::functional::normalization::span::Owned;
 use crate::tensor::live::{Fill, Live};
 use crate::tensor::parallel::Chip;
@@ -17,7 +18,11 @@ use furiosa_opt_std::prelude::*;
 type Lines<Rows, Width> = HbmTensor<bf16, Chip, m![Rows, Width]>;
 
 /// A span's rows in HBM as its slices hold them, sixteen features a block, in groups of eight rows.
-type Grouped<Rows, Width> = HbmTensor<bf16, Chip, m![Rows / 8, Width / 16, Rows % 8, Width % 16]>;
+type Grouped<Rows, Width> = HbmTensor<
+    bf16,
+    Chip,
+    m![Rows / 8, { normalization::Part<Width> }, Rows % 8, { normalization::Offset<Width> }],
+>;
 
 /// The packed gate/up weights need nothing landed before a span's rows arrive.
 impl<Hidden: AxisName, Intermediate: AxisName, T> Module<Begin<()>>

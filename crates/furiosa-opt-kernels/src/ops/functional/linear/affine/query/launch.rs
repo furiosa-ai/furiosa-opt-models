@@ -9,6 +9,7 @@ use crate::module::Begin;
 use crate::module::Either;
 use crate::ops::functional::linear::Affine;
 use crate::ops::functional::normalization::span::{Owned, Span};
+use crate::ops::functional::normalization::{Offset, Part};
 use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
@@ -17,7 +18,7 @@ use furiosa_opt_std::prelude::*;
 /// The normalized rows a launch's projections land from, in HBM: groups of eight rows, sixteen
 /// features a block.
 pub(crate) type Normalized<Hidden, All> =
-    HbmTensor<bf16, Chip, m![All / 8, Hidden / 16, All % 8, Hidden % 16]>;
+    HbmTensor<bf16, Chip, m![All / 8, { Part<Hidden> }, All % 8, { Offset<Hidden> }]>;
 
 /// A launch's live rows `live` and `staging`: what the value projection's form keeps from one
 /// period to the next.
@@ -112,34 +113,34 @@ impl<'r, Hidden: AxisName, Capacity: AxisName>
     ) {
         const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
         let span = self.view_mut().tile::<m![Capacity / 8], { Span::SIZE / 8 },
-            m![Capacity / 8 = { Span::SIZE / 8 } #{!} (Capacity / 8), Hidden / 16, Capacity % 8,
-                Hidden % 16]>(live.start() / 8);
+            m![Capacity / 8 = { Span::SIZE / 8 } #{!} (Capacity / 8), { Part<Hidden> }, Capacity % 8,
+                { Offset<Hidden> }]>(live.start() / 8);
         if rows <= 8 {
             // SAFETY: the row groups retain their order when split into the two cluster halves.
             let halves = unsafe {
                 span.reshape::<Chip, m![Span / (Span / 2) #{!} (Capacity / (Span / 2)),
-                    Span % (Span / 2) / 8, Hidden / 16, Span % 8, Hidden % 16]>(
+                    Span % (Span / 2) / 8, { Part<Hidden> }, Span % 8, { Offset<Hidden> }]>(
                 )
             };
             normalized.view().tile::<m![Span % (Span / 2)], 16,
-                m![Span % (Span / 2) = 16 # (Span / 2), Hidden % 16]>(0)
+                m![Span % (Span / 2) = 16 # (Span / 2), { Offset<Hidden> }]>(0)
                 .to_hbm_view(&mut context.tdma, halves.tile::<m![Span % (Span / 2) / 8], 2,
                     m![Span / (Span / 2) #{!} (Capacity / (Span / 2)),
-                        Span % (Span / 2) / 8 = 2 #{!} (Span % (Span / 2) / 8), Hidden / 16,
-                        Span % 8, Hidden % 16]>(0));
+                        Span % (Span / 2) / 8 = 2 #{!} (Span % (Span / 2) / 8), { Part<Hidden> },
+                        Span % 8, { Offset<Hidden> }]>(0));
         } else if live.count::<Tile>() == 1 {
             // SAFETY: the row groups retain their order when split into the two cluster halves.
             let halves = unsafe {
                 span.reshape::<Chip, m![Span / (Span / 2) #{!} (Capacity / (Span / 2)),
-                    Span % (Span / 2) / 8, Hidden / 16, Span % 8, Hidden % 16]>(
+                    Span % (Span / 2) / 8, { Part<Hidden> }, Span % 8, { Offset<Hidden> }]>(
                 )
             };
             normalized.view().tile::<m![Span % (Span / 2)], 128,
-                m![Span % (Span / 2) = 128 # (Span / 2), Hidden % 16]>(0)
+                m![Span % (Span / 2) = 128 # (Span / 2), { Offset<Hidden> }]>(0)
                 .to_hbm_view(&mut context.tdma, halves.tile::<m![Span % (Span / 2) / 8], 16,
                     m![Span / (Span / 2) #{!} (Capacity / (Span / 2)),
-                        Span % (Span / 2) / 8 = 16 #{!} (Span % (Span / 2) / 8), Hidden / 16,
-                        Span % 8, Hidden % 16]>(0));
+                        Span % (Span / 2) / 8 = 16 #{!} (Span % (Span / 2) / 8), { Part<Hidden> },
+                        Span % 8, { Offset<Hidden> }]>(0));
         } else {
             normalized.view().to_hbm_view(&mut context.tdma, span);
         }

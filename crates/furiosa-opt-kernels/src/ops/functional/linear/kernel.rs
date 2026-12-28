@@ -14,6 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::linear::{Affine, Linear, Matrix};
+use crate::ops::functional::normalization::{self, Part};
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -712,32 +713,32 @@ impl<Rows: AxisName, In: AxisName> Stored for HbmTensor<bf16, m![1], m![Rows, In
     }
 }
 
-/// Rows stored in groups of eight, sixteen features a block: a lane group's rows of one block
+/// Rows stored in groups of eight, a norm's feature chunk a block: a lane group's rows of one block
 /// are contiguous.
 impl<Rows: AxisName, In: AxisName> Stored
-    for HbmTensor<bf16, m![1], m![Rows / 8, In / 16, Rows % 8, In % 16]>
+    for HbmTensor<bf16, m![1], m![Rows / 8, { Part<In> }, Rows % 8, { normalization::Offset<In> }]>
 {
     type Rows = Rows;
     type Band = m![
         { Of<Rows> } = 1 # ({ Of<Rows> }),
         { Layout<Line>::Groups },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
     type BandMut = m![
         { Of<Rows> } = 1 #{!} ({ Of<Rows> }),
         { Layout<Line>::Groups },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
     type Group = m![
         { Of<Rows> } = 1 # ({ Of<Rows> }),
         { Layout<Line>::Selected },
-        In / 16,
+        { Part<In> },
         { Layout<Line>::Lanes },
-        In % 16
+        { normalization::Offset<In> }
     ];
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
@@ -747,9 +748,9 @@ impl<Rows: AxisName, In: AxisName> Stored
             self.view().reshape::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
-                In / 16,
+                { Part<In> },
                 { Layout<Line>::Lanes },
-                In % 16
+                { normalization::Offset<In> }
             ]>()
         }
         .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
@@ -766,9 +767,9 @@ impl<Rows: AxisName, In: AxisName> Stored
             self.view_mut().reshape::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
-                In / 16,
+                { Part<In> },
                 { Layout<Line>::Lanes },
-                In % 16
+                { normalization::Offset<In> }
             ]>()
         }
         .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
@@ -1291,7 +1292,11 @@ mod tests {
     axes![Envelope = 256, Hidden = 4096, Narrow = 1024, Wide = 6144];
 
     type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
-    type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
+    type Grouped<W> = HbmTensor<
+        bf16,
+        m![1],
+        m![Envelope / 8, { Part<W> }, Envelope % 8, { normalization::Offset<W> }],
+    >;
     type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.

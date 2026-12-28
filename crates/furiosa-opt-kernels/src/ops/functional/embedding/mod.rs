@@ -7,7 +7,7 @@ use crate::ops::functional::attention::table::{ByteOffset, Offset};
 use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::linear::Groups;
 use crate::ops::functional::normalization::span::Owned;
-use crate::ops::functional::normalization::{Blocked, Chunk, Spread};
+use crate::ops::functional::normalization::{self, Blocked, Chunk, Part, Spread};
 use crate::ops::primitives::{self, Contramap, Ordered};
 use crate::tensor::Weight;
 use crate::tensor::axis::{self, Lanes};
@@ -257,9 +257,14 @@ where
                     Chips,
                     m![Span / (Span / 2)],
                     m![Span % (Span / 2) / { P } # 256],
-                    m![Hidden / 16, Span % { P }, Hidden % 16],
+                    m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> }],
                 >,
-                Ordered<primitives::Packets<m![Hidden / 16, Span % { P }], m![Hidden % 16]>>,
+                Ordered<
+                    primitives::Packets<
+                        m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> } / 16],
+                        m![Hidden % 16],
+                    >,
+                >,
             >::new()
             .forward(&mut *device, whole.view());
             let mut rows = Owned::<Hidden, Span, Chips>::new();
@@ -271,9 +276,9 @@ where
                 output
                     .view_mut()
                     .tile::<m![{ Symbol<Capacity> }], { SPAN }, m![
-                        Hidden / 16,
+                        { Part<Hidden> },
                         { Symbol<Capacity> } = { SPAN } #{!} ({ Symbol<Capacity> }),
-                        Hidden % 16
+                        { normalization::Offset<Hidden> }
                     ]>(span * SPAN),
             );
         }
@@ -293,8 +298,8 @@ where
                 bf16,
                 Chips,
                 m![Capacity % Block / (Block / 2)],
-                m![Hidden / 16 # 256],
-                m![Capacity % (Block / 2), Hidden % 16],
+                m![{ Part<Hidden> } # 256],
+                m![Capacity % (Block / 2), { normalization::Offset<Hidden> }],
             > = DmTensor::new();
             embedded
                 .view()
@@ -302,8 +307,8 @@ where
             rows.view().to_hbm_view(
                 &mut device.tdma,
                 output.view_mut().tile::<m![Capacity / Block], 1, m![
-                    Hidden / 16, Capacity / Block = 1 #{!} (Capacity / Block),
-                    Capacity % Block, Hidden % 16,
+                    { Part<Hidden> }, Capacity / Block = 1 #{!} (Capacity / Block),
+                    Capacity % Block, { normalization::Offset<Hidden> },
                 ]>(block),
             );
         }
@@ -327,8 +332,8 @@ where
                 bf16,
                 Chips,
                 m![1 # 2],
-                m![Hidden / 16 # 256],
-                m![Capacity % Rest, Hidden % 16],
+                m![{ Part<Hidden> } # 256],
+                m![Capacity % Rest, { normalization::Offset<Hidden> }],
             > = DmTensor::new();
             embedded
                 .view()
@@ -336,8 +341,8 @@ where
             rows.view().to_hbm_view(
                 &mut device.tdma,
                 output.view_mut().tile::<m![Capacity / Rest], 1, m![
-                    Hidden / 16, Capacity / Rest = 1 #{!} (Capacity / Rest), Capacity % Rest,
-                    Hidden % 16,
+                    { Part<Hidden> }, Capacity / Rest = 1 #{!} (Capacity / Rest), Capacity % Rest,
+                    { normalization::Offset<Hidden> },
                 ]>(block),
             );
         }

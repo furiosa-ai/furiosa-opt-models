@@ -65,6 +65,7 @@ mod tests {
     use crate::ops::functional::attention::full::head;
     use crate::ops::functional::attention::geometry::Hidden;
     use crate::ops::functional::linear::Affine;
+    use crate::ops::functional::normalization;
     use crate::ops::functional::normalization::tests::random;
     use crate::ops::functional::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::functional::rotary::group::{InputHalf, OutputHalf, Rotation};
@@ -666,7 +667,7 @@ mod tests {
         };
         let x = random(All::SIZE * Narrow::SIZE, 0x2545_f491);
         let input = HostTensor::<bf16, m![All, Narrow]>::from_vec(x.clone())
-            .to_hbm::<Chip, m![All / 8, Narrow / 16, All % 8, Narrow % 16]>(&mut device.pdma)
+            .to_hbm::<Chip, m![All / 8, { normalization::Part<Narrow> }, All % 8, { normalization::Offset<Narrow> }]>(&mut device.pdma)
             .await
             .unwrap();
         let count = live::tests::count(rows)
