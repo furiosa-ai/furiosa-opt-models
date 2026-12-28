@@ -4,7 +4,7 @@
 use super::residual::Residual;
 use crate::Module;
 use crate::ops::convolution::activation::Snake;
-use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames};
+use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Window};
 use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
 use crate::ops::convolution::{Convolution, DownBand};
 use crate::tensor::parallel::Chip;
