@@ -2,6 +2,7 @@
 //! linear, split, modulation, tiled NVFP4, and SwiGLU ops.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::functional::activation::swiglu;
 use furiosa_opt_kernels::ops::functional::activation::swiglu::spans::{self, Term};
@@ -468,25 +469,27 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
             let item = loader.field(name, name, |l| {
                 l.field("weight", "weight", |l| {
                     type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
-                    l.source().host::<
-                        bf16,
-                        m![{ Rows<Out, N> }, In],
-                        m![{ Chips }, { Rows<Out, N> }, In],
-                    >(l)
+                    l.source()
+                        .source::<bf16, Chips, m![{ Rows<Out, N> }, In]>(l)
                 })
             });
             children.ask(item)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
-    let parts: Vec<Vec<bf16>> = parts.into_iter().map(HostTensor::into_vec).collect();
-    let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
-    let rows: Vec<bf16> = (0..Chips::SIZE)
-        .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
-        .flatten()
-        .copied()
-        .collect();
-    Ok(ready_vec(rows))
+    Ok(Arc::new(move || {
+        let parts = (parts.iter())
+            .map(|part| part.read().map(HostTensor::into_vec))
+            .collect::<Result<Vec<Vec<bf16>>, _>>()?;
+        let share = ProjectionPart::<Out, N>::SIZE * In::SIZE;
+        let mut rows = Vec::with_capacity(Chips::SIZE * N * share);
+        for chip in 0..Chips::SIZE {
+            for part in &parts {
+                rows.extend_from_slice(&part[chip * share..][..share]);
+            }
+        }
+        Ok(HostTensor::from_vec(rows))
+    }))
 }
 
 fn load_bf16_projections<In, Out, Chips, T, const N: usize>(

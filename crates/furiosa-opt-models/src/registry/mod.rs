@@ -506,7 +506,7 @@ pub(crate) const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MiniCPMV", &[]),
     ("MiniCPMV4_6ForConditionalGeneration", &[]),
     ("MiniMaxM3SparseForConditionalGeneration", &[]),
-    ("Mistral3ForConditionalGeneration", &[]),
+    ("Mistral3ForConditionalGeneration", decoder::MISTRAL3),
     // Cross attention keeps immutable encoder memory and independently gated, masked residuals.
     // Source: <https://github.com/sgl-project/sglang/blob/v0.5.19/python/sglang/srt/models/mllama.py#L563>.
     ("MllamaForConditionalGeneration", &[]),

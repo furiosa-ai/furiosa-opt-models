@@ -15,6 +15,7 @@ use crate::tensor::axis::Single;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 
+pub mod ministral;
 pub mod nemo;
 
 // --8<-- [start:composition]
