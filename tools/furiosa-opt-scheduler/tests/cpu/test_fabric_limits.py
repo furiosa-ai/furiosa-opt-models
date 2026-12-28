@@ -10,6 +10,7 @@ from furiosa_opt_scheduler.cost import (
     duration,
     simulate_fluid,
 )
+from furiosa_opt_scheduler.cost.fabric_profile import Banks
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection, LinkKind
 from furiosa_opt_scheduler.machine import (
@@ -44,8 +45,6 @@ def test_dm_contention() -> None:
 
 @pytest.mark.parametrize("dwell,cycles", [(1, 1690), (4, 878), (32, 4462)])
 def test_stride_stalls(dwell: int, cycles: int) -> None:
-    from furiosa_opt_scheduler.cost.fabric_profile import Banks
-
     assert 2 * Banks(4, 2048, dwell, 4).stall(8192) + 870 == cycles
 
 

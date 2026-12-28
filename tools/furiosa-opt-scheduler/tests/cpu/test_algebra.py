@@ -89,7 +89,8 @@ def test_cyclic_overlap() -> None:
         for tile in region.tiles(graph.extents)
         if tile.tile == {"Heads": 2, "QTile": 4096, "KSpan": 1024}
     )
-    plan = next(Projection(next(region.stages(loop)), limits, region.common, {}).layouts())
+    separate = next(s for s in region.stages(loop) if all(len(o.outputs) == 1 for o in s.ops))
+    plan = next(Projection(separate, limits, region.common, {}).layouts())
     main, sub, load = Method.MAIN, Method.SUB, Method.TDMA
     frontier = Frontier()
 
