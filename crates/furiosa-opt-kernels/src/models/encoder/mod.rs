@@ -1,7 +1,6 @@
 //! Encoder families and the layers they share.
 
 use crate::Module;
-use crate::modules::generic::Layers;
 use crate::modules::{attention, language, transformer};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -35,9 +34,7 @@ pub(super) type NormalizedEncoder<
 > = language::Normalized<
     language::Backbone<
         Embedding,
-        Layers<
-            [transformer::PreNorm<attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add>; DEPTH],
-        >,
+        [transformer::PreNorm<attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add>; DEPTH],
     >,
     Norm,
 >;

@@ -40,7 +40,7 @@ impl<'a, const INVARIANT: bool> Points<Device> for Head<'a, INVARIANT> {
         // No speculative loads on the final layer. Empty buffers are never consumed there.
         let (value, norm) = if self.enabled {
             (
-                qkv::prepare::<_, _, INVARIANT>(device, &self.qkv.value.0, self.rows),
+                qkv::prepare::<_, _, INVARIANT>(device, &self.qkv.value, self.rows),
                 Module::forward(&crate::ops::normalization::span::Stage, device, self.norm),
             )
         } else {
@@ -68,8 +68,8 @@ impl<const INVARIANT: bool> Points<Device> for First<'_, INVARIANT> {
         let (key, query) = if self.enabled {
             // Queue both complete packed operands for the next layer.
             // Their storage stays at this boundary, rather than spanning all down panels.
-            let key = qkv::stage(device, &self.qkv.key.0);
-            let query = qkv::stage(device, &self.qkv.query.0);
+            let key = qkv::stage(device, &self.qkv.key);
+            let query = qkv::stage(device, &self.qkv.query);
             (
                 qkv::prepared::<_, _, INVARIANT>(device, key, self.rows),
                 qkv::prepared::<_, _, INVARIANT>(device, query, self.rows),

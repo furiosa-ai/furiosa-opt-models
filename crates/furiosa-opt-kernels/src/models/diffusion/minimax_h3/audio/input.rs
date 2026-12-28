@@ -28,7 +28,7 @@ pub type Input<C = Chip, X = Hbm> =
 /// A folded coefficient image and the unchanged first-convolution bias, owned or borrowed.
 ///
 /// Load relative to the audio component, where `dec_in_proj.*` and `decoder.conv_pre.*` live.
-/// The parent tree supplies that scope with `Named` or a load rename; it must explicitly
+/// The parent tree supplies that scope with a load rename; it must explicitly
 /// account for the other decoder weights. This leaf ignores no checkpoint prefixes.
 /// Projection weight/bias shapes are `[2048, 32, 1]`/`[2048]`; convolution magnitude,
 /// direction and bias shapes are `[1024, 1, 1]`, `[1024, 2048, 7]` and `[1024]`.

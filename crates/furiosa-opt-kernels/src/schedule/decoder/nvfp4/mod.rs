@@ -68,7 +68,7 @@ impl<M: Mode> ForCausalLM<M> {
             norm,
         } = &causal.model.body;
         Module::forward(
-            &embedding.0,
+            embedding,
             &mut *device,
             embedding::Launch {
                 ids: &input.tokens,
@@ -76,7 +76,7 @@ impl<M: Mode> ForCausalLM<M> {
                 output: &mut *hidden,
             },
         );
-        let layers = &body.layers;
+        let layers = body;
         let spans = live.count::<Span>();
         let mut query: HbmTensor<bf16, Chip, m![Reach, QWidth]> = HbmTensor::new();
         let mut retained = (
@@ -113,9 +113,9 @@ impl<M: Mode> ForCausalLM<M> {
             >(
                 device,
                 (
-                    &attention.qkv.projection.query.0,
-                    &attention.qkv.projection.key.0,
-                    &attention.qkv.projection.value.0,
+                    &attention.qkv.projection.query,
+                    &attention.qkv.projection.key,
+                    &attention.qkv.projection.value,
                 ),
                 (&projection.query, &projection.key, &projection.value),
                 rows.value(),
@@ -177,7 +177,7 @@ impl<M: Mode> ForCausalLM<M> {
                     &queries,
                     &history,
                     &context.read,
-                    (&attention.output.0, &mut output_weight),
+                    (&attention.output, &mut output_weight),
                     &mut attended,
                 ),
             );
@@ -239,7 +239,7 @@ impl<M: Mode> ForCausalLM<M> {
                         INVARIANT,
                     >(
                         device,
-                        (&qkv.query.0, &qkv.key.0, &qkv.value.0),
+                        (&qkv.query, &qkv.key, &qkv.value),
                         (&projection.query, &projection.key, &projection.value),
                         rows.value(),
                         &context.positions,
@@ -292,7 +292,7 @@ pub(crate) fn inspect_transition(
     let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
     kernel::consume::<_, _, _, _, _, false>(
         device,
-        (&qkv.query.0, &qkv.key.0, &qkv.value.0),
+        (&qkv.query, &qkv.key, &qkv.value),
         (&prepared.query, &prepared.key, &prepared.value),
         normalized.value(),
         rows,

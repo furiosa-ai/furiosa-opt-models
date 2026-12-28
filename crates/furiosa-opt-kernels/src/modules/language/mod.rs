@@ -1,14 +1,13 @@
 //! Language model structure: embeddings, context-bearing bodies, final normalization and heads.
 
 pub use backbone::Backbone;
-pub use embedding::{ConditionedEmbedding, Embeddings, NgramEmbedding};
+pub use embedding::{ConditionedEmbedding, Embeddings};
 pub use head::{
-    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, RetrievalHead, RowWise,
-    SelectRow, Selected, SequenceHead, SparseHead,
+    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, RetrievalHead, SelectRow,
+    Selected, SequenceHead,
 };
 
 use crate::Module;
-use crate::modules::generic::{Collection, Layers};
 use crate::tensor::{parallel::Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -16,6 +15,7 @@ use std::marker::PhantomData;
 mod backbone;
 mod embedding;
 mod head;
+mod layers;
 
 /// Device operands of one packed prefix of at most `R` rows on the chips `Chips`: its tokens, its
 /// live row count, and the cache operands that hold its logical history.
@@ -52,29 +52,6 @@ impl<C, T> Clone for Call<'_, C, T> {
 
 impl<C, T> Copy for Call<'_, C, T> {}
 
-/// The iterations of a loop: one body for every iteration, each followed by its own norm.
-#[derive(DeviceSend)]
-pub struct Loop<Body, Norms> {
-    pub body: Body,
-    pub norms: Norms,
-}
-
-/// An iteration runs the body, then the iteration's norm.
-impl<Args, X, Body, Norm, const N: usize> Collection<Args> for Loop<Body, [Norm; N]>
-where
-    Body: Module<Args, Output = X>,
-    Norm: for<'x> Module<&'x X, Output = X>,
-{
-    type Output = X;
-
-    const COUNT: usize = N;
-
-    fn apply(&self, device: &mut Device, args: Args, index: usize) -> X {
-        let hidden = self.body.forward(&mut *device, args);
-        self.norms[index].forward(device, &hidden)
-    }
-}
-
 /// Normalizes the body's final hidden values before any readout; the norm is its checkpoint's
 /// `norm`.
 #[derive(Clone, DeviceSend)]
@@ -106,12 +83,8 @@ where
 pub type CausalLm<Embedding, Body, Norm, Head> =
     Readout<Normalized<Backbone<Embedding, Body>, Norm>, Head>;
 
-/// Embeds the input, runs the body and returns its features with the head's output.
-pub type Features<Embedding, Body, Head> = FeatureHead<Backbone<Embedding, Body>, Head>;
-
 /// A causal language readout over a collection with one context per layer.
-pub type Decoder<Embedding, Collection, Norm, Head> =
-    CausalLm<Embedding, Layers<Collection>, Norm, Head>;
+pub type Decoder<Embedding, Layers, Norm, Head> = CausalLm<Embedding, Layers, Norm, Head>;
 
 /// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
 /// model's `forward` runs them in the order its checkpoint interleaves them.
@@ -121,56 +94,5 @@ pub struct HybridLayers<Attention, Recurrent> {
     pub recurrent: Recurrent,
 }
 
-/// A causal language readout over attention and recurrent layers.
-pub type Hybrid<Embedding, Attention, Recurrent, Norm, Head> =
-    CausalLm<Embedding, HybridLayers<Attention, Recurrent>, Norm, Head>;
-
 /// Embeds and runs layers before applying a head to their final hidden output.
-pub type Encoder<Embedding, Collection, Head> =
-    Readout<Backbone<Embedding, Layers<Collection>>, Head>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modules::generic::Rolled;
-    use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::Topology;
-
-    struct Step;
-
-    impl<Env> Module<(i32, Env, &mut i32)> for Step {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
-            *state += 1;
-            hidden + *state
-        }
-    }
-
-    struct Scale(i32);
-
-    impl Module<&i32> for Scale {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, hidden: &i32) -> i32 {
-            hidden * self.0
-        }
-    }
-
-    /// Each iteration runs the shared body with its own state slot, then that iteration's norm.
-    #[test]
-    fn normalizes_each_iteration() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let iterations = Layers {
-            layers: Loop {
-                body: Step,
-                norms: [Scale(2), Scale(3)],
-            },
-            kind: Rolled,
-        };
-        let mut state = [10, 20];
-        assert_eq!(iterations.forward(device, (1, (), &mut state)), 135);
-        assert_eq!(state, [11, 21]);
-    }
-}
+pub type Encoder<Embedding, Layers, Head> = Readout<Backbone<Embedding, Layers>, Head>;

@@ -10,7 +10,6 @@ use super::request::{BlockCall, Prefix, Transfers};
 use super::transformer::{Heads, SCALE};
 use crate::Module;
 use crate::modules::attention::Full;
-use crate::modules::generic::Named;
 use crate::modules::parallel::Exchanged;
 use crate::ops::attention::{Attention, Flash, Strategy, flash, full::PackKeys};
 use crate::ops::collective::Pieces;
@@ -42,7 +41,7 @@ impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, X>
             { Strategy::Items },
             { Flash::SinglePass },
         >,
-        Named<"out_proj", Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, X>>, Parallel<PARTS>>>,
+        Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, X>>, Parallel<PARTS>>,
     >
 where
     R: AxisName,
@@ -107,7 +106,7 @@ where
         // SAFETY: inverse of the query view above; every row's head pairs remain consecutive.
         let attended: Split<R, A> = unsafe { attended.into_value().reshape() };
         let input = context.call.prefix_plan().with(&attended);
-        ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output.0).forward(device, &input)
+        ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output).forward(device, &input)
     }
 }
 

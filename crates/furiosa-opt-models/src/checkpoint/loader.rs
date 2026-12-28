@@ -132,12 +132,6 @@ impl<'a> Loader<'a> {
         self.cursor.layer_slot.is_some()
     }
 
-    /// Whether the checkpoint holds any tensor under the current checkpoint name.
-    pub(crate) fn has_under(&self) -> bool {
-        let prefix = self.name();
-        self.source.names().any(|name| Self::under(name, &prefix))
-    }
-
     /// Runs `visit` one field down: `tree` and `checkpoint` segments, both restored after it.
     pub(crate) fn field<R>(
         &mut self,

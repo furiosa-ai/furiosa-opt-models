@@ -1,34 +1,27 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! decoder root structs and config-derived rotary/paging tables.
+//! decoder root structs and config-derived rotary tables.
 
-use std::f32::consts::FRAC_PI_2;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
     ProjectedHeads, Scaled, form, llama, qwen3,
 };
-use furiosa_opt_kernels::modules::attention::key_value;
-use furiosa_opt_kernels::ops::attention::gqa::Cache;
-use furiosa_opt_kernels::ops::index::table::BlockIndex;
 use furiosa_opt_kernels::ops::rotary::{
-    self, Coefficients, Component, PairFrequencies, SplitHalf,
+    self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::mapping::Packets;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 
 use crate::Error;
 use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, Load, Loader};
-use crate::tensor::{Delta, Lazy, Source};
+use crate::tensor::Source;
 
 // ForCausalLM
 
@@ -224,225 +217,5 @@ impl<Head: AxisName, Position: AxisName> Load
                 head: PhantomData,
             })
         })
-    }
-}
-
-// Config-derived key_value::Paging constants
-
-fn paging_spectrum<Head: AxisName, Rotated: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<(PairFrequencies<Rotated>, usize), Error> {
-    #[derive(Deserialize)]
-    struct Trained {
-        max_position_embeddings: NonZeroUsize,
-    }
-    let document = loader.source().config();
-    let spectrum: Spectrum = config::parse(document).map_err(config::refusal_load)?;
-    let trained: Trained = config::parse(document).map_err(config::refusal_load)?;
-    let frequencies = spectrum
-        .bind::<Head, Rotated>()
-        .map_err(config::refusal_load)?;
-    let positions = spectrum.context(trained.max_position_embeddings);
-    Ok((frequencies, positions))
-}
-
-fn paging_halves<Rotated: AxisName, Chips: M>(first: f32, second: f32) -> Vec<f32> {
-    (0..Rotated::SIZE)
-        .map(|index| match index < Rotated::SIZE / 2 {
-            true => first,
-            false => second,
-        })
-        .collect::<Vec<_>>()
-        .repeat(Chips::SIZE)
-}
-
-fn paging_windows<Rows: AxisName, Windows: AxisName, Chips: M>(
-    value: impl Fn(usize) -> i32,
-) -> Vec<i32> {
-    let lanes = <Packets<Rows> as M>::SIZE;
-    (0..Windows::SIZE * lanes)
-        .map(|at| match at % lanes < Rows::SIZE {
-            true => value(at / lanes),
-            false => 0,
-        })
-        .collect::<Vec<_>>()
-        .repeat(Chips::SIZE)
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    Chips: M + 'static,
-    Rotated: AxisName,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Lazy, Chips, Rotated>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };
-        loader.strict(|l| {
-            let (frequencies, positions) = paging_spectrum::<Head, Rotated>(l)?;
-            let window = positions.min(Windows::SIZE * Cache::SIZE);
-            if window == 0 || window >= 1 << 24 {
-                return Err(Error::InvalidData {
-                    name: l.path(),
-                    reason: format!("{positions} positions are no paged context extent"),
-                });
-            }
-            let amplitude = frequencies.amplitude();
-            let coefficients = l.field("coefficients", "coefficients", |l| {
-                let low = l.field("low", "low", |l| {
-                    let phase = l.field("phase", "phase", |_| {
-                        Source::new(move || {
-                            Ok(HostTensor::from_vec(paging_halves::<Rotated, Chips>(
-                                FRAC_PI_2, 0.0,
-                            )))
-                        })
-                    });
-                    let sign = l.field("sign", "sign", |_| {
-                        Source::new(move || {
-                            Ok(HostTensor::from_vec(paging_halves::<Rotated, Chips>(
-                                1.0, 1.0,
-                            )))
-                        })
-                    });
-                    Component { phase, sign }
-                });
-                let high = l.field("high", "high", |l| {
-                    let phase = l.field("phase", "phase", |_| {
-                        Source::new(move || {
-                            Ok(HostTensor::from_vec(paging_halves::<Rotated, Chips>(
-                                0.0, FRAC_PI_2,
-                            )))
-                        })
-                    });
-                    let sign = l.field("sign", "sign", |_| {
-                        Source::new(move || {
-                            Ok(HostTensor::from_vec(paging_halves::<Rotated, Chips>(
-                                -1.0, 1.0,
-                            )))
-                        })
-                    });
-                    Component { phase, sign }
-                });
-                let amplitude = l.field("amplitude", "amplitude", |_| {
-                    Source::new(move || {
-                        Ok(HostTensor::from_vec(paging_halves::<Rotated, Chips>(
-                            amplitude, amplitude,
-                        )))
-                    })
-                });
-                Coefficients {
-                    low,
-                    high,
-                    amplitude,
-                    shape: PhantomData,
-                }
-            });
-            let frequencies = l.field("frequencies", "frequencies", |_| {
-                Source::new(move || {
-                    Ok(HostTensor::from_vec(
-                        frequencies.coordinates().repeat(Rows::SIZE * Chips::SIZE),
-                    ))
-                })
-            });
-            let window = l.field("window", "window", |_| {
-                Source::new(move || Ok(HostTensor::from_vec(vec![window as i32; Chips::SIZE])))
-            });
-            let starts = l.field("starts", "starts", |_| {
-                Source::new(move || {
-                    Ok(HostTensor::from_vec(
-                        paging_windows::<Rows, Windows, Chips>(|w| -((w * Cache::SIZE) as i32)),
-                    ))
-                })
-            });
-            let block = (BlockIndex::SIZE * size_of::<i32>()) as i32;
-            let rows = l.field("rows", "rows", |_| {
-                Source::new(move || {
-                    Ok(HostTensor::from_vec(
-                        paging_windows::<Rows, Windows, Chips>(|w| w as i32 * block),
-                    ))
-                })
-            });
-            let zeros = l.field("zeros", "zeros", |_| {
-                Source::new(move || Ok(HostTensor::from_vec(vec![0i32; Rows::SIZE * Chips::SIZE])))
-            });
-            let slots = l.field("slots", "slots", |_| {
-                Source::new(move || {
-                    let values: Vec<f32> = (0..Chips::SIZE * Rows::SIZE * Cache::SIZE)
-                        .map(|at| (at % Cache::SIZE) as f32 + 0.5)
-                        .collect();
-                    Ok(HostTensor::from_vec(values))
-                })
-            });
-            Ok(Self {
-                frequencies,
-                coefficients,
-                window,
-                starts,
-                rows,
-                zeros,
-                slots,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    Chips: M + 'static,
-    Rotated: AxisName,
-> Load for key_value::Paging<Heads, Head, Rows, Windows, D, Delta, Chips, Rotated>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| {
-            Ok(Self {
-                frequencies: None,
-                coefficients: Coefficients {
-                    low: Component {
-                        phase: None,
-                        sign: None,
-                    },
-                    high: Component {
-                        phase: None,
-                        sign: None,
-                    },
-                    amplitude: None,
-                    shape: PhantomData,
-                },
-                window: None,
-                starts: None,
-                rows: None,
-                zeros: None,
-                slots: None,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-leaves! {
-    [
-        ;
-        Heads: AxisName, Head: AxisName, Rows: AxisName, Windows: AxisName, D, Chips: M + 'static,
-        Rotated: AxisName,
-    ]
-    key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated>;
-    In<X> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated>;
-    {
-        coefficients: Coefficients<Rotated, Chips, HbmTensor<f32, Chips, m![Rotated]>>,
-        frequencies: HbmTensor<f32, Chips, m![Rows, Rotated]>,
-        window: HbmTensor<i32, Chips, m![1]>,
-        starts: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
-        rows: HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
-        zeros: HbmTensor<i32, Chips, m![Rows]>,
-        slots: HbmTensor<f32, Chips, m![Rows, Cache]>;
-        shape: PhantomData,
     }
 }

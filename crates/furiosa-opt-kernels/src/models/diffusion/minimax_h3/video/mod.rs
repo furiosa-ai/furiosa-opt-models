@@ -11,7 +11,6 @@
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
 use crate::Module;
-use crate::modules::generic::{Layers, Named, Rolled};
 use crate::modules::{attention, feedforward};
 use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
 use crate::ops::index::scatter::{RegisterShape, Registers, Run};
@@ -136,12 +135,8 @@ where
 /// The upstream video-decoder component contract, bound to one latent tile per chip.
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
 /// `X` chooses retained storage; `&X` borrows those same leaves for execution.
-pub type Decoder<C = Chips, X = Hbm> = VideoDecoder<
-    Embedding<C, X>,
-    Layers<[Layer<C, X>; DEPTH], Rolled>,
-    FinalNorm<C, X>,
-    Head<C, X>,
->;
+pub type Decoder<C = Chips, X = Hbm> =
+    VideoDecoder<Embedding<C, X>, [Layer<C, X>; DEPTH], FinalNorm<C, X>, Head<C, X>>;
 
 /// Fold the input projection, then overwrite four learned registers and the zero class row.
 pub type Embedding<C = Chips, X = Hbm> = VideoEmbedding<
@@ -168,20 +163,20 @@ pub type LayerState = ();
 pub type Attention<C = Chips, X = Hbm> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
-            Named<"to_qkv", qkv::Projection<C, X>>,
+            qkv::Projection<C, X>,
             UnitDivision<HeadWidth, EPSILON>,
             UnitDivision<HeadWidth, EPSILON>,
         >,
     >,
     Attend<PhantomData<Heads>, F32<SCALE>>,
-    Named<"to_out", Linear<AttentionWidth, Hidden, C, X>>,
+    Linear<AttentionWidth, Hidden, C, X>,
 >;
 
 /// Packed gate/up projection, BF16 SiLU then product, and the BF16 down projection.
 pub type Mlp<C = Chips, X = Hbm> = feedforward::Mlp<
-    Named<"w1", Linear<Hidden, GateUp<Intermediate>, C, X>>,
+    Linear<Hidden, GateUp<Intermediate>, C, X>,
     SwiGlu,
-    Named<"w2", Linear<Intermediate, Hidden, C, X>>,
+    Linear<Intermediate, Hidden, C, X>,
 >;
 
 /// Ordinary BF16 coefficients and a BF16-rounded FP32 bias, retaining generic storage.

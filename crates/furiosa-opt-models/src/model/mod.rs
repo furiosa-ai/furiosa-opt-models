@@ -150,7 +150,7 @@ mod tests {
         fn forward(&self, _: &mut Device, (): ()) {}
     }
 
-    /// A launch runs on the topology its module declares, also behind a reference or a name.
+    /// A launch runs on the topology its module declares, also behind a reference.
     #[test]
     fn topology_follows_module() {
         fn topology<F: DeviceFn<A>, A: DeviceSend>(_: F) -> Topology {
@@ -159,14 +159,12 @@ mod tests {
 
         let one = Topology { chips: 1, pes: 8 };
         let four = Topology { chips: 4, pes: 8 };
-        type Named = furiosa_opt_kernels::modules::generic::Named<"sharded", Sharded>;
         assert_eq!(
             topology::<_, (&mut Device, &Echo, (&Scalar, &Scalar, &mut Scalar))>(forward),
             one
         );
         assert_eq!(topology::<_, (&mut Device, &Sharded, ())>(forward), four);
         assert_eq!(topology::<_, (&mut Device, &&Sharded, ())>(forward), four);
-        assert_eq!(topology::<_, (&mut Device, &Named, ())>(forward), four);
     }
 
     /// A completion survives dropping the returned output, and a later call still produces correct

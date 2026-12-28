@@ -284,7 +284,7 @@ impl<
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
     ) -> Result<(), Error> {
         for at in 0..DEPTH {
-            let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
+            let model = borrow::<model::Block>(&self.model.blocks[at]);
             let accepted = {
                 let BlockSlots {
                     state,
@@ -345,7 +345,7 @@ impl<
 
     /// The first block, whose modulation and norm TeaCache probes.
     pub(super) fn first_block(&self) -> model::Block<&Hbm> {
-        borrow::<model::Block>(&self.model.blocks.layers[0])
+        borrow::<model::Block>(&self.model.blocks[0])
     }
 
     /// Measure call storage beside the separately retained request state. Allocate the same

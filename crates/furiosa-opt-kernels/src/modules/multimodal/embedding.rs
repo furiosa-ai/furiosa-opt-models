@@ -112,35 +112,6 @@ where
     }
 }
 
-/// Merges independently embedded tokens and media using caller-supplied spans.
-#[derive(DeviceSend)]
-pub struct TokenEmbedding<Tokens, Media, Merge> {
-    pub tokens: Tokens,
-    pub media: Media,
-    pub merge: Merge,
-}
-
-/// The state holds the media encoder's slot.
-impl<'s, T, I, S, X, Y, O, MediaState, Tokens, Media, Merge, Env>
-    Module<((T, I, S), Env, &'s mut MediaState)> for TokenEmbedding<Tokens, Media, Merge>
-where
-    Tokens: Module<T, Output = X>,
-    Media: Module<(I, Env, &'s mut MediaState), Output = Y>,
-    Merge: for<'x, 'y> Module<(&'x X, &'y Y, S), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((tokens, media, spans), env, media_state): ((T, I, S), Env, &'s mut MediaState),
-    ) -> O {
-        let tokens = self.tokens.forward(&mut *device, tokens);
-        let media = self.media.forward(&mut *device, (media, env, media_state));
-        self.merge.forward(device, (&tokens, &media, spans))
-    }
-}
-
 /// Replaces the input with the item a selection picks from another input.
 #[derive(DeviceSend)]
 pub struct Replace<Selection>(pub Selection);

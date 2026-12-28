@@ -8,7 +8,6 @@ use crate::model::forward;
 use crate::tensor::{Staged, alias};
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
-use furiosa_opt_kernels::modules::generic::{Layers, Named, Rolled};
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::memory::Hbm;
@@ -48,8 +47,8 @@ impl Encoder {
         limits: Limits,
     ) -> Result<Self, Error> {
         let Weights { body, capacity } = weights;
-        let host_embedding = body.embedding.0;
-        let mut host_layers = Vec::from(body.body.layers);
+        let host_embedding = body.embedding;
+        let mut host_layers = Vec::from(body.body);
         Loadable::<(&mut Device, &Embed<'_, '_>, &Tokens)>::load(forward, device)
             .map_err(Error::device("text encoder"))?;
         Loadable::<(&mut Device, &Layer<'_, '_>, (HiddenChunk, &Tokens))>::load(forward, device)
@@ -183,14 +182,11 @@ impl Encoder {
         layers.extend(self.streamed.iter().map(clone_host::<text::Layer<P>>));
         Ok(Weights {
             body: Backbone {
-                embedding: Named(embedding),
-                body: Layers {
-                    layers: layers
-                        .try_into()
-                        .ok()
-                        .expect("resident and streamed layers make up the encoder"),
-                    kind: Rolled,
-                },
+                embedding,
+                body: layers
+                    .try_into()
+                    .ok()
+                    .expect("resident and streamed layers make up the encoder"),
             },
             capacity: self.capacity,
         })

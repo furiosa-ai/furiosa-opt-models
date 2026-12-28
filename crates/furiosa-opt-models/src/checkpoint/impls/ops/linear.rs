@@ -212,8 +212,8 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let first = children.ask(l.field("first", "", First::load))?;
-            let second = children.ask(l.field("second", "", Second::load))?;
+            let first = children.ask(l.field("first", "proj_in", First::load))?;
+            let second = children.ask(l.field("second", "proj_out", Second::load))?;
             let (first, second) = children.node(first.zip(second))?;
             let frequencies = l.field("frequencies", "frequencies", |l| {
                 load_host_const(l, |_| {

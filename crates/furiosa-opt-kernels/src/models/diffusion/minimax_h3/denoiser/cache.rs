@@ -19,7 +19,7 @@ use std::fmt;
 pub use super::launch::Hidden;
 
 /// The first block's existing modulation projection, borrowed without loading another tree.
-/// Obtain `model` from `first.0.modulation.0` of the admitted `denoiser::Block<&Hbm>`.
+/// Obtain `model` from `first.0.modulation` of the admitted `denoiser::Block<&Hbm>`.
 #[derive(Debug, DeviceSend)]
 pub struct LocalTables<'a, M> {
     /// Borrowed first-block modulation weights.

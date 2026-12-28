@@ -82,9 +82,9 @@ fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
         ..
     } = layer;
     let Projection { query, key, value } = &attention.qkv.projection.projection;
-    let value = qkv::prepare(device, &value.0.weight);
-    let key = qkv::prepare(device, &key.0.weight);
-    let query = qkv::prepare_weight::<_, _, _, SPLIT_QUERY>(device, &query.0.weight);
+    let value = qkv::prepare(device, &value.weight);
+    let key = qkv::prepare(device, &key.weight);
+    let query = qkv::prepare_weight::<_, _, _, SPLIT_QUERY>(device, &query.weight);
     let gain = Module::forward(&Stage, device, norm);
     Front {
         gain,
@@ -277,7 +277,7 @@ fn end(
     let gain = Module::forward(&Stage, &mut *device, norm);
     let decode = call.context.0.read.items().rows() == call.live.rows();
     let (input, ahead, projected) = if decode {
-        output.0.decode_span(
+        output.decode_span(
             device,
             landed,
             &attended.value().0,
@@ -415,7 +415,7 @@ impl<'l, 'c, 'a, 'p, 's>
             self_attn: attention,
             ..
         } = next;
-        let query = &attention.qkv.projection.projection.query.0.weight;
+        let query = &attention.qkv.projection.projection.query.weight;
         let (rows, front) = update(
             device,
             layer,
@@ -493,8 +493,8 @@ impl<'m, 'i, 'a, 's, 'b>
             count: live,
             output: &mut *embedded,
         };
-        Module::forward(&embedding.0, &mut *device, launch);
-        let layers = &body.layers;
+        Module::forward(embedding, &mut *device, launch);
+        let layers = body;
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,

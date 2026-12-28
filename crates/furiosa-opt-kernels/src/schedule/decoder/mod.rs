@@ -875,8 +875,8 @@ where
             count: live,
             output: &mut *embedded,
         };
-        Module::forward(&embedding.0, &mut *device, launch);
-        let (layers, spans) = (&body.layers, live.count::<Span>());
+        Module::forward(embedding, &mut *device, launch);
+        let (layers, spans) = (body, live.count::<Span>());
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,

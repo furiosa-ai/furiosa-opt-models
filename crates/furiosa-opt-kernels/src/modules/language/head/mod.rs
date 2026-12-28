@@ -3,7 +3,7 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::index::gather::{self, Rows};
+use crate::ops::index::gather::Rows;
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine;
 use crate::ops::linear::stream::{Columns, ToDm};
@@ -199,26 +199,6 @@ where
     }
 }
 
-/// Projects hidden features to token logits and pools them with the supplied sparse operand.
-#[derive(DeviceSend)]
-pub struct SparseHead<Projection, Pool> {
-    pub projection: Projection,
-    pub pool: Pool,
-}
-
-impl<X, C, Y, O, Projection, Pool> Module<(&X, C)> for SparseHead<Projection, Pool>
-where
-    Projection: for<'x> Module<&'x X, Output = Y>,
-    Pool: for<'b> Module<(&'b Y, C), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (hidden, operand): (&X, C)) -> O {
-        let logits = self.projection.forward(&mut *device, hidden);
-        self.pool.forward(device, (&logits, operand))
-    }
-}
-
 /// Selects hidden rows with a stored offset operand.
 #[derive(DeviceSend)]
 pub struct SelectRow<Selection, Offset> {
@@ -362,47 +342,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
     }
 }
 
-/// A function of each row, applied to the live rows of a call one tile of up to sixteen rows a
-/// trip, for a call of at least one row; result rows past the live count are unspecified.
-#[derive(DeviceSend)]
-pub struct RowWise<F>(pub F);
-
 type RowTile<R> = Symbol<Tile<R, 16>>;
-
-impl<F, D, W, R, S> Module<&mut Rows<'_, D, W, R>> for RowWise<F>
-where
-    D: MaterializableScalar,
-    W: AxisName,
-    R: AxisName,
-    S: AxisName,
-    F: for<'x> Module<
-            &'x HbmTensor<D, Chip, m![{ RowTile<R> }, W]>,
-            Output = HbmTensor<f32, Chip, m![{ RowTile<R> }, S]>,
-        >,
-{
-    type Output = HbmTensor<f32, Chip, m![R, S]>;
-
-    fn forward(&self, device: &mut Device, input: &mut Rows<'_, D, W, R>) -> Self::Output {
-        let live = input.live();
-        let tiles = live.count::<Tile<R, 16>>();
-        let mut output: HbmTensor<f32, Chip, m![R, S]> = HbmTensor::new();
-        let mut apply = |device: &mut Device, tile: usize| {
-            let rows = gather::Copy::<W, Tile<R, 16>, D>::default()
-                .forward(&mut *device, ((input.source(), live), tile));
-            let result = self.0.forward(&mut *device, &rows);
-            Store.forward(device, (&result, (&mut output, tile)));
-        };
-        // A launch has a live row, so its first tile runs outside any runtime condition, where a
-        // not yet implemented function's panic still lowers.
-        apply(device, 0);
-        for trip in 0..const { <m![R / ({ RowTile<R> })] as M>::SIZE - 1 } {
-            if trip + 1 < tiles {
-                apply(device, trip + 1);
-            }
-        }
-        output
-    }
-}
 
 #[cfg(test)]
 mod tests {

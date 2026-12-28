@@ -1,7 +1,7 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for core
-//! transformer, residual, generic layer, and language modules.
+//! transformer, residual, and language modules.
 
-use furiosa_opt_kernels::modules::{generic, language, residual, transformer};
+use furiosa_opt_kernels::modules::{language, residual, transformer};
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
@@ -19,17 +19,6 @@ parameters! {
 
 parameters! {
     transformer::Gated<L> { 0: L = "" }
-}
-
-parameters! {
-    transformer::BranchNorm<Attention, FeedForward, Norm, Add> {
-        self_attn: Attention,
-        post_attention_layernorm: Norm,
-        attention_add: Add = "",
-        mlp: FeedForward,
-        post_feedforward_layernorm: Norm,
-        mlp_add: Add = "",
-    }
 }
 
 parameters! {
@@ -54,41 +43,6 @@ parameters! {
         feedforward_add: Add = "",
         feedforward_norm: FeedForwardNorm = "",
     }
-}
-
-parameters! {
-    transformer::ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
-        attention_norm: AttentionNorm = "",
-        attention: Attention = "",
-        feedforward_norm: FeedForwardNorm = "",
-        feedforward: FeedForward = "",
-        branch_add: Add = "",
-        residual_add: Add = "",
-    }
-}
-
-parameters! {
-    transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add> {
-        attention_norm: AttentionNorm = "",
-        attention: Attention = "",
-        attention_add: Add = "",
-        feedforward_norm: FeedForwardNorm = "",
-        feedforward: FeedForward = "",
-        feedforward_add: Add = "",
-    }
-}
-
-parameters! {
-    transformer::Partition<Split, Left, Right, Merge> {
-        split: Split = "",
-        left: Left = "",
-        right: Right = "",
-        merge: Merge = "",
-    }
-}
-
-parameters! {
-    transformer::Unmasked<Attention> { 0: Attention = "" }
 }
 
 parameters! {
@@ -128,35 +82,25 @@ parameters! {
     }
 }
 
-// generic::Layers
+leaves! {
+    language::HybridLayers<Attention, Recurrent> { attention: Attention, recurrent: Recurrent }
+}
 
-impl<C: Load, K: Load> Load for generic::Layers<C, K> {
+impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let layers = children.ask(l.layered("layers", "", C::load))?;
-            let kind = children.ask(l.field("kind", "", K::load))?;
+            let embedding = children.ask(l.field("embedding", "embed_tokens", Embedding::load))?;
+            let body = children.ask(l.layered("body", "layers", Body::load))?;
             children
-                .node(layers.zip(kind))
-                .map(|(layers, kind)| Self { layers, kind })
+                .node(embedding.zip(body))
+                .map(|(embedding, body)| Self { embedding, body })
         })
     }
 }
 
 leaves! {
-    generic::Layers<C, K> { layers: C, kind: K }
-}
-
-parameters! {
-    generic::Rolled => Self,
-}
-
-leaves! {
-    language::HybridLayers<Attention, Recurrent> { attention: Attention, recurrent: Recurrent }
-}
-
-parameters! {
-    language::Backbone<Embedding, Body> { embedding: Embedding = "", body: Body = "layers" }
+    language::Backbone<Embedding, Body> { embedding: Embedding, body: Body }
 }
 
 parameters! {

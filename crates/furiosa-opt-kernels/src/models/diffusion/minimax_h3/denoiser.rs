@@ -7,7 +7,6 @@
 
 use super::{embeddings, transformer};
 use crate::modules::diffusion::PairedHead;
-use crate::modules::generic::{Layers, Named, Rolled};
 use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::DeviceSend;
 
@@ -22,7 +21,7 @@ mod spans;
 pub type Denoiser<X = Hbm> = Model<
     Embeddings<X>,
     transformer::Refiner<embeddings::Width, transformer::Attended, transformer::Expanded, X>,
-    Layers<[Block<X>; DEPTH], Rolled>,
+    [Block<X>; DEPTH],
     Heads<X>,
 >;
 
@@ -51,23 +50,20 @@ pub type Block<X = Hbm> = WithSpans<
 /// Final heads sharing the modulation and norm parameters from the checkpoint.
 pub type Heads<X = Hbm> = TiedHeads<Readout<X>>;
 
-pub(super) type Readout<X> = Named<
-    "final_layer",
-    PairedHead<
-        embeddings::VideoHead<
-            embeddings::Width,
-            embeddings::Time,
-            embeddings::Patch,
-            embeddings::Chips,
-            X,
-        >,
-        embeddings::AudioHead<
-            embeddings::Width,
-            embeddings::Time,
-            embeddings::Latent,
-            embeddings::Chips,
-            X,
-        >,
+pub(super) type Readout<X> = PairedHead<
+    embeddings::VideoHead<
+        embeddings::Width,
+        embeddings::Time,
+        embeddings::Patch,
+        embeddings::Chips,
+        X,
+    >,
+    embeddings::AudioHead<
+        embeddings::Width,
+        embeddings::Time,
+        embeddings::Latent,
+        embeddings::Chips,
+        X,
     >,
 >;
 

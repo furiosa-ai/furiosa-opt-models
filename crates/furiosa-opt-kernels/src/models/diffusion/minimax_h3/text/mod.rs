@@ -10,7 +10,6 @@
 use crate::Module;
 use crate::models::decoder::{self, Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
-use crate::modules::generic::{Layers, Named, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::gqa::causal::Causal,
@@ -36,7 +35,7 @@ pub mod request;
 /// The encoder's language body, without final normalization or a vocabulary readout.
 /// Arrays retain independently loadable layers; `N` also permits a one-layer launch.
 pub type Body<P = Parallel<4>, X = Hbm, const N: usize = LAYERS> =
-    Backbone<Named<"embed_tokens", Embedding<P, X>>, Layers<[Layer<P, X>; N], Rolled>>;
+    Backbone<Embedding<P, X>, [Layer<P, X>; N]>;
 
 /// The complete token table, replicated on the four chips.
 pub type Embedding<P = Parallel<4>, X = Hbm> = embedding::Embedding<
@@ -60,18 +59,18 @@ pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
         DeferredQkv<
             attention::NormalizedQkv<
                 attention::Projection<
-                    Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
-                    Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
-                    Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+                    BlockedHeads<QueryWidth, Queries, P, X>,
+                    Heads<KvWidth, KvHeads, P, X>,
+                    Heads<KvWidth, KvHeads, P, X>,
                 >,
-                Named<"q_norm", PerRow<Norm<Head, P, X>>>,
-                Named<"k_norm", PerRow<Norm<Head, P, X>>>,
+                PerRow<Norm<Head, P, X>>,
+                PerRow<Norm<Head, P, X>>,
             >,
         >,
         decoder::Position<Group, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    Named<"o_proj", decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>>,
+    decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.

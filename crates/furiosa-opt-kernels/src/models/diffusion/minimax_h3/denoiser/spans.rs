@@ -198,7 +198,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::generic::Named;
     use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
@@ -275,12 +274,12 @@ mod tests {
 
     type Fixture<W, C = Chip> = WithSpans<
         Adaptive<
-            Named<"adaln_proj.linear", Modulation>,
-            Named<"attn", Branch<0>>,
-            Named<"mlp", Branch<1>>,
-            Named<"norm1", AdaptiveRms<W, EPSILON, C>>,
+            Modulation,
+            Branch<0>,
+            Branch<1>,
+            AdaptiveRms<W, EPSILON, C>,
             gated::Add,
-            Named<"norm2", AdaptiveRms<W, EPSILON, C>>,
+            AdaptiveRms<W, EPSILON, C>,
         >,
     >;
 
@@ -347,11 +346,11 @@ mod tests {
         let norm1 = norm(1.0).await;
         let norm2 = norm(0.75).await;
         let module = WithSpans(Adaptive {
-            modulation: Named(Modulation),
-            attention: Named(Branch::<0>),
-            feedforward: Named(Branch::<1>),
-            norm: Named(norm1),
-            feedforward_norm: Named(norm2),
+            modulation: Modulation,
+            attention: Branch::<0>,
+            feedforward: Branch::<1>,
+            norm: norm1,
+            feedforward_norm: norm2,
             gate: gated::Add,
         });
         let mut upload_table = async |which| {

@@ -7,10 +7,9 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
     BlockedHeadProjection, DeferredQkv,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned, UnrolledRange,
+    LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned,
 };
-use furiosa_opt_kernels::modules::diffusion::PairedHead;
-use furiosa_opt_kernels::modules::generic::Named;
+use furiosa_opt_kernels::modules::diffusion::{Head, PairedHead};
 use furiosa_opt_kernels::tensor::mapping::Reshape;
 
 use crate::Error;
@@ -27,18 +26,38 @@ parameters! {
 
 // TiedHeads
 
-impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>> {
+fn head<Modulation: Load, Norm: Load, Projection: Load>(
+    loader: &mut Loader<'_>,
+    projection: &str,
+) -> Result<Head<Modulation, Norm, Projection>, Error> {
+    let mut children = Children::default();
+    let modulation =
+        children.ask(loader.field("modulation", "adaln_proj.linear", Modulation::load))?;
+    let norm = children.ask(loader.field("norm", "norm", Norm::load))?;
+    let projection = children.ask(loader.field("projection", projection, Projection::load))?;
+    children
+        .node(modulation.zip(norm).zip(projection))
+        .map(|((modulation, norm), projection)| Head {
+            modulation,
+            norm,
+            projection,
+        })
+}
+
+impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
+    for TiedHeads<PairedHead<Head<VM, VN, VP>, Head<AM, AN, AP>>>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("final_layer", "final_layer", |l| {
                 // Both heads read these checkpoint subtrees at the same physical prefix.
                 l.ties(&["adaln_proj.linear", "norm"], |l| {
                     let mut children = Children::default();
-                    let video = children.ask(l.field("video", "", V::load))?;
-                    let audio = children.ask(l.tied("audio", "", "", A::load))?;
+                    let video = children.ask(l.field("video", "", |l| head(l, "video_out")))?;
+                    let audio = children.ask(l.tied("audio", "", "", |l| head(l, "audio_out")))?;
                     children
                         .node(video.zip(audio))
-                        .map(|(video, audio)| Self(Named(PairedHead { video, audio })))
+                        .map(|(video, audio)| Self(PairedHead { video, audio }))
                 })
             })
         })
@@ -67,7 +86,7 @@ parameters! {
 }
 
 parameters! {
-    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "", 1: FinalNorm = "" }
+    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "blocks", 1: FinalNorm = "final_norm" }
 }
 
 parameters! {
@@ -83,10 +102,6 @@ parameters! {
 
 parameters! {
     Unpositioned<Qkv> { 0 as "": Qkv = "" }
-}
-
-parameters! {
-    UnrolledRange => Self,
 }
 
 parameters! {

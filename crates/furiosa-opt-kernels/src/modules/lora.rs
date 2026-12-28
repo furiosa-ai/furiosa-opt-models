@@ -76,8 +76,9 @@ impl<T> GateUp<T> {
     }
 }
 
-/// The adapters each of a layer's projections runs with in a call: its query, key, value and
-/// output projections' and its feed-forward's packed gate/up and down projections'.
+/// What each of a layer's projections holds, its adapters in a call or its terms of one adapter: its
+/// query, key, value and output projections' and its feed-forward's packed gate/up and down
+/// projections'.
 #[derive(Clone, Copy, DeviceSend)]
 pub struct Layer<Q, K, V, O, G, D> {
     pub query: Q,

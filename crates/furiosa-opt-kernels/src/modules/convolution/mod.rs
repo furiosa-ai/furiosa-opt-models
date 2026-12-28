@@ -4,7 +4,7 @@
 use super::residual::Residual;
 use crate::Module;
 use crate::ops::convolution::activation::Snake;
-use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Window};
+use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames};
 use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
 use crate::ops::convolution::{Convolution, DownBand};
 use crate::tensor::parallel::Chip;
@@ -12,11 +12,8 @@ pub use attention::Projection;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-pub use skip::{Down, Up};
 
 mod attention;
-
-mod skip;
 
 /// Normalizes and activates hidden features before a convolution.
 #[derive(Clone, DeviceSend)]
@@ -73,93 +70,6 @@ where
 pub type Attention<Norm, Project, Body, Restore, Add> =
     Residual<Norm, Projection<Project, Body, Restore>, Add>;
 
-/// Injects projected time features between two blocks and adds a projected shortcut.
-#[derive(DeviceSend)]
-pub struct Conditioned<First, Time, Merge, Second, Shortcut, Add> {
-    pub first: First,
-    pub time: Time,
-    pub merge: Merge,
-    pub second: Second,
-    pub shortcut: Shortcut,
-    pub add: Add,
-}
-
-impl<'e, X, E, Y, T, Z, W, O, First, Time, Merge, Second, Shortcut, Add> Module<(&X, &'e E)>
-    for Conditioned<First, Time, Merge, Second, Shortcut, Add>
-where
-    First: for<'x> Module<&'x X, Output = Y>,
-    Time: Module<&'e E, Output = T>,
-    Merge: for<'a, 'b> Module<(&'a Y, &'b T), Output = Z>,
-    Second: for<'x> Module<&'x Z, Output = W>,
-    Shortcut: for<'x> Module<&'x X, Output = W>,
-    Add: for<'a, 'b> Module<(&'a W, &'b W), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, condition): (&X, &'e E)) -> O {
-        let hidden = self.first.forward(&mut *device, input);
-        let time = self.time.forward(&mut *device, condition);
-        let hidden = self.merge.forward(&mut *device, (&hidden, &time));
-        let hidden = self.second.forward(&mut *device, &hidden);
-        let shortcut = self.shortcut.forward(&mut *device, input);
-        self.add.forward(device, (&shortcut, &hidden))
-    }
-}
-
-/// Runs down and middle stages, then consumes the down-stage skips during the up stage.
-#[derive(DeviceSend)]
-pub struct UNet<Down, Middle, Up> {
-    pub down: Down,
-    pub middle: Middle,
-    pub up: Up,
-}
-
-/// The state holds the down stage's, the middle stage's and the up stage's slots.
-impl<'s, 'x, X, Y, Z, O, S, DownState, MiddleState, UpState, Down, Middle, Up, Env: Copy>
-    Module<(&'x X, Env, &'s mut (DownState, MiddleState, UpState))> for UNet<Down, Middle, Up>
-where
-    Down: Module<(&'x X, Env, &'s mut DownState), Output = (Y, S)>,
-    Middle: for<'y> Module<(&'y Y, Env, &'s mut MiddleState), Output = Z>,
-    Up: for<'y> Module<((Z, (&'y Y, S)), Env, &'s mut UpState), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (hidden, env, (down, middle, up)): (&'x X, Env, &'s mut (DownState, MiddleState, UpState)),
-    ) -> Self::Output {
-        let (hidden, skips) = self.down.forward(&mut *device, (hidden, env, down));
-        let output = self.middle.forward(&mut *device, (&hidden, env, middle));
-        self.up
-            .forward(device, ((output, (&hidden, skips)), env, up))
-    }
-}
-
-/// Downsamples, runs an inner stage and upsamples.
-#[derive(Clone, DeviceSend)]
-pub struct Scale<Downsample, Inner, Upsample> {
-    pub downsample: Downsample,
-    pub inner: Inner,
-    pub upsample: Upsample,
-}
-
-impl<'s, I, Y, Z, O, InnerState, Downsample, Inner, Upsample, Env>
-    Module<(I, Env, &'s mut InnerState)> for Scale<Downsample, Inner, Upsample>
-where
-    Downsample: Module<I, Output = Y>,
-    Inner: for<'y> Module<(&'y Y, Env, &'s mut InnerState), Output = Z>,
-    Upsample: for<'z> Module<&'z Z, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, env, inner): (I, Env, &'s mut InnerState)) -> O {
-        let hidden = self.downsample.forward(&mut *device, input);
-        let hidden = self.inner.forward(&mut *device, (&hidden, env, inner));
-        self.upsample.forward(device, &hidden)
-    }
-}
-
 /// A resolution stage may change both the tensor type and its spatial or temporal extent.
 #[derive(Clone, DeviceSend)]
 pub struct Stage<Layers, Resample> {
@@ -177,33 +87,6 @@ where
     fn forward(&self, device: &mut Device, args: Args) -> O {
         let hidden = self.layers.forward(&mut *device, args);
         self.resample.forward(device, &hidden)
-    }
-}
-
-/// Adds normalized convolution and feed-forward output to the original hidden input.
-#[derive(Clone, DeviceSend)]
-pub struct ConvNext<Convolution, Norm, FeedForward, Add> {
-    pub convolution: Convolution,
-    pub norm: Norm,
-    pub feedforward: FeedForward,
-    pub add: Add,
-}
-
-impl<X, Y, Z, W, O, Convolution, Norm, FeedForward, Add> Module<&X>
-    for ConvNext<Convolution, Norm, FeedForward, Add>
-where
-    Convolution: for<'x> Module<&'x X, Output = Y>,
-    Norm: for<'y> Module<&'y Y, Output = Z>,
-    FeedForward: for<'z> Module<&'z Z, Output = W>,
-    Add: for<'x, 'w> Module<(&'x X, &'w W), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &X) -> O {
-        let hidden = self.convolution.forward(&mut *device, input);
-        let hidden = self.norm.forward(&mut *device, &hidden);
-        let hidden = self.feedforward.forward(&mut *device, &hidden);
-        self.add.forward(device, (input, &hidden))
     }
 }
 

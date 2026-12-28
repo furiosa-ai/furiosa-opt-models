@@ -3,7 +3,6 @@
 
 use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form, qwen3};
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
-use crate::modules::generic::Named;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full;
@@ -61,17 +60,14 @@ pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm> {
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
 type Tree<Mem> = language::Decoder<
-    Named<
-        "embed_tokens",
-        Embedding<
-            Vocabulary,
-            Hidden,
+    Embedding<
+        Vocabulary,
+        Hidden,
+        Chip,
+        Weight<
+            m![Vocabulary, Hidden],
             Chip,
-            Weight<
-                m![Vocabulary, Hidden],
-                Chip,
-                <Mem as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
-            >,
+            <Mem as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
         >,
     >,
     Layer<Layered<DEPTH, Mem>>,
@@ -84,16 +80,16 @@ pub type Layer<X = Hbm> = decoder::Qwen2Layer<
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", Output<QWidth, Hidden, X>>,
+    Output<QWidth, Hidden, X>,
     Mlp<Hidden, Intermediate, X>,
     Norm<X>,
     Add,
 >;
 pub type Body<Mem = Hbm> = Tree<Mem>::Body;
 pub type Qkv<X = Hbm> = Projection<
-    Named<"q_proj", QkvProjection<Hidden, QWidth, X>>,
-    Named<"k_proj", QkvProjection<Hidden, KvWidth, X>>,
-    Named<"v_proj", QkvProjection<Hidden, KvWidth, X>>,
+    QkvProjection<Hidden, QWidth, X>,
+    QkvProjection<Hidden, KvWidth, X>,
+    QkvProjection<Hidden, KvWidth, X>,
 >;
 pub type Norm<X = Hbm> = RmsNorm<
     Hidden,
@@ -177,15 +173,15 @@ fn slice_layer<X: StackedMemory>(stack: &Layer<Layered<DEPTH, X>>, index: usize)
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;
     let projection = Projection {
-        query: Named(QkvProjection {
-            weights: slice_weights(&qkv.query.0.weights, index),
-        }),
-        key: Named(QkvProjection {
-            weights: slice_weights(&qkv.key.0.weights, index),
-        }),
-        value: Named(QkvProjection {
-            weights: slice_weights(&qkv.value.0.weights, index),
-        }),
+        query: QkvProjection {
+            weights: slice_weights(&qkv.query.weights, index),
+        },
+        key: QkvProjection {
+            weights: slice_weights(&qkv.key.weights, index),
+        },
+        value: QkvProjection {
+            weights: slice_weights(&qkv.value.weights, index),
+        },
     };
     let self_attn = Attention {
         qkv: Positioned {
@@ -197,9 +193,9 @@ fn slice_layer<X: StackedMemory>(stack: &Layer<Layered<DEPTH, X>>, index: usize)
             read: Gather,
         },
         attend: full::Attention::default(),
-        output: Named(Output {
-            weights: slice_weights(&attn.output.0.weights, index),
-        }),
+        output: Output {
+            weights: slice_weights(&attn.output.weights, index),
+        },
     };
     let mlp = Mlp {
         gate_proj: Panels {

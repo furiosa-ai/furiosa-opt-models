@@ -107,7 +107,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::generic::{Layers, Rolled};
     use crate::modules::language::Normalized;
     use crate::tests::DEVICE;
 
@@ -172,10 +171,7 @@ mod tests {
         let model = Normalized::new(
             Backbone {
                 embedding: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
-                body: Layers {
-                    layers: [Layer(5), Layer(11)],
-                    kind: Rolled,
-                },
+                body: [Layer(5), Layer(11)],
             },
             Norm(2),
         );

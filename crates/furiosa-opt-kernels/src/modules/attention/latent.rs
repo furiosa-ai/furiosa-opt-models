@@ -1,12 +1,8 @@
-//! Latent attention: queries attend over a cache of shared key/value latents, all rows or the
-//! rows a selector picks.
+//! Latent attention: queries attend over a cache of shared key/value latents.
 
-use super::{Attention, KeyValue, Selected};
+use super::{Attention, KeyValue};
 use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-
-/// Latent attention over the history rows a selector picks for each query.
-pub type Sparse<Q, W, S, A, P> = Attention<Q, Selected<W, S>, A, P>;
 
 /// Projects the queries and the shared key/value latent, rotating only their rotary channels.
 #[derive(DeviceSend)]

@@ -26,6 +26,7 @@ use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
+use super::super::modules::attention_ffn::Segments;
 use super::super::quant::round_f32;
 use super::super::{
     HostReader, RawReader, Target, host_vec, load_pair, load_triple, mapped, replicated,
@@ -171,6 +172,11 @@ fn split_bf16(value: f32) -> [bf16; 2] {
 
 // video::parameters::Dense
 
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Segments for Dense<In, Out, C, X> {
+    const OUTPUT: &'static str = "to_out";
+    const MLP: [&'static str; 2] = ["w1", "w2"];
+}
+
 impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Dense<In, Out, C, X>
 where
     X::Tensor<bf16, C, m![Out, In]>: Load,
@@ -312,9 +318,10 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weights =
-                children.ask(l.field("weight", "weight", |l| load_triple(l, qkv_weights)))?;
-            let biases = children.ask(l.field("bias", "bias", |l| load_triple(l, qkv_biases)))?;
+            let weights = children
+                .ask(l.field("weight", "to_qkv.weight", |l| load_triple(l, qkv_weights)))?;
+            let biases =
+                children.ask(l.field("bias", "to_qkv.bias", |l| load_triple(l, qkv_biases)))?;
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {

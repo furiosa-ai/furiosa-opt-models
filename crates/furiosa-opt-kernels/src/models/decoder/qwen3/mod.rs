@@ -20,7 +20,6 @@ use crate::models::decoder::{
     Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
-use crate::modules::generic::Named;
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer;
 use crate::ops::attention::full::{self, head::Replicated, paged};
@@ -272,31 +271,27 @@ type HeadNorm<S, X> = full::HeadNorm<
     F32<EPSILON>,
 >;
 
-type Embed<S, X> = Named<
-    "embed_tokens",
-    Embedding<
-        Vocabulary<S>,
-        Hidden<S>,
+type Embed<S, X> = Embedding<
+    Vocabulary<S>,
+    Hidden<S>,
+    Chip,
+    Weight<
+        m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
         Chip,
-        Weight<
-            m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
-            Chip,
-            <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
-        >,
+        <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
     >,
 >;
 
-/// The norms of a layer's query and key heads, as the size's front takes them.
-pub(crate) type QueryNorm<S, X> = <S as Front>::HeadNorm<Named<"q_norm", HeadNorm<S, X>>>;
-pub(crate) type KeyNorm<S, X> = <S as Front>::HeadNorm<Named<"k_norm", HeadNorm<S, X>>>;
+/// The norm of a layer's query or key heads, as the size's front takes it.
+type FrontNorm<S, X> = <S as Front>::HeadNorm<HeadNorm<S, X>>;
 
 /// A layer's query, key and value projections in form `P` and its head norms.
-type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, QueryNorm<S, X>, KeyNorm<S, X>>;
+type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, FrontNorm<S, X>, FrontNorm<S, X>>;
 
 type Qkv<S, P, X> = attention::Projection<
-    Named<"q_proj", <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>>,
-    Named<"k_proj", <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
-    Named<"v_proj", <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>>,
+    <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>,
+    <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
+    <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
 >;
 
 type Attend<S> = full::Attention<
@@ -318,7 +313,7 @@ pub type Layer<S, P, C, X> = decoder::Qwen2Layer<
     Scatter,
     Gather,
     Attend<S>,
-    Named<"o_proj", <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
+    <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
     Ffn<S, P, X>,
     Norm<S, Hidden<S>, X>,
     Add,
@@ -384,23 +379,14 @@ where
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;
     let projection = attention::Projection {
-        query: Named(P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, X, N>(
-            &qkv.projection.query.0,
-            index,
-        )),
-        key: Named(P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(
-            &qkv.projection.key.0,
-            index,
-        )),
-        value: Named(P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(
-            &qkv.projection.value.0,
-            index,
-        )),
+        query: P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, X, N>(&qkv.projection.query, index),
+        key: P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(&qkv.projection.key, index),
+        value: P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(&qkv.projection.value, index),
     };
     let qkv = NormalizedQkv {
         projection,
-        query_norm: S::slice_head_norm(&qkv.query_norm, |n| Named(slice_head(&n.0))),
-        key_norm: S::slice_head_norm(&qkv.key_norm, |n| Named(slice_head(&n.0))),
+        query_norm: S::slice_head_norm(&qkv.query_norm, slice_head),
+        key_norm: S::slice_head_norm(&qkv.key_norm, slice_head),
     };
     let self_attn = attention::Attention {
         qkv: attention::Positioned {
@@ -412,10 +398,7 @@ where
             read: Gather,
         },
         attend: full::Attention::default(),
-        output: Named(P::output::<S::Queries, Hidden<S>, X, N>(
-            &attn.output.0,
-            index,
-        )),
+        output: P::output::<S::Queries, Hidden<S>, X, N>(&attn.output, index),
     };
     let mlp = swiglu::Mlp::new(
         P::gate_up::<Hidden<S>, Intermediate<S>, X, N>(&stack.mlp.gate_up, index),

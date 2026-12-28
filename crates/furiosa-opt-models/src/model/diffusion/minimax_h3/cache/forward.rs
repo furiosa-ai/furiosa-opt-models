@@ -68,7 +68,7 @@ impl<
                 flight::submit_into(
                     device,
                     kernel::Modulation {
-                        model: &first.0.modulation.0,
+                        model: &first.0.modulation,
                     },
                     forward,
                     (&time, &mut work.modulation),

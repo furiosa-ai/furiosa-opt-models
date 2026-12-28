@@ -3,9 +3,7 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::modules::convolution::{
-    AntiAliased, Branch, ConvNext, Normalized, Scale, Stack, Stage,
-};
+use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Normalized, Stack, Stage};
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
 use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
 use furiosa_opt_kernels::ops::convolution::Convolution;
@@ -20,25 +18,21 @@ use crate::checkpoint::{Children, Load, Loader};
 
 parameters! {
     Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm> {
-        modulation: Modulation = "",
-        attention: Attention = "",
-        feedforward: FeedForward = "",
-        norm: Norm = "",
-        feedforward_norm: FeedForwardNorm = "",
+        modulation: Modulation = "adaln_proj.linear",
+        attention: Attention = "attn",
+        feedforward: FeedForward = "mlp",
+        norm: Norm = "norm1",
+        feedforward_norm: FeedForwardNorm = "norm2",
         gate: Gate = "",
     }
 }
 
-parameters! {
-    Head<Modulation, Norm, Projection> {
-        modulation: Modulation = "",
-        norm: Norm = "",
-        projection: Projection = "",
-    }
+leaves! {
+    Head<Modulation, Norm, Projection> { modulation: Modulation, norm: Norm, projection: Projection }
 }
 
-parameters! {
-    PairedHead<Video, Audio> { video: Video = "", audio: Audio = "" }
+leaves! {
+    PairedHead<Video, Audio> { video: Video, audio: Audio }
 }
 
 parameters! {
@@ -81,24 +75,7 @@ parameters! {
 }
 
 parameters! {
-    Scale<Downsample, Inner, Upsample> {
-        downsample: Downsample = "",
-        inner: Inner = "",
-        upsample: Upsample = "",
-    }
-}
-
-parameters! {
     Stage<Layers, Resample> { layers: Layers = "", resample: Resample = "" }
-}
-
-parameters! {
-    ConvNext<Conv, Norm, FeedForward, Add> {
-        convolution: Conv = "",
-        norm: Norm = "",
-        feedforward: FeedForward = "",
-        add: Add = "",
-    }
 }
 
 parameters! {

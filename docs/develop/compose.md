@@ -41,12 +41,12 @@ The shape of the API follows from four choices.
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `HybridLayers` |
+| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
 | Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.
-- Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` or `Layers` stacks one kind of layer; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
+- Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
@@ -110,10 +110,10 @@ NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 It expands to this nesting:
 
 - `Readout`: `Normalized` over `Backbone`, then the head
-    - `Backbone`: the embedding, then `Layers` of 40 layers
+    - `Backbone`: the embedding, then an array of 40 layers
         - `PreNorm`: a `Residual` over attention, then a `Residual` over the gated MLP
 
-See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/mod.rs) and [`generic/layers.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/generic/layers.rs) for each level.
+See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/mod.rs) and [`language/layers.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/language/layers.rs) for each level.
 
 ## The device entry
 
@@ -125,7 +125,7 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
 
-- **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` and `Named` pass their module's on.
+- **A module launched on more than one chip sets `Module::TOPOLOGY`,** which defaults to one chip of eight processing elements. Only the launched root's value counts, and `&M` passes its module's on.
 - **A tensor the module writes must arrive behind `&mut`.** `DeviceSend` binds a tensor behind `&` read-only.
 - **Work beyond the model is a module of the launched tree,** never a method of an argument. Qwen3's `rotary_emb`, which prepares the call's attention context, and the `Store` that moves its rows to HBM are modules of its tree.
 
@@ -137,7 +137,7 @@ A tree in `Lazy`, `Staged` or `Hbm` is what a model root in `host::Storage`, `ho
 
 - **The model and its weights are one type.** A tree is generic over its memory ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Hbm>` owns its leaves in HBM, and a call borrows it as `T<&Hbm>`, which kernels run on.
 - **Direct HBM loads keep nothing on host.** `Lazy -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs)). Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
+- **A load names each field.** `parameters!` lists a module's children with their checkpoint names, such as `query: Query = "q_proj"` ([`attention_ffn.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/modules/attention_ffn.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
 - **Overwrites write in place; replacements share unchanged leaves.** [`checkpoint::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `checkpoint::replace` builds a new tree that aliases untouched leaves zero-copy.

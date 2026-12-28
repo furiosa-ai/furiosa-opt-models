@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::modules::feedforward::moe::{Normalize, Reduce, TopK};
 use furiosa_opt_kernels::modules::language::{Classifier, Greedy};
-use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
+use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
 use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
 use furiosa_opt_kernels::ops::reduction::Argmax;
@@ -624,6 +624,17 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
 
 leaves! {
     GateUp<T> { 0 as "": T }
+}
+
+parameters! {
+    Layer<Query, Key, Value, Output, GateUp, Down> {
+        query: Query = "self_attn.q_proj",
+        key: Key = "self_attn.k_proj",
+        value: Value = "self_attn.v_proj",
+        output: Output = "self_attn.o_proj",
+        gate_up: GateUp = "mlp",
+        down: Down = "mlp.down_proj",
+    }
 }
 
 // MoE TopK, Normalize, and Reduce

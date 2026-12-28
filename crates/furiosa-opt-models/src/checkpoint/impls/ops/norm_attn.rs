@@ -438,7 +438,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            l.field("0", "weight", |l| {
+            l.field("0", "qkv_proj.weight", |l| {
                 load_host(l, joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>)
             })
             .map(Self::new)

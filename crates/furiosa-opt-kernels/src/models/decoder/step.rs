@@ -11,7 +11,6 @@
 use super::{BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::modules::attention::{self, key_value};
-use crate::modules::generic::Named;
 use crate::modules::language::{self, Selected};
 use crate::modules::lora::{self, Rank};
 use crate::ops::attention::full::paged;
@@ -142,35 +141,19 @@ pub type State<'s, S, L, O = Tokens<S>> = &'s mut (
     O,
 );
 
-/// A LoRA adapter of the size `S` as PEFT saves it, over memory `X`: each layer's
-/// updates of its query, key, value and output projections and of its feed-forward's packed
-/// gate/up and down projections.
-pub type Adapter<S, X> = Named<
-    "base_model",
-    Named<"model", Named<"model", Named<"layers", <S as Geometry>::Layers<Terms<S, X>>>>>,
->;
+/// A LoRA adapter of the size `S` over memory `X`: each layer's [`Terms`].
+pub type Adapter<S, X> = <S as Geometry>::Layers<Terms<S, X>>;
 
-/// One layer's terms of an [`Adapter`].
-pub type Terms<S, X> = (
-    Named<
-        "self_attn",
-        (
-            (
-                Named<"q_proj", Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>>,
-                Named<"k_proj", Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>>,
-                Named<"v_proj", Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>>,
-            ),
-            Named<"o_proj", Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, X>>,
-        ),
-    >,
-    Named<
-        "mlp",
-        (
-            lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, X>>,
-            Named<"down_proj", Factors<Rank<1>, Intermediate<S>, Hidden<S>, X>>,
-        ),
-    >,
-);
+/// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
+/// and of its feed-forward's packed gate/up and down projections.
+pub type Terms<S, X> = lora::Layer<
+    Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
+    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, X>,
+    lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, X>>,
+    Factors<Rank<1>, Intermediate<S>, Hidden<S>, X>,
+>;
 
 /// An update's `[K, In]` and `[Out, K]` factors in memory `X`.
 type Factors<K, In, Out, X> = lora::Term<
@@ -225,31 +208,30 @@ pub fn adapted<'t, S: Geometry + Decode + 'static, const N: usize>(
 where
     <S as Geometry>::Layers<Terms<S, Hbm>>: AsRef<[Terms<S, Hbm>]>,
 {
-    let terms = held.map(|adapter| &adapter.0.0.0.0.as_ref()[layer]);
-    let (attention, mlp) = (terms.map(|t| &t.0.0), terms.map(|t| &t.1.0));
+    let terms = held.map(|adapter| &adapter.as_ref()[layer]);
     lora::Layer {
         query: lora::Adapters {
-            terms: attention.map(|t| &t.0.0.0),
+            terms: terms.map(|t| &t.query),
             selections: one,
         },
         key: lora::Adapters {
-            terms: attention.map(|t| &t.0.1.0),
+            terms: terms.map(|t| &t.key),
             selections: one,
         },
         value: lora::Adapters {
-            terms: attention.map(|t| &t.0.2.0),
+            terms: terms.map(|t| &t.value),
             selections: one,
         },
         output: lora::Adapters {
-            terms: attention.map(|t| &t.1.0),
+            terms: terms.map(|t| &t.output),
             selections: one,
         },
         gate_up: lora::Adapters {
-            terms: mlp.map(|t| t.0.term()),
+            terms: terms.map(|t| t.gate_up.term()),
             selections: two,
         },
         down: lora::Adapters {
-            terms: mlp.map(|t| &t.1.0),
+            terms: terms.map(|t| &t.down),
             selections: one,
         },
     }

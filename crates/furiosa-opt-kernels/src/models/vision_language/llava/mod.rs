@@ -30,12 +30,8 @@ pub mod language;
 pub mod vision;
 
 /// Image-conditioned causal decoder with a vocabulary projection.
-pub type Model = text::CausalLm<
-    Embedding,
-    crate::modules::generic::Layers<[language::Layer; LAYERS]>,
-    language::Norm,
-    language::HeadProjection,
->;
+pub type Model =
+    text::CausalLm<Embedding, [language::Layer; LAYERS], language::Norm, language::HeadProjection>;
 
 impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>> for Model {
     type Output = HbmTensor<bf16, m![1], m![Vocabulary]>;

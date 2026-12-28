@@ -96,7 +96,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 .map_err(Error::device("text conditioner"))?;
         }
         let workspace = Workspace::allocate(device, metadata)?;
-        let layers = self.model.refiner.0.0.layers.len();
+        let layers = self.model.refiner.0.len();
         let mut flight = Flight::new(workspace, layers + 2);
         let accepted = {
             let model = borrow::<Projection>(&self.model.embeddings.text);
@@ -113,7 +113,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         flight.submitted(accepted);
         for at in 0..layers {
             let accepted = {
-                let model = borrow::<Layer>(&self.model.refiner.0.0.layers[at]);
+                let model = borrow::<Layer>(&self.model.refiner.0[at]);
                 let work = flight.held_mut();
                 let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
                 let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
@@ -128,7 +128,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             flight.submitted(accepted);
         }
         let (output, accepted) = {
-            let model = borrow::<Norm>(&self.model.refiner.1.0);
+            let model = borrow::<Norm>(&self.model.refiner.1);
             let work = flight.held_mut();
             let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
             let mut output: Hidden<N> = alias(&work.refined, ..)?;
