@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::stage::VeOrder::{InterFirst, IntraFirst};
 use furiosa_opt_std::prelude::stage::{CanTransitionTo, IntraSliceReduce, Narrow, Tag, Way::Way4};
 use furiosa_opt_std::prelude::*;
 
-pub use along::{Along, Dense, Down, Everywhere, Slices};
+pub use along::{Along, Dense, Down, Everywhere, Slices, Span};
 use dot::Contract;
 pub use parts::Parts;
 

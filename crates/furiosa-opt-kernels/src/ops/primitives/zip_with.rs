@@ -6,8 +6,8 @@ use furiosa_opt_std::prelude::*;
 use super::float::Stored;
 use super::method::TensorUnit;
 use super::pass::{
-    Alone, Beside, Call, Eight, Eights, Fetching, Fours, Own, Plain, Quarter, Sink, Stages, Twice,
-    Untagged, run,
+    Alone, Beside, Call, Eight, Eights, Fetching, Fours, Own, Plain, Quarter, Routed, Sink, Stages,
+    Twice, Untagged, run,
 };
 use super::stream::Bare;
 use super::{Float, Lanes, Pairs};
@@ -64,6 +64,14 @@ impl<Axis, Outer: M, Inner: M, Elem: M, const WIDTH: usize, Copied> Rounds
 {
     type Time = m![{ Outer }, { Inner }, { Elem } % { WIDTH } / 8];
     type Packet = m![{ Elem } % 8];
+}
+
+impl<R, Unit: TensorUnit, Elem> Rounds for (Routed<R, Unit>, Elem)
+where
+    (R, Elem): Rounds,
+{
+    type Time = <(R, Elem) as Rounds>::Time;
+    type Packet = <(R, Elem) as Rounds>::Packet;
 }
 
 /// The two streams before any stage.
@@ -704,6 +712,90 @@ where
             _,
             WIDTH,
         >(begun, &self.1, (), sink)
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    Axis,
+    Outer,
+    Inner,
+    Held,
+    Unit,
+    F,
+    const WIDTH: usize,
+> Module<Args>
+    for ZipWith<
+        DmTensor<Out, Chip, Cluster, To, Elem>,
+        Routed<Unzip<Axis, Outer, Inner, WIDTH>, Unit>,
+        Unit,
+        F,
+    >
+where
+    Args: Call<
+            Twice,
+            Inputs = (
+                DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+                SwitchConfig,
+                Held,
+            ),
+            Sink = S,
+        >,
+    S: Sink<T, Out, Chip, Cluster, To, Elem>,
+    In: MaterializableScalar + FetchCast<F::As>,
+    Out: Stored,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    Axis: AxisName,
+    Outer: M,
+    Inner: M,
+    Unit: TensorUnit<Context = TuContext<T>>,
+    F: Joins<T, Chip, Cluster, To, (Unzip<Axis, Outer, Inner, WIDTH>, Elem), Out::Lane, Held>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let ((source, route, held), sink) = args.split();
+        let pair = Pairs(
+            Unit::context(device)
+                .begin(source)
+                .fetch::<m![{ Outer }, { Inner }], m![{ Elem } % { WIDTH }]>()
+                .fetch_cast::<F::As>()
+                .switch::<To, m![{ Outer }, { Inner }, Axis]>(route)
+                .collect::<
+                    m![{ Outer }, { Inner }, Axis, { Elem } % { WIDTH } / 8],
+                    <(Unzip<Axis, Outer, Inner, WIDTH>, Elem) as Rounds>::Packet,
+                >()
+                .vector_init()
+                .vector_intra_slice_unzip::<
+                    Axis,
+                    <(Unzip<Axis, Outer, Inner, WIDTH>, Elem) as Rounds>::Time,
+                >(),
+        );
+        sink.store(Out::trim::<
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            <(Unzip<Axis, Outer, Inner, WIDTH>, Elem) as Rounds>::Packet,
+        >(self.1.join(pair, held)))
     }
 }
 

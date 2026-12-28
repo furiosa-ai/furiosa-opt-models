@@ -116,11 +116,11 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
             .tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass)
             .to_dm(&mut device.tdma);
         let added: Packed<bf16, W, N> =
-            Add::of::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _>(
+            Add::of::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _, _>(
                 device,
                 (&residual, &rounded),
-            )
-            .commit();
+                (),
+            );
         // SAFETY: the output keeps the same row-major order as the input.
         let target = unsafe {
             output

@@ -2,7 +2,6 @@
 //! be partial, each normalized from its rows' variances and the gain.
 
 use crate::Module;
-use crate::ops::functional::normalization::Lanes;
 use crate::ops::primitives::method::Main;
 use crate::ops::primitives::{Map, Packets, Prefix};
 use crate::tensor::parallel::Chip;
@@ -14,11 +13,6 @@ pub(crate) type Eights<T, E> = Packets<m![{ T }, { E } / 8], m![{ E } % 8]>;
 /// `LEN` rows of `T`, to read and to write.
 pub(crate) type Window<T, const LEN: usize> = m![{ T } = { LEN } # ({ T } / 1)];
 pub(crate) type Place<T, const LEN: usize> = m![{ T } = { LEN } #{!} ({ T } / 1)];
-
-/// The same rows as the raw passes of [`vector::norm`](crate::ops::functional::linear::vector::norm) take
-/// them.
-pub(crate) type Rows<T, E> =
-    Lanes<m![{ T }, { E } / 8], m![{ E } % 8], m![{ T }, { E } / 4], m![{ E } % 4]>;
 
 /// A norm's rows, their variances and the gain.
 pub(crate) type Inputs<'a, C, P, T, E> = (

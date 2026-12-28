@@ -351,8 +351,17 @@ where
                 _,
                 _,
                 _,
-            >(&mut *context, (&own, &received))
-            .commit_prefix::<m![Rows % 64 / 8], _, _>(summed.view_mut(), waves * small + 8 * big);
+                _,
+            >(
+                &mut *context,
+                (&own, &received),
+                (
+                    summed.view_mut(),
+                    crate::ops::primitives::Prefix::<m![Rows % 64 / 8]>::new(
+                        waves * small + 8 * big,
+                    ),
+                ),
+            );
         }
         // SAFETY: each cluster owns its physical row half in order.
         Poll::Ready(unsafe { summed.reshape() })

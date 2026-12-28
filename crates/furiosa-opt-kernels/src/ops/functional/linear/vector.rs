@@ -1,10 +1,18 @@
 //! Vector-engine passes that several ops share, each emitting the same stages at every caller.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
+use crate::Module;
 use crate::ops::functional::activation::elementwise::Add;
 use crate::ops::functional::activation::elementwise::cast::Finite;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::stage::VeOrder::IntraFirst;
-use furiosa_opt_std::prelude::*;
+use crate::ops::primitives::fold::dot::products::Turned;
+use crate::ops::primitives::method::{Main, Sub};
+use crate::ops::primitives::{
+    Along, Contramap, Everywhere, Fold, Interleave, Map, Monoid, Ordered, Packets, Prefix, Sink,
+    ZipWith,
+};
 
 /// The smallest E4M3 row scale: a row of zeros quantizes to zeros instead of dividing by zero.
 pub(crate) const SMALLEST: f32 = 1e-12;
@@ -27,123 +35,90 @@ impl<Time: M, Narrow: M, Reduce: AxisName, Rows: M, Slices: M, Outer: M, Inner: 
         C: M,
         S: M,
         E: M,
+        Out,
     >(
-        main: &'l mut TuContext<{ Tu::Main }>,
+        device: &mut Device,
         input: DmTensorView<'l, D, X, C, S, E>,
-    ) -> CommitTrimTensor<
+        sink: Out,
+    ) -> Out::Output
+    where
+        Out: Sink<{ Tu::Main }, f32, X, C, Slices, m![1]>,
+    {
+        Fold::<
+            { Monoid::Max },
+            DmTensor<f32, X, C, Slices, m![1]>,
+            Along<
+                Reduce,
+                Packets<Fetched, m![Reduce % 8]>,
+                Rows,
+                Turned<(), m![{ Outer }, { Inner } / 2], m![{ Inner } % 2]>,
+                Everywhere,
+            >,
+        >::on(
+            Main,
+            |x| x.abs().narrow(),
+            |max| max.div(448.0_f32).pad().max(1.0_f32 / (448.0 * 512.0)),
+        )
+        .forward(device, (input, sink))
+    }
+
+    /// Each row's scale of `input`, stored into `sink`.
+    pub(crate) fn scales<
         'l,
-        { Tu::Main },
-        f32,
-        X,
-        C,
-        Slices,
-        m![{ Outer }, { Inner } / 2],
-        m![{ Inner } % 2],
-    > {
-        main.begin(input)
-            .fetch::<Fetched, m![Reduce % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Fetched, m![Reduce % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
-            .vector_narrow_split::<Narrow, m![Reduce % 4]>()
-            .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_fp_div(448.0_f32)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
-            .vector_inter_slice_reduce::<Slices, Rows>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .transpose::<m![{ Outer }, { Inner } / 2], m![{Inner} % 2 # 8]>()
-            .commit_trim::<m![{ Inner } % 2]>()
-    }
-
-    /// Each row's scale of `input`, as the stream a caller commits.
-    pub(crate) fn scales<'l, D: MaterializableScalar + FetchCast<f32>, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+        D: MaterializableScalar + FetchCast<f32>,
+        X: M,
+        C: M,
+        S: M,
+        E: M,
+        Out,
+    >(
+        device: &mut Device,
         input: DmTensorView<'l, D, X, C, S, E>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, Slices, Outer, Inner> {
-        row_scale::<Reduce, Rows, _, _, _, _, _, _>(Self::stream(main, input))
-            .vector_inter_slice_reduce::<Slices, Rows>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .cast::<bf16, m![1 # 16]>()
-            .transpose::<Outer, m![{ Inner } # 16]>()
-            .commit_trim::<Inner>()
+        sink: Out,
+    ) -> Out::Output
+    where
+        Out: Sink<{ Tu::Main }, bf16, X, C, Slices, m![1]>,
+    {
+        Fold::<
+            { Monoid::Max },
+            DmTensor<bf16, X, C, Slices, m![1]>,
+            Along<
+                Reduce,
+                Packets<Fetched, m![Reduce % 8]>,
+                Rows,
+                Turned<(), Outer, Inner>,
+                Everywhere,
+            >,
+        >::on(
+            Main,
+            |x| x.narrow().magnitude(),
+            |max| max.div(<f8e4m3 as Finite>::LARGEST).pad().max(SMALLEST),
+        )
+        .forward(device, (input, sink))
     }
 
-    /// The rows of `input` over their `scale` in E4M3, as the stream a caller commits.
-    pub(crate) fn rows<'l, D, X: M, C: M, S: M, E: M, Scale: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+    /// The rows of `input` over their `scale` in E4M3, stored into `sink`.
+    pub(crate) fn rows<'l, D, X: M, C: M, S: M, E: M, Scale: M, Out>(
+        device: &mut Device,
         input: DmTensorView<'l, D, X, C, S, E>,
         scale: &VrfTensor<f32, X, C, S, Scale>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, f8e4m3, X, C, S, Time, m![Reduce % 8]>
+        sink: Out,
+    ) -> Out::Output
     where
         D: MaterializableScalar + FetchCast<f32>,
+        Out: Sink<{ Tu::Main }, f8e4m3, X, C, S, m![1]>,
     {
-        quantize::<Time, m![Reduce % 8], _, _, _, _, _, _, _>(Self::stream(main, input), scale)
-    }
-
-    fn stream<'l, D: MaterializableScalar + FetchCast<f32>, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
-        input: DmTensorView<'l, D, X, C, S, E>,
-    ) -> VectorNarrowTensor<
-        'l,
-        { Tu::Main },
-        f32,
-        X,
-        C,
-        S,
-        Narrow,
-        m![Reduce % 4],
-        Fresh,
-        { IntraFirst },
-    > {
-        main.begin(input)
-            .fetch::<Fetched, m![Reduce % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Fetched, m![Reduce % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Narrow, m![Reduce % 4]>()
+        Map::<
+            DmTensor<f8e4m3, X, C, S, m![1]>,
+            Packets<Time, m![Reduce % 8], m![Reduce % 8], Fetched, m![Reduce % 8]>,
+        >::on(Main, |x| x.narrow().div(scale).widen())
+        .forward(device, (input, sink))
     }
 }
 
 impl Add {
-    /// Sum two DM views in FP32 without rounding or allocating. `Fetched` includes the
-    /// two-term `Inputs` axis; `Time` omits it. The caller commits or rounds the stream,
-    /// retaining its layout and any live-row prefix.
-    pub(crate) fn stream<
-        'l,
-        D: MaterializableScalar + FetchCast<f32>,
-        Fetched: M,
-        Time: M,
-        Packet: M,
-        Inputs: AxisName,
-        Chip: M,
-        Cluster: M,
-        Slice: M,
-        Element: M,
-    >(
-        device: &'l mut Device,
-        (left, right): (
-            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
-            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
-        ),
-    ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Slice, Time, Packet> {
-        device
-            .main
-            .begin_interleaved::<Inputs, _, _, _, _, _>(left, right)
-            .fetch::<Fetched, Packet>()
-            .fetch_cast::<f32>()
-            .collect::<Fetched, Packet>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Inputs, Time>()
-            .vector_clip_zip(ClipBinaryOpF32::Add)
-            .vector_final()
-    }
-
     /// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
-    /// `Time` packets of `Run` runs of `Packet` values: the stream a caller commits.
+    /// `Time` packets of `Run` runs of `Packet` values, stored into `sink`.
     pub(crate) fn of<
         'l,
         Time: M,
@@ -154,328 +129,24 @@ impl Add {
         Cluster: M,
         Slice: M,
         Element: M,
+        Out,
     >(
-        device: &'l mut Device,
+        device: &mut Device,
         (left, right): (
             &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
             &'l DmTensor<bf16, Chip, Cluster, Slice, Element>,
         ),
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, Chip, Cluster, Slice, m![{ Time }, { Run }], Packet>
+        sink: Out,
+    ) -> Out::Output
+    where
+        Out: Sink<{ Tu::Main }, bf16, Chip, Cluster, Slice, Element>,
     {
-        Self::stream::<
-            bf16,
-            m![{ Time }, Inputs, { Run }],
-            m![{ Time }, { Run }],
-            Packet,
-            Inputs,
-            _,
-            _,
-            _,
-            _,
-        >(device, (left.view(), right.view()))
-        .cast::<bf16, m![{ Packet } # 16]>()
-        .commit_trim::<Packet>()
-    }
-}
-
-/// The two passes of a norm: each row's mean square, then the row over its root times the gain.
-pub(crate) mod norm {
-    use core::marker::PhantomData;
-
-    use furiosa_opt_std::prelude::stage::{VeOrder::IntraFirst, Way::Way4};
-    use furiosa_opt_std::prelude::*;
-
-    /// How a norm's passes move rows: `FetchTime` packets of `FetchPacket` from DM, FP32 `Time` packets
-    /// of `Packet`, four-lane `Narrow` packets of `Half` for arithmetic, `Stored` values back to DM.
-    pub(crate) struct Lanes<
-        Time,
-        Packet,
-        Narrow,
-        Half,
-        FetchTime = Time,
-        FetchPacket = Packet,
-        Stored = Packet,
-    >(PhantomData<(Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored)>);
-
-    /// `mean(x²) + EPSILON` of each of the `Rows` rows over `Reduce`, the rows moved in `Lanes`;
-    /// `EPSILON` holds epsilon's FP32 bits, split over the `Parts` slices a caller's reduction adds.
-    pub(crate) struct Squares<Lanes, Reduce, Rows, Parts, const EPSILON: usize>(
-        PhantomData<(Lanes, Reduce, Rows, Parts)>,
-    );
-
-    impl<
-        Time: M,
-        Packet: M,
-        Narrow: M,
-        Half: M,
-        FetchTime: M,
-        FetchPacket: M,
-        Stored: M,
-        Reduce: AxisName,
-        Rows: M,
-        Parts: M,
-        const EPSILON: usize,
-    >
-        Squares<
-            Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>,
-            Reduce,
-            Rows,
-            Parts,
-            EPSILON,
-        >
-    {
-        /// The mean squares of `input`'s rows, as the stream a caller reduces over slices and commits.
-        pub(crate) fn of<
-            'l,
-            const T: Tu,
-            D: MaterializableScalar + FetchCast<f32>,
-            X: M,
-            C: M,
-            S: M,
-            E: M,
-        >(
-            tu: &'l mut TuContext<T>,
-            input: DmTensorView<'l, D, X, C, S, E>,
-        ) -> VectorClipTensor<'l, T, f32, X, C, S, Rows, m![1 # 8], Spent, { IntraFirst }> {
-            let rows = tu
-                .begin(input)
-                .fetch::<FetchTime, FetchPacket>()
-                .fetch_cast::<f32>()
-                .collect::<Time, Packet>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero);
-            if const { Narrow::SIZE == Time::SIZE } {
-                rows.vector_narrow_trim::<Half>()
-                    .vector_mean_square::<Reduce, Rows, Parts, EPSILON>()
-            } else {
-                rows.vector_narrow_split::<Narrow, Half>()
-                    .vector_mean_square::<Reduce, Rows, Parts, EPSILON>()
-            }
-        }
-    }
-
-    /// The statistic an RMS norm takes the square root of, from a stream narrowed to four lanes.
-    trait MeanSquare<'l, const T: Tu, Chip: M, Cluster: M, Slice: M> {
-        /// `mean(x²) + epsilon` over `Reduce` into `Rows`, dividing by `Reduce::SIZE`; `EPSILON` holds
-        /// epsilon's FP32 bits, shared over `Slices` whose sums a later inter-slice reduction adds.
-        fn vector_mean_square<Reduce: AxisName, Rows: M, Slices: M, const EPSILON: usize>(
-            self,
-        ) -> VectorTensor<
-            'l,
-            T,
-            stage::Clip,
-            f32,
-            Chip,
-            Cluster,
-            Slice,
-            Rows,
-            m![1 # 8],
-            Spent,
-            { stage::VeOrder::IntraFirst },
-        >;
-    }
-
-    impl<'l, const T: Tu, Chip: M, Cluster: M, Slice: M, Time: M, Packet: M>
-        MeanSquare<'l, T, Chip, Cluster, Slice>
-        for VectorTensor<
-            'l,
-            T,
-            stage::Narrow,
-            f32,
-            Chip,
-            Cluster,
-            Slice,
-            Time,
-            Packet,
-            Fresh,
-            { stage::VeOrder::IntraFirst },
-            stage::Standalone,
-            { stage::Way::Way4 },
-        >
-    {
-        fn vector_mean_square<Reduce: AxisName, Rows: M, Slices: M, const EPSILON: usize>(
-            self,
-        ) -> VectorTensor<
-            'l,
-            T,
-            stage::Clip,
-            f32,
-            Chip,
-            Cluster,
-            Slice,
-            Rows,
-            m![1 # 8],
-            Spent,
-            { stage::VeOrder::IntraFirst },
-        > {
-            self.vector_stash()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-                .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_fp_div(const { Reduce::SIZE as f32 })
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_clip(
-                    ClipBinaryOpF32::Add,
-                    const { f32::from_bits(EPSILON as u32) / Slices::SIZE as f32 },
-                )
-        }
-    }
-
-    /// Rows moved in `Lanes`, times their inverse root mean square and the gain, rounded once to BF16.
-    pub(crate) struct Scale<Lanes>(PhantomData<Lanes>);
-
-    impl<Time: M, Packet: M, Narrow: M, Half: M, FetchTime: M, FetchPacket: M, Stored: M>
-        Scale<Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>>
-    {
-        /// Each row of `input` times its `inverse` and the `gain`, as the stream its caller commits.
-        pub(crate) fn of<'l, const T: Tu, D, X: M, C: M, S: M, E: M, R: M, G>(
-            tu: &'l mut TuContext<T>,
-            input: DmTensorView<'l, D, X, C, S, E>,
-            inverse: &VrfTensor<f32, X, C, S, R>,
-            gain: G,
-        ) -> CommitTrimTensor<'l, T, bf16, X, C, S, Time, Stored>
-        where
-            D: MaterializableScalar + FetchCast<f32>,
-            G: IntoBranchedOperand<f32, VeTensorShape<X, C, S, Time, Half>>
-                + IntoBranchedOperand<f32, VeTensorShape<X, C, S, Narrow, Half>>
-                + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>,
-        {
-            let rows = tu
-                .begin(input)
-                .fetch::<FetchTime, FetchPacket>()
-                .fetch_cast::<f32>()
-                .collect::<Time, Packet>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero);
-            let scaled = if const { Narrow::SIZE == Time::SIZE } {
-                rows.vector_narrow_trim::<Half>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-                    .vector_widen_pad::<Packet>()
-            } else {
-                rows.vector_narrow_split::<Narrow, Half>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inverse)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), gain)
-                    .vector_widen_concat::<Time, Packet>()
-            };
-            scaled
-                .vector_final()
-                .cast::<bf16, m![{ Stored } # 16]>()
-                .commit_trim::<Stored>()
-        }
-    }
-}
-
-/// `op` of the two operands `stream` interleaves along `A`, in FP32. `Time` is the stream's time
-/// without `A`, `Narrow` and `Half` its four-element split; the result is in `Time` again.
-pub(crate) fn zip<
-    'l,
-    A: AxisName,
-    Time: M,
-    Narrow: M,
-    Half: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Packet: M,
->(
-    stream: VectorInitTensor<'l, T, f32, Chip, Cluster, Slice, Source, Packet>,
-    op: FpBinaryOp,
-) -> VectorTensor<
-    'l,
-    T,
-    stage::Widen,
-    f32,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    Fresh,
-    { IntraFirst },
-    stage::Zipped,
-> {
-    stream
-        .vector_intra_slice_unzip::<A, Time>()
-        .vector_narrow_split::<Narrow, Half>()
-        .vector_fp_zip(op)
-        .vector_widen_concat::<Time, Packet>()
-}
-
-/// Each row's E4M3 scale over `Reduce` into `Rows`, in FP32: its largest magnitude over E4M3's
-/// largest value, at least [`SMALLEST`].
-pub(crate) fn row_scale<
-    'l,
-    Reduce: AxisName,
-    Rows: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Time: M,
-    Packet: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Time,
-        Packet,
-        Fresh,
-        { IntraFirst },
-    >,
-) -> VectorClipTensor<'l, T, f32, Chip, Cluster, Slice, Rows, m![1 # 8], Fresh, { IntraFirst }> {
-    stream
-        .vector_fp_binary_with_mode(
-            FpBinaryOp::MulF(FpMulAlu::Mul0),
-            BinaryArgMode::Mode00,
-            0.0f32,
+        ZipWith::<DmTensor<bf16, Chip, Cluster, Slice, Element>, Interleave<Time, Run>>::eights(
+            Main,
+            |pair, ()| pair.zip_add(),
         )
-        .vector_fp_unary(FpUnaryOp::Sqrt)
-        .vector_intra_slice_reduce::<Reduce, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_fp_div(<f8e4m3 as Finite>::LARGEST)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Max, SMALLEST)
-}
-
-/// The values of `stream` divided by their rows' `scale`, cast to E4M3 in `Time` packets of
-/// `Packet`.
-pub(crate) fn quantize<
-    'l,
-    Time: M,
-    Packet: M,
-    Scale: M,
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Narrow: M,
-    Half: M,
->(
-    stream: VectorNarrowTensor<
-        'l,
-        T,
-        f32,
-        Chip,
-        Cluster,
-        Slice,
-        Narrow,
-        Half,
-        Fresh,
-        { IntraFirst },
-    >,
-    scale: &VrfTensor<f32, Chip, Cluster, Slice, Scale>,
-) -> CommitTrimTensor<'l, T, f8e4m3, Chip, Cluster, Slice, Time, Packet> {
-    stream
-        .vector_fp_div(scale)
-        .vector_widen_concat::<Time, Packet>()
-        .vector_final()
-        .cast::<f8e4m3, m![{ Packet } # 32]>()
-        .commit_trim::<Packet>()
+        .forward(device, (left.view(), right.view(), (), sink))
+    }
 }
 
 /// Agree token scales when the two clusters own disjoint input features of the same rows.
@@ -490,24 +161,23 @@ pub(crate) fn cluster_max<X: M, C: M, S: M, R: M>(
         assert!(C::SIZE == 2 && R::SIZE.is_multiple_of(8));
     }
     let remote: DmTensor<f32, X, C, S, R> = local.view().cluster_swap().to_dm(&mut device.tdma);
-    let other: VrfTensor<f32, X, C, S, R> = device
-        .sub
-        .begin(remote.view())
-        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
-        .collect::<m![{ R } / 8], m![{ R } % 8]>()
-        .to_vrf();
+    let other: VrfTensor<f32, X, C, S, R> = Contramap::<
+        VrfTensor<_, _, _, _, _>,
+        Ordered<Packets<m![{ R } / 8], m![{ R } % 8]>, Sub>,
+    >::new()
+    .forward(device, remote.view());
     let mut output = DmTensor::new();
-    device
-        .main
-        .begin(local.view())
-        .fetch::<m![{ R } / 8], m![{ R } % 8]>()
-        .collect::<m![{ R } / 8], m![{ R } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpF32::Max, &other)
-        .vector_final()
-        .commit_trim::<m![{ R } % 8]>()
-        .commit_prefix::<m![{ R } / 8], _, _>(output.view_mut(), rows.div_ceil(8));
+    Map::<DmTensor<f32, X, C, S, R>, Packets<m![{ R } / 8], m![{ R } % 8]>>::on(Main, |x| {
+        x.max(&other)
+    })
+    .forward(
+        device,
+        (
+            local.view(),
+            output.view_mut(),
+            Prefix::<m![{ R } / 8]>::new(rows.div_ceil(8)),
+        ),
+    );
     output
 }
 
@@ -539,22 +209,21 @@ mod tests {
         let input: DmTensor<bf16, m![1], m![2], m![4, Hidden / 64], m![Rows, Hidden % 64]> =
             input.to_dm(&mut device.tdma);
         let mut scales: DmTensor<f32, m![1], m![2], m![4, 1 # 64], m![Rows]> = DmTensor::new();
-        Q::scales_f32(&mut device.main, input.view()).commit_view(scales.view_mut());
+        Q::scales_f32(device, input.view(), scales.view_mut());
         // SAFETY: the maximum reduction broadcasts each row's scale to all 64 feature slices.
         let copies = unsafe {
             scales
                 .view()
                 .reshape::<m![1], m![2], m![4, Hidden / 64], m![Rows]>()
         };
-        let factors: VrfTensor<f32, m![1], m![2], m![4, Hidden / 64], m![Rows]> = device
-            .sub
-            .begin(copies.clone())
-            .fetch::<m![Rows / 8], m![Rows % 8]>()
-            .collect::<m![Rows / 8], m![Rows % 8]>()
-            .to_vrf();
+        let factors: VrfTensor<f32, m![1], m![2], m![4, Hidden / 64], m![Rows]> = Contramap::<
+            VrfTensor<_, _, _, _, _>,
+            Ordered<Packets<m![Rows / 8], m![Rows % 8]>, Sub>,
+        >::new()
+        .forward(device, copies.clone());
         let mut codes: DmTensor<f8e4m3, m![1], m![2], m![4, Hidden / 64], m![Rows, Hidden % 64]> =
             DmTensor::new();
-        Q::rows(&mut device.main, input.view(), &factors).commit_view(codes.view_mut());
+        Q::rows(device, input.view(), &factors, codes.view_mut());
         let mut stored = HbmTensor::new();
         copies.to_hbm_view(&mut device.tdma, stored.view_mut());
         (codes.to_hbm(&mut device.tdma), stored)

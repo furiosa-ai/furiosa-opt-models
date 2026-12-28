@@ -297,11 +297,14 @@ fn input_scales<H: AxisName, R: AxisName>(
     // gate/up row permutation. A runtime prefix cannot commit directly into Labels<R>.
     let mut scales: DmTensor<f32, Chip, m![R / (R / 2)], m![1 # 256], m![R % (R / 2)]> =
         DmTensor::new();
-    InputQuantizer::<H, R>::scales_f32(&mut device.main, input.view())
-        .commit_prefix::<m![R % (R / 2) / 4], _, _>(
+    InputQuantizer::<H, R>::scales_f32(
+        device,
+        input.view(),
+        (
             scales.view_mut(),
-            rows.min(R::SIZE / 2).div_ceil(4),
-        );
+            Prefix::<m![R % (R / 2) / 4]>::new(rows.min(R::SIZE / 2).div_ceil(4)),
+        ),
+    );
     let mut stored = HbmTensor::<f32, Chip, m![R]>::new();
     // SAFETY: the same canonical-row to gate/up-wave permutation as InputScales, preserving
     // FP32 instead of rounding the agreed quantizer's divisor to BF16.
@@ -322,8 +325,14 @@ fn product_scales<I: AxisName, R: AxisName>(
 ) -> TokenScales<I, R> {
     let local_rows = rows.div_ceil(64) * 8;
     let mut local: DmTensor<f32, Chip, Cluster<I>, Slice<I, R>, m![R % (R / 8)]> = DmTensor::new();
-    ProductQuantizer::<I, R>::scales_f32(&mut device.main, product.view())
-        .commit_prefix::<m![R % (R / 8) / 4], _, _>(local.view_mut(), local_rows / 4);
+    ProductQuantizer::<I, R>::scales_f32(
+        device,
+        product.view(),
+        (
+            local.view_mut(),
+            Prefix::<m![R % (R / 8) / 4]>::new(local_rows / 4),
+        ),
+    );
     // VRU combines the innermost slice axis. Permute only these local maxima, rather than the
     // 224-feature products, so the 32 intermediate owners become the inner slice axis.
     let ordered: DmTensor<f32, Chip, Cluster<I>, m![R / (R / 8), {Blocks<I>}], m![R % (R / 8)]> =
@@ -459,8 +468,12 @@ fn stage_panel<
             .tile::<m![ScratchQuarter], Q, Region<R, Q>>(AT)
             .reshape::<Chip, Cluster<I>, Slice<I, R>, Codes<R, B>>()
     };
-    Quantizer::<I, R, B>::rows(&mut device.main, band, scales)
-        .commit_prefix::<m![R % (R / 8)], _, _>(dest, rows.div_ceil(64) * 8);
+    Quantizer::<I, R, B>::rows(
+        device,
+        band,
+        scales,
+        (dest, Prefix::<m![R % (R / 8)]>::new(rows.div_ceil(64) * 8)),
+    );
     let band = unsafe {
         scratch.view().tile::<m![ScratchQuarter], Q, m![ScratchQuarter = {Q} # 4, R % (R / 8), {Symbol<Inputs<32>>} % 32]>(AT)
         .reshape::<Chip, Cluster<Inputs<B>>, m![{Blocks<Inputs<B>>}, R % 64 / 8],

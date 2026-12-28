@@ -1,13 +1,12 @@
 use super::{geometry, gqa};
 use crate::Module;
-use crate::ops::functional::linear::vector;
 use crate::ops::functional::linear::{self, Groups, Linear};
 use crate::ops::functional::normalization::{self, Spread};
 use crate::ops::primitives::Monoid;
 use crate::ops::primitives::Packets;
 use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Through, Turned};
-use crate::ops::primitives::method::Sub;
-use crate::ops::primitives::{Contramap, Fold, Routed};
+use crate::ops::primitives::method::{Main, Sub};
+use crate::ops::primitives::{Contramap, Fold, Interleave, Routed, ZipWith};
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -21,8 +20,6 @@ use std::borrow::Borrow;
 
 type Hidden = geometry::Hidden<4096>;
 type QWidth = geometry::QueryWidth<4096>;
-
-axes![Term = 2];
 
 /// Rows one contraction pass holds: the switched input pads its row groups to two.
 type Tile<Rows> = axis::Tile<Rows, 16>;
@@ -262,35 +259,11 @@ where
                     }
                 }
                 let exchanged = partial.view().cluster_swap().to_dm(&mut device.tdma);
-                let stream = device
-                    .main
-                    .begin_interleaved::<Term, _, _, _, _, _>(partial.view(), exchanged.view())
-                    .fetch::<
-                        m![{ linear::Groups<Rows> }, Term, { Layout<Rows>::Lanes }, Width % 16 / 8],
-                        m![Width % 8],
-                    >()
-                    .fetch_cast::<f32>()
-                    .collect::<
-                        m![{ linear::Groups<Rows> }, Term, { Layout<Rows>::Lanes }, Width % 16 / 8],
-                        m![Width % 8],
-                    >()
-                    .vector_init();
-                let result: Output<Rows> = vector::zip::<
-                    Term,
-                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 8],
-                    m![{ linear::Groups<Rows> }, { Layout<Rows>::Lanes }, Width % 16 / 4],
-                    m![Width % 4],
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(stream, FpBinaryOp::AddF)
-                .vector_final()
-                .cast::<bf16, m![Width % 8 # 16]>()
-                .commit_trim::<m![Width % 8]>()
-                .commit();
+                let result: Output<Rows> = ZipWith::<
+                    Output<Rows>,
+                    Interleave<linear::Groups<Rows>, m![{ Layout<Rows>::Lanes }, Width % 16 / 8]>,
+                >::on(Main, |pair, ()| pair.zip_add())
+                .forward(device, (partial.view(), exchanged.view(), ()));
                 // SAFETY: both clusters now contain the complete sum in the same row-major cells.
                 unsafe { result.reshape() }
             };

@@ -9,7 +9,9 @@ use crate::ops::functional::attention::full::heads::tiles;
 use crate::ops::functional::attention::{RowGroups, TileGroups};
 use crate::ops::functional::linear::Groups;
 use crate::ops::primitives::method::{Direct, Main, Sub, Target, TensorUnit};
-use crate::ops::primitives::{Contramap, Interleave, Map, Ordered, Packets, Unzip, ZipWith};
+use crate::ops::primitives::{
+    Contramap, Interleave, Map, Ordered, Packets, Routed, Unzip, ZipWith,
+};
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;
 use crate::tensor::map::{ConstMap, ConstMapping};
@@ -2267,8 +2269,9 @@ pub mod group {
     use crate::module::Either;
     use crate::ops::functional::linear::query::group::Group;
     use crate::ops::functional::linear::query::{Cluster, SpreadCopies, Tile, fp8};
-    use crate::ops::primitives::method::Sub;
-    use crate::ops::primitives::{Contramap, Ordered, Packets};
+    use crate::ops::primitives::fold::dot::products::{Plain, Products, Stay, Turned};
+    use crate::ops::primitives::method::{Main, Sub};
+    use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets};
     use crate::tensor::live::Live;
     use crate::tensor::memory::{Hbm, Memory};
     use crate::tensor::parallel::Chip;
@@ -2474,17 +2477,24 @@ pub mod group {
                     .view()
                     .reshape::<Chip, C, P, m![{ Local }, Tile % 8, InputHalf, Half]>()
             };
-            context.main.begin(normalized)
-                .fetch::<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>()
-                .collect::<m![{ Local }, Tile % 8, Half / 32, InputHalf, Half % 32 / 16],
-                    m![Half % 16]>()
-                .contract_outer::<m![{ Local }, Tile % 8, Half / 32, InputHalf],
-                    m![Half % 32], _, _, _>(&self.frequency)
-                .contract_packet::<m![Half % 32]>()
-                .contract_time::<m![{ Local }, Tile % 8, Half / 32]>()
-                .contract_lane::<m![{ Local }, Tile % 8, Half / 32, OutputHalf, Half % 32 / 8],
-                    m![Half % 8]>(LaneMode::Sequential)
-                .commit_trim::<m![Half % 8]>().commit_cast::<bf16>().commit()
+            Fold::<
+                { Monoid::Sum },
+                Rotated<C, P, Local, Half>,
+                Products<
+                    Packets<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>,
+                    Packets<
+                        m![{ Local }, Tile % 8, Half / 32, InputHalf, Half % 32 / 16],
+                        m![Half % 16],
+                    >,
+                    Packets<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>,
+                    Packets<m![{ Local }, Tile % 8, Half / 32], m![Half % 32]>,
+                    Packets<
+                        m![{ Local }, Tile % 8, Half / 32, OutputHalf, Half % 32 / 8],
+                        m![Half % 8],
+                    >,
+                >,
+            >::products(Stay, LaneMode::Sequential, Plain)
+            .forward(context, (normalized, &self.frequency, ()))
         }
     }
 
@@ -2684,14 +2694,24 @@ pub mod group {
                     Halves,
                     Copies,
                     m![Tile % 2, OutputHalf, InputHalf, Half],
-                > = context
-                    .main
-                    .begin(coefficients.view())
-                    .fetch::<m![Tile % 2, Half], m![OutputHalf, InputHalf]>()
-                    .collect::<m![Tile % 2, Half], m![(OutputHalf, InputHalf) # 16]>()
-                    .transpose::<m![Tile % 2, Half / 4, OutputHalf, InputHalf], m![Half % 4 # 16]>()
-                    .commit_trim::<m![Half % 4]>()
-                    .commit();
+                > = Contramap::<
+                    DmTensor<_, _, _, _, _>,
+                    Ordered<
+                        Turned<
+                            Packets<
+                                m![Tile % 2, Half],
+                                m![(OutputHalf, InputHalf) # 16],
+                                m![(OutputHalf, InputHalf) # 16],
+                                m![Tile % 2, Half],
+                                m![OutputHalf, InputHalf],
+                            >,
+                            m![Tile % 2, Half / 4, OutputHalf, InputHalf],
+                            m![Half % 4],
+                        >,
+                        Main,
+                    >,
+                >::new()
+                .forward(context, coefficients.view());
                 coefficients.view().to_hbm_view(
                     &mut context.tdma,
                     rotation
@@ -3279,46 +3299,34 @@ impl<
                     { Symbol<Row<Head>> } % ({ Part })
                 ]>(tile)
                 .unpad::<m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })]>();
-            device
-                .main
-                .begin(in_tile)
-                .fetch::<
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
-                    m![{ Symbol<Row<Head>> } % 8],
-                >()
-                .fetch_cast::<f32>()
-                .switch::<
+            ZipWith::<
+                DmTensor<
+                    bf16,
+                    Chips,
+                    C,
                     S::OutHalf,
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8, Half],
-                >(S::SWITCH_CONFIG)
-                .collect::<
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8, Half],
-                    m![{ Symbol<Row<Head>> } % 8],
-                >()
-                .vector_init()
-                .vector_intra_slice_unzip::<
-                    Half,
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
-                >()
-                .vector_narrow_split::<
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 4],
-                    m![{ Symbol<Row<Head>> } % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_widen_concat::<
-                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
-                    m![{ Symbol<Row<Head>> } % 8],
-                >()
-                .vector_final()
-                .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
-                .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
-                .commit_view(output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
-                    { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
-                    { Chunk<RowTile, Part> },
-                    { Symbol<Row<Head>> } % ({ Part })
-                ]>(tile));
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+                >,
+                Routed<
+                    Unzip<Half, Chunk<RowTile, Part>, m![{ Symbol<Row<Head>> } % ({ Part }) / 8]>,
+                    Main,
+                >,
+            >::eights(Main, |pair, (low, high)| {
+                pair.narrow().mul(low, ()).mul1((), high).zip_add().widen()
+            })
+            .forward(
+                device,
+                (
+                    in_tile,
+                    S::SWITCH_CONFIG,
+                    (&low, &high),
+                    output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
+                        { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
+                        { Chunk<RowTile, Part> },
+                        { Symbol<Row<Head>> } % ({ Part })
+                    ]>(tile),
+                ),
+            );
         }
         // SAFETY: inverse of the Head / Part relabel and row flattening above.
         unsafe { output.reshape() }

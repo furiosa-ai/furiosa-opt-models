@@ -198,7 +198,7 @@ pub(super) fn forward<
                (left, right): (&Both<Intermediate, Rows>, &Both<Intermediate, Rows>)|
      -> Both<Intermediate, Rows> {
         let mut sums: Both<Intermediate, Rows> = DmTensor::new();
-        let addition = Add::of::<
+        Add::of::<
             m![Rows % (Rows / 8), Term],
             m![{ Out<Intermediate> } / 8],
             m![{ Out<Intermediate> } % 8],
@@ -207,8 +207,8 @@ pub(super) fn forward<
             _,
             _,
             _,
-        >(&mut *context, (left, right));
-        addition.commit_view(sums.view_mut());
+            _,
+        >(&mut *context, (left, right), sums.view_mut());
         sums
     };
     let mut b0: Both<Intermediate, Rows> = DmTensor::new();

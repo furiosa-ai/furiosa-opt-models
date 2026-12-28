@@ -160,9 +160,12 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
             input.view().tile::<m![Capacity % (Capacity / 4) / 32], 1,
             m![Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32, QWidth % 128]>(0)
         };
-        Tile::<Hidden, QWidth, Capacity>::scales(&mut context.main, window())
-            .commit_view(scales.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
-                    m![Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32]>(0));
+        Tile::<Hidden, QWidth, Capacity>::scales(
+            context,
+            window(),
+            scales.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
+                    m![Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32]>(0),
+        );
         // SAFETY: the reduction broadcasts each row's scale to every chunk's slice of its quarter.
         let broadcast = unsafe {
             scales
@@ -178,10 +181,14 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
             m![Capacity % 32]> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast.tile::<m![Capacity % (Capacity / 4) / 32], 1,
                 m![Capacity % (Capacity / 4) / 32 = 1 # 4, Capacity % 32]>(0));
-        Tile::<Hidden, QWidth, Capacity>::rows(&mut context.main, window(), &scale)
-            .commit_view(quantized.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
+        Tile::<Hidden, QWidth, Capacity>::rows(
+            context,
+            window(),
+            &scale,
+            quantized.view_mut().tile::<m![Capacity % (Capacity / 4) / 32], 1,
                     m![Capacity % (Capacity / 4) / 32 = 1 #{!} 4, Capacity % 32,
-                        QWidth % 128]>(0));
+                        QWidth % 128]>(0),
+        );
     }
 }
 
@@ -198,8 +205,14 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
         context: &mut Device,
         ((input, (quantized, scales)), waves): (Operands<'a, Hidden, QWidth, Capacity>, usize),
     ) {
-        Quarter::<Hidden, QWidth, Capacity>::scales(&mut context.main, input.view())
-            .commit_prefix::<m![Capacity % (Capacity / 4) / 4], _, _>(scales.view_mut(), 2 * waves);
+        Quarter::<Hidden, QWidth, Capacity>::scales(
+            context,
+            input.view(),
+            (
+                scales.view_mut(),
+                crate::ops::primitives::Prefix::<m![Capacity % (Capacity / 4) / 4]>::new(2 * waves),
+            ),
+        );
         // SAFETY: the reduction broadcasts each row's scale to every chunk's slice of its quarter.
         let broadcast = unsafe {
             scales
@@ -218,7 +231,14 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
             RowWise<Hidden, QWidth, Capacity>,
             m![Capacity % (Capacity / 4)],
         > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
-        Quarter::<Hidden, QWidth, Capacity>::rows(&mut context.main, input.view(), &scale)
-            .commit_prefix::<m![Capacity % (Capacity / 4)], _, _>(quantized.view_mut(), 8 * waves);
+        Quarter::<Hidden, QWidth, Capacity>::rows(
+            context,
+            input.view(),
+            &scale,
+            (
+                quantized.view_mut(),
+                crate::ops::primitives::Prefix::<m![Capacity % (Capacity / 4)]>::new(8 * waves),
+            ),
+        );
     }
 }

@@ -34,11 +34,17 @@ impl<'a, Hidden: AxisName, G: Group> Module<(&'a InDm<Hidden, G>, usize)> for Qu
         (input, groups): (&'a InDm<Hidden, G>, usize),
     ) -> Self::Output {
         let mut scales = Scales::<G>::new();
-        let maxima = Rows::<Hidden, G>::scales(&mut context.main, input.view());
         if const { G::SIZE == 1 } {
-            maxima.commit_prefix::<m![Tile / 8], _, _>(scales.view_mut(), groups)
+            Rows::<Hidden, G>::scales(
+                context,
+                input.view(),
+                (
+                    scales.view_mut(),
+                    crate::ops::primitives::Prefix::<m![Tile / 8]>::new(groups),
+                ),
+            )
         } else {
-            maxima.commit_view(scales.view_mut())
+            Rows::<Hidden, G>::scales(context, input.view(), scales.view_mut())
         }
         // SAFETY: the reduction broadcasts each row's scale to every slice of its cluster.
         let broadcast = unsafe {
@@ -49,11 +55,18 @@ impl<'a, Hidden: AxisName, G: Group> Module<(&'a InDm<Hidden, G>, usize)> for Qu
         let scale: VrfTensor<f32, Chip, m![2], m![4, Hidden / 64], m![G, Tile]> =
             Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         let mut quantized = Input::<Hidden, G>::new();
-        let coded = Rows::<Hidden, G>::rows(&mut context.main, input.view(), &scale);
         if const { G::SIZE == 1 } {
-            coded.commit_prefix::<m![Tile / 8], _, _>(quantized.view_mut(), groups)
+            Rows::<Hidden, G>::rows(
+                context,
+                input.view(),
+                &scale,
+                (
+                    quantized.view_mut(),
+                    crate::ops::primitives::Prefix::<m![Tile / 8]>::new(groups),
+                ),
+            )
         } else {
-            coded.commit_view(quantized.view_mut())
+            Rows::<Hidden, G>::rows(context, input.view(), &scale, quantized.view_mut())
         }
         (quantized, scales)
     }

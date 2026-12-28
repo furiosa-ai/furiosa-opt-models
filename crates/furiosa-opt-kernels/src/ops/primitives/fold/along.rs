@@ -13,10 +13,11 @@ use super::{Fold, Monoid, Reduced};
 use crate::Module;
 use crate::ops::primitives::Lanes;
 use crate::ops::primitives::float::{Float, Stored};
+use crate::ops::primitives::fold::dot::products::Turned;
 use crate::ops::primitives::method::{Main, TensorUnit};
 use crate::ops::primitives::pass::{
-    Alone, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Packets, Sink, Tags, read,
-    tagging,
+    Alone, Beside, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Packets, Sink,
+    Tags, read, tagging,
 };
 
 /// Axis `Axis` folded to one value for each of `Rows`, the lanes of a packet too.
@@ -55,6 +56,9 @@ pub struct Everywhere;
 
 /// The rows' values one after another, eight bytes at a time.
 pub struct Dense;
+
+/// A fold across a runtime number of consecutive slices.
+pub struct Span;
 
 /// An axis held a value a slice, read in `Order`: the slices that the destination does not tell
 /// apart combine theirs. With [`Dense`], the rows' values lie one after another.
@@ -246,6 +250,18 @@ impl<D: Stored> Keeps<D, m![1 # 8]> for Dense {
         S: Sink<T, D, Chip, Cluster, Slice, Elem>,
     {
         sink.store(D::pack(stream))
+    }
+}
+
+impl<D: Float, Packet: M, Time: M, Kept: M> Keeps<D, Packet> for Turned<(), Time, Kept> {
+    fn keep<'s, const T: Tu, Chip: M, Cluster: M, Slice: M, Rows: M, Elem: M, S>(
+        stream: VectorFinalTensor<'s, T, f32, Chip, Cluster, Slice, Rows, Packet>,
+        sink: S,
+    ) -> S::Output
+    where
+        S: Sink<T, D, Chip, Cluster, Slice, Elem>,
+    {
+        sink.store(D::turn::<_, _, _, _, _, _, _, Time, Kept>(stream))
     }
 }
 
@@ -799,6 +815,141 @@ where
     }
 }
 
+impl<
+    'a,
+    'b,
+    const BY: Monoid,
+    In,
+    Mid,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Tags,
+    Elem,
+    Axis,
+    O,
+    RowTime,
+    RowLane,
+    Rows,
+    RowPacket,
+    RowKept,
+    Reach,
+    F,
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Stashed,
+>
+    Module<(
+        DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+        &'b VrfTensor<i4, Chip, Cluster, Slice, Tags>,
+    )>
+    for Fold<
+        BY,
+        VrfTensor<Out, Chip, Cluster, To, Elem>,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
+        Main,
+        Around<f32, Mid, F, G>,
+    >
+where
+    In: MaterializableScalar + FetchCast<f32>,
+    Mid: Reduced,
+    Out: VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Tags: M,
+    Elem: M,
+    Axis: AxisName,
+    O: Fetching<In>,
+    RowTime: M,
+    RowLane: M,
+    Rows: M,
+    RowPacket: M,
+    Reach: Reaches<BY, Out, Slice, To, Last>,
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, O::Time, O::Packet>,
+    ) -> Mapped<
+        'l,
+        { Tu::Main },
+        First,
+        Chip,
+        Cluster,
+        Slice,
+        FourTime,
+        Four,
+        Mid,
+        Stashed,
+    >,
+    G: for<'l> Fn(
+        Mapped<
+            'l,
+            { Tu::Main },
+            IntraSliceReduce,
+            Chip,
+            Cluster,
+            Slice,
+            RowTime,
+            RowLane,
+            Mid,
+            Stashed,
+        >,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Last,
+        Chip,
+        Cluster,
+        Slice,
+        Rows,
+        RowPacket,
+        Out,
+        Stashed,
+    >,
+    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    Last: stage::Stage,
+    FourTime: M,
+    Four: M,
+    Stashed: StashState,
+{
+    type Output = VrfTensor<Out, Chip, Cluster, To, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, tags): (
+            DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+            &'b VrfTensor<i4, Chip, Cluster, Slice, Tags>,
+        ),
+    ) -> Self::Output {
+        let Around { f, g, .. } = &self.1;
+        let input = read::<_, O, _, _, _, _, _, _>(&mut device.main, input);
+        let mapped = f(Lanes(input.vector_tagged(tags)));
+        let folded = g(Mid::within::<
+            BY,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Axis,
+            RowTime,
+            RowLane,
+        >(mapped));
+        Reach::reach(folded).to_vrf(&mut device.sub)
+    }
+}
+
 impl<const BY: Monoid, Dst: Destination, O: Order, Kept> Fold<BY, Dst, Slices<O, Kept>> {
     /// Folds the values as they are.
     pub const fn new<Unit: TensorUnit>(unit: Unit) -> Fold<BY, Dst, Slices<O, Kept>, Unit> {
@@ -980,6 +1131,46 @@ where
         let stream = read::<T, O, _, Out::Lane, _, _, _, _>(Unit::context(device), input);
         let folded = Out::Lane::first_across::<BY, T, _, _, _, To, _, _>(stream);
         sink.store(Out::pack(folded))
+    }
+}
+
+impl<
+    'a,
+    const T: Tu,
+    const BY: Monoid,
+    Args,
+    S,
+    In,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    Source,
+    Elem,
+    O,
+    Unit,
+> Module<Args> for Fold<BY, DmTensor<Out, Chip, Cluster, Slice, Elem>, Slices<O, Span>, Unit>
+where
+    Args: Call<Beside, Inputs = (DmTensorView<'a, In, Chip, Cluster, Slice, Source>, usize), Sink = S>,
+    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
+    In: MaterializableScalar + FetchCast<f32>,
+    Out: Float,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    Source: M,
+    Elem: M,
+    O: Fetching<In>,
+    Unit: TensorUnit<Context = TuContext<T>>,
+{
+    type Output = S::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let ((input, depth), sink) = args.split();
+        let folded = read::<T, O, _, f32, _, _, _, _>(Unit::context(device), input)
+            .vector_inter_slice_reduce_span(const { BY.across() }, depth)
+            .vector_final();
+        sink.store(<Out as Float>::trim::<_, _, _, _, _, _, _, O::Kept>(folded))
     }
 }
 

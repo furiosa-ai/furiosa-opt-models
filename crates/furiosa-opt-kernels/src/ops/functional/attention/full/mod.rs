@@ -769,9 +769,8 @@ impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D
 /// Head rows of a row sequence in HBM.
 pub(crate) mod heads {
     use crate::Module;
-    use crate::ops::functional::normalization::{self, Scale, Squares};
-    use crate::ops::primitives::method::{Direct, Sub};
-    use crate::ops::primitives::{Contramap, Map, Packets};
+    use crate::ops::primitives::method::{Direct, Main, Sub};
+    use crate::ops::primitives::{Along, Contramap, Fold, Map, Monoid, Packets};
     use crate::tensor::live::Live;
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
@@ -858,12 +857,7 @@ pub(crate) mod heads {
     /// A slice's rows of a norm tile.
     type Rows<C, W, Head> = m![{ B<C, W, Head> } % ({ L<C, W, Head> })];
     /// How `Q` rows of heads move through a norm's passes.
-    type Norm<Q, Head> = normalization::Lanes<
-        m![{ Q }, Head / 8],
-        m![Head % 8],
-        m![{ Q }, Head / 8, Head % 8 / 4 % 2],
-        m![Head % 4],
-    >;
+    type Norm<Q, Head> = Packets<m![{ Q }, Head / 8], m![Head % 8]>;
     type Cluster<C, W, Head> = m![{ B<C, W, Head> } / ({ Hb<C, W, Head> })];
     /// Heads by row groups: a row's heads over the slices of its group.
     type Groups<C, W, Head> = m![
@@ -955,17 +949,16 @@ pub(crate) mod heads {
                            part: &Part<Count, Width, Head, Chips>,
                            epsilon: &Scalar<Count, Width, Head, Chips>|
              -> RowOperand<Count, Width, Head, Chips> {
-                let mean: Statistic<Count, Width, Head, Chips> =
-                    Squares::<
-                        Norm<Rows<Count, Width, Head>, Head>,
-                        Head,
-                        Rows<Count, Width, Head>,
-                        m![1],
-                        0,
-                    >::of(&mut device.main, part.view())
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let mean: Statistic<Count, Width, Head, Chips> = Fold::<
+                    { Monoid::Sum },
+                    Statistic<Count, Width, Head, Chips>,
+                    Along<Head, Norm<Rows<Count, Width, Head>, Head>, Rows<Count, Width, Head>>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                )
+                .forward(device, part.view());
                 Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
                     Sub,
                     |x| x.first().add(epsilon).rsqrt().pad(),
@@ -986,13 +979,11 @@ pub(crate) mod heads {
                 &RowOperand<Count, Width, Head, Chips>,
             ),
                          output: &mut Part<Count, Width, Head, Chips>| {
-                Scale::<Norm<Rows<Count, Width, Head>, Head>>::of(
-                    &mut device.main,
-                    part.view(),
-                    inverse,
-                    weight,
+                Map::<Part<Count, Width, Head, Chips>, Norm<Rows<Count, Width, Head>, Head>>::on(
+                    Main,
+                    |x| x.narrow().mul(inverse).mul1(weight).widen(),
                 )
-                .commit_view(output.view_mut());
+                .forward(device, (part.view(), output.view_mut()));
             };
             let (weight, epsilon): (
                 &HbmTensor<f32, Chips, m![Head]>,
@@ -1144,17 +1135,16 @@ pub(crate) mod heads {
                            part: &Part<Count, Width, Head, Chips>,
                            epsilon: &Scalar<Count, Width, Head, Chips>|
              -> RowOperand<Count, Width, Head, Chips> {
-                let mean: Statistic<Count, Width, Head, Chips> =
-                    Squares::<
-                        Norm<Rows<Count, Width, Head>, Head>,
-                        Head,
-                        Rows<Count, Width, Head>,
-                        m![1],
-                        0,
-                    >::of(&mut device.main, part.view())
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let mean: Statistic<Count, Width, Head, Chips> = Fold::<
+                    { Monoid::Sum },
+                    Statistic<Count, Width, Head, Chips>,
+                    Along<Head, Norm<Rows<Count, Width, Head>, Head>, Rows<Count, Width, Head>>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                )
+                .forward(device, part.view());
                 Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
                     Sub,
                     |x| x.first().add(epsilon).rsqrt().pad(),
@@ -1175,13 +1165,11 @@ pub(crate) mod heads {
                 &RowOperand<Count, Width, Head, Chips>,
             ),
                          output: &mut Part<Count, Width, Head, Chips>| {
-                Scale::<Norm<Rows<Count, Width, Head>, Head>>::of(
-                    &mut device.main,
-                    part.view(),
-                    inverse,
-                    weight,
+                Map::<Part<Count, Width, Head, Chips>, Norm<Rows<Count, Width, Head>, Head>>::on(
+                    Main,
+                    |x| x.narrow().mul(inverse).mul1(weight).widen(),
                 )
-                .commit_view(output.view_mut());
+                .forward(device, (part.view(), output.view_mut()));
             };
             let (weight, epsilon): (
                 &HbmTensor<f32, Chips, m![Head]>,
@@ -1259,9 +1247,8 @@ pub(crate) mod heads {
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
         use crate::Module as _;
-        use crate::ops::functional::normalization::{Scale, Squares};
         use crate::ops::primitives::method::{Direct, Main, Sub};
-        use crate::ops::primitives::{Contramap, Map, Packets};
+        use crate::ops::primitives::{Along, Contramap, Fold, Map, Monoid, Packets};
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
@@ -1778,27 +1765,26 @@ pub(crate) mod heads {
                 _: usize,
                 normalized: &mut Tile<bf16, Width, Head, Chips, Q>,
             ) {
-                let mean: Statistic<Width, Head, Chips, Q> =
-                    Squares::<super::Norm<Q, Head>, Head, m![{ Q }], m![1], 0>::of(
-                        &mut device.main,
-                        rows.view(),
-                    )
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let mean: Statistic<Width, Head, Chips, Q> = Fold::<
+                    { Monoid::Sum },
+                    Statistic<Width, Head, Chips, Q>,
+                    Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                )
+                .forward(device, rows.view());
                 let inverse: RowOperand<Width, Head, Chips, Q> =
                     Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ Q }], m![1 # 8]>>::on(
                         Sub,
                         |x| x.first().add(&self.epsilon).rsqrt().pad(),
                     )
                     .forward(&mut *device, mean.view());
-                Scale::<super::Norm<Q, Head>>::of(
-                    &mut device.main,
-                    rows.view(),
-                    &inverse,
-                    &self.weight,
-                )
-                .commit_view(normalized.view_mut());
+                Map::<Tile<bf16, Width, Head, Chips, Q>, super::Norm<Q, Head>>::on(Main, |x| {
+                    x.narrow().mul(&inverse).mul1(&self.weight).widen()
+                })
+                .forward(device, (rows.view(), normalized.view_mut()));
             }
         }
 
@@ -1891,14 +1877,16 @@ pub(crate) mod heads {
                 _: usize,
                 normalized: &mut Tile<bf16, Width, Head, Chips, Q>,
             ) {
-                let mean: Statistic<Width, Head, Chips, Q> =
-                    Squares::<super::Norm<Q, Head>, Head, m![{ Q }], m![1], 0>::of(
-                        &mut device.main,
-                        rows.view(),
-                    )
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                let mean: Statistic<Width, Head, Chips, Q> = Fold::<
+                    { Monoid::Sum },
+                    Statistic<Width, Head, Chips, Q>,
+                    Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
+                >::on(
+                    Main,
+                    |x| x.narrow().square(),
+                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+                )
+                .forward(device, rows.view());
                 let rms: RowOperand<Width, Head, Chips, Q> =
                     Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ Q }], m![1 # 8]>>::on(
                         Sub,

@@ -120,13 +120,11 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
         )
         .forward(&mut *device, variance.view());
         let normalized: DmTensor<bf16, Chip, C, P, m![{ T<L, K> }, Head]> =
-            normalization::Scale::<kernel::Rows<T<L, K>, m![Head]>>::of(
-                &mut device.main,
-                rows.view(),
-                &inverse,
-                &gain,
-            )
-            .commit();
+            Map::<
+                DmTensor<bf16, Chip, C, P, m![{ T<L, K> }, Head]>,
+                kernel::Eights<T<L, K>, m![Head]>,
+            >::on(Main, |x| x.narrow().mul(&inverse).mul1(&gain).widen())
+            .forward(device, rows.view());
         // SAFETY: as above, the other way.
         unsafe { normalized.reshape() }
     }

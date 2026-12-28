@@ -64,11 +64,16 @@ pub(crate) fn quantize<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>(
     ReplicatedScales<Hidden, QWidth, Capacity, f32>,
 ) {
     let mut local = ReplicatedScales::<Hidden, QWidth, Capacity, f32>::new();
-    quantize::Quarter::<Hidden, QWidth, Capacity>::scales_f32(&mut device.main, input.view())
-        .commit_prefix::<m![Capacity % (Capacity / 4) / 4], _, _>(
+    quantize::Quarter::<Hidden, QWidth, Capacity>::scales_f32(
+        device,
+        input.view(),
+        (
             local.view_mut(),
-            rows.div_ceil(32) * 2,
-        );
+            crate::ops::primitives::Prefix::<m![Capacity % (Capacity / 4) / 4]>::new(
+                rows.div_ceil(32) * 2,
+            ),
+        ),
+    );
     // The other cluster owns the other 2048 input features of these same tokens.
     let scales = vector::cluster_max(device, &local, rows.div_ceil(32) * 8);
     // SAFETY: each token scale has been replicated to all feature slices of its row owner.
@@ -84,10 +89,16 @@ pub(crate) fn quantize<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>(
         m![Capacity % (Capacity / 4)],
     > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, broadcast);
     let mut codes = Source::<Hidden, QWidth, Capacity>::new();
-    quantize::Quarter::<Hidden, QWidth, Capacity>::rows(&mut device.main, input.view(), &factor)
-        .commit_prefix::<m![Capacity % (Capacity / 4)], _, _>(
+    quantize::Quarter::<Hidden, QWidth, Capacity>::rows(
+        device,
+        input.view(),
+        &factor,
+        (
             codes.view_mut(),
-            rows.div_ceil(32) * 8,
-        );
+            crate::ops::primitives::Prefix::<m![Capacity % (Capacity / 4)]>::new(
+                rows.div_ceil(32) * 8,
+            ),
+        ),
+    );
     (codes, scales)
 }

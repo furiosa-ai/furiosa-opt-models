@@ -16,10 +16,9 @@ use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Win
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Ordered;
-use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::method::Sub;
+use crate::ops::primitives::{Contramap, Fold, Interleaved, Monoid, Ordered, Packets, ReadAs};
 use crate::tensor::Weight;
 use crate::tensor::parallel::Chip;
 
@@ -204,25 +203,21 @@ where
         // Every window row streams once for each of the coefficients' two BF16 parts.
         type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
         let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(near.view(), far.view())
-            .fetch::<Time<C, S>, Packet<C>>()
-            .fetch_cast::<bf16>()
-            .collect::<Time<C, S>, Flit<C>>()
-            .contract_outer::<Time<C, S>, Flit<C>, _, _, _>(&register)
-            .contract_packet::<Packet<C>>()
-            .contract_time::<m![{ Group<S> }, { Chunks<C> }, Half]>()
-            .contract_lane::<
-                m![{ Group<S> }, { Chunks<C> }, Half, Quad, Phase, C % ({ Symbol<Narrow<C>> }) / 8],
-                m![C % 8],
-            >(LaneMode::Sequential)
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fp_to_fxp(INTEGER)
-            .vector_final()
-            .commit_trim::<m![C % 8]>()
-            .commit();
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<i32, _, _, _, _>,
+                Products<
+                    Interleaved<Term, ReadAs<bf16, Packets<Time<C, S>, Packet<C>>>>,
+                    Packets<Time<C, S>, Flit<C>>,
+                    Packets<Time<C, S>, Flit<C>>,
+                    Packets<m![{ Group<S> }, { Chunks<C> }, Half], Packet<C>>,
+                    Packets<
+                        m![{ Group<S> }, { Chunks<C> }, Half, Quad, Phase, C % ({ Symbol<Narrow<C>> }) / 8],
+                        m![C % 8],
+                    >,
+                >,
+            >::mapped(Stay, LaneMode::Sequential, |x| x.to_fixed(INTEGER))
+            .forward(device, ((near.view(), far.view()), &register, ()));
         // SAFETY: a group's two halves of four rows are the block's rows in order.
         unsafe { fixed.reshape() }
     }

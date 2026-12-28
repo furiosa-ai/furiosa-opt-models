@@ -49,8 +49,14 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
                     m![Rows],
                 >()
         };
-        Panel::<Hidden, Intermediate, Rows>::scales(&mut context.main, product.view())
-            .commit_prefix::<m![Rows / 4], _, _>(output, rows.div_ceil(4));
+        Panel::<Hidden, Intermediate, Rows>::scales(
+            context,
+            product.view(),
+            (
+                output,
+                crate::ops::primitives::Prefix::<m![Rows / 4]>::new(rows.div_ceil(4)),
+            ),
+        );
         // SAFETY: every slice of a cluster holds the same scales.
         let broadcast = unsafe {
             scales
@@ -64,7 +70,14 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             DownSlice<Hidden, Intermediate>,
             m![Rows],
         > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
-        Panel::<Hidden, Intermediate, Rows>::rows(&mut context.main, product.view(), &scale)
-            .commit_prefix::<m![Rows], _, _>(quantized.view_mut(), rows);
+        Panel::<Hidden, Intermediate, Rows>::rows(
+            context,
+            product.view(),
+            &scale,
+            (
+                quantized.view_mut(),
+                crate::ops::primitives::Prefix::<m![Rows]>::new(rows),
+            ),
+        );
     }
 }

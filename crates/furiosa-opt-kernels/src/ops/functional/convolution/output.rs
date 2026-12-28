@@ -10,10 +10,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
 use crate::Module;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Ordered;
-use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Products, Stay};
 use crate::ops::primitives::method::Sub;
+use crate::ops::primitives::{Contramap, Fold, Interleaved, Monoid, Ordered, Packets};
 use crate::tensor::parallel::Chip;
 
 pub use super::{Band, Lag, Lane, Term};
@@ -76,24 +75,18 @@ where
             >::new()
             .forward(device, band.view());
         let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lane]> =
-            device
-                .main
-                .begin_interleaved::<Term, _, _, _, _, _>(near.view(), far.view())
-                .fetch::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C]>()
-                .collect::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>()
-                .contract_outer::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16], _, _, _>(
-                    &register,
-                )
-                .contract_packet::<m![1]>()
-                .contract_time::<m![{ Symbol<Groups<S>> }]>()
-                .contract_lane::<m![{ Symbol<Groups<S>> }], m![Lane]>(LaneMode::Interleaved)
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Max, -1.0f32)
-                .vector_clip(ClipBinaryOpF32::Min, 1.0f32)
-                .vector_final()
-                .commit_trim::<m![Lane]>()
-                .commit();
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, _, _, _, _>,
+                Products<
+                    Interleaved<Term, Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C]>>,
+                    Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>,
+                    Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>,
+                    Packets<m![{ Symbol<Groups<S>> }], m![1]>,
+                    Packets<m![{ Symbol<Groups<S>> }], m![Lane]>,
+                >,
+            >::mapped(Stay, LaneMode::Interleaved, |x| x.max(-1.0f32).min(1.0f32))
+            .forward(device, ((near.view(), far.view()), &register, ()));
         // SAFETY: each group's eight lanes are its block's rows in order.
         let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Row<S> }]> =
             unsafe { samples.reshape() };

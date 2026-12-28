@@ -1,5 +1,7 @@
 use super::*;
 use crate::ops::functional::normalization::span;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
+use crate::ops::primitives::{Contramap, Fold, Monoid, Ordered, Packets, Prefix, Sub};
 
 type Operand<H, I, Rows, Fill, const W: usize, const B: usize, const G: usize> = TrfTensor<
     f8e4m3,
@@ -99,29 +101,39 @@ fn project<
             product.reshape::<Chip, Cluster<Intermediate>, DownSlice<Hidden, Intermediate>,
                 m![{ Batch<Rows, W> } % { W } / 32, DownGroups, Rows % 8, Intermediate % {B}]>()
         };
-        let stream = context
-            .sub
-            .begin(product.tile::<m![DownGroups], G,
+        let view = product
+            .tile::<m![DownGroups], G,
                 m![{ Batch<Rows, W> } % { W } / 32, DownGroups = {G} # 4, Rows % 8, Intermediate % {B}]>(0)
-                .unpad::<m![{ Batch<Rows, W> } % { W } / 32, DownGroups = {G}, Rows % 8, Intermediate % {B}]>())
-            .fetch::<m![
-                { RowLanes<Rows> },
-                { Batch<Rows, W> } % { W } / 32,
-                { Batch<Rows, W> } / { W },
-                DownGroups = {G},
-                Intermediate % {B} / 32
-            ], m![Intermediate % 32]>()
-            .collect::<m![
-                { RowLanes<Rows> },
-                { Batch<Rows, W> } % { W } / 32,
-                { Batch<Rows, W> } / { W },
-                DownGroups = {G},
-                Intermediate % {B} / 32
-            ], m![Intermediate % 32]>();
+            .unpad::<m![{ Batch<Rows, W> } % { W } / 32, DownGroups = {G}, Rows % 8, Intermediate % {B}]>();
+        type FillOrder<Rows, Intermediate, const W: usize, const B: usize, const G: usize> =
+            Packets<
+                m![
+                    { RowLanes<Rows> },
+                    { Batch<Rows, W> } % { W } / 32,
+                    { Batch<Rows, W> } / { W },
+                    DownGroups = { G },
+                    Intermediate % { B } / 32
+                ],
+                m![Intermediate % 32],
+            >;
         if const { W == 32 } {
-            stream.to_trf()
+            Contramap::<
+                Operand<Hidden, Intermediate, Rows, Batch<Rows, W>, W, B, G>,
+                Ordered<FillOrder<Rows, Intermediate, W, B, G>, Sub>,
+            >::new()
+            .forward(context, view)
         } else {
-            stream.to_trf_prefix::<m![{ Batch<Rows, W> } % { W } / 32], _, _>(quarters)
+            Contramap::<
+                Operand<Hidden, Intermediate, Rows, Batch<Rows, W>, W, B, G>,
+                Ordered<FillOrder<Rows, Intermediate, W, B, G>, Sub>,
+            >::new()
+            .forward(
+                context,
+                (
+                    view,
+                    Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
+                ),
+            )
         }
     };
     let project = |context: &mut Device,
@@ -148,62 +160,91 @@ fn project<
         usize,
         usize,
     )| {
-        let contracted = context
-            .main
-            .begin(weight.clone())
-            .fetch::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % (Hidden / 8) / 32,
-                Hidden % 4,
-                Intermediate % {B} / 32
-            ], m![Hidden % 32 / 16, Intermediate % 32]>()
-            .collect::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % (Hidden / 8) / 32,
-                Hidden % 4,
-                Intermediate % {B} / 32,
-                Hidden % 32 / 16
-            ], m![Intermediate % 32]>()
-            .contract_outer::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % (Hidden / 8) / 32,
-                Hidden % 4,
-                Intermediate % {B} / 32,
-                DownGroups = {G}
-            ], m![Hidden % 32 / 16, Intermediate % 32], _, _, _>(lanes)
-            .contract_packet::<m![Hidden % 32 / 16]>()
-            .contract_time::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % (Hidden / 8) / 32,
-                Hidden % 4,
-                DownGroups = {G}
-            ]>()
-            .contract_lane::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % (Hidden / 8) / 32,
-                Hidden % 4,
-                DownGroups = {G},
-                Hidden % 32 / 16
-            ], m![{ RowLanes<Rows> } # 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<m![Hidden / 16], m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                Hidden % 4,
-                DownGroups = {G}
-            ]>(InterSliceReduceOpF32::Add);
-        let contracted = if let Some((row, channel)) = scales {
+        // SAFETY: DownGroups names the four adjacent eight-row groups within each 32-row
+        // unit. Keeping it separate prevents the 24-row case from merging a resized digit
+        // into the lane coordinate; the physical order and strides are unchanged.
+        let output = unsafe {
+            output.reshape::<Chip, Cluster<Intermediate>, m![Hidden / 16],
+                m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups, Rows % 8, Hidden % 16]>()
+        };
+        type Order<Hidden, Intermediate, Rows, const W: usize, const B: usize, const G: usize> =
+            Products<
+                Packets<
+                    m![
+                        { Batch<Rows, W> } % { W } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows, W> } / { W },
+                        Hidden % (Hidden / 8) / 32,
+                        Hidden % 4,
+                        Intermediate % { B } / 32
+                    ],
+                    m![Hidden % 32 / 16, Intermediate % 32],
+                >,
+                Packets<
+                    m![
+                        { Batch<Rows, W> } % { W } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows, W> } / { W },
+                        Hidden % (Hidden / 8) / 32,
+                        Hidden % 4,
+                        Intermediate % { B } / 32,
+                        Hidden % 32 / 16
+                    ],
+                    m![Intermediate % 32],
+                >,
+                Packets<
+                    m![
+                        { Batch<Rows, W> } % { W } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows, W> } / { W },
+                        Hidden % (Hidden / 8) / 32,
+                        Hidden % 4,
+                        Intermediate % { B } / 32,
+                        DownGroups = { G }
+                    ],
+                    m![Hidden % 32 / 16, Intermediate % 32],
+                >,
+                Packets<
+                    m![
+                        { Batch<Rows, W> } % { W } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows, W> } / { W },
+                        Hidden % (Hidden / 8) / 32,
+                        Hidden % 4,
+                        DownGroups = { G }
+                    ],
+                    m![Hidden % 32 / 16],
+                >,
+                Packets<
+                    m![
+                        { Batch<Rows, W> } % { W } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows, W> } / { W },
+                        Hidden % (Hidden / 8) / 32,
+                        Hidden % 4,
+                        DownGroups = { G },
+                        Hidden % 32 / 16
+                    ],
+                    m![{ RowLanes<Rows> } # 8],
+                >,
+            >;
+        type ReducedRows<Hidden, Rows, const W: usize, const G: usize> = m![
+            { Batch<Rows, W> } % { W } / 32,
+            Hidden % 16 / 4,
+            { Batch<Rows, W> } / { W },
+            Hidden % 4,
+            DownGroups = { G }
+        ];
+        type TurnedTime<Hidden, Rows, const W: usize, const G: usize> = m![
+            { Batch<Rows, W> } % { W } / 32,
+            Hidden % 16 / 4,
+            { Batch<Rows, W> } / { W },
+            DownGroups = { G },
+            Rows % 8
+        ];
+        type Out<Hidden, Intermediate, Rows> =
+            DmTensor<bf16, Chip, Cluster<Intermediate>, m![Hidden / 16], m![Rows, Hidden % 16]>;
+        if let Some((row, channel)) = scales {
             // SAFETY: name the selected wave's row digits as the contraction does. The
             // window retains canonical row order, including the second 256-row wave.
             let row = unsafe {
@@ -212,50 +253,100 @@ fn project<
                     .reshape::<Chip, Cluster<Intermediate>, m![Hidden / 16],
                         m![{Batch<Rows, W>} % {W} / 32, DownGroups, Rows % 8]>()
             };
-            let row = context.sub.begin(row.tile::<m![DownGroups], G,
-                    m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G} # 4, Rows % 8]>(0))
-                .fetch::<m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G}], m![Rows % 8]>()
-                .collect::<m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G}], m![Rows % 8]>()
-                .to_vrf::<m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G}, Rows % 8]>();
+            let row: VrfTensor<
+                f32,
+                Chip,
+                Cluster<Intermediate>,
+                m![Hidden / 16],
+                m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }, Rows % 8],
+            > = Contramap::<
+                VrfTensor<_, _, _, _, _>,
+                Ordered<
+                    Packets<m![{ Batch<Rows, W> } % { W } / 32, DownGroups = { G }], m![Rows % 8]>,
+                    Sub,
+                >,
+            >::new()
+            .forward(
+                context,
+                row.tile::<m![DownGroups], G,
+                    m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G} # 4, Rows % 8]>(0),
+            );
             // Scale the complete FP32 slice sum before its first BF16 rounding. The
             // channel path has no unscaled partial in DM; Qwen retains its old boundary.
-            contracted
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![
-                    {Batch<Rows, W>} % {W} / 32, Hidden % 16 / 4,
-                    {Batch<Rows, W>} / {W}, Hidden % 4, DownGroups = {G}, Rows % 8 / 4
-                ], m![Rows % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), channel)
-                .vector_widen_concat::<m![
-                    {Batch<Rows, W>} % {W} / 32, Hidden % 16 / 4,
-                    {Batch<Rows, W>} / {W}, Hidden % 4, DownGroups = {G}
-                ], m![{RowLanes<Rows>} # 8]>()
-                .vector_final()
+            let pass = Fold::<
+                { Monoid::Sum },
+                Out<Hidden, Intermediate, Rows>,
+                Order<Hidden, Intermediate, Rows, W, B, G>,
+            >::rescaled::<
+                ReducedRows<Hidden, Rows, W, G>,
+                TurnedTime<Hidden, Rows, W, G>,
+                m![Hidden % 4],
+                _,
+                _,
+                _,
+                _,
+            >(Stay, LaneMode::Interleaved, |x| {
+                x.narrow().mul(&row).mul1(channel).widen()
+            });
+            if const { W == 32 } {
+                pass.forward(
+                    context,
+                    (
+                        weight.clone(),
+                        lanes,
+                        output.tile::<m![DownGroups], G,
+                            m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0),
+                    ),
+                );
+            } else {
+                pass.forward(
+                    context,
+                    (
+                        weight.clone(),
+                        lanes,
+                        (
+                            output,
+                            Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
+                        ),
+                    ),
+                );
+            }
         } else {
-            contracted.vector_final()
-        };
-        let contracted = contracted
-            .cast::<bf16, m![{ RowLanes<Rows> } # 16]>()
-            .transpose::<m![
-                { Batch<Rows, W> } % { W } / 32,
-                Hidden % 16 / 4,
-                { Batch<Rows, W> } / { W },
-                DownGroups = {G}, Rows % 8
-            ], m![Hidden % 4 # 16]>()
-            .commit_trim::<m![Hidden % 4]>();
-        // SAFETY: DownGroups names the four adjacent eight-row groups within each 32-row
-        // unit. Keeping it separate prevents the 24-row case from merging a resized digit
-        // into the lane coordinate; the physical order and strides are unchanged.
-        let output = unsafe {
-            output.reshape::<Chip, Cluster<Intermediate>, m![Hidden / 16],
-                m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups, Rows % 8, Hidden % 16]>()
-        };
-        if const { W == 32 } {
-            contracted.commit_view(output.tile::<m![DownGroups], G,
-                m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0));
-        } else {
-            contracted.commit_prefix::<m![{ Batch<Rows, W> } % { W } / 32], _, _>(output, quarters);
+            let pass = Fold::<
+                { Monoid::Sum },
+                Out<Hidden, Intermediate, Rows>,
+                Order<Hidden, Intermediate, Rows, W, B, G>,
+            >::products(
+                Stay,
+                LaneMode::Interleaved,
+                Turned::<_, TurnedTime<Hidden, Rows, W, G>, m![Hidden % 4]>::new(Between::<
+                    ReducedRows<Hidden, Rows, W, G>,
+                >::new(
+                )),
+            );
+            if const { W == 32 } {
+                pass.forward(
+                    context,
+                    (
+                        weight.clone(),
+                        lanes,
+                        output.tile::<m![DownGroups], G,
+                            m![{ Batch<Rows, W> } % { W } / 32 #{!} (Rows / 32), DownGroups = {G} #{!} 4, Rows % 8, Hidden % 16]>(0),
+                    ),
+                );
+            } else {
+                pass.forward(
+                    context,
+                    (
+                        weight.clone(),
+                        lanes,
+                        (
+                            output,
+                            Prefix::<m![{ Batch<Rows, W> } % { W } / 32]>::new(quarters),
+                        ),
+                    ),
+                );
+            }
         }
     };
     let mut output: Partial<Hidden, Intermediate, Rows> = DmTensor::new();
@@ -362,11 +453,14 @@ pub(super) fn add<H: AxisName, I: AxisName, R: AxisName>(
     rows: usize,
 ) -> Partial<H, I, R> {
     let mut sum = Partial::new();
-    Add::of::<m![{Groups<R>}], m![{RowLanes<R>}, H % 16 / 8], m![H % 8], Term, _, _, _, _>(
+    Add::of::<m![{Groups<R>}], m![{RowLanes<R>}, H % 16 / 8], m![H % 8], Term, _, _, _, _, _>(
         device,
         (left, right),
-    )
-    .commit_prefix::<m![{Groups<R>}], _, _>(sum.view_mut(), rows.div_ceil(8));
+        (
+            sum.view_mut(),
+            Prefix::<m![{Groups<R>}]>::new(rows.div_ceil(8)),
+        ),
+    );
     sum
 }
 /// Sum the input-half contributions and return each cluster's own half of the span.
@@ -397,8 +491,15 @@ pub(super) fn finish<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>(
         let (send, own) = (half(context, &[1, 0]), half(context, &[0, 1]));
         let exchanged = send.view().cluster_swap().to_dm(&mut context.tdma);
         after_exchange(context);
-        Add::of::<m![Rows % (Rows / 2) = 8, Hidden % 16 / 8], m![1], m![Hidden % 8], Term, _, _, _, _>(&mut *context, (&own, &exchanged)).commit_prefix::<m![Rows % (Rows / 2) = 8], _, _>(result.view_mut().tile::<m![Rows % (Rows / 2)], 8,
-                    m![Rows % (Rows / 2) = 8 #{!} (Rows / 2), Hidden % 16]>(0), rows);
+        Add::of::<m![Rows % (Rows / 2) = 8, Hidden % 16 / 8], m![1], m![Hidden % 8], Term, _, _, _, _, _>(
+            &mut *context,
+            (&own, &exchanged),
+            (
+                result.view_mut().tile::<m![Rows % (Rows / 2)], 8,
+                    m![Rows % (Rows / 2) = 8 #{!} (Rows / 2), Hidden % 16]>(0),
+                Prefix::<m![Rows % (Rows / 2) = 8]>::new(rows),
+            ),
+        );
     } else {
         let half = |context: &mut Device, indices| {
             partial.view().asymmetric_cluster_slice::<
@@ -419,8 +520,15 @@ pub(super) fn finish<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>(
             _,
             _,
             _,
-        >(&mut *context, (&own, &exchanged))
-        .commit_prefix::<m![Rows % (Rows / 2) / 8], _, _>(result.view_mut(), reach.div_ceil(8));
+            _,
+        >(
+            &mut *context,
+            (&own, &exchanged),
+            (
+                result.view_mut(),
+                Prefix::<m![Rows % (Rows / 2) / 8]>::new(reach.div_ceil(8)),
+            ),
+        );
     }
     // SAFETY: extraction and exchange give cluster c the complete sum for row half c.
     unsafe { result.reshape() }

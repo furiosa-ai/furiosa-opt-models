@@ -196,8 +196,8 @@ impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
                 _,
                 _,
                 _,
-            >(&mut *context, (left, right))
-            .commit_view(sums.view_mut());
+                _,
+            >(&mut *context, (left, right), sums.view_mut());
             sums
         };
         let mut b0: Both<Intermediate, Rows> = DmTensor::new();

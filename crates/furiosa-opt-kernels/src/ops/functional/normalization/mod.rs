@@ -1,7 +1,6 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
-pub(crate) use super::linear::vector::norm::{Lanes, Scale, Squares};
 pub use adaptive::{AdaptiveRms, FinalNorm, Shift, gated};
 pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;

@@ -28,11 +28,12 @@ pub(crate) use float::Finite;
 pub use float::Float;
 pub use fold::{
     Across, Along, Dense, Dot, Down, Each, Everywhere, Fold, Monoid, Parts, SliceReduce, Slices,
+    Span,
 };
 pub use map::Map;
 pub use method::{Direct, Main, Pdma, Sub, Switch, Tdma};
 pub(crate) use pass::Sink;
-pub use pass::{InOrder, Looked, Ordered, Packets, Routed};
+pub use pass::{InOrder, Interleaved, Looked, Ordered, Packets, ReadAs, Routed};
 pub use scan::{Cumsum, Scan};
 pub use stream::{Bare, Lanes, Pairs, Words};
 pub(crate) use zip_with::Term;

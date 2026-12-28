@@ -1,6 +1,5 @@
 use crate::Module;
 use crate::ops::functional::attention::softmax::merge::merge;
-use crate::ops::functional::linear::vector;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 use furiosa_opt_std::prelude::*;
@@ -306,33 +305,11 @@ pub(crate) trait Partition: Sized {
         let mut b = Partial::<Self, Count>::new();
         weighted_sum::<Self, Count, _, _>(device, &high, &total, value.clone(), a.view_mut());
         weighted_sum::<Self, Count, _, _>(device, &low, &total, value, b.view_mut());
-        let stream = device
-            .main
-            .begin_interleaved::<Summand, _, _, _, _, _>(a.view(), b.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .vector_init();
-        vector::zip::<
-            Summand,
-            m![{ Count }, { Self::Groups }, { Self::Head } / 8],
-            m![{ Count }, { Self::Groups }, { Self::Head } / 4],
-            m![{ Self::Head } % 4],
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(stream, FpBinaryOp::AddF)
-        .vector_final()
-        .commit_trim::<m![{ Self::Head } % 8]>()
-        .commit_view(partial);
+        ZipWith::<
+            Partial<Self, Count>,
+            crate::ops::primitives::Interleave<m![{ Count }, { Self::Groups }, { Self::Head } / 8]>,
+        >::on(Main, |pair, ()| pair.zip_add())
+        .forward(device, (a.view(), b.view(), (), partial));
     }
 
     fn fold(

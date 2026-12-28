@@ -308,8 +308,9 @@ pub(super) fn widen<const T: Tu, Unit, X: M, C: M, S: M, E: M>(
 where
     Unit: TensorUnit<Context = TuContext<T>>,
 {
-    Contramap::<_, Ordered<Packets<m![{ E } / 8], m![{ E } % 8]>, Unit>>::new()
-        .forward(device, src.view())
+    Contramap::<DmTensor<_, _, _, _, _>, Ordered<Packets<m![{ E } / 8], m![{ E } % 8]>, Unit>>::new(
+    )
+    .forward(device, src.view())
 }
 
 #[cfg(test)]

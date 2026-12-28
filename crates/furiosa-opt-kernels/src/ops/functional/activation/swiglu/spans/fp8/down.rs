@@ -696,8 +696,15 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
         let mut result: Half<Hidden, Intermediate, Rows> = DmTensor::new();
         if self.rows <= 8 {
             let own = self.eight(context, &[0, 1]);
-            Add::of::<m![Rows % (Rows / 2) = 8, Hidden % 16 / 8], m![1], m![Hidden % 8], Term, _, _, _, _>(&mut *context, (&own, &self.sent.0)).commit_prefix::<m![Rows % (Rows / 2) = 8], _, _>(result.view_mut().tile::<m![Rows % (Rows / 2)], 8,
-                    m![Rows % (Rows / 2) = 8 #{!} (Rows / 2), Hidden % 16]>(0), self.rows);
+            Add::of::<m![Rows % (Rows / 2) = 8, Hidden % 16 / 8], m![1], m![Hidden % 8], Term, _, _, _, _, _>(
+                &mut *context,
+                (&own, &self.sent.0),
+                (
+                    result.view_mut().tile::<m![Rows % (Rows / 2)], 8,
+                        m![Rows % (Rows / 2) = 8 #{!} (Rows / 2), Hidden % 16]>(0),
+                    Prefix::<m![Rows % (Rows / 2) = 8]>::new(self.rows),
+                ),
+            );
         } else {
             let own = self.half(context, &[0, 1]);
             let reach = span::reach::<Rows>(self.rows);
@@ -710,8 +717,15 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
                 _,
                 _,
                 _,
-            >(&mut *context, (&own, &self.sent.1))
-            .commit_prefix::<m![Rows % (Rows / 2) / 8], _, _>(result.view_mut(), reach.div_ceil(8));
+                _,
+            >(
+                &mut *context,
+                (&own, &self.sent.1),
+                (
+                    result.view_mut(),
+                    Prefix::<m![Rows % (Rows / 2) / 8]>::new(reach.div_ceil(8)),
+                ),
+            );
         }
         // SAFETY: extraction and exchange give cluster c the complete sum for row half c.
         unsafe { result.reshape() }
@@ -867,8 +881,12 @@ fn projected<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>(
             _,
             _,
             _,
-        >(&mut *context, (left, right))
-        .commit_prefix::<m![{ Groups<Rows> }], _, _>(sums.view_mut(), groups);
+            _,
+        >(
+            &mut *context,
+            (left, right),
+            (sums.view_mut(), Prefix::<m![{ Groups<Rows> }]>::new(groups)),
+        );
         sums
     };
     let d0 = project(context, (first, input0));

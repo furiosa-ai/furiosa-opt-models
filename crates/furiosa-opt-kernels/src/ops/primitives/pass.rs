@@ -53,6 +53,12 @@ pub struct Own<Elem>(PhantomData<fn() -> Elem>);
 /// `Order`, each value read through the fetch's decode table to a `Code`. Only `Main` has the table.
 pub struct Looked<Code, Order>(PhantomData<fn() -> (Code, Order)>);
 
+/// `Order`, each value cast on fetch to `As`.
+pub struct ReadAs<As, Order>(PhantomData<fn() -> (As, Order)>);
+
+/// `Order`, two tensors read interleaved along `Axis`.
+pub struct Interleaved<Axis, Order>(PhantomData<fn() -> (Axis, Order)>);
+
 /// The packets a pass reads, and what its destination keeps of each.
 pub trait Order {
     type Time: M;

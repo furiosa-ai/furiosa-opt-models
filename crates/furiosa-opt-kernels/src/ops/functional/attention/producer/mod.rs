@@ -1,10 +1,12 @@
 use super::{Chip, geometry};
 use crate::Module;
 use crate::ops::functional::linear;
-use crate::ops::functional::normalization::{Lanes, RmsNorm, Scale, Squares};
+use crate::ops::functional::normalization::RmsNorm;
 use crate::ops::primitives::fold::dot::products::{Between, Plain, Products, Stay, Turned};
-use crate::ops::primitives::method::{Direct, Sub};
-use crate::ops::primitives::{Contramap, Fold, Map, Monoid, Packets, Routed};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{
+    Along, Contramap, Everywhere, Fold, Interleaved, Map, Monoid, Ordered, Packets, Routed,
+};
 use crate::tensor::Weight;
 use crate::tensor::mapping::RowGroups as Layout;
 use furiosa_opt_std::prelude::*;
@@ -36,18 +38,6 @@ pub(crate) type QueryRotated<KvHeads, Head, Rows> =
 
 type KeyRotated<KvHeads, Head, Rows> =
     DmTensor<bf16, Chip, m![2], m![KvHeads, 1 # 32], m![Rows, Head]>;
-
-/// How a head's `Part` features a row move through its norm: one packet a row, padded to eight
-/// lanes, split to four or, when it holds four, trimmed.
-type Norm<Head, Rows, Part> = Lanes<
-    m![Rows],
-    m![Head % ({ Part }) # 8],
-    m![Rows, Head % ({ Part }) / 4],
-    m![Head % 4],
-    m![Rows],
-    m![Head % ({ Part }) # 8],
-    m![Head % ({ Part })],
->;
 
 fn load_query<KvHeads: AxisName, Head: AxisName>(
     device: &mut Device,
@@ -141,15 +131,39 @@ fn normalize<
     input: &DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>,
     norm: &RmsNorm<Head, EPSILON, m![1], Weight<m![Head], m![1], T>>,
 ) -> DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]> {
-    let mean: DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]> =
-        Squares::<Norm<Head, Rows, Part>, Head, m![Rows], m![Head / ({ Part })], EPSILON>::of(
-            &mut device.main,
-            input.view(),
+    type Order<Head, Rows, Part> =
+        Packets<m![Rows], m![Head % ({ Part }) # 8], m![Head % ({ Part })]>;
+    let mean: DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]> = if const { Part::SIZE == 4 } {
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]>,
+            Along<Head, Order<Head, Rows, Part>, m![Rows], m![1 # 8], Everywhere>,
+        >::on(
+            Main,
+            |x| x.first().square(),
+            |sum| {
+                sum.div(const { Head::SIZE as f32 }).pad().plus(
+                    const { f32::from_bits(EPSILON as u32) / (Head::SIZE / Part::SIZE) as f32 },
+                )
+            },
         )
-        .vector_inter_slice_reduce::<Reduced, m![Rows]>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+        .forward(device, input.view())
+    } else {
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]>,
+            Along<Head, Order<Head, Rows, Part>, m![Rows], m![1 # 8], Everywhere>,
+        >::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| {
+                sum.div(const { Head::SIZE as f32 }).pad().plus(
+                    const { f32::from_bits(EPSILON as u32) / (Head::SIZE / Part::SIZE) as f32 },
+                )
+            },
+        )
+        .forward(device, input.view())
+    };
     // SAFETY: the all-reduced statistic occupies every feature slice of its own head.
     let mean: DmTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> = unsafe { mean.reshape() };
     let inverse: VrfTensor<f32, Chip, Chips, S, m![Rows, 1 # 8]> =
@@ -161,7 +175,19 @@ fn normalize<
         norm.weight().tensor().to_dm(&mut device.tdma);
     let weight: VrfTensor<f32, Chip, Chips, S, m![Rows, Head % ({ Part }) # 8]> =
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, weight.view());
-    Scale::<Norm<Head, Rows, Part>>::of(&mut device.main, input.view(), &inverse, &weight).commit()
+    if const { Part::SIZE == 4 } {
+        Map::<DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>, Order<Head, Rows, Part>>::on(
+            Main,
+            |x| x.first().mul(&inverse).mul1(&weight).pad(),
+        )
+        .forward(device, input.view())
+    } else {
+        Map::<DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>, Order<Head, Rows, Part>>::on(
+            Main,
+            |x| x.narrow().mul(&inverse).mul1(&weight).widen(),
+        )
+        .forward(device, input.view())
+    }
 }
 
 fn rotate<Head: AxisName, Rows: AxisName, Chips: M, S: M, Table: M>(
@@ -186,24 +212,26 @@ fn rotate<Head: AxisName, Rows: AxisName, Chips: M, S: M, Table: M>(
         S,
         m![OutputHalf],
         m![Rows, { Symbol<Row<Head>> } / 32, Half, { Symbol<Row<Head>> } % 32],
-    > = device
-        .sub
-        .begin_interleaved::<Half, _, _, _, _, _>(low.view(), high.view())
-        .fetch::<m![
-            OutputHalf,
-            Rows,
-            { Symbol<Row<Head>> } / 32,
-            Half,
-            { Symbol<Row<Head>> } % 32 / 16
-        ], m![{ Symbol<Row<Head>> } % 16]>()
-        .collect::<m![
-            OutputHalf,
-            Rows,
-            { Symbol<Row<Head>> } / 32,
-            Half,
-            { Symbol<Row<Head>> } % 32 / 16
-        ], m![{ Symbol<Row<Head>> } % 16]>()
-        .to_trf();
+    > = Contramap::<
+        TrfTensor<_, _, _, _, _, _>,
+        Ordered<
+            Interleaved<
+                Half,
+                Packets<
+                    m![
+                        OutputHalf,
+                        Rows,
+                        { Symbol<Row<Head>> } / 32,
+                        Half,
+                        { Symbol<Row<Head>> } % 32 / 16
+                    ],
+                    m![{ Symbol<Row<Head>> } % 16],
+                >,
+            >,
+            Sub,
+        >,
+    >::new()
+    .forward(device, (low.view(), high.view()));
     // SAFETY: the two input halves retain their original order and physical class.
     let input = unsafe {
         input

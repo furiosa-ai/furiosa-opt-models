@@ -50,8 +50,14 @@ impl<'a, Hidden: AxisName, All: AxisName> Module<(&'a Spread<Hidden, All>, usize
         (rows, blocks): (&'a Spread<Hidden, All>, usize),
     ) -> Self::Output {
         let mut scales = SpreadScales::<All>::new();
-        Rows::<Hidden, All>::scales(&mut context.main, rows.view())
-            .commit_prefix::<m![All / 64], _, _>(scales.view_mut(), blocks);
+        Rows::<Hidden, All>::scales(
+            context,
+            rows.view(),
+            (
+                scales.view_mut(),
+                crate::ops::primitives::Prefix::<m![All / 64]>::new(blocks),
+            ),
+        );
         // SAFETY: the reduction broadcasts each row's scale to every slice of its slice group.
         let broadcast = unsafe {
             scales.view().reshape::<Chip, m![All % 64 / 32], m![All % 32 / 8, Hidden / 64],
@@ -65,8 +71,15 @@ impl<'a, Hidden: AxisName, All: AxisName> Module<(&'a Spread<Hidden, All>, usize
             m![All / 64, All % 8],
         > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(context, broadcast);
         let mut quantized = SpreadInput::<Hidden, All>::new();
-        Rows::<Hidden, All>::rows(&mut context.main, rows.view(), &scale)
-            .commit_prefix::<m![All / 64], _, _>(quantized.view_mut(), blocks);
+        Rows::<Hidden, All>::rows(
+            context,
+            rows.view(),
+            &scale,
+            (
+                quantized.view_mut(),
+                crate::ops::primitives::Prefix::<m![All / 64]>::new(blocks),
+            ),
+        );
         (quantized, scales)
     }
 }

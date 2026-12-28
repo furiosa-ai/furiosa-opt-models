@@ -21,10 +21,9 @@
 use crate::Module;
 use crate::ops::functional::convolution::image::{Grid, Image};
 use crate::ops::functional::linear;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::Ordered;
-use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{After, Plain, Products, Stay};
 use crate::ops::primitives::method::Sub;
+use crate::ops::primitives::{Contramap, Fold, Interleaved, Monoid, Ordered, Packets, ReadAs};
 use crate::tensor::Weight;
 use crate::tensor::axis::Single;
 use crate::tensor::parallel::Chip;
@@ -172,21 +171,21 @@ where
             m![Stereo],
             frames::Blocks<S>,
             m![{ Symbol<Groups<S>> }, Lane, C],
-        > = device
-        .main
-        .begin_interleaved::<Term, _, _, _, _, _>(near.view(), far.view())
-        .fetch::<Time<C, S>, Packet<C>>()
-        .collect::<Time<C, S>, Flit<C>>()
-        .contract_outer::<Time<C, S>, Flit<C>, _, _, _>(&register)
-        .contract_packet::<Packet<C>>()
-        .contract_time::<m![{ Symbol<Groups<S>> }, { Chunks<C> }]>()
-        .contract_lane::<
-            m![{ Symbol<Groups<S>> }, { Chunks<C> }, Lane, C % ({ Symbol<Narrow<C>> }) / 8],
-            m![C % 8],
-        >(LaneMode::Sequential)
-        .cast::<bf16, m![C % 8 # 16]>()
-        .commit_trim::<m![C % 8]>()
-        .commit();
+        > = Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, _, _, _, _>,
+            Products<
+                Interleaved<Term, Packets<Time<C, S>, Packet<C>>>,
+                Packets<Time<C, S>, Flit<C>>,
+                Packets<Time<C, S>, Flit<C>>,
+                Packets<m![{ Symbol<Groups<S>> }, { Chunks<C> }], Packet<C>>,
+                Packets<
+                    m![{ Symbol<Groups<S>> }, { Chunks<C> }, Lane, C % ({ Symbol<Narrow<C>> }) / 8],
+                    m![C % 8],
+                >,
+            >,
+        >::products(Stay, LaneMode::Sequential, Plain)
+        .forward(device, ((near.view(), far.view()), &register, ()));
         // SAFETY: a group's eight lanes are the block's rows in order.
         unsafe { filtered.reshape() }
     }
@@ -248,17 +247,18 @@ where
             m![Stereo],
             frames::Blocks<S>,
             m![{ Symbol<Groups<S>> }, Lane],
-        > = device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(near.view(), far.view())
-            .fetch::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C]>()
-            .collect::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>()
-            .contract_outer::<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16], _, _, _>(&register)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Symbol<Groups<S>> }]>()
-            .contract_lane::<m![{ Symbol<Groups<S>> }], m![Lane]>(LaneMode::Interleaved)
-            .commit_trim::<m![Lane]>()
-            .commit();
+        > = Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, _, _>,
+            Products<
+                Interleaved<Term, Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C]>>,
+                Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>,
+                Packets<m![{ Symbol<Groups<S>> }, Term, Lag], m![C # 16]>,
+                Packets<m![{ Symbol<Groups<S>> }], m![1]>,
+                Packets<m![{ Symbol<Groups<S>> }], m![Lane]>,
+            >,
+        >::products(Stay, LaneMode::Interleaved, Plain)
+        .forward(device, ((near.view(), far.view()), &register, ()));
         // SAFETY: a group's eight lanes are the block's rows in order.
         let samples: DmTensor<f32, X, m![Stereo], frames::Blocks<S>, m![{ frames::Row<S> }]> =
             unsafe { samples.reshape() };
@@ -532,49 +532,36 @@ impl<
                 m![Stereo],
                 Reduced<D, In, Out, Tap, S>,
                 m![{ Within<D, In, Out, Tap, S> }],
-            > = device
-                .sub
-                .begin(bias.view())
-                .fetch::<m![{ Lanes<D, In, Out, Tap, S> }], m![Out % 8]>()
-                .collect::<m![{ Lanes<D, In, Out, Tap, S> }], m![Out % 8]>()
-                .to_vrf();
+            > = Contramap::<
+                VrfTensor<_, _, _, _, _>,
+                Ordered<Packets<m![{ Lanes<D, In, Out, Tap, S> }], m![Out % 8]>, Sub>,
+            >::new()
+            .forward(device, bias.view());
             let result: DmTensor<
-            f32,
-            X,
-            m![Stereo],
-            Reduced<D, In, Out, Tap, S>,
-            m![{ Row<In, Out, Tap, S> }, { Within<D, In, Out, Tap, S> }],
-        > = device
-            .main
-            .begin(columns.view())
-            .fetch::<Time<D, In, Out, Tap, S>, Packet<In>>()
-            .fetch_cast::<bf16>()
-            .collect::<Time<D, In, Out, Tap, S>, Flit<In>>()
-            .contract_outer::<Time<D, In, Out, Tap, S>, Flit<In>, _, _, _>(&register)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }]>()
-            .contract_lane::<
-                m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }],
-                m![Out % 8],
-            >(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<
+                f32,
+                X,
+                m![Stereo],
                 Reduced<D, In, Out, Tap, S>,
-                m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }],
-            >(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }, Out % 8 / 4],
-                m![Out % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::AddF, &bias)
-            .vector_widen_concat::<
-                m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }],
-                m![Out % 8],
-            >()
-            .vector_final()
-            .commit_trim::<m![Out % 8]>()
-            .commit();
+                m![{ Row<In, Out, Tap, S> }, { Within<D, In, Out, Tap, S> }],
+            > = Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, _, _, Reduced<D, In, Out, Tap, S>, _>,
+                Products<
+                    ReadAs<bf16, Packets<Time<D, In, Out, Tap, S>, Packet<In>>>,
+                    Packets<Time<D, In, Out, Tap, S>, Flit<In>>,
+                    Packets<Time<D, In, Out, Tap, S>, Flit<In>>,
+                    Packets<m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }], m![1]>,
+                    Packets<
+                        m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }],
+                        m![Out % 8],
+                    >,
+                >,
+            >::products(
+                Stay,
+                LaneMode::Interleaved,
+                After::<m![{ Row<In, Out, Tap, S> }, { Lanes<D, In, Out, Tap, S> }], _>::new(&bias),
+            )
+            .forward(device, (columns.view(), &register, ()));
             // SAFETY: the interior's channels are regrouped in place as slab and channel of the
             // slab.
             let interior: HbmTensorViewMut<'_, f32, X, _> = unsafe {
