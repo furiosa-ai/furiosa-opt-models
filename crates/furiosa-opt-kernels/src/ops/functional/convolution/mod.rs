@@ -21,6 +21,10 @@
 use crate::Module;
 use crate::ops::functional::convolution::image::{Grid, Image};
 use crate::ops::functional::linear;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Ordered;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::method::Sub;
 use crate::tensor::Weight;
 use crate::tensor::axis::Single;
 use crate::tensor::parallel::Chip;
@@ -156,12 +160,11 @@ where
             frames::Blocks<S>,
             m![Lane],
             m![Split, Term, Reach],
-        > = device
-            .sub
-            .begin(band.view())
-            .fetch::<m![Lane, Split, Term], m![Reach]>()
-            .collect::<m![Lane, Split, Term], m![Reach]>()
-            .to_trf();
+        > = Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Ordered<Packets<m![Lane, Split, Term], m![Reach]>, Sub>,
+        >::new()
+        .forward(device, band.view());
         type Time<C, S> = m![{ Symbol<Groups<S>> }, { Chunks<C> }, Split, Term, Reach];
         let filtered: DmTensor<
             bf16,
@@ -231,12 +234,14 @@ where
             frames::Blocks<S>,
             m![Lane],
             m![Term, Lag, C # 16],
-        > = device
-            .sub
-            .begin(band.view())
-            .fetch::<m![Lane, Term, Lag], m![C]>()
-            .collect::<m![Lane, Term, Lag], m![C # 16]>()
-            .to_trf();
+        > = Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Ordered<
+                Packets<m![Lane, Term, Lag], m![C # 16], m![C # 16], m![Lane, Term, Lag], m![C]>,
+                Sub,
+            >,
+        >::new()
+        .forward(device, band.view());
         let samples: DmTensor<
             f32,
             X,
@@ -494,12 +499,20 @@ impl<
                 Slices<D, In, Out, Tap, S>,
                 m![Out % 8],
                 m![{ Lanes<D, In, Out, Tap, S> }, Tap, { Flit<In> }],
-            > = device
-                .sub
-                .begin(weight.view())
-                .fetch::<m![Out % 8, { Lanes<D, In, Out, Tap, S> }, Tap], Packet<In>>()
-                .collect::<m![Out % 8, { Lanes<D, In, Out, Tap, S> }, Tap], Flit<In>>()
-                .to_trf();
+            > = Contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                Ordered<
+                    Packets<
+                        m![Out % 8, { Lanes<D, In, Out, Tap, S> }, Tap],
+                        Flit<In>,
+                        Flit<In>,
+                        m![Out % 8, { Lanes<D, In, Out, Tap, S> }, Tap],
+                        Packet<In>,
+                    >,
+                    Sub,
+                >,
+            >::new()
+            .forward(device, weight.view());
             let bias: DmTensor<
                 f32,
                 X,

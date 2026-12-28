@@ -1,5 +1,10 @@
 use super::*;
 use crate::Module;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::Prefix;
+use crate::ops::primitives::fold::dot::products::{Products, Scaled, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 
@@ -109,33 +114,29 @@ impl ItemKvScalar for bf16 {
         units: usize,
         raw: DmTensorViewMut<'_, f32, Chips, Cluster, S, m![T / 8, { R }, T % 8]>,
     ) {
-        context
-            .main
-            .begin(keys)
-            .fetch::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
-            .collect::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 16], m![Head % 16]>()
-            .contract_outer::<
-                m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8, Head / 32],
-                m![Head % 32],
+        type Keys<T, KvHeads> = m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8];
+        type Fetches<T, KvHeads, Head> =
+            Packets<m![{ Keys<T, KvHeads> }, Head / 16], m![Head % 16]>;
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, _, m![1]>,
+            Products<
+                Fetches<T, KvHeads, Head>,
+                Fetches<T, KvHeads, Head>,
+                Packets<m![{ Keys<T, KvHeads> }, Head / 32], m![Head % 32]>,
+                Packets<Keys<T, KvHeads>, m![1]>,
+                Packets<Keys<T, KvHeads>, m![{ L } # 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<
                 _,
-                _,
-                _,
-            >(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8]>()
-            .contract_lane::<
-                m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8],
-                m![{ L } # 8],
-            >(LaneMode::Interleaved)
-            .vector_init()
-            .vector_scale(scale)
-            .vector_final()
-            .transpose::<
                 m![T / 8, KvHeads % ({ Local<KvHeads> }), T % 8 / 2, { L }],
-                m![T % 2 # 8],
-            >()
-            .commit_trim::<m![T % 2]>()
-            .commit_prefix::<m![T / 8], _, _>(raw, units);
+                m![T % 2],
+            >::new(Scaled(scale)),
+        )
+        .forward(&mut *context, (keys, lanes, (raw, Prefix::<m![T / 8]>::new(units))));
     }
 
     fn prepare_values<
@@ -190,21 +191,22 @@ impl ItemKvScalar for bf16 {
         lanes: &TrfTensor<bf16, Chips, Cluster, S, m![Groups], m![J, KvHeads, Head]>,
         scale: f32,
     ) -> DmTensor<f32, Chips, Cluster, S, m![{ m![J, KvHeads, Groups] }, T]> {
-        context
-            .main
-            .begin(keys)
-            .fetch::<m![J, KvHeads, T, Head / 16], m![Head % 16]>()
-            .collect::<m![J, KvHeads, T, Head / 16], m![Head % 16]>()
-            .contract_outer::<m![J, KvHeads, T, Head / 32], m![Head % 32], _, _, _>(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![J, KvHeads, T]>()
-            .contract_lane::<m![J, KvHeads, T], m![Groups # 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_scale(scale)
-            .vector_final()
-            .transpose::<m![J, KvHeads, T / 2, Groups], m![T % 2 # 8]>()
-            .commit_trim::<m![T % 2]>()
-            .commit()
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, _, _>,
+            Products<
+                Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>,
+                Packets<m![J, KvHeads, T, Head / 16], m![Head % 16]>,
+                Packets<m![J, KvHeads, T, Head / 32], m![Head % 32]>,
+                Packets<m![J, KvHeads, T], m![1]>,
+                Packets<m![J, KvHeads, T], m![Groups # 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<_, m![J, KvHeads, T / 2, Groups], m![T % 2]>::new(Scaled(scale)),
+        )
+        .forward(&mut *context, (keys, lanes, ()))
     }
 }
 

@@ -3,6 +3,10 @@ use crate::Module;
 use crate::ops::functional::linear;
 use crate::ops::functional::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Between, Plain, Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::Weight;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -105,41 +109,26 @@ fn contract_query<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
             m![Hidden % 16],
         >()
         .to_trf();
-    device
-        .main
-        .begin(query.view())
-        .fetch::<m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 16], m![Hidden % 16]>()
-        .collect::<m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 16], m![Hidden % 16]>()
-        .contract_outer::<
-            m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 32],
-            m![Hidden % 32],
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, _, _, QueryReduced<KvHeads, Head>, _>,
+        Products<
+            Packets<m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 16], m![Hidden % 16]>,
+            Packets<m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 16], m![Hidden % 16]>,
+            Packets<m![{ linear::Groups<Rows> }, Head % 32, Hidden % 1024 / 32], m![Hidden % 32]>,
+            Packets<m![{ linear::Groups<Rows> }, Head % 32], m![1]>,
+            Packets<m![{ linear::Groups<Rows> }, Head % 32], m![{ Layout<Rows>::Lanes } # 8]>,
+        >,
+    >::products(
+        Stay,
+        LaneMode::Interleaved,
+        Turned::<
             _,
-            _,
-            _,
-        >(
-            &rows,
-        )
-        .contract_packet::<m![1]>()
-        .contract_time::<m![{ linear::Groups<Rows> }, Head % 32]>()
-        .contract_lane::<
-            m![{ linear::Groups<Rows> }, Head % 32],
-            m![{ Layout<Rows>::Lanes } # 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_inter_slice_reduce::<
-            QueryReduced<KvHeads, Head>,
-            m![{ linear::Groups<Rows> }, Head % 8],
-        >(
-            InterSliceReduceOpF32::Add,
-        )
-        .vector_final()
-        .cast::<bf16, m![{ Layout<Rows>::Lanes } # 16]>()
-        .transpose::<
             m![{ linear::Groups<Rows> }, Head % 8 / 4, { Layout<Rows>::Lanes }],
-            m![Head % 4 # 16],
-        >()
-        .commit_trim::<m![Head % 4]>()
-        .commit()
+            m![Head % 4],
+        >::new(Between::<m![{ linear::Groups<Rows> }, Head % 8]>::new()),
+    )
+    .forward(&mut *device, (query.view(), &rows, ()))
 }
 
 fn normalize<
@@ -228,35 +217,26 @@ fn rotate<Head: AxisName, Rows: AxisName, Chips: M, S: M, Table: M>(
         Chips,
         S,
         m![Rows, OutputHalf, { Symbol<Row<Head>> }],
-    > = device
-        .main
-        .begin(input)
-        .fetch::<
-            m![Rows, { Symbol<Row<Head>> } / 32, Half, { Symbol<Row<Head>> } % 32 / 16],
-            m![{ Symbol<Row<Head>> } % 16],
-        >()
-        .collect::<
-            m![Rows, { Symbol<Row<Head>> } / 32, Half, { Symbol<Row<Head>> } % 32 / 16],
-            m![{ Symbol<Row<Head>> } % 16],
-        >()
-        .contract_outer::<
-            m![Rows, { Symbol<Row<Head>> } / 32, Half],
-            m![{ Symbol<Row<Head>> } % 32],
-            _,
-            _,
-            _,
-        >(&coefficient)
-        .contract_packet::<m![{ Symbol<Row<Head>> } % 32]>()
-        .contract_time::<m![Rows, { Symbol<Row<Head>> } / 32]>()
-        .contract_lane::<
-            m![Rows, { Symbol<Row<Head>> } / 32, OutputHalf, { Symbol<Row<Head>> } % 32 / 8],
-            m![{ Symbol<Row<Head>> } % 8],
-        >(
-            LaneMode::Sequential,
-        )
-        .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
-        .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
-        .commit();
+    > = Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, _, _, _, _>,
+        Products<
+            Packets<
+                m![Rows, { Symbol<Row<Head>> } / 32, Half, { Symbol<Row<Head>> } % 32 / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >,
+            Packets<
+                m![Rows, { Symbol<Row<Head>> } / 32, Half, { Symbol<Row<Head>> } % 32 / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >,
+            Packets<m![Rows, { Symbol<Row<Head>> } / 32, Half], m![{ Symbol<Row<Head>> } % 32]>,
+            Packets<m![Rows, { Symbol<Row<Head>> } / 32], m![{ Symbol<Row<Head>> } % 32]>,
+            Packets<
+                m![Rows, { Symbol<Row<Head>> } / 32, OutputHalf, { Symbol<Row<Head>> } % 32 / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >,
+        >,
+    >::products(Stay, LaneMode::Sequential, Plain).forward(&mut *device, (input, &coefficient, ()));
     // SAFETY: each output half and feature become the original contiguous head index.
     unsafe { rotated.reshape() }
 }

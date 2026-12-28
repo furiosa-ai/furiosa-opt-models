@@ -2,6 +2,10 @@ use super::*;
 use crate::Module;
 use crate::ops::functional::linear::Groups;
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::mapping::RowGroups as Layout;
 use std::marker::PhantomData;
@@ -102,55 +106,45 @@ pub(super) fn project<KvHeads: AxisName, Head: AxisName, Rows: AxisName>(
     let lanes: Lanes<KvHeads, Rows> =
         Contramap::<TrfTensor<_, _, _, _, _, _>, Direct<Sub>>::new().forward(device, staged.view());
     let mut result: Projected<KvHeads, Head, Rows> = DmTensor::new();
-    device
-        .main
-        .begin(key.view())
-        .fetch::<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>()
-        .collect::<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>()
-        .contract_outer::<
-            m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
-            m![Hidden % 32], _, _, _,
-        >(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }]>()
-        .contract_lane::<
-            m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
-            m![{ Layout<Rows>::Lanes } # 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_inter_slice_reduce::<
-            Reduced<KvHeads, Head>,
-            m![Head % 2, { Groups<Rows> }],
-        >(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .cast::<bf16, m![{ Layout<Rows>::Lanes } # 16]>()
-        .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
-        .commit_view(result.view_mut());
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, _, _, Reduced<KvHeads, Head>, m![1]>,
+        Products<
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }], m![Hidden % 32]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }], m![1]>,
+            Packets<
+                m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
+                m![{ Layout<Rows>::Lanes } # 8],
+            >,
+        >,
+    >::products(
+        Stay,
+        LaneMode::Interleaved,
+        Between::<m![Head % 2, { Groups<Rows> }]>::new(),
+    )
+    .forward(&mut *device, (key.view(), &lanes, result.view_mut()));
     let mut output: Projected<KvHeads, Head, Rows> = DmTensor::new();
-    device
-        .main
-        .begin(value.view())
-        .fetch::<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>()
-        .collect::<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>()
-        .contract_outer::<
-            m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
-            m![Hidden % 32], _, _, _,
-        >(&lanes)
-        .contract_packet::<m![1]>()
-        .contract_time::<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }]>()
-        .contract_lane::<
-            m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
-            m![{ Layout<Rows>::Lanes } # 8],
-        >(LaneMode::Interleaved)
-        .vector_init()
-        .vector_inter_slice_reduce::<
-            Reduced<KvHeads, Head>,
-            m![Head % 2, { Groups<Rows> }],
-        >(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .cast::<bf16, m![{ Layout<Rows>::Lanes } # 16]>()
-        .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
-        .commit_view(output.view_mut());
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, _, _, Reduced<KvHeads, Head>, m![1]>,
+        Products<
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, Hidden % 32 / 16], m![Hidden % 16]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }], m![Hidden % 32]>,
+            Packets<m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }], m![1]>,
+            Packets<
+                m![Head % 16, KvHeads % 2, Head / 16, { Groups<Rows> }],
+                m![{ Layout<Rows>::Lanes } # 8],
+            >,
+        >,
+    >::products(
+        Stay,
+        LaneMode::Interleaved,
+        Between::<m![Head % 2, { Groups<Rows> }]>::new(),
+    )
+    .forward(&mut *device, (value.view(), &lanes, output.view_mut()));
     (result, output)
 }
 

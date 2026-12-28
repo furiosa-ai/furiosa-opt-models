@@ -6,6 +6,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::Module;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Plain, Products, Through};
 
 /// Fills the operand registers with query block `.1`.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -52,34 +56,36 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
             &QueryRegister<Chips, KvHeads, Groups, Head>,
         ),
     ) -> Self::Output {
-        device
-        .main
-        .begin(key.view())
-        .fetch::<m![Head / 8], m![{ K<KvHeads> } % 4, Head % 8]>()
-        .switch::<Slices<KvHeads>, m![{ K<KvHeads> } / 4, Head / 8]>(SwitchConfig::Broadcast01 {
-            slice1: Keys::<KvHeads>::SIZE / 4,
-            slice0: 1,
-            time0: Head::SIZE / 8,
-        })
-        .collect::<
-            m![{ K<KvHeads> } / 4, Head / 8, { K<KvHeads> } % 4 / 2],
-            m![{ K<KvHeads> } % 2, Head % 8],
-        >()
-        .contract_outer::<
-            m![{ K<KvHeads> } / 4, Head / 8, { Q<KvHeads> } % 4 / 2],
-            m![{ K<KvHeads> } % 4, Head % 8],
-            _,
-            _,
-            _,
-        >(queries)
-        .contract_packet::<m![{ K<KvHeads> } % 4]>()
-        .contract_time::<m![{ K<KvHeads> } / 4, { Q<KvHeads> } % 4 / 2]>()
-        .contract_lane::<
-            m![{ K<KvHeads> } / 4, { Q<KvHeads> } % 4 / 2, { Q<KvHeads> } % 2, Groups],
-            m![{ K<KvHeads> } % 4 # 8],
-        >(LaneMode::Sequential)
-        .commit_trim::<m![{ K<KvHeads> } % 4]>()
-        .commit()
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, _, _>,
+            Products<
+                Packets<m![Head / 8], m![{ K<KvHeads> } % 4, Head % 8]>,
+                Packets<
+                    m![{ K<KvHeads> } / 4, Head / 8, { K<KvHeads> } % 4 / 2],
+                    m![{ K<KvHeads> } % 2, Head % 8],
+                >,
+                Packets<
+                    m![{ K<KvHeads> } / 4, Head / 8, { Q<KvHeads> } % 4 / 2],
+                    m![{ K<KvHeads> } % 4, Head % 8],
+                >,
+                Packets<m![{ K<KvHeads> } / 4, { Q<KvHeads> } % 4 / 2], m![{ K<KvHeads> } % 4]>,
+                Packets<
+                    m![{ K<KvHeads> } / 4, { Q<KvHeads> } % 4 / 2, { Q<KvHeads> } % 2, Groups],
+                    m![{ K<KvHeads> } % 4 # 8],
+                    m![{ K<KvHeads> } % 4],
+                >,
+            >,
+        >::products(
+            Through::<m![{ K<KvHeads> } / 4, Head / 8]>::new(SwitchConfig::Broadcast01 {
+                slice1: Keys::<KvHeads>::SIZE / 4,
+                slice0: 1,
+                time0: Head::SIZE / 8,
+            }),
+            LaneMode::Sequential,
+            Plain,
+        )
+        .forward(&mut *device, (key.view(), queries, ()))
     }
 }
 

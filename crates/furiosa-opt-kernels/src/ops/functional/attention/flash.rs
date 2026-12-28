@@ -14,8 +14,10 @@
 //!   first half takes that half alone, 32 keys a slice.
 
 use crate::ops::functional::attention::Attention;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
 use crate::ops::primitives::method::{Direct, Main, SLICES, Sub};
 use crate::ops::primitives::{Contramap, Turn, ZipWith};
+use crate::ops::primitives::{Fold, Monoid, Packets};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use crate::{Error, Module};
@@ -1777,23 +1779,22 @@ impl<
             R % { GROUP } / { SLICE },
             C % 16 / 8
         ];
-        device
-        .main
-        .begin(weights.view())
-        .fetch::<Fetch<R, C, K, GROUP, SLICE, KEYS>, m![R % 2, K % 16]>()
-        .collect::<m![{ Fetch<R, C, K, GROUP, SLICE, KEYS> }, R % 2], m![K % 16]>()
-        .contract_outer::<Steps<R, C, K, GROUP, SLICE, KEYS>, m![R % 2, K % 16], _, _, _>(&value)
-        .contract_packet::<m![R % 2]>()
-        .contract_time::<Sums<R, C, GROUP, SLICE>>()
-        .contract_lane::<m![{ Sums<R, C, GROUP, SLICE> }, R % 2], m![C % 8]>(LaneMode::Interleaved)
-        .vector_init()
-        .vector_inter_slice_reduce::<
-            QuerySlices<G, R, GROUP, SLICE>,
-            m![R % { SLICE } / 2, C / 16, C % 16 / 8, R % 2],
-        >(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![C % 8]>()
-        .commit_view(product.view_mut());
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, QuerySlices<G, R, GROUP, SLICE>, m![1]>,
+            Products<
+                Packets<Fetch<R, C, K, GROUP, SLICE, KEYS>, m![R % 2, K % 16]>,
+                Packets<m![{ Fetch<R, C, K, GROUP, SLICE, KEYS> }, R % 2], m![K % 16]>,
+                Packets<Steps<R, C, K, GROUP, SLICE, KEYS>, m![R % 2, K % 16]>,
+                Packets<Sums<R, C, GROUP, SLICE>, m![R % 2]>,
+                Packets<m![{ Sums<R, C, GROUP, SLICE> }, R % 2], m![C % 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Between::<m![R % { SLICE } / 2, C / 16, C % 16 / 8, R % 2]>::new(),
+        )
+        .forward(&mut *device, (weights.view(), &value, product.view_mut()));
     }
 }
 

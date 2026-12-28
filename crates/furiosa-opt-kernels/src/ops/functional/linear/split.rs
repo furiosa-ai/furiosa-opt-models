@@ -8,6 +8,10 @@ use crate::ops::functional::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
 use crate::ops::functional::normalization::{Chunk, FeatureSlices};
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, ZipWith};
 use crate::tensor::Weight;
@@ -448,21 +452,24 @@ where
                     coefficients: &Chunked<bf16, Out, X, m![Out % 128, { S<In> }]>,
                     lanes: &Lanes<In, Out, X>|
          -> Chunked<f32, Out, X, m![Strip % 8, Out % 128]> {
-            device
-                .main
-                .begin(coefficients.view())
-                .fetch::<m![Out % 128, { S<In> } / 16], m![{ S<In> } % 16]>()
-                .collect::<m![Out % 128, { S<In> } / 16], m![{ S<In> } % 16]>()
-                .contract_outer::<m![Out % 128, { S<In> } / 32], m![{ S<In> } % 32], _, _, _>(lanes)
-                .contract_packet::<m![1]>()
-                .contract_time::<m![Out % 128]>()
-                .contract_lane::<m![Out % 128], m![Strip % 8]>(LaneMode::Interleaved)
-                .vector_init()
-                .vector_inter_slice_reduce::<Slices<Out>, m![Out % 128]>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .transpose::<m![Out % 128 / 2, Strip % 8], m![Out % 2 # 8]>()
-                .commit_trim::<m![Out % 2]>()
-                .commit()
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<f32, _, _, Slices<Out>, _>,
+                Products<
+                    Packets<m![Out % 128, { S<In> } / 16], m![{ S<In> } % 16]>,
+                    Packets<m![Out % 128, { S<In> } / 16], m![{ S<In> } % 16]>,
+                    Packets<m![Out % 128, { S<In> } / 32], m![{ S<In> } % 32]>,
+                    Packets<m![Out % 128], m![1]>,
+                    Packets<m![Out % 128], m![Strip % 8]>,
+                >,
+            >::products(
+                Stay,
+                LaneMode::Interleaved,
+                Turned::<_, m![Out % 128 / 2, Strip % 8], m![Out % 2]>::new(
+                    Between::<m![Out % 128]>::new(),
+                ),
+            )
+            .forward(&mut *device, (coefficients.view(), lanes, ()))
         };
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {

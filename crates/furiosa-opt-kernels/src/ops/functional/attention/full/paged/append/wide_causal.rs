@@ -1,5 +1,7 @@
 use super::*;
 use crate::Module;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::Routed;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 
@@ -234,27 +236,34 @@ fn broadcast_val_dims<KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
     val_t: &TransposedValsDims<KvHeads, Head>,
     d: usize,
 ) -> PeDimsTrf<KvHeads, Groups, Head> {
-    device
-        .sub
-        .begin(
+    Contramap::<
+        TrfTensor<_, _, _, _, _, _>,
+        Routed<
+            Packets<
+                m![Head % 8, Head % 16 / 8, Head % 32 / 16, Panels4, Cache / 16],
+                m![Cache % 16],
+                m![Cache % 16],
+                m![Head % 8, Head % 16 / 8],
+                m![Cache % 16],
+            >,
+            Sub,
+        >,
+    >::new()
+    .forward(
+        device,
+        (
             val_t
                 .view()
-                .tile::<m![Head / 32], 1, m![Head / 32 = 1 # (Head / 32), Head % 16, Cache % 16]>(d),
-        )
-        .fetch::<m![Head % 8, Head % 16 / 8], m![Cache % 16]>()
-        .switch::<
-            Slice<KvHeads, Groups>,
-            m![Head % 8, Head % 16 / 8, Head % 32 / 16, Panels4, Cache / 16],
-        >(SwitchConfig::Broadcast01 {
-            slice1: 8,
-            slice0: 8,
-            time0: 1,
-        })
-        .collect::<
-            m![Head % 8, Head % 16 / 8, Head % 32 / 16, Panels4, Cache / 16],
-            m![Cache % 16],
-        >()
-        .to_trf()
+                .tile::<m![Head / 32], 1, m![Head / 32 = 1 # (Head / 32), Head % 16, Cache % 16]>(
+                    d,
+                ),
+            SwitchConfig::Broadcast01 {
+                slice1: 8,
+                slice0: 8,
+                time0: 1,
+            },
+        ),
+    )
 }
 
 fn weigh_dims_tile<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(

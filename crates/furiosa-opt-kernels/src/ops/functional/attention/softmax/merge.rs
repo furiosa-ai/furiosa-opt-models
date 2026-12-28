@@ -9,8 +9,8 @@
 //!   bits, so a non-finite partial is cleared before it is weighted, as zero times NaN is NaN.
 
 use crate::Module;
-use crate::ops::primitives::ZipWith;
 use crate::ops::primitives::method::Main;
+use crate::ops::primitives::{Along, Down, Everywhere, Fold, Map, Monoid, Packets, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 /// The tag of a stream whose first comparison failed.
@@ -19,6 +19,10 @@ const FIRST: TagGuard =
 /// The tag of a stream whose second comparison failed.
 const SECOND: TagGuard =
     TagGuard::matches([BitReq::Ignore, BitReq::Zero, BitReq::Ignore, BitReq::Ignore]);
+
+/// The summands `S` of each row, folded in a slice's time and then over its group's slices.
+type Summands<S, SliceTime, R> =
+    Along<S, Packets<m![{ R }, { SliceTime }], m![1 # 8]>, R, m![1 # 8], Everywhere>;
 
 /// Each row `R` of `partials` merged over its summands `S` onto the `Merged` slices, statistics
 /// agreed over a group's `Agreed` slices, each slice adding `regularizer` to its group's divisor.
@@ -43,53 +47,38 @@ pub(crate) fn merge<
     ),
     regularizer: f32,
 ) -> DmTensor<bf16, Chip, Cluster, Merged, O> {
-    let top: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = device
-        .main
-        .begin(lses.clone())
-        .fetch::<m![{ R }, { SliceTime }], m![1 # 8]>()
-        .collect::<m![{ R }, { SliceTime }], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_intra_slice_reduce::<S, R, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_inter_slice_reduce::<Agreed, R>(InterSliceReduceOpF32::Max)
-        .vector_final()
-        .to_vrf(&mut device.sub);
+    let top: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> =
+        Fold::<{ Monoid::Max }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
+            Main,
+            |x| x.first(),
+            |largest| largest.pad(),
+        )
+        .forward(device, lses.clone());
     // SAFETY: the collective gives each of a group's slices the group's largest lse.
     let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { top.reshape() };
-    let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = device
-        .main
-        .begin(lses.clone())
-        .fetch::<m![{ R }, { SliceTime }], m![1 # 8]>()
-        .collect::<m![{ R }, { SliceTime }], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(FIRST, &top))
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_intra_slice_reduce::<S, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Add, regularizer)
-        .vector_inter_slice_reduce::<Agreed, R>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .to_vrf(&mut device.sub);
+    let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> =
+        Fold::<{ Monoid::Sum }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::tagged(
+            Main,
+            [Cmp::Equal(f32::NEG_INFINITY); 4],
+            |x| x.first().sub(Branched::rf(FIRST, &top)).exp(),
+            |sum| sum.pad().plus(regularizer),
+        )
+        .forward(device, lses.clone());
     // SAFETY: the collective gives each of a group's slices the group's divisor.
     let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { total.reshape() };
-    let shares: VrfTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, 1 # 8]> = device
-        .main
-        .begin(lses)
-        .fetch::<m![{ SliceTime }, { R }], m![1 # 8]>()
-        .collect::<m![{ SliceTime }, { R }], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(FIRST, &top))
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_fp_div(&total)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf(&mut device.sub);
+    let shares: VrfTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, 1 # 8]> =
+        Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ SliceTime }, { R }], m![1 # 8]>>::tagged(
+            Main,
+            [Cmp::Equal(f32::NEG_INFINITY); 4],
+            |x| {
+                x.first()
+                    .sub(Branched::rf(FIRST, &top))
+                    .exp()
+                    .div(&total)
+                    .pad()
+            },
+        )
+        .forward(device, lses);
     let weighted: DmTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, { Head }]> =
         ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, shares| {
             x.compared([
@@ -104,25 +93,16 @@ pub(crate) fn merge<
             .widen()
         })
         .forward(device, (partials, &shares));
-    device
-        .main
-        .begin(weighted.view())
-        .fetch::<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>()
-        .collect::<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![{ R }, { Head } / 8, { SliceTime }, { Head } % 8 / 4],
-            m![{ Head } % 4],
-        >(
-        )
-        .vector_intra_slice_reduce::<S, m![{ R }, { Head } / 4], m![{ Head } % 4]>(
-            IntraSliceReduceOpF32::Add,
-        )
-        .vector_widen_concat::<m![{ R }, { Head } / 8], m![{ Head } % 8]>()
-        .vector_inter_slice_reduce::<Merged, m![{ R }, { Head } / 8]>(InterSliceReduceOpF32::Add)
-        .vector_final()
-        .cast::<bf16, m![{ Head } % 8 # 16]>()
-        .commit_trim::<m![{ Head } % 8]>()
-        .commit()
+    Fold::<
+        { Monoid::Sum },
+        DmTensor<bf16, Chip, Cluster, Merged, O>,
+        Down<
+            S,
+            Packets<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>,
+            m![{ R }, { Head } / 8],
+            m![{ Head } % 8],
+            Everywhere,
+        >,
+    >::on(Main, |x| x.narrow(), |sum| sum.widen())
+    .forward(device, weighted.view())
 }

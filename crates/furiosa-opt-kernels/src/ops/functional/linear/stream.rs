@@ -14,6 +14,8 @@ use crate::ops::functional::linear::kernel::{self, Unrounded};
 use crate::ops::functional::linear::{Affine, Groups};
 use crate::ops::functional::normalization::{self, FeatureSlices, Spread};
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::Routed;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::tensor::axis::Tile;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -404,24 +406,33 @@ fn stage<
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
         let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16], Element>() };
-        device
-            .sub
-            .begin(input)
-            .fetch::<m![{ Layout<Rows>::Lanes }, { Count }], m![Hidden % 16]>()
-            .switch::<Slices<Hidden, V>, m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ]>(SwitchConfig::TransposedBroadcast1 {
-                slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
-                slice0: <C<Hidden> as M>::SIZE / 16,
-            })
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .to_trf()
+        Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Routed<
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ C<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![{ Layout<Rows>::Lanes }, { Count }],
+                    m![Hidden % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            device,
+            (
+                input,
+                SwitchConfig::TransposedBroadcast1 {
+                    slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
+                    slice0: <C<Hidden> as M>::SIZE / 16,
+                },
+            ),
+        )
     } else if const { Hidden::SIZE > 16 * 256 } {
         // A slice holds several switch packets, delivered with other slices' parts innermost, so
         // the parts are written in DM before their lanes fill in feature order.
@@ -459,21 +470,27 @@ fn stage<
     } else {
         // Both physical clusters already hold every row; only the logical cluster axis changes.
         let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
-        device
-            .sub
-            .begin(input)
-            .fetch::<m![{ Layout<Rows>::Lanes }, { Count }], m![Hidden % 16]>()
-            .switch::<Slices<Hidden, V>, m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .to_trf()
+        Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Routed<
+                Packets<
+                    m![
+                        { Layout<Rows>::Lanes },
+                        { Count },
+                        Hidden % ({ C<Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                    m![Hidden % 16],
+                    m![{ Layout<Rows>::Lanes }, { Count }],
+                    m![Hidden % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            device,
+            (input, SwitchConfig::CustomBroadcast { ring_size: 256 }),
+        )
     }
 }
 

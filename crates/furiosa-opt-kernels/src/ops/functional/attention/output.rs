@@ -3,6 +3,10 @@ use crate::Module;
 use crate::ops::functional::linear::vector;
 use crate::ops::functional::linear::{self, Groups, Linear};
 use crate::ops::functional::normalization::{self, Spread};
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
 use crate::tensor::axis::{self, Lanes};
 use crate::tensor::live::Live;
 use crate::tensor::mapping::RowGroups as Layout;
@@ -176,44 +180,51 @@ where
                             Width % 16,
                         ]>()
                     };
-                    device.main.begin(weight.view())
-                        .fetch::<
-                            m![Width % 16, InputWidth % 1024 / 16],
-                            m![Width % 32 / 16, InputWidth % 16],
-                        >()
-                        .collect::<
-                            m![Width % 16, InputWidth % 1024 / 16, Width % 32 / 16],
-                            m![InputWidth % 16],
-                        >()
-                        .contract_outer::<
-                            m![Width % 16, InputWidth % 1024 / 16, { linear::Groups<Tile<Rows>> }],
-                            m![Width % 32 / 16, InputWidth % 16], _, _, _,
-                        >(&lanes)
-                        .contract_packet::<m![Width % 32 / 16]>()
-                        .contract_time::<m![Width % 16, { linear::Groups<Tile<Rows>> }]>()
-                        .contract_lane::<
-                            m![Width % 16, { linear::Groups<Tile<Rows>> }, Width % 32 / 16],
-                            m![{ Layout<Tile<Rows>>::Lanes } # 8],
-                        >(LaneMode::Interleaved)
-                        .vector_init()
-                        .vector_inter_slice_reduce::<
-                            Reduced,
-                            m![Width % 16, { linear::Groups<Tile<Rows>> }],
-                        >(
-                            InterSliceReduceOpF32::Add,
-                        )
-                        .vector_final()
-                        .cast::<bf16, m![{ Layout<Tile<Rows>>::Lanes } # 16]>()
-                        .transpose::<
+                    Fold::<
+                        { Monoid::Sum },
+                        DmTensor<bf16, _, _, Reduced, m![1]>,
+                        Products<
+                            Packets<
+                                m![Width % 16, InputWidth % 1024 / 16],
+                                m![Width % 32 / 16, InputWidth % 16],
+                            >,
+                            Packets<
+                                m![Width % 16, InputWidth % 1024 / 16, Width % 32 / 16],
+                                m![InputWidth % 16],
+                            >,
+                            Packets<
+                                m![
+                                    Width % 16,
+                                    InputWidth % 1024 / 16,
+                                    { linear::Groups<Tile<Rows>> }
+                                ],
+                                m![Width % 32 / 16, InputWidth % 16],
+                            >,
+                            Packets<
+                                m![Width % 16, { linear::Groups<Tile<Rows>> }],
+                                m![Width % 32 / 16],
+                            >,
+                            Packets<
+                                m![Width % 16, { linear::Groups<Tile<Rows>> }, Width % 32 / 16],
+                                m![{ Layout<Tile<Rows>>::Lanes } # 8],
+                            >,
+                        >,
+                    >::products(
+                        Stay,
+                        LaneMode::Interleaved,
+                        Turned::<
+                            _,
                             m![
                                 Width % 16 / 4,
                                 { linear::Groups<Tile<Rows>> },
                                 { Layout<Tile<Rows>>::Lanes }
                             ],
-                            m![Width % 4 # 16],
-                        >()
-                        .commit_trim::<m![Width % 4]>()
-                        .commit_view(output);
+                            m![Width % 4],
+                        >::new(Between::<
+                            m![Width % 16, { linear::Groups<Tile<Rows>> }],
+                        >::new()),
+                    )
+                    .forward(&mut *device, (weight.view(), &lanes, output));
                 };
                 let weight: Weight = weight.to_dm(&mut device.tdma);
                 let mut rows: Input<Rows> = DmTensor::new();

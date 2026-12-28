@@ -2,6 +2,8 @@ use super::*;
 use crate::Module;
 use crate::ops::functional::embedding::gather::Gather;
 use crate::ops::functional::embedding::gather::{Prefix, Read};
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::Routed;
 use crate::ops::primitives::method::{Direct, Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Turn, ZipWith};
 use std::marker::PhantomData;
@@ -585,22 +587,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
             DimsTile<Head>,
         >|
          -> Dims<KvHeads, Groups, Head> {
-            context
-                .sub
-                .begin(values)
-                .fetch::<m![Head % 8, Head % 16 / 8], m![Cache % 16]>()
-                .switch::<
-                    Slice<KvHeads, Groups>,
-                    m![Head % 8, Head % 16 / 8, Span1024, Cache / 16],
-                >(
+            Contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                Routed<
+                    Packets<
+                        m![Head % 8, Head % 16 / 8, Span1024, Cache / 16],
+                        m![Cache % 16],
+                        m![Cache % 16],
+                        m![Head % 8, Head % 16 / 8],
+                        m![Cache % 16],
+                    >,
+                    Sub,
+                >,
+            >::new()
+            .forward(
+                context,
+                (
+                    values,
                     SwitchConfig::Broadcast01 {
                         slice1: 8,
                         slice0: 8,
                         time0: 1,
                     },
-                )
-                .collect::<m![Head % 8, Head % 16 / 8, Span1024, Cache / 16], m![Cache % 16]>()
-                .to_trf()
+                ),
+            )
         };
         // The values transpose under the first window's key fill; the first value fill follows the
         // softmax, whose key fills hold the register file until then.

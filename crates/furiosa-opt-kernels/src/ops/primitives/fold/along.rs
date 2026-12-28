@@ -13,7 +13,7 @@ use super::{Fold, Monoid, Reduced};
 use crate::Module;
 use crate::ops::primitives::Lanes;
 use crate::ops::primitives::float::Stored;
-use crate::ops::primitives::method::TensorUnit;
+use crate::ops::primitives::method::{Main, TensorUnit};
 use crate::ops::primitives::pass::{
     Alone, Call, Destination, Eight, Eights, Fetching, OfEights, Order, Sink, Tags, read, tagging,
 };
@@ -32,8 +32,16 @@ pub type Along<Axis, Order, Rows, Kept = m![1 # 8], Reach = ()> =
     Folded<Axis, Order, Rows, m![(1 # 8) % 4], Rows, m![1 # 8], Kept, Reach>;
 
 /// Axis `Axis` folded in every lane by itself, into `Rows` packets of `Packet`.
-pub type Down<Axis, Order, Rows, Packet> =
-    Folded<Axis, Order, m![{ Rows }, { Packet } / 4], m![{ Packet } % 4], Rows, Packet, Packet, ()>;
+pub type Down<Axis, Order, Rows, Packet, Reach = ()> = Folded<
+    Axis,
+    Order,
+    m![{ Rows }, { Packet } / 4],
+    m![{ Packet } % 4],
+    Rows,
+    Packet,
+    Packet,
+    Reach,
+>;
 
 /// `Axis`, read in `Order`, folded to `Time` packets of the four `Lane` and written as `Rows`
 /// packets of the eight `Packet`.
@@ -542,6 +550,134 @@ where
             RowLane,
         >(mapped));
         RowKept::keep::<_, _, _, _, _, Elem, _>(Reach::reach(folded), sink)
+    }
+}
+
+/// A fold on `Main` hands its result to the vector registers.
+impl<
+    'a,
+    const BY: Monoid,
+    In,
+    As,
+    Mid,
+    Out,
+    Chip,
+    Cluster,
+    Slice,
+    To,
+    Source,
+    Elem,
+    Axis,
+    O,
+    RowTime,
+    RowLane,
+    Rows,
+    RowPacket,
+    RowKept,
+    Reach,
+    F,
+    G,
+    First,
+    Last,
+    FourTime,
+    Four,
+    Stashed,
+> Module<DmTensorView<'a, In, Chip, Cluster, Slice, Source>>
+    for Fold<
+        BY,
+        VrfTensor<Out, Chip, Cluster, To, Elem>,
+        Folded<Axis, O, RowTime, RowLane, Rows, RowPacket, RowKept, Reach>,
+        Main,
+        Around<As, Mid, F, G>,
+    >
+where
+    In: MaterializableScalar + FetchCast<As>,
+    As: VeScalar,
+    Mid: Reduced,
+    Out: VeScalar,
+    Chip: M,
+    Cluster: M,
+    Slice: M,
+    To: M,
+    Source: M,
+    Elem: M,
+    Axis: AxisName,
+    O: Fetching<In>,
+    RowTime: M,
+    RowLane: M,
+    Rows: M,
+    RowPacket: M,
+    Reach: Reaches<BY, Out, Slice, To, Last>,
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, O::Time, O::Packet, As>,
+    ) -> Mapped<
+        'l,
+        { Tu::Main },
+        First,
+        Chip,
+        Cluster,
+        Slice,
+        FourTime,
+        Four,
+        Mid,
+        Stashed,
+    >,
+    G: for<'l> Fn(
+        Mapped<
+            'l,
+            { Tu::Main },
+            IntraSliceReduce,
+            Chip,
+            Cluster,
+            Slice,
+            RowTime,
+            RowLane,
+            Mid,
+            Stashed,
+        >,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Last,
+        Chip,
+        Cluster,
+        Slice,
+        Rows,
+        RowPacket,
+        Out,
+        Stashed,
+    >,
+    First: stage::Stage + CanTransitionTo<IntraSliceReduce>,
+    Last: stage::Stage,
+    FourTime: M,
+    Four: M,
+    Stashed: StashState,
+{
+    type Output = VrfTensor<Out, Chip, Cluster, To, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'a, In, Chip, Cluster, Slice, Source>,
+    ) -> Self::Output {
+        let Around { tags, f, g, .. } = &self.1;
+        let input = read::<_, O, _, _, _, _, _, _>(&mut device.main, input);
+        let mapped = f(Lanes(input.vector_intra_slice_tag(tagging(*tags))));
+        let folded = g(Mid::within::<
+            BY,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            Axis,
+            RowTime,
+            RowLane,
+        >(mapped));
+        Reach::reach(folded).to_vrf(&mut device.sub)
     }
 }
 

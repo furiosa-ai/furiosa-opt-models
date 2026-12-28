@@ -1,6 +1,9 @@
 use super::*;
 use crate::module::Begin;
 use crate::ops::functional::normalization::span;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
 use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Map, Ordered, Packets, Prefix};
 use crate::tensor::axis;
@@ -105,71 +108,102 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             >,
             usize,
         )| {
-            context
-                .main
-                .begin(weight.view())
-                .fetch::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32
-                ], m![Hidden % 32 / 16, Intermediate % 32]>()
-                .collect::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32,
-                    Hidden % 32 / 16
-                ], m![Intermediate % 32]>()
-                .contract_outer::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Intermediate % 64 / 32,
-                    Rows % 32 / 8
-                ], m![Hidden % 32 / 16, Intermediate % 32], _, _, _>(lanes)
-                .contract_packet::<m![Hidden % 32 / 16]>()
-                .contract_time::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Rows % 32 / 8
-                ]>()
-                .contract_lane::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % (Hidden / 8) / 32,
-                    Hidden % 4,
-                    Rows % 32 / 8,
-                    Hidden % 32 / 16
-                ], m![{ RowLanes<Rows> } # 8]>(LaneMode::Interleaved)
-                .vector_init()
-                .vector_inter_slice_reduce::<m![Hidden / 16], m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Hidden % 4,
-                    Rows % 32 / 8
-                ]>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .cast::<bf16, m![{ RowLanes<Rows> } # 16]>()
-                .transpose::<m![
-                    { Batch<Rows> } % { WAVE } / 32,
-                    Hidden % 16 / 4,
-                    { Batch<Rows> } / { WAVE },
-                    Rows % 32
-                ], m![Hidden % 4 # 16]>()
-                .commit_trim::<m![Hidden % 4]>()
-                .commit_prefix::<m![{ Batch<Rows> } % { WAVE } / 32], _, _>(output, quarters);
+            Fold::<
+                { Monoid::Sum },
+                DmTensor<bf16, _, _, m![Hidden / 16], m![1]>,
+                Products<
+                    Packets<
+                        m![
+                            { Batch<Rows> } % { WAVE } / 32,
+                            Hidden % 16 / 4,
+                            { Batch<Rows> } / { WAVE },
+                            Hidden % (Hidden / 8) / 32,
+                            Hidden % 4,
+                            Intermediate % 64 / 32
+                        ],
+                        m![Hidden % 32 / 16, Intermediate % 32],
+                    >,
+                    Packets<
+                        m![
+                            { Batch<Rows> } % { WAVE } / 32,
+                            Hidden % 16 / 4,
+                            { Batch<Rows> } / { WAVE },
+                            Hidden % (Hidden / 8) / 32,
+                            Hidden % 4,
+                            Intermediate % 64 / 32,
+                            Hidden % 32 / 16
+                        ],
+                        m![Intermediate % 32],
+                    >,
+                    Packets<
+                        m![
+                            { Batch<Rows> } % { WAVE } / 32,
+                            Hidden % 16 / 4,
+                            { Batch<Rows> } / { WAVE },
+                            Hidden % (Hidden / 8) / 32,
+                            Hidden % 4,
+                            Intermediate % 64 / 32,
+                            Rows % 32 / 8
+                        ],
+                        m![Hidden % 32 / 16, Intermediate % 32],
+                    >,
+                    Packets<
+                        m![
+                            { Batch<Rows> } % { WAVE } / 32,
+                            Hidden % 16 / 4,
+                            { Batch<Rows> } / { WAVE },
+                            Hidden % (Hidden / 8) / 32,
+                            Hidden % 4,
+                            Rows % 32 / 8
+                        ],
+                        m![Hidden % 32 / 16],
+                    >,
+                    Packets<
+                        m![
+                            { Batch<Rows> } % { WAVE } / 32,
+                            Hidden % 16 / 4,
+                            { Batch<Rows> } / { WAVE },
+                            Hidden % (Hidden / 8) / 32,
+                            Hidden % 4,
+                            Rows % 32 / 8,
+                            Hidden % 32 / 16
+                        ],
+                        m![{ RowLanes<Rows> } # 8],
+                    >,
+                >,
+            >::products(
+                Stay,
+                LaneMode::Interleaved,
+                Turned::<
+                    _,
+                    m![
+                        { Batch<Rows> } % { WAVE } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows> } / { WAVE },
+                        Rows % 32
+                    ],
+                    m![Hidden % 4],
+                >::new(Between::<
+                    m![
+                        { Batch<Rows> } % { WAVE } / 32,
+                        Hidden % 16 / 4,
+                        { Batch<Rows> } / { WAVE },
+                        Hidden % 4,
+                        Rows % 32 / 8
+                    ],
+                >::new()),
+            )
+            .forward(
+                &mut *context,
+                (
+                    weight.view(),
+                    lanes,
+                    (
+                        output,
+                        Prefix::<m![{ Batch<Rows> } % { WAVE } / 32]>::new(quarters),
+                    ),
+                ),
+            );
         };
         let mut output: Partial<Hidden, Intermediate, Rows> = DmTensor::new();
         let quarters = (rows + 31) / 32;

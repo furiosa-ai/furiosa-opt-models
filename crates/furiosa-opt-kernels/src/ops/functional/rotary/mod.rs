@@ -2267,6 +2267,8 @@ pub mod group {
     use crate::module::Either;
     use crate::ops::functional::linear::query::group::Group;
     use crate::ops::functional::linear::query::{Cluster, SpreadCopies, Tile, fp8};
+    use crate::ops::primitives::method::Sub;
+    use crate::ops::primitives::{Contramap, Ordered, Packets};
     use crate::tensor::live::Live;
     use crate::tensor::memory::{Hbm, Memory};
     use crate::tensor::parallel::Chip;
@@ -2363,14 +2365,17 @@ pub mod group {
         type Output = SplitHalf<Head, Registers<F::Cluster, F::Slice, F::Half>>;
 
         fn forward(&self, context: &mut Device, rotation: &SplitHalf<Head, F>) -> Self::Output {
-            let coefficients: Registers<F::Cluster, F::Slice, F::Half> = context
-                .sub
-                .begin(rotation.frequency.view())
-                .fetch::<m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
-                    m![{ Symbol<F::Half> } % 16]>()
-                .collect::<m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
-                    m![{ Symbol<F::Half> } % 16]>()
-                .to_trf();
+            let coefficients: Registers<F::Cluster, F::Slice, F::Half> = Contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                Ordered<
+                    Packets<
+                        m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
+                        m![{ Symbol<F::Half> } % 16],
+                    >,
+                    Sub,
+                >,
+            >::new()
+            .forward(context, rotation.frequency.view());
             SplitHalf {
                 frequency: coefficients,
                 head: PhantomData,

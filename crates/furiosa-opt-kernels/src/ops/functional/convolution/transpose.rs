@@ -16,6 +16,10 @@ use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Win
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Ordered;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::method::Sub;
 use crate::tensor::Weight;
 use crate::tensor::parallel::Chip;
 
@@ -192,12 +196,11 @@ where
             Blocks<S>,
             m![Quad, Phase],
             m![Half, Split, Term, Lag],
-        > = device
-            .sub
-            .begin(band.view())
-            .fetch::<m![Quad, Phase, Half, Split], m![Term, Lag]>()
-            .collect::<m![Quad, Phase, Half, Split], m![Term, Lag]>()
-            .to_trf();
+        > = Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Ordered<Packets<m![Quad, Phase, Half, Split], m![Term, Lag]>, Sub>,
+        >::new()
+        .forward(device, band.view());
         // Every window row streams once for each of the coefficients' two BF16 parts.
         type Time<C, S> = m![{ Group<S> }, { Chunks<C> }, Half, Split, Term, Lag];
         let fixed: DmTensor<i32, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Half, Quad, Phase, C]> =

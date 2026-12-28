@@ -1,5 +1,9 @@
 use super::*;
 use crate::Module;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::Routed;
+use crate::ops::primitives::method::Sub;
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
 
@@ -148,29 +152,36 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
         context: &mut Device,
         keys: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, E>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(keys)
-            .fetch::<m![Cache % 8, Head % 32 / 16], m![Head % 16]>()
-            .switch::<Slice<KvHeads, Groups>, m![
-                Cache % 8,
-                Head % 32 / 16,
-                Cache / 8 % 8,
-                Cache / 64,
-                Head / 32
-            ]>(SwitchConfig::Broadcast01 {
-                slice1: 8,
-                slice0: 8,
-                time0: 1,
-            })
-            .collect::<m![
-                Cache % 8,
-                Head % 32 / 16,
-                Cache / 8 % 8,
-                Cache / 64,
-                Head / 32
-            ], m![Head % 16]>()
-            .to_trf()
+        Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Routed<
+                Packets<
+                    m![
+                        Cache % 8,
+                        Head % 32 / 16,
+                        Cache / 8 % 8,
+                        Cache / 64,
+                        Head / 32
+                    ],
+                    m![Head % 16],
+                    m![Head % 16],
+                    m![Cache % 8, Head % 32 / 16],
+                    m![Head % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            context,
+            (
+                keys,
+                SwitchConfig::Broadcast01 {
+                    slice1: 8,
+                    slice0: 8,
+                    time0: 1,
+                },
+            ),
+        )
     }
 }
 
@@ -379,19 +390,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
         context: &mut Device,
         values: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>,
     ) -> Self::Output {
-        context
-            .sub
-            .begin(values)
-            .fetch::<m![Head % 8, Head % 16 / 8], m![Cache % 16]>()
-            .switch::<Slice<KvHeads, Groups>, m![Head % 8, Head % 16 / 8, Head / 16, Cache / 16]>(
+        Contramap::<
+            TrfTensor<_, _, _, _, _, _>,
+            Routed<
+                Packets<
+                    m![Head % 8, Head % 16 / 8, Head / 16, Cache / 16],
+                    m![Cache % 16],
+                    m![Cache % 16],
+                    m![Head % 8, Head % 16 / 8],
+                    m![Cache % 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            context,
+            (
+                values,
                 SwitchConfig::Broadcast01 {
                     slice1: 8,
                     slice0: 8,
                     time0: 1,
                 },
-            )
-            .collect::<m![Head % 8, Head % 16 / 8, Head / 16, Cache / 16], m![Cache % 16]>()
-            .to_trf()
+            ),
+        )
     }
 }
 

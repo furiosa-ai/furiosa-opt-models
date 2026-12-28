@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, ZipWith};
+use crate::ops::primitives::{Contramap, Down, Fold, Map, Monoid, Packets, ZipWith};
 
 pub(crate) const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -20,6 +20,18 @@ pub(crate) type Running<KvHeads, Groups, T> = DmTensor<
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
     m![{ Symbol<T> }, Rows % 8, 1 # 8],
+>;
+
+/// The weighted values of `S` panels of a tile, summed in every lane.
+type PanelSum<KvHeads, Groups, Head, S> = Fold<
+    { Monoid::Sum },
+    DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Head]>,
+    Down<
+        S,
+        Packets<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>,
+        m![Rows % 8, Head / 8],
+        m![Head % 8],
+    >,
 >;
 
 /// A group's tiles of a state owner: an owner of its own, or its group's half of a pair's.
@@ -196,16 +208,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
                 .view()
                 .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(at),
         );
-        let top: Scalar<KvHeads, Groups> = context
-            .main
-            .begin(lse.clone())
-            .fetch::<m![Rows % 8], m![1 # 8]>()
-            .collect::<m![Rows % 8], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Max, &held)
-            .vector_final()
-            .to_vrf(&mut context.sub);
+        let top: Scalar<KvHeads, Groups> = Map::<
+            VrfTensor<f32, _, _, _, _>,
+            Packets<m![Rows % 8], m![1 # 8]>,
+        >::on(Main, |x| x.max(&held))
+        .forward(context, lse.clone());
         let old_mass = Module::forward(
             &Shift,
             &mut *context,
@@ -239,18 +246,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
         let divisor = Module::forward(&Operand, &mut *context, sum.view());
         let share =
             |context: &mut Device, mass: &Local<KvHeads, Groups>| -> Scalar<KvHeads, Groups> {
-                context
-                    .main
-                    .begin(mass.view())
-                    .fetch::<m![Rows % 8], m![1 # 8]>()
-                    .collect::<m![Rows % 8], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_div(&divisor)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf(&mut context.sub)
+                Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Rows % 8], m![1 # 8]>>::on(Main, |x| {
+                    x.first().div(&divisor).pad()
+                })
+                .forward(context, mass.view())
             };
         let old_share = share(context, &old_mass);
         let old_value = Module::forward(
@@ -344,21 +343,20 @@ impl<
                     .view()
                     .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
             );
-            context.main.begin(partials.view().tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t))
-                .fetch::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-                .collect::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Rows % 8, Head / 8, { Symbol<S> }, Head % 8 / 4],
-                    m![Head % 4]>()
-                .vector_intra_slice_reduce::<S, m![Rows % 8, Head / 8, Head % 8 / 4], m![Head % 4]>(
-                    IntraSliceReduceOpF32::Add,
-                )
-                .vector_fp_div(&total)
-                .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .vector_final()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(carry.tile_mut(t));
+            PanelSum::<KvHeads, Groups, Head, S>::on(
+                Main,
+                |x| x.narrow(),
+                |sum| sum.div(&total).widen(),
+            )
+            .forward(
+                context,
+                (
+                    partials
+                        .view()
+                        .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
+                    carry.tile_mut(t),
+                ),
+            );
         }
     }
 }
@@ -424,25 +422,12 @@ impl<
             .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
                 m![{ TileOf<T> }, { Symbol<S> } # ({ Symbol<W> }), Rows % 8, Head]>()
         };
-        context
-            .main
-            .begin(panels)
-            .fetch::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-            .collect::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Rows % 8, Head / 8, { Symbol<S> }, Head % 8 / 4],
-                m![Head % 4],
-            >()
-            .vector_intra_slice_reduce::<S, m![Rows % 8, Head / 8, Head % 8 / 4], m![Head % 4]>(
-                IntraSliceReduceOpF32::Add,
-            )
-            .vector_fp_div(&total)
-            .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .commit_trim::<m![Head % 8]>()
-            .commit_view(carry.tile_mut(t));
+        PanelSum::<KvHeads, Groups, Head, S>::on(
+            Main,
+            |x| x.narrow(),
+            |sum| sum.div(&total).widen(),
+        )
+        .forward(context, (panels, carry.tile_mut(t)));
     }
 }
 
@@ -524,40 +509,31 @@ impl<
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
                 m![Rows % 8, Head],
-            > = context
-                .main
-                .begin(carry.tile(t))
-                .fetch::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .collect::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Rows % 8, Head / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &kept)
-                .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .vector_final()
-                .to_vrf(&mut context.sub);
+            > = Map::<
+                VrfTensor<f32, _, _, _, _>,
+                Packets<m![Rows % 8, Head / 8], m![Head % 8]>,
+            >::on(Main, |x| x.narrow().mul(&kept).widen())
+            .forward(context, carry.tile(t));
             let divisor = Module::forward(
                 &Operand,
                 &mut *context,
                 mass.view()
                     .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
             );
-            context.main.begin(partials.view().tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t))
-                .fetch::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-                .collect::<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Rows % 8, Head / 8, { Symbol<S> }, Head % 8 / 4],
-                    m![Head % 4]>()
-                .vector_intra_slice_reduce::<S, m![Rows % 8, Head / 8, Head % 8 / 4], m![Head % 4]>(
-                    IntraSliceReduceOpF32::Add,
-                )
-                .vector_fp_div(&divisor)
-                .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
-                .vector_clip(ClipBinaryOpF32::Add, &old)
-                .vector_final()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(carry.tile_mut(t));
+            PanelSum::<KvHeads, Groups, Head, S>::on(
+                Main,
+                |x| x.narrow(),
+                |sum| sum.div(&divisor).widen().plus(&old),
+            )
+            .forward(
+                context,
+                (
+                    partials
+                        .view()
+                        .tile::<m![{ Symbol<T> }], 1, Panels<Head, T, S>>(t),
+                    carry.tile_mut(t),
+                ),
+            );
         }
     }
 }

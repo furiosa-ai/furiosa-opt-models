@@ -14,6 +14,9 @@ use super::kernel::{Tiling, Unrounded};
 use super::{Matrix, tiling};
 use crate::Module;
 use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Main;
+use crate::ops::primitives::Map;
+use crate::ops::primitives::Packets;
 use crate::ops::primitives::fold::dot::rounded::Rounded;
 use crate::ops::primitives::fold::dot::rows::packets;
 use crate::ops::primitives::method::{Direct, Sub};
@@ -656,21 +659,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             self.view()
                 .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O]>(pass)
                 .to_dm(&mut device.tdma);
-        device
-            .main
-            .begin(in_dm.view())
-            .fetch::<Group<I, O, R>, m![O % 8]>()
-            .collect::<Group<I, O, R>, m![O % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
-            )
-            .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub)
+        Map::<VrfTensor<f32, _, _, _, _>, Packets<Group<I, O, R>, m![O % 8]>>::on(Main, |x| {
+            x.narrow()
+                .mul(const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 })
+                .widen()
+        })
+        .forward(device, in_dm.view())
     }
 
     fn contract<D: Rounding, E: M>(

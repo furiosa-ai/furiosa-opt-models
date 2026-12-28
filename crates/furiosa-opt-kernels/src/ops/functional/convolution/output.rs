@@ -10,6 +10,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
 use crate::Module;
+use crate::ops::primitives::Contramap;
+use crate::ops::primitives::Ordered;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::method::Sub;
 use crate::tensor::parallel::Chip;
 
 pub use super::{Band, Lag, Lane, Term};
@@ -57,12 +61,20 @@ where
         let band: DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane, Term, Lag, C]> =
             self.band.borrow().to_dm(&mut device.tdma);
         let register: TrfTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane], m![Term, Lag, C # 16]> =
-            device
-                .sub
-                .begin(band.view())
-                .fetch::<m![Lane, Term, Lag], m![C]>()
-                .collect::<m![Lane, Term, Lag], m![C # 16]>()
-                .to_trf();
+            Contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                Ordered<
+                    Packets<
+                        m![Lane, Term, Lag],
+                        m![C # 16],
+                        m![C # 16],
+                        m![Lane, Term, Lag],
+                        m![C],
+                    >,
+                    Sub,
+                >,
+            >::new()
+            .forward(device, band.view());
         let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lane]> =
             device
                 .main

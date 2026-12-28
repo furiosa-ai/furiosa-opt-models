@@ -6,6 +6,9 @@ use core::marker::PhantomData;
 
 use super::tiling::{self, BAND, Routing};
 use crate::Module;
+use crate::ops::primitives::Main;
+use crate::ops::primitives::Map;
+use crate::ops::primitives::Packets;
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
 
@@ -1241,21 +1244,13 @@ impl<'i, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, E: M, X: M
                 m![Out % ({ Block<In, Out> }), 1 # 8],
             > = Contraction::<In, Out>::to_dm(device, bias, slab);
             Offset(
-                device
-                    .main
-                    .begin(in_dm.view())
-                    .fetch::<m![Out % ({ Block<In, Out> })], m![1 # 8]>()
-                    .collect::<m![Out % ({ Block<In, Out> })], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(
-                        FpBinaryOp::MulF(FpMulAlu::Mul0),
-                        const { 1.0 / <Parts<In, Out> as M>::SIZE as f32 },
-                    )
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf(&mut device.sub),
+                Map::<
+                    VrfTensor<f32, _, _, _, _>,
+                    Packets<m![Out % ({ Block<In, Out> })], m![1 # 8]>,
+                >::on(
+                    Main,
+                    |x| x.first().mul(const { 1.0 / <Parts<In, Out> as M>::SIZE as f32 }).pad(),
+                ).forward(device, in_dm.view()),
             )
         })
     }

@@ -83,7 +83,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/full/paged/append/fresh.rs",
     "src/ops/functional/attention/full/paged/append/history.rs",
     "src/ops/functional/attention/full/paged/append/panel.rs",
-    "src/ops/functional/attention/full/paged/append/state.rs",
     "src/ops/functional/attention/full/paged/append/wide_causal.rs",
     "src/ops/functional/attention/full/paged/causal/resident/state.rs",
     "src/ops/functional/attention/full/paged/causal/streamed/score.rs",
@@ -91,17 +90,14 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/full/paged/gqa/items/slots/attend.rs",
     "src/ops/functional/attention/gqa/shard.rs",
     "src/ops/functional/attention/output.rs",
-    "src/ops/functional/attention/softmax/merge.rs",
     "src/ops/functional/convolution/mod.rs",
     "src/ops/functional/linear/affine/output/fp8/scale.rs",
     "src/ops/functional/linear/affine/query/fp8/value.rs",
     "src/ops/functional/linear/fp8/block.rs",
-    "src/ops/functional/linear/kernel.rs",
     "src/ops/functional/linear/nvfp4/rows.rs",
     "src/ops/functional/linear/nvfp4/summed.rs",
     "src/ops/functional/linear/quantize.rs",
     "src/ops/functional/linear/restore.rs",
-    "src/ops/functional/linear/rows.rs",
     "src/ops/functional/linear/split.rs",
     "src/ops/functional/linear/stream.rs",
     "src/ops/functional/linear/vector.rs",
@@ -111,7 +107,6 @@ const OPERATORS: &[&str] = &[
 /// Files that still run their own passes, and name no operator.
 const PASSES: &[&str] = &[
     "src/ops/functional/activation/swiglu/spans/fp8/contract.rs",
-    "src/ops/functional/activation/swiglu/spans/fp8/down.rs",
     "src/ops/functional/attention/full/paged/causal/streamed/mask.rs",
     "src/ops/functional/attention/producer/key_value.rs",
     "src/ops/functional/attention/producer/leaves.rs",
@@ -120,6 +115,8 @@ const PASSES: &[&str] = &[
     "src/ops/functional/convolution/transpose.rs",
     "src/ops/functional/linear/affine/query/fp8/mod.rs",
     "src/ops/functional/linear/decode.rs",
+    "src/ops/functional/linear/kernel.rs",
+    "src/ops/functional/linear/rows.rs",
 ];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.

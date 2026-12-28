@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::Module;
+use crate::ops::primitives::Packets;
 
 /// Gives every slice the key positions of a span.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -77,16 +78,11 @@ impl<Chips: M + 'static, KvHeads: AxisName, const BY: i32> Module<&Placed<Chips,
     type Output = Bound<Chips, KvHeads>;
 
     fn forward(&self, device: &mut Device, placed: &Placed<Chips, KvHeads>) -> Self::Output {
-        device
-            .main
-            .begin(placed.view())
-            .fetch::<m![{ Q<KvHeads> } % 4], m![1 # 8]>()
-            .collect::<m![{ Q<KvHeads> } % 4], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::AddFxp, BY)
-            .vector_final()
-            .to_vrf(&mut device.sub)
+        Map::<VrfTensor<i32, _, _, _, _>, Packets<m![{ Q<KvHeads> } % 4], m![1 # 8]>>::on(
+            Main,
+            |x| x.add(BY),
+        )
+        .forward(device, placed.view())
     }
 }
 
@@ -184,16 +180,11 @@ impl<Chips: M + 'static, KvHeads: AxisName, const BY: i32> Module<&Spaced<Chips,
         VrfTensor<i32, Chips, Cluster<KvHeads>, Spread<KvHeads>, m![{ K<KvHeads> } % 4, 1 # 8]>;
 
     fn forward(&self, device: &mut Device, shifted: &Spaced<Chips, KvHeads>) -> Self::Output {
-        device
-            .main
-            .begin(shifted.view())
-            .fetch::<m![{ K<KvHeads> } % 4], m![1 # 8]>()
-            .collect::<m![{ K<KvHeads> } % 4], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, BY)
-            .vector_final()
-            .to_vrf(&mut device.sub)
+        Map::<VrfTensor<i32, _, _, _, _>, Packets<m![{ K<KvHeads> } % 4], m![1 # 8]>>::on(
+            Main,
+            |x| x.sub_sat(BY),
+        )
+        .forward(device, shifted.view())
     }
 }
 

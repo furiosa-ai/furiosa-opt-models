@@ -1,4 +1,7 @@
 use super::*;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
 use crate::ops::primitives::method::{Main, Sub};
 use crate::ops::primitives::{Contramap, Interleave, Map, Packets, Prefix, Routed, ZipWith};
 
@@ -41,32 +44,88 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             usize,
         ),
     ) {
-        context.main.begin(weight.view())
-            .fetch::<m![Rows % 16 / 8, { Out<Intermediate> } / 4, { Out<Intermediate> } % 4 / 2,
-                Rows / (Rows / 4), { K<Hidden> } / 32],
-                m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32]>()
-            .collect::<m![Rows % 16 / 8, { Out<Intermediate> } / 2, Rows / (Rows / 4),
-                { K<Hidden> } / 32, { Out<Intermediate> } % 2], m![{ K<Hidden> } % 32]>()
-            .contract_outer::<m![Rows % 16 / 8, { Out<Intermediate> } / 2, Rows / (Rows / 4),
-                { K<Hidden> } / 32, Rows % (Rows / 4) / (Rows / 8)],
-                m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32], _, _, _>(lanes)
-            .contract_packet::<m![{ Out<Intermediate> } % 2]>()
-            .contract_time::<m![Rows % 16 / 8, { Out<Intermediate> } / 2, Rows / (Rows / 8)]>()
-            .contract_lane::<m![Rows % 16 / 8, { Out<Intermediate> } / 2, Rows / (Rows / 8),
-                { Out<Intermediate> } % 2], m![Rows % 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<Slice<Intermediate, Rows>,
-                m![Rows % 16 / 8, { Out<Intermediate> }]>(InterSliceReduceOpF32::Add)
-            .vector_final().cast::<bf16, m![Rows % 8 # 16]>()
-            .transpose::<m![Rows % 16 / 8, { Out<Intermediate> } / 4, Rows % 8],
-                m![{ Out<Intermediate> } % 4 # 16]>().commit_trim::<m![{ Out<Intermediate> } % 4]>()
-            .commit_prefix::<m![Rows % 16 / 8], _, _>(output.view_mut()
-                .tile::<m![Term], 1,
-                    m![Rows % (Rows / 8), Term = 1 #{!} 2, { Out<Intermediate> }]>(term)
-                .tile::<m![Rows % (Rows / 8) / 16], 1,
-                    m![Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128), Rows % 16,
-                        Term = 1 #{!} 2, { Out<Intermediate> }]>(wave),
-                (rows + 63) / 64 - 2 * wave);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, _, _, Slice<Intermediate, Rows>, m![1]>,
+            Products<
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        { Out<Intermediate> } / 4,
+                        { Out<Intermediate> } % 4 / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32
+                    ],
+                    m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32,
+                        { Out<Intermediate> } % 2
+                    ],
+                    m![{ K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32,
+                        Rows % (Rows / 4) / (Rows / 8)
+                    ],
+                    m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![Rows % 16 / 8, { Out<Intermediate> } / 2, Rows / (Rows / 8)],
+                    m![{ Out<Intermediate> } % 2],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 8),
+                        { Out<Intermediate> } % 2
+                    ],
+                    m![Rows % 8],
+                >,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<
+                _,
+                m![Rows % 16 / 8, { Out<Intermediate> } / 4, Rows % 8],
+                m![{ Out<Intermediate> } % 4],
+            >::new(
+                Between::<m![Rows % 16 / 8, { Out<Intermediate> }]>::new(),
+            ),
+        ).forward(
+            &mut *context,
+            (
+                weight.view(),
+                lanes,
+                (
+                    output.view_mut().tile::<
+                        m![Term],
+                        1,
+                        m![Rows % (Rows / 8), Term = 1 #{!} 2, { Out<Intermediate> }],
+                    >(term).tile::<
+                        m![Rows % (Rows / 8) / 16],
+                        1,
+                        m![
+                            Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128),
+                            Rows % 16,
+                            Term = 1 #{!} 2,
+                            { Out<Intermediate> }
+                        ],
+                    >(wave),
+                    Prefix::<m![Rows % 16 / 8]>::new((rows + 63) / 64 - 2 * wave),
+                ),
+            ),
+        );
     }
 }
 
@@ -96,31 +155,83 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
             usize,
         ),
     ) {
-        context.main.begin(weight.view())
-            .fetch::<m![Rows % 16 / 8, Term, { Out<Intermediate> } / 4,
-                { Out<Intermediate> } % 4 / 2, Rows / (Rows / 4), { K<Hidden> } / 32],
-                m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32]>()
-            .collect::<m![Rows % 16 / 8, Term, { Out<Intermediate> } / 2, Rows / (Rows / 4),
-                { K<Hidden> } / 32, { Out<Intermediate> } % 2], m![{ K<Hidden> } % 32]>()
-            .contract_outer::<m![Rows % 16 / 8, Term, { Out<Intermediate> } / 2,
-                Rows / (Rows / 4), { K<Hidden> } / 32, Rows % (Rows / 4) / (Rows / 8)],
-                m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32], _, _, _>(lanes)
-            .contract_packet::<m![{ Out<Intermediate> } % 2]>()
-            .contract_time::<
-                m![Rows % 16 / 8, Term, { Out<Intermediate> } / 2, Rows / (Rows / 8)]
-            >()
-            .contract_lane::<m![Rows % 16 / 8, Term, { Out<Intermediate> } / 2,
-                Rows / (Rows / 8), { Out<Intermediate> } % 2], m![Rows % 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<Slice<Intermediate, Rows>,
-                m![Rows % 16 / 8, Term, { Out<Intermediate> }]>(InterSliceReduceOpF32::Add)
-            .vector_final().cast::<bf16, m![Rows % 8 # 16]>()
-            .transpose::<m![Rows % 16 / 8, Term, { Out<Intermediate> } / 4, Rows % 8],
-                m![{ Out<Intermediate> } % 4 # 16]>().commit_trim::<m![{ Out<Intermediate> } % 4]>()
-            .commit_prefix::<m![Rows % 16 / 8], _, _>(output.view_mut()
-                .tile::<m![Rows % (Rows / 8) / 16], 1,
-                    m![Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128), Rows % 16,
-                        Term, { Out<Intermediate> }]>(wave), (rows + 63) / 64 - 2 * wave);
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, _, _, Slice<Intermediate, Rows>, m![1]>,
+            Products<
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        Term,
+                        { Out<Intermediate> } / 4,
+                        { Out<Intermediate> } % 4 / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32
+                    ],
+                    m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        Term,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32,
+                        { Out<Intermediate> } % 2
+                    ],
+                    m![{ K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        Term,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 4),
+                        { K<Hidden> } / 32,
+                        Rows % (Rows / 4) / (Rows / 8)
+                    ],
+                    m![{ Out<Intermediate> } % 2, { K<Hidden> } % 32],
+                >,
+                Packets<
+                    m![Rows % 16 / 8, Term, { Out<Intermediate> } / 2, Rows / (Rows / 8)],
+                    m![{ Out<Intermediate> } % 2],
+                >,
+                Packets<
+                    m![
+                        Rows % 16 / 8,
+                        Term,
+                        { Out<Intermediate> } / 2,
+                        Rows / (Rows / 8),
+                        { Out<Intermediate> } % 2
+                    ],
+                    m![Rows % 8],
+                >,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<
+                _,
+                m![Rows % 16 / 8, Term, { Out<Intermediate> } / 4, Rows % 8],
+                m![{ Out<Intermediate> } % 4],
+            >::new(Between::<m![Rows % 16 / 8, Term, { Out<Intermediate> }]>::new()),
+        )
+        .forward(
+            &mut *context,
+            (
+                weight.view(),
+                lanes,
+                (
+                    output.view_mut().tile::<m![Rows % (Rows / 8) / 16], 1, m![
+                        Rows % (Rows / 8) / 16 = 1 #{!} (Rows / 128),
+                        Rows % 16,
+                        Term,
+                        { Out<Intermediate> }
+                    ]>(wave),
+                    Prefix::<m![Rows % 16 / 8]>::new((rows + 63) / 64 - 2 * wave),
+                ),
+            ),
+        );
     }
 }
 

@@ -84,11 +84,12 @@ impl<From: M, To: M, Time: M> Path<From, To> for Through<Time> {
 /// What a contraction does to its sums before it stores them in the slices `To`.
 pub trait Finish<Chip, Cluster, Slice, To, Sums, Out> {
     type Time: M;
+    type Packet: M;
 
     fn finish<'l>(
         &self,
         sums: Summed<'l, Chip, Cluster, Slice, Sums>,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Self::Time, Sums::Kept>
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Self::Time, Self::Packet>
     where
         Chip: M,
         Cluster: M,
@@ -114,6 +115,7 @@ impl<Chip, Cluster, Slice, Sums: Order, Out> Finish<Chip, Cluster, Slice, Slice,
     for Plain
 {
     type Time = Sums::Time;
+    type Packet = Sums::Kept;
 
     fn finish<'l>(
         &self,
@@ -133,6 +135,7 @@ impl<Chip, Cluster, Slice, To, Sums: Order, Out, Rows: M>
     Finish<Chip, Cluster, Slice, To, Sums, Out> for Between<Rows>
 {
     type Time = Rows;
+    type Packet = Sums::Kept;
 
     fn finish<'l>(
         &self,
@@ -177,6 +180,7 @@ where
     Stashed: StashState,
 {
     type Time = Sums::Time;
+    type Packet = Sums::Kept;
 
     fn finish<'l>(
         &self,
@@ -187,6 +191,96 @@ where
     {
         let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
         Out::trim((self.0)(stream).0.vector_final())
+    }
+}
+
+/// The sums that `End` leaves, `Kept` of the rows of each lane beside each other: `Time` packets of
+/// them.
+pub struct Turned<End, Time, Kept>(End, PhantomData<(Time, Kept)>);
+
+impl<End, Time, Kept> Turned<End, Time, Kept> {
+    pub const fn new(end: End) -> Self {
+        Self(end, PhantomData)
+    }
+}
+
+impl<Chip, Cluster, Slice, To, Sums: Order, Out, Rows: M, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, To, Sums, Out> for Turned<Between<Rows>, Time, Kept>
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, To, Time, Kept>
+    where
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        To: M,
+        Out: Float,
+    {
+        Out::turn(
+            sums.vector_init()
+                .vector_inter_slice_reduce::<To, Rows>(InterSliceReduceOpF32::Add)
+                .vector_final(),
+        )
+    }
+}
+
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out, F, Stage, Stashed, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Mapped<F>, Time, Kept>
+where
+    F: for<'l> Fn(
+        Eight<'l, { Tu::Main }, Tag, Chip, Cluster, Slice, Sums::Time, Sums::Packet>,
+    ) -> Eight<
+        'l,
+        { Tu::Main },
+        Stage,
+        Chip,
+        Cluster,
+        Slice,
+        Sums::Time,
+        Sums::Packet,
+        f32,
+        Stashed,
+    >,
+    Stage: stage::Stage,
+    Stashed: StashState,
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
+    where
+        Out: Float,
+    {
+        let stream = Lanes(sums.vector_init().vector_intra_slice_tag(TagMode::Zero));
+        Out::turn((self.0.0)(stream).0.vector_final())
+    }
+}
+
+/// The sums times one number, on the unit before the vector engine's lanes.
+pub struct Scaled(pub f32);
+
+impl<Chip: M, Cluster: M, Slice: M, Sums: Order, Out, Time: M, Kept: M>
+    Finish<Chip, Cluster, Slice, Slice, Sums, Out> for Turned<Scaled, Time, Kept>
+{
+    type Time = Time;
+    type Packet = Kept;
+
+    fn finish<'l>(
+        &self,
+        sums: Summed<'l, Chip, Cluster, Slice, Sums>,
+    ) -> CommitTrimTensor<'l, { Tu::Main }, Out, Chip, Cluster, Slice, Time, Kept>
+    where
+        Out: Float,
+    {
+        Out::turn(sums.vector_init().vector_scale(self.0.0).vector_final())
     }
 }
 

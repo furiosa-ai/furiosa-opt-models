@@ -15,6 +15,10 @@ use super::{
     Ready, Register, Rows, Span, Sweep, Trip, Unit, Visibility, Weigh,
 };
 use crate::Module;
+use crate::ops::primitives::Fold;
+use crate::ops::primitives::Monoid;
+use crate::ops::primitives::Packets;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay};
 use crate::tensor::parallel::Chip;
 
 axes![HalfSpan = 1024];
@@ -274,22 +278,22 @@ impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for MultiplyHalf {
         type Steps = m![{ Fetch }, Channel / 8];
         type Sums = m![Rows % 16 / 2, Rows % 512 / 16, Channel / 8];
         let mut product = Product::<Chips>::new();
-        device
-            .main
-            .begin(weights.view())
-            .fetch::<Fetch, m![Rows % 2, HalfSpan % 16]>()
-            .collect::<m![{ Fetch }, Rows % 2], m![HalfSpan % 16]>()
-            .contract_outer::<Steps, m![Rows % 2, HalfSpan % 16], _, _, _>(&value)
-            .contract_packet::<m![Rows % 2]>()
-            .contract_time::<Sums>()
-            .contract_lane::<m![{ Sums }, Rows % 2], m![Channel % 8]>(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<QuerySlices, m![Rows % 16 / 2, Channel / 8, Rows % 2]>(
-                InterSliceReduceOpF32::Add,
-            )
-            .vector_final()
-            .commit_trim::<m![Channel % 8]>()
-            .commit_view(product.view_mut());
+        Fold::<
+            { Monoid::Sum },
+            DmTensor<f32, _, _, QuerySlices, m![1]>,
+            Products<
+                Packets<Fetch, m![Rows % 2, HalfSpan % 16]>,
+                Packets<m![{ Fetch }, Rows % 2], m![HalfSpan % 16]>,
+                Packets<Steps, m![Rows % 2, HalfSpan % 16]>,
+                Packets<Sums, m![Rows % 2]>,
+                Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Between::<m![Rows % 16 / 2, Channel / 8, Rows % 2]>::new(),
+        )
+        .forward(&mut *device, (weights.view(), &value, product.view_mut()));
         product
     }
 }
