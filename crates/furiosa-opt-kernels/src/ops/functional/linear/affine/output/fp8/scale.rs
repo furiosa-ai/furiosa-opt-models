@@ -1,7 +1,7 @@
 use super::*;
 use crate::Module;
-use crate::ops::primitives::Contramap;
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Contramap, Map, Prefix};
 use crate::ops::primitives::{Packets, Routed};
 
 /// The row scales, gathered into the slices that rescale the partial sums.
@@ -91,42 +91,26 @@ impl<
     ) -> Self::Output {
         let (row, channel) = factors(context, scales, channels);
         let mut output = tiles::Partial::new();
-        context
-            .main
-            .begin(partial.view())
-            .fetch::<m![
-                Capacity % (Capacity / 4) / 8,
-                Capacity / (Capacity / 4),
-                Capacity % 8,
-                Hidden % 16 / 8
-            ], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![
-                Capacity % (Capacity / 4) / 8,
-                Capacity / (Capacity / 4),
-                Capacity % 8,
-                Hidden % 16 / 8
-            ], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![
-                Capacity % (Capacity / 4) / 8,
-                Capacity / (Capacity / 4),
-                Capacity % 8,
-                Hidden % 16 / 4
-            ], m![Hidden % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &row)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &channel)
-            .vector_widen_concat::<m![
-                Capacity % (Capacity / 4) / 8,
-                Capacity / (Capacity / 4),
-                Capacity % 8,
-                Hidden % 16 / 8
-            ], m![Hidden % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit_prefix::<m![Capacity % (Capacity / 4) / 8], _, _>(output.view_mut(), waves);
+        Map::<
+            DmTensor<bf16, _, _, _, m![1]>,
+            Packets<
+                m![
+                    Capacity % (Capacity / 4) / 8,
+                    Capacity / (Capacity / 4),
+                    Capacity % 8,
+                    Hidden % 16 / 8
+                ],
+                m![Hidden % 8],
+            >,
+        >::on(Main, |x| x.narrow().mul(&row).mul1(&channel).widen())
+        .forward(
+            context,
+            (
+                partial.view(),
+                output.view_mut(),
+                Prefix::<m![Capacity % (Capacity / 4) / 8]>::new(waves),
+            ),
+        );
         output
     }
 }

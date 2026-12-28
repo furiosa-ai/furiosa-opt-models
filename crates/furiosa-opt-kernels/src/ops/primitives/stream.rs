@@ -288,6 +288,13 @@ impl<
         Lanes(self.0.vector_fp_unary(FpUnaryOp::Sqrt))
     }
 
+    pub fn cos(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
+    where
+        Stage: CanTransitionTo<Fp>,
+    {
+        Lanes(self.0.vector_fp_unary(FpUnaryOp::Cos))
+    }
+
     pub fn sin(self) -> Past4<'l, T, Fp, X, C, S, Time, Packet, Stashed, ORDER>
     where
         Stage: CanTransitionTo<Fp>,

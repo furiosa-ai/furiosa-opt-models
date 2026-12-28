@@ -5,6 +5,8 @@ pub(crate) use super::{
 };
 use crate::ops::functional::linear::query::group::Group;
 use crate::ops::functional::normalization::Scaled;
+use crate::ops::primitives::fold::dot::products::{Between, Products, Stay, Turned};
+use crate::ops::primitives::{Fold, Monoid, Packets, Prefix};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use crate::{Module, ops::functional::linear::Affine};
@@ -116,33 +118,31 @@ impl<Hidden: AxisName, Head: AxisName, G: Group, Heads: AxisName, Spread: M, Loc
             Reduced<G, Heads, Spread>,
             m![{ Local }, Tile % 8, Head],
         > = DmTensor::new();
-        let products = context.main.begin(weight.view())
-            .fetch::<Outputs<Heads, Head>, m![Hidden % 64]>()
-            .collect::<m![{ Outputs<Heads, Head> }, Hidden % 64 / 32], m![Hidden % 32]>()
-            .contract_outer::<
-                m![{ Outputs<Heads, Head> }, G, Tile / 8],
-                m![Hidden % 64],
-                _,
-                _,
-                _,
-            >(lanes)
-            .contract_packet::<m![1]>()
-            .contract_time::<m![{ Outputs<Heads, Head> }, G, Tile / 8]>()
-            .contract_lane::<
-                m![{ Outputs<Heads, Head> }, G, Tile / 8],
-                m![Tile % 8],
-            >(LaneMode::Interleaved)
-            .vector_init()
-            .vector_inter_slice_reduce::<Reduced<G, Heads, Spread>,
-                m![{ Local }, Head / 64, Head % 64]>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .cast::<bf16, m![Tile % 8 # 16]>()
-            .transpose::<m![{ Local }, Head / 64, Head % 64 / 4, Tile % 8], m![Head % 4 # 16]>()
-            .commit_trim::<m![Head % 4]>();
+        let products = Fold::<
+            { Monoid::Sum },
+            DmTensor<bf16, _, _, Reduced<G, Heads, Spread>, m![1]>,
+            Products<
+                Packets<Outputs<Heads, Head>, m![Hidden % 64]>,
+                Packets<m![{ Outputs<Heads, Head> }, Hidden % 64 / 32], m![Hidden % 32]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![Hidden % 64]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![1]>,
+                Packets<m![{ Outputs<Heads, Head> }, G, Tile / 8], m![Tile % 8]>,
+            >,
+        >::products(
+            Stay,
+            LaneMode::Interleaved,
+            Turned::<_, m![{ Local }, Head / 64, Head % 64 / 4, Tile % 8], m![Head % 4]>::new(
+                Between::<m![{ Local }, Head / 64, Head % 64]>::new(),
+            ),
+        );
         if const { G::SIZE == 1 } {
-            products.commit_prefix::<m![Tile / 8], _, _>(output.view_mut(), groups)
+            let live = Prefix::<m![Tile / 8]>::new(groups);
+            products.forward(
+                &mut *context,
+                (weight.view(), lanes, (output.view_mut(), live)),
+            );
         } else {
-            products.commit_view(output.view_mut())
+            products.forward(&mut *context, (weight.view(), lanes, output.view_mut()));
         }
         // SAFETY: BF16's slice names for Reduced's slices; no sum moves.
         Scaled::new(unsafe { output.reshape() })

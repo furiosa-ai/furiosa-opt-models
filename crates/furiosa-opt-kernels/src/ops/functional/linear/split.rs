@@ -745,31 +745,32 @@ where
                 Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                     .forward(device, time.view());
             let mut waves = Tiles::<X>::new();
-            let wave = |device: &mut Device, op: FpUnaryOp, waves: &mut Tiles<X>, part: usize| {
-                device
-                    .main
-                    .begin(frequencies.view())
-                    .fetch::<m![Frequency / 8], m![Frequency % 8]>()
-                    .collect::<m![Frequency / 8], m![Frequency % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<
-                        m![Frequency / 8, Frequency % 8 / 4 % 2],
-                        m![Frequency % 4],
-                    >()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &time)
-                    .vector_fp_unary(op)
-                    .vector_widen_concat::<m![Frequency / 8], m![Frequency % 8]>()
-                    .vector_final()
-                    .commit_trim::<m![Frequency % 8]>()
-                    .commit_view(
-                        waves
-                            .view_mut()
-                            .tile::<m![Part], 1, m![Part = 1 #{!} 2, Frequency]>(part),
-                    );
-            };
-            wave(device, FpUnaryOp::Cos, &mut waves, 0);
-            wave(device, FpUnaryOp::Sin, &mut waves, 1);
+            Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::on(
+                Main,
+                |x| x.narrow().mul(&time).cos().widen(),
+            )
+            .forward(
+                &mut *device,
+                (
+                    frequencies.view(),
+                    waves
+                        .view_mut()
+                        .tile::<m![Part], 1, m![Part = 1 #{!} 2, Frequency]>(0),
+                ),
+            );
+            Map::<DmTensor<_, _, _, _, m![1]>, Packets<m![Frequency / 8], m![Frequency % 8]>>::on(
+                Main,
+                |x| x.narrow().mul(&time).sin().widen(),
+            )
+            .forward(
+                &mut *device,
+                (
+                    frequencies.view(),
+                    waves
+                        .view_mut()
+                        .tile::<m![Part], 1, m![Part = 1 #{!} 2, Frequency]>(1),
+                ),
+            );
             waves.view().to_hbm_view(
                 &mut device.tdma,
                 // SAFETY: a sinusoid is its cosines, then its sines, and the tiles split the rows

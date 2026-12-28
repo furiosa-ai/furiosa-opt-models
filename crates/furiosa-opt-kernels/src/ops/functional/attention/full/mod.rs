@@ -1260,9 +1260,12 @@ pub(crate) mod heads {
     /// Head rows a tile at a time, row-major or head-major, each slice 512 bytes of a row; the
     /// next tile arrives, and the last one stores, while the current one computes.
     pub(crate) mod tiles {
+        use crate::Module as _;
         use crate::ops::functional::normalization::{Root, Scale, Squares};
         use crate::ops::primitives::Contramap;
+        use crate::ops::primitives::method::Main;
         use crate::ops::primitives::method::{Direct, Sub};
+        use crate::ops::primitives::{Map, Packets};
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
@@ -1868,14 +1871,20 @@ pub(crate) mod heads {
                         Chips,
                         Half<Width, Head>,
                         Slices<Width, Head>,
-                        m![{ Q }, Head / 8, Head % 8 / 4 % 2],
-                        m![Head % 4],
+                        m![{ m![{ Q }, Head / 8] }, { m![Head % 8] } / 4],
+                        m![{ m![Head % 8] } % 4],
                     >,
                 > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
             Epsilon: Copy
                 + IntoBranchedOperand<
                     f32,
-                    VeTensorShape<Chips, Half<Width, Head>, Slices<Width, Head>, Q, m![1 # 4]>,
+                    VeTensorShape<
+                        Chips,
+                        Half<Width, Head>,
+                        Slices<Width, Head>,
+                        m![{ Q }],
+                        m![{ m![1 # 8] } % 4],
+                    >,
                 > + StashTransition<Fresh, f32, { stage::Way::Way4 }, Next = Fresh>,
         {
             fn apply(
@@ -1893,35 +1902,17 @@ pub(crate) mod heads {
                     .vector_final()
                     .commit_trim::<m![1 # 8]>()
                     .commit();
-                let rms: RowOperand<Width, Head, Chips, Q> = device
-                    .sub
-                    .begin(mean.view())
-                    .fetch::<m![{ Q }], m![1 # 8]>()
-                    .collect::<m![{ Q }], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(FpBinaryOp::AddF, self.epsilon)
-                    .vector_fp_unary(FpUnaryOp::Sqrt)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf();
-                device
-                    .main
-                    .begin(rows.view())
-                    .fetch::<m![{ Q }, Head / 8], m![Head % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ Q }, Head / 8], m![Head % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ Q }, Head / 8, Head % 8 / 4 % 2], m![Head % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), self.weight)
-                    .vector_fp_div(&rms)
-                    .vector_widen_concat::<m![{ Q }, Head / 8], m![Head % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![Head % 8 # 16]>()
-                    .commit_trim::<m![Head % 8]>()
-                    .commit_view(normalized.view_mut());
+                let rms: RowOperand<Width, Head, Chips, Q> =
+                    Map::<VrfTensor<f32, _, _, _, _>, Packets<m![{ Q }], m![1 # 8]>>::on(
+                        Sub,
+                        |x| x.first().add(self.epsilon).sqrt().pad(),
+                    )
+                    .forward(&mut *device, mean.view());
+                Map::<
+                    DmTensor<bf16, _, _, _, m![1]>,
+                    Packets<m![{ Q }, Head / 8], m![Head % 8]>,
+                >::on(Main, |x| x.narrow().mul(self.weight).div(&rms).widen())
+                .forward(&mut *device, (rows.view(), normalized.view_mut()));
             }
         }
 
