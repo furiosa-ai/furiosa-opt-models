@@ -127,22 +127,22 @@ class Decoder:
         device: engine.Device,
         vocabulary: int,
         *,
-        options: Options | None = None,
+        options: Options,
         backup: bool = False,
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses caches other than one paged full-history one."""
+        `options` are those `model` was opened with: a backup, a resume and a reload open it again
+        with them. Refuses caches other than one paged full-history one."""
         match model.spec.limits.cache:
             case [engine.decoder.CacheSpec.Paged(window=engine.decoder.Window.Full()) as cache]:
                 pass
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
-        resolved: Options = {} if options is None else options
         copy = checkpoint.mapped().read() if backup else None
-        source = model if copy is None else type(model)(copy, **resolved)
+        source = model if copy is None else type(model)(copy, **options)
         loaded = source.to_device(device)
-        return cls(model, loaded, resolved, copy, checkpoint, device, vocabulary, cache)
+        return cls(model, loaded, options, copy, checkpoint, device, vocabulary, cache)
 
     @property
     def rows(self) -> int:

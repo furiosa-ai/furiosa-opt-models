@@ -58,6 +58,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         target_location,
         device,
         target_config.vocab_size,
+        options={},
     )
     serving = SimpleNamespace(
         tokenizer_mode="auto",
