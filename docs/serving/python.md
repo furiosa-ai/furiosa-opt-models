@@ -76,7 +76,7 @@ The second sequence appends `token` after the three positions the first call wro
 furiosa-opt-models cannot check what the block holds: `past` must count positions this sequence already wrote.
 `token` stays on the device, so the next call takes it without a copy to the host.
 
-A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token, ids[row : row + 1])])` copies the one-row `token` over row `row` of `ids` in place, on a device of one chip.
+A batch that mixes uploaded IDs with tokens still on the device joins them first: `device.copy([(token, ids[row : row + 1])])` copies the one-row `token` over row `row` of `ids` in place.
 Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [(row, embeddings)])`.
 
 ## Run calls asynchronously

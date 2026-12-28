@@ -26,8 +26,8 @@ use std::io;
 use std::ops::{Range, RangeBounds};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
-use furiosa_opt_kernels::ops::index;
 use furiosa_opt_kernels::tensor::memory;
 use furiosa_opt_std::prelude::{
     self, Chips, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut,
@@ -907,22 +907,18 @@ impl<T: Borrow<Tensor>> Replicated<T> {
     }
 }
 
-/// Copies the bytes of each `(source, target)` pair on `device` as if in turn and returns once
-/// submitted; a later read of a target waits for its copy.
+/// Copies the bytes of each `(source, target)` pair on every chip of `device` as if in turn and
+/// returns once submitted, with a future of their result; a later read of a target waits for its
+/// copy, whether or not the future is awaited.
 ///
-/// Refuses the whole batch when a pair's byte lengths differ, its bytes are not whole aligned 4-byte
-/// words, its target overlaps its own source, or `device` has more than one chip.
+/// Refuses the whole batch when a pair's byte lengths differ or its target overlaps its own source.
 pub fn copy<'a>(
     device: &mut Device,
     pairs: impl IntoIterator<Item = (&'a Tensor, &'a mut Tensor)>,
-) -> Result<(), Error> {
+) -> Result<Running<()>, Error> {
     let pairs: Vec<(&HbmBuffer, &mut HbmBuffer)> = (pairs.into_iter())
         .map(|(source, target)| (source.buffer(), &mut target.buffer.buffer))
         .collect();
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    let word = size_of::<i32>();
     // Each buffer's start, its end and whether the batch writes it.
     let mut spans = Vec::with_capacity(2 * pairs.len());
     for (source, target) in &pairs {
@@ -933,23 +929,12 @@ pub fn copy<'a>(
                 target.size()
             )));
         }
-        if [from, to, size].iter().any(|at| !at.is_multiple_of(word)) {
-            return Err(Error::InvalidInput(
-                "a copy moves whole aligned 4-byte words".into(),
-            ));
-        }
         if from < to + size && to < from + size {
             return Err(Error::InvalidInput(
                 "a copy's target overlaps its source".into(),
             ));
         }
         spans.extend([(from, from + size, false), (to, to + size, true)]);
-    }
-    if device.topology().chips != 1 {
-        return Err(Error::Unsupported {
-            name: "copy".into(),
-            reason: "device buffers are copied on one chip".into(),
-        });
     }
     spans.sort_unstable();
     let (mut read, mut written) = (0, 0);
@@ -959,15 +944,37 @@ pub fn copy<'a>(
         *last = end.max(*last);
         overlaps
     });
-    if dependent {
-        // One launch orders its copies by length, so dependent pairs take a launch each.
-        pairs
-            .into_iter()
-            .try_for_each(|pair| index::copy(device, [pair]))?;
+    // The runtime refuses a batch whose pairs conflict, so dependent pairs take a batch each.
+    let batches = if dependent {
+        pairs.into_iter().map(|pair| vec![pair]).collect()
     } else {
-        index::copy(device, pairs)?;
+        vec![pairs]
+    };
+    let copies = (batches.into_iter())
+        .map(|pairs| copy_buffers(device, pairs))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::device("copy"))?;
+    Ok(Box::pin(async move {
+        for copy in copies {
+            copy.await?;
+        }
+        Ok::<_, prelude::Error>(())
+    }))
+}
+
+/// Copies each `(source, target)` pair of independent buffers on every chip in one batch and returns
+/// once submitted: a copy the device refuses fails here, and its future reports a later failure.
+///
+/// A copy that failed later also fails every later launch and transfer, so a caller may drop it.
+pub(crate) fn copy_buffers<'a>(
+    device: &'a mut Device,
+    pairs: impl IntoIterator<Item = (&'a HbmBuffer, &'a mut HbmBuffer)>,
+) -> Result<Running<()>, prelude::Error> {
+    let mut copy: Running<()> = Box::pin(device.pdma.copy(pairs).submit());
+    match copy.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(ended) => ended.map(|()| -> Running<()> { Box::pin(future::ready(Ok(()))) }),
+        Poll::Pending => Ok(copy),
     }
-    Ok(())
 }
 
 /// Copies the bytes of each tensor on `chips`, chip after chip, to its host bytes in one batch, for
@@ -1140,11 +1147,12 @@ mod tests {
         );
     }
 
-    /// A batch leaves the bytes its pairs copied in turn leave, also when a pair reads or writes
-    /// bytes another writes; a pair it cannot copy is refused before any other moves.
+    /// A batch leaves on every chip the bytes its pairs copied in turn leave, also when a pair reads
+    /// or writes bytes another writes; a pair it cannot copy is refused before any other moves.
     #[tokio::test]
     async fn copies_pairs_in_turn() -> Result<(), Error> {
-        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let chips = 2;
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips, pes: 8 });
         let bytes: Vec<u8> = (0..64).collect();
         let stored =
             Tensor::<host::Storage>::from_bytes(bytes.clone(), vec![bytes.len()], Dtype::U8)?;
@@ -1164,29 +1172,26 @@ mod tests {
         for batch in [
             vec![],
             vec![(0..4, 32..36), (4..20, 36..52)],
+            vec![(1..4, 33..36), (5..12, 42..49), (3..3, 0..0)],
             // A longer second copy writes the first's target, reads it, or writes its source.
             vec![(0..4, 36..40), (4..20, 32..48)],
             vec![(0..4, 16..20), (16..32, 32..48)],
             vec![(16..20, 0..4), (32..48, 16..32)],
         ] {
             let values = stored.to_device(&mut device).await?;
-            submit(&mut device, &values, &batch)?;
+            drop(submit(&mut device, &values, &batch)?);
             let mut expected = bytes.clone();
             for (source, target) in &batch {
                 expected.copy_within(source.clone(), target.start);
             }
-            let copied = values.to_host(&mut device).await?;
-            assert_eq!(copied.bytes()?, expected, "{batch:?}");
+            let mut copied = prelude::HostBuffer::zero(usize::from(chips) * bytes.len());
+            download(&mut device, .., [(&values, copied.slice_mut(..)?)])?.await?;
+            assert_eq!(*copied, expected.repeat(chips.into()), "{batch:?}");
         }
 
         let values = stored.to_device(&mut device).await?;
-        for pair in [
-            (0..8, 16..20),
-            (0..2, 16..18),
-            (1..5, 16..20),
-            (0..8, 4..12),
-        ] {
-            let refused = submit(&mut device, &values, &[(0..4, 60..64), pair]);
+        for pair in [(0..8, 16..20), (0..8, 4..12)] {
+            let refused = submit(&mut device, &values, &[(0..4, 60..64), pair]).map(drop);
             assert!(
                 matches!(refused, Err(Error::InvalidInput(_))),
                 "{refused:?}"

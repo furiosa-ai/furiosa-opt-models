@@ -4,10 +4,9 @@ use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
 use crate::model::{HbmWeights, forward};
 use crate::registry::ErasedEncoder;
-use crate::tensor::{Delta, Lazy, Rows, Staged, Tensor, alias};
+use crate::tensor::{Delta, Lazy, Rows, Staged, Tensor, alias, copy_buffers};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
-use furiosa_opt_kernels::ops::index::copy;
 use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -457,7 +456,9 @@ impl<Text: M> Launch<Text> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::device("encoder"))?;
         let sources = items.iter().map(|rows| rows.buffer());
-        copy(&mut *device, sources.zip(&mut targets))?;
+        copy_buffers(device, sources.zip(&mut targets))
+            .map(drop)
+            .map_err(Error::device("encoder"))?;
         let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())
             .map_err(Error::device("encoder"))?;
         Ok(Self {
@@ -545,7 +546,9 @@ fn keep_rows<Text: M>(
         }
     }
     if !sources.is_empty() {
-        copy(&mut *device, sources.iter().zip(&mut targets))?;
+        copy_buffers(device, sources.iter().zip(&mut targets))
+            .map(drop)
+            .map_err(Error::device("encoder"))?;
     }
     Ok(())
 }

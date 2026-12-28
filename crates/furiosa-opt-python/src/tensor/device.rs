@@ -429,9 +429,8 @@ impl Device {
     ///
     /// Raises:
     ///     TypeError: A tensor is not in `device.Dram`.
-    ///     ValueError: A tensor lies on another device, a pair has unequal lengths or bytes that
-    ///         are not whole aligned 4-byte words, or a target overlaps its own source.
-    ///     NotImplementedError: The device has more than one chip.
+    ///     ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
+    ///         overlaps its own source.
     ///     RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
     ///         failure.
     fn copy(
@@ -451,22 +450,13 @@ impl Device {
         if items.is_empty() {
             return Ok(Submitted::ended());
         }
-        let copies = self
+        let copy = self
             .run(py, |context| {
-                models::copy(
-                    &mut context.device,
-                    items.iter_mut().map(|(source, target)| (&*source, target)),
-                )?;
-                let copies = items.iter().map(|(_, target)| target.ready());
-                Ok::<_, models::Error>(copies.collect::<Vec<_>>())
+                let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
+                models::copy(&mut context.device, pairs)
             })
             .map_err(Error::from)?;
-        Submitted::new(py, async move {
-            for copy in copies {
-                copy.await?;
-            }
-            Ok::<_, models::Error>(())
-        })
+        Submitted::new(py, copy)
     }
 }
 

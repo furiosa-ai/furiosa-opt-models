@@ -715,9 +715,8 @@ class Device:
 
         Raises:
             TypeError: A tensor is not in `device.Dram`.
-            ValueError: A tensor lies on another device, a pair has unequal lengths or bytes that
-                are not whole aligned 4-byte words, or a target overlaps its own source.
-            NotImplementedError: The device has more than one chip.
+            ValueError: A tensor lies on another device, a pair has unequal lengths, or a target
+                overlaps its own source.
             RuntimeError: A copy failed before this returns; the `Submitted` handle raises a later
                 failure.
         """

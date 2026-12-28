@@ -1,8 +1,5 @@
-//! Rows selected, stored or copied by index.
+//! Rows selected or stored by index.
 
-pub use copy::copy;
-
-mod copy;
 pub mod gather;
 pub mod packed;
 pub mod panels;
