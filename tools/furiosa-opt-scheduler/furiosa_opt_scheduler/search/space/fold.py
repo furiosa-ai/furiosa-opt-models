@@ -34,15 +34,18 @@ __all__ = [
 def distribute_results(ops: list[Op[Undecided]], parts: dict[str, Partition], width: int) -> None:
     consumers = {n: p for o in ops for n, p in o.port_partitions.items()}
     for op in ops:
-        src, dst = op.inputs[0], op.outputs[0]
-        if op.kind != Kind.REDUCE or src not in parts or dst not in parts or op.carry:
+        dst = op.outputs[0]
+        if op.kind != Kind.REDUCE or dst not in parts or op.carry:
             continue
         if dst in consumers:
             parts[dst] = consumers[dst]
         elif not parts[dst].slice:
-            kept = {
-                a: n for a, n in parts[src].slice.items() if a not in op.reduce_axes and a != "_"
-            }
+            kept: dict[str, int] = {}
+            for src in op.inputs:
+                if src in parts:
+                    for a, n in parts[src].slice.items():
+                        if a not in op.reduce_axes and a != "_":
+                            kept[a] = max(n, kept.get(a, 1))
             copies = width // prod(kept.values())
             if kept and copies:
                 parts[dst] = parts[dst].model_copy(update={"slice": kept | {"_": copies}})

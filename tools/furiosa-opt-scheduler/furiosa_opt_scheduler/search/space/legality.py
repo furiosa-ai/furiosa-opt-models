@@ -192,7 +192,7 @@ class Limits:
             right = mp.to_factors(b, dst.tensor.axes)
             if left is None or right is None:
                 return False
-            for axis in dst.tensor.axes:
+            for axis in dst.tensor.axes.keys() & src.tensor.axes.keys():
                 old = prod(f.extent for f in left if f.axis == axis)
                 new = prod(f.extent for f in right if f.axis == axis)
                 if new % old:
