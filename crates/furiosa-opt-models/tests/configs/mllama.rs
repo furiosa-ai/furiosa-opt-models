@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::vision_language::mllama;
 use serde_json::{Value, json};
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const MLLAMA_11B: Published = Published::new(
     "unsloth/Llama-3.2-11B-Vision-Instruct",
@@ -16,7 +15,7 @@ const MLLAMA_11B: Published = Published::new(
 /// The size parses its published checkpoint's config.
 #[test]
 fn size_reads_its_published_config() {
-    mllama::Size::<"11B">::parse(&MLLAMA_11B.config()).unwrap();
+    accepts::<mllama::Size<"11B">>(&MLLAMA_11B.config()).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason, which names a
@@ -261,9 +260,7 @@ fn refuses_what_the_size_does_not_hold() {
             .fold(&mut document, |part, key| &mut part[*key]);
         parent[*key] = value;
         let name = path.join(".");
-        let error = mllama::Size::<"11B">::parse(&document)
-            .map(drop)
-            .unwrap_err();
+        let error = accepts::<mllama::Size<"11B">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{name}");
     }

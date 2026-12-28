@@ -4,8 +4,7 @@ use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::autoencoder;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const SD_VAE_FT_MSE: Published = Published::new(
     "stabilityai/sd-vae-ft-mse",
@@ -16,14 +15,14 @@ const SD_VAE_FT_MSE: Published = Published::new(
 #[test]
 fn sizes_read_their_published_config() {
     let config = SD_VAE_FT_MSE.config();
-    autoencoder::Size::<"256">::parse(&config).unwrap();
+    accepts::<autoencoder::Size<"256">>(&config).unwrap();
     for (error, size) in [
         (
-            autoencoder::Size::<"512">::parse(&config).err().unwrap(),
+            accepts::<autoencoder::Size<"512">>(&config).unwrap_err(),
             512,
         ),
         (
-            autoencoder::Size::<"1024">::parse(&config).err().unwrap(),
+            accepts::<autoencoder::Size<"1024">>(&config).unwrap_err(),
             1024,
         ),
     ] {
@@ -130,7 +129,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = autoencoder::Size::<"256">::parse(&config).err().unwrap();
+        let error = accepts::<autoencoder::Size<"256">>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

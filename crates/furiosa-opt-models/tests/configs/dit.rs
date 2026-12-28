@@ -4,8 +4,7 @@ use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::dit;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 /// The DiT-XL-2-256 pipeline's transformer, at the revision that stores its weights as safetensors.
 const DIT_XL_2_256: Published = Published::new(
@@ -17,7 +16,7 @@ const DIT_XL_2_256: Published = Published::new(
 /// The XL-2-256 size reads its published config.
 #[test]
 fn size_reads_its_published_config() {
-    dit::Size::<"XL-2-256">::parse(&DIT_XL_2_256.config()).unwrap();
+    accepts::<dit::Size<"XL-2-256">>(&DIT_XL_2_256.config()).unwrap();
 }
 
 /// A value the size does not hold is invalid data and a feature it does not serve is unsupported,
@@ -145,7 +144,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = dit::Size::<"XL-2-256">::parse(&config).err().unwrap();
+        let error = accepts::<dit::Size<"XL-2-256">>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

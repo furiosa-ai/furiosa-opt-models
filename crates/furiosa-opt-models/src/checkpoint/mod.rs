@@ -12,15 +12,14 @@
 //!   and `&Hbm`. It converts, quantizes, splits and packs a leaf when it moves it, so `Lazy -> Hbm`
 //!   holds the host copies of one leaf at a time.
 
+#[doc(hidden)]
+pub use config::accepts;
 pub use store::{Checkpoint, configs, tensors};
 
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::{Device, M, MaterializableScalar};
 
-pub(crate) use leaf::{
-    TieCache, alias_hbm, hbm_to_host, host_to_hbm, lay_out, map_source, map_stacked_sources,
-    write_hbm,
-};
+pub(crate) use leaf::{TieCache, alias_hbm, hbm_to_host, host_to_hbm, lay_out, write_hbm};
 pub(crate) use loader::{Loader, Reader};
 pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use view::View;
@@ -223,12 +222,6 @@ pub(crate) fn upload<T: Transfer>(
 pub(crate) fn borrow<'a, T: Transfer>(tree: &'a T::In<Hbm>) -> T::In<&'a Hbm> {
     T::map::<Hbm, &'a Hbm, _>(tree, &mut leaf::BorrowOp, &mut Path::default())
         .expect("borrowing leaves is infallible")
-}
-
-/// Stage 2: borrows every `Staged` leaf in `tree` as `T<&Staged>`.
-pub(crate) fn borrow_host<'a, T: Transfer>(tree: &'a T::In<Staged>) -> T::In<&'a Staged> {
-    T::map::<Staged, &'a Staged, _>(tree, &mut leaf::BorrowHostOp, &mut Path::default())
-        .expect("borrowing host leaves is infallible")
 }
 
 /// Stage 2: aliases every `Hbm` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.

@@ -155,44 +155,6 @@ impl TieCache {
     }
 }
 
-/// Materializes `source` through `build`, deduplicating tied leaves via `ties`.
-pub(crate) fn map_source<D, C, S, V>(
-    source: &Source<D, C, S>,
-    ties: &mut TieCache,
-    build: impl FnOnce(HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
-) -> Result<V, Error>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    match source.tie_group() {
-        Some(group) => ties.get_or_try_init(group, || build(source.read()?)),
-        None => build(source.read()?),
-    }
-}
-
-/// Materializes an `N`-layer stack of [`Source`] leaves one layer at a time through `build`.
-pub(crate) fn map_stacked_sources<D, C, S, V, const N: usize>(
-    sources: &[Source<D, C, S>; N],
-    ties: &mut TieCache,
-    mut build: impl FnMut(usize, HostTensor<D, m![{ C }, { S }]>) -> Result<V, Error>,
-) -> Result<[V; N], Error>
-where
-    D: MaterializableScalar,
-    C: M + 'static,
-    S: M + 'static,
-    V: Clone + 'static,
-{
-    let built = sources
-        .iter()
-        .enumerate()
-        .map(|(layer, source)| map_source(source, ties, |host| build(layer, host)))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(built.try_into().ok().expect("one value per layer"))
-}
-
 /// Uploads `host` into a fresh HBM allocation on `device`.
 pub(crate) fn host_to_hbm<D: MaterializableScalar, C: M, S: M>(
     host: &HostTensor<D, m![{ C }, { S }]>,
@@ -505,26 +467,6 @@ impl<'a> LeafOp<'a, Hbm, &'a Hbm> for BorrowOp {
         from: &'a StackedTensor<D, C, S, N>,
         _: &Path,
     ) -> Result<&'a StackedTensor<D, C, S, N>, Error> {
-        Ok(from)
-    }
-}
-
-pub(super) struct BorrowHostOp;
-
-impl<'a> LeafOp<'a, Staged, &'a Staged> for BorrowHostOp {
-    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        from: &'a StagedTensor<D, C, S>,
-        _: &Path,
-    ) -> Result<&'a StagedTensor<D, C, S>, Error> {
-        Ok(from)
-    }
-
-    fn stacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
-        &mut self,
-        from: &'a [StagedTensor<D, C, S>; N],
-        _: &Path,
-    ) -> Result<&'a [StagedTensor<D, C, S>; N], Error> {
         Ok(from)
     }
 }

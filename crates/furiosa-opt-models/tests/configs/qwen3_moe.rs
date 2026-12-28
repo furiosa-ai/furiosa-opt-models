@@ -6,8 +6,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::qwen3_moe::Size;
 use serde_json::json;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const QWEN3_30B_A3B: Published = Published::new(
     "Qwen/Qwen3-30B-A3B",
@@ -23,15 +22,15 @@ const QWEN3_235B_A22B: Published = Published::new(
 fn sizes_read_their_published_configs() {
     let large = QWEN3_235B_A22B.config();
     let small = QWEN3_30B_A3B.config();
-    Size::<"30B-A3B">::parse(&small).unwrap();
-    Size::<"235B-A22B">::parse(&large).unwrap();
+    accepts::<Size<"30B-A3B">>(&small).unwrap();
+    accepts::<Size<"235B-A22B">>(&large).unwrap();
     for (error, reason) in [
         (
-            Size::<"30B-A3B">::parse(&large).map(drop).unwrap_err(),
+            accepts::<Size<"30B-A3B">>(&large).unwrap_err(),
             "hidden_size: 4096, the size 30B-A3B holds 2048",
         ),
         (
-            Size::<"235B-A22B">::parse(&small).map(drop).unwrap_err(),
+            accepts::<Size<"235B-A22B">>(&small).unwrap_err(),
             "hidden_size: 2048, the size 235B-A22B holds 4096",
         ),
     ] {
@@ -164,7 +163,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"30B-A3B">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"30B-A3B">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }

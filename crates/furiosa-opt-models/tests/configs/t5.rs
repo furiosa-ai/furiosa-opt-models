@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::encoder_decoder::{mt5, t5};
 use serde_json::{Value, json};
 
-use super::{Published, parse, refuses_by_difference};
-use crate::checkpoint::config::Family;
+use super::{Published, accepts, refuses_by_difference};
 
 const T5_SMALL: Published = Published::new(
     "google-t5/t5-small",
@@ -55,17 +54,17 @@ const MT5_LARGE: Published = Published::new(
 
 /// Every published size: its checkpoint and its parser.
 const SIZES: [(Published, fn(&Value) -> io::Result<()>); 11] = [
-    (T5_SMALL, parse::<t5::Size<"small">>),
-    (T5_BASE, parse::<t5::Size<"base">>),
-    (T5_LARGE, parse::<t5::Size<"large">>),
-    (T5_V1_1_SMALL, parse::<t5::Size<"v1_1-small">>),
-    (T5_V1_1_BASE, parse::<t5::Size<"v1_1-base">>),
-    (T5_V1_1_LARGE, parse::<t5::Size<"v1_1-large">>),
-    (T5_V1_1_XL, parse::<t5::Size<"v1_1-xl">>),
-    (T5_V1_1_XXL, parse::<t5::Size<"v1_1-xxl">>),
-    (MT5_SMALL, parse::<mt5::Size<"small">>),
-    (MT5_BASE, parse::<mt5::Size<"base">>),
-    (MT5_LARGE, parse::<mt5::Size<"large">>),
+    (T5_SMALL, accepts::<t5::Size<"small">>),
+    (T5_BASE, accepts::<t5::Size<"base">>),
+    (T5_LARGE, accepts::<t5::Size<"large">>),
+    (T5_V1_1_SMALL, accepts::<t5::Size<"v1_1-small">>),
+    (T5_V1_1_BASE, accepts::<t5::Size<"v1_1-base">>),
+    (T5_V1_1_LARGE, accepts::<t5::Size<"v1_1-large">>),
+    (T5_V1_1_XL, accepts::<t5::Size<"v1_1-xl">>),
+    (T5_V1_1_XXL, accepts::<t5::Size<"v1_1-xxl">>),
+    (MT5_SMALL, accepts::<mt5::Size<"small">>),
+    (MT5_BASE, accepts::<mt5::Size<"base">>),
+    (MT5_LARGE, accepts::<mt5::Size<"large">>),
 ];
 
 /// Each size parses its published checkpoint's config, and every other size refuses it by a field
@@ -189,7 +188,7 @@ fn refuses_what_the_size_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut document = published.clone();
         document[key] = value;
-        let error = t5::Size::<"small">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<t5::Size<"small">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }
@@ -199,9 +198,7 @@ fn refuses_what_the_size_does_not_hold() {
         .as_object_mut()
         .unwrap()
         .remove("tie_word_embeddings");
-    let error = t5::Size::<"v1_1-small">::parse(&untied)
-        .map(drop)
-        .unwrap_err();
+    let error = accepts::<t5::Size<"v1_1-small">>(&untied).unwrap_err();
     let refused = "tie_word_embeddings: true, the size v1_1-small ties: false".to_owned();
     assert_eq!((error.kind(), error.to_string()), (InvalidData, refused));
 }
@@ -213,7 +210,7 @@ fn refuses_what_the_size_does_not_hold() {
 fn absent_key_holds_its_config_class_default() {
     let mut document = MT5_BASE.config();
     document.as_object_mut().unwrap().remove("d_ff");
-    let error = mt5::Size::<"base">::parse(&document).map(drop).unwrap_err();
+    let error = accepts::<mt5::Size<"base">>(&document).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert_eq!(error.to_string(), "d_ff: 1024, the size base holds 2048");
 }

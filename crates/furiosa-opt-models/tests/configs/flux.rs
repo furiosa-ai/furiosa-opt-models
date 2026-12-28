@@ -4,8 +4,7 @@ use std::io::ErrorKind;
 
 use furiosa_opt_kernels::models::diffusion::flux;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 /// The transformer of a copy of the FLUX.1-schnell pipeline, whose own repository is gated.
 const FLUX_1_SCHNELL: Published = Published::new(
@@ -19,8 +18,8 @@ const FLUX_1_SCHNELL: Published = Published::new(
 #[test]
 fn sizes_read_their_published_config() {
     let config = FLUX_1_SCHNELL.config();
-    flux::Size::<"schnell">::parse(&config).unwrap();
-    let error = flux::Size::<"dev">::parse(&config).err().unwrap();
+    accepts::<flux::Size<"schnell">>(&config).unwrap();
+    let error = accepts::<flux::Size<"dev">>(&config).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
     let reason = "guidance_embeds: false, the size dev embeds guidance: true";
     assert_eq!(error.to_string(), reason);
@@ -109,7 +108,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = flux::Size::<"schnell">::parse(&config).err().unwrap();
+        let error = accepts::<flux::Size<"schnell">>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

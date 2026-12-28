@@ -23,8 +23,6 @@ use std::{
     num::NonZeroUsize,
 };
 
-#[cfg(test)]
-mod catalog_tests;
 pub(crate) mod ddim;
 pub(crate) mod decoder;
 pub(crate) mod kinds;
@@ -44,6 +42,13 @@ pub(crate) trait Family: Sized {
     fn parse(document: &Value) -> io::Result<Self> {
         Self::narrow(parse::<Self::Hf>(document)?)
     }
+}
+
+/// Whether the size `S` holds `config`; public for the config tests of the sizes no registry entry
+/// reaches.
+#[allow(private_bounds, reason = "a test names a size, not its family")]
+pub fn accepts<S: Family>(config: &Value) -> io::Result<()> {
+    S::parse(config).map(drop)
 }
 
 /// A config parse's refusal as a load error: unsupported, or invalid data.

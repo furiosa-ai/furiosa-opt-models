@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::deepseek_v2::Size;
 use serde_json::json;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const DEEPSEEK_V2_LITE: Published = Published::new(
     "deepseek-ai/DeepSeek-V2-Lite",
@@ -18,13 +17,13 @@ const DEEPSEEK_V2_LITE: Published = Published::new(
 #[test]
 fn size_reads_its_published_config() {
     let published = DEEPSEEK_V2_LITE.config();
-    Size::<"Lite">::parse(&published).unwrap();
+    accepts::<Size<"Lite">>(&published).unwrap();
     let mut respelled = published.clone();
     let mut rope = respelled["rope_scaling"].take();
     rope["rope_type"] = rope["type"].take();
     rope["rope_theta"] = respelled["rope_theta"].take();
     respelled["rope_parameters"] = rope;
-    Size::<"Lite">::parse(&respelled).unwrap();
+    accepts::<Size<"Lite">>(&respelled).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -229,12 +228,12 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"Lite">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"Lite">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }
     let refused = |document: &serde_json::Value| {
-        let error = Size::<"Lite">::parse(document).map(drop).unwrap_err();
+        let error = accepts::<Size<"Lite">>(document).unwrap_err();
         (error.kind(), error.to_string())
     };
     let yarn = "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".to_owned();

@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::mamba2::Size;
 use serde_json::json;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const MAMBA2_130M: Published = Published::new(
     "AntonV/mamba2-130m-hf",
@@ -21,10 +20,8 @@ const MAMBA2_130M_ORIGINAL: Published = Published::new(
 /// Transformers does not read, is refused: it names no `hidden_size`.
 #[test]
 fn size_reads_its_published_config() {
-    Size::<"130m">::parse(&MAMBA2_130M.config()).unwrap();
-    let error = Size::<"130m">::parse(&MAMBA2_130M_ORIGINAL.config())
-        .map(drop)
-        .unwrap_err();
+    accepts::<Size<"130m">>(&MAMBA2_130M.config()).unwrap();
+    let error = accepts::<Size<"130m">>(&MAMBA2_130M_ORIGINAL.config()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert_eq!(error.to_string(), "missing field `hidden_size`");
 }
@@ -147,13 +144,13 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"130m">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"130m">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }
     let mut clamped = published.clone();
     clamped["time_step_limit"][0] = json!(0.5);
-    let error = Size::<"130m">::parse(&clamped).map(drop).unwrap_err();
+    let error = accepts::<Size<"130m">>(&clamped).unwrap_err();
     let refused = "time_step_limit: Mamba2 clamps no time step".to_owned();
     assert_eq!((error.kind(), error.to_string()), (Unsupported, refused));
 }

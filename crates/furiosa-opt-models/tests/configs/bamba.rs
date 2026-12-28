@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::bamba::Size;
 use serde_json::json;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const BAMBA_9B: Published = Published::new(
     "ibm-ai-platform/Bamba-9B",
@@ -16,7 +15,7 @@ const BAMBA_9B: Published = Published::new(
 /// The size parses its published checkpoint's config.
 #[test]
 fn size_reads_its_published_config() {
-    Size::<"9B">::parse(&BAMBA_9B.config()).unwrap();
+    accepts::<Size<"9B">>(&BAMBA_9B.config()).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -167,7 +166,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"9B">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"9B">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }

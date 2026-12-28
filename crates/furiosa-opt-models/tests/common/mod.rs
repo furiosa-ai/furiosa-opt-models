@@ -58,6 +58,11 @@ impl Published {
         }
     }
 
+    /// The folder's config, as a checkpoint reads it.
+    pub fn config(&self) -> Value {
+        self.checkpoint().configs.remove("config.json").unwrap()
+    }
+
     /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
     /// every tensor of the files its index names, else of its `model.safetensors`, read from the
     /// headers. A choice of model reads no value, so the zeros' pages stay untouched.

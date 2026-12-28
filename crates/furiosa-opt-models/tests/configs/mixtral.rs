@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::mixtral::Size;
 use serde_json::json;
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const MIXTRAL_8X7B: Published = Published::new(
     "mistralai/Mixtral-8x7B-v0.1",
@@ -16,7 +15,7 @@ const MIXTRAL_8X7B: Published = Published::new(
 /// The size parses its published checkpoint's config.
 #[test]
 fn size_reads_its_published_config() {
-    Size::<"8x7B">::parse(&MIXTRAL_8X7B.config()).unwrap();
+    accepts::<Size<"8x7B">>(&MIXTRAL_8X7B.config()).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason.
@@ -125,7 +124,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"8x7B">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"8x7B">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }

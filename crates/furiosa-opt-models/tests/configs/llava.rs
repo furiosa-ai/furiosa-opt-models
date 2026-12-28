@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::vision_language::llava;
 use serde_json::{Value, json};
 
-use super::Published;
-use crate::checkpoint::config::Family;
+use super::{Published, accepts};
 
 const LLAVA_1_5_7B: Published = Published::new(
     "llava-hf/llava-1.5-7b-hf",
@@ -16,7 +15,7 @@ const LLAVA_1_5_7B: Published = Published::new(
 /// The size parses its published checkpoint's config.
 #[test]
 fn size_reads_its_published_config() {
-    llava::Size::<"1.5-7b">::parse(&LLAVA_1_5_7B.config()).unwrap();
+    accepts::<llava::Size<"1.5-7b">>(&LLAVA_1_5_7B.config()).unwrap();
 }
 
 /// A config the size does not serve is refused, each case by its kind and reason, which names a
@@ -245,9 +244,7 @@ fn refuses_what_the_size_does_not_hold() {
             .fold(&mut document, |part, key| &mut part[*key]);
         parent[*key] = value;
         let name = path.join(".");
-        let error = llava::Size::<"1.5-7b">::parse(&document)
-            .map(drop)
-            .unwrap_err();
+        let error = accepts::<llava::Size<"1.5-7b">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{name}");
     }
@@ -260,9 +257,7 @@ fn absent_text_key_holds_llama_default() {
     let mut document = LLAVA_1_5_7B.config();
     let text = document["text_config"].as_object_mut().unwrap();
     text.remove("rms_norm_eps");
-    let error = llava::Size::<"1.5-7b">::parse(&document)
-        .map(drop)
-        .unwrap_err();
+    let error = accepts::<llava::Size<"1.5-7b">>(&document).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     let reason = "text_config.rms_norm_eps: 0.000001, the decoder holds 0.00001";
     assert_eq!(error.to_string(), reason);

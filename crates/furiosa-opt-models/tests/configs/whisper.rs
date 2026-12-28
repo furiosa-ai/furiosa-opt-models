@@ -5,8 +5,7 @@ use std::io;
 use furiosa_opt_kernels::models::encoder_decoder::whisper;
 use serde_json::{Value, json};
 
-use super::{Published, parse, refuses_by_difference};
-use crate::checkpoint::config::Family;
+use super::{Published, accepts, refuses_by_difference};
 
 const WHISPER_TINY: Published = Published::new(
     "openai/whisper-tiny",
@@ -19,8 +18,8 @@ const WHISPER_TINY_EN: Published = Published::new(
 
 /// Every published size: its checkpoint and its parser.
 const SIZES: [(Published, fn(&Value) -> io::Result<()>); 2] = [
-    (WHISPER_TINY, parse::<whisper::Size<"tiny">>),
-    (WHISPER_TINY_EN, parse::<whisper::Size<"tiny.en">>),
+    (WHISPER_TINY, accepts::<whisper::Size<"tiny">>),
+    (WHISPER_TINY_EN, accepts::<whisper::Size<"tiny.en">>),
 ];
 
 /// Each size parses its published checkpoint's config, and the other size refuses it by a field
@@ -144,9 +143,7 @@ fn refuses_what_the_size_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut document = published.clone();
         document[key] = value;
-        let error = whisper::Size::<"tiny">::parse(&document)
-            .map(drop)
-            .unwrap_err();
+        let error = accepts::<whisper::Size<"tiny">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

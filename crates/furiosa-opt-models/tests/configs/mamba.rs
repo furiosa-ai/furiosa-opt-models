@@ -6,8 +6,7 @@ use std::io;
 use furiosa_opt_kernels::models::decoder::mamba::Size;
 use serde_json::json;
 
-use super::{Published, parse, refuses_by_difference};
-use crate::checkpoint::config::Family;
+use super::{Published, accepts, refuses_by_difference};
 
 const MAMBA_130M: Published = Published::new(
     "state-spaces/mamba-130m-hf",
@@ -35,11 +34,11 @@ const MAMBA_1_4B: Published = Published::new(
 #[test]
 fn sizes_read_their_published_configs() {
     let sizes = [
-        (parse::<Size<"130m">> as fn(&_) -> _, MAMBA_130M.config()),
-        (parse::<Size<"370m">>, MAMBA_370M.config()),
-        (parse::<Size<"790m">>, MAMBA_790M.config()),
-        (parse::<Size<"1.4b">>, MAMBA_1_4B.config()),
-        (parse::<Size<"2.8b">>, MAMBA_2_8B.config()),
+        (accepts::<Size<"130m">> as fn(&_) -> _, MAMBA_130M.config()),
+        (accepts::<Size<"370m">>, MAMBA_370M.config()),
+        (accepts::<Size<"790m">>, MAMBA_790M.config()),
+        (accepts::<Size<"1.4b">>, MAMBA_1_4B.config()),
+        (accepts::<Size<"2.8b">>, MAMBA_2_8B.config()),
     ];
     for (i, (parse, own)) in sizes.iter().enumerate() {
         for (j, (_, config)) in sizes.iter().enumerate() {
@@ -62,7 +61,7 @@ fn size_refuses_what_it_does_not_serve() {
     let published = MAMBA_130M.config();
     let mut auto = published.clone();
     auto["time_step_rank"] = json!("auto");
-    Size::<"130m">::parse(&auto).unwrap();
+    accepts::<Size<"130m">>(&auto).unwrap();
     let cases = [
         (
             "num_hidden_layers",
@@ -158,7 +157,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = Size::<"130m">::parse(&document).map(drop).unwrap_err();
+        let error = accepts::<Size<"130m">>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }
