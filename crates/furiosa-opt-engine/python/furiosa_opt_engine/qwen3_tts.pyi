@@ -24,6 +24,8 @@ class PreparedFrames:
     Per-call talker hidden state returned by `Speaker.forward` and consumed once by `Speaker.frames`.
     """
 
+    ...
+
 @typing.final
 class Speaker:
     r"""
@@ -62,7 +64,7 @@ class Speaker:
         """
     def forward(
         self,
-        requests: collections.abc.Sequence[decoder.Request],
+        requests: typing.Sequence[decoder.Request],
         cache: decoder.Cache,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
     ) -> tuple[engine.HbmTensor, PreparedFrames]:

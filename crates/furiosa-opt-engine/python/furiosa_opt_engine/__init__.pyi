@@ -603,9 +603,7 @@ class Vocoder:
         Load this vocoder's weights strictly from `checkpoint` into HBM of `device`.
         """
     def decode(
-        self,
-        weights: Weights,
-        codes: collections.abc.Sequence[collections.abc.Sequence[int]],
+        self, weights: Weights, codes: collections.abc.Sequence[collections.abc.Sequence[int]]
     ) -> numpy.typing.NDArray[numpy.float32]:
         r"""
         The samples of `codes`, one row of `groups` codebook entries a frame, as FP32 at `rate`:
