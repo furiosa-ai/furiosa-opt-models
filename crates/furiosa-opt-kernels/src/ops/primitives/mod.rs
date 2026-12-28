@@ -35,7 +35,7 @@ pub use method::{Direct, Main, Pdma, Sub, Switch, Tdma};
 pub(crate) use pass::Sink;
 pub use pass::{InOrder, Interleaved, Looked, Ordered, Packets, ReadAs, Routed};
 pub use scan::{Cumsum, Scan};
-pub use stream::{Bare, Lanes, Pairs, Words};
+pub use stream::{Bare, Lanes, Pairs};
 pub(crate) use zip_with::Term;
 pub use zip_with::{Interleave, Unzip, ZipWith};
 

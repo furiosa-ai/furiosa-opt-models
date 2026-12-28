@@ -88,59 +88,6 @@ type Halves<'l, const T: Tu, Chip, Cluster, Slice, R, As> = Pairs<
     { Way8 },
 >;
 
-/// A function that joins eight lanes of two streams.
-pub trait Joining<
-    const T: Tu,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    R: Rounds,
-    As,
-    D,
-    Held,
-    Stage,
-    Stashed,
-    Context,
->:
-    for<'l> Fn(
-    Halves<'l, T, Chip, Cluster, Slice, R, As>,
-    Held,
-) -> Eight<'l, T, Stage, Chip, Cluster, Slice, R::Time, R::Packet, D, Stashed, Context> where
-    As: VeScalar,
-    D: VeScalar,
-    Stage: stage::Stage,
-    Stashed: StashState,
-    Context: Commitable,
-{
-}
-
-impl<const T: Tu, Chip: M, Cluster: M, Slice: M, R: Rounds, As, D, Held, Stage, Stashed, Context, F>
-    Joining<T, Chip, Cluster, Slice, R, As, D, Held, Stage, Stashed, Context> for F
-where
-    As: VeScalar,
-    D: VeScalar,
-    Stage: stage::Stage,
-    Stashed: StashState,
-    Context: Commitable,
-    F: for<'l> Fn(
-        Halves<'l, T, Chip, Cluster, Slice, R, As>,
-        Held,
-    ) -> Eight<
-        'l,
-        T,
-        Stage,
-        Chip,
-        Cluster,
-        Slice,
-        R::Time,
-        R::Packet,
-        D,
-        Stashed,
-        Context,
-    >,
-{
-}
-
 /// What a pass does between the packets `R` of two streams of `As` and the stream of `D` it commits.
 pub(crate) trait Joins<const T: Tu, Chip: M, Cluster: M, Slice: M, R: Rounds, D: VeScalar, Held> {
     type As: VeScalar;
@@ -449,19 +396,22 @@ where
     ) -> ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, R, Unit, Eights<F, Beside, f32>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: Joining<
-                T,
-                Chip,
-                Cluster,
-                Slice,
-                (R, Elem),
-                f32,
-                Out::Lane,
-                Held,
-                Stage,
-                Stashed,
-                Context,
-            >,
+        F: for<'l> Fn(
+            Halves<'l, T, Chip, Cluster, Slice, (R, Elem), f32>,
+            Held,
+        ) -> Eight<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            <(R, Elem) as Rounds>::Time,
+            <(R, Elem) as Rounds>::Packet,
+            Out::Lane,
+            Stashed,
+            Context,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
         Context: Commitable,
@@ -476,19 +426,22 @@ where
     ) -> ZipWith<DmTensor<Out, Chip, Cluster, Slice, Elem>, R, Unit, Eights<F, Beside, i32>>
     where
         Unit: TensorUnit<Context = TuContext<T>>,
-        F: Joining<
-                T,
-                Chip,
-                Cluster,
-                Slice,
-                (R, Elem),
-                i32,
-                Out::Lane,
-                Held,
-                Stage,
-                Stashed,
-                Context,
-            >,
+        F: for<'l> Fn(
+            Halves<'l, T, Chip, Cluster, Slice, (R, Elem), i32>,
+            Held,
+        ) -> Eight<
+            'l,
+            T,
+            Stage,
+            Chip,
+            Cluster,
+            Slice,
+            <(R, Elem) as Rounds>::Time,
+            <(R, Elem) as Rounds>::Packet,
+            Out::Lane,
+            Stashed,
+            Context,
+        >,
         Stage: stage::Stage,
         Stashed: StashState,
         Context: Commitable,
@@ -568,71 +521,50 @@ where
     }
 }
 
-impl<
-    'a,
-    const T: Tu,
-    Args,
-    S,
-    In,
-    Out,
-    Chip,
-    Cluster,
-    Slice,
-    Source,
-    Elem,
-    Axis,
-    Outer,
-    Inner,
-    Unit,
-    F,
-    const WIDTH: usize,
-> Module<Args>
-    for ZipWith<
-        DmTensor<Out, Chip, Cluster, Slice, Elem>,
-        Unzip<Axis, Outer, Inner, WIDTH>,
-        Unit,
-        F,
-    >
-where
-    Args: Call<Alone, Inputs = DmTensorView<'a, In, Chip, Cluster, Slice, Source>, Sink = S>,
-    S: Sink<T, Out, Chip, Cluster, Slice, Elem>,
-    In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
-    Chip: M,
-    Cluster: M,
-    Slice: M,
-    Source: M,
-    Elem: M,
-    Axis: AxisName,
-    Outer: M,
-    Inner: M,
-    Unit: TensorUnit<Context = TuContext<T>>,
-    F: Joins<T, Chip, Cluster, Slice, (Unzip<Axis, Outer, Inner, WIDTH>, Elem), Out::Lane, ()>,
-{
-    type Output = S::Output;
+trait UnzipBegin {
+    type Begun: M;
 
-    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
-        let (source, sink) = args.split();
-        let begun = Unit::context(device).begin(source);
-        join::<
-            T,
-            Unzip<Axis, Outer, Inner, WIDTH>,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-            Axis,
-            Outer,
-            Inner,
-            Elem,
-            _,
-            WIDTH,
-        >(begun, &self.1, (), sink)
+    fn begin<'l, const T: Tu, In: MaterializableScalar, Chip: M, Cluster: M, Slice: M, Source: M>(
+        unit: &'l mut TuContext<T>,
+        source: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+    ) -> BeginTensor<'l, T, In, Chip, Cluster, Slice, Self::Begun, Source>;
+}
+
+impl UnzipBegin for () {
+    type Begun = m![1];
+
+    fn begin<
+        'l,
+        const T: Tu,
+        In: MaterializableScalar,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Source: M,
+    >(
+        unit: &'l mut TuContext<T>,
+        source: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+    ) -> BeginTensor<'l, T, In, Chip, Cluster, Slice, m![1], Source> {
+        unit.begin(source)
+    }
+}
+
+impl<Copied: AxisName> UnzipBegin for Symbol<Copied> {
+    type Begun = m![Copied];
+
+    fn begin<
+        'l,
+        const T: Tu,
+        In: MaterializableScalar,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Source: M,
+    >(
+        unit: &'l mut TuContext<T>,
+        source: DmTensorView<'l, In, Chip, Cluster, Slice, Source>,
+    ) -> BeginTensor<'l, T, In, Chip, Cluster, Slice, m![Copied], Source> {
+        unit.begin_interleaved::<Copied, _, _, _, _, _>(source.clone(), source)
     }
 }
 
@@ -658,7 +590,7 @@ impl<
 > Module<Args>
     for ZipWith<
         DmTensor<Out, Chip, Cluster, Slice, Elem>,
-        Unzip<Axis, Outer, Inner, WIDTH, Symbol<Copied>>,
+        Unzip<Axis, Outer, Inner, WIDTH, Copied>,
         Unit,
         F,
     >
@@ -675,14 +607,14 @@ where
     Axis: AxisName,
     Outer: M,
     Inner: M,
-    Copied: AxisName,
+    Copied: UnzipBegin,
     Unit: TensorUnit<Context = TuContext<T>>,
     F: Joins<
             T,
             Chip,
             Cluster,
             Slice,
-            (Unzip<Axis, Outer, Inner, WIDTH, Symbol<Copied>>, Elem),
+            (Unzip<Axis, Outer, Inner, WIDTH, Copied>, Elem),
             Out::Lane,
             (),
         >,
@@ -691,11 +623,10 @@ where
 
     fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
         let (source, sink) = args.split();
-        let begun = Unit::context(device)
-            .begin_interleaved::<Copied, _, _, _, _, _>(source.clone(), source);
+        let begun = Copied::begin(Unit::context(device), source);
         join::<
             T,
-            Unzip<Axis, Outer, Inner, WIDTH, Symbol<Copied>>,
+            Unzip<Axis, Outer, Inner, WIDTH, Copied>,
             _,
             _,
             _,

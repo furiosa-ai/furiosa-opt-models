@@ -101,19 +101,7 @@ impl<In: Scalar, Elem: ConstMapping> Fetching<In> for Own<Elem> {
 /// A [`Contramap`](super::Contramap)'s method: through `Unit`, in the packets of `Order`.
 pub struct Ordered<Order, Unit: TensorUnit = Main>(PhantomData<fn() -> (Order, Unit)>);
 
-impl<Order, Unit: TensorUnit> Clone for Ordered<Order, Unit> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Order, Unit: TensorUnit> Copy for Ordered<Order, Unit> {}
-
-impl<Order, Unit: TensorUnit> Default for Ordered<Order, Unit> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+marker!([Order, Unit: TensorUnit] Ordered<Order, Unit>);
 
 impl<Order, Unit: TensorUnit> sealed::Sealed for Ordered<Order, Unit> {}
 impl<Order, Unit: TensorUnit> TransferMethod for Ordered<Order, Unit> {}
@@ -121,6 +109,8 @@ impl<Order, Unit: TensorUnit> TransferMethod for Ordered<Order, Unit> {}
 /// [`Ordered`], through the switch on a route that the caller names, where the mappings do not decide
 /// it. The packets of a fetch leave the switch as those of `Order`.
 pub struct Routed<Order, Unit: TensorUnit = Main>(PhantomData<fn() -> (Order, Unit)>);
+
+marker!([Order, Unit: TensorUnit] Routed<Order, Unit>);
 
 /// A route of [`Routed`]: a configuration whose packets leave the switch as those of `O`, or
 /// [`Through`], which names them where a packet of the switch is wider.
@@ -143,20 +133,6 @@ impl<O, Time: M> Switched<O> for Through<Time> {
 
     fn config(&self) -> SwitchConfig {
         self.0
-    }
-}
-
-impl<Order, Unit: TensorUnit> Clone for Routed<Order, Unit> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Order, Unit: TensorUnit> Copy for Routed<Order, Unit> {}
-
-impl<Order, Unit: TensorUnit> Default for Routed<Order, Unit> {
-    fn default() -> Self {
-        Self(PhantomData)
     }
 }
 

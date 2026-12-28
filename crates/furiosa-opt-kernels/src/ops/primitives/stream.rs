@@ -54,34 +54,6 @@ pub struct Lanes<
     >,
 );
 
-/// The I32 [`Lanes`].
-pub type Words<
-    'l,
-    const T: Tu,
-    Stage,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    Stashed = Fresh,
-    Context = Standalone,
-> = Lanes<
-    'l,
-    T,
-    Stage,
-    Chip,
-    Cluster,
-    Slice,
-    Time,
-    Packet,
-    i32,
-    Stashed,
-    Context,
-    { IntraFirst },
-    { Way8 },
->;
-
 /// Two streams of one pass. An operator takes an operand for each, `()` to leave one as it is.
 pub struct Pairs<
     'l,
@@ -203,31 +175,6 @@ impl<
         By: Operand<f32, Shape<X, C, S, Time, Packet>, Stashed, { Way4 }>,
     {
         Lanes(self.0.vector_fp_binary(FpBinaryOp::SubF, operand))
-    }
-
-    /// `self * factor + term`, rounded once.
-    pub fn fma<Factor, Term>(
-        self,
-        factor: Factor,
-        term: Term,
-    ) -> Past4<
-        'l,
-        T,
-        Fp,
-        X,
-        C,
-        S,
-        Time,
-        Packet,
-        <(Factor, Term) as StashTransition<Stashed, f32, { Way4 }>>::Next,
-        ORDER,
-    >
-    where
-        Stage: CanTransitionTo<Fp>,
-        (Factor, Term): IntoTernaryOperand<f32, Shape<X, C, S, Time, Packet>>
-            + StashTransition<Stashed, f32, { Way4 }>,
-    {
-        Lanes(self.0.vector_fp_ternary(FpTernaryOp::FmaF, (factor, term)))
     }
 
     /// `term - self * scale`, rounded once.
