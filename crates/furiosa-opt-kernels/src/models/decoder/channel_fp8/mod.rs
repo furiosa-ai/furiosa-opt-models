@@ -6,8 +6,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::models::decoder::catalog::{Geometry, Head, KvHeads, Qwen2Layer};
-use crate::models::decoder::launch::{Norm, SCALE};
 use crate::models::decoder::qwen3::{self, LmHead};
+use crate::models::decoder::serve::{Norm, SCALE};
 use crate::models::decoder::{self, Decode};
 use crate::modules::attention::Projection;
 use crate::modules::feedforward::glu::Glu;
@@ -221,7 +221,7 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Spec, const DEPTH: usize, const EPSILON: us
     ),
 ) {
     let (body, tokens) = state;
-    let (head, selected) = decoder::launch::Decoded::<
+    let (head, selected) = decoder::serve::Decoded::<
         C::Size,
         Stack<C, DEPTH, EPSILON>,
         C::Form,

@@ -50,8 +50,8 @@ pub mod bamba;
 pub mod catalog;
 pub(crate) mod channel_fp8;
 pub mod deepseek_v2;
+pub(crate) mod dense;
 pub mod gemma4;
-pub(crate) mod launch;
 pub mod llama;
 pub mod mamba;
 pub mod mamba2;
@@ -60,6 +60,7 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub(crate) mod serve;
 mod step;
 pub(crate) mod tokenwise;
 
