@@ -7,7 +7,7 @@ from enum import Enum, auto
 from functools import reduce
 from itertools import groupby
 from operator import or_
-from typing import NamedTuple
+from typing import NamedTuple, assert_never
 
 from ...ir.plan import Kind, Layout
 from ...ir.work import MemorySpace as Mem
@@ -50,6 +50,22 @@ class Policy(Enum):
     CANONICAL = auto()
     EARLIEST = auto()
 
+    def greedy(self, base: Pipeline, groups: list[Rows]) -> bool:
+        match self:
+            case Policy.EARLIEST:
+                return base.uniform(groups) and not any(r.op.carry for r in base.rows)
+            case Policy.JOINT | Policy.CANONICAL:
+                return False
+        assert_never(self)
+
+    def enumerate_bindings(self) -> bool:
+        match self:
+            case Policy.CANONICAL | Policy.EARLIEST:
+                return False
+            case Policy.JOINT:
+                return True
+        assert_never(self)
+
 
 @dataclass(slots=True)
 class Frontier:
@@ -80,6 +96,8 @@ class Frontier:
         self, base: Pipeline, groups: list[Rows], demand: Demand, ceiling: Callable[[], int] | None
     ) -> Iterator[Scheduled]:
         limits = base.limits
+        if base.uniform(groups) and base.memory() is None:
+            return
         machine = limits.machine
         sram = machine.chip.cluster.pe.sram
         scratch = max(min(base.scratch(r) for r in group) for group in groups)
@@ -91,11 +109,7 @@ class Frontier:
         )
         labels: dict[str, dict[Binding, int]] = {}
         edges = dependencies(base) if base.trips > 1 else {}
-        if (
-            self.policy is Policy.EARLIEST
-            and base.uniform(groups)
-            and not any(r.op.carry for r in base.rows)
-        ):
+        if self.policy.greedy(base, groups):
             ready: dict[str, int] = {}
             free: dict[int, int] = {}
             starts: dict[str, int] = {}
@@ -214,7 +228,7 @@ class Frontier:
                 pipe = replace(pipe, clock=result.clock)
             if memory := pipe.memory():
                 yield Scheduled(pipe, memory)
-                if self.policy is not Policy.JOINT:
+                if not self.policy.enumerate_bindings():
                     return
                 if ceiling and result.lower_ps >= ceiling():
                     self.counts["closed"] += 1

@@ -83,7 +83,7 @@ def blocks(
     stages = {op.stage or loop.id for op in ops}
     if len(stages) != 1:
         raise PlanError(f"{loop.id}: loop must belong to one stage")
-    stage = next(iter(stages))
+    (stage,) = stages
     names = {name for op in ops for name in (*op.inputs, *op.outputs)}
     tensors = [t for t in source.tensors if t.id in names]
     shared = names & {n for o in source.ops if o.loop != loop.id for n in (*o.inputs, *o.outputs)}
@@ -168,26 +168,23 @@ def blocks(
             outer,
             loop.boundary,
         )
-        if ceiling and demand.bound(groups) >= ceiling():
+        if ceiling and combine and demand.bound(groups) >= ceiling():
+            combine.counts["bounded"] += 1
             continue
         tiles = counts[loop.axis] if loop.repeat > 1 else 1
         trips = demand.trips * batch
         base = Pipeline(tuple(g[0] for g in groups), trips, limits, batch, tiles=tiles)
-        if combine and base.uniform(groups) and base.memory() is None:
-            continue
-
         scheduled = (
             combine.schedules(base, groups, demand, cutoff)
             if combine and not loop.clock
             else replay(base, groups, loop.clock)
         )
         for pipeline, memory in scheduled:
-            run = Replay(pipeline, memory, outer, stage, variants)
             key = memory, tuple((r.op.sequence, r.items) for r in pipeline.rows)
             if not combine and key in prices:
                 costs = prices[key]
             else:
-                costs = run.costs()
+                costs = Replay(pipeline, memory, outer, stage, variants).costs()
                 if not combine:
                     prices[key] = costs
             layout = {p.tensor.id: p for row in pipeline.rows for p in (*row.inputs, *row.outputs)}
