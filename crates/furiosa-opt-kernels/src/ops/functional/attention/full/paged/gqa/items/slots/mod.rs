@@ -110,32 +110,6 @@ impl<
             slices: self.depth.extent::<m![Span]>() + COLUMN,
         }
     }
-
-    fn group<Cells: M>(
-        table: &HbmTensor<i32, Chips, m![SlotGroups, { Cells }]>,
-        group: usize,
-    ) -> HbmTensor<i32, Chips, Cells> {
-        // SAFETY: one group's row of a read-only launch table.
-        unsafe {
-            table
-                .view()
-                .tile::<m![SlotGroups], 1, m![SlotGroups = 1 # SlotGroups, { Cells }]>(group)
-                .alias()
-        }
-    }
-
-    fn wave<Cells: M>(
-        table: &HbmTensor<i32, Chips, m![Waves, { Cells }]>,
-        wave: usize,
-    ) -> HbmTensor<i32, Chips, Cells> {
-        // SAFETY: one wave's row of a read-only launch table.
-        unsafe {
-            table
-                .view()
-                .tile::<m![Waves], 1, m![Waves = 1 # Waves, { Cells }]>(wave)
-                .alias()
-        }
-    }
 }
 
 #[allow(
@@ -170,6 +144,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         DmTensorViewMut<'a, f32, Chips, m![Half], ColumnSlices<m![Block]>, E>;
     type SlotsLimits<Chips: M, Waves: AxisName, J: AxisName> =
         DmTensor<i32, Chips, m![Half], ColumnSlices<m![1 # 16]>, m![Waves, J, 1 # 8]>;
+    /// What every wave of a group reads beside its keys and values: the keys' positions, the rows'
+    /// limits and queries, and the slices of a column in use.
+    type SlotsTables<'a, Chips: M + 'a, T: AxisName, J: AxisName, Waves: AxisName> = (
+        (
+            &'a Self::SlotsDm<Chips, i32, m![T]>,
+            &'a Self::SlotsLimits<Chips, Waves, J>,
+            &'a Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
+        ),
+        usize,
+    );
 }
 
 pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, S, Chips> = (

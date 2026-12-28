@@ -47,65 +47,7 @@ impl Plan<bf16> {
         ids: &[i32],
         tiling: Tiling,
     ) -> Self {
-        Self::new_typed::<KvHeads, G, Head, Waves, Reach, bf16, wide::WideTime64>(
-            segments, ids, tiling,
-        )
-    }
-
-    pub fn new_typed<
-        KvHeads: AxisName,
-        G: AxisName,
-        Head: AxisName,
-        Waves: AxisName,
-        Reach: AxisName,
-        D: MaterializableScalar,
-        Time: AxisName,
-    >(
-        segments: &[[i32; FIELDS]],
-        ids: &[i32],
-        tiling: Tiling,
-    ) -> Self {
-        let tiles = GroupTile::<G>::TILES;
-        let tiled: Vec<[i32; FIELDS]> = segments
-            .iter()
-            .flat_map(|row| {
-                (0..tiles).map(move |tile| {
-                    let mut row = *row;
-                    row[START] = row[START] * tiles as i32 + tile as i32;
-                    row
-                })
-            })
-            .collect();
-        assert!(tiled.len() <= DECODES, "decode rows exceed the envelope");
-        let keys = |row: &[i32; FIELDS]| usize::try_from(row[LEN] + row[CACHED]);
-        let (packed, wide): (Vec<_>, Vec<_>) = tiled
-            .iter()
-            .partition(|row| keys(row).is_ok_and(|keys| keys <= SHORT));
-        let packs = tiling == Tiling::Fixed || {
-            let alone = wide::plan::Plan::waves::<Waves, Time>(&tiled.iter().collect::<Vec<_>>());
-            packed::plan::Plan::waves(&packed) + wide::plan::Plan::waves::<Waves, Time>(&wide)
-                < alone
-        };
-        let (packed, wide) = match packs {
-            true => (packed, wide),
-            false => (Vec::new(), tiled.iter().collect()),
-        };
-        Self {
-            rows: i32::try_from(segments.len()).expect("the decode rows fit i32"),
-            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
-                &packed, ids, tiling,
-            ),
-            wide: wide::plan::Plan::new::<
-                KvHeads,
-                GroupTile<G>,
-                Head,
-                Waves,
-                Tiled<Reach, G>,
-                D,
-                Time,
-            >(&wide, ids, tiling),
-            slots: (),
-        }
+        Self::new_records::<KvHeads, G, Head, Waves, Reach, wide::WideTime64>(segments, ids, tiling)
     }
 
     /// The most wide waves a launch of at most `rows` rows of `G` query groups a KV head uses when

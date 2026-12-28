@@ -99,38 +99,6 @@ impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
     }
 }
 
-impl<Waves: AxisName, Chips: M> Tables<Waves, Chips> {
-    /// Wave `wave`'s rows of `table`.
-    fn wave<Cells: M>(
-        table: &HbmTensor<i32, Chips, m![Waves, { Cells }]>,
-        wave: usize,
-    ) -> HbmTensor<i32, Chips, Cells> {
-        // SAFETY: one wave's row of a table nothing writes once derived.
-        unsafe {
-            table
-                .view()
-                .tile::<m![Waves], 1, m![Waves = 1 # Waves, { Cells }]>(wave)
-                .alias()
-        }
-    }
-
-    /// Waves `2 pair` and `2 pair + 1`'s rows of `table`.
-    fn pair<Cells: M>(
-        table: &HbmTensor<i32, Chips, m![Waves, { Cells }]>,
-        pair: usize,
-    ) -> HbmTensor<i32, Chips, m![Waves % 2, { Cells }]> {
-        // SAFETY: two waves' rows of a table nothing writes once derived.
-        unsafe {
-            table
-                .view()
-                .tile::<m![Waves / 2], 1, m![Waves / 2 = 1 # (Waves / 2), Waves % 2, { Cells }]>(
-                    pair,
-                )
-                .alias()
-        }
-    }
-}
-
 #[allow(
     dead_code,
     reason = "the lint misses uses of inherent associated types"

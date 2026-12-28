@@ -768,20 +768,7 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
         >,
     >::on(Main, |x| x.narrow(), |m| m.pad())
     .forward(device, flat.view());
-    let m_vrf: StatVrf<Tiles, KvHeads, Groups> =
-        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, m.view());
-    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
-        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, m_vrf| {
-            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                .narrow()
-                .sub(Branched::rf(state::PRESENT, m_vrf))
-                .exp()
-                .widen()
-        })
-        .forward(device, (flat.view(), &m_vrf));
-    drop(m_vrf);
-    let l = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
-    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
+    let (weights, l) = softmax_flat(device, flat, m.view());
     (weights, m, l)
 }
 
@@ -798,6 +785,31 @@ fn lse_from_ml<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     .forward(device, (l.view(), &m_vrf))
 }
 
+fn softmax_flat<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
+    device: &mut Device,
+    flat: WinFlat<f32, Tiles, KvHeads, Groups>,
+    base: DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Le>,
+) -> (
+    WinWeights<Tiles, KvHeads, Groups>,
+    Stat<Tiles, KvHeads, Groups>,
+) {
+    let base_vrf: StatVrf<Tiles, KvHeads, Groups> =
+        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, base);
+    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
+        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, base_vrf| {
+            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
+                .narrow()
+                .sub(Branched::rf(state::PRESENT, base_vrf))
+                .exp()
+                .widen()
+        })
+        .forward(device, (flat.view(), &base_vrf));
+    drop(base_vrf);
+    let l = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
+    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
+    (weights, l)
+}
+
 fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     device: &mut Device,
     win_scores: WinScores<Tiles, KvHeads, Groups>,
@@ -807,21 +819,7 @@ fn softmax_lse<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Le: M>(
     Stat<Tiles, KvHeads, Groups>,
 ) {
     let flat: WinFlat<f32, Tiles, KvHeads, Groups> = unsafe { win_scores.reshape() };
-    let lse_vrf: StatVrf<Tiles, KvHeads, Groups> =
-        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, lse_view);
-    let flat_w: WinFlat<bf16, Tiles, KvHeads, Groups> =
-        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(Main, |x, lse_vrf| {
-            x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
-                .narrow()
-                .sub(Branched::rf(state::PRESENT, lse_vrf))
-                .exp()
-                .widen()
-        })
-        .forward(device, (flat.view(), &lse_vrf));
-    drop(lse_vrf);
-    let dl = Module::forward(&history::Totals::<Half>(PhantomData), &mut *device, &flat_w);
-    let weights: WinWeights<Tiles, KvHeads, Groups> = unsafe { flat_w.reshape() };
-    (weights, dl)
+    softmax_flat(device, flat, lse_view)
 }
 
 pub(super) fn attend_pair_fresh<
@@ -881,15 +879,78 @@ pub(super) fn attend_pair_fresh<
             .view()
             .to_dm_view(&mut device.tdma, val1_dm.view_mut());
     }
-    let lse0_h1 = unsafe {
-        lse0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
+    fn stat_half<'a, KvHeads: AxisName, Groups: AxisName>(
+        stat: &'a Stat<TilePair, KvHeads, Groups>,
+        h: usize,
+    ) -> DmTensorView<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfOf<m![1 # 8]>>
+    {
+        unsafe {
+            stat.view().reshape::<
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
+            >()
+        }
+        .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(h)
     }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(1);
+    fn stat_half_mut<'a, KvHeads: AxisName, Groups: AxisName>(
+        stat: &'a mut Stat<TilePair, KvHeads, Groups>,
+        h: usize,
+    ) -> DmTensorViewMut<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfSlot<m![1 # 8]>>
+    {
+        unsafe {
+            stat.view_mut().reshape::<
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
+            >()
+        }
+        .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(h)
+    }
+    fn carry_half_mut<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+        carry: &'a mut state::Carry<KvHeads, Groups, Head, TilePair>,
+        h: usize,
+    ) -> DmTensorViewMut<'a, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, HalfSlot<m![Head]>>
+    {
+        unsafe {
+            carry.view_mut().reshape::<
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, Head],
+            >()
+        }
+        .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(h)
+    }
+    fn pv_half<'a, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+        pv: &'a AccF32<TilePair, KvHeads, Groups, Head>,
+        h: usize,
+    ) -> DmTensorView<
+        'a,
+        f32,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
+    > {
+        unsafe {
+            pv.view().reshape::<
+                Chip,
+                Cluster<KvHeads>,
+                Slice<KvHeads, Groups>,
+                m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
+            >()
+        }
+        .tile::<
+            m![{ Symbol<Halves> }],
+            1,
+            m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
+        >(h)
+    }
+
+    let lse0_h1 = stat_half(&lse0, 1);
     let (w1, dl1) = softmax_lse(device, scores1, lse0_h1.clone());
     let val1_t = transpose_vals(device, val1_dm);
     let pv1 = weigh_window_dims(device, &w1, &val1_t);
@@ -899,70 +960,24 @@ pub(super) fn attend_pair_fresh<
     let mut carry = state::Carry::<KvHeads, Groups, Head, TilePair>::new();
     let mut running = state::Running::<KvHeads, Groups, TilePair>::new();
 
-    let l0_h0 = unsafe {
-        l0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(0);
     let inv_l0_h0: StatVrf<TileGroup, KvHeads, Groups> =
         Map::<
             StatVrf<TileGroup, KvHeads, Groups>,
             Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
         >::on(Sub, |x| x.first().add(1e-30f32).rdiv(1.0f32).pad())
-        .forward(device, l0_h0);
-    let pv0_h0 = unsafe {
-        pv0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
-        >()
-    }
-    .tile::<
-        m![{ Symbol<Halves> }],
-        1,
-        m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
-    >(0);
-    let carry_h0_dst = unsafe {
-        carry.view_mut().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, Head],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(0);
+        .forward(device, stat_half(&l0, 0));
     ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, Head]>>::on(
         Main,
         |x, inv_l0_h0| x.mul(inv_l0_h0),
     )
-    .forward(device, (pv0_h0, &inv_l0_h0, carry_h0_dst));
+    .forward(
+        device,
+        (pv_half(&pv0, 0), &inv_l0_h0, carry_half_mut(&mut carry, 0)),
+    );
     drop(inv_l0_h0);
 
-    let lse0_h0 = unsafe {
-        lse0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(0);
-    let run_h0_dst = unsafe {
-        running.view_mut().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(0);
     Contramap::<DmTensor<_, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, 1 # 8]>, Direct<Main>>::new()
-    .forward(device, (lse0_h0, run_h0_dst));
+        .forward(device, (stat_half(&lse0, 0), stat_half_mut(&mut running, 0)));
 
     let denom: Stat<TileGroup, KvHeads, Groups> =
         ZipWith::<DmTensor<f32, _, _, _, _>>::eights(Main, |x, ()| x.plain().plus(1.0f32))
@@ -970,31 +985,16 @@ pub(super) fn attend_pair_fresh<
     drop(dl1);
     let lse0_h1_vrf: StatVrf<TileGroup, KvHeads, Groups> =
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, lse0_h1);
-    let run_h1_dst = unsafe {
-        running.view_mut().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![1 # 8]>>(1);
     ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<TileGroup> }, Rows % 8, 1 # 8]>>::eights(
         Main,
         |x, lse0_h1_vrf| x.plain().first().ln().add(lse0_h1_vrf).pad(),
     )
-    .forward(device, (denom.view(), &lse0_h1_vrf, run_h1_dst));
+    .forward(
+        device,
+        (denom.view(), &lse0_h1_vrf, stat_half_mut(&mut running, 1)),
+    );
     drop(lse0_h1_vrf);
 
-    let l0_h1 = unsafe {
-        l0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, 1 # 8],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfOf<m![1 # 8]>>(1);
     let w_new: StatVrf<TileGroup, KvHeads, Groups> =
         Map::<
             StatVrf<TileGroup, KvHeads, Groups>,
@@ -1006,32 +1006,11 @@ pub(super) fn attend_pair_fresh<
             StatVrf<TileGroup, KvHeads, Groups>,
             Packets<m![{ Symbol<TileGroup> }, Rows % 8], m![1 # 8]>,
         >::on(Main, |x| x.first().rdiv(&w_new).pad())
-        .forward(device, l0_h1);
+        .forward(device, stat_half(&l0, 1));
     drop(denom);
 
-    let pv0_h1 = unsafe {
-        pv0.view().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
-        >()
-    }
-    .tile::<
-        m![{ Symbol<Halves> }],
-        1,
-        m![{ Symbol<Halves> } = 1 # ({ Symbol<Halves> }), { Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8],
-    >(1)
-    .unpad::<m![{ Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8]>();
-    let carry_h1_dst = unsafe {
-        carry.view_mut().reshape::<
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![{ Symbol<Halves> }, { Symbol<TileGroup> }, Rows % 8, Head],
-        >()
-    }
-    .tile::<m![{ Symbol<Halves> }], 1, HalfSlot<m![Head]>>(1);
+    let pv0_h1 = pv_half(&pv0, 1)
+        .unpad::<m![{ Symbol<TileGroup> }, Rows % 8 / 2, Head / 32, Head % 32 / 8, Rows % 2, Head % 8]>();
     ZipWith::<
         DmTensor<
             f32,
@@ -1044,7 +1023,15 @@ pub(super) fn attend_pair_fresh<
     >::on(Main, |pair, (w_old, w_new)| {
         pair.mul(w_old, ()).mul1((), w_new).zip_add()
     })
-    .forward(device, (pv0_h1, pv1.view(), (&w_old, &w_new), carry_h1_dst));
+    .forward(
+        device,
+        (
+            pv0_h1,
+            pv1.view(),
+            (&w_old, &w_new),
+            carry_half_mut(&mut carry, 1),
+        ),
+    );
     drop(w_old);
     drop(w_new);
 

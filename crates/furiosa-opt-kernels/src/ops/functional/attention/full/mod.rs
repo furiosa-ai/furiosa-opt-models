@@ -5,11 +5,8 @@ use crate::Module;
 use crate::ops::functional::attention::packed;
 use crate::ops::functional::attention::table::{KeyValue, Read};
 use crate::ops::functional::embedding::gather::RowStorage;
-use crate::ops::functional::linear::collective::Pieces;
 use crate::ops::functional::linear::{self, Linear};
 use crate::ops::functional::normalization;
-use crate::ops::functional::rotary::{self, Rotary};
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
@@ -24,7 +21,6 @@ mod grouped;
 pub mod head;
 pub mod pack;
 pub mod paged;
-mod text;
 
 /// A row's query, key and value columns, `W` each, in that order.
 #[derive(Clone, Debug)]
@@ -94,259 +90,6 @@ where
     }
 }
 
-/// A packed sequence's text, audio and video spans, each with its live rows.
-pub type Packed<
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-> = packed::Packed<
-    packed::Span<TEXT_LIVE, TEXT_ROWS>,
-    packed::Span<AUDIO_LIVE, AUDIO_ROWS>,
-    packed::Span<VIDEO_LIVE, VIDEO_ROWS>,
->;
-
-/// A packed sequence's parts on `N` chips, each its share of every span's rows: every part but the
-/// last holds live rows only, and the last `TEXT_LIVE`, `AUDIO_LIVE` and `VIDEO_LIVE` live rows.
-pub type Split<
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    const N: usize,
-> = Pieces<Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>, N>;
-
-/// Each row's rotation of a 128-wide head.
-type Rotation<R, C = Chip> = rotary::Rotation<flash::Head, C, R>;
-
-/// A context: each row's rotation, the keys' visibility and the live keys.
-type Context<'a, R, K, Chips> = (
-    &'a Rotation<R, Chips>,
-    &'a flash::Visible<K, Chips>,
-    &'a flash::KeyCount<K, Chips>,
-);
-
-/// Bidirectional attention of a packed text, audio and video sequence over its visible keys, each
-/// row rotated by its own rotation, 4,096 query rows at a time; a pad row's output is unspecified.
-impl<
-    'a,
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    W: AxisName,
-    Heads: AxisName,
-    K: AxisName,
-    Chips: M,
-    const BITS: usize,
->
-    Module<(
-        &Rows<
-            bf16,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            W,
-            Chips,
-        >,
-        &Rows<
-            bf16,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            W,
-            Chips,
-        >,
-        &Rows<
-            bf16,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            W,
-            Chips,
-        >,
-        Context<
-            'a,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            K,
-            Chips,
-        >,
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
-{
-    type Output = Rows<
-        bf16,
-        Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-        W,
-        Chips,
-    >;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (rotation, visible, live)): (
-            &Rows<
-                bf16,
-                Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-                W,
-                Chips,
-            >,
-            &Rows<
-                bf16,
-                Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-                W,
-                Chips,
-            >,
-            &Rows<
-                bf16,
-                Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-                W,
-                Chips,
-            >,
-            Context<
-                'a,
-                Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-                K,
-                Chips,
-            >,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Heads::SIZE == 2 * flash::HeadPairs::<W>::SIZE,
-                "a chip attends its heads in pairs"
-            )
-        };
-        let (query, rotated) = Rotary::<super::flash::Head, super::flash::Head, bf16, Chips>::new()
-            .forward(&mut *device, (&(query, key), rotation));
-        let keys = Keys::<K>::default().forward(&mut *device, &rotated);
-        drop(rotated);
-        let values = Keys::<K>::default().forward(&mut *device, value);
-        // SAFETY: a row is its heads in order, two a pair.
-        let query: flash::Queries<
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            flash::HeadPairs<W>,
-            Chips,
-        > = unsafe { query.reshape() };
-        let output = self.forward(device, (&query, &keys, &values, (visible, live)));
-        // SAFETY: a row is its heads in order, two a pair.
-        unsafe { output.reshape() }
-    }
-}
-
-/// Bidirectional attention of a packed sequence split over the chips, as for one sequence, with
-/// every part's video, audio and text rows written as keys in that order.
-impl<
-    'a,
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    const N: usize,
-    W: AxisName,
-    Heads: AxisName,
-    K: AxisName,
-    Chips: M,
-    const BITS: usize,
->
-    Module<(
-        &Rows<
-            bf16,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            W,
-            Chips,
-        >,
-        &Rows<
-            bf16,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            W,
-            Chips,
-        >,
-        &Rows<
-            bf16,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            W,
-            Chips,
-        >,
-        Context<
-            'a,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            K,
-            Chips,
-        >,
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
-{
-    type Output = Rows<
-        bf16,
-        Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-        W,
-        Chips,
-    >;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (rotation, visible, live)): (
-            &Rows<
-                bf16,
-                Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-                W,
-                Chips,
-            >,
-            &Rows<
-                bf16,
-                Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-                W,
-                Chips,
-            >,
-            &Rows<
-                bf16,
-                Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-                W,
-                Chips,
-            >,
-            Context<
-                'a,
-                Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-                K,
-                Chips,
-            >,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                Heads::SIZE == 2 * flash::HeadPairs::<W>::SIZE,
-                "a chip attends its heads in pairs"
-            )
-        };
-        let (query, rotated) = Rotary::<super::flash::Head, super::flash::Head, bf16, Chips>::new()
-            .forward(&mut *device, (&(query, key), rotation));
-        let keys = Keys::<K>::default().forward(&mut *device, &rotated);
-        drop(rotated);
-        let values = Keys::<K>::default().forward(&mut *device, value);
-        // SAFETY: a row is its heads in order, two a pair.
-        let query: flash::Queries<
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            flash::HeadPairs<W>,
-            Chips,
-        > = unsafe { query.reshape() };
-        let output = self.forward(device, (&query, &keys, &values, (visible, live)));
-        // SAFETY: a row is its heads in order, two a pair.
-        unsafe { output.reshape() }
-    }
-}
-
-/// A packed sequence's live rows as keys or values, video, audio, then the text envelope; copies
-/// of the envelope's rows fill the last span, so every absent key is finite.
-struct Keys<K>(PhantomData<K>);
-
-impl<K> Default for Keys<K> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct KeyRows<Spans>(PhantomData<Spans>);
 
@@ -410,173 +153,12 @@ impl<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips: M>
     }
 }
 
-impl<
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    W: AxisName,
-    K: AxisName,
-    Chips: M,
->
-    Module<
-        &Rows<
-            bf16,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            W,
-            Chips,
-        >,
-    > for Keys<K>
-{
-    type Output = flash::Tokens<K, flash::HeadPairs<W>, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: &Rows<
-            bf16,
-            Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
-            W,
-            Chips,
-        >,
-    ) -> Self::Output {
-        use super::flash;
-        let (text, end) = (VIDEO_LIVE + AUDIO_LIVE, K::SIZE * flash::Span::SIZE);
-        const {
-            let end = K::SIZE * flash::Span::SIZE;
-            assert!(
-                end >= VIDEO_LIVE + AUDIO_LIVE + TEXT_ROWS
-                    && end <= VIDEO_LIVE + AUDIO_LIVE + TEXT_ROWS + AUDIO_ROWS + VIDEO_ROWS,
-                "the keys past the text envelope continue the packed rows"
-            )
-        };
-        let mut tokens = HbmTensor::new();
-        Copy::<K, VIDEO_LIVE>(PhantomData)
-            .forward(device, ((rows, TEXT_ROWS + AUDIO_ROWS), (&mut tokens, 0)));
-        Copy::<K, AUDIO_LIVE>(PhantomData)
-            .forward(device, ((rows, TEXT_ROWS), (&mut tokens, VIDEO_LIVE)));
-        for run in 0..(end - text).div_ceil(TEXT_ROWS) {
-            let to = (text + run * TEXT_ROWS).min(end - TEXT_ROWS);
-            Copy::<K, TEXT_ROWS>(PhantomData)
-                .forward(device, ((rows, to - text), (&mut tokens, to)));
-        }
-        tokens
-    }
-}
-
-/// The parts' live rows as keys or values: every part's video rows, then audio, then text; copies
-/// of audio rows fill the last span, so every absent key is finite.
-impl<
-    const TEXT_LIVE: usize,
-    const TEXT_ROWS: usize,
-    const AUDIO_LIVE: usize,
-    const AUDIO_ROWS: usize,
-    const VIDEO_LIVE: usize,
-    const VIDEO_ROWS: usize,
-    const N: usize,
-    W: AxisName,
-    K: AxisName,
-    Chips: M,
->
-    Module<
-        &Rows<
-            bf16,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            W,
-            Chips,
-        >,
-    > for Keys<K>
-{
-    type Output = flash::Tokens<K, flash::HeadPairs<W>, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: &Rows<
-            bf16,
-            Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
-            W,
-            Chips,
-        >,
-    ) -> Self::Output {
-        use super::flash;
-        let (part, end) = (
-            TEXT_ROWS + AUDIO_ROWS + VIDEO_ROWS,
-            K::SIZE * flash::Span::SIZE,
-        );
-        let (video, audio) = (
-            (N - 1) * VIDEO_ROWS + VIDEO_LIVE,
-            (N - 1) * AUDIO_ROWS + AUDIO_LIVE,
-        );
-        const {
-            let end = K::SIZE * flash::Span::SIZE;
-            let keys =
-                (N - 1) * (VIDEO_ROWS + AUDIO_ROWS) + VIDEO_LIVE + AUDIO_LIVE + N * TEXT_ROWS;
-            assert!(
-                end >= keys && end - keys <= N * (TEXT_ROWS + AUDIO_ROWS + VIDEO_ROWS),
-                "the keys past the text envelope are rows"
-            );
-        };
-        let mut tokens = HbmTensor::new();
-        #[unroll]
-        for at in 0..N - 1 {
-            Copy::<K, VIDEO_ROWS>(PhantomData).forward(
-                device,
-                (
-                    (rows, at * part + TEXT_ROWS + AUDIO_ROWS),
-                    (&mut tokens, at * VIDEO_ROWS),
-                ),
-            );
-            Copy::<K, AUDIO_ROWS>(PhantomData).forward(
-                device,
-                (
-                    (rows, at * part + TEXT_ROWS),
-                    (&mut tokens, video + at * AUDIO_ROWS),
-                ),
-            );
-        }
-        let last = (N - 1) * part;
-        Copy::<K, VIDEO_LIVE>(PhantomData).forward(
-            device,
-            (
-                (rows, last + TEXT_ROWS + AUDIO_ROWS),
-                (&mut tokens, video - VIDEO_LIVE),
-            ),
-        );
-        Copy::<K, AUDIO_LIVE>(PhantomData).forward(
-            device,
-            (
-                (rows, last + TEXT_ROWS),
-                (&mut tokens, video + audio - AUDIO_LIVE),
-            ),
-        );
-        #[unroll]
-        for at in 0..N {
-            Copy::<K, TEXT_ROWS>(PhantomData).forward(
-                device,
-                (
-                    (rows, at * part),
-                    (&mut tokens, video + audio + at * TEXT_ROWS),
-                ),
-            );
-        }
-        let text = video + audio + N * TEXT_ROWS;
-        for run in 0..(end - text).div_ceil(AUDIO_ROWS) {
-            let to = (text + run * AUDIO_ROWS).min(end - AUDIO_ROWS);
-            Copy::<K, AUDIO_ROWS>(PhantomData)
-                .forward(device, ((rows, to - text), (&mut tokens, to)));
-        }
-        tokens
-    }
-}
-
 /// One span's rows, as a text envelope holds them.
 type Text<const LIVE: usize, const ROWS: usize> = packed::Span<LIVE, ROWS>;
 
 /// Bidirectional attention of one span's rows over any visible keys: copies of the rows fill a
 /// query tile and `K` key spans, so every row read is finite; the tile's first rows are the output.
+/// `live` bounds the keys read, independently of how many keys the visibility marks present.
 impl<
     const LIVE: usize,
     const ROWS: usize,
@@ -585,13 +167,27 @@ impl<
     K: AxisName,
     Chips: M,
     const BITS: usize,
+    const FLASH: Flash,
 >
     Module<(
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
+    )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
+where
+    Self: for<'a> Module<
+            (
+                &'a flash::Queries<flash::Rows, flash::HeadPairs<W>, Chips>,
+                &'a flash::Tokens<K, flash::HeadPairs<W>, Chips>,
+                &'a flash::Tokens<K, flash::HeadPairs<W>, Chips>,
+                (
+                    &'a flash::Scattered<'a, K, Chips>,
+                    &'a flash::KeyCount<K, Chips>,
+                ),
+            ),
+            Output = flash::Queries<flash::Rows, flash::HeadPairs<W>, Chips>,
+        >,
 {
     type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
 
@@ -606,7 +202,6 @@ impl<
         ),
     ) -> Self::Output {
         use super::flash::{self, HeadPairs, Rows as TileRows};
-        use crate::ops::functional::attention::packed::Span;
         const {
             assert!(
                 Heads::SIZE == 2 * HeadPairs::<W>::SIZE,
@@ -617,7 +212,7 @@ impl<
         };
         let mut tile: Rows<bf16, TileRows, W, Chips> = HbmTensor::new();
         for copy in 0..TileRows::SIZE / ROWS {
-            Span::<LIVE, ROWS>::new().forward(&mut *device, (query, (&mut tile, copy * ROWS)));
+            Text::<LIVE, ROWS>::new().forward(&mut *device, (query, (&mut tile, copy * ROWS)));
         }
         // SAFETY: a row is its heads in order, two a pair.
         let tile: flash::Queries<TileRows, HeadPairs<W>, Chips> = unsafe { tile.reshape() };
@@ -636,44 +231,7 @@ impl<
         );
         // SAFETY: a row is its heads in order, two a pair.
         let output: Rows<bf16, TileRows, W, Chips> = unsafe { output.reshape() };
-        Span::<LIVE, ROWS>::new().forward(device, (&output, 0))
-    }
-}
-
-/// The same finite text-envelope preparation, with the single-pass flash strategy selected explicitly.
-impl<
-    const LIVE: usize,
-    const ROWS: usize,
-    W: AxisName,
-    Heads: AxisName,
-    K: AxisName,
-    Chips: M,
-    const BITS: usize,
->
-    Module<(
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-        (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, { Flash::SinglePass }>
-{
-    type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, (visible, live)): (
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
-            (&flash::Visible<K, Chips>, &flash::KeyCount<K, Chips>),
-        ),
-    ) -> Self::Output {
-        text::attend::<LIVE, ROWS, W, Heads, K, Chips, _>(
-            device,
-            self,
-            (query, key, value, (visible, live)),
-        )
+        Text::<LIVE, ROWS>::new().forward(device, (&output, 0))
     }
 }
 
@@ -689,13 +247,24 @@ impl<
     K: AxisName,
     Chips: M,
     const BITS: usize,
+    const FLASH: Flash,
 >
     Module<(
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &'c mut (&'v flash::Visible<K, Chips>, &'n flash::KeyCount<K, Chips>),
-    )> for Attention<PhantomData<Heads>, F32<BITS>>
+    )> for Attention<PhantomData<Heads>, F32<BITS>, { Strategy::Items }, FLASH>
+where
+    Self: for<'a> Module<
+            (
+                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
+                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
+                &'a Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
+                (&'a flash::Visible<K, Chips>, &'a flash::KeyCount<K, Chips>),
+            ),
+            Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
+        >,
 {
     type Output = Rows<bf16, Text<LIVE, ROWS>, W, Chips>;
 
@@ -728,12 +297,6 @@ pub struct HeadNorm<
     pub epsilon: Epsilon,
     pub head: PhantomData<(Head, Chips, Rotated)>,
 }
-
-/// Head-major BF16 rows scaled as `(x * gain) / sqrt(mean(x²) + epsilon)`.
-/// The wrapped head norm supplies its existing gain and epsilon; division stays in the final
-/// scaling pass, retaining that arithmetic's BF16 rounding rather than multiplying a reciprocal.
-#[derive(DeviceSend)]
-pub struct Division<Norm>(pub Norm);
 
 /// Head-major RMS normalization with a fixed epsilon and no stored gain.
 #[derive(DeviceSend)]
@@ -880,6 +443,9 @@ pub(crate) mod heads {
     >;
     type Scalar<C, W, Head, X = m![1]> =
         VrfTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]>;
+    /// A head's weight, a copy a slice.
+    type Gain<C, W, Head, X = m![1]> =
+        VrfTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]>;
     type RowOperand<C, W, Head, X = m![1]> = VrfTensor<
         f32,
         X,
@@ -910,112 +476,11 @@ pub(crate) mod heads {
             device: &mut Device,
             input: &HbmTensor<bf16, Chips, m![Count, Width]>,
         ) -> Self::Output {
-            let fill = |device: &mut Device,
-                        rows: &HbmTensor<bf16, Chips, m![Count, Width]>,
-                        at: usize,
-                        part: &mut Part<Count, Width, Head, Chips>| {
-                // SAFETY: the tiles split the rows in order and a row is its heads in order.
-                unsafe { rows.view().reshape::<Chips, Blocked<Count, Width, Head>>() }
-                    .tile::<m![{ Bs<Count, Width, Head> }], 1, m![
-                        { Bs<Count, Width, Head> } = 1 # ({ Bs<Count, Width, Head> }),
-                        { B<Count, Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at)
-                    .to_dm_view(&mut device.tdma, part.view_mut());
-            };
-
-            let drain = |device: &mut Device,
-                         part: &Part<Count, Width, Head, Chips>,
-                         rows: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
-                         at: usize| {
-                part.view().to_hbm_view(
-                    &mut device.tdma,
-                    // SAFETY: the tiles split the rows in order and a row is its heads in order.
-                    unsafe {
-                        rows.view_mut()
-                            .reshape::<Chips, Blocked<Count, Width, Head>>()
-                    }
-                    .tile::<m![{ Bs<Count, Width, Head> }], 1, m![
-                        { Bs<Count, Width, Head> } = 1 #{!} ({ Bs<Count, Width, Head> }),
-                        { B<Count, Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at),
-                );
-            };
-
-            let inverse = |device: &mut Device,
-                           part: &Part<Count, Width, Head, Chips>,
-                           epsilon: &Scalar<Count, Width, Head, Chips>|
-             -> RowOperand<Count, Width, Head, Chips> {
-                let mean: Statistic<Count, Width, Head, Chips> = Fold::<
-                    { Monoid::Sum },
-                    Statistic<Count, Width, Head, Chips>,
-                    Along<Head, Norm<Rows<Count, Width, Head>, Head>, Rows<Count, Width, Head>>,
-                >::on(
-                    Main,
-                    |x| x.narrow().square(),
-                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
-                )
-                .forward(device, part.view());
-                Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
-                    Sub,
-                    |x| x.first().add(epsilon).rsqrt().pad(),
-                )
-                .forward(&mut *device, mean.view())
-            };
-
-            let scale = |device: &mut Device,
-                         part: &Part<Count, Width, Head, Chips>,
-                         (weight, inverse): (
-                &VrfTensor<
-                    f32,
-                    Chips,
-                    Cluster<Count, Width, Head>,
-                    Groups<Count, Width, Head>,
-                    m![Head],
-                >,
-                &RowOperand<Count, Width, Head, Chips>,
-            ),
-                         output: &mut Part<Count, Width, Head, Chips>| {
-                Map::<Part<Count, Width, Head, Chips>, Norm<Rows<Count, Width, Head>, Head>>::on(
-                    Main,
-                    |x| x.narrow().mul(inverse).mul1(weight).widen(),
-                )
-                .forward(device, (part.view(), output.view_mut()));
-            };
-            let (weight, epsilon): (
-                &HbmTensor<f32, Chips, m![Head]>,
-                &HbmTensor<f32, Chips, m![1]>,
-            ) = (self.weight.borrow(), self.epsilon.borrow());
-            let weight: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = weight.to_dm(&mut device.tdma);
-            let weight: VrfTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
-                .forward(device, weight.view());
-            // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
-            // write each.
-            let epsilon: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![1 # 8],
-            > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-            let epsilon: Scalar<Count, Width, Head, Chips> =
-                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
-                    .forward(device, epsilon.view());
+            let (weight, epsilon) = operands::<Count, Width, Head, Chips>(
+                device,
+                self.weight.borrow(),
+                self.epsilon.borrow(),
+            );
             let tiles = <Bs<Count, Width, Head> as M>::SIZE;
             let last = tiles - 1;
             let mut output = HbmTensor::new();
@@ -1096,112 +561,11 @@ pub(crate) mod heads {
         ) -> Live<(), Count> {
             let (first_tile, tiles) = input.groups::<Block<Count, Width, Head>>();
             let input = input.with(*input.value());
-            let fill = |device: &mut Device,
-                        rows: &HbmTensor<bf16, Chips, m![Count, Width]>,
-                        at: usize,
-                        part: &mut Part<Count, Width, Head, Chips>| {
-                // SAFETY: the tiles split the rows in order and a row is its heads in order.
-                unsafe { rows.view().reshape::<Chips, Blocked<Count, Width, Head>>() }
-                    .tile::<m![{ Bs<Count, Width, Head> }], 1, m![
-                        { Bs<Count, Width, Head> } = 1 # ({ Bs<Count, Width, Head> }),
-                        { B<Count, Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at)
-                    .to_dm_view(&mut device.tdma, part.view_mut());
-            };
-
-            let drain = |device: &mut Device,
-                         part: &Part<Count, Width, Head, Chips>,
-                         rows: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
-                         at: usize| {
-                part.view().to_hbm_view(
-                    &mut device.tdma,
-                    // SAFETY: the tiles split the rows in order and a row is its heads in order.
-                    unsafe {
-                        rows.view_mut()
-                            .reshape::<Chips, Blocked<Count, Width, Head>>()
-                    }
-                    .tile::<m![{ Bs<Count, Width, Head> }], 1, m![
-                        { Bs<Count, Width, Head> } = 1 #{!} ({ Bs<Count, Width, Head> }),
-                        { B<Count, Width, Head> },
-                        { H<Width, Head> },
-                        Head
-                    ]>(at),
-                );
-            };
-
-            let inverse = |device: &mut Device,
-                           part: &Part<Count, Width, Head, Chips>,
-                           epsilon: &Scalar<Count, Width, Head, Chips>|
-             -> RowOperand<Count, Width, Head, Chips> {
-                let mean: Statistic<Count, Width, Head, Chips> = Fold::<
-                    { Monoid::Sum },
-                    Statistic<Count, Width, Head, Chips>,
-                    Along<Head, Norm<Rows<Count, Width, Head>, Head>, Rows<Count, Width, Head>>,
-                >::on(
-                    Main,
-                    |x| x.narrow().square(),
-                    |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
-                )
-                .forward(device, part.view());
-                Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<Count, Width, Head>, m![1 # 8]>>::on(
-                    Sub,
-                    |x| x.first().add(epsilon).rsqrt().pad(),
-                )
-                .forward(&mut *device, mean.view())
-            };
-
-            let scale = |device: &mut Device,
-                         part: &Part<Count, Width, Head, Chips>,
-                         (weight, inverse): (
-                &VrfTensor<
-                    f32,
-                    Chips,
-                    Cluster<Count, Width, Head>,
-                    Groups<Count, Width, Head>,
-                    m![Head],
-                >,
-                &RowOperand<Count, Width, Head, Chips>,
-            ),
-                         output: &mut Part<Count, Width, Head, Chips>| {
-                Map::<Part<Count, Width, Head, Chips>, Norm<Rows<Count, Width, Head>, Head>>::on(
-                    Main,
-                    |x| x.narrow().mul(inverse).mul1(weight).widen(),
-                )
-                .forward(device, (part.view(), output.view_mut()));
-            };
-            let (weight, epsilon): (
-                &HbmTensor<f32, Chips, m![Head]>,
-                &HbmTensor<f32, Chips, m![1]>,
-            ) = (self.weight.borrow(), self.epsilon.borrow());
-            let weight: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = weight.to_dm(&mut device.tdma);
-            let weight: VrfTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![Head],
-            > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
-                .forward(device, weight.view());
-            // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
-            // write each.
-            let epsilon: DmTensor<
-                f32,
-                Chips,
-                Cluster<Count, Width, Head>,
-                Groups<Count, Width, Head>,
-                m![1 # 8],
-            > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-            let epsilon: Scalar<Count, Width, Head, Chips> =
-                Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
-                    .forward(device, epsilon.view());
+            let (weight, epsilon) = operands::<Count, Width, Head, Chips>(
+                device,
+                self.weight.borrow(),
+                self.epsilon.borrow(),
+            );
             let last = tiles.max(1) - 1;
             let (mut current, mut next): (
                 Part<Count, Width, Head, Chips>,
@@ -1253,7 +617,7 @@ pub(crate) mod heads {
         use furiosa_opt_std::prelude::*;
         use std::marker::PhantomData;
 
-        use super::super::{Division, HeadNorm, UnitDivision};
+        use super::super::{HeadNorm, UnitDivision};
         use super::H;
         use crate::tensor::live::Live;
 
@@ -1517,33 +881,7 @@ pub(crate) mod heads {
             type Output = ();
 
             fn forward(&self, device: &mut Device, (input, output): (&L, &mut L)) {
-                let pass = &self.1;
-                let tiles = Strips::<Count, Width, Head>::SIZE;
-                let (mut first, mut second): (
-                    Tile<bf16, Width, Head, Chips, Q>,
-                    Tile<bf16, Width, Head, Chips, Q>,
-                ) = (DmTensor::new(), DmTensor::new());
-                let (mut kept, mut held): (
-                    Tile<bf16, Width, Head, Chips, Q>,
-                    Tile<bf16, Width, Head, Chips, Q>,
-                ) = (DmTensor::new(), DmTensor::new());
-                input.to_dm(device, 0, &mut first);
-                if const { Strips::<Count, Width, Head>::SIZE > 1 } {
-                    input.to_dm(device, 1, &mut second);
-                }
-                for pair in 0..tiles / 2 {
-                    let at = 2 * pair;
-                    pass.apply(device, &first, at, &mut kept);
-                    input.to_dm(device, (at + 2).min(tiles - 1), &mut first);
-                    output.store(device, &kept, at);
-                    pass.apply(device, &second, at + 1, &mut held);
-                    input.to_dm(device, (at + 3).min(tiles - 1), &mut second);
-                    output.store(device, &held, at + 1);
-                }
-                if const { Strips::<Count, Width, Head>::SIZE % 2 == 1 } {
-                    pass.apply(device, &first, tiles - 1, &mut kept);
-                    output.store(device, &kept, tiles - 1);
-                }
+                self.forward(device, (Live::all().with(input), output));
             }
         }
 
@@ -1625,54 +963,7 @@ pub(crate) mod heads {
                 device: &mut Device,
                 (inputs, outputs): ((&L, &L), (&mut L, &mut L)),
             ) {
-                let pass = &self.1;
-                type Two<Width, Head, Chips, Q> = (
-                    Tile<bf16, Width, Head, Chips, Q>,
-                    Tile<bf16, Width, Head, Chips, Q>,
-                );
-                let tiles = Strips::<Count, Width, Head>::SIZE;
-                let both_to_dm =
-                    |device: &mut Device, at: usize, both: &mut Two<Width, Head, Chips, Q>| {
-                        inputs.0.to_dm(device, at, &mut both.0);
-                        inputs.1.to_dm(device, at, &mut both.1);
-                    };
-                let (first_out, second_out) = outputs;
-                let mut store_both =
-                    |device: &mut Device, both: &Two<Width, Head, Chips, Q>, at: usize| {
-                        first_out.store(device, &both.0, at);
-                        second_out.store(device, &both.1, at);
-                    };
-                let mut first: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-                let mut second: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-                let mut kept: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-                let mut held: Two<Width, Head, Chips, Q> = (DmTensor::new(), DmTensor::new());
-                both_to_dm(device, 0, &mut first);
-                if const { Strips::<Count, Width, Head>::SIZE > 1 } {
-                    both_to_dm(device, 1, &mut second);
-                }
-                for pair in 0..tiles / 2 {
-                    let at = 2 * pair;
-                    pass.apply(device, (&first.0, &first.1), at, (&mut kept.0, &mut kept.1));
-                    both_to_dm(device, (at + 2).min(tiles - 1), &mut first);
-                    store_both(device, &kept, at);
-                    pass.apply(
-                        device,
-                        (&second.0, &second.1),
-                        at + 1,
-                        (&mut held.0, &mut held.1),
-                    );
-                    both_to_dm(device, (at + 3).min(tiles - 1), &mut second);
-                    store_both(device, &held, at + 1);
-                }
-                if const { Strips::<Count, Width, Head>::SIZE % 2 == 1 } {
-                    pass.apply(
-                        device,
-                        (&first.0, &first.1),
-                        tiles - 1,
-                        (&mut kept.0, &mut kept.1),
-                    );
-                    store_both(device, &kept, tiles - 1);
-                }
+                self.forward(device, (Live::all().with(inputs), outputs));
             }
         }
 
@@ -1901,59 +1192,6 @@ pub(crate) mod heads {
             }
         }
 
-        /// Every head row of `input` normalized by its RMS and the shared head weight.
-        impl<
-            Head: AxisName,
-            Width: AxisName,
-            Count: AxisName,
-            Chips: M,
-            Parameter,
-            Epsilon,
-            const EPSILON: usize,
-            Rotated,
-        > crate::Module<&Major<Count, Width, Head, Chips>>
-            for Division<&HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>>
-        where
-            Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
-            Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
-        {
-            type Output = Major<Count, Width, Head, Chips>;
-
-            fn forward(
-                &self,
-                device: &mut Device,
-                input: &Major<Count, Width, Head, Chips>,
-            ) -> Self::Output {
-                let (weight, epsilon): (
-                    &HbmTensor<f32, Chips, m![Head]>,
-                    &HbmTensor<f32, Chips, m![1]>,
-                ) = (self.0.weight.borrow(), self.0.epsilon.borrow());
-                let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
-                    weight.to_dm(&mut device.tdma);
-                let weight = Contramap::<VrfTensor<_, _, _, _, m![Head]>, Direct<Sub>>::new()
-                    .forward(device, weight.view());
-                let epsilon: DmTensor<
-                    f32,
-                    Chips,
-                    Half<Width, Head>,
-                    Slices<Width, Head>,
-                    m![1 # 8],
-                > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-                let epsilon = Contramap::<VrfTensor<_, _, _, _, m![1 # 8]>, Direct<Sub>>::new()
-                    .forward(device, epsilon.view());
-                let mut output = HbmTensor::new();
-                Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
-                    PhantomData,
-                    Divide {
-                        weight: &weight,
-                        epsilon: &epsilon,
-                    },
-                )
-                .forward(device, (Live::<(), Count>::all().with(input), &mut output));
-                output
-            }
-        }
-
         impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
             crate::Module<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
         {
@@ -1976,6 +1214,98 @@ pub(crate) mod heads {
                 output
             }
         }
+    }
+
+    /// The head's weight and the epsilon, a copy a slice of each.
+    fn operands<C: AxisName, W: AxisName, Head: AxisName, X: M>(
+        device: &mut Device,
+        weight: &HbmTensor<f32, X, m![Head]>,
+        epsilon: &HbmTensor<f32, X, m![1]>,
+    ) -> (Gain<C, W, Head, X>, Scalar<C, W, Head, X>) {
+        let weight: DmTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![Head]> =
+            weight.to_dm(&mut device.tdma);
+        let weight = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+            .forward(device, weight.view());
+        // One copy a slice, shared by its rows: a copy a row is written as one slow 32-byte
+        // write each.
+        let epsilon: DmTensor<f32, X, Cluster<C, W, Head>, Groups<C, W, Head>, m![1 # 8]> =
+            epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+        let epsilon = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
+            .forward(device, epsilon.view());
+        (weight, epsilon)
+    }
+
+    /// Tile `at` of the rows into `part`.
+    fn fill<C: AxisName, W: AxisName, Head: AxisName, X: M>(
+        device: &mut Device,
+        rows: &HbmTensor<bf16, X, m![C, W]>,
+        at: usize,
+        part: &mut Part<C, W, Head, X>,
+    ) {
+        // SAFETY: the tiles split the rows in order and a row is its heads in order.
+        unsafe { rows.view().reshape::<X, Blocked<C, W, Head>>() }
+            .tile::<m![{ Bs<C, W, Head> }], 1, m![
+                { Bs<C, W, Head> } = 1 # ({ Bs<C, W, Head> }),
+                { B<C, W, Head> },
+                { H<W, Head> },
+                Head
+            ]>(at)
+            .to_dm_view(&mut device.tdma, part.view_mut());
+    }
+
+    /// `part` as tile `at` of the rows.
+    fn drain<C: AxisName, W: AxisName, Head: AxisName, X: M>(
+        device: &mut Device,
+        part: &Part<C, W, Head, X>,
+        rows: &mut HbmTensor<bf16, X, m![C, W]>,
+        at: usize,
+    ) {
+        part.view().to_hbm_view(
+            &mut device.tdma,
+            // SAFETY: the tiles split the rows in order and a row is its heads in order.
+            unsafe { rows.view_mut().reshape::<X, Blocked<C, W, Head>>() }
+                .tile::<m![{ Bs<C, W, Head> }], 1, m![
+                    { Bs<C, W, Head> } = 1 #{!} ({ Bs<C, W, Head> }),
+                    { B<C, W, Head> },
+                    { H<W, Head> },
+                    Head
+                ]>(at),
+        );
+    }
+
+    /// The reciprocal RMS of each head row of `part`.
+    fn inverse<C: AxisName, W: AxisName, Head: AxisName, X: M>(
+        device: &mut Device,
+        part: &Part<C, W, Head, X>,
+        epsilon: &Scalar<C, W, Head, X>,
+    ) -> RowOperand<C, W, Head, X> {
+        let mean: Statistic<C, W, Head, X> = Fold::<
+            { Monoid::Sum },
+            Statistic<C, W, Head, X>,
+            Along<Head, Norm<Rows<C, W, Head>, Head>, Rows<C, W, Head>>,
+        >::on(
+            Main,
+            |x| x.narrow().square(),
+            |sum| sum.div(const { Head::SIZE as f32 }).pad().plus(0.0f32),
+        )
+        .forward(device, part.view());
+        Map::<VrfTensor<f32, _, _, _, _>, Packets<Rows<C, W, Head>, m![1 # 8]>>::on(Sub, |x| {
+            x.first().add(epsilon).rsqrt().pad()
+        })
+        .forward(&mut *device, mean.view())
+    }
+
+    /// `part` by its rows' reciprocal RMS and the weight.
+    fn scale<C: AxisName, W: AxisName, Head: AxisName, X: M>(
+        device: &mut Device,
+        part: &Part<C, W, Head, X>,
+        (weight, inverse): (&Gain<C, W, Head, X>, &RowOperand<C, W, Head, X>),
+        output: &mut Part<C, W, Head, X>,
+    ) {
+        Map::<Part<C, W, Head, X>, Norm<Rows<C, W, Head>, Head>>::on(Main, |x| {
+            x.narrow().mul(inverse).mul1(weight).widen()
+        })
+        .forward(device, (part.view(), output.view_mut()));
     }
 }
 
@@ -2047,9 +1377,7 @@ impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::functional::attention::flash::{
-        Head as Dims, KeyCount, Span as KeySpan, Visible,
-    };
+    use crate::ops::functional::attention::flash::{KeyCount, Span as KeySpan, Visible};
     use crate::ops::functional::linear::Linear;
     use crate::ops::functional::normalization::tests::random;
     use crate::tensor::Weight;
@@ -2170,19 +1498,14 @@ mod tests {
             let ordinary = launch(normalized_major, (&mut device, &norm, &major))
                 .await
                 .unwrap();
-            let divided = launch(normalized_division, (&mut device, &norm, &major))
-                .await
-                .unwrap();
-            let mut outputs = vec![row_major];
-            for output in [ordinary, divided] {
-                outputs.push(
-                    output
-                        .to_host::<m![Count, Width]>(&mut device.pdma)
-                        .await
-                        .unwrap()
-                        .into_vec(),
-                );
-            }
+            let outputs = vec![
+                row_major,
+                ordinary
+                    .to_host::<m![Count, Width]>(&mut device.pdma)
+                    .await
+                    .unwrap()
+                    .into_vec(),
+            ];
             for (variant, output) in outputs.iter().enumerate() {
                 for (head, values) in inputs.chunks_exact(Head::SIZE).enumerate() {
                     let mean = values
@@ -2205,199 +1528,12 @@ mod tests {
             }
         }
     }
-    // Live rows of 128: text 77 this call, audio 100; video 5,800 of 5,888, or 4,800 of 4,864 so
-    // the last query tile is a 1,024-row tail.
-    type Sequence = Packed<128, 128, 100, 128, 5800, 5888>;
-    type Tailed = Packed<128, 128, 100, 128, 4800, 4864>;
-    axes![PairWidth = 256, QuadWidth = 1024, Two = 2, Eight = 8];
+    axes![PairWidth = 256, Three = 3, Two = 2];
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 
-    type Scaled128<H> = Attention<PhantomData<H>, F32<INVERSE_ROOT>>;
-
-    /// `stride(row)` is the row step of the check from `row`.
-    impl Fixture {
-        async fn packed_rows_attend<S: AxisName, W: AxisName, H: AxisName, K: AxisName>(
-            video: usize,
-            stride: impl Fn(usize) -> usize,
-        ) where
-            Attention<PhantomData<H>, F32<INVERSE_ROOT>>: for<'a> Module<
-                    (
-                        &'a Rows<bf16, S, W>,
-                        &'a Rows<bf16, S, W>,
-                        &'a Rows<bf16, S, W>,
-                        (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
-                    ),
-                    Output = Rows<bf16, S, W>,
-                >,
-        {
-            const LIVE_TEXT: usize = 77;
-            let _lease = DEVICE.lock().await;
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let (rows, width, head) = (S::SIZE, W::SIZE, 128);
-            let heads = width / head;
-            let live = |row: usize| match row {
-                r if r < 128 => r < LIVE_TEXT,
-                r if r < 256 => r < 228,
-                r => r < 256 + video,
-            };
-            let operand = |seed: u64, gain: f32| -> Vec<bf16> {
-                random(rows * width, seed)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, x)| {
-                        let pad = if live(at / width) { 1.0 } else { 4.0 };
-                        bf16::from_f32(x.to_f32() * gain * pad)
-                    })
-                    .collect()
-            };
-            let (q, k, v) = (
-                operand(0x9e37_79b9_7f4a_7c15, 8.0),
-                operand(0x2545_f491_4f6c_dd1d, 1.0),
-                operand(0x1405_7b7e_f767_814f, 1.0),
-            );
-            let angle = |row: usize, i: usize| (row * 7 + i * 13) as f64 * 0.011;
-            let half = head / 2;
-            let table = |low: bool| -> Vec<bf16> {
-                (0..rows * head)
-                    .map(|at| {
-                        let (row, out, i) = (at / head, at % head / half, at % half);
-                        let (c, s) = (angle(row, i).cos() as f32, angle(row, i).sin() as f32);
-                        bf16::from_f32(match (low, out) {
-                            (true, 0) => c,
-                            (true, _) => s,
-                            (false, 0) => -s,
-                            (false, _) => c,
-                        })
-                    })
-                    .collect()
-            };
-            let upload = async |device: &mut Device, values: &[bf16]| {
-                HostTensor::<bf16, m![S, W]>::from_vec(values.to_vec())
-                    .to_hbm::<m![1], m![S, W]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-            };
-            let coefficients = async |device: &mut Device, values: Vec<bf16>| {
-                HostTensor::<bf16, m![S, Dims]>::from_vec(values)
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap()
-            };
-            let (low, high) = (table(true), table(false));
-            let rotation = Rotation {
-                low: coefficients(&mut device, low.clone()).await,
-                high: coefficients(&mut device, high.clone()).await,
-            };
-            let visible_keys = video + 100 + LIVE_TEXT;
-            let visible: Visible<K> = HostTensor::<bf16, m![K, KeySpan]>::from_vec(
-                (0..K::SIZE * 2048)
-                    .map(|at| bf16::from_f32(if at < visible_keys { 1.0 } else { 0.0 }))
-                    .collect::<Vec<_>>(),
-            )
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-            let limit = KeyCount::upload(&mut device, K::SIZE * KeySpan::SIZE)
-                .await
-                .unwrap();
-            let operands = (
-                upload(&mut device, &q).await,
-                upload(&mut device, &k).await,
-                upload(&mut device, &v).await,
-            );
-            let attention: Scaled128<H> = Attention {
-                heads: PhantomData,
-                scale: F32,
-            };
-            let got = launch(
-                attended,
-                (
-                    &mut device,
-                    &attention,
-                    (&operands.0, &operands.1, &operands.2),
-                    &rotation,
-                    &visible,
-                    &limit,
-                ),
-            )
-            .await
-            .unwrap()
-            .to_host::<m![S, W]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-            let at =
-                |t: &[bf16], row: usize, h: usize, d: usize| t[row * width + h * head + d].to_f32();
-            // Rotated as the kernel rounds it: once to BF16 from the BF16 coefficients.
-            let rotate = |t: &[bf16], row: usize, h: usize| -> Vec<f64> {
-                let c = |table: &[bf16], i: usize| f64::from(table[row * head + i].to_f32());
-                (0..head)
-                    .map(|d| {
-                        let (x0, x1) = (
-                            f64::from(at(t, row, h, d % half)),
-                            f64::from(at(t, row, h, d % half + half)),
-                        );
-                        let (i, j) = (d % half, d % half + half);
-                        let y = if d < half {
-                            x0 * c(&low, i) + x1 * c(&high, i)
-                        } else {
-                            x0 * c(&low, j) + x1 * c(&high, j)
-                        };
-                        f64::from(bf16::from_f32(y as f32).to_f32())
-                    })
-                    .collect()
-            };
-            let scale = f64::from(f32::from_bits(INVERSE_ROOT as u32));
-            let keys: Vec<usize> = (0..rows).filter(|&row| live(row)).collect();
-            let checked: Vec<usize> = {
-                let mut checked = Vec::new();
-                let mut row = 0;
-                while row < rows {
-                    if live(row) {
-                        checked.push(row);
-                    }
-                    row += stride(row);
-                }
-                checked
-            };
-            let (mut error, mut norm) = (0.0f64, 0.0f64);
-            for h in 0..heads {
-                let rotated: Vec<Vec<f64>> = keys.iter().map(|&key| rotate(&k, key, h)).collect();
-                for &row in &checked {
-                    let query = rotate(&q, row, h);
-                    let scores: Vec<f64> = rotated
-                        .iter()
-                        .map(|key| {
-                            let dot: f64 = query.iter().zip(key).map(|(a, b)| a * b).sum();
-                            scale * f64::from(bf16::from_f32(dot as f32).to_f32())
-                        })
-                        .collect();
-                    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
-                    let mass: f64 = weights.iter().sum();
-                    for d in 0..head {
-                        let want = keys
-                            .iter()
-                            .zip(&weights)
-                            .map(|(&key, w)| w * f64::from(at(&v, key, h, d)))
-                            .sum::<f64>()
-                            / mass;
-                        let found = f64::from(at(&got, row, h, d));
-                        assert!(found.is_finite(), "row {row} head {h} channel {d}: {found}");
-                        error += (found - want).powi(2);
-                        norm += want.powi(2);
-                    }
-                }
-            }
-            let relative = (error / norm).sqrt();
-            eprintln!("packed attention, {rows} rows of {heads} heads: relative L2 {relative:.3e}");
-            assert!(relative < 1e-2, "relative L2 {relative}");
-        }
-    }
     type Envelope = Text<128, 128>;
-    axes![Three = 3];
 
     #[device(chip = 1)]
     fn project_joint<R: AxisName, W: AxisName>(
@@ -2442,15 +1578,6 @@ mod tests {
         Module::forward(norm, device, input)
     }
 
-    #[device(chip = 1)]
-    fn normalized_division<W: AxisName, C: AxisName, H: AxisName>(
-        device: &mut Device,
-        norm: &HeadNorm<H>,
-        input: &heads::tiles::Major<C, W, H, m![1]>,
-    ) -> heads::tiles::Major<C, W, H, m![1]> {
-        Module::forward(&Division(norm), device, input)
-    }
-
     /// Each head of each row is RMS-normalized alone, as the FP64 definition rounded once to BF16;
     /// a row's heads differ in magnitude by up to 2^9, so a statistic shared across heads fails.
     #[tokio::test(flavor = "current_thread")]
@@ -2458,44 +1585,6 @@ mod tests {
         Fixture::heads_normalize_alone::<Width, Count, Head>().await;
         Fixture::heads_normalize_alone::<Shard, Sharded, Head>().await;
         Fixture::heads_normalize_alone::<TileWidth, Sharded, ShortHead>().await;
-    }
-
-    #[device(chip = 1)]
-    fn attended<S: AxisName, W: AxisName, H: AxisName, K: AxisName>(
-        device: &mut Device,
-        attention: &Scaled128<H>,
-        (query, key, value): (&Rows<bf16, S, W>, &Rows<bf16, S, W>, &Rows<bf16, S, W>),
-        rotation: &Rotation<S>,
-        visible: &Visible<K>,
-        live: &KeyCount<K>,
-    ) -> Rows<bf16, S, W>
-    where
-        Attention<PhantomData<H>, F32<INVERSE_ROOT>>: for<'a> Module<
-                (
-                    &'a Rows<bf16, S, W>,
-                    &'a Rows<bf16, S, W>,
-                    &'a Rows<bf16, S, W>,
-                    (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
-                ),
-                Output = Rows<bf16, S, W>,
-            >,
-    {
-        Module::forward(
-            attention,
-            device,
-            (query, key, value, (rotation, visible, live)),
-        )
-    }
-
-    /// Every live row attends the live keys of every span and no pad row, against an FP64 softmax
-    /// with BF16-rounded rotations and scores; pad rows are four times larger, so a leak shows.
-    #[tokio::test(flavor = "current_thread")]
-    async fn packed_rows_attend_the_live_keys() {
-        Fixture::packed_rows_attend::<Sequence, PairWidth, Two, Three>(5800, |_| 23).await;
-        Fixture::packed_rows_attend::<Tailed, QuadWidth, Eight, Three>(4800, |row| {
-            if row < 4096 { 211 } else { 11 }
-        })
-        .await;
     }
 
     #[device(chip = 1)]
@@ -2510,10 +1599,12 @@ mod tests {
         live: &KeyCount<Three>,
     ) -> Rows<bf16, Envelope, PairWidth> {
         Module::forward(
-            &Attention::<_, _> {
-                heads: PhantomData::<Two>,
-                scale: F32::<INVERSE_ROOT>,
-            },
+            &Attention::<
+                PhantomData<Two>,
+                F32<INVERSE_ROOT>,
+                { Strategy::Items },
+                { Flash::SinglePass },
+            >::default(),
             device,
             (query, key, value, (visible, live)),
         )
@@ -2641,7 +1732,6 @@ mod envelope_tests {
     type Rows = packed::Rows<Envelope, Width, Chips>;
     type Mask = Visible<Spans, Chips>;
     type Operands<'a, B> = (&'a Rows, &'a Rows, &'a Rows, &'a Mask, &'a B);
-    type Ordinary = Attention<PhantomData<Heads>, F32<SCALE>>;
 
     const SCALE: usize = (std::f32::consts::FRAC_1_SQRT_2 / 8.).to_bits() as usize;
     const KEY_BOUND: usize = 6144;
@@ -2814,7 +1904,6 @@ mod envelope_tests {
             { Strategy::Items },
             { Flash::SinglePass },
         >::default();
-        let ordinary = Ordinary::default();
         let mut cases: Vec<_> = [128, 129, 511, 1025, 2047, 2048, 1, 128, 2048, 129, 128]
             .into_iter()
             .enumerate()
@@ -2832,8 +1921,7 @@ mod envelope_tests {
                 uniform: false,
             },
         );
-        for (index, case) in cases.into_iter().enumerate() {
-            // Reuse allocations and rewrite every cell: shrink after growth cannot retain old keys.
+        for case in cases {
             upload(&mut device, &mut q, case, 0).await;
             upload(&mut device, &mut k, case, 1).await;
             upload(&mut device, &mut v, case, 2).await;
@@ -2845,37 +1933,20 @@ mod envelope_tests {
             .await
             .unwrap();
             let expected = oracle(case);
-            // Alternate variant order while reusing the rewritten operands and mask.
-            for use_single_pass in [index % 2 == 0, index % 2 != 0] {
-                let variant = if use_single_pass {
-                    "single-pass"
-                } else {
-                    "ordinary"
-                };
-                let output = if use_single_pass {
-                    launch(
-                        attend,
-                        (&mut device, &single_pass, (&q, &k, &v, &mask, &bound)),
-                    )
-                    .await
-                    .unwrap()
-                } else {
-                    launch(
-                        attend,
-                        (&mut device, &ordinary, (&q, &k, &v, &mask, &bound)),
-                    )
-                    .await
-                    .unwrap()
-                };
-                output.ready().await.unwrap();
-                let values = output
-                    .to_host::<m![{ Chips }, Envelope, Width]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                check(&values, &expected, case, variant);
-                drop(output);
-            }
+            let output = launch(
+                attend,
+                (&mut device, &single_pass, (&q, &k, &v, &mask, &bound)),
+            )
+            .await
+            .unwrap();
+            output.ready().await.unwrap();
+            let values = output
+                .to_host::<m![{ Chips }, Envelope, Width]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            check(&values, &expected, case, "single-pass");
+            drop(output);
         }
     }
 }

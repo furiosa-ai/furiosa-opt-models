@@ -261,19 +261,6 @@ impl<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName>
         Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, cells)
     }
 }
-/// Holds a block's peaks as a vector operand.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct PeakOperand;
-
-impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips, KvHeads, Groups>>
-    for PeakOperand
-{
-    type Output = Base<Chips, KvHeads, Groups>;
-
-    fn forward(&self, device: &mut Device, peak: &Peak<Chips, KvHeads, Groups>) -> Self::Output {
-        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
-    }
-}
 
 fn group<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
     scores: &Scores<Chips, KvHeads, Groups>,

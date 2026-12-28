@@ -1,25 +1,11 @@
 //! A block's running peak and unnormalized products across spans.
 
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, Interleave, ZipWith};
+use crate::ops::primitives::{Contramap, ZipWith};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::Module;
-
-/// Holds a block's peaks as a vector operand.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct PeakOperand;
-
-impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips, KvHeads, Groups>>
-    for PeakOperand
-{
-    type Output = Top<Chips, KvHeads, Groups>;
-
-    fn forward(&self, device: &mut Device, peak: &Peak<Chips, KvHeads, Groups>) -> Self::Output {
-        Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new().forward(device, peak.view())
-    }
-}
 
 /// Holds the running peaks of block `.1` as a vector operand.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
@@ -150,40 +136,6 @@ impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName> Module<&Peak<Chips
     }
 }
 
-/// Keeps a block's unnormalized products as its running ones.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct KeepProduct;
-
-impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Module<(
-        &Product<Chips, KvHeads, Groups, Head>,
-        &mut Products<Chips, QAxis, KvHeads, Groups, Head>,
-        usize,
-    )> for KeepProduct
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (product, products, block): (
-            &Product<Chips, KvHeads, Groups, Head>,
-            &mut Products<Chips, QAxis, KvHeads, Groups, Head>,
-            usize,
-        ),
-    ) -> Self::Output {
-        Contramap::<DmTensor<_, _, _, _, m![{ Q<KvHeads> } % 4, Groups, { C<Head> }]>, Direct<Main>>::new()
-        .forward(
-            device,
-            (
-                product.view(),
-                products
-                    .view_mut()
-                    .tile::<m![{ B<QAxis, KvHeads> }], 1, BlockProductSlot<QAxis, KvHeads, Groups, Head>>(block),
-            ),
-        );
-    }
-}
 /// Running products of block `.1`, times a factor a row.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct DecayProduct;
@@ -216,33 +168,5 @@ impl<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, H
                 share,
             ),
         )
-    }
-}
-
-/// Sum of two products.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
-pub struct AddProducts;
-
-impl<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Module<(
-        &Product<Chips, KvHeads, Groups, Head>,
-        &Product<Chips, KvHeads, Groups, Head>,
-    )> for AddProducts
-{
-    type Output = Product<Chips, KvHeads, Groups, Head>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (scaled, product): (
-            &Product<Chips, KvHeads, Groups, Head>,
-            &Product<Chips, KvHeads, Groups, Head>,
-        ),
-    ) -> Self::Output {
-        ZipWith::<Self::Output, Interleave<m![{ Q<KvHeads> } % 4, Groups], m![{ C<Head> } / 8]>>::eights(
-            Main,
-            |pair, ()| pair.zip_add(),
-        )
-        .forward(device, (scaled.view(), product.view(), ()))
     }
 }

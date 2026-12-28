@@ -266,6 +266,34 @@ where
     }
 }
 
+/// Row `at` of a table nothing writes once derived.
+fn row<Index: AxisName, Cells: M, Chips: M>(
+    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
+    at: usize,
+) -> HbmTensor<i32, Chips, Cells> {
+    // SAFETY: nothing writes the table once derived.
+    unsafe {
+        table
+            .view()
+            .tile::<m![Index], 1, m![Index = 1 # Index, { Cells }]>(at)
+            .alias()
+    }
+}
+
+/// Rows `2 pair` and `2 pair + 1` of a table nothing writes once derived.
+fn row_pair<Index: AxisName, Cells: M, Chips: M>(
+    table: &HbmTensor<i32, Chips, m![Index, { Cells }]>,
+    pair: usize,
+) -> HbmTensor<i32, Chips, m![Index % 2, { Cells }]> {
+    // SAFETY: nothing writes the table once derived.
+    unsafe {
+        table
+            .view()
+            .tile::<m![Index / 2], 1, m![Index / 2 = 1 # (Index / 2), Index % 2, { Cells }]>(pair)
+            .alias()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
