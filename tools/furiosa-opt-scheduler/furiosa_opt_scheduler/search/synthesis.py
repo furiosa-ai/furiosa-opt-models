@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from math import ceil, prod
+from typing import assert_never
 
 from ..cost.logical import Floor, compulsory
 from ..ir.fusion import variants
@@ -34,45 +35,59 @@ class Search:
     frontier: Frontier = field(default_factory=Frontier)
 
     def price(self, region: Region, budget: int) -> Block | None:
+        match self.frontier.policy:
+            case Policy.CANONICAL:
+                return self.canonical(region, budget)
+            case Policy.JOINT | Policy.EARLIEST:
+                return self.enumerate_tiles(region, budget)
+        assert_never(self.frontier.policy)
+
+    def canonical(self, region: Region, budget: int) -> Block | None:
         best: Block | None = None
 
         def ceiling() -> int:
             return best.cost if best else budget
 
-        if self.frontier.policy is Policy.CANONICAL:
-            geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
-            whole = len(region.plan.ops) == len(self.graph.expand()[1])
-            shortest: dict[str, int] = {}
-            for estimate in geometry.estimates():
-                if estimate.lower >= ceiling():
+        geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
+        whole = len(region.plan.ops) == len(self.graph.expand()[1])
+        shortest: dict[str, int] = {}
+        for estimate in geometry.estimates():
+            if estimate.lower >= ceiling():
+                self.frontier.counts["bounded"] += 1
+                continue
+            loop = estimate.loop
+            count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
+            if loop.axis in shortest and count >= shortest[loop.axis]:
+                continue
+            for stage in region.stages(loop):
+                if region.carries and geometry.array_bound(stage) >= ceiling():
                     self.frontier.counts["bounded"] += 1
                     continue
-                loop = estimate.loop
-                count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
-                if loop.axis in shortest and count >= shortest[loop.axis]:
-                    continue
-                for stage in region.stages(loop):
-                    if region.carries and geometry.array_bound(stage) >= ceiling():
-                        self.frontier.counts["bounded"] += 1
+                carried = any(o.carry for o in stage.ops)
+                policy = Policy.CANONICAL if carried or whole else Policy.EARLIEST
+                frontier = replace(self.frontier, policy=policy)
+                priced = False
+                for plan in Projection(stage, self.limits, region.common, self.split).layouts():
+                    if not geometry.fits(plan):
                         continue
-                    carried = any(o.carry for o in stage.ops)
-                    policy = Policy.CANONICAL if carried or whole else Policy.EARLIEST
-                    frontier = replace(self.frontier, policy=policy)
-                    priced = False
-                    for plan in Projection(stage, self.limits, region.common, self.split).layouts():
-                        if not geometry.fits(plan):
-                            continue
-                        for block in blocks(plan, loop, self.limits, frontier):
-                            self.frontier.counts["replayed"] += 1
-                            priced = True
-                            if block.cost < ceiling():
-                                best = block
-                        if priced and not carried and not whole:
-                            return best
-                    if priced:
-                        shortest[loop.axis] = count
-                        break
-            return best
+                    for block in blocks(plan, loop, self.limits, frontier):
+                        self.frontier.counts["replayed"] += 1
+                        priced = True
+                        if block.cost < ceiling():
+                            best = block
+                    if priced and not carried and not whole:
+                        return best
+                if priced:
+                    shortest[loop.axis] = count
+                    break
+        return best
+
+    def enumerate_tiles(self, region: Region, budget: int) -> Block | None:
+        best: Block | None = None
+
+        def ceiling() -> int:
+            return best.cost if best else budget
+
         chip = self.limits.machine.chip
         floor = Floor.of(region.plan)
         accesses = compulsory(region.plan)

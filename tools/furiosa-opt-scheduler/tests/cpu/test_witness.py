@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from furiosa_opt_scheduler.ir import mapping as mp
-from furiosa_opt_scheduler.ir.graph import Graph
+from furiosa_opt_scheduler.ir.graph import Graph, Value
 from furiosa_opt_scheduler.ir.plan import Method, Partition, PlanError, Tensor, Undecided
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.machine import Machine
@@ -58,24 +58,20 @@ def test_remote_broadcast() -> None:
     limits = Limits(Machine(chips=2))
     axes = dict(M=512, K=16)
 
-    def tensor(name: str, owner: int) -> dict[str, str | list[str] | mp.At | dict[str, object]]:
+    def tensor(name: str, owner: int) -> Value:
         shape = dict(M=512) if name == "x" else axes
         space = limits.partition(shape, Partition(slice={"M": 64}))
         assert space
         pinned = space.model_copy(update={"chip": mp.At(index=owner)})
-        return dict(
-            id=name,
-            axes=list(shape),
-            dtype="bf16",
-            memory="Dm",
-            space=pinned.model_dump(mode="json"),
+        return Value(
+            id=name, axes=tuple(shape), dtype=mp.Scalar.BF16, memory=MemorySpace.DM, space=pinned
         )
 
     op = dict(id="add", kind="ZipWith", inputs=["x", "w"], outputs=["y"], dtype="bf16")
-    tensors = [tensor("x", 0), tensor("w", 1), tensor("y", 1)]
+    tensors = [tensor(n, i).model_dump(mode="json") for n, i in zip("xwy", (0, 1, 1), strict=True)]
     data = dict(chips=2, axes=axes, tensors=tensors, ops=[op])
     remote = witness(Graph.model_validate_json(json.dumps(data)))
-    tensors[0] = tensor("x", 1)
+    tensors[0] = tensor("x", 1).model_dump(mode="json")
     local = witness(Graph.model_validate_json(json.dumps(data)))
     assert remote.plan.ops[0].routes["x"] in (Method.TDMA, Method.PDMA)
     assert remote.proof.upper_us > local.proof.upper_us

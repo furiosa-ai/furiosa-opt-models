@@ -89,6 +89,20 @@ def test_external_view() -> None:
         solve(graph)
 
 
+def test_unknown_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    tensors = [dict(id=n, axes=["M"], dtype="bf16", memory="Dm") for n in "xy"]
+    op = dict(id="f", kind="Map", inputs=["x"], outputs=["y"], dtype="bf16")
+    graph = Graph.model_validate_json(
+        json.dumps(dict(chips=1, axes=dict(M=512), tensors=tensors, ops=[op]))
+    )
+    search = Search(graph, {}, Limits(Machine(chips=1)), {})
+    region = Region.cut(graph, graph.bind({}).ops, search.limits, {})
+    assert region
+    monkeypatch.setattr(search.frontier, "policy", "unknown")
+    with pytest.raises(AssertionError):
+        search.price(region, 0)
+
+
 def test_overlapping_prologue() -> None:
     """An independent load can overlap work in the first trip."""
     tensors = [
