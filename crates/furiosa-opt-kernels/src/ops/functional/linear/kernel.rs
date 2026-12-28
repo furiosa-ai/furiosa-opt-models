@@ -1,7 +1,7 @@
 use crate::ops::primitives::fold::dot::products::{
     Before, Between, Finish, Products, Stay, Through, Turned,
 };
-use crate::ops::primitives::method::{Direct, Sub};
+use crate::ops::primitives::method::{Direct, SLICES, Sub};
 use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -264,25 +264,54 @@ impl<D: Scalar> AxisName for Step<D> {
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
+/// The inputs a transposed route spreads: all of them, or one packet's where none can take it.
+#[derive(Clone, Debug)]
+struct Routable<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Routable<In, Out, Rows> {
+    const NAME: Ident = Ident::new("Routable");
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => In::SIZE,
+        false => 16,
+    };
+}
+
+/// The inputs of a part on a transposed route.
+#[derive(Clone, Debug)]
+struct RoutedPart<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for RoutedPart<In, Out, Rows> {
+    const NAME: Ident = Ident::new("RoutedPart");
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => <Chunked<In, Out> as M>::SIZE,
+        false => 16,
+    };
+}
+
 /// A part's inputs rounded up to whole packets.
 #[derive(Clone, Debug)]
 struct Whole<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Whole<In, Out, Rows> {
     const NAME: Ident = Ident::new("Whole");
-    const SIZE: usize = <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE);
+    const SIZE: usize = match transposes::<In, Out, Rows>() {
+        true => <Chunked<In, Out> as M>::SIZE.next_multiple_of(<Packet<Rows> as M>::SIZE),
+        false => 16 * SLICES,
+    };
 }
 
 /// A part's inputs in whole packets. The compiler checks this mapping for every tiling, though
-/// only a part that needs no padding routes transposed.
-type Packeted<In, Out, Rows> = m![{ Chunked<In, Out> } # ({ Symbol<Whole<In, Out, Rows>> })];
+/// only a part that needs no padding routes transposed, so any other fills the slices with padding.
+type Packeted<In, Out, Rows> = m![
+    In % ({ Symbol<RoutedPart<In, Out, Rows>> }) # ({ Symbol<Whole<In, Out, Rows>> })
+];
 
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
     m![
-        { Parts<In, Out> },
+        In % ({ Symbol<Routable<In, Out, Rows>> }) / ({ Symbol<RoutedPart<In, Out, Rows>> }),
         { Layout<Rows>::Lanes },
         { Packeted<In, Out, Rows> } / ({ Packet<Rows> })
     ],
@@ -1278,6 +1307,12 @@ impl<In: AxisName, Out: AxisName> Linear<In, Out> {
     > {
         projected.view().tile::<Layout<Rows>::Groups, 1, _>(at)
     }
+}
+
+/// Whether a part's lanes and whole packets fill the slices, as a transposed route needs.
+const fn transposes<In: AxisName, Out: AxisName, Rows: AxisName>() -> bool {
+    let (chunk, packet) = (<Chunked<In, Out> as M>::SIZE, <Packet<Rows> as M>::SIZE);
+    <Parts<In, Out> as M>::SIZE * axis::Lanes::<Rows>::SIZE * chunk.div_ceil(packet) == SLICES
 }
 
 #[cfg(test)]

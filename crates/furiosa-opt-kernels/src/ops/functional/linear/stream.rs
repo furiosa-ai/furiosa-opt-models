@@ -35,6 +35,10 @@ const WEIGHTS: usize = 9 * PAGE;
 /// The most vocabulary rows a pass holds.
 const ROWS: usize = 264;
 
+/// The most passes unrolled together: each keeps the address of its own slot in the scratchpad,
+/// which holds fewer than 64 of them.
+const RUN: usize = 48;
+
 /// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
 const STEP: usize = 8;
 
@@ -319,27 +323,41 @@ fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
     weight: &HbmTensor<bf16, Chips, m![V, Hidden]>,
     mut pass: impl FnMut(&mut Device, &Weights<Chips, Hidden, V>, usize),
 ) {
-    let mut current: Weights<Chips, Hidden, V> = weight
-        .view()
-        .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-            V / ({ Block<Hidden, V> }),
-            V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-        ]>(0)
-        .to_dm(&mut device.tdma);
-    #[unroll]
-    for at in 0..<Passes<Hidden, V> as M>::SIZE {
-        let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
-        if at + 1 < <Passes<Hidden, V> as M>::SIZE {
-            weight
-                .view()
-                .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
-                    V / ({ Block<Hidden, V> }),
-                    V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
-                ]>(at + 1)
-                .to_dm_view(&mut device.tdma, next.view_mut());
+    let mut run = |device: &mut Device, start: usize| {
+        let mut current: Weights<Chips, Hidden, V> = weight
+            .view()
+            .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
+                V / ({ Block<Hidden, V> }),
+                V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
+            ]>(start)
+            .to_dm(&mut device.tdma);
+        #[unroll]
+        for step in 0..const { together(<Passes<Hidden, V> as M>::SIZE) } {
+            let mut next: Weights<Chips, Hidden, V> = DmTensor::new();
+            if step + 1 < const { together(<Passes<Hidden, V> as M>::SIZE) } {
+                weight
+                    .view()
+                    .tile::<m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> })], 1, m![
+                        V / ({ Block<Hidden, V> }),
+                        V % ({ PassRows<Hidden, V> }) # ({ Block<Hidden, V> }), Hidden
+                    ]>(start + step + 1)
+                    .to_dm_view(&mut device.tdma, next.view_mut());
+            }
+            pass(&mut *device, &current, start + step);
+            current = next;
         }
-        pass(&mut *device, &current, at);
-        current = next;
+    };
+    if const { <Passes<Hidden, V> as M>::SIZE <= RUN } {
+        run(device, 0);
+    } else {
+        for at in
+            0..const { <Passes<Hidden, V> as M>::SIZE / together(<Passes<Hidden, V> as M>::SIZE) }
+        {
+            run(
+                &mut *device,
+                at * const { together(<Passes<Hidden, V> as M>::SIZE) },
+            );
+        }
     }
 }
 
@@ -483,6 +501,15 @@ const fn chunk(hidden: usize, feature: usize) -> usize {
         chunk *= 2;
     }
     chunk
+}
+
+/// The passes unrolled together of `passes`: the most, at most [`RUN`], that split them evenly.
+const fn together(passes: usize) -> usize {
+    let mut run = if passes < RUN { passes } else { RUN };
+    while !passes.is_multiple_of(run) {
+        run -= 1;
+    }
+    run
 }
 
 /// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a
