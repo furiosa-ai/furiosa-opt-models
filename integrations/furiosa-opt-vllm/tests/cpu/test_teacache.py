@@ -92,7 +92,7 @@ def test_decisions_match_stock_and_skip_tail_blocks() -> None:
             == state.accumulated_rel_l1_distance
         )
         if expected:
-            last_residual = native.delta
+            last_residual = (probe + native.delta) - probe
             torch.testing.assert_close(video, (probe + native.delta).float())
         else:
             assert last_residual is not None
