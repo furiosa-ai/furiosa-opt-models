@@ -12,9 +12,9 @@ use super::Vector;
 use crate::Module;
 use crate::ops::functional::linear::tiling::{self, SUMMED};
 use crate::ops::functional::normalization::Spread;
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, SLICES, Sub};
 use crate::ops::primitives::scalar;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
@@ -169,13 +169,23 @@ fn project<I: AxisName, O: AxisName>(
     #[unroll]
     for pass in 0..(<Rows<I, O> as AxisName>::SIZE / SUMMED) {
         let at = SUMMED * pass;
-        let scale: VrfTensor<f32, Chip, Cluster<O>, Slices<I, O>, m![{ Elements<I, O> }, { Part<I> } / 16]> = device
-            .sub
-            .begin(scales.view().tile::<m![O % ({ Block<I, O> })], SUMMED, m![{ Elements<I, O> } # ({ Block<I, O> }), { Part<I> } / 16]>(at))
-            .fetch::<Elements<I, O>, m![{ Part<I> } / 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Elements<I, O> }, { Part<I> } / 128], m![I / 16 % 8]>()
-            .to_vrf();
+        let scale: VrfTensor<f32, Chip, Cluster<O>, Slices<I, O>, m![{ Elements<I, O> }, { Part<I> } / 16]> = Contramap::<
+            VrfTensor<_, _, _, _, _>,
+            Ordered<
+                Packets<
+                    m![{ Elements<I, O> }, { Part<I> } / 128],
+                    m![I / 16 % 8],
+                    m![I / 16 % 8],
+                    Elements<I, O>,
+                    m![{ Part<I> } / 16],
+                >,
+                Sub,
+            >,
+        >::new()
+        .forward(
+            &mut *device,
+            scales.view().tile::<m![O % ({ Block<I, O> })], SUMMED, m![{ Elements<I, O> } # ({ Block<I, O> }), { Part<I> } / 16]>(at),
+        );
         let codes: DmTensor<f4e2m1, Chip, Cluster<O>, Slices<I, O>, m![{ Elements<I, O> }, { Part<I> }]> = codes
             .view()
             .tile::<m![O % ({ Block<I, O> })], SUMMED, m![O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements<I, O> } # ({ Block<I, O> }), I]>(at)

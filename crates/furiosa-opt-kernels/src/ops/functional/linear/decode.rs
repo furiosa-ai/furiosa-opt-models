@@ -6,9 +6,9 @@ use super::sharded::Sharded;
 use super::tiling;
 use crate::Module;
 use crate::ops::functional::linear::vector::{self, Scaled};
-use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub};
 use crate::ops::primitives::scalar;
+use crate::ops::primitives::{Contramap, Ordered, Packets};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
 use crate::tensor::quant::BlockScaled;
@@ -243,15 +243,26 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
         let mut restored = DmTensor::new();
         #[unroll]
         for part in 0..<Parts as M>::SIZE {
-            let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = device
-                .sub
-                .begin(scale.view().tile::<Parts, 1, m![
+            let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = Contramap::<
+                VrfTensor<_, _, _, _, _>,
+                Ordered<
+                    Packets<
+                        m![{ Part }, { Inputs } / 128],
+                        m![In / 16 % 8],
+                        m![In / 16 % 8],
+                        Part,
+                        m![{ Inputs } / 16],
+                    >,
+                    Sub,
+                >,
+            >::new(
+            )
+            .forward(
+                &mut *device,
+                scale.view().tile::<Parts, 1, m![
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16
-                ]>(part))
-                .fetch::<Part, m![{ Inputs } / 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Part }, { Inputs } / 128], m![In / 16 % 8]>()
-                .to_vrf();
+                ]>(part),
+            );
             let stream = device
                 .main
                 .begin(codes.view().tile::<Parts, 1, m![
