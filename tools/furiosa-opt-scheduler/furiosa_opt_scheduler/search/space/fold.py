@@ -9,8 +9,15 @@ from ...ir.plan import Collective, Kind, Loop, Method, Op, Plan, PlanError, Tens
 from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
 from .legality import Placement
+from .normalizer import pack
 
-__all__ = ["distribute", "exchange", "collectives", "verify_shards", "pad_shard"]
+__all__ = ["distribute", "exchange", "collectives", "verify_shards", "pad_shard", "forms"]
+
+
+def forms(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
+    if packed := pack(plan):
+        yield packed
+    yield plan
 
 
 def pad_shard(plan: Plan[Undecided], loop: Loop[Undecided]) -> Plan[Undecided]:

@@ -9,6 +9,7 @@ from ...cost.transfer_synth import Boundary
 from ...ir import work
 from ...ir.plan import Decided, Kind, Method, Op, PlanError, Undecided
 from ...ir.work import MemorySpace as Mem
+from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
 from .resources import Candidate, Resources, Service
@@ -131,9 +132,10 @@ class Choices:
             for axis, n in p.tensor.axes.items():
                 if sizes.setdefault(axis, n) != n:
                     raise PlanError(f"{op.id}: inconsistent axis {axis}")
+        packed = op.kind == Kind.CONTRACT and len(outputs) == 2 and len(op.fused) == 1
         if op.kind not in (Kind.GATHER, Kind.ROUTE, Kind.SCATTER) and any(
             p.tensor.axes != {a: n for a, n in sizes.items() if a not in op.reduce_axes}
-            for p in outputs
+            for p in (outputs[:1] if packed else outputs)
         ):
             raise PlanError(f"{op.id}: output axes do not match operation")
         offers: list[dict[Method, tuple[work.Item, ...]]] = []
@@ -202,30 +204,11 @@ class Choices:
                         parts = prod(sizes[a] // n for a, n in op.strip.items())
                         if rows % parts:
                             continue
-                        body = work.Dpe(
-                            op.id,
-                            count // parts,
-                            inputs[0].tensor.dtype,
-                            unit,
-                            active_slices=slices,
-                            inter_slice=inter,
-                            fetch=fetch,
-                            output=out.tensor.dtype,
-                            commit_bytes=out.per_slice // parts,
-                        ).mapped(machine.chip, rows // parts)
-                        if not regs:
-                            size, tail = divmod(reg.per_slice, parts)
-                            if tail or size % 8 or size > machine.chip.cluster.pe.sram.trf:
-                                continue
-                            fill = work.Sram(
-                                op.id,
-                                size * slices,
-                                max(1, slices // machine.chip.cluster.pe.slices),
-                                False,
-                                slice_bytes=size,
-                                unit=work.ComputeUnit.SUB,
-                            )
-                            prefix += (fill, body) * (parts - 1) + (fill,)
+                        dot = Contraction(machine.chip, op, inputs, outputs, slices, rows, parts)
+                        if not (issued := dot.issue(count, fetch, reg)):
+                            continue
+                        prefix += issued[:-1]
+                        body = issued[-1]
                     case (
                         Kind.POINTWISE
                         | Kind.REDUCE

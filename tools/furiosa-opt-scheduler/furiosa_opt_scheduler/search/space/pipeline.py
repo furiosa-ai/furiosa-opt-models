@@ -87,6 +87,20 @@ class Pipeline:
             vrf += copies * p.per_slice if p.memory == Mem.VRF else 0
         trf += scratch
         machine = self.limits.machine
+        for row in self.rows:
+            if row.op.kind == Kind.CONTRACT and len(row.outputs) == 2:
+                reg = row.inputs[1]
+                mass = row.outputs[1]
+                packet = machine.chip.cluster.pe.tu.ve.ways
+                extra = mass.per_slice * (packet - 1) * slots[mass.tensor.id]
+                dm += extra * mass.slices
+                local += extra
+                trf += (
+                    reg.per_slice
+                    * packet
+                    * slots[reg.tensor.id]
+                    // (row.outputs[0].per_slice // mass.per_slice)
+                )
         sram = machine.chip.cluster.pe.sram
         if (
             not self.limits.fits(dm)

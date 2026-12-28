@@ -73,7 +73,9 @@ class Certificate(StrictModel):
         if isinstance(source, Graph):
             fixed = Plan[Undecided].model_validate_json(self.plan.model_dump_json())
             point = {a: n for t in fixed.tensors for a, n in t.axes.items() if a in source.runtime}
-            ids = {op.id for op in fixed.ops}
+            ids = {o.id for o in fixed.ops} | {
+                n for o in fixed.ops if len(o.outputs) > 1 for n in o.fused
+            }
             logical_ids = {op.id for op in source.expand()[1]}
             candidate = next(
                 (g for g in variants(source) if {o.id for o in g.expand()[1]} == logical_ids & ids),
@@ -83,12 +85,7 @@ class Certificate(StrictModel):
                 raise PlanError("invalid command fusion")
             source = candidate
             logical = source.bind(point)
-            ops = {o.id: o for o in logical.ops}
-            if (
-                not fixed.loops
-                or fixed.chips != logical.chips
-                or not ops.keys() <= {o.id for o in fixed.ops}
-            ):
+            if not fixed.loops or fixed.chips != logical.chips:
                 raise PlanError("invalid graph order")
             limits = Limits(Machine(chips=fixed.chips))
             tensors = {t.id: t for t in fixed.tensors}
@@ -104,7 +101,8 @@ class Certificate(StrictModel):
                     )
                 ):
                     raise PlanError("missing periodic schedule")
-                members = tuple(ops[o.id] for o in rows if o.id in ops)
+                names = {n for o in rows for n in (o.id, *o.fused)}
+                members = tuple(o for o in logical.ops if o.id in names)
                 if not members:
                     raise PlanError("empty logical region")
                 region = Region.cut(source, members, limits, point)

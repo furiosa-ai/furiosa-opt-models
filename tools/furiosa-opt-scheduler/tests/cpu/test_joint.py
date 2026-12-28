@@ -160,3 +160,7 @@ def test_packet_tiles() -> None:
     first = next(region.tiles(graph.extents, "Heads"))
     assert {2560, 4096} <= set(first.sizes["K"])
     assert {56, 64} <= set(first.sizes["Heads"])
+    stages = list(region.stages(first))
+    assert {
+        len(o.outputs) for s in stages for o in s.ops if o.id == "Attention_combine_weighted"
+    } == {1, 2}

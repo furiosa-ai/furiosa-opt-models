@@ -10,7 +10,7 @@ from ...cost.atoms import divisors
 from ...ir.graph import Graph, Order, Scan
 from ...ir.plan import Factors, Kind, Loop, Op, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
-from .fold import collectives, distribute, pad_shard
+from .fold import collectives, distribute, forms, pad_shard
 from .legality import Limits
 from .projection import extents
 
@@ -155,7 +155,8 @@ class Region:
         shared = {n for n, count in uses.items() if count > 1}
         if shared and not self.carries:
             yield from collectives(distribute(self.stage(loop, shared)))
-        yield from collectives(distribute(pad_shard(self.stage(loop, set()), loop)))
+        for plan in forms(distribute(pad_shard(self.stage(loop, set()), loop))):
+            yield from collectives(plan)
 
     def stage(self, loop: Loop[Undecided], shared: set[str]) -> Plan[Undecided]:
         values = {t.id: t for t in self.plan.tensors}
