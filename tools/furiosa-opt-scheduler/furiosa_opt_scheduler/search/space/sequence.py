@@ -192,7 +192,8 @@ class Frontier:
                     indices[name] = domain.setdefault(Binding(p.memory, p.space), len(domain))
                 copies = 1 if edge else base.buffers(row.op)
                 sizes = Storage.of(list(row.outputs) * copies if op.kind != Kind.VIEW else [])
-                fixed = Storage.of([p for p in row.inputs if p.tensor.id not in owned])
+                external = {p.tensor.id: p for p in row.inputs if p.tensor.id not in owned}
+                fixed = Storage.of(list(external.values()))
                 repeat = demand.trips if op.phase == "body" else 1
                 service = demand.services.get(row.items, ())
                 options.append(

@@ -239,7 +239,7 @@ class Choices:
                     ):
                         if any(p.memory == Mem.TRF for p in (*inputs, *outputs)):
                             continue
-                        body = vector(op, consumers, out, unit, count, slices)
+                        body = vector(op, ports, unit, count, slices)
                 yield (
                     method,
                     (*prefix, body, *after),

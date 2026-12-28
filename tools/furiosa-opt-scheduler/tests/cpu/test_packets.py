@@ -6,10 +6,12 @@ from furiosa_opt_scheduler.cost.duration import Pricing
 from furiosa_opt_scheduler.ir.graph import Graph
 from furiosa_opt_scheduler.ir.mapping import Scalar
 from furiosa_opt_scheduler.ir.plan import Partition, Plan, Undecided
-from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp
+from furiosa_opt_scheduler.ir.visa.program import Parser, ProgCmd
+from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, VisaOpKind
 from furiosa_opt_scheduler.ir.visa.tu import Registers, lower_tu
 from furiosa_opt_scheduler.ir.work import Allocation, ComputeUnit, MemorySpace, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
+from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search.certificate import Certificate
 from furiosa_opt_scheduler.search.solve import solve
 from furiosa_opt_scheduler.search.space.legality import Limits
@@ -96,7 +98,8 @@ def test_run_domain() -> None:
     assert set(runs(9)) == {1, 3}
 
 
-def test_graph_registers() -> None:
+@pytest.mark.parametrize("inputs", ["xws", "xwss"])
+def test_graph_registers(inputs: str) -> None:
     axes = dict(M=512, K=128)
     part = Partition(cluster={"M": 2}, slice={"M": 256})
     space = Limits(Machine(chips=1)).partition(axes, part)
@@ -111,7 +114,7 @@ def test_graph_registers() -> None:
         )
         for n in "xwsy"
     ]
-    op = dict(id="zip", kind="ZipWith", inputs=list("xws"), outputs=["y"], dtype="bf16")
+    op = dict(id="zip", kind="ZipWith", inputs=list(inputs), outputs=["y"], dtype="bf16")
     data = dict(chips=1, axes=axes, tensors=tensors, ops=[op])
     graph = Graph.model_validate_json(json.dumps(data))
     result = solve(graph)
@@ -120,7 +123,43 @@ def test_graph_registers() -> None:
     fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
     (item,) = Table.of(fixed).groups[0][0].rows[0].items
     assert isinstance(item, Ve) and item.registers == (range(8),)
+    assert item.scratch == 8 and item.vrf_slots == inputs.count("s")
+    assert result.proof.vrf_per_slice == 256
     assert result.proof.fast_us == pytest.approx(0.250)
+
+
+@pytest.mark.parametrize("reads", [[3], [3, 3], [3, 4], [3, 5]])
+def test_register_aliases(reads: list[int]) -> None:
+    operand = {"Symbol": {"symbol": "Operand", "size": 2}}
+    order = {"Pair": {"left": operand, "right": {"Broadcast": {"size": 8}}}}
+    shape = {"region": "Sram", "mappings": {"InSlice": {"Symbol": {"symbol": "N", "size": 128}}}}
+    fetch = dict(
+        fs_output_shape={"mappings": {"InSlice": order}},
+        sram_input_shape=shape,
+        sram_input_element_type="Bfloat16",
+        interleave_label="Operand",
+    )
+    op = RawTensorOp.model_validate_json(
+        json.dumps(
+            dict(
+                args=dict(fetch_args=fetch, ve_args=dict(vau=dict(split_layer="Buffering"))),
+                inputs=dict(sram_input=1, interleaved_input=2, vrf_inputs=reads),
+            )
+        )
+    )
+    parser = Parser("zip", 1, {}, roots={4: (3,)})
+    parser.registers.record(3, Allocation("scale", MemorySpace.VRF, 256, 256, slice_allocated=256))
+    result = parser.tensor_op(ProgCmd(0, "zip", (), ()), {VisaOpKind.TU: op})
+    if 5 in reads:
+        assert isinstance(result, Err)
+        return
+    assert isinstance(result, Ok)
+    (cmd,) = result.value
+    assert isinstance(cmd, ProgCmd)
+    (item,) = cmd.items
+    assert isinstance(item, Ve) and item.vrf_slots == len(reads)
+    assert item.run == 8 and item.registers == (range(8),) and item.scratch == 8
+    assert PRICE.price(item).lower.microseconds == pytest.approx(0.250)
 
 
 def test_interleaved_fetch() -> None:

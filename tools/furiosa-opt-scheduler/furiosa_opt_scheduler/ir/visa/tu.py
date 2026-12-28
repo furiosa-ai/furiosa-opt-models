@@ -10,6 +10,7 @@ from ...machine.chip import Drain
 from .. import work as wk
 from ..mapping import Scalar, to_factors
 from .broadcast import parse_broadcast
+from .program_tree import Roots
 from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaRegion
 
 __all__ = ["Registers", "lower_tu", "shape_axes"]
@@ -23,13 +24,24 @@ class Registers:
         if var is not None and alloc and alloc.memory is wk.MemorySpace.VRF:
             self.sizes[var] = alloc.slice_allocated
 
+    def resolve(self, op: RawTensorOp, roots: Roots) -> tuple[int, ...] | None:
+        reads = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
+        if not isinstance(reads, tuple):
+            return ()
+        result: dict[int, None] = {}
+        for var in reads:
+            if not isinstance(var, int):
+                return None
+            source = roots.get(var, (var,))
+            if len(source) != 1 or not self.sizes.get(source[0]):
+                return None
+            result[source[0]] = None
+        return tuple(result)
+
     def bind(self, items: tuple[wk.Item, ...], uses: tuple[int, ...]) -> tuple[wk.Item, ...]:
-        sizes = [self.sizes[n] for n in uses if self.sizes.get(n)]
+        sizes = [self.sizes[n] for n in dict.fromkeys(uses) if self.sizes.get(n)]
         return tuple(
-            item.allocate(sizes)
-            if isinstance(item, wk.Ve) and item.run and item.vrf_slots == len(sizes)
-            else item
-            for item in items
+            item.allocate(sizes) if isinstance(item, wk.Ve) and item.run else item for item in items
         )
 
 

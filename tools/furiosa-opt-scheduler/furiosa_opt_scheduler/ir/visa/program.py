@@ -169,8 +169,11 @@ class Parser:
             return Ok(())
         if not items.value:
             return Err(f"{tag} at statement {cmd.stmt_id} lowers to no work")
-        uses = rooted(self.roots, op.read_vars(tag))
-        cmd = replace(cmd, items=self.registers.bind(items.value, uses), uses=uses)
+        if any(isinstance(i, work.Ve) and i.run and i.vrf_slots for i in items.value):
+            if (reads := self.registers.resolve(op, self.roots)) is None:
+                return Err(f"unresolved VRF allocation at statement {cmd.stmt_id}")
+            items = Ok(self.registers.bind(items.value, reads))
+        cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
         if tag is vs.VisaOpKind.DMA_GATHER:
             if isinstance(gather := bind_gather(self, cmd, op), Err):
                 return gather
@@ -263,6 +266,5 @@ def parse_visa_program(
         return Err(f"unknown parameter tensors: {sorted(unknown)}")
     if unknown := parser.scalars.keys() - (parser.inputs - parser.loops):
         return Err(f"unknown scalar variables: {sorted(unknown)}")
-    return Ok(
-        VisaProgram(name, chips, tuple(parser.choices), body.value, tuple(parser.scalars.items()))
-    )
+    scalars_out = tuple(parser.scalars.items())
+    return Ok(VisaProgram(name, chips, tuple(parser.choices), body.value, scalars_out))

@@ -12,12 +12,13 @@ __all__ = ["orders", "runs", "vector"]
 
 def vector(
     op: Op[Undecided],
-    inputs: tuple[Placement, ...],
-    out: Placement,
+    ports: dict[str, Placement],
     unit: work.ComputeUnit,
     count: int,
     slices: int,
 ) -> work.Ve:
+    inputs = [ports[n] for n in op.inputs]
+    out = ports[op.outputs[0]]
     owners = max(p.owners(op.reduce_axes) for p in inputs) if op.reduce_axes else 1
     return work.Ve(
         op.id,
@@ -33,7 +34,7 @@ def vector(
         fetch_bytes=max((p.per_slice for p in inputs if p.dm), default=0),
         commit_bytes=out.per_slice if out.memory != Mem.HBM else out.volume // slices,
         owners=owners,
-    ).allocate(p.per_slice for p in inputs if p.memory == Mem.VRF)
+    ).allocate({p.tensor.id: p.per_slice for p in inputs if p.memory == Mem.VRF}.values())
 
 
 def runs(packets: int) -> Iterator[int]:
