@@ -1,8 +1,7 @@
 from collections.abc import Iterator
 from dataclasses import replace
-from math import prod
 
-from ...ir import mapping, work
+from ...ir import work
 from ...ir.plan import Kind, Op, Undecided
 from ...machine import Chip
 from .legality import Placement
@@ -29,11 +28,7 @@ def orders(
     src, dst = inputs[0], outputs[0]
     width = chip.cluster.pe.tu.ve.ways
     if body.unit == work.ComputeUnit.MAIN and body.inter_slice and body.route_first:
-        owners = prod(
-            f.extent
-            for f in mapping.to_factors(src.space.slice, src.tensor.axes) or ()
-            if f.axis in op.reduce_axes
-        )
+        owners = src.owners(op.reduce_axes)
         if (
             owners > 1
             and dst.space.slice.axes()
@@ -50,6 +45,7 @@ def orders(
         and len(operands) == 2
         and (body.slice_ops or 0) % width == 0
         and not op.sfu
+        and not op.reduce_axes
         and all(p.space == dst.space and p.tensor.dtype == dst.tensor.dtype for p in operands)
     ):
         packets = (body.slice_ops or 0) // width
@@ -59,7 +55,7 @@ def orders(
                     body, run=run, packets=packets, fetch_bytes=sum(p.per_slice for p in operands)
                 )
                 yield run, (*items[:-1], issued)
-        if packets:
+        if packets and not op.carry:
             return
     if op.packets in (None, "Sequential"):
         yield "Sequential", items

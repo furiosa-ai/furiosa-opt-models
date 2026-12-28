@@ -1,7 +1,6 @@
 from dataclasses import dataclass
-from math import prod
 
-from ...ir import mapping, work
+from ...ir import work
 from ...ir.plan import Op, Undecided
 from ...machine.chip import Chip, Drain
 from .legality import Placement
@@ -38,14 +37,7 @@ class Contraction:
             written += packet * mass.per_slice
             count += count // rows * packet
             rows += packet
-        ring = max(
-            prod(
-                f.extent
-                for f in mapping.to_factors(p.space.slice, p.tensor.axes) or ()
-                if f.axis in self.op.reduce_axes
-            )
-            for p in self.inputs
-        )
+        ring = max(p.owners(self.op.reduce_axes) for p in self.inputs)
         if ring > pe.slices:
             return ()
         wide = dtype.bits <= 8

@@ -24,9 +24,11 @@ class Placement:
 
     @property
     def slices(self) -> int:
-        return self.space.cluster.allocated(self.tensor.axes) * self.space.slice.allocated(
-            self.tensor.axes
-        )
+        return prod(level.allocated(self.tensor.axes) for level in self.space.levels[1:3])
+
+    def owners(self, axes: tuple[str, ...]) -> int:
+        factors = mp.to_factors(self.space.slice, self.tensor.axes) or ()
+        return prod(f.extent for f in factors if f.axis in axes)
 
     @property
     def per_slice(self) -> int:
@@ -175,7 +177,8 @@ class Limits:
     def reduces(
         self, src: Placement, dst: Placement, axes: tuple[str, ...], local: str | None = None
     ) -> bool:
-        kept = dst.tensor.axes.keys()
+        if src.owners(axes) > self.machine.chip.cluster.pe.slices:
+            return False
         split = src.space.chip.axes() | src.space.cluster.axes()
         if any(a != local for a in split.intersection(axes)):
             return False
@@ -186,7 +189,7 @@ class Limits:
             right = mp.to_factors(b, dst.tensor.axes)
             if left is None or right is None:
                 return False
-            for axis in kept:
+            for axis in dst.tensor.axes:
                 old = prod(f.extent for f in left if f.axis == axis)
                 new = prod(f.extent for f in right if f.axis == axis)
                 if new % old:
@@ -257,15 +260,11 @@ class Limits:
     def options(self, t: Tensor[Undecided]) -> tuple[Placement, ...]:
         spaces = (t.space,) if t.space else tuple(self.layouts(t))
         memories = (t.memory,) if t.memory else (MemorySpace.HBM, MemorySpace.DM)
-        legal = tuple(
+        fixed = bool(t.space or t.partitions)
+        return tuple(
             p
             for g in spaces
             for m in memories
-            if (
-                t.space
-                or t.partitions
-                or (m == MemorySpace.HBM) == (g.slice.allocated(t.axes) == 1)
-            )
+            if (fixed or (m == MemorySpace.HBM) == (g.slice.allocated(t.axes) == 1))
             and self.is_legal(p := Placement(t, m, g))
         )
-        return legal
