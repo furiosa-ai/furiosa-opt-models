@@ -5,7 +5,7 @@ use crate::ops::functional::embedding::gather;
 use crate::ops::functional::normalization;
 use crate::ops::functional::normalization::{Cluster, FeatureSlices};
 use crate::ops::primitives::method::{Direct, Main, Sub};
-use crate::ops::primitives::{Contramap, ZipWith};
+use crate::ops::primitives::{Along, Contramap, Everywhere, Fold, Monoid, Packets, ZipWith};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -160,29 +160,14 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
                     m![In % ({ Chunk<In> })],
                 > = Contramap::<VrfTensor<_, _, _, _, _>, Direct<Sub>>::new()
                     .forward(device, weight.view());
-                let sums: Sums<Rows> = device
-                    .main
-                    .begin(input.view())
-                    .fetch::<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<
-                        m![Rows, In % ({ Chunk<In> }) / 8, In % 8 / 4 % 2],
-                        m![In % 4],
-                    >()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                    .vector_intra_slice_reduce::<
-                        In,
-                        m![Rows],
-                        m![1 # 4],
-                    >(IntraSliceReduceOpF32::Add)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_inter_slice_reduce::<m![256], m![Rows]>(InterSliceReduceOpF32::Add)
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
+                type Order<In, Rows> = Packets<m![Rows, In % ({ Chunk<In> }) / 8], m![In % 8]>;
+                let sums: Sums<Rows> =
+                    Fold::<
+                        { Monoid::Sum },
+                        Sums<Rows>,
+                        Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
+                    >::on(Main, |x| x.narrow().mul(&weight), |sum| sum.pad())
+                    .forward(device, input.view());
                 let column = output
                     .view_mut()
                     .tile::<m![Columns], 1, Column<Rows>>(index);

@@ -93,7 +93,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/attention/output.rs",
     "src/ops/functional/attention/softmax/merge.rs",
     "src/ops/functional/convolution/mod.rs",
-    "src/ops/functional/linear/affine/mod.rs",
     "src/ops/functional/linear/affine/output/fp8/scale.rs",
     "src/ops/functional/linear/affine/query/fp8/value.rs",
     "src/ops/functional/linear/fp8/block.rs",
@@ -103,7 +102,6 @@ const OPERATORS: &[&str] = &[
     "src/ops/functional/linear/quantize.rs",
     "src/ops/functional/linear/restore.rs",
     "src/ops/functional/linear/rows.rs",
-    "src/ops/functional/linear/scale/pass.rs",
     "src/ops/functional/linear/split.rs",
     "src/ops/functional/linear/stream.rs",
     "src/ops/functional/linear/vector.rs",
@@ -121,9 +119,7 @@ const PASSES: &[&str] = &[
     "src/ops/functional/convolution/output.rs",
     "src/ops/functional/convolution/transpose.rs",
     "src/ops/functional/linear/affine/query/fp8/mod.rs",
-    "src/ops/functional/linear/axis.rs",
     "src/ops/functional/linear/decode.rs",
-    "src/ops/functional/linear/scale.rs",
 ];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.

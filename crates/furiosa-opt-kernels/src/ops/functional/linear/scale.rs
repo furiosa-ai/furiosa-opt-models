@@ -2,15 +2,13 @@
 
 use crate::Module;
 use crate::ops::functional::activation::elementwise::cast::Finite;
-use crate::ops::primitives::ZipWith;
 use crate::ops::primitives::method::{Direct, Main, Sub};
+use crate::ops::primitives::{Along, Dense, Fold, Monoid, Packets, ZipWith};
 use crate::tensor::map::{AxisFactor, ConstMapping};
 use crate::tensor::quant::scaled::{Fp8Channel, ScaleFormat};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-use pass::{
-    MAGNITUDE, encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax, scale_bf16,
-};
+use pass::{encode_bf16, encode_chunks, encode_f32, magnitude_compact, scale_amax, scale_bf16};
 pub use quantize::Quantize;
 
 mod pass;
@@ -80,7 +78,7 @@ impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
         device: &mut Device,
         input: &'a Dm<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>,
     ) -> Self::Output {
-        magnitude_compact::<{ Tu::Main }, A, _, _, _, _, _>(&mut device.main, input.view())
+        magnitude_compact::<_, Main, A, _, _, _, _, _>(device, input.view())
     }
 }
 
@@ -101,22 +99,14 @@ impl<'a, A: AxisName, P: Count + 'static, X: M, C: M, S: M, Parts: M + 'static, 
             assert!(Part::<A, P>::SIZE > 0 && Part::<A, P>::SIZE.is_multiple_of(8));
             assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
         }
-        device
-            .sub
-            .begin(input.view())
-            .fetch::<m![{ Lead }, { Parts }, { Part<A, P> } / 8], m![{ Part<A, P> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Lead }, { Parts }, { Part<A, P> } / 8], m![{ Part<A, P> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
-            .vector_narrow_split::<m![{ Lead }, { Parts }, { Part<A, P> } / 4], m![{ Part<A, P> } % 4]>()
-            .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
-            .commit_trim::<m![{ Lead } % 2]>()
-            .commit()
+        type Order<A, P, Parts, Lead> =
+            Packets<m![{ Lead }, { Parts }, { Part<A, P> } / 8], m![{ Part<A, P> } % 8]>;
+        Fold::<
+            { Monoid::Max },
+            Dm<f32, X, C, S, Lead>,
+            Along<A, Order<A, P, Parts, Lead>, Lead, Dense>,
+        >::on(Sub, |x| x.abs().narrow(), |largest| largest.pad())
+        .forward(device, input.view())
     }
 }
 
@@ -126,7 +116,7 @@ impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C,
     type Output = Dm<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
-        scale_amax::<{ Tu::Main }, F, _, _, _, _>(&mut device.main, amax)
+        scale_amax::<_, Main, F, _, _, _, _>(device, amax)
     }
 }
 
@@ -136,7 +126,7 @@ impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Module<&'a Dm<f32, X, C,
     type Output = Dm<f32, X, C, S, E>;
 
     fn forward(&self, device: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
-        scale_amax::<{ Tu::Sub }, F, _, _, _, _>(&mut device.sub, amax)
+        scale_amax::<_, Sub, F, _, _, _, _>(device, amax)
     }
 }
 
@@ -159,7 +149,7 @@ impl<
         device: &mut Device,
         input: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>,
     ) -> Self::Output {
-        scale_bf16::<{ Tu::Main }, F, _, _, _, _, _, _>(&mut device.main, input.view())
+        scale_bf16::<_, Main, F, _, _, _, _, _, _>(device, input.view())
     }
 }
 
@@ -182,7 +172,7 @@ impl<
         device: &mut Device,
         input: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>,
     ) -> Self::Output {
-        scale_bf16::<{ Tu::Sub }, F, _, _, _, _, _, _>(&mut device.sub, input.view())
+        scale_bf16::<_, Sub, F, _, _, _, _, _, _>(device, input.view())
     }
 }
 
@@ -206,12 +196,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_bf16::<{ Tu::Main }, F, X, C, S, m![1], Symbol<A>, V>(
-                &mut device.main,
-                view,
-                scale,
-            )
-            .reshape()
+            encode_bf16::<_, Main, F, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
         }
     }
 }
@@ -236,12 +221,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_bf16::<{ Tu::Sub }, F, X, C, S, m![1], Symbol<A>, V>(
-                &mut device.sub,
-                view,
-                scale,
-            )
-            .reshape()
+            encode_bf16::<_, Sub, F, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
         }
     }
 }
@@ -262,7 +242,7 @@ impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M 
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_bf16::<{ Tu::Main }, F, _, _, _, _, _, _>(&mut device.main, input.view(), scale)
+        encode_bf16::<_, Main, F, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
@@ -282,7 +262,7 @@ impl<'a, 'b, F: ScaleFormat<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M 
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_bf16::<{ Tu::Sub }, F, _, _, _, _, _, _>(&mut device.sub, input.view(), scale)
+        encode_bf16::<_, Sub, F, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
@@ -306,8 +286,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
         unsafe {
-            encode_f32::<{ Tu::Main }, X, C, S, m![1], Symbol<A>, V>(&mut device.main, view, scale)
-                .reshape()
+            encode_f32::<_, Main, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape()
         }
     }
 }
@@ -331,10 +310,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
         // SAFETY: unit leading axis preserves slice ownership and element order.
         let view = unsafe { input.view().reshape::<X, C, S, m![1, A]>() };
         // SAFETY: inverse of the unit leading axis above.
-        unsafe {
-            encode_f32::<{ Tu::Sub }, X, C, S, m![1], Symbol<A>, V>(&mut device.sub, view, scale)
-                .reshape()
-        }
+        unsafe { encode_f32::<_, Sub, X, C, S, m![1], Symbol<A>, V>(device, view, scale).reshape() }
     }
 }
 
@@ -354,7 +330,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_f32(&mut device.main, input.view(), scale)
+        encode_f32::<_, Main, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
@@ -374,7 +350,7 @@ impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + '
             &'b VrfTensor<f32, X, C, S, V>,
         ),
     ) -> Self::Output {
-        encode_f32(&mut device.sub, input.view(), scale)
+        encode_f32::<_, Sub, _, _, _, _, _, _>(device, input.view(), scale)
     }
 }
 
@@ -457,7 +433,7 @@ impl<
                 "repacking Encode requires a reciprocal scale"
             )
         };
-        encode_chunks(&mut device.main, input, scale)
+        encode_chunks::<_, Main, _, _, _, _, _, _, _, _>(device, input, scale)
     }
 }
 
@@ -496,6 +472,6 @@ impl<
                 "repacking Encode requires a reciprocal scale"
             )
         };
-        encode_chunks(&mut device.sub, input, scale)
+        encode_chunks::<_, Sub, _, _, _, _, _, _, _, _>(device, input, scale)
     }
 }
