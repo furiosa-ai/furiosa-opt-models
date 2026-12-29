@@ -446,7 +446,7 @@ mod tests {
             crate::tensor::quantization::Scaled {
                 codes,
                 scales,
-                extra: (),
+                extra: core::marker::PhantomData,
             }
         }
         let weights = (
