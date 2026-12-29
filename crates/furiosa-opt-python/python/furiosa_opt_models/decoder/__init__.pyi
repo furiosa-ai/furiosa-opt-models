@@ -14,11 +14,11 @@ from . import cache
 
 __all__ = [
     "AdapterLimits",
-    "Batch",
     "Cache",
     "Input",
     "Keep",
     "Mask",
+    "Metadata",
     "Position",
     "Sequence",
     "Spec",
@@ -44,47 +44,15 @@ class AdapterLimits:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class Batch:
-    r"""
-    Flat call batch pairing shared input and positions with per-sequence metadata.
-    """
-    @property
-    def input(self) -> Input:
-        r"""
-        Flat input across all appended tokens in this step.
-        """
-    @property
-    def position(self) -> Position:
-        r"""
-        Position specification across all appended tokens in this step.
-        """
-    @property
-    def sequences(self) -> builtins.list[Sequence]:
-        r"""
-        Per-sequence slices whose lengths sum to the batch token count.
-        """
-    def __new__(
-        cls,
-        input: Input,
-        sequences: typing.Sequence[Sequence],
-        *,
-        position: Position | None = None,
-    ) -> Batch:
-        r"""
-        Build a flat batch from `input`, per-sequence `sequences`, and optional `position`.
-        """
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
 class Input:
     r"""
-    Flat batch input across all appended tokens of a step.
+    The input of a call's rows, those of each of its sequences in turn.
     """
     @staticmethod
     def ids(ids: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Input:
         r"""
-        One-dimensional I32 token IDs across all appended tokens. No call checks an ID's range, so
-        the framework keeps every ID within the model's vocabulary.
+        One-dimensional I32 token IDs across all appended tokens of a call. No call checks an ID's
+        range, so the framework keeps every ID within the model's vocabulary.
 
         Raises:
             ValueError: `ids` are not one-dimensional I32 IDs.
@@ -97,9 +65,9 @@ class Input:
         ],
     ) -> Input:
         r"""
-        One-dimensional I32 token IDs, of which some rows take embeddings instead: each of `overrides`
-        is an offset within the flat batch and the BF16 rows `[count, hidden]` that the `count` rows
-        from it take.
+        One-dimensional I32 token IDs, of which some rows take embeddings instead: each of
+        `overrides` is an offset within the call's rows and the BF16 rows `[count, hidden]` that the
+        `count` rows from it take.
 
         Raises:
             ValueError: `ids` are not one-dimensional I32 IDs, or an override's rows are not
@@ -194,27 +162,50 @@ class Mask:
         """
     def __repr__(self) -> builtins.str: ...
 
+_M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
+
+@typing.final
+class Metadata(typing.Generic[_M]):
+    r"""
+    The metadata of one call in the memory its type names, which `metadata` of a root packs and
+    `forward` reads: each row's position and cache entry, its attention work and the rows the call
+    returns.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
+    ) -> Metadata[furiosa_opt_models.device.Dram]:
+        r"""
+        Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
+        reads the metadata waits for it on the device.
+
+        Raises:
+            TypeError: This metadata is already in `device.Dram`.
+            RuntimeError: The device fails.
+        """
+
 @typing.final
 class Position:
     r"""
-    Flat position specification across a batch's appended tokens.
+    The positions of a sequence's appended rows.
     """
     @staticmethod
     def sequential() -> Position:
         r"""
-        Assign positions `past .. past + len` per sequence.
+        Positions `past .. past + len`.
         """
     @staticmethod
     def explicit(positions: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Position:
         r"""
-        Explicit I32 positions `[tokens]` or `[sections, tokens]`.
+        Explicit I32 positions `[len]` or `[sections, len]`.
         """
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Sequence:
     r"""
-    One sequence's slice of a flat `Batch`.
+    One sequence's part of a call.
     """
     @property
     def len(self) -> builtins.int:
@@ -230,6 +221,11 @@ class Sequence:
     def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Table]:
         r"""
         The entries the sequence reads and writes of each cache of the call, in order.
+        """
+    @property
+    def position(self) -> Position:
+        r"""
+        The positions of this sequence's appended rows.
         """
     @property
     def mask(self) -> Mask:
@@ -252,14 +248,15 @@ class Sequence:
         past: builtins.int,
         cache: typing.Sequence[furiosa_opt_models.decoder.cache.Table],
         *,
+        position: Position | None = None,
         mask: Mask | None = None,
         keep: Keep = ...,
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
-        Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
-        the entries `cache` names, a `Table` for each cache of the call. `mask` is causal and `keep`
-        the last row unless given.
+        Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
+        each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
+        last row unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.

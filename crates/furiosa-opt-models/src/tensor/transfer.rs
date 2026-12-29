@@ -15,7 +15,7 @@ use super::{DeviceBuffer, Dtype, Tensor, allocate, byte_size, chip_shards, devic
 use crate::Error;
 
 /// A started copy, which borrows nothing.
-type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Error>> + Send>>;
+pub(crate) type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Error>> + Send>>;
 
 /// The host bytes a copy to a device reads: a caller's, or a stored tensor's own staged copy.
 enum Bytes<'a> {

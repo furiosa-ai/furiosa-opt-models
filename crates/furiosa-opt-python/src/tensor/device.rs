@@ -204,7 +204,7 @@ impl Device {
     }
 
     /// Runs `task`, a host copy or a wait for the device, to completion without the GIL.
-    pub(super) fn transfer<T: Send>(
+    pub(crate) fn transfer<T: Send>(
         &self,
         py: Python<'_>,
         task: impl AsyncFnOnce(&mut prelude::Device) -> Result<T, Error> + Send,

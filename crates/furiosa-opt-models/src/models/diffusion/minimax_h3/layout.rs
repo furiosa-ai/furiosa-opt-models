@@ -7,7 +7,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
 use furiosa_opt_std::prelude::AxisName;
 
 /// Validate canonical position triples for `packing`. Every coordinate must be finite.
-pub(super) fn positions(packing: Packing, source: &[[f64; 3]]) -> Result<Vec<[f64; 3]>, Error> {
+pub(super) fn check_positions(packing: Packing, source: &[[f64; 3]]) -> Result<(), Error> {
     if source.len() != packing.key_count() {
         return Err(invalid(format!(
             "position triples must have {} rows, found {}",
@@ -18,7 +18,7 @@ pub(super) fn positions(packing: Packing, source: &[[f64; 3]]) -> Result<Vec<[f6
     if source.iter().flatten().any(|value| !value.is_finite()) {
         return Err(invalid("position triples must be finite"));
     }
-    Ok(source.to_vec())
+    Ok(())
 }
 
 /// Split unpacked FP32 `[count, width]` media rows into `[4, R, width]` chip parts, clearing all
@@ -149,15 +149,15 @@ mod tests {
     fn validates_canonical_positions() {
         let packing = Capacity::default().pack(2).unwrap();
         let valid = vec![[1.0, 2.0, 3.0]; packing.key_count()];
-        assert_eq!(positions(packing, &valid).unwrap(), valid);
+        check_positions(packing, &valid).unwrap();
         assert!(matches!(
-            positions(packing, &valid[..valid.len() - 1]),
+            check_positions(packing, &valid[..valid.len() - 1]),
             Err(Error::InvalidInput(_))
         ));
         let mut nan = valid;
         nan[0][1] = f64::NAN;
         assert!(matches!(
-            positions(packing, &nan),
+            check_positions(packing, &nan),
             Err(Error::InvalidInput(_))
         ));
     }

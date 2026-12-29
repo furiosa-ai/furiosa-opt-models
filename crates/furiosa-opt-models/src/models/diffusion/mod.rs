@@ -4,11 +4,14 @@
 //!   share one memory budget, and lends each as a component view in its own memory.
 //! - Every component's `forward` runs strictly from [`Tensor`] in [`device::Dram`] to [`Tensor`]
 //!   in [`device::Dram`].
+//! - The denoising steps of a request share one [`Metadata`]: `metadata` checks and packs its
+//!   prompt on the host alone, [`Metadata::to_device`] conditions it once, and every step's
+//!   [`Step`] runs beside it.
 //! - Schedules, solver steps, caching hooks and media packaging stay in the framework.
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, View};
-use crate::registry;
+use crate::checkpoint::Checkpoint;
+use crate::registry::{self, erased::HostTensors};
 use crate::{Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
@@ -19,7 +22,6 @@ use std::sync::Arc;
 pub(crate) mod minimax_h3;
 
 pub use super::Options;
-pub use minimax_h3::model::Context;
 
 /// Capabilities, topology, concurrency, and optional noise-schedule boundary of a [`Diffusion`].
 #[non_exhaustive]
@@ -33,7 +35,16 @@ pub struct Spec {
     pub boundary: Option<f32>,
 }
 
-/// Noisy latent operand of one denoising step, in device memory.
+/// What every denoising step of a request shares.
+#[derive(Clone, Debug)]
+pub struct Input {
+    /// The prompt's encoded rows, in device memory.
+    pub condition: Tensor,
+    /// The position of each packed row, which the host reads.
+    pub position: Tensor<host::Dram>,
+}
+
+/// Noisy latents of one denoising step, in device memory.
 #[derive(Clone, Debug)]
 pub enum Latent {
     /// Single video latent tensor.
@@ -44,19 +55,14 @@ pub enum Latent {
         image: Tensor,
         reference: Tensor,
     },
-    /// Joint video and audio latents with packed sequence positions.
-    AudioVideo {
-        video: Tensor,
-        audio: Tensor,
-        position: Tensor,
-    },
+    /// Joint video and audio latents.
+    AudioVideo { video: Tensor, audio: Tensor },
 }
 
 /// Device operands of one denoising step.
 #[derive(Clone, Debug)]
-pub struct Input {
+pub struct Step {
     pub time: Tensor,
-    pub condition: Tensor,
     pub latent: Latent,
 }
 
@@ -74,7 +80,7 @@ pub enum Output {
 enum State {
     /// A checkpoint no weight is read from yet.
     Storage(Arc<Checkpoint>),
-    Host(Arc<minimax_h3::HostWeights>),
+    Host(Arc<minimax_h3::HostParameters>),
     Dram(Arc<minimax_h3::Model>),
 }
 
@@ -114,6 +120,74 @@ impl Shared<device::Dram> {
             unreachable!("device memory holds a placed model")
         };
         model
+    }
+}
+
+/// The metadata of a request in the memory it is in.
+#[derive(Clone)]
+enum Conditioning {
+    Host(Arc<minimax_h3::Prompt>),
+    Dram(Arc<minimax_h3::Request>),
+}
+
+/// The metadata of one request in memory `X`, which its every denoising step reads: its packed
+/// positions, and on a device its conditioned prompt.
+///
+/// It retains the pipeline that packed it, whose weights take no overwrite until it is dropped.
+#[derive(Clone)]
+pub struct Metadata<X = device::Dram> {
+    conditioning: Conditioning,
+    pipeline: Shared<device::Dram>,
+    _memory: PhantomData<X>,
+}
+
+impl<X> fmt::Debug for Metadata<X> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Metadata")
+            .field("memory", &self._memory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Metadata<host::Dram> {
+    fn pack(pipeline: &Shared<device::Dram>, input: &Input) -> Result<Self, Error> {
+        let prompt = minimax_h3::Prompt::new(input)?;
+        Ok(Self {
+            conditioning: Conditioning::Host(Arc::new(prompt)),
+            pipeline: pipeline.clone(),
+            _memory: PhantomData,
+        })
+    }
+
+    /// Place this metadata on `device` and condition its prompt there, once for all of the
+    /// request's steps. The pipeline reserves device memory for one request's, so drop another's
+    /// first.
+    pub async fn to_device(&self, device: &mut Device) -> Result<Metadata<device::Dram>, Error> {
+        let Conditioning::Host(prompt) = &self.conditioning else {
+            unreachable!("host memory holds a packed prompt")
+        };
+        let request = self.pipeline.model().condition(device, prompt).await?;
+        Ok(Metadata {
+            conditioning: Conditioning::Dram(Arc::new(request)),
+            pipeline: self.pipeline.clone(),
+            _memory: PhantomData,
+        })
+    }
+}
+
+impl Metadata<device::Dram> {
+    /// The conditioned request, refused unless `pipeline` conditioned it.
+    fn request(&self, pipeline: &Shared<device::Dram>) -> Result<&minimax_h3::Request, Error> {
+        if !std::ptr::eq(self.pipeline.model(), pipeline.model()) {
+            return Err(Error::InvalidInput(
+                "the metadata was packed by another pipeline".into(),
+            ));
+        }
+        let Conditioning::Dram(request) = &self.conditioning else {
+            unreachable!("device memory holds a conditioned request")
+        };
+        Ok(request)
     }
 }
 
@@ -174,7 +248,7 @@ impl<X> Diffusion<X> {
     /// Place `prepared` on `device`, releasing each component's handle once it is uploaded.
     fn place(
         &self,
-        prepared: minimax_h3::HostWeights,
+        prepared: minimax_h3::HostParameters,
         device: &mut Device,
     ) -> Result<Diffusion<device::Dram>, Error> {
         Ok(self.with(State::Dram(prepared.place(device)?)))
@@ -193,7 +267,7 @@ impl Diffusion<host::Storage> {
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         let source = checkpoint.view();
-        let (listed, _) = registry::select(registry::DIFFUSIONS, source, &options)?;
+        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
         minimax_h3::Inputs::read(source)?;
         Ok(Self {
             spec: Spec {
@@ -218,12 +292,12 @@ impl Diffusion<host::Storage> {
         self.place(self.prepare()?, device)
     }
 
-    fn prepare(&self) -> Result<minimax_h3::HostWeights, Error> {
+    fn prepare(&self) -> Result<minimax_h3::HostParameters, Error> {
         let State::Storage(checkpoint) = &self.shared.state else {
             unreachable!("Storage holds a checkpoint")
         };
         let source = checkpoint.view();
-        minimax_h3::HostWeights::from_inputs(source, minimax_h3::Inputs::read(source)?)
+        minimax_h3::HostParameters::from_inputs(source, minimax_h3::Inputs::read(source)?)
     }
 }
 
@@ -234,31 +308,25 @@ impl Diffusion<host::Dram> {
         let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
-        self.place(minimax_h3::HostWeights::clone(prepared), device)
+        self.place(minimax_h3::HostParameters::clone(prepared), device)
     }
 
     /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
     /// every other leaf zero-copy.
-    pub fn replace(
-        &self,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
-    ) -> Result<Self, Error> {
+    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
         let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
-        let next = prepared.replace(View::from_tensors(updates))?;
+        let next = updates.into().read(|source| prepared.replace(source))?;
         Ok(self.with(State::Host(Arc::new(next))))
     }
 
     /// Overwrite this host pipeline atomically with the tensors of `updates`.
-    pub fn overwrite(
-        &mut self,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
-    ) -> Result<(), Error> {
+    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
         let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
-        let next = prepared.replace(View::from_tensors(updates))?;
+        let next = updates.into().read(|source| prepared.replace(source))?;
         self.shared = Shared::new(State::Host(Arc::new(next)));
         Ok(())
     }
@@ -273,24 +341,26 @@ impl Diffusion<device::Dram> {
 
     /// Build a new device pipeline from the tensors of `updates`, by their checkpoint names,
     /// aliasing every other leaf zero-copy.
-    pub fn replace(
+    pub fn replace<'a>(
         &self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
+        updates: impl Into<HostTensors<'a>>,
     ) -> Result<Self, Error> {
-        let next = self
-            .shared
-            .model()
-            .replace(device, View::from_tensors(updates))?;
+        let next = self.shared.model().replace(device, updates.into())?;
         Ok(self.with(State::Dram(next)))
     }
 
+    /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+    pub fn metadata(&self, input: &Input) -> Result<Metadata<host::Dram>, Error> {
+        Metadata::pack(&self.shared, input)
+    }
+
     /// Overwrite this device pipeline in place with the tensors of `updates`, refusing shared
-    /// aliases and component views.
-    pub fn overwrite(
+    /// aliases, component views and metadata.
+    pub fn overwrite<'a>(
         &mut self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
+        updates: impl Into<HostTensors<'a>>,
     ) -> Result<(), Error> {
         let State::Dram(model) = &mut self.shared.state else {
             unreachable!("device memory holds a placed model")
@@ -298,7 +368,7 @@ impl Diffusion<device::Dram> {
         let Some(model) = Arc::get_mut(model) else {
             return Err(Error::InvalidInput(super::SHARED.into()));
         };
-        model.overwrite(device, View::from_tensors(updates))
+        model.overwrite(device, updates.into())
     }
 }
 
@@ -337,9 +407,20 @@ impl<X> Denoiser<X> {
 }
 
 impl Denoiser<device::Dram> {
-    /// Evaluate one denoising step on `device`, computing every block.
-    pub async fn forward(&self, device: &mut Device, input: &Input) -> Result<Output, Error> {
-        self.shared.model().denoise(device, input).await
+    /// The metadata of a request that this expert denoises, as [`Diffusion::metadata`] packs it.
+    pub fn metadata(&self, input: &Input) -> Result<Metadata<host::Dram>, Error> {
+        Metadata::pack(&self.shared, input)
+    }
+
+    /// Evaluate `step` of the request of `metadata` on `device`, computing every block.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        step: &Step,
+        metadata: &Metadata,
+    ) -> Result<Output, Error> {
+        let request = metadata.request(&self.shared)?;
+        self.shared.model().denoise(device, step, request).await
     }
 }
 
@@ -348,13 +429,16 @@ impl Denoiser<device::Dram> {
 pub struct Embedder<X = device::Dram>(Shared<X>);
 
 impl Embedder<device::Dram> {
-    /// Project media, timesteps, and condition into joint hidden rows and step context on `device`.
+    /// Project the media and timesteps of `step` beside the prompt of `metadata` into joint hidden
+    /// rows and embedded timesteps on `device`.
     pub async fn forward(
         &self,
         device: &mut Device,
-        input: &Input,
-    ) -> Result<(Tensor, Context), Error> {
-        self.0.model().embed(device, input).await
+        step: &Step,
+        metadata: &Metadata,
+    ) -> Result<(Tensor, Tensor), Error> {
+        let request = metadata.request(&self.0)?;
+        self.0.model().embed(device, step, request).await
     }
 }
 
@@ -366,16 +450,18 @@ pub struct Layer<X = device::Dram> {
 }
 
 impl Layer<device::Dram> {
-    /// Run this transformer block on `device` over `hidden` and `context`.
+    /// Run this transformer block on `device` over `hidden` and the step's embedded `time`.
     pub async fn forward(
         &self,
         device: &mut Device,
         hidden: &Tensor,
-        context: &Context,
+        time: &Tensor,
+        metadata: &Metadata,
     ) -> Result<Tensor, Error> {
+        let request = metadata.request(&self.shared)?;
         self.shared
             .model()
-            .block(device, self.index, hidden, context)
+            .block(device, self.index, hidden, time, request)
             .await
     }
 }
@@ -385,14 +471,17 @@ impl Layer<device::Dram> {
 pub struct Head<X = device::Dram>(Shared<X>);
 
 impl Head<device::Dram> {
-    /// Project final `hidden` rows with `context` into velocity outputs on `device`.
+    /// Project final `hidden` rows with the step's embedded `time` into velocity outputs on
+    /// `device`.
     pub async fn forward(
         &self,
         device: &mut Device,
         hidden: &Tensor,
-        context: &Context,
+        time: &Tensor,
+        metadata: &Metadata,
     ) -> Result<Output, Error> {
-        self.0.model().head(device, hidden, context).await
+        let request = metadata.request(&self.0)?;
+        self.0.model().head(device, hidden, time, request).await
     }
 }
 
@@ -434,8 +523,8 @@ impl Vae<device::Dram> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, Denoiser, Diffusion, Embedder, Head, Input, Latent, Layer, Options, Output, Spec,
-        Text, Vae,
+        Denoiser, Diffusion, Embedder, Head, Input, Latent, Layer, Metadata, Options, Output, Spec,
+        Step, Text, Vae,
     };
     use crate::Error;
     use crate::checkpoint::Checkpoint;
@@ -468,7 +557,9 @@ mod tests {
         assert_data_traits::<Input>();
         assert_data_traits::<Latent>();
         assert_data_traits::<Output>();
-        assert_data_traits::<Context>();
+        assert_data_traits::<Step>();
+        assert_data_traits::<Metadata<host::Dram>>();
+        assert_data_traits::<Metadata>();
 
         let spec = Spec {
             architecture: "MiniMaxH3Pipeline",

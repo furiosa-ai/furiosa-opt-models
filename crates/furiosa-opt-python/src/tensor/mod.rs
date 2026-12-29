@@ -544,6 +544,17 @@ impl Tensor {
         }
     }
 
+    /// A copy of a host tensor, once no transfer writes it, which no one else writes.
+    pub(super) fn host_copy(
+        &self,
+        py: Python<'_>,
+    ) -> Result<models::Tensor<models::host::Dram>, Error> {
+        let (view, shape, dtype) = self.as_host()?;
+        Ok(view.read(py, |bytes| {
+            models::Tensor::<models::host::Dram>::from_bytes(bytes, shape.to_vec(), dtype)
+        })??)
+    }
+
     pub(super) fn from_host(tensor: models::Tensor<models::host::Dram>) -> Self {
         let (shape, dtype) = (tensor.shape().to_vec(), tensor.dtype());
         Self::from_host_buffer(tensor.into(), shape, dtype)

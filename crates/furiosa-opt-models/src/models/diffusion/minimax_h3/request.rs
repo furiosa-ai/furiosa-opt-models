@@ -19,7 +19,8 @@ pub(super) type Inputs = request::Inputs<JointRows, KeySpans, TextRows, AudioRow
 /// Refined text rows of each chip.
 pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
 
-pub(super) struct Request {
+/// One prompt placed on the chips, which every denoising step of its request reads.
+pub(crate) struct Request {
     pub(super) packing: Packing,
     pub(super) inputs: Inputs,
     pub(super) text: Text,

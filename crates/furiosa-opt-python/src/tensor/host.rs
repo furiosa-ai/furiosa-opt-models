@@ -183,7 +183,7 @@ pub(crate) struct Submitted(Arc<Mutex<State>>);
 
 impl Submitted {
     /// The handle of `copy`, which raises here when the copy already failed.
-    pub(super) fn new<E: Into<Error> + Send + 'static>(
+    pub(crate) fn new<E: Into<Error> + Send + 'static>(
         py: Python<'_>,
         copy: impl Future<Output = Result<(), E>> + Send + 'static,
     ) -> PyResult<Self> {

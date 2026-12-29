@@ -19,12 +19,12 @@ use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
+pub(crate) use parameters::{Delta, Parameters};
 use text::request::Prepared as HostPrompt;
 use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
-pub(crate) use weights::{Delta, Weights};
 
 mod budget;
-mod weights;
+mod parameters;
 
 type P = Parallel<4>;
 
@@ -41,7 +41,7 @@ impl Encoder {
     /// Primes encoder entries and uploads the layer prefix that fits beside a request of `request`
     /// bytes a chip and the larger of an encoding and another component's `stage` bytes.
     pub(crate) fn place(
-        weights: Weights,
+        weights: Parameters,
         device: &mut Device,
         request: usize,
         stage: usize,
@@ -159,14 +159,14 @@ impl Encoder {
     }
 
     /// Downloads the resident layers and shares the streamed ones, which host memory still holds.
-    pub(crate) fn to_host(&self, device: &mut Device) -> Result<Weights, Error> {
+    pub(crate) fn to_host(&self, device: &mut Device) -> Result<Parameters, Error> {
         let embedding = download::<text::Embedding<P>>(&self.embedding, device)?;
         let mut layers = Vec::with_capacity(text::LAYERS);
         for layer in &self.resident {
             layers.push(download::<text::Layer<P>>(layer, device)?);
         }
         layers.extend(self.streamed.iter().map(share_host::<text::Layer<P>>));
-        Ok(Weights(Backbone {
+        Ok(Parameters(Backbone {
             embedding,
             body: layers
                 .try_into()

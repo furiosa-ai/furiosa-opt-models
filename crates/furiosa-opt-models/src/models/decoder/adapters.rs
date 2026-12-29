@@ -6,14 +6,13 @@
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
 //!   request names reads another slot's adapter, its selection zero on every row.
 //! - A slot's selection of the call's rows, one on the rows of the requests that name the slot and
-//!   zero on every other, is staged with the call's operands, once for each rank width.
+//!   zero on every other, is packed with the call's metadata, once for each rank width.
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
-use super::backend::viewed;
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Host, Load, Loader, Storage, Transfer};
-use crate::models::Weights;
+use crate::checkpoint::{Checkpoint, Host, Load, Loader, Quantization, Storage, Transfer};
+use crate::models::{Parameters, viewed};
 use crate::tensor::{Dtype, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -200,11 +199,18 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     })
 }
 
-/// An adapter's layers, its terms scaled; every key PEFT saves outside them is refused.
-fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
-    const LAYERS: &str = "base_model.model.model.layers";
+/// The prefix of an adapter's layers in a PEFT checkpoint.
+const LAYERS: &str = "base_model.model.model.layers";
+
+/// An adapter's layers under `scope`, its terms scaled; every key PEFT saves outside them is
+/// refused.
+fn load<T: Load>(
+    checkpoint: &Checkpoint,
+    scope: &'static str,
+    _: Option<Quantization>,
+) -> Result<T, Error> {
     let source = scaled(checkpoint)?;
-    Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, T::load))
+    Loader::new(source.view()).strict(|l| l.field("layers", scope, T::load))
 }
 
 /// An adapter tree in whichever memory it is in, its type erased.
@@ -218,18 +224,18 @@ trait ErasedAdapter: Send + Sync {
     fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error>;
 }
 
-impl<T> ErasedAdapter for Weights<T>
+impl<T> ErasedAdapter for Parameters<T>
 where
     T: Transfer<In<Dram> = T> + Send + Sync + 'static,
     T::In<Storage>: Load,
     T::In<Host>: Send + Sync + 'static,
 {
     fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(self.to_host(device, load::<T::In<Storage>>)?))
+        Ok(Arc::new(Parameters::to_host(self, device)?))
     }
 
     fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Ok(Arc::new(self.to_device(device, load::<T::In<Storage>>)?))
+        Ok(Arc::new(Parameters::to_device(self, device)?))
     }
 
     fn tree(&self) -> Result<&(dyn Any + Send + Sync), Error> {
@@ -279,7 +285,11 @@ impl Adapter<host::Storage> {
     {
         let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
-            backing: Arc::new(Weights::<T>::Storage(checkpoint.clone().into())),
+            backing: Arc::new(Parameters::<T>::read_by(
+                checkpoint.clone(),
+                LAYERS,
+                load::<T::In<Storage>>,
+            )),
             _memory: PhantomData,
         })
     }
@@ -321,7 +331,7 @@ impl Adapter<device::Dram> {
         T::In<Host>: Send + Sync + 'static,
     {
         Self {
-            backing: Arc::new(Weights::Dram(crate::models::Loaded::new(tree))),
+            backing: Arc::new(Parameters::placed(tree)),
             _memory: PhantomData,
         }
     }
@@ -343,58 +353,43 @@ impl Adapter<device::Dram> {
     }
 }
 
-/// The adapters of a call that `Packed::new` checked, bound to the call: the adapter of each slot,
-/// a slot the caller left empty holding the first adapter it holds, and each call row's slot.
-pub(crate) struct Binding<'a, A> {
-    held: [&'a A; SLOTS],
-    rows: Vec<Option<usize>>,
+/// The adapter tree of each slot of a call that runs `adapters`, a slot past them holding the
+/// first; none when it runs none.
+pub(super) fn held<A: 'static>(adapters: &[Adapter]) -> Result<Option<[&A; SLOTS]>, Error> {
+    let trees = (adapters.iter().map(Adapter::of::<A>)).collect::<Result<Vec<_>, _>>()?;
+    let first = trees.first().copied();
+    Ok(first.map(|first| std::array::from_fn(|slot| trees.get(slot).copied().unwrap_or(first))))
 }
 
-impl<'a, A> Binding<'a, A> {
-    /// The caller's list `adapters` bound to `rows`, the slot of each call row's adapter; none
-    /// when the list holds no adapter or no row runs with one.
-    pub(super) fn new(adapters: &[Option<&'a A>], rows: Vec<Option<usize>>) -> Option<Self> {
-        let first = adapters.iter().flatten().next().copied()?;
-        let held =
-            std::array::from_fn(|slot| adapters.get(slot).copied().flatten().unwrap_or(first));
-        rows.iter()
-            .any(Option::is_some)
-            .then_some(Self { held, rows })
-    }
-
-    /// The adapter of each slot.
-    pub(crate) fn held(&self) -> [&'a A; SLOTS] {
-        self.held
-    }
-
-    /// Each slot's selection of the call's rows as `[R, K]` BF16 values in I32 words: a row's `K`
-    /// values are one when it runs with the slot's adapter and zero otherwise, and the rows past
-    /// the call's are zero.
-    pub(crate) fn selections<R: AxisName, K: AxisName>(&self) -> [(Vec<i32>, usize); SLOTS] {
-        const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
-        std::array::from_fn(|slot| {
-            let values: Vec<bf16> = (0..R::SIZE)
-                .flat_map(|row| {
-                    let selected = self.rows.get(row).copied().flatten() == Some(slot);
-                    std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
-                })
-                .collect();
-            let words: Vec<i32> = (values.as_chunks::<2>().0.iter())
-                .map(|[low, high]| i32::from(low.to_bits()) | (i32::from(high.to_bits()) << 16))
-                .collect();
-            let capacity = words.len();
-            (words, capacity)
-        })
-    }
+/// Each slot's selection of a call's rows as `[R, K]` BF16 values in I32 words, where `rows` hold
+/// the slot of each row's adapter: a row's `K` values are one when it runs with the slot's adapter
+/// and zero otherwise, and the rows past the call's are zero.
+pub(super) fn selections<R: AxisName, K: AxisName>(
+    rows: &[Option<usize>],
+) -> [(Vec<i32>, usize); SLOTS] {
+    const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
+    std::array::from_fn(|slot| {
+        let values: Vec<bf16> = (0..R::SIZE)
+            .flat_map(|row| {
+                let selected = rows.get(row).copied().flatten() == Some(slot);
+                std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
+            })
+            .collect();
+        let words: Vec<i32> = (values.as_chunks::<2>().0.iter())
+            .map(|[low, high]| i32::from(low.to_bits()) | (i32::from(high.to_bits()) << 16))
+            .collect();
+        let capacity = words.len();
+        (words, capacity)
+    })
 }
 
-/// The selections `Binding::selections` staged, a slot's view of `K` rank columns each, which the
+/// The selections that [`selections`] packed, a slot's view of `K` rank columns each, which the
 /// next of `views` hold.
 pub(super) fn selected<R: AxisName, K: AxisName>(
     views: &mut impl Iterator<Item = HbmBuffer>,
 ) -> Result<[HbmTensor<bf16, m![1], m![R, K]>; SLOTS], Error> {
     let views = (0..SLOTS)
-        .map(|_| Ok(alias(&viewed(views), ..)?))
+        .map(|_| Ok(alias(&viewed(views)?, ..)?))
         .collect::<Result<Vec<_>, Error>>()?;
     Ok(views
         .try_into()

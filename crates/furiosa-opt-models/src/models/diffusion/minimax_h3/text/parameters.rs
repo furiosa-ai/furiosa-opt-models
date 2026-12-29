@@ -8,13 +8,13 @@ use crate::checkpoint::{Host, Load, Loader, Storage};
 
 pub(crate) type Delta = text::Body<P, crate::checkpoint::Delta>;
 
-pub(crate) struct Weights(pub(super) text::Body<P, Host>);
+pub(crate) struct Parameters(pub(super) text::Body<P, Host>);
 
 /// What the language model names the output projection of its attention.
 const NAMES: &[(&str, &str)] = &[("output", "o_proj")];
 
 /// Shares every host leaf.
-impl Clone for Weights {
+impl Clone for Parameters {
     fn clone(&self) -> Self {
         Self(share_host::<text::Body<P>>(&self.0))
     }
@@ -34,7 +34,7 @@ fn ignore_unused(loader: &mut Loader<'_>, checkpoint_layers: usize) {
     }
 }
 
-impl Weights {
+impl Parameters {
     pub(crate) fn replace(&self, delta: &Delta) -> Result<Self, Error> {
         replace_host::<text::Body<P>>(&self.0, delta).map(Self)
     }

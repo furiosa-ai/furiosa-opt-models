@@ -27,6 +27,9 @@ const ROOTS: [&str; 6] = [
 /// The memory of a device, as a submodule's stub names it.
 const PLACED: &str = "furiosa_opt_models.device.Dram";
 
+/// Page-locked host memory, as a submodule's stub names it.
+const STAGED: &str = "furiosa_opt_models.host.Dram";
+
 fn main() -> pyo3_stub_gen::Result<()> {
     let mut ruff = None;
     let mut arguments = env::args_os().skip(1);
@@ -67,6 +70,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
         let submodule = name.strip_prefix(&format!("{package}."));
         let receivers = match submodule {
             None => type_package(module),
+            Some("decoder" | "encoder") => vec![type_metadata(module)],
             Some("diffusion") => type_components(module),
             Some(_) => Vec::new(),
         };
@@ -111,8 +115,13 @@ fn main() -> pyo3_stub_gen::Result<()> {
             // A property `cache` hides the submodule from the annotations of its class.
             text = text.replace("[cache.", "[furiosa_opt_models.decoder.cache.");
         }
-        if submodule == Some("diffusion") {
-            text = declare_memory(text, "\n@typing.final\nclass Denoiser(", PLACED);
+        let generic = match submodule {
+            Some("decoder" | "encoder") => Some("Metadata"),
+            Some("diffusion") => Some("Denoiser"),
+            _ => None,
+        };
+        if let Some(first) = generic {
+            text = declare_memory(text, &format!("\n@typing.final\nclass {first}("), PLACED);
         }
         let path = directory.join(file);
         fs::create_dir_all(path.parent().expect("a stub lies in the package"))?;
@@ -289,13 +298,26 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
                 receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
             }
         }
+        // An encoder packs a call wherever its weights lie.
+        if !["Audio", "Vision"].contains(&name) {
+            receivers.push(Receivers::new(name, "metadata", &[&[DEVICE]]));
+        }
     }
     receivers
 }
 
-/// Types the components of a diffusion pipeline by the memory its weights lie in.
+/// Types the metadata of a submodule's calls by the memory it lies in.
+fn type_metadata(module: &mut Module) -> Receivers {
+    parametrize(class(module, "Metadata"));
+    Receivers::new("Metadata", "to_device", &[&[STAGED]])
+}
+
+/// Types the components and the metadata of a diffusion pipeline by the memory they lie in.
 fn type_components(module: &mut Module) -> Vec<Receivers> {
-    let mut receivers = Vec::new();
+    let mut receivers = vec![
+        type_metadata(module),
+        Receivers::new("Denoiser", "metadata", &[&[PLACED]]),
+    ];
     for name in ["Denoiser", "Embedder", "Head", "Layer", "Text", "Vae"] {
         parametrize(class(module, name));
         for method in ["forward", "__call__"] {

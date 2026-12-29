@@ -14,13 +14,14 @@ mod condition;
 mod denoiser;
 mod layout;
 pub(crate) mod model;
+mod parameters;
 mod request;
 mod text;
 pub(crate) mod video;
-mod weights;
 
-pub(crate) use model::Model;
-pub(crate) use weights::HostWeights;
+pub(crate) use model::{Model, Prompt};
+pub(crate) use parameters::HostParameters;
+pub(crate) use request::Request;
 
 /// Joined text, audio and video rows of one chip.
 type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
