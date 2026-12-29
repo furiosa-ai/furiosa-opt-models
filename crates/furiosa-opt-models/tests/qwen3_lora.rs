@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use furiosa_opt_models::decoder::{
-    self, Adapter, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
+    self, Adapter, Cache, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{CausalLM, Checkpoint, Decoder, Dtype, Error, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, Topology, bf16};
@@ -200,8 +200,13 @@ fn base(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<device::Dram> {
         .unwrap()
 }
 
-/// Prompts in `entries` as one batch of every row's hidden values, each on a block of its own.
-async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Batch {
+/// Prompts in `entries` as one call of every row's hidden values, each on a block of its own.
+async fn run(
+    model: &Decoder<device::Dram>,
+    device: &mut Device,
+    cache: &mut Cache,
+    entries: &[(usize, Option<&Adapter>)],
+) -> Tensor {
     let mut ids = Vec::new();
     let mut sequences = Vec::with_capacity(entries.len());
     for &(index, adapter) in entries {
@@ -210,6 +215,7 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
             len: PROMPTS[index].len().try_into().unwrap(),
             past: 0,
             cache: vec![cache::Table::Paged(vec![index as u32])],
+            position: Position::Sequential,
             mask: Mask::Causal,
             keep: Keep::All,
             adapter: adapter.cloned(),
@@ -217,8 +223,16 @@ async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Ba
     }
     let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();
     let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32).unwrap();
-    let ids = stored.to_device(device).await.unwrap();
-    Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
+    let input = Input::Ids(stored.to_device(device).await.unwrap());
+    let metadata = model
+        .metadata(&sequences, &[&*cache])
+        .unwrap()
+        .to_device(device)
+        .await
+        .unwrap();
+    model
+        .forward(device, &input, &metadata, &mut [cache])
+        .unwrap()
 }
 
 /// The BF16 values of a call's hidden rows, read once the call completed.
@@ -276,12 +290,13 @@ fn adapted_rows_match_merged_weights() {
         .collect();
     runtime().block_on(async {
         let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
-        let call = batch(
+        let rows = run(
+            &model,
             &mut device,
+            &mut cache,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
         )
         .await;
-        let rows = model.forward(&mut device, &mut [&mut cache], &call).await.unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
@@ -289,8 +304,7 @@ fn adapted_rows_match_merged_weights() {
                            index,
                            adapter: Option<&Adapter>| {
             let mut cache = Cache::new(device, &model.spec().cache[0], 4).unwrap();
-            let call = batch(device, &[(index, adapter)]).await;
-            let rows = model.forward(device, &mut [&mut cache], &call).await.unwrap();
+            let rows = run(model, device, &mut cache, &[(index, adapter)]).await;
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.

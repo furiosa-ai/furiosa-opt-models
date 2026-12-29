@@ -11,9 +11,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_models::decoder::{
-    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
-};
+use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, host};
 use furiosa_opt_std::prelude::Topology;
 use tracing::Instrument;
@@ -102,7 +100,7 @@ fn measure((repo, revision): (&str, &str)) {
         for (case, cached, tokens, count) in cases {
             let total = count * tokens;
             let input = Input::Ids(ids.slice(0..total).unwrap());
-            let sequences = (0..count)
+            let sequences: Vec<_> = (0..count)
                 .map(|row| Sequence {
                     len: tokens.try_into().unwrap(),
                     past: cached,
@@ -111,21 +109,25 @@ fn measure((repo, revision): (&str, &str)) {
                             .map(|block| (block + row * blocks) as u32)
                             .collect(),
                     )],
+                    position: Position::Sequential,
                     mask: Mask::Causal,
                     keep: Keep::Last,
                     adapter: None,
                 })
                 .collect();
-            let batch = Batch::new(input, Position::Sequential, sequences).unwrap();
+            let metadata = model
+                .metadata(&sequences, &[&cache])
+                .unwrap()
+                .to_device(&mut device)
+                .await
+                .unwrap();
             for sample in 0..WARMUPS + REPETITIONS {
                 let span = match sample.checked_sub(WARMUPS) {
                     Some(step) => tracing::info_span!("forward", case, step = step + 1),
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model
-                        .forward(&mut device, &mut [&mut cache], &batch)
-                        .await?;
+                    let _rows = model.forward(&mut device, &input, &metadata, &mut [&mut cache])?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(Error::from)

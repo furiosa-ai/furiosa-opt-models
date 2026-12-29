@@ -1,7 +1,5 @@
 //! A short native W8A8 continuation through the engine's checkpoint and request boundaries.
-use furiosa_opt_models::decoder::{
-    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
-};
+use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
 use furiosa_opt_std::prelude::Topology;
 use std::process::{Command, Stdio};
@@ -76,14 +74,19 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                         len: ids.len().try_into().unwrap(),
                         past: cached,
                         cache: vec![cache::Table::Paged(blocks.clone())],
+                        position: Position::Sequential,
                         mask: Mask::Causal,
                         keep: Keep::Last,
                         adapter: None,
                     };
-                    let batch = Batch::new(input, Position::Sequential, vec![sequence]).unwrap();
-                    let output = model
-                        .forward(&mut device, &mut [&mut cache], &batch)
+                    let metadata = model
+                        .metadata(&[sequence], &[&cache])
+                        .unwrap()
+                        .to_device(&mut device)
                         .await
+                        .unwrap();
+                    let output = model
+                        .forward(&mut device, &input, &metadata, &mut [&mut cache])
                         .unwrap();
                     let output = output.to_host(&mut device).await.unwrap();
                     let selected = i32::from_le_bytes(output.bytes().unwrap().try_into().unwrap());

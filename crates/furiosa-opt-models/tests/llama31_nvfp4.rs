@@ -1,7 +1,5 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
-use furiosa_opt_models::decoder::{
-    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
-};
+use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
 use furiosa_opt_std::prelude::{Device, Topology};
 use std::process::{Command, Stdio};
@@ -50,17 +48,32 @@ fn sequence(len: usize, cached: usize, blocks: &[u32], keep: Keep) -> Sequence {
         len: len.try_into().unwrap(),
         past: cached,
         cache: vec![cache::Table::Paged(blocks.to_vec())],
+        position: Position::Sequential,
         mask: Mask::Causal,
         keep,
         adapter: None,
     }
 }
 
-async fn batch(device: &mut Device, ids: &[i32], sequences: Vec<Sequence>) -> Batch {
+async fn step(
+    model: &CausalLM,
+    device: &mut Device,
+    cache: &mut Cache,
+    ids: &[i32],
+    sequences: Vec<Sequence>,
+) -> Tensor {
     let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
     let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32).unwrap();
-    let ids = stored.to_device(device).await.unwrap();
-    Batch::new(Input::Ids(ids), Position::Sequential, sequences).unwrap()
+    let input = Input::Ids(stored.to_device(device).await.unwrap());
+    let metadata = model
+        .metadata(&sequences, &[&*cache])
+        .unwrap()
+        .to_device(device)
+        .await
+        .unwrap();
+    model
+        .forward(device, &input, &metadata, &mut [cache])
+        .unwrap()
 }
 async fn tokens(device: &mut Device, buffer: Tensor) -> Vec<i32> {
     let bytes = buffer
@@ -93,31 +106,27 @@ fn continues_the_prompt_with_w4a16_tokens() {
             let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
-                let call = batch(
+                let output = step(
+                    &model,
                     &mut device,
+                    &mut cache,
                     ids,
                     vec![sequence(ids.len(), cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output = model
-                    .forward(&mut device, &mut [&mut cache], &call)
-                    .await
-                    .unwrap();
                 selected = tokens(&mut device, output).await[0];
                 cached += ids.len();
             }
             let mut got = vec![selected];
             for _ in 1..CONTINUATION.len() {
-                let call = batch(
+                let output = step(
+                    &model,
                     &mut device,
+                    &mut cache,
                     &[selected],
                     vec![sequence(1, cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output = model
-                    .forward(&mut device, &mut [&mut cache], &call)
-                    .await
-                    .unwrap();
                 selected = tokens(&mut device, output).await[0];
                 got.push(selected);
                 cached += 1;
@@ -146,29 +155,30 @@ fn batch_invariant_tokens_keep_their_bits() {
         let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
         let blocks: Vec<u32> = (0..count as u32).collect();
         let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
-        let first = batch(
+        let output = step(
+            &model,
             &mut device,
+            &mut cache,
             &PROMPT,
             vec![sequence(PROMPT.len(), 0, &blocks, Keep::Last)],
         )
         .await;
-        let output = model
-            .forward(&mut device, &mut [&mut cache], &first)
-            .await
-            .unwrap();
         let mut selected = tokens(&mut device, output).await[0];
         let mut alone = vec![selected];
-        for step in 1..CONTINUATION.len() {
-            let next = batch(
+        for step_index in 1..CONTINUATION.len() {
+            let output = step(
+                &model,
                 &mut device,
+                &mut cache,
                 &[selected],
-                vec![sequence(1, PROMPT.len() + step - 1, &blocks, Keep::Last)],
+                vec![sequence(
+                    1,
+                    PROMPT.len() + step_index - 1,
+                    &blocks,
+                    Keep::Last,
+                )],
             )
             .await;
-            let output = model
-                .forward(&mut device, &mut [&mut cache], &next)
-                .await
-                .unwrap();
             selected = tokens(&mut device, output).await[0];
             alone.push(selected);
         }
@@ -183,11 +193,7 @@ fn batch_invariant_tokens_keep_their_bits() {
         }
         ids.extend_from_slice(&PROMPT[..19]);
         sequences.push(sequence(19, 0, &followed, Keep::None));
-        let call = batch(&mut device, &ids, sequences).await;
-        let output = model
-            .forward(&mut device, &mut [&mut cache], &call)
-            .await
-            .unwrap();
+        let output = step(&model, &mut device, &mut cache, &ids, sequences).await;
         let mut peers = tokens(&mut device, output).await;
         assert_eq!(peers.len(), others);
 
@@ -198,30 +204,27 @@ fn batch_invariant_tokens_keep_their_bits() {
         }
         ids.extend_from_slice(&PROMPT[19..]);
         sequences.push(sequence(PROMPT.len() - 19, 19, &followed, Keep::Last));
-        let call = batch(&mut device, &ids, sequences).await;
-        let output = model
-            .forward(&mut device, &mut [&mut cache], &call)
-            .await
-            .unwrap();
+        let output = step(&model, &mut device, &mut cache, &ids, sequences).await;
         let step_tokens = tokens(&mut device, output).await;
         assert_eq!(step_tokens.len(), others + 1);
         peers = step_tokens[..others].to_vec();
         let mut selected = step_tokens[others];
         let mut shared = vec![selected];
 
-        for step in 1..CONTINUATION.len() {
+        for step_index in 1..CONTINUATION.len() {
             let (mut ids, mut sequences) = (Vec::new(), Vec::with_capacity(others + 1));
             for (index, &token) in peers.iter().enumerate() {
                 ids.push(token);
-                sequences.push(sequence(1, 3 + step, &[index as u32], Keep::Last));
+                sequences.push(sequence(1, 3 + step_index, &[index as u32], Keep::Last));
             }
             ids.push(selected);
-            sequences.push(sequence(1, PROMPT.len() + step - 1, &followed, Keep::Last));
-            let call = batch(&mut device, &ids, sequences).await;
-            let output = model
-                .forward(&mut device, &mut [&mut cache], &call)
-                .await
-                .unwrap();
+            sequences.push(sequence(
+                1,
+                PROMPT.len() + step_index - 1,
+                &followed,
+                Keep::Last,
+            ));
+            let output = step(&model, &mut device, &mut cache, &ids, sequences).await;
             let step_tokens = tokens(&mut device, output).await;
             assert_eq!(step_tokens.len(), others + 1);
             peers = step_tokens[..others].to_vec();

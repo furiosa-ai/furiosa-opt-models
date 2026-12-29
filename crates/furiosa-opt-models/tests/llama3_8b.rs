@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use furiosa_opt_models::decoder::{
-    self, Batch, Cache, Input, Keep, Mask, Position, Sequence, cache,
-};
+use furiosa_opt_models::decoder::{self, Cache, Input, Keep, Mask, Position, Sequence, cache};
 use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Tensor, host};
 use furiosa_opt_std::prelude::{Device, Topology};
 
@@ -71,7 +69,7 @@ fn checkpoint(hub: (&str, &str)) -> Checkpoint {
 }
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
-async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
+async fn call_inputs(device: &mut Device, token: i32, position: usize) -> (Input, Sequence) {
     let stored =
         Tensor::<host::Storage>::from_bytes(token.to_le_bytes().to_vec(), vec![1], Dtype::I32)
             .unwrap();
@@ -80,11 +78,12 @@ async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
         len: NonZeroUsize::MIN,
         past: position,
         cache: vec![cache::Table::Paged(BLOCKS.to_vec())],
+        position: Position::Sequential,
         mask: Mask::Causal,
         keep: Keep::Last,
         adapter: None,
     };
-    Batch::new(Input::Ids(ids), Position::Sequential, vec![sequence]).unwrap()
+    (Input::Ids(ids), sequence)
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
@@ -111,11 +110,16 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
-            let call = batch(&mut device, input, position).await;
+            let (input, sequence) = call_inputs(&mut device, input, position).await;
+            let metadata = model
+                .metadata(&[sequence], &[&cache])
+                .unwrap()
+                .to_device(&mut device)
+                .await
+                .unwrap();
             let start = Instant::now();
             let tokens = model
-                .forward(&mut device, &mut [&mut cache], &call)
-                .await
+                .forward(&mut device, &input, &metadata, &mut [&mut cache])
                 .unwrap();
             selected = token(&mut device, tokens).await;
             steps.push(start.elapsed());

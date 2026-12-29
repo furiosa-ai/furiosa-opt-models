@@ -139,7 +139,7 @@ impl<
     Codes: M,
     Scales: M,
     const Q: Quantization,
-    Extra: Clone,
+    Extra: Copy,
 > Clone for Scaled<HbmTensor<D, Chip, Codes>, HbmTensor<S, Chip, Scales>, Q, Extra>
 {
     fn clone(&self) -> Self {
@@ -148,7 +148,7 @@ impl<
         Self {
             codes,
             scales,
-            extra: self.extra.clone(),
+            extra: self.extra,
         }
     }
 }
