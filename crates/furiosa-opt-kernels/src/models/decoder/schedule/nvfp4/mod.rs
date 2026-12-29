@@ -16,6 +16,7 @@ use crate::ops::normalization::{
 use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
@@ -83,7 +84,14 @@ impl<M: Mode> ForCausalLM<M> {
             HbmTensor::<bf16, Chip, m![Reach, KvHeads, Head]>::new(),
             HbmTensor::<bf16, Chip, m![Reach, KvHeads, Head]>::new(),
         );
-        let first = layers.layer(0);
+        let slice = |index| {
+            let Ok(layer) = <Layer as Transfer>::map::<(Depth<DEPTH>, Dram), Dram, _>(
+                layers,
+                &mut SliceLayer(index),
+            );
+            layer
+        };
+        let first = slice(0);
         let PreNorm {
             input_layernorm: first_norm,
             self_attn: attention,
@@ -128,8 +136,8 @@ impl<M: Mode> ForCausalLM<M> {
             );
         }
         for index in 0..DEPTH {
-            let layer = layers.layer(index);
-            let next = layers.layer((index + 1) % DEPTH);
+            let layer = slice(index);
+            let next = slice((index + 1) % DEPTH);
             let PreNorm {
                 self_attn: attention,
                 post_attention_layernorm: ff_norm,

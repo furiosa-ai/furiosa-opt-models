@@ -91,6 +91,4 @@ impl Decode for Size<"Mistral-7B"> {
 /// Llama projects each row's query, key and value heads and rotates them unnormalized.
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = ();
-
-    fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
 }

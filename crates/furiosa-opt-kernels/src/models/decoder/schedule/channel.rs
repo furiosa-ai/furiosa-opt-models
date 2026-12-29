@@ -6,7 +6,7 @@ use crate::Module;
 use crate::models::decoder;
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::llama::fp8;
-use crate::models::decoder::qwen3::{self, QueryHeads};
+use crate::models::decoder::qwen3::QueryHeads;
 use crate::models::decoder::{Geometry, Head, KvHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
@@ -26,6 +26,7 @@ use crate::ops::swiglu::spans::fp8::channel as mlp;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::live::{Fill, Spill};
+use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
@@ -63,8 +64,7 @@ type AttentionReady = (FullPanel, RawRow);
 type Output<'p> = super::Output<'p, S, Projecting>;
 
 struct Front {
-    gain:
-        <Stage as Module<&'static <S as Geometry>::Norm<Width, crate::tensor::memory::Dram>>>::Output,
+    gain: <Stage as Module<&'static <S as Geometry>::Norm<Width, Dram>>>::Output,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
     query: qkv::Prepared<Width, QueryHeads<S>, Head>,
@@ -270,9 +270,11 @@ impl<'m, 'i, 'a, 's, 'b>
             (panel, output)
         };
         let slice = |index| {
-            qwen3::layer::<S, TokenScaled, bf16, Width, { <S as Geometry>::EPSILON }, LAYERS>(
-                layers, index,
-            )
+            let Ok(layer) = <Layer as Transfer>::map::<(Depth<LAYERS>, Dram), Dram, _>(
+                layers,
+                &mut SliceLayer(index),
+            );
+            layer
         };
         let PreNorm {
             self_attn: attention,

@@ -2,24 +2,18 @@
 //! Its layers use resident QKV, tiled MLP and input-partitioned O kernels.
 
 use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form, qwen3};
-use crate::modules::attention::{self, Attention, KeyValue, Positioned, Projection};
+use crate::modules::attention::{self, Projection};
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
-use crate::ops::linear::nvfp4::tiled::{
-    self,
-    mlp::{Down, Mlp},
-    output::Output,
-    panels::Panels,
-    qkv::QkvProjection,
-};
+use crate::ops::linear::nvfp4::tiled::{mlp::Mlp, output::Output, qkv::QkvProjection};
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::Weight;
 use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
-use crate::tensor::quantization::{BlockScaled, nvfp4::W4A16};
+use crate::tensor::quantization::nvfp4::W4A16;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -98,12 +92,6 @@ pub type Norm<X = Dram> = RmsNorm<
     Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
-impl Layer<(Depth<DEPTH>, Dram)> {
-    pub fn layer(&self, index: usize) -> Layer {
-        slice_layer(self, index)
-    }
-}
-
 /// A published NVFP4 Llama 3.1 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 type Original = super::Size<"8B">;
@@ -146,71 +134,3 @@ impl Decode for Size<"8B"> {
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct Calibration;
-
-fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>(
-    from: &tiled::Weights<I, O, W, B, (Depth<DEPTH>, Dram)>,
-    index: usize,
-) -> tiled::Weights<I, O, W, B, Dram> {
-    BlockScaled::new(
-        Depth::<DEPTH>::layer(&from.weight, index),
-        Depth::<DEPTH>::layer(&from.weight_scale, index),
-        tiled::Scales {
-            output: Depth::<DEPTH>::layer(&from.contract.output, index),
-        },
-    )
-}
-
-fn slice_layer(stack: &Layer<(Depth<DEPTH>, Dram)>, index: usize) -> Layer {
-    let slice_norm = |norm: &Norm<(Depth<DEPTH>, Dram)>| {
-        RmsNorm::new(Weight::new(Depth::<DEPTH>::layer(
-            &norm.weight.tensor,
-            index,
-        )))
-    };
-    let attn = &stack.self_attn;
-    let qkv = &attn.qkv.projection;
-    let projection = Projection {
-        query: QkvProjection {
-            weights: slice_weights(&qkv.query.weights, index),
-        },
-        key: QkvProjection {
-            weights: slice_weights(&qkv.key.weights, index),
-        },
-        value: QkvProjection {
-            weights: slice_weights(&qkv.value.weights, index),
-        },
-    };
-    let self_attn = Attention {
-        qkv: Positioned {
-            projection,
-            positions: Rotary::new(),
-        },
-        cache: KeyValue {
-            write: Scatter,
-            read: Gather,
-        },
-        attend: full::Attention::default(),
-        output: Output {
-            weights: slice_weights(&attn.output.weights, index),
-        },
-    };
-    let mlp = Mlp {
-        gate_proj: Panels {
-            weights: slice_weights(&stack.mlp.gate_proj.weights, index),
-        },
-        up_proj: Panels {
-            weights: slice_weights(&stack.mlp.up_proj.weights, index),
-        },
-        down_proj: Down {
-            weights: slice_weights(&stack.mlp.down_proj.weights, index),
-        },
-    };
-    PreNorm {
-        input_layernorm: slice_norm(&stack.input_layernorm),
-        self_attn,
-        attention_add: Add,
-        post_attention_layernorm: slice_norm(&stack.post_attention_layernorm),
-        mlp,
-        mlp_add: Add,
-    }
-}

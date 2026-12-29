@@ -51,6 +51,4 @@ impl Decode for Size<"8B"> {
 
 impl qwen3::Front for Size<"8B"> {
     type HeadNorm<Norm> = ();
-
-    fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
 }

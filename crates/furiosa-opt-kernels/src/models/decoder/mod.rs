@@ -34,7 +34,7 @@ use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
 use crate::tensor::live::{self, Single};
 use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
@@ -503,51 +503,14 @@ pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Dram> = <F as Form>:
     <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
 >;
 
-pub(crate) trait SliceForm: HeadMajorForm {
-    fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-        from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::Query<Hidden, Heads, Head, Dram>;
-
-    fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-        from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::Key<Hidden, Heads, Head, Dram>;
-
-    fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-        from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::Value<Hidden, Heads, Head, Dram>;
-
-    fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
-        from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::Output<Queries, Hidden, Dram>;
-
-    fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-        from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::GateUp<Hidden, Intermediate, Dram>;
-
-    fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-        from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
-        index: usize,
-    ) -> Self::Down<Hidden, Intermediate, Dram>;
-}
-
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{
-        Depth, Form, HeadMajorForm, Memory, PhantomData, Projection, SliceForm, fp8, linear,
-    };
+    use super::{Form, HeadMajorForm, Memory, PhantomData, Projection, fp8, linear};
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
-    use crate::tensor::Weight;
-    use crate::tensor::memory::Dram;
     use crate::tensor::parallel::Chip;
     use crate::tensor::quantization::{
-        BlockScaled as BlockWeight,
         fp8::{Block, Cancelled, Scales},
         nvfp4::{self, Early, Late, Summed, W4A4, W4A16},
     };
@@ -630,50 +593,6 @@ pub mod form {
         >;
     }
 
-    impl SliceForm for Affine {
-        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Dram> {
-            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
-        }
-
-        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Dram> {
-            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
-        }
-
-        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Dram> {
-            Self::key::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
-            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Dram> {
-            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
-            linear::Linear::new(Weight::new(Depth::<N>::layer(&from.affine.weight, index)))
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Dram> {
-            linear::Linear::new(Weight::new(Depth::<N>::layer(&from.affine.weight, index)))
-        }
-    }
-
     impl Form for ChannelScaled {
         type Stored = f8e4m3;
 
@@ -704,66 +623,6 @@ pub mod form {
         >;
     }
 
-    impl SliceForm for ChannelScaled {
-        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Dram> {
-            Weight::new(BlockWeight::new(
-                Depth::<N>::layer(&from.tensor.weight, index),
-                Depth::<N>::layer(&from.tensor.weight_scale, index),
-                (),
-            ))
-        }
-
-        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Dram> {
-            Self::query::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Dram> {
-            Self::key::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
-            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Dram> {
-            Weight::new(BlockWeight::new(
-                Depth::<N>::layer(&from.tensor.weight, index),
-                Depth::<N>::layer(&from.tensor.weight_scale, index),
-                (),
-            ))
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
-            linear::Linear::new(Weight::new(BlockWeight::new(
-                Depth::<N>::layer(&from.affine.weight.weight, index),
-                Depth::<N>::layer(&from.affine.weight.weight_scale, index),
-                (),
-            )))
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Dram> {
-            linear::Linear::new(Weight::new(BlockWeight::new(
-                Depth::<N>::layer(&from.affine.weight.weight, index),
-                Depth::<N>::layer(&from.affine.weight.weight_scale, index),
-                (),
-            )))
-        }
-    }
-
     impl Form for TokenScaled {
         type Stored = f8e4m3;
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
@@ -792,71 +651,6 @@ pub mod form {
             swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl SliceForm for TokenScaled {
-        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Dram> {
-            linear::Affine::new(
-                tensor::quantization::fp8::ChannelScaled::new(
-                    Depth::<N>::layer(&from.weight.0, index),
-                    Depth::<N>::layer(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Dram> {
-            Self::query::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Dram> {
-            Self::query::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
-            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Dram> {
-            linear::Affine::new(
-                tensor::quantization::fp8::ChannelScaled::new(
-                    Depth::<N>::layer(&from.weight.0, index),
-                    Depth::<N>::layer(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
-            tensor::quantization::fp8::ChannelScaled::new(
-                Depth::<N>::layer(&from.0, index),
-                Depth::<N>::layer(&from.1, index),
-            )
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Dram> {
-            tensor::quantization::fp8::ChannelScaled::new(
-                (
-                    Depth::<N>::layer(&from.0.0, index),
-                    Depth::<N>::layer(&from.0.1, index),
-                ),
-                Depth::<N>::layer(&from.1, index),
-            )
-        }
     }
 
     impl Form for TensorScaled {
@@ -905,74 +699,6 @@ pub mod form {
             swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl SliceForm for BlockScaled {
-        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Dram> {
-            linear::Affine::new(
-                tensor::quantization::fp8::ChannelScaled::new(
-                    Depth::<N>::layer(&from.weight.0, index),
-                    Cancelled,
-                ),
-                (),
-            )
-        }
-
-        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Dram> {
-            Self::query::<Hidden, Heads, Head, N>(from, index)
-        }
-
-        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
-            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Dram> {
-            linear::Affine::new(
-                tensor::quantization::fp8::ChannelScaled::new(
-                    Depth::<N>::layer(&from.weight.0, index),
-                    Depth::<N>::layer(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
-            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Output<Queries, Hidden, Dram> {
-            linear::Affine::new(
-                tensor::quantization::fp8::ChannelScaled::new(
-                    Depth::<N>::layer(&from.weight.0, index),
-                    Depth::<N>::layer(&from.weight.1, index),
-                ),
-                (),
-            )
-        }
-
-        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
-            swiglu::spans::fp8::GateUpWeights(
-                Depth::<N>::layer(&from.0, index),
-                Depth::<N>::layer(&from.1, index),
-            )
-        }
-
-        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
-            index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Dram> {
-            swiglu::spans::fp8::DownWeights(
-                Depth::<N>::layer(&from.0, index),
-                Depth::<N>::layer(&from.1, index),
-            )
-        }
     }
 
     impl Form for Nvfp4 {

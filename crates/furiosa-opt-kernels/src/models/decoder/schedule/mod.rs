@@ -31,7 +31,7 @@ use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
 use crate::models::decoder::{
     self, Decode, ForCausalLM, ForSequenceClassification, Form, Geometry, Head, HeadMajorForm,
-    KvHeads, SliceForm,
+    KvHeads,
 };
 use crate::modules::attention::{self, Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
@@ -53,7 +53,7 @@ use crate::ops::swiglu::{self, Mlp};
 use crate::tensor::Weight;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{self, Fill, Live, Spill};
-use crate::tensor::memory::{Depth, Dram};
+use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -802,10 +802,14 @@ where
         + qwen3::Front
         + 'static,
     H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
-    P: SliceForm,
+    P: HeadMajorForm,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,
-    SizedLayer<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
+    SizedLayer<P, Z>: Cut<Z, T, Landed = OL, First = DF>
+        + Transfer<
+            In<Dram> = SizedLayer<P, Z>,
+            In<(Depth<DEPTH>, Dram)> = qwen3::Layer<Z, P, bf16, (Depth<DEPTH>, Dram)>,
+        >,
     OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
     DownProjection<P, Z>:
         Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
@@ -880,7 +884,13 @@ where
             stage.forward(device, (rows, &mut pool));
             panel
         };
-        let slice = |index| qwen3::layer::<Z, P, bf16, H, E, DEPTH>(layers, index);
+        let slice = |index| {
+            let Ok(layer) = <SizedLayer<P, Z> as Transfer>::map::<(Depth<DEPTH>, Dram), Dram, _>(
+                layers,
+                &mut SliceLayer(index),
+            );
+            layer
+        };
         let mut places = Places::new();
         let first = slice(0);
         let mut adapters = slots[0].1;

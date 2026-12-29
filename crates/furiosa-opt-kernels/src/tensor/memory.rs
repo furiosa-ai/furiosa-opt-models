@@ -8,6 +8,7 @@
 //! - [`Transfer`] visits the leaves of a tree in order: a [`Map`] makes the tree in another memory,
 //!   and a [`Patch`] updates it in place.
 
+use std::convert::Infallible;
 use std::marker::PhantomData;
 
 pub use furiosa_opt_kernels_macros::Transfer;
@@ -263,6 +264,28 @@ impl<T: Transfer> Transfer for Option<T> {
             (None, None) => Ok(()),
             (target, update) => Err(visitor.mismatch(target.iter().count(), update.iter().count())),
         }
+    }
+}
+
+/// Takes one layer, by its index, of every leaf of a stack, sharing the stack's storage.
+pub(crate) struct SliceLayer(pub(crate) usize);
+
+impl Visitor for SliceLayer {
+    type Error = Infallible;
+
+    fn enter(&mut self, _: &'static str) {}
+
+    fn enter_element(&mut self, _: usize) {}
+
+    fn leave(&mut self) {}
+}
+
+impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
+    fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
+        &mut self,
+        from: &'a HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
+    ) -> Result<HbmTensor<D, Chip, Element>, Infallible> {
+        Ok(Depth::<N>::layer(from, self.0))
     }
 }
 

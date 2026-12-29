@@ -16,8 +16,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::models::decoder::{
-    self, Chunks, Decode, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, SliceForm,
-    Windows,
+    self, Chunks, Decode, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
@@ -35,7 +34,7 @@ use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
 use crate::tensor::live::{self, Limit};
-use crate::tensor::memory::{Depth, Dram, Memory};
+use crate::tensor::memory::{Depth, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -68,19 +67,10 @@ type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 pub trait Front {
     /// The norm of each query or key head of a layer: `Norm`, or none, `()`.
     type HeadNorm<Norm>;
-
-    fn slice_head_norm<T, U>(
-        norm: &Self::HeadNorm<T>,
-        f: impl FnOnce(&T) -> U,
-    ) -> Self::HeadNorm<U>;
 }
 
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
-
-    fn slice_head_norm<T, U>(norm: &T, f: impl FnOnce(&T) -> U) -> U {
-        f(norm)
-    }
 }
 
 type Intermediate<S> = <S as Geometry>::Intermediate;
@@ -347,73 +337,6 @@ where
 /// memory `X`: the embedding, the layers and the final norm.
 pub type CatalogBody<ModelSize, Projection, Element, X> =
     <<ModelSize as Geometry>::Layers<()> as Stack<ModelSize, Projection, Element, X>>::Body;
-
-pub(crate) fn layer<S, P, C, H, const E: usize, const N: usize>(
-    stack: &Layer<S, P, C, (Depth<N>, Dram)>,
-    index: usize,
-) -> Layer<S, P, C, Dram>
-where
-    S: Geometry<
-            Hidden = H,
-            Norm<H, (Depth<N>, Dram)> = RmsNorm<
-                H,
-                E,
-                Chip,
-                Weight<m![H], Chip, <(Depth<N>, Dram) as Memory>::Tensor<bf16, Chip, m![H]>>,
-            >,
-            Norm<H, Dram> = RmsNorm<H, E, Chip>,
-        > + Front
-        + 'static,
-    H: AxisName,
-    P: SliceForm,
-    C: Scalar,
-    swiglu::Down<Intermediate<S>>: AxisName,
-{
-    let slice_norm = |norm: &S::Norm<H, (Depth<N>, Dram)>| {
-        RmsNorm::new(Weight::new(Depth::<N>::layer(&norm.weight.tensor, index)))
-    };
-    let slice_head = |norm: &HeadNorm<S, (Depth<N>, Dram)>| full::HeadNorm {
-        weight: Weight::new(Depth::<N>::layer(&norm.weight.tensor, index)),
-        epsilon: norm.epsilon,
-        head: PhantomData,
-    };
-    let attn = &stack.self_attn;
-    let qkv = &attn.qkv.projection;
-    let projection = attention::Projection {
-        query: P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, N>(&qkv.projection.query, index),
-        key: P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, N>(&qkv.projection.key, index),
-        value: P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, N>(&qkv.projection.value, index),
-    };
-    let qkv = NormalizedQkv {
-        projection,
-        query_norm: S::slice_head_norm(&qkv.query_norm, slice_head),
-        key_norm: S::slice_head_norm(&qkv.key_norm, slice_head),
-    };
-    let self_attn = attention::Attention {
-        qkv: attention::Positioned {
-            projection: qkv,
-            positions: Rotary::new(),
-        },
-        cache: attention::KeyValue {
-            write: Scatter,
-            read: Gather,
-        },
-        attend: full::Attention::default(),
-        output: P::output::<S::Queries, Hidden<S>, N>(&attn.output, index),
-    };
-    let mlp = swiglu::Mlp::new(
-        P::gate_up::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.gate_up, index),
-        P::down::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.down, index),
-    );
-    PreNorm {
-        input_layernorm: slice_norm(&stack.input_layernorm),
-        self_attn,
-        attention_add: Add,
-        post_attention_layernorm: slice_norm(&stack.post_attention_layernorm),
-        mlp,
-        mlp_add: Add,
-    }
-}
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
