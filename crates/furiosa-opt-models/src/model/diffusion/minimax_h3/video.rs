@@ -22,6 +22,7 @@ use furiosa_opt_kernels::ops::attention::{flash::Span, single};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use half::f16;
+use std::array;
 use std::sync::Arc;
 
 /// Checked framework video input owning one fixed-profile latent payload.
@@ -250,16 +251,21 @@ impl Workspace {
     }
 }
 
-const INVERSE: [u32; 8] = [
-    0x3f80_0000,
-    0x3f0f_f59a,
-    0x3ea1_e89b,
-    0x3e36_1887,
-    0x3dcc_cccd,
-    0x3d66_55c2,
-    0x3d01_86e3,
-    0x3c91_ad39,
-];
+/// The rotary base every checked video decoder declares.
+const ROPE_THETA: f64 = 100.0;
+
+/// Rotated pairs of each position axis.
+const FREQUENCIES: usize = 8;
+
+/// Latent frames, rows and columns of one tile.
+const TIME: usize = video::TOKENS / (HEIGHT * WIDTH);
+const HEIGHT: usize = 16;
+const WIDTH: usize = 16;
+
+/// Inverse frequencies `1 / ROPE_THETA^(j / 8)`, the power rounding to FP32 before the reciprocal.
+fn inverse_frequencies() -> [f32; FREQUENCIES] {
+    array::from_fn(|j| 1.0 / ROPE_THETA.powf(j as f64 / FREQUENCIES as f64) as f32)
+}
 
 fn load_context(device: &mut Device) -> Result<video::Context, Error> {
     const {
@@ -275,8 +281,8 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
             })
             .collect()
     };
-    let (t, h, w) = (axis(7), axis(16), axis(16));
-    let inverse = INVERSE.map(f32::from_bits);
+    let (time, height, width) = (axis(TIME), axis(HEIGHT), axis(WIDTH));
+    let inverse = inverse_frequencies();
     let head = video::HeadWidth::SIZE;
     let half = head / 2;
     let mut low = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
@@ -288,7 +294,11 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
             continue;
         }
         let ids = if row < video::TOKENS {
-            [t[row / 256], h[row / 16 % 16], w[row % 16]]
+            [
+                time[row / (HEIGHT * WIDTH)],
+                height[row / WIDTH % HEIGHT],
+                width[row % WIDTH],
+            ]
         } else {
             [f16::from_f32(0.0); 3]
         };
@@ -296,7 +306,7 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
             let scaled = f16::from_f32(id.to_f32() * core::f32::consts::TAU).to_f32();
             for (j, inverse) in inverse.iter().enumerate() {
                 let angle = scaled * inverse;
-                let pair = axis * 8 + j;
+                let pair = axis * FREQUENCIES + j;
                 let (cos, sin) = (angle.cos(), angle.sin());
                 low[row * head + pair] = bf16::from_f32(cos);
                 low[row * head + half + pair] = bf16::from_f32(sin);
@@ -350,5 +360,21 @@ mod tests {
                 "video decoding requires float32 [1,24,37,48,84] latents"
             );
         }
+    }
+
+    /// Rounding the power and then its reciprocal gives these FP32 bits.
+    #[test]
+    fn derives_the_reference_frequencies() {
+        let bits = [
+            0x3f80_0000,
+            0x3f0f_f59a,
+            0x3ea1_e89b,
+            0x3e36_1887,
+            0x3dcc_cccd,
+            0x3d66_55c2,
+            0x3d01_86e3,
+            0x3c91_ad39,
+        ];
+        assert_eq!(inverse_frequencies().map(f32::to_bits), bits);
     }
 }
