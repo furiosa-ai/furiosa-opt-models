@@ -25,12 +25,28 @@ use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
-impl<Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
+load_tree! {
+    RmsNorm<Width, EPSILON, Chips, Parameter> [
+        Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M,
+    ],
+    AdaptiveRms<Width, EPSILON, Chips, T> [
+        T: Load, Width: AxisName, const EPSILON: usize, Chips: M,
+    ],
+    FinalNorm<Width, EPSILON, Chips, T> [T: Load, Width: AxisName, const EPSILON: usize, Chips: M],
+    PerRow<Norm> [Norm: Load],
+    Factorized<Table> [Table: Load],
+    Rotary<Head, Rotated, D, Chips> [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M],
+    Component<T> [T: Load],
+    Coefficients<Rotated, Chips, T> [T: Load, Rotated: AxisName, Chips: M],
+    Attention<Heads, Scale, STRATEGY, FLASH> [
+        Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash,
+    ],
+    UnitDivision<Head, EPSILON> [Head: AxisName, const EPSILON: usize],
+    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> [
+        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
+        const SCALE: usize,
+    ],
+    Split<Width, KvHeads, Groups, Head> [Width, KvHeads, Groups, Head],
 }
 
 // UnitRmsNorm
@@ -73,28 +89,6 @@ where
             })?;
             Ok(Self::new(weight, bias, epsilon))
         })
-    }
-}
-
-impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Norm: Load> Load for PerRow<Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -152,42 +146,6 @@ where
             })
             .map(Self::new)
         })
-    }
-}
-
-impl<Table: Load> Load for Factorized<Table> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
-    for Rotary<Head, Rotated, D, Chips>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-// SplitHalf (Transfer only; decoder.rs owns config-derived TableIn Load)
-
-impl<T: Load> Load for Component<T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<T: Load, Rotated: AxisName, Chips: M> Load for Coefficients<Rotated, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -396,32 +354,6 @@ where
             })
             .map(|linear| Self(Projection::new(linear)))
         })
-    }
-}
-
-impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

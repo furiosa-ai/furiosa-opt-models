@@ -15,6 +15,18 @@ use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
 
+load_tree! {
+    DropExtra,
+    RowParallel<L, P> [L: Load, P: Parallelism],
+    Gathered<L, P, Strategy> [L: Load, P: Parallelism, Strategy],
+    Exchanged<L, P> [L: Load, P: Parallelism],
+    Branch<First, Norm, Activation, Second> [
+        First: Load, Norm: Load, Activation: Load, Second: Load,
+    ],
+    Stage<Layers, Resample> [Layers: Load, Resample: Load],
+    Stack<First, Layer, REPEATS> [First: Load, Layer: Load, const REPEATS: usize],
+}
+
 impl<
     Modulation: Load,
     Attention: Load,
@@ -35,50 +47,6 @@ impl<
             ],
             Self::build,
         )
-    }
-}
-
-impl Load for DropExtra {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism> Load for RowParallel<L, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism, Strategy> Load for Gathered<L, P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism> Load for Exchanged<L, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<First: Load, Norm: Load, Activation: Load, Second: Load> Load
-    for Branch<First, Norm, Activation, Second>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Layers: Load, Resample: Load> Load for Stage<Layers, Resample> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<First: Load, Layer: Load, const REPEATS: usize> Load for Stack<First, Layer, REPEATS> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

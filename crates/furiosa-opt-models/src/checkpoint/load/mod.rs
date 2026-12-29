@@ -1,7 +1,7 @@
 //! [`Load`] implementations for kernel trees.
 //!
-//! - A tree whose children load themselves is [`Loader::tree`] of its derived `build`, or
-//!   [`Loader::rename`] when the checkpoint names some of them otherwise.
+//! - A tree whose children load themselves is listed in a `load_tree!`, or is [`Loader::rename`] of
+//!   its derived `build` when the checkpoint names some of them otherwise.
 //! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer.
 //!   [`Target`] says how the leaf, or a tree that wraps it, takes what the parser reads.
 
@@ -19,11 +19,27 @@ use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
 use decode::lay_out;
 
+/// Implements [`Load`] for trees that are [`Loader::tree`] of their derived `build`, each followed
+/// by the generics its `impl` declares.
+macro_rules! load_tree {
+    ($($tree:ty $([$($generics:tt)*])?),* $(,)?) => {$(
+        impl<$($($generics)*)?> $crate::checkpoint::Load for $tree {
+            fn load(loader: &mut $crate::checkpoint::Loader<'_>) -> Result<Self, $crate::Error> {
+                loader.tree(Self::build)
+            }
+        }
+    )*};
+}
+
 pub(crate) mod decode;
 mod models;
 mod modules;
 mod ops;
 pub(crate) mod quantization;
+
+load_tree! {
+    F32<BITS> [const BITS: usize],
+}
 
 /// Reads a leaf's scalars `D` as a host tensor in layout `E`.
 pub(super) type HostReader<D, E> = Reader<HostTensor<D, E>>;
@@ -249,11 +265,5 @@ where
 impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS> {
     fn fill(_: &mut Loader<'_>, _: Layers<'_, HostReader<f32, E>>) -> Result<Self, Error> {
         Ok(Self)
-    }
-}
-
-impl<const BITS: usize> Load for F32<BITS> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }

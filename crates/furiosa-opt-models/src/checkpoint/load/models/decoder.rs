@@ -19,6 +19,19 @@ use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 
+load_tree! {
+    BaseModel<G, Body, Rotary, LAYERS, P, H> [
+        Body: Load, Rotary: Load, G: Shape, const LAYERS: usize, P, H,
+    ],
+    ForSequenceClassification<G, Inner, Score, P> [Inner: Load, Score: Load, G: Shape, P],
+    GatheredLogits<Projection, P> [Projection: Load, P],
+    ProjectedHeads<Projection, View> [Projection: Load, View],
+    HeadNorm<Heads, Norm> [Heads: Load, Norm: Load],
+    Scaled<Op> [Op: Load],
+    llama::TokenScaledForCausalLM<Inner> [Inner: Load],
+    llama::tiled::ForCausalLM<Mode, Inner> [Mode: llama::tiled::Mode, Inner: Load],
+}
+
 // ForCausalLM
 
 impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
@@ -51,51 +64,7 @@ impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
     }
 }
 
-impl<Body: Load, Rotary: Load, G: Shape, const LAYERS: usize, P, H> Load
-    for BaseModel<G, Body, Rotary, LAYERS, P, H>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Inner: Load, Score: Load, G: Shape, P> Load for ForSequenceClassification<G, Inner, Score, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Op: Load> Load for Scaled<Op> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-// llama::tiled::Calibration & ForCausalLM
+// llama::tiled::Calibration
 
 fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibration, Error> {
     let mut children = Children::default();
@@ -118,12 +87,6 @@ impl Load for llama::tiled::Calibration {
             true => l.optional(validate_calibration).map(|_| Self),
             false => validate_calibration(l),
         })
-    }
-}
-
-impl<Mode: llama::tiled::Mode, Inner: Load> Load for llama::tiled::ForCausalLM<Mode, Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

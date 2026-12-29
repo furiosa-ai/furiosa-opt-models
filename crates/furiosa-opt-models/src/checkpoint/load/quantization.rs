@@ -27,13 +27,13 @@ use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 
-const GROUPED_OUTPUT_BLOCK: usize = 32;
-
-impl<T: Load, S: M, Chips: M> Load for Weight<S, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
+load_tree! {
+    Weight<S, Chips, T> [T: Load, S: M, Chips: M],
+    fp8::Block,
+    fp8::Cancelled,
 }
+
+const GROUPED_OUTPUT_BLOCK: usize = 32;
 
 // BlockScaled
 
@@ -223,18 +223,6 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_nvfp4_block_scaled(loader, "weight_packed")
-    }
-}
-
-impl Load for fp8::Block {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for fp8::Cancelled {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

@@ -18,6 +18,11 @@ use crate::checkpoint::transfer::{Delta, Source, Storage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 
+load_tree! {
+    Normalize,
+    Reduce<P> [P],
+}
+
 const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 
 // Greedy
@@ -506,18 +511,6 @@ where
             })
             .map(Self::new)
         })
-    }
-}
-
-impl Load for Normalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P> Load for Reduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

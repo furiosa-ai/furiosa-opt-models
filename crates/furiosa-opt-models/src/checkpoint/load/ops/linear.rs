@@ -33,30 +33,17 @@ use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 
-impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<T: Load, In: AxisName, Out: AxisName, Chips: M> Load for Linear<In, Out, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<W: Load, B: Load, In: AxisName, Out: AxisName, H: AxisName, Chips: M> Load
-    for PerHead<In, Out, H, Chips, W, B>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, Block> Load for Blocked<L, Block> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
+load_tree! {
+    Affine<Matrix, Offset> [Matrix: Load, Offset: Load],
+    Linear<In, Out, Chips, T> [T: Load, In: AxisName, Out: AxisName, Chips: M],
+    PerHead<In, Out, H, Chips, W, B> [
+        W: Load, B: Load, In: AxisName, Out: AxisName, H: AxisName, Chips: M,
+    ],
+    Blocked<L, Block> [L: Load, Block],
+    Biased<In, Out, Chips, Matrix, Offset> [
+        Matrix: Load, Offset: Load, In: AxisName, Out: AxisName, Chips: M,
+    ],
+    Resident<E> [E: Load],
 }
 
 pub(in crate::checkpoint::load) fn split(value: f32) -> (bf16, bf16) {
@@ -102,14 +89,6 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
         coefficients
     });
     Ok((coefficients.host(), bias.host()))
-}
-
-impl<Matrix: Load, Offset: Load, In: AxisName, Out: AxisName, Chips: M> Load
-    for Biased<In, Out, Chips, Matrix, Offset>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
 }
 
 // split::Precise
@@ -162,12 +141,6 @@ where
             bias,
             shape: PhantomData,
         })
-    }
-}
-
-impl<E: Load> Load for Resident<E> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

@@ -12,6 +12,10 @@ use crate::Error;
 use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 
+load_tree! {
+    WaveformHead<Activation, Waveform> [Activation: Load, Waveform: Load],
+}
+
 const PROJECTED: usize = 2048;
 
 /// A stage of the chain, whose checkpoint names count it and its children across the chain.
@@ -89,12 +93,6 @@ where
                 _ => None,
             })
         })
-    }
-}
-
-impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Waveform> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

@@ -39,6 +39,38 @@ use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 
+load_tree! {
+    Lift,
+    ResidualSum,
+    ResidualMean<P> [P],
+    Scatter,
+    Gather,
+    Add,
+    Relu,
+    QuickGelu,
+    Gelu,
+    NewGelu,
+    Silu,
+    Sigmoid,
+    Tanh,
+    Multiply,
+    QueryScale,
+    GatedAdd,
+    SwiGlu,
+    Convert<D> [D],
+    Denormalize,
+    Softplus,
+    Clamp<Lower, Upper> [Lower, Upper],
+    Subtract,
+    Abs,
+    Reshape<Output> [Output],
+    Split<Left, Right> [Left, Right],
+    AllGather<P, Strategy> [P, Strategy],
+    AllReduce<P> [P],
+    Scale<Factor> [Factor: Load],
+    PointwiseSum<F> [F: Load],
+}
+
 impl Loader<'_> {
     pub(in crate::checkpoint::load) fn normed(
         &mut self,
@@ -347,24 +379,6 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Wavef
     }
 }
 
-impl Load for Lift {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for ResidualSum {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P> Load for ResidualMean<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
 // Argmax
 
 impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, Chips, Indices> {
@@ -383,12 +397,6 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
                 vocabulary: PhantomData,
             })
         })
-    }
-}
-
-impl Load for Scatter {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -413,12 +421,6 @@ impl<
                 shape: PhantomData,
             })
         })
-    }
-}
-
-impl Load for Gather {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -460,150 +462,6 @@ where
             })?;
             Ok(Self { iota, grid, pairs })
         })
-    }
-}
-
-impl Load for Add {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Relu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for QuickGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Gelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for NewGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Silu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Sigmoid {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Tanh {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for QueryScale {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for GatedAdd {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for SwiGlu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<D> Load for Convert<D> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Denormalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Softplus {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Lower, Upper> Load for Clamp<Lower, Upper> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Subtract {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Abs {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Output> Load for Reshape<Output> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Left, Right> Load for Split<Left, Right> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P, Strategy> Load for AllGather<P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P> Load for AllReduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Factor: Load> Load for Scale<Factor> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<F: Load> Load for PointwiseSum<F> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
