@@ -3,11 +3,12 @@
 //! - The bindings' metadata takes the types of each memory before it is rendered: overloads,
 //!   parameters, return types and generic bases.
 //! - The rendered text takes only what the metadata cannot hold: annotations of `self`, decorators,
-//!   type variables, and the names of modules that a class hides.
+//!   type variables, the alias `Root`, and the names of modules that a class hides.
 
 use pyo3_stub_gen::TypeInfo;
 use pyo3_stub_gen::generate::{
-    ClassDef, MethodDef, MethodType, Module, Parameter, ParameterDefault, Parameters,
+    ClassDef, MethodDef, MethodType, Module, ModuleReExport, Parameter, ParameterDefault,
+    Parameters,
 };
 use pyo3_stub_gen::pyproject::PyProject;
 use pyo3_stub_gen::type_info::ParameterKind;
@@ -25,32 +26,6 @@ const ROOTS: [&str; 6] = [
 
 /// The memory of a device, as a submodule's stub names it.
 const PLACED: &str = "furiosa_opt_models.device.Dram";
-
-const CHECKPOINT: &str = r#"
-@dataclasses.dataclass
-class Checkpoint:
-    r"""
-    The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
-    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
-    """
-    configs: dict[str, typing.Any]
-    tensors: dict[str, Tensor[host.Storage]]
-    @classmethod
-    def open(cls, directory: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
-        r"""
-        The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
-        `checkpoint.tensors`.
-
-        Raises:
-            ValueError: A file is malformed, or two files hold one tensor.
-            OSError: The directory or a file cannot be read.
-        """
-    def read(self) -> Checkpoint:
-        r"""
-        This checkpoint with every tensor copied into host memory, where neither the page cache's
-        eviction nor a later change to its files reaches them.
-        """
-"#;
 
 fn main() -> pyo3_stub_gen::Result<()> {
     let mut ruff = None;
@@ -108,13 +83,11 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
         let file = match submodule {
             None => {
-                // The package defines `Checkpoint` in Python, where no binding describes it.
-                text = patch(
-                    import(text, "dataclasses"),
-                    "\n@typing.final\nclass Classifier(",
-                    &format!("{CHECKPOINT}\n@typing.final\nclass Classifier("),
-                );
-                text = declare_memory(text, "Adapter", "device.Dram");
+                let roots = ROOTS.map(|root| format!("{root}[_M]")).join(" | ");
+                let anchor = "\n@typing.final\nclass Adapter(";
+                let root = format!("\nRoot: typing.TypeAlias = {roots}\n{anchor}");
+                text = patch(text, anchor, &root);
+                text = declare_memory(text, "\nRoot: ", "device.Dram");
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
@@ -133,7 +106,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             text = text.replace("[cache.", "[furiosa_opt_models.decoder.cache.");
         }
         if submodule == Some("diffusion") {
-            text = declare_memory(text, "Denoiser", PLACED);
+            text = declare_memory(text, "\n@typing.final\nclass Denoiser(", PLACED);
         }
         let path = directory.join(file);
         fs::create_dir_all(path.parent().expect("a stub lies in the package"))?;
@@ -219,7 +192,13 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
     const STORAGE: &str = "host.Storage";
     const HOST: &str = "host.Dram";
     const DEVICE: &str = "device.Dram";
-    module.verbatim_all_entries.insert("Checkpoint".to_owned());
+    // The package defines these two in Python, where no binding describes them.
+    module.verbatim_all_entries.insert("Root".to_owned());
+    module.module_re_exports.push(ModuleReExport {
+        source_module: format!("{}._checkpoint", module.name),
+        items: vec!["Checkpoint".to_owned()],
+        additional_items: Vec::new(),
+    });
     let mut receivers = Vec::new();
 
     let tensor = class(module, "Tensor");
@@ -406,11 +385,10 @@ fn patch(text: String, anchor: &str, replacement: &str) -> String {
     text.replacen(anchor, replacement, 1)
 }
 
-/// `text` with `_M` declared before its first generic class `first`, `default` its default.
-fn declare_memory(text: String, first: &str, default: &str) -> String {
-    let anchor = format!("\n@typing.final\nclass {first}(");
+/// `text` with `_M` declared before `anchor`, its first use, and `default` its default.
+fn declare_memory(text: String, anchor: &str, default: &str) -> String {
     let memory = format!("\n_M = typing_extensions.TypeVar(\"_M\", default={default})\n{anchor}");
-    patch(text, &anchor, &memory)
+    patch(text, anchor, &memory)
 }
 
 /// `text` importing `module`, which `ruff` sorts among its other imports.

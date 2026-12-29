@@ -3,7 +3,6 @@
 
 import builtins
 import collections.abc
-import dataclasses
 import enum
 import os
 import pathlib
@@ -12,6 +11,8 @@ import typing
 import numpy
 import numpy.typing
 import typing_extensions
+
+from furiosa_opt_models._checkpoint import Checkpoint
 
 from . import checkpoint, decoder, device, diffusion, encoder, host
 
@@ -26,6 +27,7 @@ __all__ = [
     "Diffusion",
     "Placement",
     "Quantization",
+    "Root",
     "Submitted",
     "Tensor",
     "Vision",
@@ -38,6 +40,10 @@ __all__ = [
 ]
 
 _M = typing_extensions.TypeVar("_M", default=device.Dram)
+
+Root: typing.TypeAlias = (
+    Audio[_M] | CausalLM[_M] | Classifier[_M] | Decoder[_M] | Diffusion[_M] | Vision[_M]
+)
 
 @typing.final
 class Adapter(typing.Generic[_M]):
@@ -359,31 +365,6 @@ class CausalLM(typing.Generic[_M]):
     ) -> Tensor[device.Dram]:
         r"""
         Alias for `forward(device, caches, batch)`.
-        """
-
-@dataclasses.dataclass
-class Checkpoint:
-    r"""
-    The configs and stored tensors of one model or pipeline, as plain data: each JSON document by
-    its file's path in the checkpoint, such as `config.json`, and each tensor by name.
-    """
-
-    configs: dict[str, typing.Any]
-    tensors: dict[str, Tensor[host.Storage]]
-    @classmethod
-    def open(cls, directory: builtins.str | os.PathLike | pathlib.Path) -> Checkpoint:
-        r"""
-        The checkpoint of a model's or a pipeline's `directory`: its `checkpoint.configs` and
-        `checkpoint.tensors`.
-
-        Raises:
-            ValueError: A file is malformed, or two files hold one tensor.
-            OSError: The directory or a file cannot be read.
-        """
-    def read(self) -> Checkpoint:
-        r"""
-        This checkpoint with every tensor copied into host memory, where neither the page cache's
-        eviction nor a later change to its files reaches them.
         """
 
 @typing.final
