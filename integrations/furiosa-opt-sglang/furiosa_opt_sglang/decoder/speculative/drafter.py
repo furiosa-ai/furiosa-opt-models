@@ -30,6 +30,7 @@ from furiosa_opt_sglang.decoder.speculative.draft import (
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set
 
+    from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.decoder.config import Options
@@ -89,10 +90,9 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        location = checkpoint.Location(checkpoint.checkout(path, revision), None)
-        config: dict[str, object] = json.loads(
-            (Path(location.directory) / "config.json").read_bytes()
-        )
+        directory = checkpoint.checkout(path, revision)
+        config: dict[str, JsonValue] = json.loads((Path(directory) / "config.json").read_bytes())
+        location = checkpoint.Location(directory, config)
         vocabulary = config.get("vocab_size")
         chips = target.model.spec.chips
         loads: Options = {
@@ -110,7 +110,7 @@ class Drafter:
                 raise ValueError("requires a draft config that names its vocab_size")
             validate_draft_vocabulary(target.vocabulary, vocabulary)
             mask = resolve_mask_token(config, vocabulary)
-            stored = engine.CausalLM(location.mapped(), **loads)
+            stored = engine.CausalLM(location.open(), **loads)
             validate_draft_decoder(target.model.spec, stored.spec, context)
         requested = DraftPlacement.requested()
         with refusing(DRAFT_PLACEMENT_ENV):

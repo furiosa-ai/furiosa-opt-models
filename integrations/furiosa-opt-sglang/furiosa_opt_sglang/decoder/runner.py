@@ -143,7 +143,7 @@ class Decoder:
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.checkpoint.mapped(), **self.options)
+        return type(self.model)(self.checkpoint.open(), **self.options)
 
     def place(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
         """This decoder awake with the weights of `source`, by way of host memory that keeps them
@@ -302,7 +302,7 @@ class Runner(ModelRunner):
             raise Refused("SGLANG_EMBEDDINGS_SPARSE_HEAD", "serves no sparse embedding head")
         # The operator's options keep the tensor degree the platform resolved to one scheduler.
         tensor = get_parallel().tp_size
-        location = checkpoint.located(config)
+        location = checkpoint.locate(config)
         loads = options(
             config,
             tensor,
@@ -313,7 +313,7 @@ class Runner(ModelRunner):
             quantization=settings.quantization,
         )
         with refusing("model_path"):
-            model = root(config)(location.mapped(), **loads)
+            model = root(config)(location.open(), **loads)
         window = model.spec.window
         if config.context_len > window:
             raise Refused("context_length", f"requires context_length at most {window}")

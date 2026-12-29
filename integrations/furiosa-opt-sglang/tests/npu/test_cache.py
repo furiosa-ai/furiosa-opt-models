@@ -1,7 +1,9 @@
 """SGLang's cache hooks copy the token rows it selects to and from the engine cache."""
 
+import json
 import subprocess
 import sys
+from pathlib import Path
 
 
 def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
@@ -41,8 +43,8 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    location = Location(directory, None)
-    model = engine.CausalLM(location.mapped())
+    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
+    model = engine.CausalLM(location.open())
     decoder = Decoder.load(model, location, device, config.vocab_size, options={})
     heads, head = config.num_key_value_heads, config.head_dim
     block, layers = decoder.cache.block_size, len(decoder.cache.layers)
@@ -81,13 +83,12 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    location = Location(directory, None)
-    model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
+    location = Location(directory, json.loads((Path(directory) / "config.json").read_bytes()))
+    model = engine.Decoder(location.open(), architecture="Qwen3Model")
     decoder = Decoder.load(
         model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
     )
     block, loaded = decoder.cache.block_size, decoder.loaded
-    assert loaded is not None
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
     cache = Cache(device, pages, 9 * block)
     storage = cache.storage

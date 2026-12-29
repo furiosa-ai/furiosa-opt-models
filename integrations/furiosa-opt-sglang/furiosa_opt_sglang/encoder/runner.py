@@ -100,7 +100,7 @@ def load(
             model_config=model_config, load_config=load_config, device_config=device_config
         )
     adapter = adapter_for(model_config.hf_config.architectures or ())
-    vision, audio = stored(checkpoint.located(model_config).mapped())
+    vision, audio = stored(checkpoint.locate(model_config).open())
     device = engine.Device(
         engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
     )

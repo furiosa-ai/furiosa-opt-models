@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, TypeVar
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import refusing
-from furiosa_opt_sglang.checkpoint import configured
+from furiosa_opt_sglang.checkpoint import read_config
 from furiosa_opt_sglang.decoder.config import Contract, one_of
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 
@@ -65,7 +65,7 @@ def verify(model_config: ModelConfig) -> None:
     with refusing("model_path"):
         _ = adapter_for(model_config.hf_config.architectures or ())
         # The encoder reads no weight the language model's quantization covers.
-        _ = stored(configured(model_config))
+        _ = stored(read_config(model_config))
 
 
 def allow(original: Callable[..., object], server_args: ServerArgs) -> object:

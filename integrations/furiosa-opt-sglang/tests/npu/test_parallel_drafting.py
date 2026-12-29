@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -53,9 +54,11 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    target_location = Location(target_directory, None)
+    target_location = Location(
+        target_directory, json.loads((Path(target_directory) / "config.json").read_bytes())
+    )
     target = Decoder.load(
-        engine.CausalLM(target_location.mapped()),
+        engine.CausalLM(target_location.open()),
         target_location,
         device,
         target_config.vocab_size,

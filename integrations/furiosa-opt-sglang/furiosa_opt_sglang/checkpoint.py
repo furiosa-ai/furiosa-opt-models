@@ -18,20 +18,19 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class Location:
     """A checkpoint's local directory and the `config.json` it loads under, which every map of it
-    keeps, as SGLang keeps the config it resolved at startup; None is the directory's own."""
+    keeps, as SGLang keeps the config it resolved at startup."""
 
     directory: str
-    config: dict[str, JsonValue] | None
+    config: dict[str, JsonValue]
 
-    def mapped(self) -> engine.Checkpoint:
+    def open(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
         checkpoint = engine.Checkpoint.open(self.directory)
-        if self.config is not None:
-            checkpoint.configs["config.json"] = self.config
+        checkpoint.configs["config.json"] = self.config
         return checkpoint
 
 
-def configured(model: ModelConfig) -> engine.Checkpoint:
+def read_config(model: ModelConfig) -> engine.Checkpoint:
     """The checkpoint of `model`, local or on the Hub, as its config alone: no weight is mapped or
     downloaded."""
     path = Path(model.model_path) / "config.json"
@@ -44,7 +43,7 @@ def configured(model: ModelConfig) -> engine.Checkpoint:
     return engine.Checkpoint({"config.json": overridden(path, model)}, {})
 
 
-def located(model: ModelConfig) -> Location:
+def locate(model: ModelConfig) -> Location:
     """Where the checkpoint of `model` is, in its directory or downloaded from the Hub."""
     directory = Path(checkout(model.model_path, model.revision))
     # The checkpoint config retains head geometry that SGLang rewrites for its own kernels.
