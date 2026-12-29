@@ -540,6 +540,7 @@ mod tests {
         // A decoder of one weight, which no test calls.
         let calls = Calls::<Weight> {
             kind: Kind::Tokens,
+            chips: 1,
             limits: |_| unreachable!("no limit is asked"),
             adapter: |_| unreachable!("no adapter is opened"),
             run: |_, _, _, _, _| unreachable!("no call is launched"),
@@ -566,7 +567,7 @@ mod tests {
         decoder.overwrite(Some(&mut device), valid.view())?;
         let staged = valid.tensors.iter();
         let staged = staged
-            .map(|(name, stored)| Ok((name.clone(), stored.to_host()?)))
+            .map(|(name, stored)| Ok((name.clone(), stored.to_host()?.to_storage()?)))
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
         decoder.overwrite(Some(&mut device), View::from_tensors(&staged))
     }
