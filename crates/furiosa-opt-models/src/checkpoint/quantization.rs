@@ -178,11 +178,10 @@ impl QuantizedSource {
     pub(crate) fn load<In: AxisName, Out: AxisName>(
         loader: &mut Loader<'_>,
     ) -> Result<Self, Error> {
-        let source = loader.source();
-        if let Some(quantization) = source.quantization() {
+        if let Some(quantization) = loader.source().quantization() {
             return loader
                 .field("weight", "weight", |l| {
-                    let weight = source.unquantized::<In, Out>(l)?;
+                    let weight = l.unquantized::<In, Out>()?;
                     Ok(Self::Online(OnlineQuantizer {
                         quantization,
                         weight,
@@ -193,10 +192,10 @@ impl QuantizedSource {
         }
         let mut children = Children::default();
         let codes = children.ask(loader.field("weight", "weight", |l| {
-            source.host::<f8e4m3, m![Out, In], m![Out, In]>(l)
+            l.host::<f8e4m3, m![Out, In], m![Out, In]>()
         }))?;
         let scales = children.ask(loader.field("weight_scale", "weight_scale", |l| {
-            source.host::<f32, m![Out], m![Out]>(l)
+            l.host::<f32, m![Out], m![Out]>()
         }))?;
         let (codes, scales) = children.node(codes.zip(scales))?;
         Ok(Self::Stored {
@@ -210,7 +209,7 @@ impl QuantizedSource {
         Ok(match self {
             Self::Online(online) if online.quantization == Quantization::Fp8PerTensor => {
                 Self::Online(OnlineQuantizer {
-                    fused: loader.source().fused(loader)?.into(),
+                    fused: loader.fused()?.into(),
                     ..online
                 })
             }
@@ -236,20 +235,16 @@ impl QuantizedSource {
     }
 }
 
-impl View<'_> {
-    /// A reader of the finite `[Out, In]` float weight at `loader`'s current position.
-    pub(crate) fn unquantized<In: AxisName, Out: AxisName>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<Reader<Finite>, Error> {
-        let (name, (dtype, _)) = loader.header()?;
+impl Loader<'_> {
+    fn unquantized<In: AxisName, Out: AxisName>(&mut self) -> Result<Reader<Finite>, Error> {
+        let (name, (dtype, _)) = self.header()?;
         if !dtype.is_float() {
             return Err(Error::InvalidData {
                 name,
                 reason: format!("stored as {dtype}, a load quantizes BF16"),
             });
         }
-        let values = self.host::<f32, m![Out, In], m![Out, In]>(loader)?;
+        let values = self.host::<f32, m![Out, In], m![Out, In]>()?;
         Ok(Arc::new(move || {
             Finite::new(values()?.into_vec(), In::SIZE).ok_or_else(|| Error::InvalidData {
                 name: name.clone(),
@@ -258,9 +253,8 @@ impl View<'_> {
         }))
     }
 
-    /// Readers of the largest magnitude of each weight fused with the one `loader` is at.
-    fn fused(&self, loader: &mut Loader<'_>) -> Result<Vec<Reader<f32>>, Error> {
-        let name = loader.name();
+    fn fused(&mut self) -> Result<Vec<Reader<f32>>, Error> {
+        let name = self.name();
         let own = name.rsplit('.').next().unwrap_or_default();
         let group = FUSED.iter().find(|group| group.contains(&own));
         let siblings = group
@@ -269,8 +263,8 @@ impl View<'_> {
             .filter(|&&part| part != own);
         siblings
             .map(|part| {
-                let name = format!("{}.weight", loader.sibling(part));
-                loader.reader_of(
+                let name = format!("{}.weight", self.sibling(part));
+                self.reader_of(
                     name,
                     |dtype, _| match dtype.is_float() {
                         true => Ok(()),

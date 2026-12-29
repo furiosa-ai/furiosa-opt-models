@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
-use crate::checkpoint::{Checkpoint, Load, Loader, Reader, View};
+use crate::checkpoint::{Checkpoint, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
@@ -40,7 +40,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
                 let element = layer::<Element>();
                 let layout = Chip::to_value().pair(element.clone());
                 let layers = l.layers(depth::<Element>(), |l| {
-                    l.source().image::<D>(l, element.clone(), layout.clone())
+                    l.image::<D>(element.clone(), layout.clone())
                 })?;
                 Ok(Self::new(layers))
             })
@@ -57,27 +57,22 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     }
 }
 
-impl View<'_> {
-    /// Validates the tensor or config at `loader`'s current position without copying bytes and
-    /// returns the reader that packs it into host layout `E` when a transfer runs it.
-    pub(crate) fn host<D: MaterializableScalar, S: M + 'static, E: M + 'static>(
-        &self,
-        loader: &mut Loader<'_>,
+impl Loader<'_> {
+    pub(crate) fn host<D: MaterializableScalar, S: M, E: M + 'static>(
+        &mut self,
     ) -> Result<Reader<HostTensor<D, E>>, Error> {
-        let name = loader.name();
-        let image = self.image::<D>(loader, S::to_value(), E::to_value())?;
+        let name = self.name();
+        let image = self.image::<D>(S::to_value(), E::to_value())?;
         Ok(Arc::new(move || Checkpoint::typed(image()?, &name)))
     }
 
-    /// [`Self::host`] of a leaf of `element` in `layout`, which are known only at run time.
     fn image<D: MaterializableScalar>(
-        &self,
-        loader: &mut Loader<'_>,
+        &mut self,
         element: Mapping,
         layout: Mapping,
     ) -> Result<Reader<HostBuffer>, Error> {
-        if let Some(key) = loader.config_key().map(str::to_owned) {
-            let (name, value) = loader.config_number(&key)?;
+        if let Some(key) = self.config_key().map(str::to_owned) {
+            let (name, value) = self.config_number(&key)?;
             let shape: Vec<usize> = Checkpoint::stored_axes(&element)
                 .iter()
                 .map(|axis| axis.size)
@@ -90,9 +85,9 @@ impl View<'_> {
                 Checkpoint::pack::<D>(&view, &name, &element, &layout)
             }));
         }
-        let (name, (dtype, shape)) = loader.header()?;
+        let (name, (dtype, shape)) = self.header()?;
         Checkpoint::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
-        let stored = loader.stored(&name);
+        let stored = self.stored(&name);
         Ok(Arc::new(move || {
             Checkpoint::pack::<D>(&stored.view(), &name, &element, &layout)
         }))

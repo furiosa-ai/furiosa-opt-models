@@ -508,11 +508,7 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
             let item = loader.field(name, name, |l| {
                 l.field("weight", "weight", |l| {
                     type Rows<Out, const N: usize> = Symbol<ProjectionPart<Out, N>>;
-                    l.source().host::<
-                        bf16,
-                        m![{ Rows<Out, N> }, In],
-                        m![{ Chips }, { Rows<Out, N> }, In],
-                    >(l)
+                    l.host::<bf16, m![{ Rows<Out, N> }, In], m![{ Chips }, { Rows<Out, N> }, In]>()
                 })
             });
             children.ask(item)
