@@ -14,7 +14,8 @@ mod operands;
 mod staging;
 
 use super::{
-    Adapter, Batch, Binding, Cache, Input, Keep, Limits, Mask, Position, SLOTS,
+    Adapter, Batch, Cache, Input, Keep, Limits, Mask, Position,
+    adapters::{Binding, SLOTS},
     cache::{Spec, Table},
 };
 use crate::Error;
