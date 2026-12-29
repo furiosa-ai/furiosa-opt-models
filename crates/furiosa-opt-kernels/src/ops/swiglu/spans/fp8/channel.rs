@@ -629,8 +629,8 @@ mod tests {
         codes: &[f8e4m3],
         offset: usize,
     ) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
-        let panels = super::panels::<H, I, B, N>(codes, offset).into_inner();
-        HostTensor::from(panels.transpose::<m![{Chip}, {Stored<H, B, N>}]>(true))
+        let output_major = super::panels::<H, I, B, N>(codes, offset).into_inner();
+        HostTensor::from(output_major.transpose::<m![{Chip}, {Stored<H, B, N>}]>(true))
     }
 
     #[device(chip = 1)]
