@@ -1,624 +1,355 @@
-//! One call of a decoder: its requests validated and packed on the host, then its operands
-//! staged on the device.
+//! One call of a decoder: its flat batch, packed on the host, then staged on the device.
 //!
-//! - `Batch::new` refuses operands that do not fit their sequences, and `Packed::new` a call its
-//!   decoder or cache does not serve. Neither reads a token ID: the IDs stay on the device, and the
-//!   framework keeps each one in the vocabulary.
-//! - The call's rows are the appended rows of its one-row requests, then of the others, each in
-//!   request order; its compact history names each request's rows, its cached positions and the
-//!   blocks they use. A call returns its kept rows in request order.
+//! - `Batch::new` refuses operands that do not fit their sequences, whatever decoder runs them.
+//! - `Packed::new` refuses a call its decoder or cache does not serve, and lays out its rows.
+//! - `Packed::stage` moves the operands a launch reads to the device, as a `Staged`.
 
-mod compact;
-mod flat;
-mod operands;
-mod staging;
+mod pack;
+mod stage;
 
-use super::{
-    Adapter, Batch, Cache, Input, Keep, Limits, Mask, Position,
-    adapters::{Binding, SLOTS},
-    cache::{Spec, Table},
-};
+pub(crate) use pack::Packed;
+
+use super::{Batch, Input, Keep, Mask, Position, Sequence, cache::Table};
 use crate::Error;
-use crate::tensor::Rows;
-use furiosa_opt_std::prelude::*;
-use std::{collections::HashSet, ops::Range};
+use crate::tensor::{Dtype, Tensor};
+use std::ops::Range;
 
-/// Rotary positions are F32 values, exact below this.
-const POSITIONS: usize = 1 << 24;
-
-/// One packed call: every request's appended rows, in request order, and the adapters `A`
-/// they run with.
-pub(crate) struct Packed<'a, A> {
-    /// Each cache's compact history, in spec order.
-    compact: Vec<compact::Descriptor>,
-    /// Each request's token IDs and the call rows they fill.
-    tokens: Vec<(Rows<i32, m![1]>, Range<usize>)>,
-    /// Each cache's appended rows of every request in call row order: what a launch's
-    /// attention front reads.
-    appended: Vec<Vec<operands::Appended>>,
-    /// The call rows the call returns, in order.
-    kept: Vec<usize>,
-    /// The call's adapters bound to its slots and rows; none when no row runs with one.
-    adapters: Option<Binding<'a, A>>,
-}
-
-impl<'a, A> Packed<'a, A> {
-    /// Pack `batch` on `caches`, one for each spec of `limits` in order, on the host alone; refuses
-    /// a call the decoder does not serve or that breaks a limit.
-    pub(crate) fn new(batch: &'a Batch, limits: &Limits, caches: &[&Cache]) -> Result<Self, Error>
-    where
-        A: 'static,
-    {
-        let invalid = |message: &str| Error::InvalidInput(message.into());
-        let unsupported = |reason: &str| Error::Unsupported {
-            name: "batch".into(),
-            reason: reason.into(),
-        };
-        if caches.len() != limits.cache.len() {
-            return Err(invalid("call holds a cache for each cache spec"));
+impl Batch {
+    /// Pairs `input` and `position` with the `sequences` whose appended tokens they hold in turn;
+    /// refuses an empty call, and an operand or range that does not fit the sequences' lengths.
+    pub fn new(input: Input, position: Position, sequences: Vec<Sequence>) -> Result<Self, Error> {
+        if sequences.is_empty() {
+            return Err(invalid("call has no requests"));
         }
-        if (caches.iter().zip(&limits.cache)).any(|(cache, spec)| cache.spec() != spec) {
-            return Err(invalid("cache was allocated for another model"));
-        }
-        // A windowed cache's table is indexed by position as a whole one is; the read drops the
-        // blocks below a row's window, so the host checks every cache alike.
-        let blocks: Vec<usize> = (limits.cache.iter())
-            .map(|spec| match spec {
-                Spec::Paged { block_size, .. } => Ok(*block_size),
-                Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
-            })
-            .collect::<Result<_, Error>>()?;
-        if blocks.is_empty() {
-            return Err(unsupported("a call takes paged caches"));
-        }
-        let ids = match batch.input() {
-            Input::Ids(ids) => ids,
-            Input::Mixed { ids, overrides } if overrides.is_empty() => ids,
-            Input::Mixed { .. } => return Err(unsupported("embedding overrides are not served")),
-            Input::Embeddings(_) => return Err(unsupported("embedding inputs are not served")),
-        };
-        if let Position::Explicit(_) = batch.position() {
-            return Err(unsupported("explicit positions are not served"));
-        }
-
-        let adapted = batch.sequences.iter().any(|s| s.adapter.is_some());
-        if adapted && limits.adapters.is_none() {
-            return Err(unsupported("adapters are not served"));
-        }
-        let max_adapters = limits
-            .adapters
-            .map_or(0, |adapters| adapters.slots.min(SLOTS));
-        let mut distinct: Vec<&'a Adapter> = Vec::new();
-        let mut resolved: Vec<Option<&'a A>> = Vec::new();
-        let mut seq_adapters: Vec<Option<usize>> = Vec::with_capacity(batch.sequences.len());
-        let mut seq_blocks: Vec<Vec<&'a [u32]>> = Vec::with_capacity(batch.sequences.len());
-        for sequence in &batch.sequences {
-            let slot = match &sequence.adapter {
-                None => None,
-                Some(adapter) => {
-                    if let Some(index) = distinct.iter().position(|&held| held == adapter) {
-                        Some(index)
-                    } else if distinct.len() < max_adapters {
-                        let typed = adapter.of::<A>()?;
-                        let index = distinct.len();
-                        distinct.push(adapter);
-                        resolved.push(Some(typed));
-                        Some(index)
-                    } else {
-                        return Err(invalid("call holds more adapters than compiled"));
-                    }
-                }
+        let mut tokens = 0usize;
+        let mut spans = Vec::with_capacity(sequences.len());
+        for sequence in &sequences {
+            let len = sequence.len.get();
+            let end = tokens
+                .checked_add(len)
+                .ok_or_else(|| invalid("batch token count overflows usize"))?;
+            spans.push(tokens..end);
+            tokens = end;
+            let within = |rows: &Range<usize>| rows.start <= rows.end && rows.end <= len;
+            if matches!(&sequence.keep, Keep::Range(rows) if !within(rows)) {
+                return Err(invalid("kept rows lie outside the appended rows"));
+            }
+            let unfit = |table: &Table| match table {
+                Table::Paged(_) => false,
+                Table::Recurrent { write, .. } => ![1, len].contains(&write.len()),
             };
-            seq_adapters.push(slot);
-
+            if sequence.cache.iter().any(unfit) {
+                return Err(invalid(
+                    "a recurrent table writes one state, or one for each appended token",
+                ));
+            }
             match &sequence.mask {
-                Mask::Causal => {}
-                Mask::Full => return Err(unsupported("full visibility masks are not served")),
-                Mask::Spans(_) => return Err(unsupported("span visibility masks are not served")),
-                Mask::Custom(_) => return Err(unsupported("visibility masks are not served")),
-            }
-
-            if sequence.cache.len() != blocks.len() {
-                return Err(invalid("request holds a table for each cache"));
-            }
-            let tables = (sequence.cache.iter())
-                .map(|table| match table {
-                    Table::Paged(ids) => Ok(ids.as_slice()),
-                    Table::Recurrent { .. } => {
-                        Err(unsupported("only paged cache tables are served"))
+                Mask::Causal | Mask::Full => {}
+                Mask::Spans(visible) => {
+                    if !visible.iter().all(within) {
+                        return Err(invalid("mask spans lie outside the appended rows"));
                     }
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            let end = sequence.past.saturating_add(sequence.len.get());
-            if end > limits.window {
-                return Err(invalid("request extends past the context window"));
-            }
-            if end > POSITIONS {
-                return Err(invalid("position is not below 2^24"));
-            }
-            for ((&ids, &block), cache) in tables.iter().zip(&blocks).zip(caches) {
-                let used = end.div_ceil(block);
-                if used > ids.len() {
-                    return Err(invalid("request has fewer blocks than its positions need"));
                 }
-                if !ids[..used].iter().all(|&id| (id as usize) < cache.count()) {
-                    return Err(invalid("block ID is outside the cache"));
+                Mask::Custom(mask) => {
+                    if !matches!(mask.dtype(), Dtype::U8 | Dtype::Bool) {
+                        return Err(invalid("custom mask must have BOOL or U8 dtype"));
+                    }
+                    if mask.shape() != [len, len] {
+                        return Err(invalid("custom mask shape must match sequence length"));
+                    }
                 }
             }
-            seq_blocks.push(tables);
         }
 
-        let spans = layout(batch.sequences.iter().map(|sequence| sequence.len.get()));
-        let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
-        if count > limits.rows {
-            return Err(invalid("call has more rows than compiled"));
+        let embedded = |rows: &Tensor| {
+            if rows.dtype() != Dtype::Bf16 {
+                return Err(invalid("embeddings must have BF16 dtype"));
+            }
+            match rows.shape() {
+                &[count, width] if count > 0 && width > 0 => Ok(count),
+                [_, _] => Err(invalid("embeddings must be non-empty")),
+                _ => Err(invalid("embeddings must be two-dimensional")),
+            }
+        };
+        match &input {
+            Input::Ids(ids) | Input::Mixed { ids, .. } => {
+                if ids.dtype() != Dtype::I32 {
+                    return Err(invalid("token IDs must have I32 dtype"));
+                }
+                match ids.shape() {
+                    &[count] if count == tokens => {}
+                    [_] => return Err(invalid("sequence lengths do not match token count")),
+                    _ => return Err(invalid("token IDs must be one-dimensional")),
+                }
+            }
+            Input::Embeddings(rows) => {
+                if embedded(rows)? != tokens {
+                    return Err(invalid("sequence lengths do not match embedding count"));
+                }
+            }
         }
-        let distinct_slots = blocks.iter().enumerate().all(|(at, &block)| {
-            let mut written = HashSet::new();
-            batch
-                .sequences
-                .iter()
-                .zip(&seq_blocks)
-                .all(|(sequence, tables)| {
-                    let ids = tables[at];
-                    let cached = sequence.past;
-                    (cached..cached + sequence.len.get())
-                        .all(|p| written.insert(ids[p / block] as usize * block + p % block))
-                })
-        });
-        if !distinct_slots {
-            return Err(invalid("two appended positions share a cache slot"));
+        if let Input::Mixed { overrides, .. } = &input {
+            let mut covered = Vec::with_capacity(overrides.len());
+            for &(offset, ref embeddings) in overrides {
+                let end = offset
+                    .checked_add(embedded(embeddings)?)
+                    .ok_or_else(|| invalid("override range overflows usize"))?;
+                let span = spans
+                    .get(spans.partition_point(|span| span.end <= offset))
+                    .ok_or_else(|| invalid("override lies outside batch tokens"))?;
+                if end > span.end {
+                    return Err(invalid("override crosses sequence boundary"));
+                }
+                covered.push(offset..end);
+            }
+            covered.sort_unstable_by_key(|rows| rows.start);
+            if covered.windows(2).any(|pair| pair[1].start < pair[0].end) {
+                return Err(invalid("two overrides cover one row"));
+            }
         }
 
-        let kept: Vec<usize> = (batch.sequences.iter().zip(&spans))
-            .flat_map(|(sequence, span)| match &sequence.keep {
-                Keep::None => span.end..span.end,
-                Keep::Last => span.end - 1..span.end,
-                Keep::All => span.clone(),
-                Keep::Range(rows) => span.start + rows.start..span.start + rows.end,
-            })
-            .collect();
-        let mut ascending = kept.clone();
-        ascending.sort_unstable();
-        let mut slots = vec![None; count];
-        for (adapter, span) in seq_adapters.into_iter().zip(&spans) {
-            slots[span.clone()].fill(adapter);
+        if let Position::Explicit(positions) = &position {
+            if positions.dtype() != Dtype::I32 {
+                return Err(invalid("explicit positions must have I32 dtype"));
+            }
+            match positions.shape() {
+                &[count] if count == tokens => {}
+                &[sections, count] if sections > 0 && count == tokens => {}
+                [_] | [_, _] => {
+                    return Err(invalid(
+                        "explicit position count does not match token count",
+                    ));
+                }
+                _ => return Err(invalid("explicit positions must have shape [n] or [R, n]")),
+            }
         }
-
-        let histories = blocks.iter().enumerate().map(|(at, &block)| {
-            let mut segments: Vec<compact::Segment<'_>> = (batch.sequences.iter())
-                .zip(&seq_blocks)
-                .zip(&spans)
-                .map(|((sequence, tables), rows)| {
-                    let cached = sequence.past;
-                    compact::Segment {
-                        blocks: &tables[at][..(cached + rows.len()).div_ceil(block)],
-                        cached,
-                        rows: rows.clone(),
-                    }
-                })
-                .collect();
-            segments.sort_by_key(|segment| segment.rows.start);
-            let appended = (segments.iter())
-                .map(|segment| operands::Appended {
-                    rows: segment.rows.clone(),
-                    cached: segment.cached,
-                    blocks: segment.blocks.to_vec(),
-                })
-                .collect();
-            Ok((
-                compact::Descriptor::encode(&segments, &ascending)?,
-                appended,
-            ))
-        });
-        let (compact, appended) = histories
-            .collect::<Result<Vec<_>, Error>>()?
-            .into_iter()
-            .unzip();
-
-        let mut start = 0;
-        let tokens = (batch.sequences.iter().zip(spans))
-            .map(|(sequence, span)| {
-                let end = start + sequence.len.get();
-                let rows = Rows::new(ids.buffer(), start..end)?;
-                start = end;
-                Ok((rows, span))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-
         Ok(Self {
-            compact,
-            appended,
-            tokens,
-            kept,
-            adapters: Binding::new(&resolved, slots),
+            input,
+            position,
+            sequences,
         })
     }
 
-    /// The call rows the call returns, in order.
-    pub(crate) fn kept(&self) -> &[usize] {
-        &self.kept
+    pub fn input(&self) -> &Input {
+        &self.input
     }
 
-    /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.
-    pub(crate) fn adapters(&self) -> Option<&Binding<'a, A>> {
-        self.adapters.as_ref()
+    pub fn position(&self) -> &Position {
+        &self.position
+    }
+
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.sequences
+    }
+
+    /// Tokens the call appends, across its sequences.
+    pub fn tokens(&self) -> usize {
+        self.sequences
+            .iter()
+            .map(|sequence| sequence.len.get())
+            .sum()
     }
 }
 
-/// The call rows of requests of `lens` appended rows: the one-row requests' from row 0, then the
-/// others', each in request order, since a launch attends its one-row requests first.
-fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
-    let order = (lens.clone().enumerate().filter(|&(_, len)| len == 1))
-        .chain(lens.clone().enumerate().filter(|&(_, len)| len != 1));
-    let mut spans = vec![0..0; lens.count()];
-    let mut start = 0;
-    for (request, len) in order {
-        spans[request] = start..start + len;
-        start += len;
-    }
-    spans
+fn invalid(message: &str) -> Error {
+    Error::InvalidInput(message.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::cache::Window;
-    use super::super::{AdapterLimits, Sequence};
     use super::*;
-    use crate::{Dtype, Tensor, device};
+    use crate::device;
+    use furiosa_opt_std::prelude::{Device, Topology};
     use std::num::NonZeroUsize;
 
-    /// One paged cache of one layer whose blocks hold `block_size` tokens.
-    fn paged(block_size: usize) -> Spec {
-        Spec::Paged {
-            layers: vec![0],
-            block_size,
-            block_bytes: 64,
-            window: Window::Full,
-        }
+    fn device() -> Device {
+        furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
     }
 
-    /// One paged cache of `block`-token blocks, and no adapter.
-    fn limits(block: usize) -> Limits {
-        Limits {
-            window: 64,
-            rows: 8,
-            prompt_slots: None,
-            cache: vec![paged(block)],
-            adapters: None,
-        }
+    fn hbm(device: &Device, shape: &[usize], dtype: Dtype) -> Result<Tensor, Error> {
+        Tensor::<device::Dram>::empty(device, shape.to_vec(), dtype)
     }
 
-    fn device() -> Result<Device, Error> {
-        Ok(furiosa_opt_kernels::tests::open(Topology {
-            chips: 1,
-            pes: 8,
-        }))
-    }
-
-    /// `count` token IDs on the device; packing reads none of them.
-    fn ids(device: &Device, count: usize) -> Result<Tensor, Error> {
-        Tensor::<device::Dram>::empty(device, vec![count], Dtype::I32)
-    }
-
-    /// One sequence appending `count` tokens after `cached` positions in `blocks`, keeping the last.
-    fn sequence(blocks: &[u32], cached: usize, count: usize) -> Sequence {
+    fn sequence(len: usize) -> Sequence {
         Sequence {
-            len: NonZeroUsize::new(count).unwrap(),
-            past: cached,
-            cache: vec![Table::Paged(blocks.to_vec())],
+            len: NonZeroUsize::new(len).unwrap(),
+            past: 0,
+            cache: vec![Table::Paged(vec![0])],
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
         }
     }
 
-    /// A flat batch covering `sequences` with matching sequential I32 token storage on `device`.
-    fn batch(device: &Device, sequences: Vec<Sequence>) -> Result<Batch, Error> {
-        let total = sequences.iter().map(|s| s.len.get()).sum();
-        let input = Input::Ids(ids(device, total)?);
-        Batch::new(input, Position::Sequential, sequences)
-    }
-
-    /// A packed call of unit-typed adapters.
-    fn pack<'a>(
-        batch: &'a Batch,
-        limits: &Limits,
-        caches: &[&Cache],
-    ) -> Result<Packed<'a, ()>, Error> {
-        Packed::new(batch, limits, caches)
-    }
-
-    /// A request's blocks past those its positions use are not checked: a block ID outside the
-    /// cache there, as a framework pads its block table, is accepted.
+    /// Operands that fit their sequences build a batch, which reads them back: overrides that touch
+    /// but do not overlap, sectioned positions, ranges that end at the last row, and a state
+    /// written after the last token or after each.
     #[test]
-    fn accepts_any_block_past_the_used_ones() -> Result<(), Error> {
-        let device = device()?;
-        let limits = limits(4);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        let call = batch(&device, vec![sequence(&[7, 5, 99], 3, 2)])?;
-        pack(&call, &limits, &[&cache])?;
-        Ok(())
-    }
-
-    /// A call over a whole-history cache and a sliding-window cache packs each cache's history from
-    /// its own table; a call must hold both caches, and a request a table for each.
-    #[test]
-    fn packs_every_cache() -> Result<(), Error> {
-        let device = device()?;
-        let mut limits = limits(4);
-        limits.cache.push(Spec::Paged {
-            layers: vec![1],
-            block_size: 4,
-            block_bytes: 32,
-            window: Window::Sliding(8),
-        });
-        let caches = (limits.cache.iter())
-            .map(|spec| Cache::new(&device, spec, 8))
-            .collect::<Result<Vec<_>, _>>()?;
-        let caches = [&caches[0], &caches[1]];
-        let mut seq = sequence(&[7, 5], 3, 2);
-        let missing = batch(&device, vec![seq.clone()])?;
-        let error = pack(&missing, &limits, &caches).err();
-        assert!(matches!(error, Some(Error::InvalidInput(_))));
-        seq.cache.push(Table::Paged(vec![1, 6]));
-        let call = batch(&device, vec![seq])?;
-        for (caches, message) in [
-            (&caches[..1], "call holds a cache for each cache spec"),
-            (
-                &[caches[1], caches[0]][..],
-                "cache was allocated for another model",
-            ),
-        ] {
-            let error = pack(&call, &limits, caches).err().expect(message);
-            assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
-        }
-        let packed = pack(&call, &limits, &caches)?;
-        axes![Segments = 1, Blocks = 64, Kept = 1];
-        for (at, ids) in [(0, [7, 5]), (1, [1, 6])] {
-            let [_, blocks, _, _] = packed.compact[at].arrays::<Segments, Blocks, Kept>()?;
-            assert_eq!(blocks[..2], ids);
-        }
-        Ok(())
-    }
-
-    /// `Last` returns the row of a request's last position, `All` its rows in position order,
-    /// `Range` the ones it names and `None` none, with the rows of earlier requests first.
-    #[test]
-    fn keeps_selected_rows_in_request_order() -> Result<(), Error> {
-        let device = device()?;
-        let limits = limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        let keeping = |blocks: &[u32], cached, count, keep| Sequence {
-            keep,
-            ..sequence(blocks, cached, count)
+    fn pairs_operands_with_their_sequences() -> Result<(), Error> {
+        let device = device();
+        let rows = |offset: usize| -> Result<_, Error> {
+            Ok((offset, hbm(&device, &[2, 16], Dtype::Bf16)?))
         };
-        let call = batch(
-            &device,
-            vec![
-                keeping(&[7], 5, 1, Keep::Last),
-                keeping(&[2], 0, 2, Keep::None),
-                keeping(&[5], 0, 2, Keep::All),
-                keeping(&[6], 0, 3, Keep::Range(1..3)),
+        let ranged = Sequence {
+            keep: Keep::Range(0..3),
+            mask: Mask::Spans(vec![0..0, 1..3]),
+            cache: vec![
+                Table::Recurrent {
+                    read: None,
+                    write: vec![0],
+                },
+                Table::Recurrent {
+                    read: Some(3),
+                    write: vec![0, 1, 2],
+                },
             ],
+            ..sequence(3)
+        };
+        let batch = Batch::new(
+            Input::Mixed {
+                ids: hbm(&device, &[7], Dtype::I32)?,
+                overrides: vec![rows(3)?, rows(1)?],
+            },
+            Position::Explicit(hbm(&device, &[3, 7], Dtype::I32)?),
+            vec![ranged, sequence(4)],
         )?;
-        let kept = [0, 3, 4, 6, 7];
-        assert_eq!(pack(&call, &limits, &[&cache])?.kept(), kept);
+        assert_eq!(batch.tokens(), 7);
+        assert_eq!(batch.sequences().len(), 2);
+        assert!(matches!(batch.input(), Input::Mixed { overrides, .. } if overrides.len() == 2));
+        assert!(matches!(batch.position(), Position::Explicit(rows) if rows.shape() == [3, 7]));
+
+        let embeddings = Input::Embeddings(hbm(&device, &[4, 16], Dtype::Bf16)?);
+        assert_eq!(
+            Batch::new(embeddings, Position::Sequential, vec![sequence(4)])?.tokens(),
+            4
+        );
         Ok(())
     }
 
-    /// One-row requests take the call's first rows and the others follow, each in request order.
+    /// Each rule refuses operands that break only it, as invalid input with its own message.
     #[test]
-    fn lays_out_one_row_requests_first() {
-        let spans = layout([3, 1, 2, 1].into_iter());
-        assert_eq!(spans, [2..5, 0..1, 5..7, 1..2]);
-    }
-
-    /// Each rule refuses a call that breaks only it, as invalid input with its own message; a kept
-    /// range may be empty.
-    #[test]
-    fn refuses_invalid_requests() -> Result<(), Error> {
-        let device = device()?;
-        let limits = limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 64)?;
-        let other = Cache::new(&device, &paged(4), 64)?;
-        let short = Limits {
-            window: 4,
-            ..limits.clone()
+    fn refuses_operands_that_do_not_fit() -> Result<(), Error> {
+        let device = device();
+        let ids = |shape: &[usize], dtype| Ok::<_, Error>(Input::Ids(hbm(&device, shape, dtype)?));
+        let mixed = |overrides: &[(usize, &[usize], Dtype)]| {
+            let overrides = overrides
+                .iter()
+                .map(|&(offset, shape, dtype)| Ok((offset, hbm(&device, shape, dtype)?)));
+            Ok::<_, Error>(Input::Mixed {
+                ids: hbm(&device, &[7], Dtype::I32)?,
+                overrides: overrides.collect::<Result<_, Error>>()?,
+            })
         };
-        let wide = Limits {
-            window: (1 << 24) + 1,
-            cache: vec![paged(1 << 20)],
-            ..limits.clone()
-        };
-        let wide_cache = Cache::new(&device, &wide.cache[0], 64)?;
-        let mut two = sequence(&[7], 0, 1);
-        two.cache.push(Table::Paged(vec![8]));
-        let cases = [
+        let embeddings =
+            |shape: &[usize]| Ok::<_, Error>(Input::Embeddings(hbm(&device, shape, Dtype::Bf16)?));
+        let bf16 = Dtype::Bf16;
+        let inputs = [
             (
-                batch(&device, vec![sequence(&[7], 0, 1)])?,
-                &limits,
-                &other,
-                "cache was allocated for another model",
+                ids(&[6], Dtype::I32)?,
+                "sequence lengths do not match token count",
             ),
             (
-                batch(&device, vec![two])?,
-                &limits,
-                &cache,
-                "request holds a table for each cache",
+                ids(&[1, 7], Dtype::I32)?,
+                "token IDs must be one-dimensional",
+            ),
+            (ids(&[7], Dtype::F32)?, "token IDs must have I32 dtype"),
+            (
+                embeddings(&[6, 16])?,
+                "sequence lengths do not match embedding count",
+            ),
+            (embeddings(&[7])?, "embeddings must be two-dimensional"),
+            (
+                mixed(&[(0, &[2], Dtype::I32)])?,
+                "embeddings must have BF16 dtype",
             ),
             (
-                batch(&device, vec![sequence(&[7], 2, 3)])?,
-                &short,
-                &cache,
-                "request extends past the context window",
+                mixed(&[(0, &[0, 16], bf16)])?,
+                "embeddings must be non-empty",
             ),
             (
-                batch(
-                    &device,
-                    vec![sequence(&(0..17).collect::<Vec<_>>(), 1 << 24, 1)],
-                )?,
-                &wide,
-                &wide_cache,
-                "position is not below 2^24",
+                mixed(&[(usize::MAX, &[2, 16], bf16)])?,
+                "override range overflows usize",
             ),
             (
-                batch(&device, vec![sequence(&[7], 15, 2)])?,
-                &limits,
-                &cache,
-                "request has fewer blocks than its positions need",
+                mixed(&[(7, &[1, 16], bf16)])?,
+                "override lies outside batch tokens",
             ),
             (
-                batch(&device, vec![sequence(&[64], 0, 1)])?,
-                &limits,
-                &cache,
-                "block ID is outside the cache",
+                mixed(&[(2, &[2, 16], bf16)])?,
+                "override crosses sequence boundary",
             ),
             (
-                batch(&device, vec![sequence(&[7], 0, 9)])?,
-                &limits,
-                &cache,
-                "call has more rows than compiled",
-            ),
-            (
-                batch(&device, vec![sequence(&[7], 0, 1), sequence(&[7], 0, 1)])?,
-                &limits,
-                &cache,
-                "two appended positions share a cache slot",
+                mixed(&[(5, &[1, 16], bf16), (3, &[3, 16], bf16)])?,
+                "two overrides cover one row",
             ),
         ];
-        for (call, limits, cache, message) in cases {
-            let error = pack(&call, limits, &[cache]).err().expect(message);
+        let refuses = |input, position, sequences, message: &str| {
+            let error = Batch::new(input, position, sequences).expect_err(message);
             assert!(
                 matches!(&error, Error::InvalidInput(reason) if reason == message),
                 "{message}: {error}"
             );
+        };
+        for (input, message) in inputs {
+            let sequences = vec![sequence(3), sequence(4)];
+            refuses(input, Position::Sequential, sequences, message);
         }
-        let empty = Sequence {
-            keep: Keep::Range(1..1),
-            ..sequence(&[7], 0, 1)
-        };
-        let empty_call = batch(&device, vec![empty])?;
-        assert!(pack(&empty_call, &limits, &[&cache])?.kept().is_empty());
-        Ok(())
-    }
-
-    /// A request that needs what the call does not serve is refused as unsupported, with the
-    /// feature's own message, and so is a model of recurrent caches or of none.
-    #[test]
-    fn refuses_unserved_requests() -> Result<(), Error> {
-        let device = device()?;
-        let limits = limits(16);
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        let plain = || sequence(&[7], 0, 1);
-        let hbm = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
-        let adapted = batch(
-            &device,
-            vec![Sequence {
-                adapter: Some(Adapter::new(())),
-                ..plain()
-            }],
-        )?;
-        let explicit_pos = Batch::new(
-            Input::Ids(ids(&device, 1)?),
-            Position::Explicit(hbm(vec![1], Dtype::I32)?),
-            vec![plain()],
-        )?;
-        let custom_mask = batch(
-            &device,
-            vec![Sequence {
-                mask: Mask::Custom(hbm(vec![1, 1], Dtype::U8)?),
-                ..plain()
-            }],
-        )?;
-        let embedding_override = Batch::new(
-            Input::Mixed {
-                ids: ids(&device, 1)?,
-                overrides: vec![(0, hbm(vec![1, 16], Dtype::Bf16)?)],
-            },
-            Position::Sequential,
-            vec![plain()],
-        )?;
-        let cases = [
-            (adapted, "adapters are not served"),
-            (explicit_pos, "explicit positions are not served"),
-            (custom_mask, "visibility masks are not served"),
-            (embedding_override, "embedding overrides are not served"),
-        ];
-        for (call, message) in cases {
-            let error = pack(&call, &limits, &[&cache]).err().expect(message);
-            assert!(
-                matches!(&error, Error::Unsupported { reason, .. } if reason == message),
-                "{message}: {error}"
-            );
+        for (shape, dtype, message) in [
+            (
+                &[7][..],
+                Dtype::F32,
+                "explicit positions must have I32 dtype",
+            ),
+            (
+                &[3, 6][..],
+                Dtype::I32,
+                "explicit position count does not match token count",
+            ),
+            (
+                &[1, 1, 7][..],
+                Dtype::I32,
+                "explicit positions must have shape [n] or [R, n]",
+            ),
+        ] {
+            let position = Position::Explicit(hbm(&device, shape, dtype)?);
+            refuses(ids(&[7], Dtype::I32)?, position, vec![sequence(7)], message);
         }
-        let recurrent = Spec::Recurrent {
-            layers: vec![0],
-            state_bytes: 64,
+        let kept = "kept rows lie outside the appended rows";
+        let masked = "mask spans lie outside the appended rows";
+        let keeping = |rows: Range<usize>| Sequence {
+            keep: Keep::Range(rows),
+            ..sequence(7)
         };
-        let plain_call = batch(&device, vec![plain()])?;
-        for specs in [vec![recurrent], vec![]] {
-            let layered = Limits {
-                cache: specs,
-                ..limits.clone()
-            };
-            let caches = (layered.cache.iter())
-                .map(|spec| Cache::new(&device, spec, 8))
-                .collect::<Result<Vec<_>, _>>()?;
-            let caches: Vec<&Cache> = caches.iter().collect();
-            let error = pack(&plain_call, &layered, &caches).err().expect("a spec");
-            assert!(matches!(error, Error::Unsupported { .. }), "{layered:?}");
-            assert_eq!(
-                error.to_string(),
-                "batch: unsupported, a call takes paged caches",
-                "{layered:?}"
-            );
+        let masking = |mask| Sequence {
+            mask,
+            ..sequence(7)
+        };
+        let writing = |write: Vec<u32>| Sequence {
+            cache: vec![Table::Recurrent { read: None, write }],
+            ..sequence(7)
+        };
+        let written = "a recurrent table writes one state, or one for each appended token";
+        for (sequence, message) in [
+            (writing(vec![]), written),
+            (writing(vec![0, 1]), written),
+            (keeping(0..8), kept),
+            (keeping(3..2), kept),
+            (masking(Mask::Spans(vec![0..2, 6..8])), masked),
+            (masking(Mask::Spans(vec![3..2])), masked),
+            (
+                masking(Mask::Custom(hbm(&device, &[7, 7], Dtype::F32)?)),
+                "custom mask must have BOOL or U8 dtype",
+            ),
+            (
+                masking(Mask::Custom(hbm(&device, &[7, 6], Dtype::U8)?)),
+                "custom mask shape must match sequence length",
+            ),
+        ] {
+            let input = ids(&[7], Dtype::I32)?;
+            refuses(input, Position::Sequential, vec![sequence], message);
         }
-        Ok(())
-    }
-
-    /// A call deduplicates shared adapters into slots, refuses more distinct adapters than
-    /// compiled, and refuses an adapter loaded for another model type.
-    #[test]
-    fn refuses_excess_and_mismatched_adapters() -> Result<(), Error> {
-        let device = device()?;
-        let limits = Limits {
-            adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
-            ..limits(16)
-        };
-        let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        let a1 = Adapter::new(1u32);
-        let a2 = Adapter::new(2u32);
-        let a3 = Adapter::new(3u32);
-        let with = |block: u32, adapter: Adapter| Sequence {
-            adapter: Some(adapter),
-            ..sequence(&[block], 0, 1)
-        };
-
-        let shared = batch(
-            &device,
-            vec![
-                with(0, a1.clone()),
-                with(1, a2.clone()),
-                with(2, a1.clone()),
-            ],
-        )?;
-        let packed = Packed::<u32>::new(&shared, &limits, &[&cache])?;
-        assert_eq!(packed.adapters().unwrap().held(), [&1u32, &2u32]);
-
-        let too_many = batch(&device, vec![with(0, a1.clone()), with(1, a2), with(2, a3)])?;
-        let error = Packed::<u32>::new(&too_many, &limits, &[&cache])
-            .err()
-            .expect("more adapters than compiled");
-        assert!(matches!(error, Error::InvalidInput(_)));
-        assert_eq!(error.to_string(), "call holds more adapters than compiled");
-
-        let mismatched = batch(&device, vec![with(0, a1)])?;
-        let error = Packed::<()>::new(&mismatched, &limits, &[&cache])
-            .err()
-            .expect("adapter for another model");
-        assert!(matches!(error, Error::InvalidInput(_)));
-        assert_eq!(error.to_string(), "an adapter was loaded for another model");
+        let input = ids(&[7], Dtype::I32)?;
+        refuses(input, Position::Sequential, vec![], "call has no requests");
         Ok(())
     }
 }
