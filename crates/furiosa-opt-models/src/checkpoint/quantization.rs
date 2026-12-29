@@ -602,7 +602,7 @@ mod tests {
         }
         assert!(matches!(
             "int4".parse::<Quantization>(),
-            Err(Error::InvalidData { name, .. }) if name == "int4"
+            Err(furiosa_opt_kernels::Error::Invalid(reason)) if reason.contains("int4")
         ));
     }
 }

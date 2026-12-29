@@ -1,7 +1,6 @@
 //! The KV cache layout: blocks of token rows, each token's key and value stored together, the
 //! bytes they span, and one layer's range of a cache that holds several.
 
-use super::live::Rows;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;
@@ -9,11 +8,9 @@ use std::fmt;
 use std::{error::Error, ops::Range};
 
 axes![
+    Block = 16,   // token rows one cache block stores
     KeyValue = 2, // the key and the value each token stores
 ];
-
-/// The token rows one block stores in the caches the index tables address.
-pub type Block = Rows<16>;
 
 /// A runtime-sized cache of one layer or of several, each layer's blocks an equal range after the
 /// previous layer's, with each token's key and value stored together, `Block` tokens a block.
@@ -21,7 +18,7 @@ pub type Block = Rows<16>;
 pub struct Blocks<
     Heads: AxisName,
     Dimension: AxisName,
-    Block: AxisName = Rows<16>,
+    Block: AxisName = self::Block,
     D: Scalar = bf16,
     Chip: M = m![1],
 > {

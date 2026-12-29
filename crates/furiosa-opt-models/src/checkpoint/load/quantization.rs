@@ -812,7 +812,14 @@ mod tests {
                 l.strict(|l| {
                     l.ignore("down_proj");
                     let names = ["gate_proj", "up_proj"];
-                    load_joined::<Hidden, GateUp, Chip, _, _, 2>(l, names)
+                    load_joined::<
+                        Hidden,
+                        GateUp,
+                        Chip,
+                        crate::checkpoint::transfer::Source<f8e4m3, Chip, m![GateUp, Hidden]>,
+                        crate::checkpoint::transfer::Source<f32, Chip, m![GateUp, 1 # 8]>,
+                        2,
+                    >(l, names)
                 })
             });
             let (codes, scales) = held(&fused.unwrap(), device);

@@ -131,7 +131,7 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::tensor::{Dtype, Tensor};
-    use furiosa_opt_std::prelude::{AxisName, Device, HbmTensor, Topology, axes, m};
+    use furiosa_opt_std::prelude::*;
 
     axes![Width = 8];
     type Leaf = HbmTensor<f32, m![1], m![Width]>;
