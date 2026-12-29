@@ -3,7 +3,7 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-pub use parameter::Weight;
+pub use parameter::Parameter;
 
 pub mod cache;
 pub mod live;

@@ -1,4 +1,4 @@
-//! [`Load`] implementations for [`Weight`], [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`],
+//! [`Load`] implementations for [`Parameter`], [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`],
 //! [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
-use furiosa_opt_kernels::tensor::Weight;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
@@ -32,7 +32,7 @@ use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 
-impl<T: Load, S: M, Chips: M> Load for Weight<S, Chips, T> {
+impl<T: Load, S: M, Chips: M> Load for Parameter<S, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

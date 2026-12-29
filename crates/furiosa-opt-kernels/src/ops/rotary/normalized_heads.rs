@@ -204,7 +204,7 @@ where
 mod tests {
     use super::*;
     use crate::ops::normalization::UnitRmsNorm;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
@@ -255,7 +255,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
         let actual = launch(rotate, (&mut device, &input, &norm, &rotation))
             .await
             .unwrap()

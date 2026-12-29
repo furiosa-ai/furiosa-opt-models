@@ -2081,7 +2081,7 @@ mod tests {
     use crate::ops::attention::flash::{Head as Dims, KeyCount, Span as KeySpan, Visible};
     use crate::ops::linear::Linear;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -2122,7 +2122,7 @@ mod tests {
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap();
-            let projection = Projection::new(Linear::new(Weight::new(weight)));
+            let projection = Projection::new(Linear::new(Parameter::new(weight)));
             let whole: Vec<bf16> = launch(project_joint, (&mut device, &projection, &rows))
                 .await
                 .unwrap()

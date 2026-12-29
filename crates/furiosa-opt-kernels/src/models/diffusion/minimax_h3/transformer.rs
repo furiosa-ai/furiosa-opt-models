@@ -19,7 +19,7 @@ use crate::ops::linear::{Linear, grouped, modulation};
 use crate::ops::normalization::{AdaptiveRms, RmsNorm};
 use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Parallelism;
@@ -228,7 +228,7 @@ pub type Norm<W = Width, X = Dram, P = Placement> = RmsNorm<
     W,
     EPSILON,
     ChipsOf<P>,
-    Weight<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
+    Parameter<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
 >;
 
 /// Linear projection with K-grouped weights.

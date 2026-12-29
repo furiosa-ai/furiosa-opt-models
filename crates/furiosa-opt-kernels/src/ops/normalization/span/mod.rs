@@ -208,10 +208,10 @@ impl<'i, 'o, Width: AxisName, R: AxisName> Tile<'i, 'o, Width, m![Span % R]> {
     }
 }
 
-impl<Width: AxisName, Rows: M, const EPSILON: usize, Parameter> Module<Tile<'_, '_, Width, Rows>>
-    for super::RmsNorm<Width, EPSILON, Chip, Parameter>
+impl<Width: AxisName, Rows: M, const EPSILON: usize, P> Module<Tile<'_, '_, Width, Rows>>
+    for super::RmsNorm<Width, EPSILON, Chip, P>
 where
-    Parameter: super::Learned<Width, Chip>,
+    P: super::Learned<Width, Chip>,
 {
     type Output = ();
 
@@ -268,7 +268,7 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::pointwise::add::Add;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::{Fill, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -364,7 +364,7 @@ mod tests {
             .to_hbm::<Chip, Blocked<W, Span>>(&mut device.pdma)
             .await
             .unwrap();
-        let norm = RmsNorm::new(Weight::new(
+        let norm = RmsNorm::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec(gain)
                 .to_hbm::<Chip, m![W]>(&mut device.pdma)
                 .await

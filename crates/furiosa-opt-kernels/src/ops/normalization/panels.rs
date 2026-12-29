@@ -171,7 +171,7 @@ mod tests {
     use crate::ops::index::panels::FeatureBlock;
     use crate::ops::linear::rows::panels::blocked;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 
     axes![
@@ -249,7 +249,7 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
         let output = launch(project_and_normalize, (&mut device, input, &weight, &norm))
             .await
             .unwrap()

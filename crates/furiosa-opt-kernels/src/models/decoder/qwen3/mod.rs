@@ -25,7 +25,7 @@ use crate::ops::pointwise::add::Add;
 use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live;
 use crate::tensor::memory::{Depth, Memory, Transfer};
 use crate::tensor::parallel::Chip;
@@ -55,7 +55,7 @@ const SCALE: usize = scale(Head::SIZE);
 
 /// The norm of `W` features whose `rms_norm_eps` is `E`, as the bits of the FP32 nearest to it.
 type Norm<W, const E: usize, X> =
-    RmsNorm<W, E, Chip, Weight<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
+    RmsNorm<W, E, Chip, Parameter<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
 
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
@@ -111,7 +111,7 @@ type KvHeadsOf<S> = <<S as Shape>::First as Attention>::Heads;
 pub type HeadNorm<S> = full::HeadNorm<
     <<S as Shape>::First as Attention>::Head,
     Chip,
-    Weight<Replicated<<<S as Shape>::First as Attention>::Head>, Chip>,
+    Parameter<Replicated<<<S as Shape>::First as Attention>::Head>, Chip>,
     F32<EPSILON>,
 >;
 
@@ -119,7 +119,7 @@ type Embed<S, X> = Embedding<
     Vocabulary<S>,
     Hidden<S>,
     Chip,
-    Weight<
+    Parameter<
         m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
         Chip,
         <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,

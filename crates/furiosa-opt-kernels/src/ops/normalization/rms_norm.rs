@@ -2,7 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::{Live, Single};
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
@@ -21,17 +21,15 @@ pub struct RmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },
     Chips: M = m![1],
-    Parameter = Weight<m![Width], Chips>,
+    P = Parameter<m![Width], Chips>,
 > {
-    pub weight: Parameter,
+    pub weight: P,
     pub features: PhantomData<(Width, Chips)>,
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    RmsNorm<Width, EPSILON, Chips, Parameter>
-{
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P> RmsNorm<Width, EPSILON, Chips, P> {
     /// Retain one learned BF16 scale per feature on the same chip mapping as the input.
-    pub const fn new(weight: Parameter) -> Self {
+    pub const fn new(weight: P) -> Self {
         Self {
             weight,
             features: PhantomData,
@@ -39,19 +37,19 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     }
 
     /// Borrow the retained per-feature scale.
-    pub fn weight(&self) -> &Parameter {
+    pub fn weight(&self) -> &P {
         &self.weight
     }
 
     /// The retained per-feature scale.
-    pub fn into_weight(self) -> Parameter {
+    pub fn into_weight(self) -> P {
         self.weight
     }
 }
 
 /// A copy reading the same scale; written out, as device code cannot clone a `PhantomData`.
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Clone> Clone
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P: Clone> Clone
+    for RmsNorm<Width, EPSILON, Chips, P>
 {
     fn clone(&self) -> Self {
         Self::new(self.weight.clone())
@@ -95,7 +93,7 @@ impl<Width: AxisName, Chips: M> Learned<Width, Chips> for InDm<Width, Chips> {
 }
 
 /// The retained HBM gain, owned or borrowed, is written in the slices each time a norm reads it.
-impl<Width: AxisName, Chips: M, T> Learned<Width, Chips> for Weight<m![Width], Chips, T>
+impl<Width: AxisName, Chips: M, T> Learned<Width, Chips> for Parameter<m![Width], Chips, T>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
@@ -113,15 +111,15 @@ pub struct UnitRmsNorm<
     const EPSILON: usize = { self::EPSILON },
     Chips: M = m![1],
     T = HbmTensor<bf16, Chips, m![Width]>,
->(pub RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>);
+>(pub RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>);
 
 /// The learned norm a unit norm runs.
 type Unit<Width, const EPSILON: usize, Chips, T> =
-    RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>;
+    RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>;
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON, Chips> {
     /// The norm multiplying by `ones`, which must hold one in every feature.
-    pub const fn new(ones: Weight<m![Width], Chips>) -> Self {
+    pub const fn new(ones: Parameter<m![Width], Chips>) -> Self {
         Self(RmsNorm::new(ones))
     }
 }
@@ -138,10 +136,10 @@ where
     }
 }
 
-impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Module<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, P>
+    Module<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, P>
 where
-    Parameter: Learned<Width, Chips>,
+    P: Learned<Width, Chips>,
 {
     type Output = Spread<Width, Rows, Chips>;
 
@@ -153,10 +151,10 @@ where
 
 /// Every row of the envelope is normalized alone, so the live rows give what they give in a
 /// launch of their own.
-impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Module<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, P>
+    Module<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, P>
 where
-    Parameter: Learned<Width, Chips>,
+    P: Learned<Width, Chips>,
 {
     type Output = Live<Spread<Width, Rows, Chips>, Rows>;
 
@@ -169,10 +167,10 @@ where
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P> Module<&HbmTensor<bf16, Chips, m![Width]>>
+    for RmsNorm<Width, EPSILON, Chips, P>
 where
-    Parameter: Learned<Width, Chips>,
+    P: Learned<Width, Chips>,
 {
     type Output = HbmTensor<bf16, Chips, m![Width]>;
 
@@ -190,7 +188,7 @@ where
 /// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
 impl<'x, S: M, P: M, Head: AxisName, R: AxisName, const EPSILON: usize, T, Chips: M + 'static>
     Module<&'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>>
-    for RmsNorm<Head, EPSILON, Chips, Weight<m![Head], Chips, T>>
+    for RmsNorm<Head, EPSILON, Chips, Parameter<m![Head], Chips, T>>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![Head]>>,
 {
@@ -248,7 +246,7 @@ type TileLanes<W> = Lanes<
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
     Module<&HbmTensor<D, Chips, m![R, Width]>>
-    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+    for RmsNorm<Width, EPSILON, Chips, Parameter<m![Width], Chips, T>>
 where
     D: MaterializableScalar + FetchCast<f32>,
     T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
@@ -569,9 +567,7 @@ type SpreadLanes<Width, Rows> =
 /// The feature slices a row spans, whose sums the norm reduces.
 type Parts<Width> = m![Width / ({ Symbol<Chunk<Width>> })];
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    RmsNorm<Width, EPSILON, Chips, Parameter>
-{
+impl<Width: AxisName, const EPSILON: usize, Chips: M, P> RmsNorm<Width, EPSILON, Chips, P> {
     /// Each of the `Rows` rows of every feature slice divided by its root mean square and scaled
     /// by the gain, whose lanes are written once the inverse is in the vector register file.
     pub(super) fn normalized<'l, Rows: M, E: M>(
@@ -580,7 +576,7 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
         input: DmTensorView<'l, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
     ) -> Commit<'l, Width, Rows, Chips>
     where
-        Parameter: Learned<Width, Chips>,
+        P: Learned<Width, Chips>,
     {
         let variance: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> =
             Squares::<SpreadLanes<Width, Rows>, Width, Rows, Parts<Width>, EPSILON>::of(
@@ -718,7 +714,7 @@ mod tests {
     use crate::tensor::live::{Eight, Live, Single, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{ops::normalization::RmsNorm, tensor::Weight};
+    use crate::{ops::normalization::RmsNorm, tensor::Parameter};
 
     type Chip = m![1];
     type Rows<Width, Count> = HbmTensor<bf16, Chip, RowMajor<Width, Count>>;
@@ -807,7 +803,7 @@ mod tests {
                 .to_hbm::<Chip, RowMajor<Width, Count>>(&mut device.pdma)
                 .await
                 .unwrap();
-            let norm = RmsNorm::new(Weight::new(
+            let norm = RmsNorm::new(Parameter::new(
                 HostTensor::<bf16, m![Width]>::from_vec(scales)
                     .to_hbm(&mut device.pdma)
                     .await
@@ -882,7 +878,7 @@ mod tests {
                 .to_hbm::<Chip, m![Sixteen, Kv, Group, H]>(&mut device.pdma)
                 .await
                 .unwrap();
-            let norm = RmsNorm::new(Weight::new(
+            let norm = RmsNorm::new(Parameter::new(
                 HostTensor::<bf16, m![H]>::from_vec(scales)
                     .to_hbm(&mut device.pdma)
                     .await
@@ -937,7 +933,7 @@ mod tests {
             .iter()
             .map(|v| bf16::from_f32(1.0 + v.to_f32() / 2.0))
             .collect();
-        let norm = RmsNorm::<W, RESIDUAL_EPSILON>::new(Weight::new(
+        let norm = RmsNorm::<W, RESIDUAL_EPSILON>::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec(weight.clone())
                 .to_hbm(&mut device.pdma)
                 .await

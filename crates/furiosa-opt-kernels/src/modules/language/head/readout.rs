@@ -225,7 +225,7 @@ mod tests {
     use crate::ops::linear::Affine;
     use crate::ops::normalization::tests::blocked;
     use crate::ops::reduction::Argmax;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];
@@ -437,7 +437,7 @@ mod tests {
         let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax);
         let mut gain = vec![bf16::from_f32(1.0); Hidden::SIZE];
         gain[0] = bf16::from_f32(gains[0]);
-        let norm = RmsNorm::new(Weight::new(
+        let norm = RmsNorm::new(Parameter::new(
             HostTensor::<bf16, m![Hidden]>::from_vec(gain)
                 .to_hbm(&mut device.pdma)
                 .await

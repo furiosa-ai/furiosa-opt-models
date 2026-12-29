@@ -424,7 +424,7 @@ mod device_tests {
     use crate::ops::normalization::AdaptiveRms;
     use crate::ops::pointwise::SwiGlu;
     use crate::ops::swiglu::{GateUp, Intermediate};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tests::DEVICE;
     use flash::{Duo, Head, Span};
     use furiosa_opt_std::prelude::*;
@@ -611,7 +611,7 @@ mod device_tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(weight));
+        let norm = Norm::new(Parameter::new(weight));
         // Scale -1 makes the norm output exactly the shift. Select a different up
         // operand for each stream so an incorrect modulation table row is observable.
         let shift = HostTensor::<bf16, m![Group, Width]>::from_vec(

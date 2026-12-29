@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
-use furiosa_opt_kernels::tensor::Weight;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
@@ -269,7 +269,9 @@ impl<V, T: Target<V>> Target<V> for Option<T> {
     }
 }
 
-impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>> for Weight<S, Chips, T> {
+impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>>
+    for Parameter<S, Chips, T>
+{
     fn load_with(
         loader: &mut Loader<'_>,
         parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<bf16>, Error>,
@@ -286,7 +288,7 @@ impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>> for Wei
 }
 
 impl<S: M, Chips: M, E: M + 'static, T: Target<HostReader<bf16, E>>> Target<HostReader<bf16, E>>
-    for Weight<S, Chips, T>
+    for Parameter<S, Chips, T>
 {
     fn load_with(
         loader: &mut Loader<'_>,
@@ -472,7 +474,7 @@ where
     }
 }
 
-impl<S: M, Chips: M, V, W, B> Target<V> for (Weight<S, Chips, W>, B)
+impl<S: M, Chips: M, V, W, B> Target<V> for (Parameter<S, Chips, W>, B)
 where
     (W, B): Target<V>,
 {
@@ -481,7 +483,7 @@ where
         parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_with(loader, parse)?;
-        Ok((Weight::new(weight), bias))
+        Ok((Parameter::new(weight), bias))
     }
 
     fn load_const(
@@ -489,7 +491,7 @@ where
         build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         let (weight, bias) = <(W, B)>::load_const(loader, build)?;
-        Ok((Weight::new(weight), bias))
+        Ok((Parameter::new(weight), bias))
     }
 }
 

@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use super::Linear;
 use crate::Module;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
@@ -42,7 +42,7 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, Space: Memory>
 {
     /// Retain an already packed matrix without copying it.
     pub fn new(
-        weight: Weight<Layout<In, Out>, Chips, Space::Tensor<bf16, Chips, Layout<In, Out>>>,
+        weight: Parameter<Layout<In, Out>, Chips, Space::Tensor<bf16, Chips, Layout<In, Out>>>,
     ) -> Self {
         Self {
             weight: weight.into_tensor(),
@@ -183,7 +183,7 @@ where
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::Rows;
 
     type In = Hidden<128>;
@@ -225,7 +225,7 @@ mod tests {
             .map(|i| bf16::from_f32(((i * 23 % 61) as f32 - 30.0) / 32.0))
             .collect();
         let packed = pack::<In, Out, m![1]>(HostTensor::from_vec(weight.clone()));
-        let grouped = Linear::new(Weight::new(Grouped::new(Weight::new(
+        let grouped = Linear::new(Parameter::new(Grouped::new(Parameter::new(
             packed
                 .to_hbm::<m![1], Layout<In, Out>>(&mut device.pdma)
                 .await
@@ -267,7 +267,7 @@ mod prefix_tests {
     use crate::Module;
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::ops::linear::Linear;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::{BlockPrefix, Live, Rows};
     use crate::tensor::memory::Dram;
     use crate::tensor::scalar::Value;
@@ -405,13 +405,13 @@ mod prefix_tests {
         let packed = canonical
             .transpose::<Layout<FullIn, FullOut>>(false)
             .into_vec();
-        let weight = Grouped::new(Weight::new(
+        let weight = Grouped::new(Parameter::new(
             HostTensor::<bf16, Layout<FullIn, FullOut>>::from_vec(packed)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
         ));
-        let model = FullProjection::new(Weight::new(weight));
+        let model = FullProjection::new(Parameter::new(weight));
         for rows in [0, 256, 512, 9472, 9728, 9984] {
             let source: FullInput = HostTensor::<bf16, m![FullRows, FullIn]>::from_vec(
                 (0..FullRows::SIZE * FullIn::SIZE).map(|at| {

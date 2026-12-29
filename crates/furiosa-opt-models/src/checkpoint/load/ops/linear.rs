@@ -16,7 +16,7 @@ use furiosa_opt_kernels::ops::swiglu::{
     self,
     spans::{self, Term, fp8::channel},
 };
-use furiosa_opt_kernels::tensor::Weight;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
@@ -640,8 +640,8 @@ impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, S
     for swiglu::Mlp<
         H,
         I,
-        Linear<H, G, Chips, Weight<SF, Chips, TF>>,
-        Linear<DIn, H, Chips, Weight<SD, Chips, TD>>,
+        Linear<H, G, Chips, Parameter<SF, Chips, TF>>,
+        Linear<DIn, H, Chips, Parameter<SD, Chips, TD>>,
     >
 where
     swiglu::Down<I>: AxisName,

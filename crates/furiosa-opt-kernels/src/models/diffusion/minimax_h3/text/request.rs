@@ -181,7 +181,7 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
     use text::Hidden as Width;
 
@@ -224,7 +224,7 @@ mod tests {
             .unwrap();
 
         let table = table.alias(..).unwrap().try_into().unwrap();
-        let embedding = text::Embedding::<P, &Dram>::new(Weight::new(&table));
+        let embedding = text::Embedding::<P, &Dram>::new(Parameter::new(&table));
         for count in [1, KeyPanel::SIZE, KeyPanel::SIZE + 1, ChunkRows::SIZE] {
             let ids: Vec<i32> = (0..count)
                 .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)

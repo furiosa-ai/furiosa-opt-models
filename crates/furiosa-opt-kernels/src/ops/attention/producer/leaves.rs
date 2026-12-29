@@ -13,9 +13,9 @@ use crate::ops::linear;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::Spread;
 use crate::ops::rotary::{Rotary, Rotation};
+use crate::tensor::Parameter;
 use crate::tensor::live::{self, Lanes, Live, Single};
 use crate::tensor::memory::Dram;
-use crate::tensor::parameter;
 use std::borrow::Borrow;
 
 type Heads<R, KvHeads, Group, Head> = super::super::Heads<R, KvHeads, Group, Head>;
@@ -184,7 +184,7 @@ impl<Width: AxisName, KvHeads: AxisName, Head: AxisName, R: AxisName>
 /// Each query head over the slices holding eight of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
     Module<&'x Live<Query<KvHeads, Head, R>, R>>
-    for RmsNorm<Head, EPSILON, m![1], parameter::Weight<m![Head], m![1], T>>
+    for RmsNorm<Head, EPSILON, m![1], Parameter<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
 {
@@ -211,7 +211,7 @@ where
 /// Each key head over the slices holding four of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
     Module<&'x Live<Key<KvHeads, Head, R>, R>>
-    for RmsNorm<Head, EPSILON, m![1], parameter::Weight<m![Head], m![1], T>>
+    for RmsNorm<Head, EPSILON, m![1], Parameter<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
 {

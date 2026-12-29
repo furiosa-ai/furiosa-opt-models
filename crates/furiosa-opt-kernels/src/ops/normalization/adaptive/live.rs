@@ -166,7 +166,7 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_R
 mod tests {
     use super::*;
     use crate::ops::index::packed::Group;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
@@ -311,7 +311,7 @@ mod tests {
         cases: &[([usize; 3], usize)],
         owned_case: bool,
     ) {
-        let norm = AdaptiveRms::<W, EPSILON>::new(Weight::new(
+        let norm = AdaptiveRms::<W, EPSILON>::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec((0..W::SIZE).map(weight))
                 .to_hbm(&mut device.pdma)
                 .await

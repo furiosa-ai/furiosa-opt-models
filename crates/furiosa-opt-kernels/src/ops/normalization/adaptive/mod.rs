@@ -7,7 +7,7 @@
 use crate::Module;
 use crate::ops::index::packed::{Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -138,11 +138,11 @@ pub struct AdaptiveRms<
     Chips: M = m![1],
     T = HbmTensor<bf16, Chips, m![Width]>,
 > {
-    pub weight: Weight<m![Width], Chips, T>,
+    pub weight: Parameter<m![Width], Chips, T>,
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M> AdaptiveRms<Width, EPSILON, Chips> {
-    pub const fn new(weight: Weight<m![Width], Chips>) -> Self {
+    pub const fn new(weight: Parameter<m![Width], Chips>) -> Self {
         Self { weight }
     }
 }
@@ -190,11 +190,11 @@ pub struct FinalNorm<
     X: M = m![1],
     T = HbmTensor<bf16, X, m![Width]>,
 > {
-    pub weight: Weight<m![Width], X, T>,
+    pub weight: Parameter<m![Width], X, T>,
 }
 
 impl<Width: AxisName, const EPSILON: usize, X: M> FinalNorm<Width, EPSILON, X> {
-    pub const fn new(weight: Weight<m![Width], X>) -> Self {
+    pub const fn new(weight: Parameter<m![Width], X>) -> Self {
         Self { weight }
     }
 }
@@ -339,7 +339,7 @@ mod tests {
                 upload(&mut device, &shift).await,
                 upload(&mut device, &scale).await,
             );
-            let norm = AdaptiveRms::new(Weight::new(
+            let norm = AdaptiveRms::new(Parameter::new(
                 HostTensor::<bf16, m![Hidden]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await
@@ -446,7 +446,7 @@ mod tests {
             vector(&mut device, &shift).await,
             vector(&mut device, &scale).await,
         );
-        let norm = FinalNorm::new(Weight::new(vector(&mut device, &weight).await));
+        let norm = FinalNorm::new(Parameter::new(vector(&mut device, &weight).await));
         let input = HostTensor::<bf16, m![Sequence, Hidden]>::from_vec(inputs.clone())
             .to_hbm::<m![1], m![Sequence, Hidden]>(&mut device.pdma)
             .await

@@ -5,7 +5,7 @@
 use super::*;
 use crate::ops::linear::lora;
 use crate::ops::linear::{Matrix, fp8};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::Fill;
 use crate::tensor::memory::Dram;
 
@@ -16,7 +16,7 @@ type Attended<Reach, KvHeads, Groups, Head> =
 /// The output projection's channel-scaled weight: `Hidden` rows over `QWidth` inputs, the E4M3
 /// codes and the FP32 scale of each row in memory `Space`.
 pub type ChannelScaled<QWidth, Hidden, Space = Dram> =
-    Weight<m![Hidden, QWidth], Chip, fp8::ChannelScaled<QWidth, Hidden, Space>>;
+    Parameter<m![Hidden, QWidth], Chip, fp8::ChannelScaled<QWidth, Hidden, Space>>;
 
 impl<W> Affine<W, ()> {
     /// Span tile `tile` of the `attended` rows projected through HBM into the span's rows: the

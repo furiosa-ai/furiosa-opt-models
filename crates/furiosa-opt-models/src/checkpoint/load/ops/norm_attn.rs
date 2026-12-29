@@ -15,7 +15,7 @@ use furiosa_opt_kernels::ops::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
 use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary};
-use furiosa_opt_kernels::tensor::Weight;
+use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -26,8 +26,8 @@ use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const, re
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, dtype};
 
-impl<Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<P: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
+    for RmsNorm<Width, EPSILON, Chips, P>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
@@ -144,10 +144,10 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     }))
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, P> Load
+    for Embedding<Vocabulary, Hidden, Chips, P>
 where
-    Parameter: Target<HostReader<bf16, m![Vocabulary, Hidden]>>,
+    P: Target<HostReader<bf16, m![Vocabulary, Hidden]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -214,7 +214,7 @@ fn replicate_gain<Head: AxisName, Chips: M>(
 }
 
 impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
-    for Weight<head::Replicated<Head>, Chips, T>
+    for Parameter<head::Replicated<Head>, Chips, T>
 where
     T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
@@ -281,16 +281,10 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
     }))
 }
 
-impl<
-    Head: AxisName,
-    Chips: M + 'static,
-    Parameter,
-    Epsilon,
-    const EPSILON: usize,
-    Rotated: AxisName,
-> Load for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+impl<Head: AxisName, Chips: M + 'static, P, Epsilon, const EPSILON: usize, Rotated: AxisName> Load
+    for HeadNorm<Head, Chips, P, Epsilon, EPSILON, Rotated>
 where
-    Parameter: Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>,
+    P: Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>,
     Epsilon: Target<HostReader<f32, m![{ Chips }, { m![1] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {

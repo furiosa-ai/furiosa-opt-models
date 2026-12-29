@@ -287,7 +287,7 @@ mod tests {
     use super::*;
     use crate::ops::linear::nvfp4::tiled::panels::Panels;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::quantization::BlockScaled;
     use crate::tensor::scalar::Value as Count;
     use furiosa_opt_std::runtime::launch;
@@ -470,7 +470,7 @@ mod tests {
                 key: projection(&mut device).await,
                 value: projection(&mut device).await,
             };
-            let norm = Norm::new(Weight::new(
+            let norm = Norm::new(Parameter::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],

@@ -8,7 +8,7 @@ use crate::ops::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
 use crate::ops::normalization::{Chunk, FeatureSlices};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::split::{Sides, Stacked};
 use core::borrow::Borrow;
@@ -32,7 +32,7 @@ pub struct Biased<
 }
 
 impl<In: AxisName, Out: AxisName, X: M> Biased<In, Out, X> {
-    pub fn new(weight: Weight<m![Out, In], X>, bias: HbmTensor<f32, X, m![Out]>) -> Self {
+    pub fn new(weight: Parameter<m![Out, In], X>, bias: HbmTensor<f32, X, m![Out]>) -> Self {
         Self {
             weight: Linear::new(weight),
             bias,
@@ -145,7 +145,7 @@ pub struct Precise<
 
 impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
     pub fn new(
-        parts: Weight<m![{ Symbol<Stacked<Out>> }, In], X>,
+        parts: Parameter<m![{ Symbol<Stacked<Out>> }, In], X>,
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
@@ -305,7 +305,7 @@ impl<In: AxisName, R: AxisName, S: M, E: M, X: M>
 
 impl<In: AxisName, Out: AxisName, X: M> Embedding<In, Out, X> {
     pub fn new(
-        parts: Weight<m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], X>,
+        parts: Parameter<m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], X>,
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
@@ -1013,7 +1013,7 @@ mod tests {
             .map(|o| (o % 97) as f32 * 0.25 - 12.0)
             .collect();
         let projection = Biased::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![Hidden, Encoded]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await
@@ -1080,7 +1080,7 @@ mod tests {
             .map(|(w, h)| bf16::from_f32(w - h.to_f32()))
             .collect();
         let projection = Precise::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![{ Symbol<Stacked<Velocity>> }, Hidden]>::from_vec(
                     high.into_iter().chain(low).collect::<Vec<bf16>>(),
                 )
@@ -1161,7 +1161,7 @@ mod tests {
             stacked.extend(iter::repeat_n(zero, inputs));
         }
         let embedding = Embedding::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![{ Symbol<Stacked<Hidden>> }, { Symbol<Sides<Patch>> }]>::from_vec(
                     stacked,
                 )
@@ -1240,7 +1240,7 @@ mod tests {
                     .await
                     .unwrap(),
                 Embedding::new(
-                    Weight::new(
+                    Parameter::new(
                         HostTensor::<
                             bf16,
                             m![{ Symbol<Stacked<Hidden>> }, { Symbol<Sides<Sinusoid>> }],
@@ -1255,7 +1255,7 @@ mod tests {
                         .unwrap(),
                 ),
                 Embedding::new(
-                    Weight::new(
+                    Parameter::new(
                         HostTensor::<
                             bf16,
                             m![{ Symbol<Stacked<Embedded>> }, { Symbol<Sides<Hidden>> }],

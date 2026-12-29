@@ -43,7 +43,7 @@ mod tests {
         span::{Owned, Span},
     };
     use crate::ops::swiglu::{Down, GateUp, Intermediate, Mlp};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::{Fill, Live, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -204,8 +204,8 @@ mod tests {
             .await
             .unwrap();
         Mlp::new(
-            Linear::new(Weight::new(gate_up)),
-            Linear::new(Weight::new(down)),
+            Linear::new(Parameter::new(gate_up)),
+            Linear::new(Parameter::new(down)),
         )
     }
 

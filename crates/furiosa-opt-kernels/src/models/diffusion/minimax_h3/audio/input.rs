@@ -17,7 +17,7 @@ use crate::Module;
 use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::Lifted;
 use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
@@ -56,7 +56,7 @@ where
     fn forward(&self, device: &mut Device, input: &'x Frames<D, Lifted, S, C>) -> Self::Output {
         let convolution: Convolution<Coefficients<Lifted, C1024, K7, C, _>, _, 1, 1, Zero> =
             Convolution {
-                weight: Weight::new(self.weight.tensor()),
+                weight: Parameter::new(self.weight.tensor()),
                 bias: self.bias.borrow(),
                 pads: PhantomData,
             };

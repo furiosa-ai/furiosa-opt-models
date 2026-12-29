@@ -68,7 +68,7 @@ mod tests {
     use crate::ops::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::{self, Fill, Live, Spill};
     use crate::tensor::quantization::fp8::Cancelled;
     use crate::tensor::scalar::{F32, Value};
@@ -651,7 +651,7 @@ mod tests {
                 .await
                 .unwrap();
             Norm {
-                weight: Weight::new(weight),
+                weight: Parameter::new(weight),
                 epsilon: F32,
                 head: PhantomData,
             }

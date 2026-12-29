@@ -61,7 +61,7 @@ mod tests {
     use super::super::Passes;
     use super::*;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm, panels::normalize};
-    use crate::tensor::{Weight, scalar::Value};
+    use crate::tensor::{Parameter, scalar::Value};
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];
@@ -138,7 +138,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
 
         let checked_offsets = [0, 7, 63, 64, 127];
         let epsilon = f64::from(f32::from_bits(EPSILON as u32));

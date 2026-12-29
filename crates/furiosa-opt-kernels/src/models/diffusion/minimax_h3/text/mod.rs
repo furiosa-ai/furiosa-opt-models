@@ -21,7 +21,7 @@ use crate::ops::{
 };
 use crate::tensor::memory::Transfer;
 use crate::tensor::{
-    Weight,
+    Parameter,
     mapping::Reshape,
     memory::{Dram, Memory},
     parallel::{Parallel, Parallelism},
@@ -43,7 +43,7 @@ pub type Embedding<P = Parallel<4>, X = Dram> = embedding::Embedding<
     Vocabulary,
     Hidden,
     Chips<P>,
-    Weight<
+    Parameter<
         m![Vocabulary, Hidden],
         Chips<P>,
         <X as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
@@ -92,7 +92,7 @@ type Norm<W, P, X> = RmsNorm<
     W,
     EPSILON,
     Chips<P>,
-    Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
+    Parameter<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
 #[derive(Debug, DeviceSend, Transfer)]

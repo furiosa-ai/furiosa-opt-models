@@ -7,7 +7,7 @@ use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::{self, Lanes, Live};
 use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
 use crate::tensor::memory::Transfer;
@@ -40,16 +40,16 @@ pub struct Embedding<
     Vocabulary: AxisName,
     Hidden: AxisName,
     Chips: M = m![1],
-    Parameter = Weight<m![Vocabulary, Hidden], Chips>,
+    Table = Parameter<m![Vocabulary, Hidden], Chips>,
 > {
-    pub weight: Parameter,
+    pub weight: Table,
     pub features: PhantomData<(Vocabulary, Hidden, Chips)>,
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
-    Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table>
+    Embedding<Vocabulary, Hidden, Chips, Table>
 {
-    pub const fn new(weight: Parameter) -> Self {
+    pub const fn new(weight: Table) -> Self {
         Self {
             weight,
             features: PhantomData,
@@ -70,10 +70,10 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     ],
 >;
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Parameter, Chips: M + 'static>
-    Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Table, Chips: M + 'static>
+    Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     /// The rows at byte `offsets`, a gather a feature tile: each gather reads its tile's view of
     /// the table at the rows' own offsets.
@@ -114,10 +114,10 @@ where
 }
 
 /// Select one embedding row by its byte offset.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Module<&Offset<Chips>>
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&Offset<Chips>>
+    for Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
@@ -132,10 +132,10 @@ where
 }
 
 /// Select the row of one token ID, at the byte offset of its row.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
-    Module<&HbmTensor<i32, Chips, m![1]>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Table> Module<&HbmTensor<i32, Chips, m![1]>>
+    for Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
@@ -145,11 +145,10 @@ where
     }
 }
 
-impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Parameter, Chips: M + 'static>
-    Module<&'x HbmTensor<i32, Chips, Packets<Rows>>>
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Table, Chips: M + 'static>
+    Module<&'x HbmTensor<i32, Chips, Packets<Rows>>> for Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = Vectors<Hidden, Rows, Chips>;
 
@@ -168,11 +167,10 @@ where
 }
 
 /// The rows of a launch's tokens in the decoder's feature mapping, with the launch's live rows.
-impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Parameter, Chips: M + 'static>
-    Module<(&'x Ids<Rows, Chips>, Live<(), Rows>)>
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Table, Chips: M + 'static>
+    Module<(&'x Ids<Rows, Chips>, Live<(), Rows>)> for Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = Live<Spread<Hidden, Rows, Chips>, Rows>;
 
@@ -195,10 +193,10 @@ pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 's
 
 /// The live rows' features: whole spans of whole rows, then blocks of feature tiles, then a last
 /// short gather, at the lengths of the specialized embedding gathers.
-impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Parameter, Chips: M + 'static>
-    Module<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Table, Chips: M + 'static>
+    Module<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Table>
 where
-    Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
+    Table: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = ();
 
@@ -503,7 +501,7 @@ mod tests {
 
     use crate::Module;
     use crate::ops::normalization::{Blocked, RowMajor};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live::{Eight, Live, Single, Sixteen};
     use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
@@ -542,7 +540,7 @@ mod tests {
     ) -> io::Result<Embedding<Vocabulary, Hidden>> {
         Ok(Embedding {
             features: PhantomData,
-            weight: Weight::new(
+            weight: Parameter::new(
                 weight
                     .to_hbm(&mut device.pdma)
                     .await
@@ -629,7 +627,7 @@ mod tests {
         let rows = [23, 5, 61, 0, 40, 7, 63, 12];
         let embedding = Embedding::<Table, Served, Two> {
             features: PhantomData,
-            weight: Weight::new(
+            weight: Parameter::new(
                 HostTensor::<bf16, m![{ Two }, Table, Served]>::from_vec(values.repeat(2))
                     .to_hbm(&mut device.pdma)
                     .await
@@ -703,7 +701,7 @@ mod tests {
         let live_rows = 512 + 128 + 5;
         let embedding = Embedding::<Table, Model, Two> {
             features: PhantomData,
-            weight: Weight::new(
+            weight: Parameter::new(
                 HostTensor::<bf16, m![{ Two }, Table, Model]>::from_vec(values.repeat(2))
                     .to_hbm(&mut device.pdma)
                     .await
