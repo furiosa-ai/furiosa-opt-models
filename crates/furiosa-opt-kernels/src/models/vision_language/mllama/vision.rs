@@ -2,7 +2,6 @@
 use super::*;
 use crate::Module;
 use crate::models::encoder::Unpositioned;
-use crate::modules::vision;
 use crate::modules::vision::Class;
 use crate::modules::vision::Patch;
 use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};

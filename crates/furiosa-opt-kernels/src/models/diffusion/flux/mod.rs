@@ -14,7 +14,6 @@ use crate::ops::{
     linear::Coefficients,
     pointwise::{
         activation::{NewGelu, Silu},
-        add::Add,
         gated,
     },
     rotary,

@@ -10,9 +10,9 @@
 
 use super::{BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
-use crate::modules::Projections;
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
+use crate::modules::lora::Layer as Projections;
 use crate::ops::attention::full::paged;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;

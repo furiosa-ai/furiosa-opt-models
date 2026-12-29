@@ -137,9 +137,8 @@ where
 /// Deterministic DDIM updates from an epsilon prediction and explicit timestep indices.
 pub mod ddim {
     use super::Values;
-    use crate::Module;
     use furiosa_opt_std::prelude::*;
-    use std::{borrow::Borrow, marker::PhantomData};
+    use std::marker::PhantomData;
 
     type Coefficient = Values<m![1 # 8]>;
 
@@ -174,9 +173,8 @@ pub mod ddim {
 /// Deterministic Euler integration of a velocity field along an explicit sigma schedule.
 pub mod flow_match {
     use super::Values;
-    use crate::Module;
     use furiosa_opt_std::prelude::*;
-    use std::{borrow::Borrow, marker::PhantomData};
+    use std::marker::PhantomData;
 
     #[derive(DeviceSend)]
     pub struct Timestep {
