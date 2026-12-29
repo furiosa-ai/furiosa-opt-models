@@ -19,9 +19,9 @@ mod request;
 mod text;
 pub(crate) mod video;
 
-pub(crate) use model::{Model, Prompt};
+pub(crate) use model::Model;
 pub(crate) use parameters::HostParameters;
-pub(crate) use request::Request;
+pub(crate) use request::{Prompt, Request};
 
 /// Joined text, audio and video rows of one chip.
 type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;

@@ -2,11 +2,11 @@
 //!
 //! Tokenization, schedules, solver steps, TeaCache, and media packaging belong to the framework.
 //! What a request's denoising steps share is a [`Prompt`] on the host and a [`Request`] on the
-//! chips, which the framework keeps. Component views retain an `Arc<Model>` and execute strictly
+//! chips, whose prompt the first step refines. Component views retain an `Arc<Model>` and execute strictly
 //! `Tensor<device::Dram>` inputs and outputs.
 
 use super::components::Components;
-use super::request::Request;
+use super::request::{Prompt, Request};
 use super::{
     AudioRows, HostParameters, JointRows, VideoRows, audio, denoiser, layout, parameters, video,
 };
@@ -24,41 +24,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
 use tokio::sync::Mutex;
-
-/// One prompt's checked operands, whose refinement needs the device.
-pub(crate) struct Prompt {
-    packing: Packing,
-    positions: Vec<[f64; 3]>,
-    condition: Tensor,
-}
-
-impl Prompt {
-    /// Checks `input` and packs its rows over the chips, on the host alone.
-    pub(crate) fn new(input: &Input) -> Result<Self, Error> {
-        let Input {
-            condition,
-            position,
-        } = input;
-        check_replicated(condition, "condition")?;
-        let tokens = rows(condition, "condition", Dtype::Bf16, Condition::SIZE)?;
-        let packing = Capacity::default().pack(tokens)?;
-        if rows(position, "position", Dtype::F64, 3)? != packing.key_count() {
-            return Err(invalid(format!(
-                "position must be F64 [{}, 3], not {} {:?}",
-                packing.key_count(),
-                position.dtype(),
-                position.shape()
-            )));
-        }
-        let positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(position.bytes()?);
-        layout::check_positions(packing, &positions)?;
-        Ok(Self {
-            packing,
-            positions,
-            condition: condition.clone(),
-        })
-    }
-}
 
 /// Framework component facade retaining the complete four-chip core.
 pub(crate) struct Model {
@@ -85,20 +50,26 @@ impl Model {
         Ok(())
     }
 
-    /// Places `prompt` on the chips: its metadata, and its condition's rows refined and
-    /// distributed.
-    pub(crate) async fn condition(
-        &self,
-        device: &mut Device,
-        prompt: &Prompt,
-    ) -> Result<Request, Error> {
-        let Prompt {
-            packing,
-            positions,
+    /// Checks `input` and packs its rows over the chips, on the host alone.
+    pub(crate) fn pack(&self, input: &Input) -> Result<Prompt, Error> {
+        let Input {
             condition,
-        } = prompt;
-        let components = &self.components;
-        (components.prepare(device, *packing, positions, condition)).await
+            position,
+        } = input;
+        check_replicated(condition, "condition")?;
+        let tokens = rows(condition, "condition", Dtype::Bf16, Condition::SIZE)?;
+        let packing = Capacity::default().pack(tokens)?;
+        if rows(position, "position", Dtype::F64, 3)? != packing.key_count() {
+            return Err(invalid(format!(
+                "position must be F64 [{}, 3], not {} {:?}",
+                packing.key_count(),
+                position.dtype(),
+                position.shape()
+            )));
+        }
+        let positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(position.bytes()?);
+        layout::check_positions(packing, &positions)?;
+        self.components.pack(packing, &positions, condition.clone())
     }
 
     /// Runs one complete denoising step over device tensors.
@@ -108,11 +79,13 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<Output, Error> {
-        let components = &self.components;
+        let weights = &self.components.denoiser;
+        // The refinement and the step each fit beside the request, so neither runs in the other.
+        let text = request.text(weights, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing).await?;
-        let velocities = denoiser::step(&components.denoiser, device, request, &sample).await?;
-        state.finish(device, request.packing, velocities).await
+        let sample = state.upload(device, step, request.packing()).await?;
+        let velocities = denoiser::step(weights, device, request, text, &sample).await?;
+        state.finish(device, request.packing(), velocities).await
     }
 
     /// Runs the embedding stage over device tensors, returning joint hidden rows and the step's
@@ -123,11 +96,11 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<(Tensor, Tensor), Error> {
-        let components = &self.components;
+        let weights = &self.components.denoiser;
+        let text = request.text(weights, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing).await?;
-        let (hidden, time) =
-            denoiser::embed(&components.denoiser, device, request, &sample).await?;
+        let sample = state.upload(device, step, request.packing()).await?;
+        let (hidden, time) = denoiser::embed(weights, device, request, text, &sample).await?;
         Ok((
             Tensor::from_hbm(hidden, HIDDEN.to_vec())?,
             Tensor::from_hbm(time, embedded_time().to_vec())?,
@@ -163,7 +136,7 @@ impl Model {
         let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
         let mut state = self.state.lock().await;
         let velocities = denoiser::head(weights, device, request, &time, &input).await?;
-        state.finish(device, request.packing, velocities).await
+        state.finish(device, request.packing(), velocities).await
     }
 
     /// Encodes 1D I32 device token IDs `[tokens]` into `[tokens, Condition::SIZE]` BF16 on device.

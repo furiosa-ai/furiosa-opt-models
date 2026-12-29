@@ -5,8 +5,8 @@
 //! - Every component's `forward` runs strictly from [`Tensor`] in [`device::Dram`] to [`Tensor`]
 //!   in [`device::Dram`].
 //! - The denoising steps of a request share one [`Metadata`]: `metadata` checks and packs its
-//!   prompt on the host alone, [`Metadata::to_device`] conditions it once, and every step's
-//!   [`Step`] runs beside it.
+//!   prompt on the host alone, [`Metadata::to_device`] copies it, and every step's [`Step`] runs
+//!   beside it. The first step refines the prompt, once for all of them.
 //! - Schedules, solver steps, caching hooks and media packaging stay in the framework.
 
 use crate::Error;
@@ -115,7 +115,7 @@ enum Conditioning {
 }
 
 /// The metadata of one request in memory `X`, which its every denoising step reads: its packed
-/// positions, and on a device its conditioned prompt.
+/// positions, and its prompt, which the first step on a device refines.
 ///
 /// It retains the pipeline that packed it, whose weights take no overwrite until it is dropped.
 #[derive(Clone)]
@@ -136,7 +136,7 @@ impl<X> fmt::Debug for Metadata<X> {
 
 impl Metadata<host::Dram> {
     fn pack(pipeline: &Shared<device::Dram>, input: &Input) -> Result<Self, Error> {
-        let prompt = minimax_h3::Prompt::new(input)?;
+        let prompt = pipeline.model()?.pack(input)?;
         Ok(Self {
             conditioning: Conditioning::Host(Arc::new(prompt)),
             pipeline: pipeline.clone(),
@@ -144,14 +144,13 @@ impl Metadata<host::Dram> {
         })
     }
 
-    /// Place this metadata on `device` and condition its prompt there, once for all of the
-    /// request's steps. The pipeline reserves device memory for one request's, so drop another's
-    /// first.
+    /// Copy this metadata to `device`, launching nothing; the first step that reads it there refines
+    /// its prompt. The pipeline reserves device memory for one request's, so drop another's first.
     pub async fn to_device(&self, device: &mut Device) -> Result<Metadata<device::Dram>, Error> {
         let Conditioning::Host(prompt) = &self.conditioning else {
             unreachable!("host memory holds a packed prompt")
         };
-        let request = self.pipeline.model()?.condition(device, prompt).await?;
+        let request = prompt.to_device(device).await?;
         Ok(Metadata {
             conditioning: Conditioning::Dram(Arc::new(request)),
             pipeline: self.pipeline.clone(),
@@ -161,7 +160,7 @@ impl Metadata<host::Dram> {
 }
 
 impl Metadata<device::Dram> {
-    /// The conditioned request, refused unless `pipeline` conditioned it.
+    /// The placed request, refused unless `pipeline` packed it.
     fn request(&self, pipeline: &Shared<device::Dram>) -> Result<&minimax_h3::Request, Error> {
         if !Arc::ptr_eq(&self.pipeline.parameters, &pipeline.parameters) {
             return Err(Error::InvalidInput(
@@ -169,7 +168,7 @@ impl Metadata<device::Dram> {
             ));
         }
         let Conditioning::Dram(request) = &self.conditioning else {
-            unreachable!("device memory holds a conditioned request")
+            unreachable!("device memory holds a placed request")
         };
         Ok(request)
     }
