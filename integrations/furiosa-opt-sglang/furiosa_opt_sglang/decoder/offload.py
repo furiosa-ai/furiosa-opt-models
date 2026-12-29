@@ -16,10 +16,9 @@ from __future__ import annotations
 
 from collections import deque
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, NoReturn, final
+from typing import TYPE_CHECKING, NoReturn, final
 
 import torch
-from pydantic import ConfigDict, TypeAdapter
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import HybridCacheController
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
@@ -117,14 +116,17 @@ class Strategy(StackStrategy):
 class Host(HostKVCache):
     """A host tier of `cache`'s pages, `ratio` times its tokens or `size` GB when that is set."""
 
+    # Each layer's pages, as `init_kv_buffer` allocated them.
+    kv_buffer: list[engine.Tensor[engine.host.Dram]]
+
     def __init__(self, cache: Cache, ratio: float, size: int, page_size: int) -> None:
         # The platform refuses the memory saver beside this tier, so the storage is never released.
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.layers = cache.storage.layers
         self.accelerator = cache.accelerator
-        # Bytes one page of each layer takes on each chip.
-        self.sizes = [cache.storage.spec.entry_bytes] * len(self.layers)
         self.chips = cache.pages.chips
+        # Bytes one page of one layer takes, every chip's part included.
+        self.page_bytes = cache.storage.spec.entry_bytes * self.chips
         # The copies not yet seen to end, oldest first.
         self.transfers: deque[engine.Submitted] = deque()
         # SGLang's pool reads these while it allocates the pages.
@@ -133,7 +135,7 @@ class Host(HostKVCache):
         super().__init__(
             dtype=cache.dtype,
             device_capacity_tokens=cache.size,
-            size_per_token=sum(self.sizes) * self.chips // page_size,
+            size_per_token=self.page_bytes * len(self.layers) // page_size,
             start_layer=cache.start_layer,
             end_layer=cache.end_layer,
             host_to_device_ratio=ratio,
@@ -150,9 +152,7 @@ class Host(HostKVCache):
 
     @override
     def init_kv_buffer(self) -> list[engine.Tensor[engine.host.Dram]]:
-        return [
-            engine.Tensor.empty([self.page_num, size * self.chips], "uint8") for size in self.sizes
-        ]
+        return [engine.Tensor.empty([self.page_num, self.page_bytes], "uint8") for _ in self.layers]
 
     @override
     def backup_from_device_all_layer(
@@ -165,7 +165,7 @@ class Host(HostKVCache):
         self.settle()
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         moved = runs(device, host, self.chips)
-        for layer, held in zip(self.layers, self.buffers, strict=True):
+        for layer, held in zip(self.layers, self.kv_buffer, strict=True):
             for block, page, length in moved:
                 copy = [(layer[block : block + length], held[page : page + length])]
                 self.transfers.append(self.accelerator.to_host(copy))
@@ -182,7 +182,7 @@ class Host(HostKVCache):
         is_draft: bool = False,
     ) -> None:
         self.settle()
-        layer, held = self.layers[layer_id], self.buffers[layer_id]
+        layer, held = self.layers[layer_id], self.kv_buffer[layer_id]
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         for block, page, length in runs(device, host, self.chips):
             copy = [(held[page : page + length], layer[block : block + length])]
@@ -214,29 +214,18 @@ class Host(HostKVCache):
     get_dummy_flat_data_page = unserved
     set_from_flat_data_page = unserved
 
-    @property
-    def buffers(self) -> list[engine.Tensor[engine.host.Dram]]:
-        """Each layer's pages, as `init_kv_buffer` allocated them."""
-        return self.kv_buffer
-
-
-# The dtypes in which SGLang's pools name token slots.
-SLOTS: Final = frozenset({torch.int32, torch.int64})
-PAGES: Final = TypeAdapter(list[int], config=ConfigDict(strict=True))
-
 
 def pages(indices: torch.Tensor, size: int) -> list[int]:
     """The pages of `size` token slots whose slots `indices` lists, each page whole and in order."""
-    if indices.dim() != 1 or indices.dtype not in SLOTS:
+    if indices.dim() != 1 or indices.dtype not in (torch.int32, torch.int64):
         raise ValueError("hierarchical cache transfers name token slots by a 1-D integer tensor")
     if len(indices) % size:
         raise ValueError("hierarchical cache transfers move whole pages")
     rows = indices.reshape(-1, size)
-    first = rows[:, :1]
-    offsets = torch.arange(size, dtype=rows.dtype).expand_as(rows)
-    if (first % size).any() or not torch.equal(rows - first, offsets):
+    named = rows[:, :1] // size
+    if not torch.equal(rows, named * size + torch.arange(size, dtype=rows.dtype)):
         raise ValueError("a hierarchical cache page is a page's consecutive token slots")
-    return PAGES.validate_python((first.flatten() // size).tolist())
+    return named.flatten().tolist()
 
 
 def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:
