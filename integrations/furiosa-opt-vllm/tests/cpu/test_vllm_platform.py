@@ -1,5 +1,4 @@
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Final, Literal, TypedDict, get_args
 
 import pytest
@@ -41,7 +40,6 @@ from furiosa_opt_vllm.decoder import offload
 from furiosa_opt_vllm.decoder.contracts import Placement, Section
 from furiosa_opt_vllm.decoder.options import quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
-from furiosa_opt_vllm.encoder import admit as encoder
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -110,12 +108,28 @@ def test_refuses_unserved_requests(
     assert error.value.option == option
 
 
-def test_refuses_tensor_parallel_encoder_only() -> None:
-    """The encoder-only loader uses rank 0's chip and refuses tensor parallelism it cannot honor."""
-    config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
-    with pytest.raises(Refused) as error:
-        encoder.options(config)
-    assert error.value.option == "tensor_parallel_size"
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("option", "value"), [("tensor_parallel_size", 2), ("quantization", "fp8_per_tensor")]
+)
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+def test_refuses_encoder_only_load_options(tmp_path: Path, option: str, value: object) -> None:
+    """An encoder-only instance loads a BF16 checkpoint's own weights on rank 0's chip alone."""
+    config = AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+    )
+    del config.quantization_config
+    config.save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector", ec_role="ec_producer"
+        ),
+    )
+    setattr(arguments, option, value)
+    assert refusal(arguments) == option
 
 
 @pytest.mark.usefixtures("platform_env")

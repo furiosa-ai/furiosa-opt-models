@@ -1,99 +1,69 @@
-"""Draft tokenizer compatibility checks without loading engine models or opening devices."""
+"""Draft models that cannot share the target's chips, block tables or token IDs, refused before a
+device opens."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+import json
+from pathlib import Path
 
 import pytest
+from huggingface_hub import hf_hub_download
 from integrations.conftest import INVENTORY
-from vllm import tokenizers
+from test_vllm_platform import refused
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.contracts import Section
+from furiosa_opt_vllm.decoder.draft import paged_blocks, validate_draft_decoder
 from furiosa_opt_vllm.decoder.drafter import Drafter
-from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
-if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+MODEL = "Qwen/Qwen3-0.6B"
 
 
-def model(tokenizer: str) -> SimpleNamespace:
-    """Resolved tokenizer settings consumed by vLLM's tokenizer factory."""
-    return SimpleNamespace(
-        tokenizer=tokenizer,
-        tokenizer_revision=None,
-        tokenizer_mode="auto",
-        trust_remote_code=False,
-        get_vocab_size=lambda: 2,
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("method", [None, "ngram"])
+def test_refuses_draft_placement_without_draft_model(served: Path, method: str | None) -> None:
+    """A draft-only placement cannot silently do nothing for another method."""
+    settings = None if method is None else {"method": method, "num_speculative_tokens": 2}
+    refusal = refused(
+        EngineArgs(
+            model=str(served),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            speculative_config=settings,
+            additional_config={"furiosa": {"draft_placement": {"chips": [3], "pes": [0, 8]}}},
+        )
+    )
+    assert (refusal.option, refusal.requirement) == (
+        "additional_config.furiosa.draft_placement",
+        "requires speculative_config.method=draft_model",
     )
 
 
-def test_refuses_different_token_to_id_mappings_before_opening_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    vocabularies = {
-        "target": {"a": 0, "b": 1},
-        "draft": {"b": 0, "a": 1},
-    }
-
-    def get_tokenizer(path: str, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(get_vocab=lambda: vocabularies[path])
-
-    monkeypatch.setattr(tokenizers, "get_tokenizer", get_tokenizer)
-
-    def fail_if_loaded(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("tokenizer mismatch must be refused before opening or loading the draft")
-
-    monkeypatch.setattr(engine, "Device", fail_if_loaded)
-    monkeypatch.setattr(engine, "CausalLM", fail_if_loaded)
-    monkeypatch.setattr(checkpoint, "located", fail_if_loaded)
-    placement = engine.Placement([0], range(8))
-    device = SimpleNamespace(placement=placement)
-    target = cast(
-        Decoder,
-        cast(
-            object,
-            SimpleNamespace(
-                model=object(),
-                loaded=object(),
-                vocabulary=2,
-                device=device,
-            ),
-        ),
-    )
-    draft_model = model("draft")
-    draft = cast(
-        Draft,
-        cast(
-            object,
-            SimpleNamespace(
-                model=draft_model,
-                placement=SimpleNamespace(chips=(1,), pes=(0, 8)),
-                parallel=SimpleNamespace(tensor_parallel_size=1),
-            ),
-        ),
-    )
-
-    with pytest.raises(Refused, match="matching target and draft token-to-ID mappings"):
-        _ = Drafter.load(draft, target, cast("ModelConfig", cast(object, model("target"))))
+def test_refuses_unlike_caches_and_windows() -> None:
+    """A draft model needs paged caches of the target's blocks and a window of the target's
+    context."""
+    path = hf_hub_download(MODEL, "config.json", revision=INVENTORY.revisions[MODEL])
+    config = json.loads(Path(path).read_bytes())
+    spec = engine.CausalLM(engine.Checkpoint({"config.json": config}, {})).spec
+    validate_draft_decoder(spec, spec, spec.window)
+    with pytest.raises(ValueError, match="shorter than required context"):
+        validate_draft_decoder(spec, spec, spec.window + 1)
+    with pytest.raises(ValueError, match="draft decoder requires paged attention caches"):
+        _ = paged_blocks([*spec.cache, engine.decoder.cache.Spec.Recurrent([1], 64)], "draft")
 
 
-def test_refuses_tokenless_target_before_opening_device() -> None:
+@pytest.mark.usefixtures("platform_env")
+def test_refuses_tokenless_target() -> None:
+    """A target that keeps no attention cache of token IDs takes no draft model."""
+    source = {"model": MODEL, "revision": INVENTORY.revisions[MODEL]}
     config = EngineArgs(
-        model="Qwen/Qwen3-0.6B",
-        revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
+        **source,
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        speculative_config={
-            "method": "draft_model",
-            "model": "Qwen/Qwen3-0.6B",
-            "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
-            "num_speculative_tokens": 3,
-        },
+        speculative_config={"method": "draft_model", "num_speculative_tokens": 3, **source},
     ).create_engine_config()
     draft = speculative(config, Section.parse(config))
     assert isinstance(draft, Draft)
