@@ -16,14 +16,14 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// Relative-position causal decoder with final normalization and vocabulary scores.
-pub type Model<Vocabulary, Width, KvWidth, Heads, Buckets, F, const LAYERS: usize> =
+pub type Model<Vocabulary, Width, KvWidth, Heads, Buckets, F, S, const LAYERS: usize> =
     language::Readout<
         Body<
             Decoder<Vocabulary, Width, KvWidth, Heads, F, LAYERS>,
             Norm<Width>,
             relative::Bias<relative::Table<Buckets, Heads>, false>,
         >,
-        Head<Vocabulary, Width>,
+        Head<Vocabulary, Width, S>,
     >;
 
 /// Decoder body sharing one relative-position bias across its layers.
@@ -142,16 +142,17 @@ where
     }
 }
 
-/// Optional tied-embedding scaling followed by the vocabulary projection.
+/// The scaling `S` of a head that reads the token table, then the vocabulary projection.
 #[derive(DeviceSend)]
-pub struct Head<Vocabulary: AxisName, Width: AxisName> {
-    pub scale: Scale,
+pub struct Head<Vocabulary: AxisName, Width: AxisName, S = Scale> {
+    pub scale: S,
     pub projection: Linear<Width, Vocabulary>,
 }
 
-impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName> Module<I> for Head<Vocabulary, Width>
+impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName, S> Module<I>
+    for Head<Vocabulary, Width, S>
 where
-    Scale: Module<I, Output = Scaled>,
+    S: Module<I, Output = Scaled>,
     Linear<Width, Vocabulary>: Module<Scaled, Output = Out>,
 {
     type Output = Out;

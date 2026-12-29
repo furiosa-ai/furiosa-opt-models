@@ -1,8 +1,12 @@
-//! Each Whisper size parses its own published config alone.
+//! Each Whisper model parses its own published config alone.
 
 use std::io;
 
-use furiosa_opt_kernels::models::encoder_decoder::whisper;
+use furiosa_opt_kernels::models::encoder_decoder::whisper::Model;
+use furiosa_opt_kernels::ops::attention::geometry::{Heads, Hidden, Vocabulary};
+use furiosa_opt_kernels::ops::pointwise::activation::Gelu;
+use furiosa_opt_kernels::ops::swiglu::Intermediate;
+use furiosa_opt_std::prelude::*;
 use serde_json::{Value, json};
 
 use super::{Published, accepts, refuses_by_difference};
@@ -16,36 +20,54 @@ const WHISPER_TINY_EN: Published = Published::new(
     "87c7102498dcde7456f24cfd30239ca606ed9063",
 );
 
-/// Every published size: its checkpoint and its parser.
-const SIZES: [(Published, fn(&Value) -> io::Result<()>); 2] = [
-    (WHISPER_TINY, accepts::<whisper::Size<"tiny">>),
-    (WHISPER_TINY_EN, accepts::<whisper::Size<"tiny.en">>),
+axes![Mels = 80, Frames = 1500, Positions = 448];
+
+/// The published model over `V` tokens.
+type Tiny<const V: usize> = Model<
+    Vocabulary<V>,
+    Hidden<384>,
+    Mels,
+    Frames,
+    Positions,
+    Intermediate<1536>,
+    Intermediate<1536>,
+    Heads<6>,
+    Heads<6>,
+    Gelu,
+    4,
+    4,
+>;
+
+/// Every published checkpoint and the parser of its model.
+const MODELS: [(Published, fn(&Value) -> io::Result<()>); 2] = [
+    (WHISPER_TINY, accepts::<Tiny<51865>>),
+    (WHISPER_TINY_EN, accepts::<Tiny<51864>>),
 ];
 
-/// Each size parses its published checkpoint's config, and the other size refuses it by a field
-/// they differ in, with both values: one size serves each published checkpoint.
+/// Each model parses its published checkpoint's config, and the other refuses it by a field they
+/// differ in, with both values: one model serves each published checkpoint.
 #[test]
-fn each_size_reads_its_published_config_alone() {
-    let configs: Vec<Value> = SIZES
+fn each_model_reads_its_published_config_alone() {
+    let configs: Vec<Value> = MODELS
         .iter()
         .map(|(published, _)| published.config())
         .collect();
     for (served, document) in configs.iter().enumerate() {
-        for (size, (published, parse)) in SIZES.iter().enumerate() {
-            match (size == served, parse(document)) {
+        for (model, (published, parse)) in MODELS.iter().enumerate() {
+            match (model == served, parse(document)) {
                 (true, Ok(())) => {}
                 (false, Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                    refuses_by_difference(&error, document, &configs[size]);
+                    refuses_by_difference(&error, document, &configs[model]);
                 }
-                (_, parsed) => panic!("{published:?}'s size on config {served}: {parsed:?}"),
+                (_, parsed) => panic!("{published:?}'s model on config {served}: {parsed:?}"),
             }
         }
     }
 }
 
-/// A config the tiny size does not serve is refused, each case by its kind and reason.
+/// A config the model does not serve is refused, each case by its kind and reason.
 #[test]
-fn refuses_what_the_size_does_not_hold() {
+fn refuses_what_the_model_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = WHISPER_TINY.config();
     let cases = [
@@ -53,79 +75,79 @@ fn refuses_what_the_size_does_not_hold() {
             "model_type",
             json!("t5"),
             InvalidData,
-            "model_type: t5, the size tiny is whisper",
+            "model_type: t5, the model is whisper",
         ),
         (
             "d_model",
             json!(512),
             InvalidData,
-            "d_model: 512, the size tiny holds 384",
+            "d_model: 512, the model holds 384",
         ),
         (
             "encoder_layers",
             json!(6),
             InvalidData,
-            "encoder_layers: 6, the size tiny holds 4",
+            "encoder_layers: 6, the model holds 4",
         ),
         (
             "decoder_layers",
             json!(6),
             InvalidData,
-            "decoder_layers: 6, the size tiny holds 4",
+            "decoder_layers: 6, the model holds 4",
         ),
         (
             "encoder_attention_heads",
             json!(8),
             InvalidData,
-            "encoder_attention_heads: 8, the size tiny holds 6",
+            "encoder_attention_heads: 8, the model holds 6",
         ),
         (
             "decoder_attention_heads",
             json!(8),
             InvalidData,
-            "decoder_attention_heads: 8, the size tiny holds 6",
+            "decoder_attention_heads: 8, the model holds 6",
         ),
         (
             "encoder_ffn_dim",
             json!(2048),
             InvalidData,
-            "encoder_ffn_dim: 2048, the size tiny holds 1536",
+            "encoder_ffn_dim: 2048, the model holds 1536",
         ),
         (
             "decoder_ffn_dim",
             json!(2048),
             InvalidData,
-            "decoder_ffn_dim: 2048, the size tiny holds 1536",
+            "decoder_ffn_dim: 2048, the model holds 1536",
         ),
         (
             "num_mel_bins",
             json!(128),
             InvalidData,
-            "num_mel_bins: 128, the size tiny holds 80",
+            "num_mel_bins: 128, the model holds 80",
         ),
         (
             "max_source_positions",
             json!(3000),
             InvalidData,
-            "max_source_positions: 3000, the size tiny holds 1500",
+            "max_source_positions: 3000, the model holds 1500",
         ),
         (
             "max_target_positions",
             json!(896),
             InvalidData,
-            "max_target_positions: 896, the size tiny holds 448",
+            "max_target_positions: 896, the model holds 448",
         ),
         (
             "vocab_size",
             json!(51866),
             InvalidData,
-            "vocab_size: 51866, the size tiny holds 51865",
+            "vocab_size: 51866, the model holds 51865",
         ),
         (
             "tie_word_embeddings",
             json!(false),
             InvalidData,
-            "tie_word_embeddings: false, the size ties: true",
+            "tie_word_embeddings: false, the model ties: true",
         ),
         (
             "activation_function",
@@ -143,7 +165,7 @@ fn refuses_what_the_size_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut document = published.clone();
         document[key] = value;
-        let error = accepts::<whisper::Size<"tiny">>(&document).unwrap_err();
+        let error = accepts::<Tiny<51865>>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

@@ -1,8 +1,13 @@
-//! Each T5 and mT5 size parses its own published config alone.
+//! Each T5 and mT5 model parses its own published config alone.
 
 use std::io;
 
-use furiosa_opt_kernels::models::encoder_decoder::{mt5, t5};
+use furiosa_opt_kernels::models::encoder_decoder::mt5;
+use furiosa_opt_kernels::models::encoder_decoder::t5::{Dense, Gated, Model, Vocabulary};
+use furiosa_opt_kernels::ops::attention::geometry::{Heads, Hidden, QueryWidth};
+use furiosa_opt_kernels::ops::pointwise::activation::{NewGelu, Relu};
+use furiosa_opt_kernels::ops::pointwise::multiply::Scale;
+use furiosa_opt_kernels::ops::swiglu::Intermediate;
 use serde_json::{Value, json};
 
 use super::{Published, accepts, refuses_by_difference};
@@ -52,45 +57,150 @@ const MT5_LARGE: Published = Published::new(
     "50b7223e98fcd124b0cabb1ec81bc6324c7df107",
 );
 
-/// Every published size: its checkpoint and its parser.
-const SIZES: [(Published, fn(&Value) -> io::Result<()>); 11] = [
-    (T5_SMALL, accepts::<t5::Size<"small">>),
-    (T5_BASE, accepts::<t5::Size<"base">>),
-    (T5_LARGE, accepts::<t5::Size<"large">>),
-    (T5_V1_1_SMALL, accepts::<t5::Size<"v1_1-small">>),
-    (T5_V1_1_BASE, accepts::<t5::Size<"v1_1-base">>),
-    (T5_V1_1_LARGE, accepts::<t5::Size<"v1_1-large">>),
-    (T5_V1_1_XL, accepts::<t5::Size<"v1_1-xl">>),
-    (T5_V1_1_XXL, accepts::<t5::Size<"v1_1-xxl">>),
-    (MT5_SMALL, accepts::<mt5::Size<"small">>),
-    (MT5_BASE, accepts::<mt5::Size<"base">>),
-    (MT5_LARGE, accepts::<mt5::Size<"large">>),
+type T5Small = Model<
+    Vocabulary,
+    Hidden<512>,
+    QueryWidth<512>,
+    Heads<8>,
+    Dense<Hidden<512>, Intermediate<2048>, Relu>,
+    Scale,
+    6,
+    6,
+>;
+type T5Base = Model<
+    Vocabulary,
+    Hidden<768>,
+    QueryWidth<768>,
+    Heads<12>,
+    Dense<Hidden<768>, Intermediate<3072>, Relu>,
+    Scale,
+    12,
+    12,
+>;
+type T5Large = Model<
+    Vocabulary,
+    Hidden<1024>,
+    QueryWidth<1024>,
+    Heads<16>,
+    Dense<Hidden<1024>, Intermediate<4096>, Relu>,
+    Scale,
+    24,
+    24,
+>;
+type GatedSmall = Model<
+    Vocabulary,
+    Hidden<512>,
+    QueryWidth<384>,
+    Heads<6>,
+    Gated<Hidden<512>, Intermediate<1024>, NewGelu>,
+    (),
+    8,
+    8,
+>;
+type GatedBase = Model<
+    Vocabulary,
+    Hidden<768>,
+    QueryWidth<768>,
+    Heads<12>,
+    Gated<Hidden<768>, Intermediate<2048>, NewGelu>,
+    (),
+    12,
+    12,
+>;
+type GatedLarge = Model<
+    Vocabulary,
+    Hidden<1024>,
+    QueryWidth<1024>,
+    Heads<16>,
+    Gated<Hidden<1024>, Intermediate<2816>, NewGelu>,
+    (),
+    24,
+    24,
+>;
+type GatedXl = Model<
+    Vocabulary,
+    Hidden<2048>,
+    QueryWidth<2048>,
+    Heads<32>,
+    Gated<Hidden<2048>, Intermediate<5120>, NewGelu>,
+    (),
+    24,
+    24,
+>;
+type GatedXxl = Model<
+    Vocabulary,
+    Hidden<4096>,
+    QueryWidth<4096>,
+    Heads<64>,
+    Gated<Hidden<4096>, Intermediate<10240>, NewGelu>,
+    (),
+    24,
+    24,
+>;
+type Mt5Small = mt5::Model<
+    Hidden<512>,
+    QueryWidth<384>,
+    Heads<6>,
+    Gated<Hidden<512>, Intermediate<1024>, NewGelu>,
+    8,
+    8,
+>;
+type Mt5Base = mt5::Model<
+    Hidden<768>,
+    QueryWidth<768>,
+    Heads<12>,
+    Gated<Hidden<768>, Intermediate<2048>, NewGelu>,
+    12,
+    12,
+>;
+type Mt5Large = mt5::Model<
+    Hidden<1024>,
+    QueryWidth<1024>,
+    Heads<16>,
+    Gated<Hidden<1024>, Intermediate<2816>, NewGelu>,
+    24,
+    24,
+>;
+
+/// Every published checkpoint and the parser of its model.
+const MODELS: [(Published, fn(&Value) -> io::Result<()>); 11] = [
+    (T5_SMALL, accepts::<T5Small>),
+    (T5_BASE, accepts::<T5Base>),
+    (T5_LARGE, accepts::<T5Large>),
+    (T5_V1_1_SMALL, accepts::<GatedSmall>),
+    (T5_V1_1_BASE, accepts::<GatedBase>),
+    (T5_V1_1_LARGE, accepts::<GatedLarge>),
+    (T5_V1_1_XL, accepts::<GatedXl>),
+    (T5_V1_1_XXL, accepts::<GatedXxl>),
+    (MT5_SMALL, accepts::<mT5Small>),
+    (MT5_BASE, accepts::<mT5Base>),
+    (MT5_LARGE, accepts::<mT5Large>),
 ];
 
-/// Each size parses its published checkpoint's config, and every other size refuses it by a field
-/// they differ in, with both values: one size serves each published checkpoint.
+/// Each model parses its published checkpoint's config, and every other refuses it by a field they
+/// differ in, with both values: one model serves each published checkpoint.
 #[test]
-fn each_size_reads_its_published_config_alone() {
-    let configs: Vec<Value> = SIZES
+fn each_model_reads_its_published_config_alone() {
+    let configs: Vec<Value> = MODELS
         .iter()
         .map(|(published, _)| published.config())
         .collect();
     for (served, document) in configs.iter().enumerate() {
-        for (size, (published, parse)) in SIZES.iter().enumerate() {
-            match (size == served, parse(document)) {
+        for (model, (published, parse)) in MODELS.iter().enumerate() {
+            match (model == served, parse(document)) {
                 (true, Ok(())) => {}
                 (false, Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                    refuses_by_difference(&error, document, &configs[size]);
+                    refuses_by_difference(&error, document, &configs[model]);
                 }
-                (_, parsed) => panic!("{published:?}'s size on config {served}: {parsed:?}"),
+                (_, parsed) => panic!("{published:?}'s model on config {served}: {parsed:?}"),
             }
         }
     }
 }
 
-/// A config the v1.0 small size does not serve is refused, each case by its kind and reason.
+/// A config the model does not serve is refused, each case by its kind and reason.
 #[test]
-fn refuses_what_the_size_does_not_hold() {
+fn refuses_what_the_model_does_not_hold() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = T5_SMALL.config();
     let cases = [
@@ -98,73 +208,73 @@ fn refuses_what_the_size_does_not_hold() {
             "model_type",
             json!("mt5"),
             InvalidData,
-            "model_type: mt5, the size small is t5",
+            "model_type: mt5, the model is t5",
         ),
         (
             "d_model",
             json!(768),
             InvalidData,
-            "d_model: 768, the size small holds 512",
+            "d_model: 768, the model holds 512",
         ),
         (
             "d_ff",
             json!(1024),
             InvalidData,
-            "d_ff: 1024, the size small holds 2048",
+            "d_ff: 1024, the model holds 2048",
         ),
         (
             "d_kv",
             json!(128),
             InvalidData,
-            "d_kv: 128, the size small holds 64",
+            "d_kv: 128, the model holds 64",
         ),
         (
             "num_heads",
             json!(6),
             InvalidData,
-            "num_heads: 6, the size small holds 8",
+            "num_heads: 6, the model holds 8",
         ),
         (
             "num_layers",
             json!(8),
             InvalidData,
-            "num_layers: 8, the size small holds 6",
+            "num_layers: 8, the model holds 6",
         ),
         (
             "num_decoder_layers",
             json!(8),
             InvalidData,
-            "num_decoder_layers: 8, the size small holds 6",
+            "num_decoder_layers: 8, the model holds 6",
         ),
         (
             "vocab_size",
             json!(250112),
             InvalidData,
-            "vocab_size: 250112, the size small holds 32128",
+            "vocab_size: 250112, the model holds 32128",
         ),
         (
             "relative_attention_num_buckets",
             json!(64),
             InvalidData,
-            "relative_attention_num_buckets: 64, the size small holds 32",
+            "relative_attention_num_buckets: 64, the model holds 32",
         ),
         (
             "relative_attention_max_distance",
             json!(256),
             InvalidData,
-            "relative_attention_max_distance: 256, the size small holds 128",
+            "relative_attention_max_distance: 256, the model holds 128",
         ),
         (
             "layer_norm_epsilon",
             json!(1e-5),
             InvalidData,
-            "layer_norm_epsilon: 0.00001, the size small holds 1e-6",
+            "layer_norm_epsilon: 0.00001, the model holds 1e-6",
         ),
         (
             "feed_forward_proj",
             json!("gated-gelu"),
             InvalidData,
-            "feed_forward_proj: gated-gelu, the size small holds relu",
+            "feed_forward_proj: gated-gelu, the model holds relu",
         ),
         (
             "feed_forward_proj",
@@ -176,41 +286,41 @@ fn refuses_what_the_size_does_not_hold() {
             "tie_word_embeddings",
             json!(false),
             InvalidData,
-            "tie_word_embeddings: false, the size small ties: true",
+            "tie_word_embeddings: false, the model ties: true",
         ),
         (
             "scale_decoder_outputs",
             json!(false),
             InvalidData,
-            "scale_decoder_outputs: false, the size small ties: true",
+            "scale_decoder_outputs: false, the model ties: true",
         ),
     ];
     for (key, value, kind, reason) in cases {
         let mut document = published.clone();
         document[key] = value;
-        let error = accepts::<t5::Size<"small">>(&document).unwrap_err();
+        let error = accepts::<T5Small>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }
-    // `T5Config` ties by default, which the untied v1.1 sizes do not.
+    // `T5Config` ties by default, which a model with a head of its own does not.
     let mut untied = T5_V1_1_SMALL.config();
     untied
         .as_object_mut()
         .unwrap()
         .remove("tie_word_embeddings");
-    let error = accepts::<t5::Size<"v1_1-small">>(&untied).unwrap_err();
-    let refused = "tie_word_embeddings: true, the size v1_1-small ties: false".to_owned();
+    let error = accepts::<GatedSmall>(&untied).unwrap_err();
+    let refused = "tie_word_embeddings: true, the model ties: false".to_owned();
     assert_eq!((error.kind(), error.to_string()), (InvalidData, refused));
 }
 
 /// An absent key holds the default of the config class `model_type` names: an mT5-base config
-/// without `d_ff` declares `MT5Config`'s 1024, which the size does not hold, not `T5Config`'s 2048,
+/// without `d_ff` declares `MT5Config`'s 1024, which the model does not hold, not `T5Config`'s 2048,
 /// which it does.
 #[test]
 fn absent_key_holds_its_config_class_default() {
     let mut document = MT5_BASE.config();
     document.as_object_mut().unwrap().remove("d_ff");
-    let error = accepts::<mt5::Size<"base">>(&document).unwrap_err();
+    let error = accepts::<mT5Base>(&document).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-    assert_eq!(error.to_string(), "d_ff: 1024, the size base holds 2048");
+    assert_eq!(error.to_string(), "d_ff: 1024, the model holds 2048");
 }

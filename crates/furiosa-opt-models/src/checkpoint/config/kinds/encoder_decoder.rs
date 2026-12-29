@@ -3,10 +3,18 @@
 
 pub(crate) mod t5 {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::encoder_decoder::t5::{Buckets, FORMS, Geometry, Head, Size};
+    use furiosa_opt_kernels::models::encoder_decoder::t5::{
+        Buckets, Dense, Gated, Head, Model, Vocabulary,
+    };
+    use furiosa_opt_kernels::ops::pointwise::activation::{NewGelu, Relu};
+    use furiosa_opt_kernels::ops::pointwise::multiply::Scale;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
+
+    /// The feed-forwards of the T5 model, by `feed_forward_proj`: two projections around a ReLU, or a
+    /// GELU-gated pair before the output projection.
+    pub(crate) const FORMS: [&str; 2] = ["relu", "gated-gelu"];
 
     const DISTANCE: usize = 128;
     const EPSILON: usize = 1e-6_f32.to_bits() as usize;
@@ -59,17 +67,59 @@ pub(crate) mod t5 {
         feed_forward_proj: "relu",
     };
 
+    /// What a feed-forward of the T5 model fixes of its config.
+    pub(crate) trait FeedForward {
+        /// `d_ff`.
+        type Intermediate: AxisName;
+        /// `feed_forward_proj`, one of [`FORMS`].
+        const FORM: &'static str;
+    }
+
+    impl<W: AxisName, I: AxisName> FeedForward for Dense<W, I, Relu> {
+        type Intermediate = I;
+        const FORM: &'static str = FORMS[0];
+    }
+
+    impl<W: AxisName, I: AxisName> FeedForward for Gated<W, I, NewGelu> {
+        type Intermediate = I;
+        const FORM: &'static str = FORMS[1];
+    }
+
+    /// The scaling of the decoder's rows before a head.
+    pub(crate) trait Scaling {
+        /// Whether the head reads the token table, before which the rows are scaled.
+        const TIED: bool;
+    }
+
+    impl Scaling for Scale {
+        const TIED: bool = true;
+    }
+
+    impl Scaling for () {
+        const TIED: bool = false;
+    }
+
     impl Hf {
-        /// Refuses a config, absent keys read as `defaults`, whose values the size `G` does not
-        /// hold (invalid) or whose feed-forward form [`FORMS`] lacks (unsupported).
-        pub(crate) fn check<G: Geometry>(&self, defaults: &Defaults) -> io::Result<()> {
+        /// Refuses a config, absent keys read as `defaults`, whose values a model of `kind` over
+        /// these axes, `E` encoder and `D` decoder layers does not hold (invalid) or whose
+        /// feed-forward form [`FORMS`] lacks (unsupported).
+        pub(crate) fn check<
+            V: AxisName,
+            W: AxisName,
+            H: AxisName,
+            F: FeedForward,
+            const E: usize,
+            const D: usize,
+        >(
+            &self,
+            kind: &str,
+            defaults: &Defaults,
+        ) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-            if self.model_type != G::MODEL_TYPE {
+            if self.model_type != kind {
                 return Err(invalid(format!(
-                    "model_type: {}, the size {} is {}",
-                    self.model_type,
-                    G::SIZE,
-                    G::MODEL_TYPE
+                    "model_type: {}, the model is {kind}",
+                    self.model_type
                 )));
             }
             let layers = self.num_layers.unwrap_or(defaults.num_layers);
@@ -77,29 +127,25 @@ pub(crate) mod t5 {
                 (
                     "vocab_size",
                     self.vocab_size.unwrap_or(defaults.vocab_size),
-                    G::Vocabulary::SIZE,
+                    V::SIZE,
                 ),
-                (
-                    "d_model",
-                    self.d_model.unwrap_or(defaults.d_model),
-                    G::Hidden::SIZE,
-                ),
+                ("d_model", self.d_model.unwrap_or(defaults.d_model), W::SIZE),
                 ("d_kv", self.d_kv.unwrap_or(defaults.d_kv), Head::SIZE),
                 (
                     "d_ff",
                     self.d_ff.unwrap_or(defaults.d_ff),
-                    G::Intermediate::SIZE,
+                    F::Intermediate::SIZE,
                 ),
                 (
                     "num_heads",
                     self.num_heads.unwrap_or(defaults.num_heads),
-                    G::Heads::SIZE,
+                    H::SIZE,
                 ),
-                ("num_layers", layers, G::LAYERS),
+                ("num_layers", layers, E),
                 (
                     "num_decoder_layers",
                     self.num_decoder_layers.unwrap_or(layers),
-                    G::DECODER_LAYERS,
+                    D,
                 ),
                 (
                     "relative_attention_num_buckets",
@@ -119,8 +165,7 @@ pub(crate) mod t5 {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {} holds {held}",
-                    G::SIZE
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             let epsilon = self
@@ -128,20 +173,18 @@ pub(crate) mod t5 {
                 .unwrap_or(defaults.layer_norm_epsilon);
             if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "layer_norm_epsilon: {epsilon}, the size {} holds 1e-6",
-                    G::SIZE
+                    "layer_norm_epsilon: {epsilon}, the model holds 1e-6"
                 )));
             }
             let form = self
                 .feed_forward_proj
                 .as_deref()
                 .unwrap_or(defaults.feed_forward_proj);
-            match (form == G::FEED_FORWARD, FORMS.contains(&form)) {
+            match (form == F::FORM, FORMS.contains(&form)) {
                 (true, _) => Ok(()),
                 (false, true) => Err(invalid(format!(
-                    "feed_forward_proj: {form}, the size {} holds {}",
-                    G::SIZE,
-                    G::FEED_FORWARD
+                    "feed_forward_proj: {form}, the model holds {}",
+                    F::FORM
                 ))),
                 (false, false) => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -154,29 +197,32 @@ pub(crate) mod t5 {
         }
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<
+        W: AxisName,
+        Q: AxisName,
+        H: AxisName,
+        F: FeedForward,
+        S: Scaling,
+        const E: usize,
+        const D: usize,
+    > Family for Model<Vocabulary, W, Q, H, F, S, E, D>
     {
         type Hf = Hf;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config of the size's values and tying: a tied head scales the decoder's rows unless
+        /// A config of the model's values and tying: a tied head scales the decoder's rows unless
         /// `scale_decoder_outputs`, or else `tie_word_embeddings`, is false.
-        fn narrow(hf: Hf) -> io::Result<Self> {
-            hf.check::<Self>(&DEFAULTS)?;
+        fn narrow(hf: Hf) -> io::Result<()> {
+            hf.check::<Vocabulary, W, H, F, E, D>("t5", &DEFAULTS)?;
             let (key, tied) = match (hf.scale_decoder_outputs, hf.tie_word_embeddings) {
                 (Some(scaled), _) => ("scale_decoder_outputs", scaled),
                 (None, tied) => ("tie_word_embeddings", tied.unwrap_or(true)),
             };
-            match tied == Self::TIED_EMBEDDINGS {
-                true => Ok(Size),
+            match tied == S::TIED {
+                true => Ok(()),
                 false => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "{key}: {tied}, the size {N} ties: {}",
-                        Self::TIED_EMBEDDINGS
-                    ),
+                    format!("{key}: {tied}, the model ties: {}", S::TIED),
                 )),
             }
         }
@@ -184,10 +230,10 @@ pub(crate) mod t5 {
 }
 
 pub(crate) mod mt5 {
-    use super::t5::{Defaults, Hf};
+    use super::t5::{Defaults, FORMS, FeedForward, Hf};
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::encoder_decoder::mt5::Size;
-    use furiosa_opt_kernels::models::encoder_decoder::t5::{FORMS, Geometry};
+    use furiosa_opt_kernels::models::encoder_decoder::mt5::{Model, Vocabulary};
+    use furiosa_opt_std::prelude::AxisName;
     use std::io;
 
     /// `MT5Config`'s defaults: mT5-small's geometry, with a gated GELU feed-forward.
@@ -204,28 +250,28 @@ pub(crate) mod mt5 {
         feed_forward_proj: FORMS[1],
     };
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<W: AxisName, Q: AxisName, H: AxisName, F: FeedForward, const E: usize, const D: usize>
+        Family for Model<W, Q, H, F, E, D>
     {
         type Hf = Hf;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values.
-        fn narrow(hf: Hf) -> io::Result<Self> {
-            hf.check::<Self>(&DEFAULTS).map(|()| Size)
+        /// A config is of the model when it declares the model's values.
+        fn narrow(hf: Hf) -> io::Result<()> {
+            hf.check::<Vocabulary, W, H, F, E, D>("mt5", &DEFAULTS)
         }
     }
 }
 
 pub(crate) mod whisper {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::encoder_decoder::whisper::{Geometry, Size};
+    use furiosa_opt_kernels::models::encoder_decoder::whisper::Model;
+    use furiosa_opt_kernels::ops::pointwise::activation::Gelu;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 
-    /// What a Whisper checkpoint's config declares that its size fixes, and the features Whisper
+    /// What a Whisper checkpoint's config declares that the model fixes, and the features Whisper
     /// does not serve; an absent key holds `WhisperConfig`'s default, whisper-tiny's.
     #[derive(Deserialize)]
     #[serde(default)]
@@ -270,88 +316,92 @@ pub(crate) mod whisper {
         }
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<
+        V: AxisName,
+        W: AxisName,
+        M: AxisName,
+        S: AxisName,
+        P: AxisName,
+        EncoderIntermediate: AxisName,
+        DecoderIntermediate: AxisName,
+        EncoderHeads: AxisName,
+        DecoderHeads: AxisName,
+        const E: usize,
+        const D: usize,
+    > Family
+        for Model<
+            V,
+            W,
+            M,
+            S,
+            P,
+            EncoderIntermediate,
+            DecoderIntermediate,
+            EncoderHeads,
+            DecoderHeads,
+            Gelu,
+            E,
+            D,
+        >
     {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, a head tied to the token
+        /// A config is of the model when it declares the model's values, a head tied to the token
         /// table and none of the features Whisper does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
             if config.model_type != "whisper" {
                 return Err(invalid(format!(
-                    "model_type: {}, the size {N} is whisper",
+                    "model_type: {}, the model is whisper",
                     config.model_type
                 )));
             }
             let fixed = [
-                ("d_model", config.d_model, <Self as Geometry>::Hidden::SIZE),
-                ("encoder_layers", config.encoder_layers, Self::LAYERS),
-                (
-                    "decoder_layers",
-                    config.decoder_layers,
-                    Self::DECODER_LAYERS,
-                ),
+                ("d_model", config.d_model, W::SIZE),
+                ("encoder_layers", config.encoder_layers, E),
+                ("decoder_layers", config.decoder_layers, D),
                 (
                     "encoder_attention_heads",
                     config.encoder_attention_heads,
-                    <Self as Geometry>::Heads::SIZE,
+                    EncoderHeads::SIZE,
                 ),
                 (
                     "decoder_attention_heads",
                     config.decoder_attention_heads,
-                    <Self as Geometry>::Heads::SIZE,
+                    DecoderHeads::SIZE,
                 ),
                 (
                     "encoder_ffn_dim",
                     config.encoder_ffn_dim,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    EncoderIntermediate::SIZE,
                 ),
                 (
                     "decoder_ffn_dim",
                     config.decoder_ffn_dim,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    DecoderIntermediate::SIZE,
                 ),
-                (
-                    "num_mel_bins",
-                    config.num_mel_bins,
-                    <Self as Geometry>::Mels::SIZE,
-                ),
-                (
-                    "max_source_positions",
-                    config.max_source_positions,
-                    <Self as Geometry>::Frames::SIZE,
-                ),
-                (
-                    "max_target_positions",
-                    config.max_target_positions,
-                    <Self as Geometry>::Positions::SIZE,
-                ),
-                (
-                    "vocab_size",
-                    config.vocab_size,
-                    <Self as Geometry>::Vocabulary::SIZE,
-                ),
+                ("num_mel_bins", config.num_mel_bins, M::SIZE),
+                ("max_source_positions", config.max_source_positions, S::SIZE),
+                ("max_target_positions", config.max_target_positions, P::SIZE),
+                ("vocab_size", config.vocab_size, V::SIZE),
             ];
             if let Some((key, declared, held)) = fixed
                 .into_iter()
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             if !config.tie_word_embeddings {
                 return Err(invalid(
-                    "tie_word_embeddings: false, the size ties: true".into(),
+                    "tie_word_embeddings: false, the model ties: true".into(),
                 ));
             }
             match (config.activation_function.as_str(), config.scale_embedding) {
-                ("gelu", false) => Ok(Size),
+                ("gelu", false) => Ok(()),
                 ("gelu", true) => Err(unsupported(
                     "scale_embedding: Whisper embeds tokens unscaled",
                 )),

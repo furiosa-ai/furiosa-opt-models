@@ -1,20 +1,15 @@
-//! Whisper, by published size: a [`Size`] fixes what its checkpoints declare, and the
-//! model encodes a spectrogram and decodes tokens against it.
+//! Whisper: encodes a spectrogram and decodes tokens against it.
 //!
 //! - Checkpoint names follow Transformers; framework audio preprocessing stays outside this model.
 //! - The vocabulary projection `proj_out` is the decoder's token table: checkpoints do not store
 //!   it.
-//! - Every size normalizes with a 1e-5 epsilon, runs a GELU feed-forward and embeds tokens
-//!   unscaled.
+//! - Norms have a 1e-5 epsilon, the feed-forward is GELU and token embeddings are unscaled.
 
 use super::CrossDecoder;
 use crate::Module;
 use crate::models::encoder::Unpositioned;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;
-use crate::ops::attention::geometry;
-pub use crate::ops::attention::geometry::Vocabulary;
-use crate::ops::swiglu;
 use crate::ops::{
     convolution::{Bias, Convolution, Temporal, Transpose},
     embedding::Lookup,
@@ -177,66 +172,6 @@ where
 pub type Mask<Queries, Keys> = HbmTensor<f32, m![1], m![Queries, Keys]>;
 
 axes![Kernel = 3];
-
-/// A published Whisper checkpoint size, by its hub spelling: `"tiny"` is openai/whisper-tiny,
-/// `"tiny.en"` its English-only vocabulary.
-pub struct Size<const N: &'static str>;
-
-/// A published size of Whisper: its axes and the config values its type fixes.
-pub trait Geometry {
-    /// Features of a row: `d_model`.
-    type Hidden: AxisName;
-    /// Features of the feed-forward: `encoder_ffn_dim` and `decoder_ffn_dim`.
-    type Intermediate: AxisName;
-    /// Attention heads of a layer: `encoder_attention_heads` and `decoder_attention_heads`.
-    type Heads: AxisName;
-    /// Rows of the decoder's token table and of the head: `vocab_size`.
-    type Vocabulary: AxisName;
-    /// Channels of a spectrogram frame: `num_mel_bins`.
-    type Mels: AxisName;
-    /// Rows of the encoder's position table, one a frame after the strided convolution:
-    /// `max_source_positions`.
-    type Frames: AxisName;
-    /// Rows of the decoder's position table: `max_target_positions`.
-    type Positions: AxisName;
-
-    /// The hub spelling of the size, as `"tiny.en"`.
-    const SIZE: &'static str;
-    /// `encoder_layers`.
-    const LAYERS: usize;
-    /// `decoder_layers`.
-    const DECODER_LAYERS: usize;
-}
-
-axes![Heads = 6, Mels = 80, Frames = 1500, Positions = 448];
-
-impl Geometry for Size<"tiny"> {
-    type Hidden = geometry::Hidden<384>;
-    type Intermediate = swiglu::Intermediate<1536>;
-    type Heads = Heads;
-    type Vocabulary = Vocabulary<51865>;
-    type Mels = Mels;
-    type Frames = Frames;
-    type Positions = Positions;
-
-    const SIZE: &'static str = "tiny";
-    const LAYERS: usize = 4;
-    const DECODER_LAYERS: usize = 4;
-}
-
-impl Geometry for Size<"tiny.en"> {
-    type Hidden = geometry::Hidden<384>;
-    type Intermediate = swiglu::Intermediate<1536>;
-    type Heads = Heads;
-    type Vocabulary = Vocabulary<51864>;
-    type Mels = Mels;
-    type Frames = Frames;
-    type Positions = Positions;
-
-    const SIZE: &'static str = "tiny.en";
-    const LAYERS: usize = 4;
-    const DECODER_LAYERS: usize = 4;
-}
 
 /// Source: vLLM `vllm/model_executor/models/whisper.py`.
 pub type WhisperForConditionalGeneration<
