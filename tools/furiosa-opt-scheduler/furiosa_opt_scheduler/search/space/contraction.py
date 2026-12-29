@@ -49,12 +49,13 @@ class Contraction:
         (turn,) = turns if len(turns) == 1 else (None,)
         for reg in filled or self.inputs:
             (other,) = (p for p in self.inputs if p is not reg)
-            fetch = None
-            if filled or reg is self.inputs[1]:
-                if isinstance(turn, work.Switch) and turn.origin == other.tensor.id:
-                    fetch = turn
-                if fetch and fetch.unit != unit or turns and not fetch and not filled:
-                    continue
+            fetch = (
+                turn if isinstance(turn, work.Switch) and turn.origin == other.tensor.id else None
+            )
+            if fetch and fetch.unit != unit:
+                continue
+            if any(isinstance(t, work.Switch) for t in turns) and not fetch:
+                continue
             free = self.outputs[0].tensor.axes.keys() - other.tensor.axes.keys()
             rows = reg.space.local_size(reg.tensor.axes, set(free))
             if (filled and op.strip) or any(
@@ -94,8 +95,17 @@ class Contraction:
         if ring > pe.slices:
             return ()
         wide = dtype.bits <= 8
-        first = self.inputs[0]
-        depth = first.space.local_size(first.tensor.axes, set(self.op.reduce_axes))
+        reduced = {
+            a: p.tensor.axes[a]
+            for p in self.inputs
+            for a in self.op.reduce_axes
+            if a in p.tensor.axes
+        }
+        outer = prod(
+            max(prod(p.owners((a,), m) for m in p.space.levels[:2]) for p in self.inputs)
+            for a in reduced
+        )
+        depth = max(1, prod(reduced.values()) // (outer * ring))
         count = ceil(count * steps(self.chip, dtype, depth) / depth)
         turned = out.tensor.dtype.bits < 32 and ring > 1
         drained = (packet // (2 if wide else 1)) if turned else 2
