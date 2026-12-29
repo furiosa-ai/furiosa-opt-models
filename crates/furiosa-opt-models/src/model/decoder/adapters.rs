@@ -1,6 +1,6 @@
 //! The LoRA adapters a decoder's calls run their requests with.
 //!
-//! - An adapter is a PEFT checkpoint loaded into HBM as the decoder's adapter tree
+//! - An adapter is a PEFT checkpoint loaded onto a device as the decoder's adapter tree
 //!   (`Adapting::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
 //!   an adapter active by putting it in a slot of the list it calls with, without a copy.
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
@@ -12,6 +12,7 @@
 
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Loader, Transfer};
+use crate::model::State;
 use crate::tensor::{Dtype, Lazy, Staged, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -199,130 +200,59 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
     })
 }
 
-/// Stage 1 of an adapter's layers; every key PEFT saves outside them is refused.
-fn parse<T: Load>(source: &Checkpoint) -> Result<T, Error> {
+/// An adapter's layers, its terms scaled; every key PEFT saves outside them is refused.
+fn load<T: Load>(checkpoint: &Checkpoint) -> Result<T, Error> {
     const LAYERS: &str = "base_model.model.model.layers";
+    let source = scaled(checkpoint)?;
     Loader::new(source.view()).strict(|l| l.field("layers", LAYERS, T::load))
 }
 
-fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, Error>
-where
-    T: Transfer<In<Dram> = T>,
-    T::In<Lazy>: Load,
-{
-    let source = scaled(checkpoint)?;
-    let staged = parse::<T::In<Lazy>>(&source)?;
-    checkpoint::to_hbm::<T>(&staged, device)
-}
-
+/// An adapter tree in whichever memory it is in, its type erased.
 trait ErasedAdapter: Send + Sync {
-    fn memory(&self) -> &'static str;
-
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
+    /// Reads a stored adapter without a device, or downloads a loaded one from `device`.
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
     fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
 
-    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error>;
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync);
+    /// The loaded tree.
+    fn tree(&self) -> &(dyn Any + Send + Sync);
 }
 
-enum AdapterState<T: Transfer> {
-    Storage(Checkpoint),
-    Host(T::In<Staged>),
-    Dram(T),
-}
-
-struct TypedAdapter<T: Transfer>(AdapterState<T>);
-
-#[cfg(test)]
-struct OpaqueHbm<A>(A);
-
-impl<T> ErasedAdapter for TypedAdapter<T>
+impl<T> ErasedAdapter for State<T::In<Staged>, T>
 where
     T: Transfer<In<Dram> = T> + Send + Sync + 'static,
     T::In<Lazy>: Load,
     T::In<Staged>: Send + Sync + 'static,
 {
-    fn memory(&self) -> &'static str {
-        match &self.0 {
-            AdapterState::Storage(_) => "Storage",
-            AdapterState::Host(_) => "Host",
-            AdapterState::Dram(_) => "Dram",
-        }
-    }
-
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        let AdapterState::Storage(checkpoint) = &self.0 else {
-            unreachable!("storage memory holds a checkpoint");
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
+        let tree = match (self, device) {
+            (Self::Storage(checkpoint), None) => {
+                let storage = load::<T::In<Lazy>>(checkpoint)?;
+                checkpoint::to_host::<T>(&storage)?
+            }
+            (Self::Dram(tree), Some(device)) => checkpoint::download::<T>(tree, device)?,
+            _ => unreachable!("to_host expects Storage without a device or Dram with a device"),
         };
-        let source = scaled(checkpoint)?;
-        let staged = parse::<T::In<Lazy>>(&source)?;
-        let tree = checkpoint::to_host::<T>(&staged)?;
-        Ok(Arc::new(Self(AdapterState::Host(tree))))
-    }
-
-    fn load_hbm(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        let AdapterState::Storage(checkpoint) = &self.0 else {
-            unreachable!("storage memory holds a checkpoint");
-        };
-        let tree = load_hbm::<T>(checkpoint, device)?;
-        Ok(Arc::new(Self(AdapterState::Dram(tree))))
+        Ok(Arc::new(Self::Host(tree)))
     }
 
     fn to_device(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        let AdapterState::Host(tree) = &self.0 else {
-            unreachable!("host memory holds host weights");
+        let tree = match self {
+            Self::Storage(checkpoint) => {
+                let storage = load::<T::In<Lazy>>(checkpoint)?;
+                checkpoint::to_hbm::<T>(&storage, device)?
+            }
+            Self::Host(tree) => checkpoint::upload::<T>(tree, device)?,
+            Self::Dram(_) => unreachable!("a loaded adapter is already on a device"),
         };
-        let tree = checkpoint::upload::<T>(tree, device)?;
-        Ok(Arc::new(Self(AdapterState::Dram(tree))))
+        Ok(Arc::new(Self::Dram(tree)))
     }
 
-    fn to_host(&self, device: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        let AdapterState::Dram(tree) = &self.0 else {
-            unreachable!("HBM memory holds device weights");
-        };
-        let tree = checkpoint::download::<T>(tree, device)?;
-        Ok(Arc::new(Self(AdapterState::Host(tree))))
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        let AdapterState::Dram(tree) = &self.0 else {
-            unreachable!("HBM memory holds device weights");
+    fn tree(&self) -> &(dyn Any + Send + Sync) {
+        let Self::Dram(tree) = self else {
+            unreachable!("device memory holds a loaded tree");
         };
         tree
-    }
-}
-
-#[cfg(test)]
-impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
-    fn memory(&self) -> &'static str {
-        "Dram"
-    }
-
-    fn load_host(&self) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        unreachable!("storage memory holds a checkpoint")
-    }
-
-    fn load_hbm(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        unreachable!("storage memory holds a checkpoint")
-    }
-
-    fn to_device(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        unreachable!("host memory holds host weights")
-    }
-
-    fn to_host(&self, _: &mut Device) -> Result<Arc<dyn ErasedAdapter>, Error> {
-        Err(Error::Unsupported {
-            name: "adapter".into(),
-            reason: "adapter has no host transfer".into(),
-        })
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        &self.0
     }
 }
 
@@ -345,7 +275,7 @@ impl<X> fmt::Debug for Adapter<X> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("Adapter")
-            .field(&self.backing.memory())
+            .field(&self._memory)
             .finish()
     }
 }
@@ -368,7 +298,9 @@ impl Adapter<host::Storage> {
     {
         let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
-            backing: Arc::new(TypedAdapter::<T>(AdapterState::Storage(checkpoint.clone()))),
+            backing: Arc::new(State::<T::In<Staged>, T>::Storage(
+                checkpoint.clone().into(),
+            )),
             _memory: PhantomData,
         })
     }
@@ -376,7 +308,7 @@ impl Adapter<host::Storage> {
     /// Stage this adapter's terms from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Adapter<host::Dram>, Error> {
         Ok(Adapter {
-            backing: self.backing.load_host()?,
+            backing: self.backing.to_host(None)?,
             _memory: PhantomData,
         })
     }
@@ -384,7 +316,7 @@ impl Adapter<host::Storage> {
     /// Load this adapter's terms from its checkpoint into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Adapter<device::Dram>, Error> {
         Ok(Adapter {
-            backing: self.backing.load_hbm(device)?,
+            backing: self.backing.to_device(device)?,
             _memory: PhantomData,
         })
     }
@@ -401,11 +333,16 @@ impl Adapter<host::Dram> {
 }
 
 impl Adapter<device::Dram> {
-    /// Wraps any value as an adapter, for tests that bind adapters without weights.
+    /// The loaded `tree` as an adapter, for tests that load no checkpoint.
     #[cfg(test)]
-    pub(super) fn new<A: Send + Sync + 'static>(tree: A) -> Self {
+    pub(super) fn new<T>(tree: T) -> Self
+    where
+        T: Transfer<In<Dram> = T> + Send + Sync + 'static,
+        T::In<Lazy>: Load,
+        T::In<Staged>: Send + Sync + 'static,
+    {
         Self {
-            backing: Arc::new(OpaqueHbm(tree)),
+            backing: Arc::new(State::<T::In<Staged>, T>::Dram(tree)),
             _memory: PhantomData,
         }
     }
@@ -413,7 +350,7 @@ impl Adapter<device::Dram> {
     /// Download this adapter's terms into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Adapter<host::Dram>, Error> {
         Ok(Adapter {
-            backing: self.backing.to_host(device)?,
+            backing: self.backing.to_host(Some(device))?,
             _memory: PhantomData,
         })
     }
@@ -421,7 +358,7 @@ impl Adapter<device::Dram> {
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
     pub(super) fn of<A: 'static>(&self) -> Result<&A, Error> {
         self.backing
-            .as_any()
+            .tree()
             .downcast_ref::<A>()
             .ok_or_else(|| Error::InvalidInput("an adapter was loaded for another model".into()))
     }
@@ -486,15 +423,16 @@ pub(super) fn selected<R: AxisName, K: AxisName>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::checkpoint::Loader as CheckpointLoader;
     use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch};
 
-    struct MockTree(u32);
+    /// An adapter tree of no weights, told apart by its value.
+    #[derive(Debug, PartialEq)]
+    pub(crate) struct MockTree(pub(crate) u32);
 
     impl Load for MockTree {
-        fn load(_: &mut CheckpointLoader<'_>) -> Result<Self, Error> {
+        fn load(_: &mut Loader<'_>) -> Result<Self, Error> {
             Ok(Self(7))
         }
     }
@@ -570,14 +508,10 @@ mod tests {
         let direct = storage.to_device(&mut device).unwrap();
         assert_eq!(direct.of::<MockTree>()?.0, 7);
 
-        let opaque = Adapter::new(42u32);
-        assert_eq!(opaque, opaque.clone());
-        assert_ne!(opaque, Adapter::new(42u32));
-        assert_eq!(*opaque.of::<u32>()?, 42);
-        assert!(matches!(
-            opaque.to_host(&mut device),
-            Err(Error::Unsupported { name, .. }) if name == "adapter"
-        ));
+        let loaded = Adapter::new(MockTree(42));
+        assert_eq!(loaded, loaded.clone());
+        assert_ne!(loaded, Adapter::new(MockTree(42)));
+        assert_eq!(*loaded.of::<MockTree>()?, MockTree(42));
         Ok(())
     }
 }
