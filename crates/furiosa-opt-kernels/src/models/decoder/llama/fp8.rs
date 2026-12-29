@@ -1,7 +1,7 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the layers are the decoder family's.
 
-use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form::TokenScaled, qwen3};
+use crate::models::decoder::{self, Geometry, Head, KvHeads, form::TokenScaled, qwen3};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -34,20 +34,12 @@ impl Geometry for Size<"8B"> {
     type KvHeads = KvHeads;
     type Groups = Groups;
     type Head = Head;
+    type Windows = <Original as Geometry>::Windows;
     type Layers<L> = [L; DEPTH];
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size<"8B"> {
-    type Rows = <Original as Decode>::Rows;
-    type Windows = <Original as Decode>::Windows;
-    type Capacity = <Original as Decode>::Capacity;
-    type Reach = <Original as Decode>::Reach;
-    type Sequences = <Original as Decode>::Sequences;
-    type Slots = <Original as Decode>::Slots;
 }
 
 impl qwen3::Front for Size<"8B"> {

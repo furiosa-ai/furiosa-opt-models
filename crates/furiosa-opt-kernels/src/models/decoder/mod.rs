@@ -40,8 +40,8 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 #[doc(hidden)]
 pub use schedule::launch::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Selection, Selections,
-    Stack, State, Terms, Waves, Work, adapted,
+    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
+    Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows,
 };
 pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 use std::fmt::{self, Debug};
@@ -96,6 +96,9 @@ pub trait Geometry {
 
     /// Features of a head: `head_dim`.
     type Head: AxisName;
+
+    /// The 512-key windows of history a row attends at most: the context the model is compiled for.
+    type Windows: AxisName;
 
     /// Features of every query head together: `num_attention_heads * head_dim`.
     type Queries: AxisName;
@@ -223,25 +226,6 @@ impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
             .field("score", &self.score)
             .finish()
     }
-}
-
-/// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
-/// history each row attends, and the envelope one launch of the model is compiled for.
-pub trait Decode {
-    /// The rows a call runs at most when each attends its whole history as a work item.
-    type Rows: AxisName;
-    /// The 512-key windows of history a row attends at most: the context the model is compiled
-    /// for.
-    type Windows: AxisName;
-    /// The rows of a launch; a runtime count of them is live.
-    type Capacity: AxisName;
-    /// The rows attention reads and writes: a chunk's last query tile reaches up to one tile past
-    /// the launch's rows.
-    type Reach: AxisName;
-    /// The prompt chunks of a launch.
-    type Sequences: AxisName;
-    /// The rotary tiles of a launch's rows.
-    type Slots: AxisName;
 }
 
 /// The rows one call runs, one or an envelope whose live rows the call counts; it selects the views

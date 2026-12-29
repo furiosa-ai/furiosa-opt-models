@@ -5,12 +5,12 @@
 //!   work's counts read, the rows' rotation gathered); the body and head then run over spans of
 //!   the live rows, each layer on its range of the launch's cache, and the head reads the selected
 //!   rows' tokens out tile by tile.
-//! - The envelope a launch is compiled for is the size's [`Decode`]: its rows, and the context its
-//!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
+//! - Every launch is compiled for one envelope of rows; its rotary table, prompt chunks and work
+//!   items cover the context of its model's windows, [`Positions`].
 
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::models::decoder::{
-    BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
+    BaseModel, Chunks, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
 };
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
@@ -28,70 +28,75 @@ use crate::ops::rotary::{
 };
 use crate::ops::swiglu::GateUp;
 use crate::tensor::cache::Blocks;
+use crate::tensor::live;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-/// The rows of a launch of size `S`; a runtime count of them is live.
-pub type Capacity<S> = <S as Decode>::Capacity;
+// The rotary tiles of a launch's rows.
+axes![Slots = 8];
+
+/// The rows of a launch; a runtime count of them is live.
+pub type Capacity = live::Rows<1024>;
+
+/// The rows attention reads and writes: a chunk's last query tile reaches up to one tile past the
+/// launch's rows.
+pub type Reach = live::Rows<2048>;
+
+/// The prompt chunks of a launch.
+pub type Sequences = live::Rows<8>;
 
 /// The positions a launch of size `S` covers: the context its size is compiled for, the keys of
 /// its windows.
 pub struct Positions<S>(PhantomData<fn() -> S>);
 
-impl<S: Decode + 'static> AxisName for Positions<S> {
+impl<S: Geometry + 'static> AxisName for Positions<S> {
     const NAME: Ident = Ident::new("Positions");
-    const SIZE: usize = <S as Decode>::Windows::SIZE * Cache::SIZE;
+    const SIZE: usize = <S as Geometry>::Windows::SIZE * Cache::SIZE;
 }
 
 /// The wide waves of a launch of size `S`: those its size's rows take when each attends the whole
 /// context under either tiling.
 pub struct Waves<S>(PhantomData<fn() -> S>);
 
-impl<S: Geometry + Decode + 'static> AxisName for Waves<S> {
+impl<S: Geometry + 'static> AxisName for Waves<S> {
     const NAME: Ident = Ident::new("Waves");
     const SIZE: usize = tiles::<S>();
 }
 
 /// A launch's attention work: what the host packs and stages for its rows.
-pub type Work<S> = paged::Work<
-    <S as Decode>::Sequences,
-    KvHeads,
-    Groups<S>,
-    Head,
-    Waves<S>,
-    <S as Decode>::Windows,
->;
+pub type Work<S> =
+    paged::Work<Sequences, KvHeads, Groups<S>, Head, Waves<S>, <S as Geometry>::Windows>;
 
 /// A launch's token IDs, one for each of its rows.
-pub type Ids<S> = embedding::Ids<Capacity<S>>;
+pub type Ids = embedding::Ids<Capacity>;
 
 /// A launch's next tokens, one I32 for each selected row in order; rows past them are unspecified.
-pub type Tokens<S> = HbmTensor<i32, Chip, m![{ Symbol<Capacity<S>> }]>;
+pub type Tokens = HbmTensor<i32, Chip, m![{ Symbol<Capacity> }]>;
 
 /// A launch's hidden values, a row for each selected row in order; rows past them are unspecified.
-pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Hidden<S>> }]>;
+pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, { Symbol<Hidden<S>> }]>;
 
 /// A launch's scores, label columns first, a row for each selected row in order; rows past them
 /// are unspecified.
-pub type Scores<S> = HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Columns> }]>;
+pub type Scores = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Columns> }]>;
 
 /// A launch's input: its token IDs, live count and the operands its preparation reads.
-pub type Input<'a, S> = language::Input<Capacity<S>, Ids<S>, &'a Operands<S>>;
+pub type Input<'a, S> = language::Input<Capacity, Ids, &'a Operands<S>>;
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
-/// rows it returns; its rows' rotation is gathered in tiles of the size's `Slots`.
+/// rows it returns; its rows' rotation is gathered in [`Slots`] tiles.
 pub type Operands<S> = key_value::Operands<
-    Capacity<S>,
-    <S as Decode>::Reach,
-    <S as Decode>::Sequences,
-    <S as Decode>::Slots,
+    Capacity,
+    Reach,
+    Sequences,
+    Slots,
     KvHeads,
     Groups<S>,
     Head,
     Waves<S>,
-    <S as Decode>::Windows,
+    <S as Geometry>::Windows,
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
@@ -125,18 +130,12 @@ pub type Stack<'b, L> = (&'b mut Blocks<KvHeads, Head>, L);
 
 /// A launch's body's state: the hidden rows the embedding writes and the layers' state `L`, a
 /// [`Stack`], then the final norm's, which holds none.
-pub type Body<'s, S, L> = &'s mut (
-    (HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>, L),
-    (),
-);
+pub type Body<'s, S, L> = &'s mut ((HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity>>, L), ());
 
 /// A launch's state: its body's, then the place `O` its head writes the selected rows' outputs in,
 /// their tokens by default.
-pub type State<'s, S, L, O = Tokens<S>> = &'s mut (
-    (
-        (HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>, L),
-        (),
-    ),
+pub type State<'s, S, L, O = Tokens> = &'s mut (
+    ((HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity>>, L), ()),
     O,
 );
 
@@ -166,26 +165,26 @@ type Groups<S> = <S as Geometry>::Groups;
 
 /// A selection of a launch's rows over `K` rank columns: one on the rows that run with its
 /// adapter, zero on every other.
-pub type Selection<S, K> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, K]>;
+pub type Selection<K> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, K]>;
 
 /// The selections of a call's `N` adapters, over one term's rank columns, then over the packed
 /// gate/up term's.
-pub type Selections<S, const N: usize> = ([Selection<S, Rank<1>>; N], [Selection<S, Rank<2>>; N]);
+pub type Selections<const N: usize> = ([Selection<Rank<1>>; N], [Selection<Rank<2>>; N]);
 
 /// What each layer's projections run with in a call of `N` adapters of the size `S`: each
 /// adapter's term of the projection, and its selection of the launch's rows.
 pub type Adapted<'t, S, const N: usize> = Projections<
-    Projected<'t, S, Width<QueryHeads<S>, Head>, Hidden<S>, Rank<1>, N>,
-    Projected<'t, S, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
-    Projected<'t, S, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
-    Projected<'t, S, Hidden<S>, <S as Geometry>::Queries, Rank<1>, N>,
-    Projected<'t, S, GateUp<Intermediate<S>>, Hidden<S>, Rank<2>, N>,
-    Projected<'t, S, Hidden<S>, Intermediate<S>, Rank<1>, N>,
+    Projected<'t, Width<QueryHeads<S>, Head>, Hidden<S>, Rank<1>, N>,
+    Projected<'t, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
+    Projected<'t, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
+    Projected<'t, Hidden<S>, <S as Geometry>::Queries, Rank<1>, N>,
+    Projected<'t, GateUp<Intermediate<S>>, Hidden<S>, Rank<2>, N>,
+    Projected<'t, Hidden<S>, Intermediate<S>, Rank<1>, N>,
 >;
 
 /// A projection's adapters from `In` to `Out` features over `K` rank columns.
-type Projected<'t, S, Out, In, K, const N: usize> =
-    lora::Adapters<'t, Factors<K, In, Out, Dram>, Selection<S, K>, N>;
+type Projected<'t, Out, In, K, const N: usize> =
+    lora::Adapters<'t, Factors<K, In, Out, Dram>, Selection<K>, N>;
 
 /// What a launch's leaves read beside its token IDs, prepared once before its first layer runs:
 /// its rows' rotation and cache slots, its attention work and the rows it returns.
@@ -199,10 +198,10 @@ pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
 );
 
 /// Layer `layer`'s adapters of `held`, a call's adapters, with their `selections`.
-pub fn adapted<'t, S: Geometry + Decode + 'static, const N: usize>(
+pub fn adapted<'t, S: Geometry + 'static, const N: usize>(
     held: [&'t Adapter<S, Dram>; N],
     layer: usize,
-    (one, two): &'t Selections<S, N>,
+    (one, two): &'t Selections<N>,
 ) -> Adapted<'t, S, N>
 where
     <S as Geometry>::Layers<Terms<S, Dram>>: AsRef<[Terms<S, Dram>]>,
@@ -234,4 +233,10 @@ where
             selections: one,
         },
     }
+}
+
+/// The rows a call runs at most when each attends all of its `W` windows as a work item: the
+/// compiled items hold 64 rows of the shared context and 16 of a longer one.
+pub const fn rows<W: AxisName>() -> usize {
+    if W::SIZE <= Chunks::SIZE { 64 } else { 16 }
 }

@@ -1,11 +1,11 @@
 //! Transfer only the live residual rows of the FP8 layer loop.
-use super::{Capacity, Chip, Decode, Geometry, Rows, Width};
+use super::{Capacity, Chip, Geometry, Rows, Width};
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::normalization::{Offset, Part};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
-type Cap<Z> = Symbol<Capacity<Z>>;
+type Cap = Symbol<Capacity>;
 type Half = m![Span % (Span / 2)];
 type Cluster = m![Span / (Span / 2)];
 
@@ -43,19 +43,18 @@ trait Transfer {
     }
 }
 
-struct Load<'a, Z: Geometry + Decode>(&'a Rows<Z>, &'a mut Owned<Width<Z>, Span>, usize);
-struct Store<'a, Z: Geometry + Decode>(&'a Owned<Width<Z>, Span>, &'a mut Rows<Z>, usize);
+struct Load<'a, Z: Geometry>(&'a Rows<Z>, &'a mut Owned<Width<Z>, Span>, usize);
+struct Store<'a, Z: Geometry>(&'a Owned<Width<Z>, Span>, &'a mut Rows<Z>, usize);
 
-impl<Z: Geometry + Decode> Transfer for Load<'_, Z> {
+impl<Z: Geometry> Transfer for Load<'_, Z> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
-        let src = self.0.view().tile::<m![{Cap<Z>}], N,
-            m![{Part<Width<Z>>}, {Cap<Z>} = {N} # ({Cap<Z>} / 1), {Offset<Width<Z>>}]>(start);
+        let src = self.0.view().tile::<m![{Cap}], N,
+            m![{Part<Width<Z>>}, {Cap} = {N} # ({Cap} / 1), {Offset<Width<Z>>}]>(start);
         // SAFETY: split the selected rows' padding into the cluster and local-row digits.
         let src = unsafe {
             src.reshape::<Chip, m![{Part<Width<Z>>},
-            {Cluster} = 1 # ({Cap<Z>} / 256), {Half} = {N} # 256, {Offset<Width<Z>>}]>(
-            )
+            {Cluster} = 1 # ({Cap} / 256), {Half} = {N} # 256, {Offset<Width<Z>>}]>()
         };
         src.to_dm_view(
             &mut device.tdma,
@@ -67,15 +66,15 @@ impl<Z: Geometry + Decode> Transfer for Load<'_, Z> {
     }
 }
 
-impl<Z: Geometry + Decode> Transfer for Store<'_, Z> {
+impl<Z: Geometry> Transfer for Store<'_, Z> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
-        let dst = self.1.view_mut().tile::<m![{Cap<Z>}], N,
-            m![{Part<Width<Z>>}, {Cap<Z>} = {N} #{!} ({Cap<Z>} / 1), {Offset<Width<Z>>}]>(start);
+        let dst = self.1.view_mut().tile::<m![{Cap}], N,
+            m![{Part<Width<Z>>}, {Cap} = {N} #{!} ({Cap} / 1), {Offset<Width<Z>>}]>(start);
         // SAFETY: same strided window of N rows, at the same feature and row offsets.
         let dst = unsafe {
             dst.reshape::<Chip, m![{Part<Width<Z>>},
-            {Cluster} = 1 #{!} ({Cap<Z>} / 256), {Half} = {N} #{!} 256, {Offset<Width<Z>>}]>(
+            {Cluster} = 1 #{!} ({Cap} / 256), {Half} = {N} #{!} 256, {Offset<Width<Z>>}]>(
             )
         };
         self.0
@@ -86,10 +85,10 @@ impl<Z: Geometry + Decode> Transfer for Store<'_, Z> {
     }
 }
 
-pub(super) fn load<Z: Geometry + Decode>(
+pub(super) fn load<Z: Geometry>(
     device: &mut Device,
     buffer: &Rows<Z>,
-    tile: Live<(), Capacity<Z>>,
+    tile: Live<(), Capacity>,
 ) -> Owned<Width<Z>, Span> {
     use crate::tensor::live::Fill;
     if tile.rows() == Span::SIZE {
@@ -100,11 +99,11 @@ pub(super) fn load<Z: Geometry + Decode>(
     rows
 }
 
-pub(super) fn store<Z: Geometry + Decode>(
+pub(super) fn store<Z: Geometry>(
     device: &mut Device,
     rows: &Owned<Width<Z>, Span>,
     buffer: &mut Rows<Z>,
-    tile: Live<(), Capacity<Z>>,
+    tile: Live<(), Capacity>,
 ) {
     use crate::tensor::live::Spill;
     if tile.rows() == Span::SIZE {

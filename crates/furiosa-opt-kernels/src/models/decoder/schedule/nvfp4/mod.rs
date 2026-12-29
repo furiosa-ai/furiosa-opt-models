@@ -21,9 +21,9 @@ use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;
-type Capacity = decoder::Capacity<Size<"8B">>;
-type Reach = <Size<"8B"> as crate::models::decoder::Decode>::Reach;
-type Slots = <Size<"8B"> as crate::models::decoder::Decode>::Slots;
+type Capacity = decoder::Capacity;
+type Reach = decoder::Reach;
+type Slots = super::launch::Slots;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(

@@ -14,8 +14,8 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::qwen3::{self, LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
-    self, BlockIndex, Columns, Decode, ForCausalLM, ForSequenceClassification, Head, KvHeads,
-    Masks, RANK, Rank, States, Tiling, form, llama,
+    self, BlockIndex, Columns, ForCausalLM, ForSequenceClassification, Head, KvHeads, Masks, RANK,
+    Rank, States, Tiling, form, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -33,7 +33,7 @@ use std::marker::PhantomData;
 /// A root of the decoder family, which a call launches once: of the size `Size`, writing
 /// each selected row's output in order, its projections running with the adapters `Adapting` gives.
 pub(crate) trait Root: Send + Sync {
-    type Size: Geometry + Decode + 'static;
+    type Size: Geometry + 'static;
     /// The element type of a row's output.
     type Scalar: Scalar;
     /// The elements of one row's output.
@@ -99,7 +99,7 @@ macro_rules! launches {
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
+impl<S: Geometry + 'static, B, P: Adapting<S>> Root
     for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Dram>, P>
 where
     Self: DeviceSend + Send + Sync,
@@ -107,16 +107,13 @@ where
     for<'t> Slots<S, decoder::Layer<P::States<'t>>>:
         TryFrom<Vec<decoder::Layer<P::States<'t>>>> + DeviceSend,
     for<'i, 'a, 's, 'b> Self:
-        Module<Args<'i, 'a, 's, 'b, S, decoder::Layer, decoder::Tokens<S>>, Output = ()>,
-    for<'i, 'a, 's, 'b, 't> Self: Module<
-            Args<'i, 'a, 's, 'b, S, decoder::Layer<P::States<'t>>, decoder::Tokens<S>>,
-            Output = (),
-        >,
+        Module<Args<'i, 'a, 's, 'b, S, decoder::Layer, decoder::Tokens>, Output = ()>,
+    for<'i, 'a, 's, 'b, 't> Self: Module<Args<'i, 'a, 's, 'b, S, decoder::Layer<P::States<'t>>, decoder::Tokens>, Output = ()>,
 {
     type Size = S;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<S>> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = P;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -124,7 +121,7 @@ where
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for decoder::Over<S, B, P>
+impl<S: Geometry + 'static, B, P: Adapting<S>> Root for decoder::Over<S, B, P>
 where
     Self: DeviceSend + Send + Sync,
     Slots<S, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
@@ -140,7 +137,7 @@ where
     type Size = S;
     type Scalar = bf16;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
-    type Selected = m![{ Symbol<decoder::Capacity<S>> }, { Symbol<<S as Geometry>::Hidden> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }, { Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
     const OUTPUT: Output = Output::Hidden;
     launches!();
@@ -148,7 +145,7 @@ where
 
 /// The sequence classifier writes the selected rows' scores, label columns first; it runs no
 /// adapter.
-impl<S: Geometry + Decode + 'static, B, P> Root
+impl<S: Geometry + 'static, B, P> Root
     for ForSequenceClassification<
         S,
         decoder::Over<S, B, P>,
@@ -159,12 +156,12 @@ where
     Self: DeviceSend + Send + Sync,
     Slots<S, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> Self:
-        Module<Args<'i, 'a, 's, 'b, S, decoder::Layer, decoder::Scores<S>>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, S, decoder::Layer, decoder::Scores>, Output = ()>,
 {
     type Size = S;
     type Scalar = f32;
     type Row = m![{ Symbol<Columns> }];
-    type Selected = m![{ Symbol<decoder::Capacity<S>> }, { Symbol<Columns> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }, { Symbol<Columns> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Scores;
     launches!();
@@ -175,7 +172,7 @@ impl Root for fp8::ForCausalLM {
     type Size = Size8B;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<Size8B>> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -186,22 +183,14 @@ impl<P: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<P>
 where
     Self: DeviceSend + Send + Sync,
     for<'i, 'a, 's, 'b> Self: Module<
-            Args<
-                'i,
-                'a,
-                's,
-                'b,
-                llama::nvfp4::Size<"8B">,
-                decoder::Layer,
-                decoder::Tokens<llama::nvfp4::Size<"8B">>,
-            >,
+            Args<'i, 'a, 's, 'b, llama::nvfp4::Size<"8B">, decoder::Layer, decoder::Tokens>,
             Output = (),
         >,
 {
     type Size = llama::nvfp4::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::nvfp4::Size<"8B">>> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -212,7 +201,7 @@ impl Root for llama::fp8::ForCausalLM {
     type Size = llama::fp8::Size<"8B">;
     type Scalar = i32;
     type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity<llama::fp8::Size<"8B">>> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = Infallible;
     const OUTPUT: Output = Output::Tokens;
     launches!();
@@ -222,7 +211,7 @@ type Size8B = qwen3::Size<"8B">;
 
 /// The adapters a call of a root of the size `S` may run its rows with: LoRA terms of every dense
 /// BF16 projection, or none.
-pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
+pub(crate) trait Adapting<S: Geometry + 'static> {
     /// An adapter: a PEFT checkpoint loaded as the root's adapter tree, or `Infallible`.
     type Adapter: Send + Sync + 'static;
     /// Each layer's projections' states in a call that runs [`SLOTS`] adapters.
@@ -237,12 +226,12 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
     fn states<'t>(
         held: [&'t Self::Adapter; SLOTS],
         layer: usize,
-        selections: &'t decoder::Selections<S, SLOTS>,
+        selections: &'t decoder::Selections<SLOTS>,
     ) -> Self::States<'t>;
 }
 
 /// Dense BF16 projections add each adapter's update of the rows it selects.
-impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
+impl<S: Geometry + 'static> Adapting<S> for form::Affine
 where
     decoder::Adapter<S, Dram>:
         Transfer<In<Dram> = decoder::Adapter<S, Dram>> + Send + Sync + 'static,
@@ -261,14 +250,14 @@ where
     fn states<'t>(
         held: [&'t Self::Adapter; SLOTS],
         layer: usize,
-        selections: &'t decoder::Selections<S, SLOTS>,
+        selections: &'t decoder::Selections<SLOTS>,
     ) -> Self::States<'t> {
         decoder::adapted(held, layer, selections)
     }
 }
 
 /// Channel-scaled projections add no update: their roots run no adapter.
-impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
+impl<S: Geometry + 'static> Adapting<S> for form::ChannelScaled {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;
@@ -280,14 +269,14 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for form::ChannelScaled {
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
         _: usize,
-        _: &'t decoder::Selections<S, SLOTS>,
+        _: &'t decoder::Selections<SLOTS>,
     ) -> Self::States<'t> {
         match *held[0] {}
     }
 }
 
 /// A root that runs no adapter refuses a load of one; no call holds one.
-impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
+impl<S: Geometry + 'static> Adapting<S> for Infallible {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;
@@ -302,7 +291,7 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
     fn states<'t>(
         held: [&'t Infallible; SLOTS],
         _: usize,
-        _: &'t decoder::Selections<S, SLOTS>,
+        _: &'t decoder::Selections<SLOTS>,
     ) -> Self::States<'t> {
         match *held[0] {}
     }
@@ -342,25 +331,25 @@ where
     // erases lifetimes and cannot prove the root's higher-ranked bounds.
     async move {
         let mut reads = batch.operands::<
-                decoder::Capacity<R::Size>,
-                <R::Size as Decode>::Reach,
-                <R::Size as Decode>::Sequences,
+                decoder::Capacity,
+                decoder::Reach,
+                decoder::Sequences,
                 KvHeads,
                 <R::Size as Geometry>::Groups,
                 Head,
                 decoder::Waves<R::Size>,
-                <R::Size as Decode>::Windows,
+                <R::Size as Geometry>::Windows,
             >(0, tiling)?;
         if let Some(binding) = batch.adapters() {
-            reads.extend(binding.selections::<decoder::Capacity<R::Size>, Rank<1>>());
-            reads.extend(binding.selections::<decoder::Capacity<R::Size>, Rank<2>>());
+            reads.extend(binding.selections::<decoder::Capacity, Rank<1>>());
+            reads.extend(binding.selections::<decoder::Capacity, Rank<2>>());
         }
-        let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
+        let masks = Masks::<<R::Size as Geometry>::Windows>::new(device).await?;
         // Staged last, so nothing of the size's axes is held across an await.
         let (staged, views) = batch
                 .stage::<
-                    decoder::Capacity<R::Size>,
-                    Tables<decoder::Capacity<R::Size>, <R::Size as Decode>::Windows>,
+                    decoder::Capacity,
+                    Tables<decoder::Capacity, <R::Size as Geometry>::Windows>,
                     Chip,
                 >(device, &reads, 0)
                 .await?;
@@ -380,7 +369,7 @@ where
             },
             slots: PhantomData,
         };
-        let tokens: decoder::Ids<R::Size> = alias(&staged.tokens, ..)?;
+        let tokens: decoder::Ids = alias(&staged.tokens, ..)?;
         let mut input: decoder::Input<'_, R::Size> =
             LanguageInput::new(tokens, staged.count, &operands);
         let place = DeviceOutput::alloc(device).map_err(Error::device("decoder"))?;
@@ -393,8 +382,8 @@ where
             }
             Some(binding) => {
                 let selections = (
-                    adapters::selected::<decoder::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                    adapters::selected::<decoder::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                    adapters::selected::<decoder::Capacity, Rank<1>>(&mut next)?,
+                    adapters::selected::<decoder::Capacity, Rank<2>>(&mut next)?,
                 );
                 let held = binding.held();
                 let slots = (0..<R::Size as Geometry>::LAYERS)
@@ -415,16 +404,16 @@ where
 /// compiled for, one paged cache of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
 /// its items hold over the whole context.
-pub(super) fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Limits {
+pub(super) fn limits<S: Geometry + 'static>(adapters: usize, tiling: Tiling) -> Limits {
     let rows = match tiling {
-        Tiling::Fixed => S::Rows::SIZE,
+        Tiling::Fixed => decoder::rows::<S::Windows>(),
         Tiling::Adaptive => decoder::Capacity::<S>::SIZE,
     };
     Limits {
         window: decoder::Positions::<S>::SIZE,
         rows,
         prompt_slots: match tiling {
-            Tiling::Adaptive => Some(S::Sequences::SIZE),
+            Tiling::Adaptive => Some(decoder::Sequences::SIZE),
             Tiling::Fixed => None,
         },
         cache: vec![cache::Spec::Paged {
@@ -505,7 +494,7 @@ mod tests {
             let context = limits.window;
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.
-            let rows = limits.rows.min(<S as Decode>::Rows::SIZE);
+            let rows = limits.rows.min(decoder::rows::<<S as Geometry>::Windows>());
             let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
             let mut sequences = vec![sequence(rows / 2, context, 0)];
             for row in 0..rows / 2 {
@@ -523,14 +512,14 @@ mod tests {
             let batch = Batch::new(input, Position::Sequential, sequences)?;
             let packed = Packed::<Infallible>::new(&batch, &limits, &[&cache])?;
             packed.operands::<
-                decoder::Capacity<S>,
-                <S as Decode>::Reach,
-                <S as Decode>::Sequences,
+                decoder::Capacity,
+                decoder::Reach,
+                decoder::Sequences,
                 KvHeads,
                 <S as Geometry>::Groups,
                 Head,
                 decoder::Waves<S>,
-                <S as Decode>::Windows,
+                <S as Geometry>::Windows,
             >(0, tiling)?;
         }
         Ok(())

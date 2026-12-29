@@ -2,8 +2,7 @@
 //! [`HeadMajorForm`] of the projections, whose roots a launch runs, e.g.
 //! `decoder::Model<Size<"0.6B">, form::Affine>`.
 //!
-//! - A size's [`Geometry`] is what its checkpoints declare; its [`Decode`] is how a call of it is
-//!   compiled today, the context it serves included.
+//! - A size's [`Geometry`] is what its checkpoints declare, and the context it is compiled for.
 //! - [`CatalogBody`] is the one body of `Qwen3ForCausalLM` every projection form instantiates: a
 //!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
 //!   E4M3 or block-scaled E4M3.
@@ -16,7 +15,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::models::decoder::{
-    self, Chunks, Decode, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Windows,
+    self, Chunks, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Windows,
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
@@ -33,7 +32,7 @@ use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
-use crate::tensor::live::{self, Limit};
+use crate::tensor::live;
 use crate::tensor::memory::{Depth, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
@@ -94,6 +93,7 @@ impl Geometry for Size<"0.6B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<2>;
     type Head = Head;
+    type Windows = Windows<256>;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
@@ -112,6 +112,7 @@ impl Geometry for Size<"1.7B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<2>;
     type Head = Head;
+    type Windows = Windows<256>;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
@@ -130,6 +131,7 @@ impl Geometry for Size<"4B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<4>;
     type Head = Head;
+    type Windows = Windows<256>;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
@@ -148,6 +150,9 @@ impl Geometry for Size<"8B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<4>;
     type Head = Head;
+    // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
+    // windows a row, and more windows take more tiles, a kernel change to measure.
+    type Windows = Chunks;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
@@ -156,30 +161,9 @@ impl Geometry for Size<"8B"> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-// The rotary tiles of a launch's 1024 rows.
-axes![Slots = 8];
-
-impl Decode for Size<"0.6B"> {
-    type Rows = Limit<16, 64>;
-    type Windows = Windows<256>;
-    type Capacity = live::Rows<1024>;
-    type Reach = live::Rows<2048>;
-    type Sequences = live::Rows<8>;
-    type Slots = Slots;
-}
-
 impl Tiled for geometry::Hidden<1024> {
     type Capacity = live::Rows<126>;
     type Last = live::Rows<4>;
-}
-
-impl Decode for Size<"1.7B"> {
-    type Rows = Limit<16, 64>;
-    type Windows = Windows<256>;
-    type Capacity = live::Rows<1024>;
-    type Reach = live::Rows<2048>;
-    type Sequences = live::Rows<8>;
-    type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<2048> {
@@ -187,29 +171,9 @@ impl Tiled for geometry::Hidden<2048> {
     type Last = live::Rows<4>;
 }
 
-impl Decode for Size<"4B"> {
-    type Rows = Limit<16, 64>;
-    type Windows = Windows<256>;
-    type Capacity = live::Rows<1024>;
-    type Reach = live::Rows<2048>;
-    type Sequences = live::Rows<8>;
-    type Slots = Slots;
-}
-
 impl Tiled for geometry::Hidden<2560> {
     type Capacity = live::Rows<126>;
     type Last = live::Rows<4>;
-}
-
-impl Decode for Size<"8B"> {
-    type Rows = Limit<64, 64>;
-    // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
-    // windows a row, and more windows take more tiles, a kernel change to measure.
-    type Windows = Chunks;
-    type Capacity = live::Rows<1024>;
-    type Reach = live::Rows<2048>;
-    type Sequences = live::Rows<8>;
-    type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<4096> {
@@ -340,8 +304,8 @@ pub type CatalogBody<ModelSize, Projection, Element, X> =
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
-pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
-    paged::Plan::waves::<S::Groups>(S::Rows::SIZE, decoder::Positions::<S>::SIZE)
+pub(crate) const fn tiles<S: Geometry + 'static>() -> usize {
+    paged::Plan::waves::<S::Groups>(decoder::rows::<S::Windows>(), decoder::Positions::<S>::SIZE)
 }
 
 #[cfg(test)]
@@ -353,24 +317,23 @@ mod tests {
     /// the size's launch work is compiled for, under either tiling.
     #[test]
     fn plans_every_row_over_the_whole_context() {
-        fn rows<S: Decode>(keys: usize) -> Vec<[i32; FIELDS]> {
+        fn rows<S: Geometry>(keys: usize) -> Vec<[i32; FIELDS]> {
             let row = |at: usize| [at, 1, keys - 1, 0, keys.div_ceil(16)].map(|f| f as i32);
-            (0..S::Rows::SIZE).map(row).collect()
+            (0..decoder::rows::<S::Windows>()).map(row).collect()
         }
-        fn context<S: Decode + 'static>() -> usize {
+        fn context<S: Geometry + 'static>() -> usize {
             decoder::Positions::<S>::SIZE
         }
         let ids = vec![1; 1 << 18];
-        type Rows<S> = <S as Decode>::Rows;
         let small = rows::<Size<"0.6B">>(context::<Size<"0.6B">>());
         let grouped = rows::<Size<"4B">>(context::<Size<"4B">>());
         let large = rows::<Size<"8B">>(context::<Size<"8B">>());
         for tiling in [paged::Tiling::Adaptive, paged::Tiling::Fixed] {
-            decoder::Work::<Size<"0.6B">>::sequential::<Rows<Size<"0.6B">>>(&small, &ids, tiling)
+            decoder::Work::<Size<"0.6B">>::sequential::<live::Rows<16>>(&small, &ids, tiling)
                 .unwrap();
-            decoder::Work::<Size<"4B">>::sequential::<Rows<Size<"4B">>>(&grouped, &ids, tiling)
+            decoder::Work::<Size<"4B">>::sequential::<live::Rows<16>>(&grouped, &ids, tiling)
                 .unwrap();
-            decoder::Work::<Size<"8B">>::sequential::<Rows<Size<"8B">>>(&large, &ids, tiling)
+            decoder::Work::<Size<"8B">>::sequential::<live::Rows<64>>(&large, &ids, tiling)
                 .unwrap();
         }
     }

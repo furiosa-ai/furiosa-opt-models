@@ -34,12 +34,12 @@ type S = fp8::Size<"8B">;
 type Width = super::Width<S>;
 type Queries = <S as Geometry>::Queries;
 type Intermediate = <S as Geometry>::Intermediate;
-type Capacity = super::Capacity<S>;
+type Capacity = super::Capacity;
 type Layer = super::SizedLayer<TokenScaled, S>;
 type Rows = super::Rows<S>;
 struct Stored {
     queries: super::QueryRows<S>,
-    retained: (super::KeyRows<S>, super::KeyRows<S>),
+    retained: (super::KeyRows, super::KeyRows),
 }
 struct Places {
     stored: Stored,

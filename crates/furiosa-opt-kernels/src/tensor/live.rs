@@ -29,19 +29,6 @@ impl<const N: usize> AxisName for Rows<N> {
     const SIZE: usize = N;
 }
 
-/// A batch of at most `CAP` rows from a capacity of `MAX`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Limit<const MAX: usize, const CAP: usize>;
-
-impl<const MAX: usize, const CAP: usize> AxisName for Limit<MAX, CAP> {
-    const NAME: Ident = Ident::new("Rows");
-
-    const SIZE: usize = {
-        assert!(MAX == 16 || MAX == 64);
-        if MAX < CAP { MAX } else { CAP }
-    };
-}
-
 /// Row tile bounded by N; a non-divisible capacity falls back to one lane group.
 pub struct Tile<R, const N: usize>(PhantomData<R>);
 

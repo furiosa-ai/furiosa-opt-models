@@ -2,18 +2,16 @@
 //! row's query, key and value heads as projected, e.g.
 //! `decoder::Model<Size<"8B">, form::Affine>`.
 //!
-//! - A size's [`Geometry`] is what its checkpoints declare; its [`Decode`] is how a call of it is
-//!   compiled, that of the Qwen3 size of the same attention geometry.
+//! - A size's [`Geometry`] is what its checkpoints declare, and the context it is compiled for.
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
-use super::qwen3::{self, Front};
-use crate::models::decoder::{Decode, Geometry, Head, KvHeads};
+use super::qwen3::Front;
+use crate::models::decoder::{Chunks, Geometry, Head, KvHeads};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
-use crate::tensor::live::Limit;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
@@ -43,21 +41,13 @@ impl Geometry for Size<"8B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<4>;
     type Head = Head;
+    type Windows = Chunks;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size<"8B"> {
-    type Rows = Limit<64, 64>;
-    type Windows = <qwen3::Size<"8B"> as Decode>::Windows;
-    type Capacity = <qwen3::Size<"8B"> as Decode>::Capacity;
-    type Reach = <qwen3::Size<"8B"> as Decode>::Reach;
-    type Sequences = <qwen3::Size<"8B"> as Decode>::Sequences;
-    type Slots = <qwen3::Size<"8B"> as Decode>::Slots;
 }
 
 /// Mistral 7B, whose tree is Llama's: Llama 3 8B's geometry over a 32768-token vocabulary.
@@ -71,21 +61,13 @@ impl Geometry for Size<"Mistral-7B"> {
     type KvHeads = KvHeads;
     type Groups = QueryGroups<4>;
     type Head = Head;
+    type Windows = Chunks;
     type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size<"Mistral-7B"> {
-    type Rows = <Size<"8B"> as Decode>::Rows;
-    type Windows = <Size<"8B"> as Decode>::Windows;
-    type Capacity = <Size<"8B"> as Decode>::Capacity;
-    type Reach = <Size<"8B"> as Decode>::Reach;
-    type Sequences = <Size<"8B"> as Decode>::Sequences;
-    type Slots = <Size<"8B"> as Decode>::Slots;
 }
 
 /// Llama projects each row's query, key and value heads and rotates them unnormalized.
