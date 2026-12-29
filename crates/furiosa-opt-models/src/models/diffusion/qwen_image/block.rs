@@ -23,13 +23,13 @@ use super::{
     Latent, Placement, Velocity,
 };
 use crate::Op;
-use crate::ops::attention::flash::single_pass::across::{self, Across, Follow};
+use crate::ops::attention::flash::across::{self, Across, Follow};
 use crate::ops::attention::flash::{Head, HeadPairs, KeyCount, Queries, Tokens, Visible};
 use crate::ops::attention::full::Joint as Parts;
-use crate::ops::collective::{Exchange, Pieces};
+use crate::ops::collective::{AllGather, Exchange, Pieces};
 use crate::ops::linear::{
     Affine, Ahead, AtOnce, ByHead, LiveProjection, Packed as PackedWeight, Primed, SplitPrimed,
-    Thirds, Unrounded, WholeUnits, feed_forward, split_feed_forward,
+    Unrounded, WholeUnits, feed_forward, split_feed_forward,
 };
 use crate::ops::normalization::{LayerNorm, RmsNorm};
 use crate::ops::pointwise::gated;
@@ -153,8 +153,10 @@ impl Block {
     ) -> (Branch<Image>, Branch<Text<N>>) {
         let weights = &self.attention;
         let epsilon = &context.epsilon;
-        let image = (of_image.attention).gathered::<Image>(&mut *device, epsilon, image);
-        let text = (of_text.attention).gathered::<Text<N>>(&mut *device, epsilon, text);
+        let image = of_image.attention.norm(&mut *device, epsilon, image);
+        let image = gather::<Image>(&mut *device, &image);
+        let text = of_text.attention.norm(&mut *device, epsilon, text);
+        let text = gather::<Text<N>>(&mut *device, &text);
 
         let mut values: Tokens<Spans, HeadPairs<Attended>, Chips> = HbmTensor::new();
         let (image_query, image_key) =
@@ -283,19 +285,6 @@ impl Shift {
     ) -> Rows<bf16, R, Hidden> {
         LayerNorm::<_, _, EPSILON>::new(&self.scale, &self.shift, epsilon).forward(device, rows)
     }
-
-    /// The same of each chip's half of the rows, every row on both chips.
-    fn gathered<R: AxisName>(
-        &self,
-        device: &mut Device,
-        epsilon: &HbmTensor<f32, Chips, m![1]>,
-        rows: &Stream<R>,
-    ) -> Rows<bf16, R, Hidden> {
-        let rows = LayerNorm::<_, _, EPSILON>::new(&self.scale, &self.shift, epsilon)
-            .gathered::<_, Half<R>>(device, rows);
-        // SAFETY: the halves in chip order, each its rows in order, are the rows of `R` in order.
-        unsafe { rows.reshape() }
-    }
 }
 
 impl<N> Fused<N> {
@@ -309,12 +298,11 @@ impl<N> Fused<N> {
     ) -> (Rows<bf16, R, Attended>, Rows<bf16, R, Attended>) {
         let (mut query, mut key) = (HbmTensor::new(), HbmTensor::new());
         let values = ByHead::<Spans, Attended, Chips, FIRST, END>(values);
-        let mut parts = Thirds::<Attended, _, _, _>(&mut query, &mut key, values, PhantomData);
         let weight = PackedWeight(&self.weight);
         let mut landed = Ahead::<Hidden, Parts<Attended>, R, Chips>::new();
         landed.land(device, &weight);
         LiveProjection::<Hidden, Parts<Attended>, R, Chips, _, bf16, _>::new(&weight, &self.bias)
-            .landed(device, landed, rows, &mut parts);
+            .landed(device, landed, rows, &mut (&mut query, &mut key, values));
         (query, key)
     }
 }
@@ -456,6 +444,17 @@ fn sums<In: AxisName, Out: AxisName, R: AxisName>(
     rows: &Rows<bf16, R, In>,
 ) -> Rows<f32, R, Out> {
     Unrounded::<In, Out, Chips, _, _>(Affine::new(weight, bias), PhantomData).forward(device, rows)
+}
+
+/// Every row of `R` on both chips.
+fn gather<R: AxisName>(
+    device: &mut Device,
+    rows: &Rows<bf16, Half<R>, Hidden>,
+) -> Rows<bf16, R, Hidden> {
+    let rows: Rows<bf16, Pieces<Half<R>, CHIPS>, Hidden> =
+        AllGather::<Placement>::default().forward(device, rows);
+    // SAFETY: the halves in chip order, each its rows in order, are the rows of `R` in order.
+    unsafe { rows.reshape() }
 }
 
 /// Every head of the chip's rows, for the chip's heads of every row.

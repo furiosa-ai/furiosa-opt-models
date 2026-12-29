@@ -13,8 +13,6 @@ use super::{
     B, Blocked, Bs, Cluster, Hr, InDm, Ks, Lines, Np, Offset, Parts, Passes, Register, Result,
     Rounding, RowBlock, Rows, Sink, Source,
 };
-use crate::ops::attention::flash::{Duo, Head, HeadPairs, Tokens};
-use crate::ops::attention::full::KeyRows;
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use furiosa_opt_std::prelude::*;
 
@@ -22,7 +20,7 @@ use furiosa_opt_std::prelude::*;
 const UNIT: usize = 256;
 
 /// A cluster's block rows, one row per slice.
-type RowSlices<R> = m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64];
+pub(super) type RowSlices<R> = m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64];
 /// Whole pass rows staged before splitting query, key and value columns.
 type Staged<D, I, O, R, Chips> =
     DmTensor<D, Chips, Cluster<R>, RowSlices<R>, m![O % ({ Np<I, O, R> })]>;
@@ -211,20 +209,24 @@ impl<I: AxisName, O: AxisName, R: AxisName, L: AxisName, Chips: M> Source<I, O, 
 }
 
 /// Where a block's rows of one of three parts go.
-pub(crate) trait Part<D: Scalar, R: AxisName, W: AxisName, Chips: M> {
+pub(crate) trait Third<D: Scalar, R: AxisName, Chips: M> {
+    type Width: AxisName;
+
     /// `rows`, a row a slice, as block `block`.
     fn put(
         &mut self,
         device: &mut Device,
-        rows: DmTensorView<'_, D, Chips, Cluster<R>, RowSlices<R>, m![W]>,
+        rows: DmTensorView<'_, D, Chips, Cluster<R>, RowSlices<R>, Symbol<Self::Width>>,
         block: usize,
     );
 }
 
 /// The part as rows of its own.
-impl<D: MaterializableScalar, R: AxisName, W: AxisName, Chips: M> Part<D, R, W, Chips>
+impl<D: MaterializableScalar, R: AxisName, W: AxisName, Chips: M> Third<D, R, Chips>
     for &mut HbmTensor<D, Chips, m![R, W]>
 {
+    type Width = W;
+
     fn put(
         &mut self,
         device: &mut Device,
@@ -238,94 +240,18 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, Chips: M> Part<D, R, W, 
     }
 }
 
-/// The part as the tokens of an attention's keys, head by head: keys `FIRST..END`, the rows
-/// repeating to the end.
-pub(crate) struct ByHead<'a, Spans, W, Chips, const FIRST: usize, const END: usize>(
-    pub &'a mut Tokens<Spans, HeadPairs<W>, Chips>,
-)
-where
-    Spans: AxisName,
-    W: AxisName,
-    Chips: M;
-
-/// The blocks of `R`'s size among the keys of `Spans`.
-#[derive(Clone, Debug)]
-struct KeyBlocks<Spans, R>(PhantomData<(Spans, R)>);
-
-impl<Spans: AxisName, R: AxisName> AxisName for KeyBlocks<Spans, R> {
-    const NAME: Ident = Ident::new("KeyBlocks");
-    const SIZE: usize = {
-        let (keys, block) = (KeyRows::<Spans>::SIZE, <RowBlock<R> as AxisName>::SIZE);
-        assert!(keys.is_multiple_of(block), "the keys are whole blocks");
-        keys / block
-    };
-}
-
-impl<R, W, Spans, Chips, const FIRST: usize, const END: usize> Part<bf16, R, W, Chips>
-    for ByHead<'_, Spans, W, Chips, FIRST, END>
-where
-    R: AxisName,
-    W: AxisName,
-    Spans: AxisName,
-    Chips: M,
-{
-    fn put(
-        &mut self,
-        device: &mut Device,
-        rows: DmTensorView<'_, bf16, Chips, Cluster<R>, RowSlices<R>, m![W]>,
-        block: usize,
-    ) {
-        type P<W> = Symbol<HeadPairs<W>>;
-        type Ks<Spans, R> = Symbol<KeyBlocks<Spans, R>>;
-        const {
-            assert!(
-                FIRST.is_multiple_of(<RowBlock<R> as AxisName>::SIZE),
-                "the first key starts a block"
-            );
-            assert!(
-                (END - FIRST).is_multiple_of(R::SIZE),
-                "the keys are whole copies of the rows"
-            )
-        };
-        let first = FIRST / <RowBlock<R> as AxisName>::SIZE;
-        #[unroll]
-        for copy in 0..(END - FIRST) / R::SIZE {
-            // SAFETY: a row is its heads in order, two a pair.
-            let rows = unsafe {
-                rows.clone()
-                    .reshape::<Chips, Cluster<R>, RowSlices<R>, m![{ P<W> }, Duo, Head]>()
-            };
-            // SAFETY: a head's keys of every span are its keys in order, split into blocks.
-            let tokens = unsafe {
-                self.0
-                    .view_mut()
-                    .reshape::<Chips, m![{ P<W> }, Duo, { Ks<Spans, R> }, { B<R> }, Head]>()
-            }
-            .tile::<m![{ Ks<Spans, R> }], 1, m![
-                { P<W> },
-                Duo,
-                { Ks<Spans, R> } = 1 #{!} ({ Ks<Spans, R> }),
-                { B<R> },
-                Head
-            ]>(first + copy * <Bs<R> as M>::SIZE + block);
-            rows.to_hbm_view(&mut device.tdma, tokens);
-        }
-    }
-}
-
-/// Rows whose outputs are three parts of `W` columns in order, each going to its own [`Part`]: a
+/// Rows whose outputs are three parts of as many columns, each going to its own [`Third`]: a
 /// block's rows gather into a pass row a slice, and each part of it leaves for its place.
-impl<D, I, O, R, Chips, W, X, Y, Z> Sink<D, I, O, R, Chips> for Thirds<W, X, Y, Z>
+impl<D, I, O, R, Chips, X, Y, Z> Sink<D, I, O, R, Chips> for (X, Y, Z)
 where
     D: MaterializableScalar,
     I: AxisName,
     O: AxisName,
     R: AxisName,
     Chips: M,
-    W: AxisName,
-    X: Part<D, R, W, Chips>,
-    Y: Part<D, R, W, Chips>,
-    Z: Part<D, R, W, Chips>,
+    X: Third<D, R, Chips>,
+    Y: Third<D, R, Chips, Width = X::Width>,
+    Z: Third<D, R, Chips, Width = X::Width>,
 {
     type Envelope = R;
     type Order = Rows<I, O, R>;
@@ -338,59 +264,26 @@ where
     ) {
         const {
             assert!(
-                O::SIZE == 3 * W::SIZE && <Passes<I, O, R> as AxisName>::SIZE == 1,
+                O::SIZE == 3 * X::Width::SIZE && <Passes<I, O, R> as AxisName>::SIZE == 1,
                 "one pass holds the three parts"
             );
             assert!(
-                (W::SIZE * D::BITS / 8).is_multiple_of(UNIT),
+                (X::Width::SIZE * D::BITS / 8).is_multiple_of(UNIT),
                 "a part's row ends inside an HBM unit"
             );
         };
         let mut rows: Staged<D, I, O, R, Chips> = DmTensor::new();
         kept.view().to_dm_view(&mut device.tdma, rows.view_mut());
         // SAFETY: a row's outputs are its three parts in order.
-        let part = |at: usize| unsafe {
+        let third = |at: usize| unsafe {
             rows.view()
-                .reshape::<Chips, Cluster<R>, RowSlices<R>, m![Parts, W]>()
-                .tile::<m![Parts], 1, m![Parts = 1 # 3, W]>(at)
-                .reshape::<Chips, Cluster<R>, RowSlices<R>, m![W]>()
+                .reshape::<Chips, Cluster<R>, RowSlices<R>, m![Parts, { Symbol<X::Width> }]>()
+                .tile::<m![Parts], 1, m![Parts = 1 # 3, { Symbol<X::Width> }]>(at)
+                .reshape::<Chips, Cluster<R>, RowSlices<R>, Symbol<X::Width>>()
         };
-        self.0.put(device, part(0), block);
-        self.1.put(device, part(1), block);
-        self.2.put(device, part(2), block);
-    }
-}
-
-/// Three parts of `W` columns each.
-pub(crate) struct Thirds<W, X, Y, Z>(pub X, pub Y, pub Z, pub PhantomData<W>);
-
-/// Three parts, each rows of its own.
-impl<'a, D, I, O, R, Chips, W> Sink<D, I, O, R, Chips>
-    for (
-        &'a mut HbmTensor<D, Chips, m![R, W]>,
-        &'a mut HbmTensor<D, Chips, m![R, W]>,
-        &'a mut HbmTensor<D, Chips, m![R, W]>,
-    )
-where
-    D: MaterializableScalar,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    W: AxisName,
-{
-    type Envelope = R;
-    type Order = Rows<I, O, R>;
-
-    fn store(
-        &mut self,
-        device: &mut Device,
-        kept: &Result<D, I, O, R, Chips, Self::Order>,
-        at: (usize, usize),
-    ) {
-        let (first, second, third) = (&mut *self.0, &mut *self.1, &mut *self.2);
-        let mut parts = Thirds::<W, _, _, _>(first, second, third, PhantomData);
-        Sink::<D, I, O, R, Chips>::store(&mut parts, device, kept, at);
+        self.0.put(device, third(0), block);
+        self.1.put(device, third(1), block);
+        self.2.put(device, third(2), block);
     }
 }
 
@@ -499,95 +392,4 @@ where
         next(device, 1, &mut second);
         ((first, second), (kept, place(last)))
     }
-}
-
-/// [`trips`] whose every block also enters the register file while the one before it contracts: the
-/// register file holds two blocks, and the tensor unit does not wait for a fill. The next rows land
-/// ahead of a store, which may wait for the contraction it follows.
-pub(super) fn trips_ahead<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, Contract, Store>(
-    device: &mut Device,
-    (rows, place, _): (&S, Place, PhantomData<Blocks>),
-    (mut first, mut second): (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
-    pending: P,
-    mut next: Next,
-    mut contract: Contract,
-    store: &mut Store,
-) -> (
-    (InDm<I, O, R, Chips, LE>, InDm<I, O, R, Chips, LE>),
-    (Result<D, I, O, R, Chips, RE>, usize),
-)
-where
-    Blocks: M,
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    D: Scalar,
-    LE: M,
-    RE: M,
-    S: Source<I, O, R, Chips, Order = LE>,
-    Place: Fn(usize) -> usize,
-    P: Pending<D, I, O, R, Chips, RE>,
-    Next: FnMut(&mut Device, usize, &mut InDm<I, O, R, Chips, LE>),
-    Contract: FnMut(&mut Device, &Register<I, O, R, Chips>, &mut Result<D, I, O, R, Chips, RE>),
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, RE>, usize),
-{
-    const {
-        assert!(
-            2 * <Hr<R> as M>::SIZE * <Ks<I, O, R> as M>::SIZE * 2 <= 64 * 1024,
-            "the register file holds two blocks"
-        )
-    };
-    let last = Blocks::SIZE - 1;
-    let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
-    let register = fill::<I, O, R, Chips, LE>(device, &first);
-    contract(device, &register, &mut kept);
-    if const { Blocks::SIZE == 1 } {
-        pending.store(device, store);
-        next(device, 0, &mut first);
-        next(device, 1, &mut second);
-        return ((first, second), (kept, place(last)));
-    }
-    let mut ahead = fill::<I, O, R, Chips, LE>(device, &second);
-    pending.store(device, store);
-    if const { Blocks::SIZE > 2 } {
-        rows.to_dm(device, 2, &mut first);
-        for pair in 0..const { ((Blocks::SIZE - 1) / 2).saturating_sub(1) } {
-            let block = 2 * pair + 1;
-            contract(device, &ahead, &mut held);
-            let register = fill::<I, O, R, Chips, LE>(device, &first);
-            rows.to_dm(device, block + 2, &mut second);
-            store(device, &kept, place(block - 1));
-            contract(device, &register, &mut kept);
-            ahead = fill::<I, O, R, Chips, LE>(device, &second);
-            rows.to_dm(device, block + 3, &mut first);
-            store(device, &held, place(block));
-        }
-        let block = 2 * (last / 2) - 1;
-        contract(device, &ahead, &mut held);
-        let register = fill::<I, O, R, Chips, LE>(device, &first);
-        if const { Blocks::SIZE % 2 == 0 } {
-            rows.to_dm(device, last, &mut second);
-        } else {
-            next(device, 1, &mut second);
-        }
-        store(device, &kept, place(block - 1));
-        contract(device, &register, &mut kept);
-        if const { Blocks::SIZE % 2 == 1 } {
-            next(device, 0, &mut first);
-            store(device, &held, place(block));
-            return ((first, second), (kept, place(last)));
-        }
-        let register = fill::<I, O, R, Chips, LE>(device, &second);
-        next(device, 0, &mut first);
-        store(device, &held, place(block));
-        contract(device, &register, &mut held);
-    } else {
-        next(device, 0, &mut first);
-        contract(device, &ahead, &mut held);
-    }
-    next(device, 1, &mut second);
-    store(device, &kept, place(last - 1));
-    ((first, second), (held, place(last)))
 }

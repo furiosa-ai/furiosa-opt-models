@@ -4,10 +4,10 @@
 //! over the clusters need every weight on both; split outputs need each half on one, so a whole
 //! weight lands in the time of a half and the projections take one pass each.
 
+use super::ahead::trips_ahead;
 use super::chain::{AtOnce, H, Half, InHbm, Layer, ShareRun, Shares};
 use super::gelu::Gelu;
 use super::grouped::Output;
-use super::tiled::trips_ahead;
 use super::{
     B, Bs, Cluster, Hr, InDm, Ks, Lines, Ns, Offset, Offsets, Passes, Result, Rounding, Rows, Sink,
     Slices, Source, Weight,

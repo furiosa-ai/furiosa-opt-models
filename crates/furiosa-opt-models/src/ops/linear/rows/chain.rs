@@ -7,9 +7,9 @@
 //!   is stored once the next half contracts.
 //! - The first weight is [`Primed`]: whatever runs before the feed-forward lands it.
 
+use super::ahead::trips_ahead;
 use super::gelu::Gelu;
 use super::grouped::Output;
-use super::tiled::trips_ahead;
 use super::{B, Bs, Cluster, InDm, Offset, Passes, Result, Rows, Sink, Slices, Source, Weight};
 use crate::ops::linear::rows::{Ks, Ns};
 use crate::tensor::form::grouped::Layout;

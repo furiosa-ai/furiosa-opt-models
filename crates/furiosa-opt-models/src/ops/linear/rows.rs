@@ -18,11 +18,14 @@ use crate::Op;
 use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
+pub(crate) use ahead::Ahead;
+pub(crate) use by_head::ByHead;
 pub(crate) use chain::{AtOnce, Primed, feed_forward};
 pub(crate) use live::Projection as LiveProjection;
 pub(crate) use split::{Primed as SplitPrimed, feed_forward as split_feed_forward};
-pub(crate) use tiled::{ByHead, Thirds};
 
+mod ahead;
+mod by_head;
 mod chain;
 mod gelu;
 pub(crate) mod grouped;

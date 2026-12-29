@@ -92,7 +92,7 @@ impl<
         let mut transposed = ones(device);
         let landed = Landing::<Whole>(PhantomData).forward(device, (tokens, 0, 0));
         let ready = self.start(device, landed, &mut transposed);
-        let (mut ready, mut held) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+        let (mut ready, mut held) = UnitSweep::<Whole, _>(PhantomData, self).keep(
             device,
             (
                 (ready, &mut transposed),
@@ -105,7 +105,7 @@ impl<
         #[unroll]
         for pair in 1..const { Pairs::SIZE - 1 } {
             let sent = held;
-            (ready, held) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+            (ready, held) = UnitSweep::<Whole, _>(PhantomData, self).keep(
                 device,
                 (
                     (ready, &mut transposed),
@@ -152,7 +152,7 @@ impl<
         };
         let keep = |_: &mut Device, attended: Rest| attended;
         let last = const { Pairs::SIZE - 1 };
-        let (ready, held) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+        let (ready, held) = UnitSweep::<Whole, _>(PhantomData, self).keep(
             device,
             (
                 (ready, &mut *transposed),
@@ -165,7 +165,7 @@ impl<
             ),
         );
         let mut room = next.room();
-        let (ready, attended) = UnitSweep::<U, _>(PhantomData, self).forward(
+        let (ready, attended) = UnitSweep::<U, _>(PhantomData, self).keep(
             device,
             (
                 (ready, &mut *transposed),
@@ -183,7 +183,7 @@ impl<
         );
         U::store(device, &attended, (&mut *output.tail, Rows::SIZE), 0);
         if const { Pairs::SIZE.div_ceil(U::PAIRS) == 2 } {
-            let (_, attended) = UnitSweep::<U, _>(PhantomData, self).forward(
+            let (_, attended) = UnitSweep::<U, _>(PhantomData, self).keep(
                 device,
                 (
                     (ready, transposed),

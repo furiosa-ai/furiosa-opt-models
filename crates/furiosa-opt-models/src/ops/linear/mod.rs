@@ -4,10 +4,10 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
-pub(crate) use rows::grouped::{Ahead, Output as WholeUnits, Packed};
+pub(crate) use rows::grouped::{Output as WholeUnits, Packed};
 pub use rows::panels::Blocked;
 pub(crate) use rows::{
-    AtOnce, ByHead, LiveProjection, Primed, Projection, SplitPrimed, Thirds, feed_forward,
+    Ahead, AtOnce, ByHead, LiveProjection, Primed, Projection, SplitPrimed, feed_forward,
     split_feed_forward,
 };
 

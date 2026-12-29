@@ -16,7 +16,7 @@ use crate::tensor::form::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-type Tile = crate::tensor::axis::Rows<256>;
+pub(super) type Tile = crate::tensor::axis::Rows<256>;
 
 /// A packed tensor borrowed for the duration of a projection.
 pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(
@@ -138,83 +138,6 @@ where
                 ),
             );
         }
-    }
-}
-
-/// Data memory for the one slab of a packed weight, which whatever runs before the projection lands.
-pub(crate) struct Ahead<I: AxisName, O: AxisName, R: AxisName, Chips: M>(Weight<I, O, R, Chips>);
-
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Ahead<I, O, R, Chips> {
-    pub(crate) fn new() -> Self {
-        Self(DmTensor::new())
-    }
-
-    pub(crate) fn land(&mut self, device: &mut Device, weight: &Packed<'_, I, O, Chips>) {
-        const {
-            assert!(
-                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE,
-                "the rows' K groups differ from the packed weight's"
-            );
-            assert!(<Np<I, O, R> as M>::SIZE.is_multiple_of(32));
-        };
-        weight
-            .0
-            .view()
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
-                O % ({ Np<I, O, R> }) / 32,
-                I / ({ Ks<I, O, Tile> }),
-                O % 32,
-                I % ({ Ks<I, O, Tile> })
-            ]>(0)
-            .to_dm_view(&mut device.tdma, self.0.view_mut());
-    }
-}
-
-impl<'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out>
-    Projection<'_, I, O, R, Chips, Bias, Out, Packed<'w, I, O, Chips>>
-where
-    Bias: Offset<I, O, R, Chips>,
-    Out: Rounding,
-{
-    /// The projection of `rows` by the weight in `slab`.
-    pub(crate) fn landed<SourceOrder: M, SinkOrder: M, S, T>(
-        &self,
-        device: &mut Device,
-        slab: Ahead<I, O, R, Chips>,
-        rows: &S,
-        output: &mut T,
-    ) where
-        S: Source<I, O, R, Chips, Order = SourceOrder>,
-        T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
-    {
-        const {
-            assert!(
-                <Passes<I, O, R> as AxisName>::SIZE == 1,
-                "the weight is one slab"
-            )
-        };
-        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-        rows.to_dm(device, 0, &mut first);
-        if const { <Bs<R> as M>::SIZE > 1 } {
-            rows.to_dm(device, 1, &mut second);
-        }
-        let offsets = self.bias.pass(device, 0);
-        let mut store =
-            |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block: usize| {
-                output.store(device, kept, (block, 0))
-            };
-        let (_, (last, block)) = tiled::trips_ahead(
-            device,
-            (rows, |block| block, PhantomData::<Bs<R>>),
-            (first, second),
-            (),
-            |_: &mut Device, _, _: &mut InDm<I, O, R, Chips, SourceOrder>| {},
-            |device, register, kept| Bias::contract(device, (&slab.0, &offsets), register, kept),
-            &mut store,
-        );
-        store(device, &last, block);
     }
 }
 
