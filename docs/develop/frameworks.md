@@ -18,8 +18,8 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     sequence = furiosa_opt_models.decoder.Sequence(
         tokens.shape[0],
         20,
-        [furiosa_opt_models.decoder.cache.Table.paged(blocks)],
-        keep=furiosa_opt_models.decoder.Keep.LAST,
+        [furiosa_opt_models.decoder.cache.Table.Paged(blocks)],
+        keep=furiosa_opt_models.decoder.Keep.Last(),
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
@@ -37,8 +37,8 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     sequence = furiosa_opt_models.decoder.Sequence(
         tokens.shape[0],
         20,
-        [furiosa_opt_models.decoder.cache.Table.paged(blocks)],
-        keep=furiosa_opt_models.decoder.Keep.LAST,
+        [furiosa_opt_models.decoder.cache.Table.Paged(blocks)],
+        keep=furiosa_opt_models.decoder.Keep.Last(),
     )
     batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
     ```
@@ -52,9 +52,9 @@ Drafting with another model is plugin code too: a draft session batches the draf
 
 | Chunk | `keep` |
 | --- | --- |
-| Part of a prompt that continues in a later step | `Keep.NONE`: the call only writes keys and values |
-| The last chunk of a prompt, or a decode step | `Keep.LAST`: the row the framework samples from |
-| Prompt logprobs or pooling | `Keep.ALL`: every appended row |
+| Part of a prompt that continues in a later step | `Keep.Nothing()`: the call only writes keys and values |
+| The last chunk of a prompt, or a decode step | `Keep.Last()`: the row the framework samples from |
+| Prompt logprobs or pooling | `Keep.All()`: every appended row |
 
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `CausalLM.forward` and keeps them on the device for the next step.
 Every other step needs scores for the framework's sampler, which a causal model's calls do not return yet, so the plugins refuse it.
@@ -75,7 +75,7 @@ The full step logic is in [`decoder/step.py` of vLLM](https://github.com/furiosa
 
 ## Encoder-only media
 
-The [encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/encoder/mod.rs) returns one BF16 `[rows, spec.output]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: furiosa-opt-models leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for item-count, rank, and output-width guarantees.
+The [encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/encoder/mod.rs) returns one BF16 `[rows, spec.output]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: furiosa-opt-models leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for item-count, rank, and output-width guarantees.
 
 `Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, and `forward(device, inputs)` embeds `encoder.Image` and `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/encoder/admit.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder/runner.py).
 

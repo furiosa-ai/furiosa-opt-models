@@ -45,7 +45,7 @@ All six roots (`CausalLM`, `Decoder`, `Classifier`, `Vision`, `Audio` and `Diffu
 (spec,) = model.spec.cache
 cache = furiosa_opt_models.decoder.Cache(spec, device, 1)  # (1)!
 prompt = furiosa_opt_models.Tensor([642, 643, 644]).to_device(device)  # (2)!
-table = furiosa_opt_models.decoder.cache.Table.paged([0])
+table = furiosa_opt_models.decoder.cache.Table.Paged([0])
 batch = furiosa_opt_models.decoder.Batch(
     furiosa_opt_models.decoder.Input.ids(prompt),
     [furiosa_opt_models.decoder.Sequence(3, 0, [table])],
@@ -55,7 +55,7 @@ token = model.forward(device, [cache], batch)
 
 1. One block of every layer the model's one cache spec lists, allocated on `device`; a block holds `spec.block_size` positions, more than this page writes.
 2. Token IDs of an already tokenized prompt, copied to the device as an `int32` `Tensor[device.Dram]`, the memory every `Batch` input lies in.
-3. Three tokens appended, no position cached yet, in block `0` of the one cache. `Keep.LAST`, the default, returns the last row's greedy token.
+3. Three tokens appended, no position cached yet, in block `0` of the one cache. `Keep.Last()`, the default, returns the last row's greedy token.
 
 !!! warning "Keep token IDs within the vocabulary"
     furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.

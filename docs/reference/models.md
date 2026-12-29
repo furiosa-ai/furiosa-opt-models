@@ -57,8 +57,6 @@ The root names what a call returns of each kept row: `CausalLM` its greedy token
 
 ::: furiosa_opt_models.decoder.Spec
 
-::: furiosa_opt_models.decoder.ClassifierSpec
-
 ::: furiosa_opt_models.decoder.AdapterLimits
 
 ::: furiosa_opt_models.Quantization

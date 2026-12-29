@@ -84,18 +84,18 @@ A call packs its inputs into the kernel's signature, stages them on the device, 
 
 ### Public surface and contracts
 
-#### Checkpoint and two-stage loading
+#### Checkpoint and loading
 
 - **Checkpoint** is plain data, JSON documents under their Hugging Face file names and named stored tensors, that names no architecture. `open` composes `checkpoint::configs`, which opens no weight file, with `checkpoint::tensors`, and a caller may build one from tensors already in memory.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
-  No weight bytes are read until a load converts and stages them ([`store.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/store.rs)).
-- **Stage 1, `checkpoint::Load`** maps a checkpoint to the weight tree of a `host::Storage` root. It checks each tensor's name, dtype and shape and records how the leaf reads it, failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
-- **Stage 2, `checkpoint::Transfer`** moves and patches leaves between `host::Storage`, `host::Dram`, and `device::Dram`. Reading a leaf from storage converts it to its kernel layout (packing, sharding, tied storage, stacked layer backings, and online quantization).
+  No weight bytes are read until a load converts and stages them ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs)).
+- **`checkpoint::Load`** maps a checkpoint to the weight tree of a `host::Storage` root. It checks each tensor's name, dtype and shape and records how the leaf reads it, failing with `Error` ([Weights and loading](../develop/compose.md#weights-and-loading)).
+- **`checkpoint::transfer`** moves and patches leaves between `host::Storage`, `host::Dram`, and `device::Dram`. Reading a leaf from storage converts it to its kernel layout (packing, sharding, tied storage, stacked layer backings, and online quantization).
   Both traits are crate-internal.
 
 #### Registry and pre-weight sizing
 
-- **Single source of truth:** every upstream architecture appears once, with its compiled implementations or an explicit refusal ([The model registry](../develop/compose.md#the-model-registry)).
+- **Single source of truth:** each kind of model has one table of its compiled implementations, by upstream architecture and size; an architecture no table lists is refused ([The model registry](../develop/compose.md#the-model-registry)).
 - **Pre-weight sizing:** a root's `new` fixes the exact chip count and a `cache::Spec` for each cache its calls take while HBM is still empty.
   A spec gives the entries that fit a memory budget (`fit`) and the most a cache can address (`capacity`), so callers can allocate caches before any weight is uploaded.
   `Cache::new` places a spec's layers back to back in one HBM allocation, paged or recurrent, so a kernel addresses every layer from the first at a constant stride.
@@ -142,7 +142,7 @@ Each refusal happens at the earliest rung that can see it.
 | Runtime | Wrong memory (`TypeError`), invalid input or aliased `overwrite` (`ValueError`), unsupported capability (`NotImplementedError`), or device or poison failure (`RuntimeError`) | Each call |
 
 - Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time.
-- An unknown architecture fails as invalid, and a refused architecture fails as unsupported, both before any weight is read.
+- An architecture no table lists fails as unsupported before any weight is read.
 - `overwrite` refuses aliased handles and poisons the handle on a post-admission failure.
 
 ## 3. Device kernels
@@ -159,8 +159,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **`Memory`:** implemented by `Dram` (device tensors), by borrowed `&X` (kernel execution), and by `(Depth<N>, X)`, which holds `N` layers in one tensor for each leaf.
 - **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and `Backbone`. `models/` holds only the implemented models: sized definitions that fix constants and compose modules. An upstream architecture without one is listed in the registry alone.
-- **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
-- **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
+- **Execution order:** `models/decoder/schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
 - **Launch boundary:** a kernel meets the host at the `#[device]` entry.
 
 ### Invariants
@@ -173,7 +172,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 
 One model load and call, traced across the three layers. Every term used here is defined above.
 
-1. **Open.** `Checkpoint::open` reads the directory's JSON documents and maps its tensors ([section 2](#checkpoint-and-two-stage-loading)). Malformed files and duplicate names are refused here, and no weight bytes are read.
+1. **Open.** `Checkpoint::open` reads the directory's JSON documents and maps its tensors ([section 2](#checkpoint-and-loading)). Malformed files and duplicate names are refused here, and no weight bytes are read.
 2. **Validate and size.** The registry resolves the config to a `host::Storage` root with zero bytes loaded.
    The root fixes the chip count and cache specs while HBM is still empty.
 3. **Allocate cache.** `Cache` reserves contiguous KV blocks in HBM, sized from step 2, before any weight arrives.

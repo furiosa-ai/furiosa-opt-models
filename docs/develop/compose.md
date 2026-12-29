@@ -117,10 +117,10 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 ## The device entry
 
-`model::forward` is the one `#[device]` entry: it runs a module on the arguments of its launch, on the chips the module declares.
+`models::forward` is the one `#[device]` entry: it runs a module on the arguments of its launch, on the chips the module declares.
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/model/mod.rs:entry"
+--8<-- "crates/furiosa-opt-models/src/models/mod.rs:entry"
 ```
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
@@ -132,16 +132,16 @@ Each launch compiles the entry for its module and argument types, so a model add
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Lazy>` or `T<Delta>`) and `Transfer` (stage 2: `Lazy -> Staged / Dram`, `Staged <-> Dram`, `borrow`, `replace`, `overwrite`).
-A tree in `Lazy`, `Staged` or `Dram` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) in two steps. The crate-internal `Load` parses a checkpoint into `T<Storage>`, or an update into `T<Delta>`, and `checkpoint::transfer` moves trees between memories: `stage`, `load`, `upload`, `download`, `borrow`, `replace` and `overwrite`.
+A tree in `Storage`, `Host` or `Dram` is what a model root in `host::Storage`, `host::Dram` or `device::Dram` holds.
 
 - **The model and its weights are one type.** A tree is generic over its memory `X: Memory` ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Dram>` owns its leaves in HBM, and a call borrows it as `T<&Dram>`, which kernels run on.
 - **A stack of equal layers is one tree.** In `(Depth<N>, X)` each leaf holds its `N` layers in one tensor with `Depth<N>` outermost, and `Depth::layer` takes one of them, so a device loop indexes layers without a second tree type.
-- **Direct HBM loads keep nothing on host.** `Lazy -> Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
-- **A load names each field.** `parameters!` lists a module's children with their checkpoint names, such as `query: Query = "q_proj"` ([`attention_ffn.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/modules/attention_ffn.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
+- **Direct loads keep nothing on host.** `Storage -> Dram` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.
+- **A load names each field.** `Loader::rename` lists the children whose checkpoint names differ from their fields, such as `("query", "q_proj")` ([`attention_ffn.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/modules/attention_ffn.rs)), so kernels hold no checkpoint name. Leaf loaders handle fused projections, config-derived tables, and the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/quantization.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
-- **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
-- **Overwrites write in place; replacements share unchanged leaves.** [`checkpoint::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `checkpoint::replace` builds a new tree that aliases untouched leaves zero-copy.
+- **Tying is decided by type.** A size's type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
+- **Overwrites write in place; replacements share unchanged leaves.** [`transfer::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/transfer.rs) parses a partial delta into `T<Delta>` and writes present leaves in place, while `transfer::replace` builds a new tree that aliases untouched leaves zero-copy.
 
 ## Execution order
 
@@ -161,10 +161,10 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 
 ## The model registry
 
-[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
-Of the decoders a name lists, the one whose size serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
-A refused name fails as `Unsupported` and an unknown one as `InvalidData`, so an error tells a model the stack does not serve yet from a name that does not exist.
-`Decoder::new` returns one `Decoder<host::Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
+[The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) holds one table for each kind of model: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` and `DIFFUSIONS`.
+A `Candidate` implements one upstream architecture at one size. The one whose matcher serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
+An architecture the table does not list fails as `Unsupported`.
+The registry dispatches nothing after that choice; what a model computes stays in its family's code.
 
 ## On the host
 

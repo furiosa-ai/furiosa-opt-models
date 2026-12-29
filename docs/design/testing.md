@@ -21,8 +21,8 @@ Listed by how much each removes.
 | Axis-typed shapes | `tensor::live::Rows<const N: usize>` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Phantom types | `Rows<D, Row>` in [`tensor/rows.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/tensor/rows.rs) |
-| Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
-| Checked constructors | `mistral::Config` from the parsed `mistral::Hf` in [`checkpoint/config/kinds/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/decoder.rs) |
+| Newtypes, enums | `Keep` in [`models/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/decoder/mod.rs) |
+| Checked constructors | `Rotary::read` in [`checkpoint/config/rotary.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/rotary.rs) |
 | Typestate | Call order as one type per state |
 
 - Exhaustive `match` makes a new variant a compile error at every use.
@@ -39,7 +39,7 @@ Parse each once into a refined type with `TryFrom` or a validating `new`, and na
 ## Level 3: runtime check
 
 When no type can hold a value, check it where it enters:
-`new` of a decoder root in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) rejects a chip count that no model in the registry serves with `Error::Unsupported`; a level 4 test only pins that the check fires.
+`new` of a decoder root in [`models/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/decoder/mod.rs) rejects a chip count that no model in the registry serves with `Error::Unsupported`; a level 4 test only pins that the check fires.
 
 ## Level 4: tests
 
