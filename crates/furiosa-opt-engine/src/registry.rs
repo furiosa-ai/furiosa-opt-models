@@ -9,7 +9,7 @@
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
 use crate::decoder;
-use crate::diffusion::minimax_h3;
+use crate::diffusion::{minimax_h3, qwen_image};
 use crate::encoder;
 use furiosa_opt_models::encoder as encoder_model;
 use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
@@ -631,8 +631,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("AutoencoderKL", &[]),
     // Unsized posterior composition; latent normalization is chosen by its children.
     ("AutoencoderKLFlux2", &[]),
-    // Unsized posterior composition; the alias does not specify temporal kernels.
-    ("AutoencoderKLQwenImage", &[]),
+    (
+        "AutoencoderKLQwenImage",
+        &[Implementation::pipeline::<qwen_image::Decoder>()],
+    ),
     // Unsized posterior composition; the alias does not specify temporal kernels.
     ("AutoencoderKLWan", &[]),
     ("BagelPipeline", &[]),
@@ -765,7 +767,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("QwenImageEditPlusPipeline", &[]),
     ("QwenImageLayeredPipeline", &[]),
     ("QwenImagePipeline", &[]),
-    ("QwenImageTransformer2DModel", &[]),
+    (
+        "QwenImageTransformer2DModel",
+        &[Implementation::pipeline::<qwen_image::Transformer>()],
+    ),
     ("SD3Transformer2DModel", &[]),
     ("SDXLUNet2DConditionModel", &[]),
     ("SanaImageToVideoPipeline", &[]),

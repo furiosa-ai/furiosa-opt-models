@@ -27,6 +27,11 @@ use serde_json::Value;
 const WEIGHTS: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 
+/// The weights of a model folder stored whole, and the index of weights stored in shards, as
+/// Diffusers names them.
+const DIFFUSION_WEIGHTS: &str = "diffusion_pytorch_model.safetensors";
+const DIFFUSION_INDEX: &str = "diffusion_pytorch_model.safetensors.index.json";
+
 /// A folder of a hub repository at a commit.
 #[derive(Debug)]
 pub struct Published {
@@ -63,14 +68,18 @@ impl Published {
     }
 
     /// The folder's checkpoint without values: its config, and the name, dtype and shape of every
-    /// tensor of the files its index names, else of its `model.safetensors`, read from the headers.
+    /// tensor of the files its index names, else of its one file, read from the headers.
     pub fn declared(&self) -> Checkpoint {
         self.cached("config.json", || self.get("config.json", None));
         let cached = |file| self.directory().join(file).exists();
-        if !cached(INDEX) && !cached(WEIGHTS) {
-            match self.get(INDEX, None) {
+        let files = [INDEX, DIFFUSION_INDEX, WEIGHTS, DIFFUSION_WEIGHTS];
+        if !files.into_iter().any(cached) {
+            let found = [INDEX, DIFFUSION_INDEX]
+                .into_iter()
+                .find_map(|name| Some((name, self.get(name, None)?)));
+            match found {
                 // The index is stored last: a cached one means every file it names is cached.
-                Some(index) => {
+                Some((name, index)) => {
                     let document = Checkpoint::parse_config(&index).unwrap();
                     let files = document["weight_map"].as_object().unwrap().values();
                     let mut files: Vec<&str> = files.map(|file| file.as_str().unwrap()).collect();
@@ -79,10 +88,14 @@ impl Published {
                     for file in files {
                         self.cached(file, || self.header(file));
                     }
-                    self.store(INDEX, &index);
+                    self.store(name, &index);
                 }
                 None => {
-                    self.cached(WEIGHTS, || self.header(WEIGHTS));
+                    let (name, header) = [WEIGHTS, DIFFUSION_WEIGHTS]
+                        .into_iter()
+                        .find_map(|name| Some((name, self.header(name)?)))
+                        .unwrap_or_else(|| panic!("{} holds no weights", self.repo));
+                    self.store(name, &header);
                 }
             }
         }

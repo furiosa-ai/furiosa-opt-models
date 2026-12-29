@@ -18,9 +18,13 @@ The profile defines the supported checkpoint, task, input shape, and resource li
 
 TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni selects it with its native `--cache-backend tea_cache` and `--cache-config` options; availability and thresholds depend on the supported model profile.
 
+## Qwen-Image
+
+No framework integration serves Qwen-Image yet. The [Python API](../reference/python.md#qwen-image) computes its transformer and image decoder on two chips, for one 1024 × 1024 image a call and prompts of up to 1024 tokens.
+
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
+MiniMax H3 FL2VA is the supported serving profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
 See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile

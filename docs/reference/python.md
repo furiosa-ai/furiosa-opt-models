@@ -86,6 +86,39 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
+### Qwen-Image
+
+`qwen_image` computes the transformer and the image decoder of `Qwen/Qwen-Image` on the same two chips.
+The caller runs the text encoder, the scheduler and guidance, for example with Diffusers.
+
+```python
+import furiosa_opt_engine as engine
+from furiosa_opt_engine import qwen_image
+
+device = engine.Device(engine.Placement([0, 1], range(8)))
+transformer = qwen_image.Transformer.load(engine.Checkpoint(folder / "transformer"), device)
+decoder = qwen_image.Decoder.load(engine.Checkpoint(folder / "vae"), device)
+
+prompt = transformer.prompt(64, 64, text_features)  # float32 [tokens, 3584]
+schedule = transformer.schedule(sigmas[:-1])
+for at in range(len(sigmas) - 1):
+    step = transformer.modulate(schedule, at)
+    velocity = transformer.velocity(prompt, step, latents)  # float32 [4096, 64]
+    latents = latents + (sigmas[at + 1] - sigmas[at]) * velocity
+```
+
+`Decoder.decode` takes the latents unpacked and denormalized as the autoencoder's config says.
+
+::: furiosa_opt_engine.qwen_image.Transformer
+
+::: furiosa_opt_engine.qwen_image.Prompt
+
+::: furiosa_opt_engine.qwen_image.Schedule
+
+::: furiosa_opt_engine.qwen_image.Step
+
+::: furiosa_opt_engine.qwen_image.Decoder
+
 ## Requests and cache
 
 A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
