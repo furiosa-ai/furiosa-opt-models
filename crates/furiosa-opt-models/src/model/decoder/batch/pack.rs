@@ -258,11 +258,8 @@ impl<'a, A> Packed<'a, A> {
         &self.tokens
     }
 
-    /// The arrays a launch's attention front reads, in the order its operands bind them: positions,
-    /// write slots, the work items of `KvHeads` heads grouped `G` of `Head` features in `Waves`,
-    /// the prompt chunks over at most `W` windows, the count of selected rows and the selected rows
-    /// of cache `cache`; each as the values the launch uses and all its words. Its rows
-    /// attend tiled as `tiling` says. Refuses a call the launch cannot hold before anything moves.
+    /// Cache `cache`'s arrays in the order a launch's operands bind them, each as the values it uses
+    /// and all its words; refuses a call the launch cannot hold before anything moves.
     pub(crate) fn operands<
         Capacity: AxisName,
         Reach: AxisName,

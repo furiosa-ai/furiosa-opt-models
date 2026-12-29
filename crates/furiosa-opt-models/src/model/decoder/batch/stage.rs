@@ -124,9 +124,8 @@ mod tests {
             .collect())
     }
 
-    /// On every chip, each request's token IDs fill its call rows of the staged tokens, the rows past
-    /// them hold token 0, the live count is the call's rows, and a read array's view leads with its
-    /// values.
+    /// On every chip, token IDs fill their call rows and token 0 the rest, the count is the call's
+    /// rows, and a read array's view leads with its values.
     #[tokio::test]
     async fn stages_each_request_at_its_rows() -> Result<(), Error> {
         async fn stage<Chips: M>(chips: u8) -> Result<(), Error> {

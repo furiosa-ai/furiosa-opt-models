@@ -181,9 +181,8 @@ mod tests {
         }
     }
 
-    /// Operands that fit their sequences build a batch, which reads them back: overrides that touch
-    /// but do not overlap, sectioned positions, ranges that end at the last row, and a state
-    /// written after the last token or after each.
+    /// Operands that fit their sequences build a batch, which reads them back: touching overrides,
+    /// sectioned positions, ranges ending at the last row, and one state or one for each token.
     #[test]
     fn pairs_operands_with_their_sequences() -> Result<(), Error> {
         let device = device();
