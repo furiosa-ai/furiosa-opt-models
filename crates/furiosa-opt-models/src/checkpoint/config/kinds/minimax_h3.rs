@@ -4,6 +4,7 @@
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
+use crate::model::diffusion::minimax_h3::video::tiling;
 use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
@@ -183,7 +184,7 @@ pub(crate) struct TransformerHf {
     num_attention_heads: Size<transformer::Heads<transformer::Attended>>,
     attention_head_dim: Size<flash::Head>,
     ffn_hidden_size: Size<transformer::Expanded>,
-    latents_dim: Constant<{ video::tiling::LATENT_SHAPE[1] }>,
+    latents_dim: Constant<{ tiling::LATENT_SHAPE[1] }>,
     audio_latents_dim: Size<embeddings::Latent>,
     patch_size: [usize; 3],
     text_dim: Size<embeddings::Condition>,
@@ -376,9 +377,9 @@ impl Video {
 #[derive(Deserialize)]
 pub(crate) struct VideoHf {
     latent_channels: Constant<24>,
-    vae_tile_size: Constant<{ video::tiling::TILE_SIZE }>,
-    vae_tile_overlap_min: Constant<{ video::tiling::MIN_OVERLAP }>,
-    vae_clip_length: Constant<{ video::tiling::CLIP_FRAMES }>,
+    vae_tile_size: Constant<{ tiling::TILE_SIZE }>,
+    vae_tile_overlap_min: Constant<{ tiling::MIN_OVERLAP }>,
+    vae_clip_length: Constant<{ tiling::CLIP_FRAMES }>,
     #[serde(flatten, deserialize_with = "schema::flattened")]
     statistics: StatisticsHf,
 }
@@ -411,9 +412,9 @@ impl Family for Video {
 #[derive(Deserialize)]
 struct VideoSourceHf {
     use_vit_decoder: bool,
-    embed_dim: Constant<{ video::tiling::LATENT_SHAPE[1] }>,
-    vae_ratio: Constant<{ video::tiling::SPATIAL_RATIO }>,
-    vae_ratio_t: Constant<{ video::tiling::TEMPORAL_RATIO }>,
+    embed_dim: Constant<{ tiling::LATENT_SHAPE[1] }>,
+    vae_ratio: Constant<{ tiling::SPATIAL_RATIO }>,
+    vae_ratio_t: Constant<{ tiling::TEMPORAL_RATIO }>,
     pixel_norm_type: Literal<"imagenet">,
     vit_decoder_kwargs: VitHf,
     quantization_config: Option<Value>,

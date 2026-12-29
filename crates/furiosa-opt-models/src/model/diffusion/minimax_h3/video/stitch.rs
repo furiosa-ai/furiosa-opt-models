@@ -1,14 +1,14 @@
 //! CPU stitching of downloaded decoder tiles into channel-first video frames.
 
+use super::tiling::{
+    CLIPS, DECODED_VALUES, FADE_FRAMES, GROUPS, GroupIndex, KEPT_FRAMES, OUTPUT_SHAPE, PIXEL_LEFTS,
+    PIXEL_TOPS, SPATIAL_GROUPS, TILE_SHAPE, TILES,
+};
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
 use furiosa_opt_std::prelude::{AxisName, M};
 use std::ops::Range;
 use video::TOKENS;
-use video::tiling::{
-    CLIPS, DECODED_VALUES, FADE_FRAMES, GROUPS, GroupIndex, KEPT_FRAMES, OUTPUT_SHAPE, PIXEL_LEFTS,
-    PIXEL_TOPS, SPATIAL_GROUPS, TILE_SHAPE, TILES,
-};
 
 /// Number of tail frames returned by the fixed video profile, checked before allocation.
 #[derive(Clone, Copy, Debug)]

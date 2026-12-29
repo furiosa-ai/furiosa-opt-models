@@ -4,6 +4,7 @@
 //! group before downloading and stitching its predecessor.
 
 mod stitch;
+pub(crate) mod tiling;
 
 use stitch::{FrameCount, Stitch};
 
@@ -25,7 +26,7 @@ use std::sync::Arc;
 
 /// Checked framework video input owning one fixed-profile latent payload.
 pub(super) struct Input {
-    latents: video::tiling::Latents,
+    latents: tiling::Latents,
     frames: FrameCount,
 }
 
@@ -35,19 +36,19 @@ impl Input {
         let invalid = || {
             Error::InvalidInput("video decoding requires float32 [1,24,37,48,84] latents".into())
         };
-        if latents.dtype() != Dtype::F32 || latents.shape() != video::tiling::LATENT_SHAPE {
+        if latents.dtype() != Dtype::F32 || latents.shape() != tiling::LATENT_SHAPE {
             return Err(invalid());
         }
         Ok(Self {
-            latents: video::tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()?))
+            latents: tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()?))
                 .map_err(|_| invalid())?,
-            frames: FrameCount::try_from(video::tiling::OUTPUT_SHAPE[2])
+            frames: FrameCount::try_from(tiling::OUTPUT_SHAPE[2])
                 .expect("compiled video output frame count is valid"),
         })
     }
 
     pub(super) fn output_shape(&self) -> [usize; 5] {
-        video::tiling::OUTPUT_SHAPE
+        tiling::OUTPUT_SHAPE
     }
 }
 
@@ -103,8 +104,8 @@ impl Decoder {
             Chips::SIZE * TileRows::SIZE * PixelChannels::SIZE * std::mem::size_of::<f32>(),
         );
         let mut previous = None;
-        for index in 0..video::tiling::GROUPS {
-            let group = video::tiling::GroupIndex::try_from(index)?;
+        for index in 0..tiling::GROUPS {
+            let group = tiling::GroupIndex::try_from(index)?;
             let slot = index % 2;
             {
                 let source = input.latents.pack(group)?.into_buffer();
@@ -161,7 +162,7 @@ impl Decoder {
         let workspace = super::memory::measure(device, |device| {
             Workspace::allocate(device, Arc::clone(&self.context))
         })?;
-        let output = video::tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
+        let output = tiling::OUTPUT_SHAPE.into_iter().product::<usize>() * size_of::<f32>();
         Ok(workspace.max(output / Chips::SIZE))
     }
 
@@ -197,7 +198,7 @@ impl Decoder {
 
     async fn absorb(
         device: &mut Device,
-        group: video::tiling::GroupIndex,
+        group: tiling::GroupIndex,
         flight: Flight<Arc<Workspace>>,
         host: &mut HostBuffer,
         stitch: &mut Stitch,
@@ -336,11 +337,11 @@ mod tests {
                 .and_then(|latents| latents.to_host())
                 .unwrap()
         };
-        let valid = latents(video::tiling::LATENT_SHAPE, Dtype::F32);
+        let valid = latents(tiling::LATENT_SHAPE, Dtype::F32);
         let input = Input::new(&valid).unwrap();
         assert_eq!(input.output_shape(), [1, 3, 124, 768, 1344]);
         let transposed = latents([1, 24, 37, 84, 48], Dtype::F32);
-        let narrow = latents(video::tiling::LATENT_SHAPE, Dtype::Bf16);
+        let narrow = latents(tiling::LATENT_SHAPE, Dtype::Bf16);
         for bad in [&transposed, &narrow] {
             let error = Input::new(bad).err().unwrap();
             assert!(matches!(error, Error::InvalidInput(_)));

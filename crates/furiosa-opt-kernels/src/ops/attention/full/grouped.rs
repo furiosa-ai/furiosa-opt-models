@@ -1,6 +1,6 @@
 //! Fused query/key/value projection with grouped weights and tiled gather input.
 
-use super::{Joint, Projection, QkvSource};
+use super::{Joint, Projection};
 use crate::Module;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::linear::grouped::{Grouped, Layout};
@@ -31,7 +31,6 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
-    const SOURCE: QkvSource,
 > Module<&'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
     for Joined<
         Projection<
@@ -43,7 +42,6 @@ impl<
             >,
             Head,
             Rotated,
-            SOURCE,
         >,
     >
 where
@@ -97,7 +95,6 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
-    const SOURCE: QkvSource,
 > Module<&'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>>
     for Projection<
         Linear<
@@ -108,7 +105,6 @@ impl<
         >,
         Head,
         Rotated,
-        SOURCE,
     >
 where
     Space::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:
@@ -146,23 +142,9 @@ where
     }
 }
 
-impl<
-    'x,
-    In: AxisName,
-    W: AxisName,
-    R: AxisName,
-    Chips: M + 'static,
-    Space: Memory,
-    Head,
-    Rotated,
-    const SOURCE: QkvSource,
-> Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Projection<
-        Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, Space>>,
-        Head,
-        Rotated,
-        SOURCE,
-    >
+impl<'x, In: AxisName, W: AxisName, R: AxisName, Chips: M + 'static, Space: Memory, Head, Rotated>
+    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Projection<Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, Space>>, Head, Rotated>
 where
     Space::Tensor<bf16, Chips, Layout<In, Joint<W>>>:
         Borrow<HbmTensor<bf16, Chips, Layout<In, Joint<W>>>>,
@@ -204,7 +186,6 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
-    const SOURCE: QkvSource,
 > Module<&'x Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>>
     for Projection<
         Linear<
@@ -215,7 +196,6 @@ impl<
         >,
         Head,
         Rotated,
-        SOURCE,
     >
 where
     Space::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:

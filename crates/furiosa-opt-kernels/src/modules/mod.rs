@@ -10,14 +10,6 @@ pub mod convolution;
 pub mod diffusion;
 pub mod feedforward;
 pub mod gaussian;
-/// The identity a tiled feed-forward fixture passes its query, key and value projections through.
-#[cfg(test)]
-#[allow(non_snake_case)]
-pub(crate) mod generic {
-    pub(crate) fn Named<M>(module: M) -> M {
-        module
-    }
-}
 pub mod language;
 pub mod lora;
 pub mod multimodal;

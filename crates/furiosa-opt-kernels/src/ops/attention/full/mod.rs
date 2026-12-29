@@ -16,7 +16,7 @@ use crate::ops::rotary::Rotary;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
-use core::marker::{ConstParamTy, PhantomData};
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
@@ -39,43 +39,20 @@ impl<W: AxisName> AxisName for Joint<W> {
     const SIZE: usize = 3 * W::SIZE;
 }
 
-/// How the checkpoint stores Q/K/V heads for the projection's chips.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
-pub enum QkvSource {
-    /// Accept either of the two stored layouts.
-    Either,
-    /// One chip's complete set of heads, replicated to each chip.
-    Replicated,
-    /// All chips' heads, split into consecutive shares.
-    Sharded,
-}
-
 /// Rows projected once into query, key and value columns, each returned as rows; a load orders the
 /// head-major `weight` by part, pairing query and key features by `Rotated`, each chip its heads.
 #[derive(DeviceSend)]
-pub struct Projection<L, Head, Rotated = Head, const SOURCE: QkvSource = { QkvSource::Either }>(
-    pub L,
-    pub PhantomData<fn() -> (Head, Rotated)>,
-);
+pub struct Projection<L, Head, Rotated = Head>(pub L, pub PhantomData<fn() -> (Head, Rotated)>);
 
-impl<L, Head, Rotated, const SOURCE: QkvSource> Projection<L, Head, Rotated, SOURCE> {
+impl<L, Head, Rotated> Projection<L, Head, Rotated> {
     pub const fn new(projection: L) -> Self {
         Self(projection, PhantomData)
     }
 }
 
-impl<
-    'x,
-    In: AxisName,
-    W: AxisName,
-    R: AxisName,
-    Chips: M,
-    T,
-    Head,
-    Rotated,
-    const SOURCE: QkvSource,
-> Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
+impl<'x, In: AxisName, W: AxisName, R: AxisName, Chips: M, T, Head, Rotated>
+    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
 {

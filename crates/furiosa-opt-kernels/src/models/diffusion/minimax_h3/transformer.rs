@@ -62,7 +62,6 @@ pub type BlockAttention<W = Width, A = Attended, Space = Hbm, Tiles = GatherTile
                             GroupedLinear<W, full::Joint<Local<A>>, Space>,
                             flash::Head,
                             Rotated,
-                            { full::QkvSource::Sharded },
                         >,
                     >,
                     Placement,
@@ -207,12 +206,7 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, Space = Hbm, P = Pl
 pub type RefinerAttention<W = Width, A = Attended, Space = Hbm, P = Placement> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
-            full::Projection<
-                Dense<W, full::Joint<A>, Space, P>,
-                flash::Head,
-                Unrotated,
-                { full::QkvSource::Replicated },
-            >,
+            full::Projection<Dense<W, full::Joint<A>, Space, P>, flash::Head, Unrotated>,
             HeadNorm<Unrotated, Space, P>,
             HeadNorm<Unrotated, Space, P>,
         >,

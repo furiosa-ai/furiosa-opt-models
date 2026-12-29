@@ -2424,7 +2424,7 @@ mod tests {
         const SIZE: usize = 2 * Pairs::SIZE;
     }
 
-    axes![Three = 3, Twenty = 20, Seven = 7];
+    axes![Three = 3, Four = 4, Twenty = 20, Seven = 7];
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
@@ -2948,6 +2948,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn matches_reference_softmax() {
         check::<Three, Single>(3 * Span::SIZE - 300, 29).await;
+    }
+
+    /// Two heads over four spans, so one trip runs unpaired between the first and the last.
+    #[tokio::test(flavor = "current_thread")]
+    async fn attends_an_odd_trip() {
+        check::<Four, Single>(4 * Span::SIZE - 300, 29).await;
     }
 
     /// Fourteen heads over 37,787 live keys of twenty spans, the last span's 923 live keys within

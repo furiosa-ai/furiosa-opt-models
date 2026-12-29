@@ -12,7 +12,7 @@ mod memory;
 pub(crate) mod model;
 mod request;
 mod text;
-mod video;
+pub(crate) mod video;
 mod weights;
 
 pub(crate) use model::Model;
