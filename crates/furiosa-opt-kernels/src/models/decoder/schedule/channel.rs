@@ -75,275 +75,6 @@ struct Staged {
     attended: Live<Owned<Width, Span>, Capacity>,
 }
 
-fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
-    let PreNorm {
-        input_layernorm: norm,
-        self_attn: attention,
-        ..
-    } = layer;
-    let Projection { query, key, value } = &attention.qkv.projection.projection;
-    let value = qkv::prepare(device, &value.weight);
-    let key = qkv::prepare(device, &key.weight);
-    let query = qkv::prepare_weight::<_, _, _, SPLIT_QUERY>(device, &query.weight);
-    let gain = Module::forward(&Stage, device, norm);
-    Front {
-        gain,
-        value,
-        key,
-        query,
-    }
-}
-
-fn short_decode(call: Launched<'_, '_>) -> bool {
-    call.live.rows() <= 8 && call.context.0.read.items().rows() == call.live.rows()
-}
-
-/// Rotate Q immediately, spill it between K and V, then rotate and spill K with V.
-fn store_period<G: Group>(
-    device: &mut Device,
-    positions: &rotary::Rotary<Head>,
-    coefficients: &rotary::SplitHalf<
-        Head,
-        group::Coefficients<
-            query::Cluster<QueryHeads<S>>,
-            query::QuerySlices<G, QueryHeads<S>>,
-            rotary::Row<Head>,
-        >,
-    >,
-    stored: &mut Stored,
-    start: usize,
-    q: query::Queries<G, QueryHeads<S>, Head>,
-    project_key: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
-    project_value: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
-) {
-    let qr = Module::forward(&group::Stage, device, coefficients);
-    let q = Module::forward(positions, device, (&q, &qr));
-    let k = project_key(device);
-    stored.queries.spill(device, &q, start);
-    let v = project_value(device);
-    let kr = Module::forward(
-        &group::Stage,
-        device,
-        (coefficients, PhantomData::<KvHeads>),
-    );
-    let k = Module::forward(positions, device, (&k, &kr));
-    stored.retained.spill(device, (&k, &v), start);
-}
-
-fn start(
-    device: &mut Device,
-    call: Launched<'_, '_>,
-    layer: &Layer,
-    front: Front,
-    rows: Live<Owned<Width, Span>, Capacity>,
-    (stored, residual): (&mut Stored, &mut Rows),
-    projecting: &mut Projecting,
-) {
-    let PreNorm {
-        self_attn: attention,
-        ..
-    } = layer;
-    let Attention {
-        qkv: Positioned { positions, .. },
-        output,
-        ..
-    } = attention;
-    let tile = rows.with(());
-    let normalized = front.gain.normalize_span(device, &rows, short_decode(call));
-    let mut home = Normalized::<Width, Capacity>::new();
-    if tile.rows() > 8 && tile.rows() <= 64 {
-        query::launch::spill_half_wave(device, &mut home, normalized.value(), tile.start());
-    } else {
-        home.spill(device, normalized.value(), (tile, tile.rows()));
-    }
-    let rotation = &call.context.0.positions;
-    let last_span = tile.start() + tile.rows() == call.live.rows();
-    let single = tile.count::<Tile>() % 2 != 0;
-    let pairs = tile.count::<Tile>() / 2;
-    if pairs > 0 {
-        let staged = qkv::Staged::new(device, &home, tile.start() + tile.rows());
-        let first = tile.start() / 256;
-        let mut project_pair = |device: &mut Device,
-                                pair: usize,
-                                current: &qkv::Period<Width, TilePair>,
-                                prepared: Option<(_, _)>| {
-            let at = tile.tile::<<TilePair as Group>::Period>(pair);
-            let coefficients = Module::forward(
-                &group::ToDm::<TilePair, QueryHeads<S>>(PhantomData),
-                device,
-                (rotation, first + pair),
-            );
-            if !single && pair + 1 == pairs {
-                super::rows::store::<S>(device, rows.value(), residual, tile);
-            }
-            let (operand, row) = match prepared {
-                Some((operand, row)) => (operand, Some(row)),
-                None => (current.fill(device), None),
-            };
-            let channels = current.channels(device, &front.query);
-            if last_span && !single && pair + 1 == pairs {
-                output.forward(device, &mut *projecting);
-            }
-            let q: query::Queries<TilePair, QueryHeads<S>, Head> =
-                current.project_ready_with_row(device, &front.query, &operand, channels, row);
-            store_period::<TilePair>(
-                device,
-                positions,
-                &coefficients,
-                stored,
-                at.start(),
-                q,
-                |device| current.project(device, &front.key, &operand),
-                |device| current.project(device, &front.value, &operand),
-            );
-        };
-        let current = staged.pair(device, first);
-        // A span contains at most two 256-row pairs.
-        if pairs == 2 {
-            let next = staged.pair(device, first + 1);
-            project_pair(device, 0, &current, None);
-            let prepared = (next.fill(device), next.token_scale(device));
-            project_pair(device, 1, &next, Some(prepared));
-        } else {
-            project_pair(device, 0, &current, None);
-        }
-    }
-    if single {
-        let at = tile.tile::<Tile>(2 * pairs);
-        let groups = at.rows().div_ceil(8);
-        let input = Module::forward(
-            &query::fp8::ToDm::<Tiles<1>>(PhantomData),
-            device,
-            (&home, (at.start(), Tile::SIZE), groups),
-        );
-        let coefficients = Module::forward(
-            &group::ToDm::<Tiles<1>, QueryHeads<S>>(PhantomData),
-            device,
-            (rotation, at.start() / Tile::SIZE),
-        );
-        super::rows::store::<S>(device, rows.value(), residual, tile);
-        let period = qkv::Period::quantize(device, &input, groups);
-        let operand = period.fill(device);
-        let early = last_span && short_decode(call);
-        let mut key_channels = DmTensor::new();
-        let q: query::Queries<Tiles<1>, QueryHeads<S>, Head> =
-            period.project_with_prefetch(device, &front.query, &operand, |device| {
-                if last_span {
-                    if early {
-                        key_channels = period.channels(device, &front.key);
-                    }
-                    output.forward(device, &mut *projecting);
-                }
-            });
-        store_period::<Tiles<1>>(
-            device,
-            positions,
-            &coefficients,
-            stored,
-            at.start(),
-            q,
-            |device| {
-                if !early {
-                    key_channels = period.channels(device, &front.key);
-                }
-                period.project_ready(device, &front.key, &operand, key_channels)
-            },
-            |device| period.project(device, &front.value, &operand),
-        );
-    }
-}
-
-/// A tile through `layer` from its attention to its MLP's second step, given a tile of its
-/// attention output, the `attended` rows and the `landed` output projection, and `input` of its
-/// input rows: the output projection, the attention residual and the MLP's first step on its norm.
-fn end(
-    device: &mut Device,
-    call: Launched<'_, '_>,
-    layer: &Layer,
-    (attended, landed): Output<'_>,
-    residual: &Rows,
-    resident: &RawRow,
-) -> Staged {
-    let PreNorm {
-        self_attn: attention,
-        attention_add: sum,
-        post_attention_layernorm: norm,
-        mlp,
-        ..
-    } = layer;
-    let Attention { output, .. } = attention;
-    let (gate_up, down) = mlp.parts();
-    let tile = attended.with(());
-    let gain = Module::forward(&Stage, &mut *device, norm);
-    let decode = call.context.0.read.items().rows() == call.live.rows();
-    let (input, ahead, projected) = if decode {
-        output.decode_span(
-            device,
-            landed,
-            &attended.value().0,
-            tile,
-            resident,
-            call.live.rows() == 1 && call.context.0.read.single_wide(),
-            |device| tile.with(super::rows::load::<S>(device, residual, tile)),
-            |device| gate_up.forward(device, Begin(())),
-        )
-    } else {
-        let input = output.begin_span(device, landed, &attended.value().0, tile, |device| {
-            tile.with(super::rows::load::<S>(device, residual, tile))
-        });
-        let mut step =
-            |device: &mut Device| output.forward(device, (&mut *landed, &attended.value().0, tile));
-        let ahead = gate_up.forward(&mut *device, Begin(()));
-        let _ = step(&mut *device);
-        let projected = match step(&mut *device) {
-            Poll::Ready(rows) => rows,
-            Poll::Pending => Owned::new(),
-        };
-        (input, ahead, projected)
-    };
-    let projected = tile.with(projected);
-    let attended = sum.forward(&mut *device, (&input, &projected));
-    let normalized = gain.normalize_span(device, &attended, short_decode(call));
-    let rows = tile.with(normalized.value());
-    let (projected, second) = mlp::gate_up(device, gate_up, ahead, rows, |device| {
-        mlp::down::<_, _, 64>(device, down, 1)
-    });
-    // Pure item launches retain product scales in DM at any span size. The MLP also
-    // retains them for spans of at most 256 rows, including prompt and mixed launches.
-    let staged = down.forward(&mut *device, Begin((tile.with(projected), decode)));
-    Staged {
-        product: staged,
-        second,
-        attended,
-    }
-}
-
-/// A `staged` tile through the second step of `layer`'s MLP, the down projection, and the MLP
-/// residual; the rows.
-fn update<F>(
-    device: &mut Device,
-    layer: &Layer,
-    staged: Staged,
-    first: &FullPanel,
-    front: (
-        impl FnOnce(&mut Device) -> F,
-        impl FnOnce(&mut Device, &mut F),
-    ),
-) -> (Live<Owned<Width, Span>, Capacity>, F) {
-    let PreNorm {
-        mlp, mlp_add: sum, ..
-    } = layer;
-    let (_, down) = mlp.parts();
-    let Staged {
-        product,
-        second,
-        attended,
-    } = staged;
-    let tile = attended.with(());
-    let (fed, front) = mlp::project_down(device, down, (tile.with(product), first, second), front);
-    (sum.forward(device, (&attended, &tile.with(fed))), front)
-}
-
 /// A tile of the embedded rows through the first layer up to its attention's store; the tile's
 /// rows, the first layer's input.
 impl<'l, 'c, 'a, 's>
@@ -660,4 +391,273 @@ fn run<P, A>(
         head.spill(device, rows.value(), tile);
     }
     read(device, &head);
+}
+
+fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
+    let PreNorm {
+        input_layernorm: norm,
+        self_attn: attention,
+        ..
+    } = layer;
+    let Projection { query, key, value } = &attention.qkv.projection.projection;
+    let value = qkv::prepare(device, &value.weight);
+    let key = qkv::prepare(device, &key.weight);
+    let query = qkv::prepare_weight::<_, _, _, SPLIT_QUERY>(device, &query.weight);
+    let gain = Module::forward(&Stage, device, norm);
+    Front {
+        gain,
+        value,
+        key,
+        query,
+    }
+}
+
+fn short_decode(call: Launched<'_, '_>) -> bool {
+    call.live.rows() <= 8 && call.context.0.read.items().rows() == call.live.rows()
+}
+
+/// Rotate Q immediately, spill it between K and V, then rotate and spill K with V.
+fn store_period<G: Group>(
+    device: &mut Device,
+    positions: &rotary::Rotary<Head>,
+    coefficients: &rotary::SplitHalf<
+        Head,
+        group::Coefficients<
+            query::Cluster<QueryHeads<S>>,
+            query::QuerySlices<G, QueryHeads<S>>,
+            rotary::Row<Head>,
+        >,
+    >,
+    stored: &mut Stored,
+    start: usize,
+    q: query::Queries<G, QueryHeads<S>, Head>,
+    project_key: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
+    project_value: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
+) {
+    let qr = Module::forward(&group::Stage, device, coefficients);
+    let q = Module::forward(positions, device, (&q, &qr));
+    let k = project_key(device);
+    stored.queries.spill(device, &q, start);
+    let v = project_value(device);
+    let kr = Module::forward(
+        &group::Stage,
+        device,
+        (coefficients, PhantomData::<KvHeads>),
+    );
+    let k = Module::forward(positions, device, (&k, &kr));
+    stored.retained.spill(device, (&k, &v), start);
+}
+
+fn start(
+    device: &mut Device,
+    call: Launched<'_, '_>,
+    layer: &Layer,
+    front: Front,
+    rows: Live<Owned<Width, Span>, Capacity>,
+    (stored, residual): (&mut Stored, &mut Rows),
+    projecting: &mut Projecting,
+) {
+    let PreNorm {
+        self_attn: attention,
+        ..
+    } = layer;
+    let Attention {
+        qkv: Positioned { positions, .. },
+        output,
+        ..
+    } = attention;
+    let tile = rows.with(());
+    let normalized = front.gain.normalize_span(device, &rows, short_decode(call));
+    let mut home = Normalized::<Width, Capacity>::new();
+    if tile.rows() > 8 && tile.rows() <= 64 {
+        query::launch::spill_half_wave(device, &mut home, normalized.value(), tile.start());
+    } else {
+        home.spill(device, normalized.value(), (tile, tile.rows()));
+    }
+    let rotation = &call.context.0.positions;
+    let last_span = tile.start() + tile.rows() == call.live.rows();
+    let single = tile.count::<Tile>() % 2 != 0;
+    let pairs = tile.count::<Tile>() / 2;
+    if pairs > 0 {
+        let staged = qkv::Staged::new(device, &home, tile.start() + tile.rows());
+        let first = tile.start() / 256;
+        let mut project_pair = |device: &mut Device,
+                                pair: usize,
+                                current: &qkv::Period<Width, TilePair>,
+                                prepared: Option<(_, _)>| {
+            let at = tile.tile::<<TilePair as Group>::Period>(pair);
+            let coefficients = Module::forward(
+                &group::ToDm::<TilePair, QueryHeads<S>>(PhantomData),
+                device,
+                (rotation, first + pair),
+            );
+            if !single && pair + 1 == pairs {
+                super::rows::store::<S>(device, rows.value(), residual, tile);
+            }
+            let (operand, row) = match prepared {
+                Some((operand, row)) => (operand, Some(row)),
+                None => (current.fill(device), None),
+            };
+            let channels = current.channels(device, &front.query);
+            if last_span && !single && pair + 1 == pairs {
+                output.forward(device, &mut *projecting);
+            }
+            let q: query::Queries<TilePair, QueryHeads<S>, Head> =
+                current.project_ready_with_row(device, &front.query, &operand, channels, row);
+            store_period::<TilePair>(
+                device,
+                positions,
+                &coefficients,
+                stored,
+                at.start(),
+                q,
+                |device| current.project(device, &front.key, &operand),
+                |device| current.project(device, &front.value, &operand),
+            );
+        };
+        let current = staged.pair(device, first);
+        // A span contains at most two 256-row pairs.
+        if pairs == 2 {
+            let next = staged.pair(device, first + 1);
+            project_pair(device, 0, &current, None);
+            let prepared = (next.fill(device), next.token_scale(device));
+            project_pair(device, 1, &next, Some(prepared));
+        } else {
+            project_pair(device, 0, &current, None);
+        }
+    }
+    if single {
+        let at = tile.tile::<Tile>(2 * pairs);
+        let groups = at.rows().div_ceil(8);
+        let input = Module::forward(
+            &query::fp8::ToDm::<Tiles<1>>(PhantomData),
+            device,
+            (&home, (at.start(), Tile::SIZE), groups),
+        );
+        let coefficients = Module::forward(
+            &group::ToDm::<Tiles<1>, QueryHeads<S>>(PhantomData),
+            device,
+            (rotation, at.start() / Tile::SIZE),
+        );
+        super::rows::store::<S>(device, rows.value(), residual, tile);
+        let period = qkv::Period::quantize(device, &input, groups);
+        let operand = period.fill(device);
+        let early = last_span && short_decode(call);
+        let mut key_channels = DmTensor::new();
+        let q: query::Queries<Tiles<1>, QueryHeads<S>, Head> =
+            period.project_with_prefetch(device, &front.query, &operand, |device| {
+                if last_span {
+                    if early {
+                        key_channels = period.channels(device, &front.key);
+                    }
+                    output.forward(device, &mut *projecting);
+                }
+            });
+        store_period::<Tiles<1>>(
+            device,
+            positions,
+            &coefficients,
+            stored,
+            at.start(),
+            q,
+            |device| {
+                if !early {
+                    key_channels = period.channels(device, &front.key);
+                }
+                period.project_ready(device, &front.key, &operand, key_channels)
+            },
+            |device| period.project(device, &front.value, &operand),
+        );
+    }
+}
+
+/// A tile through `layer` from its attention to its MLP's second step, given a tile of its
+/// attention output, the `attended` rows and the `landed` output projection, and `input` of its
+/// input rows: the output projection, the attention residual and the MLP's first step on its norm.
+fn end(
+    device: &mut Device,
+    call: Launched<'_, '_>,
+    layer: &Layer,
+    (attended, landed): Output<'_>,
+    residual: &Rows,
+    resident: &RawRow,
+) -> Staged {
+    let PreNorm {
+        self_attn: attention,
+        attention_add: sum,
+        post_attention_layernorm: norm,
+        mlp,
+        ..
+    } = layer;
+    let Attention { output, .. } = attention;
+    let (gate_up, down) = mlp.parts();
+    let tile = attended.with(());
+    let gain = Module::forward(&Stage, &mut *device, norm);
+    let decode = call.context.0.read.items().rows() == call.live.rows();
+    let (input, ahead, projected) = if decode {
+        output.decode_span(
+            device,
+            landed,
+            &attended.value().0,
+            tile,
+            resident,
+            call.live.rows() == 1 && call.context.0.read.single_wide(),
+            |device| tile.with(super::rows::load::<S>(device, residual, tile)),
+            |device| gate_up.forward(device, Begin(())),
+        )
+    } else {
+        let input = output.begin_span(device, landed, &attended.value().0, tile, |device| {
+            tile.with(super::rows::load::<S>(device, residual, tile))
+        });
+        let mut step =
+            |device: &mut Device| output.forward(device, (&mut *landed, &attended.value().0, tile));
+        let ahead = gate_up.forward(&mut *device, Begin(()));
+        let _ = step(&mut *device);
+        let projected = match step(&mut *device) {
+            Poll::Ready(rows) => rows,
+            Poll::Pending => Owned::new(),
+        };
+        (input, ahead, projected)
+    };
+    let projected = tile.with(projected);
+    let attended = sum.forward(&mut *device, (&input, &projected));
+    let normalized = gain.normalize_span(device, &attended, short_decode(call));
+    let rows = tile.with(normalized.value());
+    let (projected, second) = mlp::gate_up(device, gate_up, ahead, rows, |device| {
+        mlp::down::<_, _, 64>(device, down, 1)
+    });
+    // Pure item launches retain product scales in DM at any span size. The MLP also
+    // retains them for spans of at most 256 rows, including prompt and mixed launches.
+    let staged = down.forward(&mut *device, Begin((tile.with(projected), decode)));
+    Staged {
+        product: staged,
+        second,
+        attended,
+    }
+}
+
+/// A `staged` tile through the second step of `layer`'s MLP, the down projection, and the MLP
+/// residual; the rows.
+fn update<F>(
+    device: &mut Device,
+    layer: &Layer,
+    staged: Staged,
+    first: &FullPanel,
+    front: (
+        impl FnOnce(&mut Device) -> F,
+        impl FnOnce(&mut Device, &mut F),
+    ),
+) -> (Live<Owned<Width, Span>, Capacity>, F) {
+    let PreNorm {
+        mlp, mlp_add: sum, ..
+    } = layer;
+    let (_, down) = mlp.parts();
+    let Staged {
+        product,
+        second,
+        attended,
+    } = staged;
+    let tile = attended.with(());
+    let (fed, front) = mlp::project_down(device, down, (tile.with(product), first, second), front);
+    (sum.forward(device, (&attended, &tile.with(fed))), front)
 }
