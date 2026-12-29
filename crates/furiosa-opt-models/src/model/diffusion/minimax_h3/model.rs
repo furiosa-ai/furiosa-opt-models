@@ -8,7 +8,7 @@ use super::{audio, components, denoiser, layout, text, video, weights};
 use crate::checkpoint::View;
 use crate::model::HbmWeights;
 use crate::model::diffusion::{Input, Latent, Output};
-use crate::tensor::{PreparedExt, alias};
+use crate::tensor::alias;
 use crate::work::block_on;
 use crate::{Dtype, Error, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{

@@ -16,7 +16,7 @@
 //!   run compiled device work over [`device::Dram`] tensors.
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
-//!   [`output`](PreparedExt::output) writes it into an existing tensor.
+//!   [`output`](Prepared::output) writes it into an existing tensor.
 //! - A [`Tensor`] on a device names where its elements lie with [`Mapping`]s, as `mapping` returns
 //!   them.
 //! - [`copy`] moves bytes between tensors of one device without the host.
@@ -58,6 +58,6 @@ pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
-    Dtype, HostMemory, Memory, PreparedExt, Replicated, Tensor, ToDevice, ToHost, copy, device,
-    download, host, into_host, upload,
+    Dtype, HostMemory, Memory, Replicated, Tensor, ToDevice, ToHost, copy, device, download, host,
+    into_host, upload,
 };
