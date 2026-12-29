@@ -8,8 +8,10 @@
 //! - The envelope a launch is compiled for is the size's [`Decode`]: its rows, and the context its
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
-use super::{BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
+use crate::models::decoder::{
+    BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
+};
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
 use crate::modules::lora::Layer as Projections;

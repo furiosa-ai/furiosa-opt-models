@@ -38,14 +38,14 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use std::fmt::{self, Debug};
-use std::marker::PhantomData;
 #[doc(hidden)]
-pub use step::{
+pub use schedule::launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Selection, Selections,
     Stack, State, Terms, Waves, Work, adapted,
 };
-pub use step::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
+pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
+use std::fmt::{self, Debug};
+use std::marker::PhantomData;
 
 pub mod bamba;
 pub mod deepseek_v2;
@@ -59,7 +59,6 @@ pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
 pub(crate) mod schedule;
-mod step;
 
 axes![
     KvHeads = 8,
