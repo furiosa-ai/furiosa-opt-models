@@ -3,13 +3,13 @@
 
 import builtins
 import collections.abc
+import dataclasses
+import os
 import typing
 
 import numpy
 import numpy.typing
 import typing_extensions
-
-from furiosa_opt_models._checkpoint import Checkpoint
 
 from . import checkpoint, decoder, device, diffusion, encoder, host
 
@@ -41,6 +41,14 @@ _M = typing_extensions.TypeVar("_M", default=device.Dram)
 Model: typing.TypeAlias = (
     Audio[_M] | CausalLM[_M] | Classifier[_M] | Decoder[_M] | Diffusion[_M] | Vision[_M]
 )
+
+@dataclasses.dataclass
+class Checkpoint:
+    configs: builtins.dict[builtins.str, typing.Any]
+    tensors: builtins.dict[builtins.str, Tensor[host.Storage]]
+    @classmethod
+    def open(cls, directory: builtins.str | os.PathLike[builtins.str]) -> Checkpoint: ...
+    def read(self) -> Checkpoint: ...
 
 @typing.final
 class Adapter(typing.Generic[_M]):

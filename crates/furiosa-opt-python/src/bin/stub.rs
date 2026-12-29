@@ -7,8 +7,8 @@
 
 use pyo3_stub_gen::TypeInfo;
 use pyo3_stub_gen::generate::{
-    ClassDef, EnumDef, MemberDef, MethodDef, MethodType, Module, ModuleReExport, Parameter,
-    ParameterDefault, Parameters,
+    ClassDef, EnumDef, MemberDef, MethodDef, MethodType, Module, Parameter, ParameterDefault,
+    Parameters,
 };
 use pyo3_stub_gen::pyproject::PyProject;
 use pyo3_stub_gen::type_info::ParameterKind;
@@ -93,9 +93,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
         let file = match submodule {
             None => {
+                text = import(text, "dataclasses");
+                text = import(text, "os");
                 let roots = ROOTS.map(|root| format!("{root}[_M]")).join(" | ");
                 let anchor = "\n@typing.final\nclass Adapter(";
-                let model = format!("\nModel: typing.TypeAlias = {roots}\n{anchor}");
+                let checkpoint = "\n@dataclasses.dataclass\nclass Checkpoint:\n    configs: builtins.dict[builtins.str, typing.Any]\n    tensors: builtins.dict[builtins.str, Tensor[host.Storage]]\n    @classmethod\n    def open(cls, directory: builtins.str | os.PathLike[builtins.str]) -> Checkpoint: ...\n    def read(self) -> Checkpoint: ...\n";
+                let model = format!("\nModel: typing.TypeAlias = {roots}\n{checkpoint}{anchor}");
                 text = patch(text, anchor, &model);
                 text = declare_memory(text, "\nModel: ", "device.Dram");
                 "__init__.pyi".to_string()
@@ -208,12 +211,8 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
     const HOST: &str = "host.Dram";
     const DEVICE: &str = "device.Dram";
     // The package defines these two in Python, where no binding describes them.
+    module.verbatim_all_entries.insert("Checkpoint".to_owned());
     module.verbatim_all_entries.insert("Model".to_owned());
-    module.module_re_exports.push(ModuleReExport {
-        source_module: format!("{}._checkpoint", module.name),
-        items: vec!["Checkpoint".to_owned()],
-        additional_items: Vec::new(),
-    });
     let mut receivers = Vec::new();
 
     let tensor = class(module, "Tensor");

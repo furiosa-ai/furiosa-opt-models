@@ -201,21 +201,19 @@ async fn batch(
     (Input::Ids(ids), sequences)
 }
 
-async fn run<const K: decoder::Kind>(
-    model: &decoder::Model<K>,
-    device: &mut Device,
-    cache: &mut Cache,
-    (input, sequences): &(Input, Vec<Sequence>),
-) -> Tensor {
-    let metadata = model
-        .metadata(sequences, &[&*cache])
-        .unwrap()
-        .to_device(device)
-        .await
-        .unwrap();
-    model
-        .forward(device, input, &metadata, &mut [cache])
-        .unwrap()
+macro_rules! run {
+    ($model:expr, $device:expr, $cache:expr, $call:expr) => {{
+        let (input, sequences) = $call;
+        let metadata = $model
+            .metadata(sequences, &[&*$cache])
+            .unwrap()
+            .to_device($device)
+            .await
+            .unwrap();
+        $model
+            .forward($device, input, &metadata, &mut [&mut *$cache])
+            .unwrap()
+    }};
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
@@ -261,7 +259,7 @@ async fn greedy(
             &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
         )
         .await;
-        let tokens = run(model, device, cache, &call).await;
+        let tokens = run!(model, device, cache, &call);
         selected.push(token(device, tokens).await);
     }
     selected
@@ -288,7 +286,7 @@ macro_rules! continues {
                         &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
                     )
                     .await;
-                    let tokens = run(&model, &mut device, &mut cache, &call).await;
+                    let tokens = run!(&model, &mut device, &mut cache, &call);
                     selected = token(&mut device, tokens).await;
                     if position + 1 >= QWEN.len() {
                         continued.push(selected);
@@ -360,7 +358,7 @@ fn a_call_of_requests_returns_each_alone() {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                let row = run(&body, &mut device, &mut cache, &call).await;
+                let row = run!(&body, &mut device, &mut cache, &call);
                 rows.extend(hidden(&mut device, row).await);
             }
             alone.push(rows);
@@ -376,14 +374,14 @@ fn a_call_of_requests_returns_each_alone() {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                run(&body, &mut device, &mut cache, &call).await;
+                let _ = run!(&body, &mut device, &mut cache, &call);
             }
             let rows = &tokens[*cached..cached + appended];
             let keep = Keep::Range(kept.clone());
             entries.push((&blocks[..], (*cached, rows), keep));
         }
         let call = batch(&mut device, &entries).await;
-        let rows = run(&body, &mut device, &mut cache, &call).await;
+        let rows = run!(&body, &mut device, &mut cache, &call);
         let packed = hidden(&mut device, rows).await;
         let want: Vec<&Vec<f32>> = (requests.iter().zip(&alone))
             .flat_map(|((_, cached, _, kept, _), rows)| {
@@ -398,7 +396,7 @@ fn a_call_of_requests_returns_each_alone() {
             let next = cached + appended;
             let token = &tokens[next..=next];
             let call = batch(&mut device, &[(&blocks[..], (next, token), Keep::Last)]).await;
-            let row = run(&body, &mut device, &mut cache, &call).await;
+            let row = run!(&body, &mut device, &mut cache, &call);
             agree(&hidden(&mut device, row).await[0], &rows[next]);
         }
     });
@@ -473,12 +471,12 @@ fn qwen3_model_returns_the_body_rows() {
         };
         let mut cache = Cache::new(&mut device, &base.spec().cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
-        let rows = run(&base, &mut device, &mut cache, &call).await;
+        let rows = run!(&base, &mut device, &mut cache, &call);
         let selected = read(&mut device, rows).await;
 
         let mut cache = Cache::new(&mut device, &staged.spec().cache[0], CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
-        let rows = run(&staged, &mut device, &mut cache, &call).await;
+        let rows = run!(&staged, &mut device, &mut cache, &call);
         let direct = read(&mut device, rows).await;
 
         assert_eq!(selected.len(), 1024 * size_of::<bf16>());
@@ -578,7 +576,7 @@ macro_rules! scores {
                         &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
                     )
                     .await;
-                    let scores = run(&model, &mut device, &mut cache, &call).await;
+                    let scores = run!(&model, &mut device, &mut cache, &call);
                     let row = scores.to_host(&mut device).await.unwrap().bytes().unwrap().to_vec();
                     last.copy_from_slice(&row[..4]);
                 }
@@ -620,7 +618,7 @@ macro_rules! embeds {
                         &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
                     )
                     .await;
-                    let rows = run(&model, &mut device, &mut cache, &call).await;
+                    let rows = run!(&model, &mut device, &mut cache, &call);
                     last = rows.to_host(&mut device).await.unwrap().bytes().unwrap().to_vec();
                 }
                 last
@@ -669,7 +667,7 @@ fn batch_invariant_rows_keep_their_bits() {
     runtime().block_on(async {
         let mut cache = Cache::new(&mut device, &model.spec().cache[0], 80).unwrap();
         let mut call = async |device: &mut Device, batch: (Input, Vec<Sequence>)| {
-            let rows = run(&model, device, &mut cache, &batch).await;
+            let rows = run!(&model, device, &mut cache, &batch);
             let host = rows
                 .to_host(device)
                 .await
