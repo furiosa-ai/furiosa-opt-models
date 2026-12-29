@@ -254,6 +254,7 @@ mod tests {
         assert_eq!(plan.allocation_tail(), plan.work_rows()..R::SIZE);
     }
 
+    /// Every packed row is covered once by its modality's table, and no guard row is covered.
     #[test]
     fn runtime_spans_cover_modalities_without_covering_guards() {
         type Capacity = Rows<10496>;
@@ -287,6 +288,7 @@ mod tests {
         coverage(plan);
     }
 
+    /// Runtime spans equal the compile-time ones at both block sizes.
     #[test]
     fn static_and_runtime_spans_share_table_order_for_both_block_sizes() {
         assert_eq!(Block::<Rows<1536>>::SIZE, 512);
@@ -296,6 +298,7 @@ mod tests {
         static_spans::<Rows<32>, Rows<112>, Rows<9328>, 16>();
     }
 
+    /// Unaligned, truncated, oversized and overflowing spans are each refused by name.
     #[test]
     fn invalid_span_geometry_is_refused_before_planning() {
         for (rows, work, reason) in [
@@ -314,6 +317,7 @@ mod tests {
         assert!(SpanPlan::<Rows<512>, 64>::try_packed([16, 64, 64], 512).is_err());
     }
 
+    /// Uploaded counts are in strips, and a count that does not fit I32 is refused.
     #[test]
     fn transport_encodes_strips_and_refuses_i32_overflow() {
         let plan = SpanPlan::<Rows<10496>, 16>::try_packed([48, 112, 9328], 9728).unwrap();
@@ -329,6 +333,7 @@ mod tests {
         }
     }
 
+    /// Decoded counts give back a checked plan, and arbitrary ones stay inside the allocation.
     #[test]
     fn bounded_decode_preserves_checked_plans_and_closes_invalid_extents() {
         type Plan = SpanPlan<Rows<10496>, 16>;

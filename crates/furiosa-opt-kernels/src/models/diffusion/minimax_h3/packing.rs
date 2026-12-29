@@ -532,6 +532,7 @@ pub(super) mod tests {
         pack
     }
 
+    /// A 77-token request splits, pads and addresses its rows as the upstream row order does.
     #[test]
     fn matches_the_77_token_row_order_and_distinguishes_storage_from_work() {
         let capacity = Capacity::default();
@@ -597,6 +598,7 @@ pub(super) mod tests {
         }
     }
 
+    /// Row counts match hand-computed ones at each text boundary, and work takes three extents.
     #[test]
     fn request_boundaries_select_work_extents_without_a_bucket_enum() {
         let capacity = Capacity::default();
@@ -630,6 +632,7 @@ pub(super) mod tests {
         assert_eq!(extents, BTreeSet::from([9472, 9728, 9984]));
     }
 
+    /// Every token of the request has exactly one upstream row and one query row.
     #[test]
     fn all_valid_tokens_have_unique_source_and_query_addresses() {
         let capacity = Capacity::default();
@@ -650,6 +653,7 @@ pub(super) mod tests {
         }
     }
 
+    /// Padding, unused capacity and out-of-range addresses name no token.
     #[test]
     fn guard_padding_and_capacity_tail_never_acquire_semantic_positions() {
         let packing = Capacity::default().pack(129).unwrap();
@@ -665,6 +669,7 @@ pub(super) mod tests {
         assert!(packing.locate(Modality::Video, 37296).is_none());
     }
 
+    /// Modulation spans follow the packing's modalities; another compiled allocation is refused.
     #[test]
     fn modulation_spans_preserve_packing_boundaries_and_refuse_a_different_allocation() {
         for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 2048] {
@@ -703,6 +708,7 @@ pub(super) mod tests {
         assert_eq!(spans.allocation_tail(), 9728..11520);
     }
 
+    /// Projection and modulation cover the same work; another compiled allocation is refused.
     #[test]
     fn projection_blocks_and_modulation_use_the_same_checked_request_work() {
         for tokens in 1..=DEFAULT_MAX_TEXT {
@@ -730,6 +736,7 @@ pub(super) mod tests {
         );
     }
 
+    /// Key transfers copy every valid row, video then audio then text, without gaps.
     #[test]
     fn valid_keys_fill_checked_transfers_without_modality_padding() {
         fn check<S: AxisName>(model: Packing) {
@@ -759,6 +766,7 @@ pub(super) mod tests {
         check::<live::Rows<19>>(model);
     }
 
+    /// A capacity bounds the text it packs, and refuses gather rows its tiles cannot hold.
     #[test]
     fn capacity_is_configurable_and_allocation_geometry_is_checked() {
         let capacity = Capacity::new(513).unwrap();
@@ -780,6 +788,7 @@ pub(super) mod tests {
         }
     }
 
+    /// Empty or oversized text and capacities whose row counts overflow are refused.
     #[test]
     fn refuses_invalid_lengths_and_row_arithmetic_overflow() {
         assert!(matches!(Capacity::new(0), Err(Error::Invalid(_))));

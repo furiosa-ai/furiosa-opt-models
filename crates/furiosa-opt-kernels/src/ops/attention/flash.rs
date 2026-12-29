@@ -2933,6 +2933,7 @@ mod tests {
         }
     }
 
+    /// A key count that leaves the third span empty is refused.
     #[test]
     fn key_extent_requires_a_third_span() {
         type Keys = KeyCount<Three>;

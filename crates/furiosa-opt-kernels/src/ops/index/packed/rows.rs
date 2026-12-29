@@ -486,6 +486,7 @@ mod tests {
 
     type Plan = RowPlan<live::Rows<1024>, live::Rows<1024>, live::Rows<64>, live::Rows<128>>;
 
+    /// Copies that read uninitialized rows, overlap or pass the work are each refused by name.
     #[test]
     fn refuses_uninitialized_sources_and_invalid_destination_geometry() {
         let base = [(0..16, 0), (0..16, 16), (0..16, 32)];

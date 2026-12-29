@@ -470,6 +470,7 @@ mod tests {
         );
     }
 
+    /// The host accepts only the row counts the device has a compiled copy for.
     #[test]
     fn extents_hold_only_the_rows_a_copy_is_compiled_for() {
         type Sizes = Extents<Rows<256>, Rows<1280>, Rows<512>>;

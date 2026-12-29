@@ -269,6 +269,7 @@ mod tests {
         }
     }
 
+    /// The image holds the panel count, then the tokens in order, then zeros.
     #[test]
     fn encodes_panel_count_and_preserves_token_order() {
         for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
@@ -290,6 +291,7 @@ mod tests {
         }
     }
 
+    /// Empty, out-of-vocabulary or oversized prompts and capacities out of range are refused.
     #[test]
     fn validates_formatted_tokens_before_device_allocation() {
         for tokens in [

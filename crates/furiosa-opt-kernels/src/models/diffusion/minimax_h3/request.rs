@@ -363,6 +363,7 @@ mod tests {
     axes![Twenty = 20, Nineteen = 19];
     type Local = Rows<10496>;
 
+    /// Spans, prefix and keys of one request agree with the independently described row layout.
     #[test]
     fn prepared_consumers_match_the_supported_row_layout() {
         use super::super::packing::tests::RequestRows;
@@ -386,6 +387,7 @@ mod tests {
         }
     }
 
+    /// A packing whose capacity differs from the compiled rows or key spans is refused.
     #[test]
     fn preparation_refuses_capacity_mismatches_before_any_device_is_opened() {
         let source = Capacity::default().pack(77).unwrap();
@@ -403,6 +405,7 @@ mod tests {
         assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38912);
     }
 
+    /// A text capacity past the compiled maximum is refused as unsupported.
     #[test]
     fn joint_preparation_refuses_uncompiled_text_capacities() {
         let source = Capacity::new(DEFAULT_MAX_TEXT + 1)
