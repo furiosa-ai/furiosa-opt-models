@@ -37,8 +37,6 @@ pub type Capacity<S> = <S as Decode>::Capacity;
 /// its windows.
 pub struct Positions<S>(PhantomData<fn() -> S>);
 
-marker!([S] Positions<S>);
-
 impl<S: Decode + 'static> AxisName for Positions<S> {
     const NAME: Ident = Ident::new("Positions");
     const SIZE: usize = <S as Decode>::Windows::SIZE * Cache::SIZE;
@@ -47,8 +45,6 @@ impl<S: Decode + 'static> AxisName for Positions<S> {
 /// The wide waves of a launch of size `S`: those its size's rows take when each attends the whole
 /// context under either tiling.
 pub struct Waves<S>(PhantomData<fn() -> S>);
-
-marker!([S] Waves<S>);
 
 impl<S: Geometry + Decode + 'static> AxisName for Waves<S> {
     const NAME: Ident = Ident::new("Waves");

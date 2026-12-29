@@ -107,8 +107,6 @@ where
 /// The output rows of one of the `N` projections a weight of `Out` rows holds in order.
 pub struct ProjectionPart<Out, const N: usize>(PhantomData<Out>);
 
-marker!([Out, const N: usize] ProjectionPart<Out, N>);
-
 impl<Out: AxisName, const N: usize> AxisName for ProjectionPart<Out, N> {
     const NAME: Ident = Ident::new("Part");
     const SIZE: usize = {

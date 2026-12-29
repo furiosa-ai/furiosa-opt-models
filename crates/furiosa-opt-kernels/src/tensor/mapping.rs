@@ -17,12 +17,8 @@ pub type Packets<R> = m![R / ({ Symbol<Lanes<R>> }), R % ({ Symbol<Lanes<R>> }) 
 /// Row groups and lane coordinates for projections sharing eight-lane vector packets.
 pub struct RowGroups<R>(PhantomData<R>);
 
-marker!([R] RowGroups<R>);
-
 /// One cluster for one lane group, both clusters when the rows span several groups.
 pub struct Clusters<R>(PhantomData<R>);
-
-marker!([R] Clusters<R>);
 
 impl<R: AxisName> AxisName for Clusters<R> {
     const NAME: Ident = Ident::new("Clusters");
@@ -58,7 +54,11 @@ impl<R: AxisName> RowGroups<R> {
 /// the destination cluster, slice and element mappings are all caller-selected.
 pub struct Reorder<C, S, E>(PhantomData<(C, S, E)>);
 
-marker!([C, S, E] Reorder<C, S, E>);
+impl<C, S, E> Default for Reorder<C, S, E> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chips: M, S: M, E: M>
     Module<DmTensor<D, Chip, InputCluster, InputSlices, InputElements>> for Reorder<Chips, S, E>
@@ -80,7 +80,11 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 #[derive(DeviceSend)]
 pub struct Reshape<Output>(PhantomData<Output>);
 
-marker!([Output] Reshape<Output>);
+impl<Output> Default for Reshape<Output> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<Output> Reshape<Output> {
     pub const fn new() -> Self {
@@ -130,22 +134,6 @@ impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D,
     }
 }
 
-/// Copy the same elements into `Output`'s storage, which pads them differently.
-#[derive(DeviceSend)]
-pub struct Relayout<Output>(PhantomData<Output>);
-
-marker!([Output] Relayout<Output>);
-
-impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
-    for Relayout<Output>
-{
-    type Output = HbmTensor<D, Chip, Output>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chip, Input>) -> Self::Output {
-        input.to_hbm(&mut device.tdma)
-    }
-}
-
 /// Elements in a 256-bit DMA packet.
 #[derive(Clone, Debug)]
 pub(crate) struct Packet<D>(PhantomData<D>);
@@ -160,7 +148,11 @@ impl<D: Scalar> AxisName for Packet<D> {
 #[derive(DeviceSend)]
 pub struct Split<Left, Right>(PhantomData<(Left, Right)>);
 
-marker!([Left, Right] Split<Left, Right>);
+impl<Left, Right> Default for Split<Left, Right> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<Left, Right> Split<Left, Right> {
     pub const fn new() -> Self {

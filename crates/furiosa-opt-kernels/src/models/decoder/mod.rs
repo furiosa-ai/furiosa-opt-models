@@ -427,11 +427,6 @@ pub struct Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>(
     PhantomData<(Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows)>,
 );
 
-marker!(
-    [Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows]
-    Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>
-);
-
 /// A [`Group`]'s axes by role.
 pub trait Attention: 'static {
     type Heads: AxisName;
@@ -610,8 +605,6 @@ pub mod form {
     /// BF16 weights stored over the full input and output axes of a sharded projection.
     pub struct ShardedAffine<WholeIn, WholeOut>(PhantomData<fn() -> (WholeIn, WholeOut)>);
 
-    marker!([WholeIn, WholeOut] ShardedAffine<WholeIn, WholeOut>);
-
     impl<WholeIn: AxisName, WholeOut: AxisName> Form for ShardedAffine<WholeIn, WholeOut> {
         type Stored = bf16;
 
@@ -651,8 +644,6 @@ pub mod form {
     /// FP4 weights with per-16 FP8 block scales under a late FP32 tensor scale, whose inputs enter
     /// in form `A`: quantized at run time as the weights are, or as the BF16 they are.
     pub struct Nvfp4BlockScaled<A = W4A4>(PhantomData<A>);
-
-    marker!([A] Nvfp4BlockScaled<A>);
 
     impl Form for Affine {
         type Stored = bf16;
@@ -1192,11 +1183,6 @@ pub struct Projections<
     Up = Gate,
     Down = Up,
 >(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
-
-marker!(
-    [Query, Key, Value, Output, Gate, Up, Down]
-    Projections<Query, Key, Value, Output, Gate, Up, Down>
-);
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend)]

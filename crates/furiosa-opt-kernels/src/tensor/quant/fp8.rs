@@ -32,8 +32,6 @@ pub type Scales<In, Out> =
 /// fills whole 8-byte SRAM words.
 pub struct Blocks<In>(PhantomData<In>);
 
-marker!([In] Blocks<In>);
-
 impl<In: AxisName> AxisName for Blocks<In> {
     const NAME: Ident = Ident::new("Blocks");
     const SIZE: usize = (In::SIZE / (2 * GROUP)).next_multiple_of(2);

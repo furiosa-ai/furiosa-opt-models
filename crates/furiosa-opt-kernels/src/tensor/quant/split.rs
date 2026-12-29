@@ -13,8 +13,6 @@ use furiosa_opt_std::prelude::*;
 /// Two features per output feature: its BF16 high part, then its BF16 low part.
 pub struct Stacked<Out>(PhantomData<Out>);
 
-marker!([Out] Stacked<Out>);
-
 impl<Out: AxisName> AxisName for Stacked<Out> {
     const NAME: Ident = Ident::new("Stacked");
     const SIZE: usize = 2 * Out::SIZE;
@@ -23,7 +21,11 @@ impl<Out: AxisName> AxisName for Stacked<Out> {
 /// Two features per input feature: its BF16 high part's, then its low part's.
 pub struct Sides<In>(PhantomData<In>);
 
-marker!([In] Sides<In>);
+impl<In> Default for Sides<In> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl<In> Sides<In> {
     pub const fn new() -> Self {
