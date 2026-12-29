@@ -143,7 +143,7 @@ class Platform(SRTPlatform):
         # whole, so each data-parallel replica starts that many chips past the last one.
         tensor: int = raw.get("tp_size") or 1
         if resolved.encoder_only:
-            encoder.options(resolved, tensor, speculative=speculative)
+            _ = encoder.Options.parse(server_args)
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the

@@ -3,11 +3,14 @@ open the encoders of one it can."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, TypeVar
+
+from pydantic import Field
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, refusing
+from furiosa_opt_sglang import refusing
 from furiosa_opt_sglang.checkpoint import configured
+from furiosa_opt_sglang.decoder.contracts import Served, Unset
 from furiosa_opt_sglang.encoder.adapt import adapter_for
 
 if TYPE_CHECKING:
@@ -16,9 +19,9 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
-    from furiosa_opt_sglang.platform import Resolved
-
 Stored = TypeVar("Stored")
+
+UNCACHED: Final = "uses no KV cache in --encoder-only mode"
 
 
 def stored(
@@ -40,42 +43,22 @@ def stored(
     return vision, audio
 
 
-def options(resolved: Resolved, tensor: int, *, speculative: bool) -> None:
-    """Refuse the options an encoder on one chip, with BF16 weights and no cache, would ignore."""
-    for unserved, option, requirement in (
-        (
-            tensor != 1,
-            "tp_size",
-            "loads the encoder-only model on one chip, which requires tp_size=1",
-        ),
-        (
-            resolved.kv_cache_dtype != "auto",
-            "kv_cache_dtype",
-            "uses no KV cache in --encoder-only mode",
-        ),
-        (
-            resolved.enable_deterministic_inference,
-            "enable_deterministic_inference",
-            "applies to decoder attention only",
-        ),
-        (
-            resolved.enable_hierarchical_cache,
-            "enable_hierarchical_cache",
-            "uses no KV cache in --encoder-only mode",
-        ),
-        (
-            speculative,
-            "speculative_algorithm",
-            "serves no speculative decoding in --encoder-only mode",
-        ),
-        (
-            resolved.quantization is not None,
-            "quantization",
-            "loads the encoder's own BF16 weights; omit --quantization",
-        ),
-    ):
-        if unserved:
-            raise Refused(option, requirement)
+class Options(Served):
+    """The decoder options an encoder would ignore, at the values that describe it: one chip, its own
+    BF16 weights and no cache."""
+
+    tp_size: Literal[1] = Field(
+        description="loads the encoder-only model on one chip, which requires tp_size=1"
+    )
+    kv_cache_dtype: Literal["auto"] = Field(description=UNCACHED)
+    enable_deterministic_inference: Unset = Field(description="applies to decoder attention only")
+    enable_hierarchical_cache: Unset = Field(description=UNCACHED)
+    speculative_algorithm: None = Field(
+        description="serves no speculative decoding in --encoder-only mode"
+    )
+    quantization: None = Field(
+        description="loads the encoder's own BF16 weights; omit --quantization"
+    )
 
 
 def verify(model_config: ModelConfig) -> None:

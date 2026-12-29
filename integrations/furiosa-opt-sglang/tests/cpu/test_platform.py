@@ -19,6 +19,7 @@ from furiosa_opt_sglang.decoder.contracts import (
     Speculations,
     Standalone,
 )
+from furiosa_opt_sglang.encoder.admit import Options
 from furiosa_opt_sglang.platform import Platform, Requested, Resolved
 
 
@@ -257,7 +258,7 @@ def test_refuses_tensor_parallel_encoder_only() -> None:
 def test_reads_only_options_sglang_declares() -> None:
     """Every option the platform reads is an SGLang server option, so none reads as missing."""
     declared = set(ServerArgs.__annotations__)
-    for served in (Requested, Resolved, Recurrent, Hierarchical):
+    for served in (Requested, Resolved, Recurrent, Hierarchical, Options):
         assert set(served.model_fields) <= declared, served.__name__
 
 
