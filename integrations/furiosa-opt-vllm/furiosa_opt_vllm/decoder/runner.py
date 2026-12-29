@@ -111,7 +111,7 @@ class Runner:
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Load the decoder vLLM's model config names, and a draft model beside it."""
         if load_dummy_weights:
-            raise ValueError("the backend loads checkpoint parameters")
+            raise ValueError("the engine loads only checkpoint weights")
         config = self.vllm_config
         decoder = Decoder.load(config)
         self.check(decoder)

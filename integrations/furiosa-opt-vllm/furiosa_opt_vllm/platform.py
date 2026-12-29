@@ -142,7 +142,7 @@ class FuriosaPlatform(Platform):
         num_heads: int | None = None,
     ) -> str:
         raise NotImplementedError(
-            "furiosa-opt-vllm runs attention inside the extension, so vLLM selects no backend"
+            "furiosa-opt-vllm runs attention in the engine, so vLLM selects no attention backend"
         )
 
     @classmethod

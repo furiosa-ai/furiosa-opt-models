@@ -63,7 +63,7 @@ class Encoder:
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         if load_dummy_weights:
-            raise ValueError("the backend loads checkpoint parameters")
+            raise ValueError("the engine loads only checkpoint weights")
         model = self.vllm_config.model_config
         adapter = adapter_for(model.architectures)
         located = checkpoint.located(model, self.vllm_config.load_config.download_dir)
