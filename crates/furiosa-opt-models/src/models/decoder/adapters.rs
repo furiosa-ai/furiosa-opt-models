@@ -13,7 +13,7 @@
 use super::backend::viewed;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Host, Load, Loader, Storage, Transfer};
-use crate::models::{Loaded, Weights};
+use crate::models::Weights;
 use crate::tensor::{Dtype, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -321,7 +321,7 @@ impl Adapter<device::Dram> {
         T::In<Host>: Send + Sync + 'static,
     {
         Self {
-            backing: Arc::new(Weights::Dram(Loaded::new(tree))),
+            backing: Arc::new(Weights::Dram(crate::models::Loaded::new(tree))),
             _memory: PhantomData,
         }
     }

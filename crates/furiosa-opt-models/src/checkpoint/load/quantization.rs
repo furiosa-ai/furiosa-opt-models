@@ -28,7 +28,7 @@ use crate::checkpoint::quantization::{
     fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 

@@ -220,8 +220,8 @@ impl<D: DeviceSend + Send + Sync> Calls<D> {
     where
         S: Shape,
         T: Scalar,
-        Row: M,
-        Selected: M,
+        Row: M + 'static,
+        Selected: M + 'static,
         [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
         for<'i, 'a, 's, 'b> D:
             Module<Args<'i, 'a, 's, 'b, S, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
@@ -253,8 +253,8 @@ impl<D: DeviceSend + Send + Sync> Calls<D> {
     where
         S: Shape,
         T: Scalar,
-        Row: M,
-        Selected: M,
+        Row: M + 'static,
+        Selected: M + 'static,
         decoder::Adapter<S, N, Dram>:
             Transfer<In<Dram> = decoder::Adapter<S, N, Dram>> + Send + Sync + 'static,
         <decoder::Adapter<S, N, Dram> as Transfer>::In<Storage>: Load,
@@ -446,7 +446,7 @@ fn blocks<'c>(caches: &'c mut [&mut Cache]) -> Result<&'c mut CacheBlocks<KvHead
     };
     cache.views_mut(|layers| {
         let layers = layers.iter().map(|layer| layer.clone().into_buffer());
-        CacheBlocks::<KvHeads, Head>::from_buffers(layers.collect()).map_err(Error::from)
+        CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
     })
 }
 
