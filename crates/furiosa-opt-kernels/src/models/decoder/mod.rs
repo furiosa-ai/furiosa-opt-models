@@ -789,14 +789,7 @@ where
     }
 }
 
-/// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
-/// `P` holding its part of them, read as `View`.
-pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Dram> = ProjectedHeads<
-    Projection<F, Hidden, <P as Parallelism>::Local<Width>, D, <P as Parallelism>::Chip, X>,
-    View,
->;
-
-/// `Count` heads of `Head` coordinates, as the projection of [`Heads`] reads its features.
+/// `Count` heads of `Head` coordinates, as [`ProjectedHeads`] reads its features.
 pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
@@ -820,9 +813,10 @@ where
     }
 }
 
-/// [`Heads`] of `Count` heads of `Head` coordinates followed by their norm.
-pub type NormalizedHeads<F, Hidden, Width, Count, Head, Norm> =
-    HeadNorm<Heads<F, Hidden, Width, HeadView<Count, Head>>, Norm>;
+/// The rows `Projection` gives, read as `Count` heads of `Head` coordinates and followed by their
+/// norm.
+pub type NormalizedHeads<Projection, Count, Head, Norm> =
+    HeadNorm<ProjectedHeads<Projection, HeadView<Count, Head>>, Norm>;
 
 /// The op that positions group `A`'s queries and keys of scalar `D` on chips `Chips`.
 pub type Position<A, D = bf16, Chips = Chip> =
@@ -840,51 +834,7 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
     { Strategy::Windows },
 >;
 
-/// Group `A`'s attended heads projected back to `Hidden` rows in form `F`, the chips of placement
-/// `P` summing their parts.
-pub type Output<F, Hidden, A, P = Parallel<1>, X = Dram> = RowParallel<
-    Projection<
-        F,
-        <P as Parallelism>::Local<<A as Attention>::QueryWidth>,
-        Hidden,
-        bf16,
-        <P as Parallelism>::Chip,
-        X,
-    >,
-    P,
->;
-
-/// The `Activation` of the gate projection times the up projection, both in form `GateUp`,
-/// projected back to `Hidden` in form `Down`; each chip of `P` holds its part of the features.
-pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Parallel<1>, X = Dram> =
-    Glu<
-        Projection<
-            GateUp,
-            Hidden,
-            <P as Parallelism>::Local<Intermediate>,
-            bf16,
-            <P as Parallelism>::Chip,
-            X,
-        >,
-        Activation,
-        Projection<
-            GateUp,
-            Hidden,
-            <P as Parallelism>::Local<Intermediate>,
-            bf16,
-            <P as Parallelism>::Chip,
-            X,
-        >,
-        Multiply,
-        RowParallel<
-            Projection<
-                Down,
-                <P as Parallelism>::Local<Intermediate>,
-                Hidden,
-                bf16,
-                <P as Parallelism>::Chip,
-                X,
-            >,
-            P,
-        >,
-    >;
+/// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
+/// projected back by `Down`, whose parts the chips of `P` sum.
+pub type FeedForward<GateUp, Activation, Down, P = Parallel<1>> =
+    Glu<GateUp, Activation, GateUp, Multiply, RowParallel<Down, P>>;

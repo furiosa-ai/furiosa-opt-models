@@ -444,10 +444,8 @@ pub(crate) mod mistral {
         self, Absent, Constant, Disabled, Family, Quantization, Scheme, Size, compiled, flattened,
         scaling,
     };
-    use furiosa_opt_kernels::models::decoder::mistral::{
-        LAYERS, NORM_EPSILON, Quantized, SCORE_SCALE,
-    };
-    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, mistral};
+    use furiosa_opt_kernels::models::decoder::mistral::{LAYERS, NORM_EPSILON, SCORE_SCALE};
+    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, form, mistral};
     use furiosa_opt_kernels::ops::rotary::PairFrequencies;
     use furiosa_opt_kernels::tensor::live::Single;
     use furiosa_opt_kernels::tensor::parallel::Parallel;
@@ -462,7 +460,7 @@ pub(crate) mod mistral {
     /// that compiles the placements `T` and whose calls run the rows of `R`.
     pub(crate) struct Config<
         G: Shape = mistral::Dimensions,
-        F = Quantized,
+        F = form::TensorScaled,
         const N: usize = LAYERS,
         const EPSILON: usize = NORM_EPSILON,
         const SCALE: usize = SCORE_SCALE,
@@ -1349,8 +1347,9 @@ pub(crate) mod gemma4 {
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
     };
-    use furiosa_opt_kernels::models::decoder::gemma4::{FULL, PERIOD, Quantized, SLIDING};
-    use furiosa_opt_kernels::models::decoder::{Attention, Shape, gemma4};
+    use furiosa_opt_kernels::models::decoder::form::{ChannelScaled, Nvfp4};
+    use furiosa_opt_kernels::models::decoder::gemma4::{FULL, PERIOD, SLIDING};
+    use furiosa_opt_kernels::models::decoder::{Attention, Projections, Shape, gemma4};
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_kernels::ops::rotary::PairFrequencies;
     use furiosa_opt_std::prelude::{AxisName, bf16};
@@ -1372,7 +1371,7 @@ pub(crate) mod gemma4 {
     /// attention groups of geometry `G` and projection forms `P`.
     pub(crate) struct Config<
         G: Shape = gemma4::Dimensions,
-        P = Quantized,
+        P = Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4>,
         const S: usize = SLIDING,
         const F: usize = FULL,
     > {

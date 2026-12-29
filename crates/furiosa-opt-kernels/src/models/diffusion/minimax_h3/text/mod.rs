@@ -8,13 +8,13 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
-use crate::models::decoder::{self, form::ShardedAffine};
+use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
-use crate::modules::{attention, language::Backbone, transformer};
+use crate::modules::{attention, language::Backbone, parallel::RowParallel, transformer};
 use crate::ops::{
     attention::{geometry, gqa::causal::Causal},
     embedding,
-    linear::Blocked,
+    linear::{self, Blocked, sharded::Sharded},
     normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
     swiglu,
@@ -72,19 +72,20 @@ pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
         decoder::Position<Group, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>,
+    RowParallel<Affine<Local<P, QueryWidth>, Hidden, QueryWidth, Hidden, P, X>, P>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
 pub type Mlp<P = Parallel<4>, X = Dram> = decoder::FeedForward<
-    ShardedAffine<Hidden, Intermediate>,
-    ShardedAffine<Intermediate, Hidden>,
-    Hidden,
-    Intermediate,
+    Affine<Hidden, Local<P, Intermediate>, Hidden, Intermediate, P, X>,
     Silu,
+    Affine<Local<P, Intermediate>, Hidden, Intermediate, Hidden, P, X>,
     P,
-    X,
 >;
+
+/// A chip's `In` inputs projected to its `Out` outputs, their weight stored over the whole axes.
+type Affine<In, Out, WholeIn, WholeOut, P, X> =
+    linear::Affine<Sharded<In, Out, WholeIn, WholeOut, Chips<P>, X>, ()>;
 
 type Chips<P> = <P as Parallelism>::Chip;
 type Local<P, W> = <P as Parallelism>::Local<W>;
@@ -140,27 +141,12 @@ where
 }
 
 type BlockedHeads<Width, Count, P, X> = BlockedHeadProjection<
-    Blocked<
-        decoder::Projection<
-            ShardedAffine<Hidden, Width>,
-            Hidden,
-            Local<P, Width>,
-            bf16,
-            Chips<P>,
-            X,
-        >,
-        NormChunk<Head>,
-    >,
+    Blocked<Affine<Hidden, Local<P, Width>, Hidden, Width, P, X>, NormChunk<Head>>,
     decoder::HeadView<Local<P, Count>, Head>,
 >;
-type Heads<Width, Count, P, X> = decoder::Heads<
-    ShardedAffine<Hidden, Width>,
-    Hidden,
-    Width,
+type Heads<Width, Count, P, X> = decoder::ProjectedHeads<
+    Affine<Hidden, Local<P, Width>, Hidden, Width, P, X>,
     decoder::HeadView<Local<P, Count>, Head>,
-    bf16,
-    P,
-    X,
 >;
 
 /// Full-head rotation and grouped-query attention geometry.

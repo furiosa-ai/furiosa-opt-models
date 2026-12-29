@@ -1,12 +1,14 @@
 //! Mistral's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
+use crate::models::decoder::{self, Attention, Envelope, ProjectedHeads, Query, Shape};
 use crate::modules::attention;
 use crate::modules::language;
+use crate::modules::parallel::RowParallel;
 use crate::modules::transformer::PreNorm;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::linear::fp8;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
@@ -16,13 +18,12 @@ use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, placement `P`, axes `G`, projection form `F`, `N`
-/// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
+/// Mistral's decoder: cache scalar `D`, placement `P`, axes `G`, `N` layers, norm `EPSILON` and
+/// score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
 pub type MistralForCausalLM<
     D = bf16,
     P = Parallel<1>,
     G = Dimensions,
-    F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
@@ -32,16 +33,28 @@ pub type MistralForCausalLM<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden, <P as Parallelism>::Chip>,
     [PreNorm<
         attention::Cached<
-            Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, F, D, P, R>,
+            Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, D, P, R>,
             <Q as Query>::Position<
                 decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>,
             >,
             Scatter,
             (),
             decoder::Attend<<G as Shape>::First, SCALE, P>,
-            decoder::Output<F, <G as Shape>::Hidden, <G as Shape>::First, P>,
+            RowParallel<
+                Scaled<
+                    Local<P, <<G as Shape>::First as Attention>::QueryWidth>,
+                    <G as Shape>::Hidden,
+                    P,
+                >,
+                P,
+            >,
         >,
-        decoder::FeedForward<F, F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
+        decoder::FeedForward<
+            Scaled<<G as Shape>::Hidden, Local<P, <G as Shape>::Intermediate>, P>,
+            Silu,
+            Scaled<Local<P, <G as Shape>::Intermediate>, <G as Shape>::Hidden, P>,
+            P,
+        >,
         Norm<<G as Shape>::Hidden, P, EPSILON>,
         Add,
     >; N],
@@ -54,52 +67,39 @@ pub type Body<
     D = bf16,
     P = Parallel<1>,
     G = Dimensions,
-    F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
     Q = (),
     R = Single,
-> = MistralForCausalLM<D, P, G, F, N, EPSILON, SCALE, Q, R>::Body;
+> = MistralForCausalLM<D, P, G, N, EPSILON, SCALE, Q, R>::Body;
 // --8<-- [end:composition]
 
-type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
-    decoder::Heads<
-        F,
-        Hidden,
-        <A as Attention>::QueryWidth,
+type Qkv<Hidden, Queries, A, D, P, R> = attention::Projection<
+    ProjectedHeads<
+        Scaled<Hidden, Local<P, <A as Attention>::QueryWidth>, P>,
         <R as Envelope>::Queries<
-            <P as Parallelism>::Local<Queries>,
-            <P as Parallelism>::Local<<A as Attention>::Heads>,
+            Local<P, Queries>,
+            Local<P, <A as Attention>::Heads>,
             <A as Attention>::Groups,
             <A as Attention>::Head,
         >,
-        bf16,
-        P,
     >,
-    decoder::Heads<
-        F,
-        Hidden,
-        <A as Attention>::KvWidth,
-        decoder::HeadView<
-            <P as Parallelism>::Local<<A as Attention>::Heads>,
-            <A as Attention>::Head,
-        >,
-        bf16,
-        P,
-    >,
-    decoder::Heads<
-        F,
-        Hidden,
-        <A as Attention>::KvWidth,
-        decoder::HeadView<
-            <P as Parallelism>::Local<<A as Attention>::Heads>,
-            <A as Attention>::Head,
-        >,
-        D,
-        P,
-    >,
+    KvHeadsOf<Hidden, A, bf16, P>,
+    KvHeadsOf<Hidden, A, D, P>,
 >;
+
+/// The key or value heads of a chip, of scalar `D`.
+type KvHeadsOf<Hidden, A, D, P> = ProjectedHeads<
+    Scaled<Hidden, Local<P, <A as Attention>::KvWidth>, P, D>,
+    decoder::HeadView<Local<P, <A as Attention>::Heads>, <A as Attention>::Head>,
+>;
+
+/// A static per-tensor FP8 projection of a chip's `In` inputs to its `Out` outputs of scalar `D`,
+/// as the served checkpoint stores it.
+type Scaled<In, Out, P, D = bf16> = fp8::TensorScaled<In, Out, D, <P as Parallelism>::Chip>;
+
+type Local<P, W> = <P as Parallelism>::Local<W>;
 
 type Norm<Hidden, P = Parallel<1>, const EPSILON: usize = NORM_EPSILON> =
     RmsNorm<Hidden, EPSILON, <P as Parallelism>::Chip>;
@@ -140,9 +140,6 @@ pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, 
 /// The served checkpoint's axes.
 pub type Dimensions =
     decoder::Dimensions<Hidden, Intermediate, Vocabulary, Vocabulary, Queries, Group>;
-
-/// Static per-tensor FP8 projections, as the served checkpoint stores them.
-pub type Quantized = form::TensorScaled;
 
 /// The Mistral a launch serves over the paged cache: Llama's binding over a 32768-token vocabulary.
 pub mod paged {

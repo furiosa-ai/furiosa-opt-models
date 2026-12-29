@@ -1,48 +1,52 @@
 //! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
 //! interleaved in checkpoint order, and a softcapped tied vocabulary head.
 //!
-//! - Its [`Shape`] declares its axes, the sliding group first, and each projection form is a
-//!   [`decoder::Form`]; every default is the served checkpoint's.
+//! - Its [`Shape`] declares its axes, the sliding group first; every default is the
+//!   served checkpoint's.
 
 use crate::Module;
-use crate::models::decoder::{self, Attention, Shape, form};
+use crate::models::decoder::{self, Attention, Shape};
 use crate::modules::attention;
+use crate::modules::parallel::RowParallel;
 use crate::modules::{language, transformer};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::index::table::History;
-use crate::ops::linear::Affine;
+use crate::ops::linear::{Affine, fp8::ChannelScaled};
 use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
+use crate::tensor::quantization::{BlockScaled, nvfp4};
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
 /// Scaled embedding, `S` sliding and `F` full attention layers, final norm and softcapped
-/// vocabulary logits, over axes `G` with attention projections in form `P` and feed-forward
-/// projections in form `Q`.
-pub type Model<
-    G = Dimensions,
-    P = AttentionForm,
-    Q = FeedForwardForm,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-> = Gemma4ForCausalLM<
+/// vocabulary logits, over axes `G`, its attention projections FP8 and its feed-forward ones
+/// NVFP4.
+pub type Model<G = Dimensions, const S: usize = SLIDING, const F: usize = FULL> = Gemma4ForCausalLM<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
+    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First>,
     decoder::Position<<G as Shape>::First>,
     decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
+    RowParallel<
+        ChannelScaled<<<G as Shape>::First as Attention>::QueryWidth, <G as Shape>::Hidden>,
+    >,
+    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second>,
     decoder::Position<<G as Shape>::Second>,
     decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
+    RowParallel<
+        ChannelScaled<<<G as Shape>::Second as Attention>::QueryWidth, <G as Shape>::Hidden>,
+    >,
     Scatter,
     (),
-    decoder::FeedForward<Q, Q, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
+    decoder::FeedForward<
+        Nvfp4<<G as Shape>::Hidden, <G as Shape>::Intermediate>,
+        NewGelu,
+        Nvfp4<<G as Shape>::Intermediate, <G as Shape>::Hidden>,
+    >,
     RmsNorm<<G as Shape>::Hidden>,
     add::Add,
     Scale,
@@ -52,13 +56,8 @@ pub type Model<
 >;
 
 /// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
-pub type Body<
-    G = Dimensions,
-    P = AttentionForm,
-    Q = FeedForwardForm,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-> = Model<G, P, Q, S, F>::Body;
+pub type Body<G = Dimensions, const S: usize = SLIDING, const F: usize = FULL> =
+    Model<G, S, F>::Body;
 
 #[derive(DeviceSend)]
 pub struct ScaledEmbedding<Table, Scale> {
@@ -90,29 +89,23 @@ type Chip = m![1];
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
-/// Group `A`'s query, key and value projections in form `P` into heads: queries and keys
+/// Group `A`'s query, key and value projections into heads: queries and keys
 /// normalized by learned gains, values by unit gain.
-pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
+pub type Qkv<Hidden, Queries, A> = attention::Projection<
     decoder::NormalizedHeads<
-        P,
-        Hidden,
-        <A as Attention>::QueryWidth,
+        ChannelScaled<Hidden, <A as Attention>::QueryWidth>,
         Queries,
         <A as Attention>::Head,
         RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
-        P,
-        Hidden,
-        <A as Attention>::KvWidth,
+        ChannelScaled<Hidden, <A as Attention>::KvWidth>,
         <A as Attention>::Heads,
         <A as Attention>::Head,
         RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
-        P,
-        Hidden,
-        <A as Attention>::KvWidth,
+        ChannelScaled<Hidden, <A as Attention>::KvWidth>,
         <A as Attention>::Heads,
         <A as Attention>::Head,
         UnitRmsNorm<<A as Attention>::Head>,
@@ -198,19 +191,10 @@ pub type Dimensions = decoder::Dimensions<
     full::Group,
 >;
 
-/// FP8 per-channel attention projections, as the served checkpoint stores them.
-pub type AttentionForm = form::ChannelScaled;
-
-/// NVFP4 feed-forward projections, as the served checkpoint stores them.
-pub type FeedForwardForm = form::Nvfp4;
-
-/// The served checkpoint's projection forms by role.
-pub type Quantized = decoder::Projections<
-    AttentionForm,
-    AttentionForm,
-    AttentionForm,
-    AttentionForm,
-    FeedForwardForm,
+/// An NVFP4 projection, as the served checkpoint stores its feed-forward.
+type Nvfp4<In, Out> = Affine<
+    BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, nvfp4::Early<nvfp4::W4A16>>,
+    (),
 >;
 
 /// Sliding attention geometry: 256-wide heads and three cache windows.
