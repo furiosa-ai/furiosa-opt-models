@@ -3,7 +3,7 @@
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::{self, Head, KvHeads, Tiled, llama::*};
+use crate::models::decoder::{self, Head, KvHeads, llama::*};
 use crate::modules::attention;
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
@@ -25,9 +25,9 @@ mod prefetch;
 type Capacity = decoder::Capacity;
 type Reach = decoder::Reach;
 type Slots = super::launch::Slots;
-type Layer = super::SizedLayer<Tiled<Dimensions>, Dimensions, (), EPSILON>;
-type Norm = super::Norm<Dimensions, EPSILON>;
-type QueryHeads = super::QueryHeads<Dimensions>;
+type Layer = Tiled;
+type Norm = super::Norm<CONFIG, EPSILON>;
+type QueryHeads = decoder::QueryHeads<CONFIG>;
 type Qkv = attention::Projection<
     QkvProjection<Hidden, QWidth>,
     QkvProjection<Hidden, KvWidth>,
@@ -36,8 +36,8 @@ type Qkv = attention::Projection<
 
 impl<'i, 'a, 's, 'b, const BATCH_INVARIANT: bool>
     Module<(
-        &'i mut decoder::Input<'a, Dimensions>,
-        decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, CONFIG>,
+        decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM<BATCH_INVARIANT>
 {
     type Output = ();
@@ -45,8 +45,8 @@ impl<'i, 'a, 's, 'b, const BATCH_INVARIANT: bool>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Dimensions>,
-            decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, CONFIG>,
+            decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         let causal = &self.model;

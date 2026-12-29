@@ -4,8 +4,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
-    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, ProjectedHeads,
-    Shape, llama,
+    BaseModel, Config, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm,
+    ProjectedHeads, llama,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
@@ -23,8 +23,8 @@ use crate::checkpoint::{Children, Load, Loader};
 
 // ForCausalLM
 
-impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
-    for ForCausalLM<G, Inner, Head, P, TIED>
+impl<const C: Config, Inner: Load, Head: Load, const TIED: bool> Load
+    for ForCausalLM<C, Inner, Head, TIED>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let targets: &[&str] = match TIED {
@@ -53,15 +53,17 @@ impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
     }
 }
 
-impl<Body: Load, Rotary: Load, G: Shape, const LAYERS: usize, P, H> Load
-    for BaseModel<G, Body, Rotary, LAYERS, P, H>
+impl<const C: Config, Body: Load, Rotary: Load, const LAYERS: usize, L> Load
+    for BaseModel<C, Body, Rotary, LAYERS, L>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
 }
 
-impl<Inner: Load, Score: Load, G: Shape, P> Load for ForSequenceClassification<G, Inner, Score, P> {
+impl<const C: Config, Inner: Load, Score: Load> Load
+    for ForSequenceClassification<C, Inner, Score>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

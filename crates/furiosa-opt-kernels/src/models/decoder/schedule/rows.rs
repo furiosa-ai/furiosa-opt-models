@@ -1,5 +1,5 @@
 //! Transfer only the live residual rows of the FP8 layer loop.
-use super::{Capacity, Chip, Rows, Shape, Width};
+use super::{Capacity, Chip, Config, Rows, Width};
 use crate::Module;
 use crate::ops::normalization::span::{Fill, Owned, Span, Spill};
 use crate::ops::normalization::{Offset, Part};
@@ -44,70 +44,70 @@ trait Transfer {
     }
 }
 
-struct Load<'a, Z: Shape>(&'a Rows<Z>, &'a mut Owned<Width<Z>, Span>, usize);
-struct Store<'a, Z: Shape>(&'a Owned<Width<Z>, Span>, &'a mut Rows<Z>, usize);
+struct Load<'a, const C: Config>(&'a Rows<C>, &'a mut Owned<Width<C>, Span>, usize);
+struct Store<'a, const C: Config>(&'a Owned<Width<C>, Span>, &'a mut Rows<C>, usize);
 
-impl<Z: Shape> Transfer for Load<'_, Z> {
+impl<const C: Config> Transfer for Load<'_, C> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
         let src = self.0.view().tile::<m![{Cap}], N,
-            m![{Part<Width<Z>>}, {Cap} = {N} # ({Cap} / 1), {Offset<Width<Z>>}]>(start);
+            m![{Part<Width<C>>}, {Cap} = {N} # ({Cap} / 1), {Offset<Width<C>>}]>(start);
         // SAFETY: split the selected rows' padding into the cluster and local-row digits.
         let src = unsafe {
-            src.reshape::<Chip, m![{Part<Width<Z>>},
-            {Cluster} = 1 # ({Cap} / 256), {Half} = {N} # 256, {Offset<Width<Z>>}]>()
+            src.reshape::<Chip, m![{Part<Width<C>>},
+            {Cluster} = 1 # ({Cap} / 256), {Half} = {N} # 256, {Offset<Width<C>>}]>()
         };
         src.to_dm_view(
             &mut device.tdma,
             self.1
                 .view_mut()
                 .cluster_tile::<Cluster, 1, m![{Cluster} = 1 #{!} 2]>(OWNER)
-                .tile::<Half, N, m![{Half} = {N} #{!} 256,{Offset<Width<Z>>}]>(at),
+                .tile::<Half, N, m![{Half} = {N} #{!} 256,{Offset<Width<C>>}]>(at),
         );
     }
 }
 
-impl<Z: Shape> Transfer for Store<'_, Z> {
+impl<const C: Config> Transfer for Store<'_, C> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
         let dst = self.1.view_mut().tile::<m![{Cap}], N,
-            m![{Part<Width<Z>>}, {Cap} = {N} #{!} ({Cap} / 1), {Offset<Width<Z>>}]>(start);
+            m![{Part<Width<C>>}, {Cap} = {N} #{!} ({Cap} / 1), {Offset<Width<C>>}]>(start);
         // SAFETY: same strided window of N rows, at the same feature and row offsets.
         let dst = unsafe {
-            dst.reshape::<Chip, m![{Part<Width<Z>>},
-            {Cluster} = 1 #{!} ({Cap} / 256), {Half} = {N} #{!} 256, {Offset<Width<Z>>}]>(
+            dst.reshape::<Chip, m![{Part<Width<C>>},
+            {Cluster} = 1 #{!} ({Cap} / 256), {Half} = {N} #{!} 256, {Offset<Width<C>>}]>(
             )
         };
         self.0
             .view()
             .cluster_tile::<Cluster, 1, m![{Cluster} = 1 # 2]>(OWNER)
-            .tile::<Half, N, m![{Half} = {N} # 256,{Offset<Width<Z>>}]>(at)
+            .tile::<Half, N, m![{Half} = {N} # 256,{Offset<Width<C>>}]>(at)
             .to_hbm_view(&mut device.tdma, dst);
     }
 }
 
-pub(super) fn load<Z: Shape>(
+pub(super) fn load<const C: Config>(
     device: &mut Device,
-    buffer: &Rows<Z>,
+    buffer: &Rows<C>,
     tile: Live<(), Capacity>,
-) -> Owned<Width<Z>, Span> {
+) -> Owned<Width<C>, Span> {
     if tile.rows() == Span::SIZE {
         return Fill.forward(device, (buffer, tile));
     }
     let mut rows = Owned::new();
-    Load::<Z>(buffer, &mut rows, tile.start()).prefix(device, tile.rows());
+    Load::<C>(buffer, &mut rows, tile.start()).prefix(device, tile.rows());
     rows
 }
 
-pub(super) fn store<Z: Shape>(
+pub(super) fn store<const C: Config>(
     device: &mut Device,
-    rows: &Owned<Width<Z>, Span>,
-    buffer: &mut Rows<Z>,
+    rows: &Owned<Width<C>, Span>,
+    buffer: &mut Rows<C>,
     tile: Live<(), Capacity>,
 ) {
     if tile.rows() == Span::SIZE {
         Spill.forward(device, (buffer, rows, tile));
     } else {
-        Store::<Z>(rows, buffer, tile.start()).prefix(device, tile.rows());
+        Store::<C>(rows, buffer, tile.start()).prefix(device, tile.rows());
     }
 }

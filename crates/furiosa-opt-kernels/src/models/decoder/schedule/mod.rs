@@ -27,9 +27,10 @@
 //!   doing nothing in them.
 
 use crate::Module;
-use crate::models::decoder::qwen3::{self, LmHead, QueryHeads};
+use crate::models::decoder::qwen3::{self, LmHead};
 use crate::models::decoder::{
-    self, ForCausalLM, ForSequenceClassification, Head, KvHeads, Leaves, Shape,
+    self, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden as Width,
+    Intermediate, KvHeads, QueryHeads,
 };
 use crate::modules::attention::{self, Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
@@ -42,14 +43,14 @@ use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::query::group::{Group, TilePair, Tiles};
 use crate::ops::linear::query::launch::{Launch, Next, Normalized};
 use crate::ops::linear::query::{self, Tile};
-use crate::ops::normalization::span::{Fill, Owned, Span, Spill, Stage, Tiled};
+use crate::ops::normalization::span::{Fill, Owned, Span, Spill, Stage};
 use crate::ops::normalization::{Blocked, RmsNorm};
 use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
-use crate::ops::swiglu::{self, Mlp};
+use crate::ops::swiglu::Mlp;
 use crate::tensor::cache::{self, Blocks};
-use crate::tensor::live::{self, Live};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
@@ -66,13 +67,10 @@ struct Tokenwise<A, B>(A, B);
 /// A decoder run by its family's loops over its layers and its row tiles.
 struct Decoder<M>(M);
 
-/// The family's layer of axes `Z` and projections `P` whose heads `N` norms: a [`Layer`] of their
-/// leaves.
-type SizedLayer<P, Z, N, const E: usize> = qwen3::Layer<Z, P, bf16, N, E, Dram>;
-/// A pre-norm layer of axes `Z` over the leaves its form chooses: the query, key and value
+/// A pre-norm layer of dimensions `C` over the leaves its form chooses: the query, key and value
 /// projections `Q`, `K`, `V`, their head norms `QN`, `KN`, the attention `A`, the output projection
 /// `O` and the MLP's gate/up and down projections `G`, `D`; the family's layer in every form.
-type Layer<Z, Q, K, V, QN, KN, A, O, G, D, const E: usize> = PreNorm<
+type Layer<const C: Config, Q, K, V, QN, KN, A, O, G, D, const E: usize> = PreNorm<
     attention::Cached<
         NormalizedQkv<Projection<Q, K, V>, QN, KN>,
         Rotary<Head>,
@@ -81,33 +79,26 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D, const E: usize> = PreNorm<
         A,
         O,
     >,
-    Mlp<Width<Z>, Intermediate<Z>, G, D>,
-    Norm<Z, E>,
+    Mlp<Width<C>, Intermediate<C>, G, D>,
+    Norm<C, E>,
     Add,
 >;
-/// The layer's output projection.
-type OutputProjection<P> = <<P as Leaves>::Output as Transfer>::In<Dram>;
-/// The layer's down projection.
-type DownProjection<P> = <<P as Leaves>::Down as Transfer>::In<Dram>;
 type Capacity = decoder::Capacity;
 type Reach = decoder::Reach;
-type Width<Z> = <Z as Shape>::Hidden;
-type Intermediate<Z> = <Z as Shape>::Intermediate;
-type Groups<Z> = <<Z as Shape>::First as decoder::Attention>::Groups;
 /// A launch's rows of the hidden width in HBM: the embedded rows, a layer's input, the head's rows.
-type Rows<Z> = HbmTensor<bf16, Chip, Blocked<Width<Z>, Capacity>>;
+type Rows<const C: Config> = HbmTensor<bf16, Chip, Blocked<Width<C>, Capacity>>;
 /// A launch's rows of each KV head and query group: its queries, or what its attention gives.
-type QueryRows<Z> =
-    HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<Z>> }, Head]>;
+type QueryRows<const C: Config> =
+    HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<C>> }, Head]>;
 /// A launch's rows of each KV head: its keys or its values.
 type KeyRows = HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>;
-type Norm<Z, const E: usize> = RmsNorm<Width<Z>, E, Chip>;
+type Norm<const C: Config, const E: usize> = RmsNorm<Width<C>, E, Chip>;
 /// The final norm, where the head starts.
-type FinalNorm<Z, const E: usize> = Norm<Z, E>;
+type FinalNorm<const C: Config, const E: usize> = Norm<C, E>;
 /// A norm's gain staged for a tile's rows.
-type Gain<Z, const E: usize> = <Stage as Module<&'static Norm<Z, E>>>::Output;
+type Gain<const C: Config, const E: usize> = <Stage as Module<&'static Norm<C, E>>>::Output;
 /// A launch's call as its layers read it: the context its rotary table prepares and its token IDs.
-type Launched<'c, 'a, Z> = Call<
+type Launched<'c, 'a, const C: Config> = Call<
     'c,
     decoder::Context<
         'a,
@@ -115,51 +106,52 @@ type Launched<'c, 'a, Z> = Call<
         Reach,
         launch::Sequences,
         launch::Slots,
-        Groups<Z>,
-        decoder::Waves<Z>,
-        <<Z as Shape>::First as decoder::Attention>::Windows,
+        Groups<C>,
+        decoder::Waves<C>,
+        decoder::Windows<C>,
     >,
     decoder::Ids,
 >;
 /// A row tile of a launch, as the work between two attentions passes it on.
-type RowTile<Z> = Live<Owned<Width<Z>, Span>, Capacity>;
+type RowTile<const C: Config> = Live<Owned<Width<C>, Span>, Capacity>;
 /// A launch's period of group `G`, a pair of tiles or its last single tile, as the value
 /// projection's form stages it in `F`.
-type Period<'n, G, Z, F> = Next<'n, G, Width<Z>, F, Capacity>;
+type Period<'n, G, const C: Config, F> = Next<'n, G, Width<C>, F, Capacity>;
 /// A period's queries of `G` tiles, as every form's head norm leaves them for the rotation.
-type Queries<G, Z> = query::Queries<G, QueryHeads<Z>, Head>;
+type Queries<G, const C: Config> = query::Queries<G, QueryHeads<C>, Head>;
 /// A period's keys of `G` tiles, as their head norm leaves them, or its values, as projected.
 type Pairs<G> = query::Pairs<G, KvHeads, Head>;
 /// A launch's rotation: each slot's coefficients.
 type Rotation = SplitHalf<Head, group::Rotation<launch::Slots, Row<Head>>>;
 /// A period's rotation coefficients landed in the slices of its queries, for periods of `G` tiles.
-type Coefficients<G, Z> = <ToDm<G, QueryHeads<Z>> as Module<(&'static Rotation, usize)>>::Output;
+type Coefficients<G, const C: Config> =
+    <ToDm<G, QueryHeads<C>> as Module<(&'static Rotation, usize)>>::Output;
 /// A span tile of the attended rows as the output projection's steps take it, with what its form
 /// landed.
-type Projecting<'o, 'r, Z, L> = (&'o mut L, Live<&'r QueryRows<Z>, Capacity>);
+type Projecting<'o, 'r, const C: Config, L> = (&'o mut L, Live<&'r QueryRows<C>, Capacity>);
 
 /// What a layer's start stores of a launch's tiles: their rows, which its end reads after the
 /// attention, and their queries, keys and values, which the attention reads.
-struct Stored<Z: Shape> {
-    rows: Rows<Z>,
-    queries: QueryRows<Z>,
+struct Stored<const C: Config> {
+    rows: Rows<C>,
+    queries: QueryRows<C>,
     retained: (KeyRows, KeyRows),
 }
 
 /// The rows a layer's attention attends of a launch.
-struct Attended<Z: Shape>(QueryRows<Z>);
+struct Attended<const C: Config>(QueryRows<C>);
 
 /// A tile of a layer's attention output: the attended rows and the output projection over them,
 /// `L` as its form lands it.
-type Output<'p, Z, L> = (Live<&'p Attended<Z>, Capacity>, &'p mut L);
+type Output<'p, const C: Config, L> = (Live<&'p Attended<C>, Capacity>, &'p mut L);
 
 /// One layer's places of a launch: what its start stores and what its attention attends.
-struct Places<Z: Shape> {
-    stored: Stored<Z>,
-    attended: Attended<Z>,
+struct Places<const C: Config> {
+    stored: Stored<C>,
+    attended: Attended<C>,
 }
 
-impl<Z: Shape> Places<Z> {
+impl<const C: Config> Places<C> {
     fn new() -> Self {
         Self {
             stored: Stored {
@@ -174,10 +166,10 @@ impl<Z: Shape> Places<Z> {
 
 // # The cut of a pre-norm layer at its attention
 
-/// A layer of axes `Z` cut at its attention: the steps of the work between two attentions
+/// A layer of dimensions `C` cut at its attention: the steps of the work between two attentions
 /// that run its leaves, each over one row tile. The work's order is [`Tokenwise`]'s; a layer shape
 /// gives the steps.
-trait Cut<Z: Shape, A: States> {
+trait Cut<const C: Config, A: States> {
     /// Its front begun for a tile's rows.
     type Begun;
     /// Its front landed for a tile's rows.
@@ -210,10 +202,10 @@ trait Cut<Z: Shape, A: States> {
     fn start(
         &self,
         device: &mut Device,
-        call: Launched<'_, '_, Z>,
+        call: Launched<'_, '_, C>,
         front: Self::Front,
-        rows: RowTile<Z>,
-        state: (&mut Stored<Z>, &mut A),
+        rows: RowTile<C>,
+        state: (&mut Stored<C>, &mut A),
         ahead: (&mut Self::Landed, usize),
     );
 
@@ -223,8 +215,8 @@ trait Cut<Z: Shape, A: States> {
     fn end(
         &self,
         device: &mut Device,
-        output: Output<'_, Z, Self::Landed>,
-        input: Live<&Rows<Z>, Capacity>,
+        output: Output<'_, C, Self::Landed>,
+        input: Live<&Rows<C>, Capacity>,
         adapters: &mut A,
     ) -> Self::Staged;
 
@@ -243,7 +235,7 @@ trait Cut<Z: Shape, A: States> {
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut A,
-    ) -> RowTile<Z>;
+    ) -> RowTile<C>;
 }
 
 /// The forms a layer's input norm, projections and head norms take for a tile's rows: the norm's
@@ -259,9 +251,9 @@ struct Front<G, V, K, Q, QN, KN> {
 
 /// A tile between steps of its MLP: the down projection's state `R`, and the rows of the attention
 /// residual, which the MLP residual adds to.
-struct Staged<R, Z: Shape> {
+struct Staged<R, const C: Config> {
     ready: R,
-    attended: RowTile<Z>,
+    attended: RowTile<C>,
 }
 
 /// The pre-norm layer, in every form whose leaves take each step. The value projection's form
@@ -273,11 +265,8 @@ struct Staged<R, Z: Shape> {
 /// panel as `DP` and its first one in a place `DF`, stages the product as `DS`, lands its inputs
 /// as `DL` and, with its last panel, as `DR`, and exchanges its row halves as `DX`.
 impl<
-    Z,
-    H,
+    const C: Config,
     const E: usize,
-    const C: usize,
-    const L: usize,
     Q,
     K,
     V,
@@ -312,17 +301,14 @@ impl<
     DR,
     DX,
     T,
-> Cut<Z, T> for Layer<Z, Q, K, V, QN, KN, A, O, G, D, E>
+> Cut<C, T> for Layer<C, Q, K, V, QN, KN, A, O, G, D, E>
 where
     T: States,
-    Z: Shape<Hidden = H, First: decoder::Attention<Heads = KvHeads, Head = Head>>,
-    H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
-    swiglu::Down<Intermediate<Z>>: AxisName,
     V: Module<(Begin<()>, Live<(), Capacity>), Output = VB>,
-    VB: Module<(Begin<()>, Live<(), Capacity>), Output = Launch<Width<Z>, F, Capacity>>
-        + for<'n> Module<(Begin<Period<'n, TilePair, Z, F>>, Live<(), Capacity>), Output = ()>
-        + for<'n> Module<(Period<'n, TilePair, Z, F>, Live<(), Capacity>), Output = PP>
-        + for<'n> Module<(Period<'n, Tiles<1>, Z, F>, Live<(), Capacity>), Output = PS>
+    VB: Module<(Begin<()>, Live<(), Capacity>), Output = Launch<Width<C>, F, Capacity>>
+        + for<'n> Module<(Begin<Period<'n, TilePair, C, F>>, Live<(), Capacity>), Output = ()>
+        + for<'n> Module<(Period<'n, TilePair, C, F>, Live<(), Capacity>), Output = PP>
+        + for<'n> Module<(Period<'n, Tiles<1>, C, F>, Live<(), Capacity>), Output = PS>
         + for<'r, 'x> Module<(&'r PP, Live<(), Capacity>, &'x mut T::Value), Output = Pairs<TilePair>>
         + for<'r, 'x> Module<(&'r PS, Live<(), Capacity>, &'x mut T::Value), Output = Pairs<Tiles<1>>>,
     K: Module<(Begin<()>, Live<(), Capacity>), Output = KB>,
@@ -333,26 +319,26 @@ where
     QB: for<'r, 'x> Module<(&'r PP, Live<(), Capacity>, &'x mut T::Query), Output = QHP>
         + for<'r, 'x> Module<(&'r PS, Live<(), Capacity>, &'x mut T::Query), Output = QHS>,
     QN: Module<(Begin<()>, Live<(), Capacity>), Output = QNB>,
-    QNB: Module<(QHP, Live<(), Capacity>), Output = Queries<TilePair, Z>>
-        + Module<(QHS, Live<(), Capacity>), Output = Queries<Tiles<1>, Z>>,
+    QNB: Module<(QHP, Live<(), Capacity>), Output = Queries<TilePair, C>>
+        + Module<(QHS, Live<(), Capacity>), Output = Queries<Tiles<1>, C>>,
     KN: Module<(Begin<()>, Live<(), Capacity>), Output = KNB>,
     KNB: Module<(KHP, Live<(), Capacity>), Output = Pairs<TilePair>>
         + Module<(KHS, Live<(), Capacity>), Output = Pairs<Tiles<1>>>,
     O: Module<Begin<()>, Output = OL>
         + for<'g> Module<&'g mut OL, Output = ()>
         + for<'o, 'r> Module<
-            Begin<Begin<Projecting<'o, 'r, Z, OL>>>,
-            Output = Begin<Projecting<'o, 'r, Z, OL>>,
-        > + for<'o, 'r> Module<Begin<Projecting<'o, 'r, Z, OL>>, Output = Projecting<'o, 'r, Z, OL>>
+            Begin<Begin<Projecting<'o, 'r, C, OL>>>,
+            Output = Begin<Projecting<'o, 'r, C, OL>>,
+        > + for<'o, 'r> Module<Begin<Projecting<'o, 'r, C, OL>>, Output = Projecting<'o, 'r, C, OL>>
         + for<'o, 'r, 'x> Module<
-            (Projecting<'o, 'r, Z, OL>, &'x mut T::Output),
-            Output = Owned<Width<Z>, Span>,
+            (Projecting<'o, 'r, C, OL>, &'x mut T::Output),
+            Output = Owned<Width<C>, Span>,
         >,
     G: Module<Begin<()>, Output = GB>
-        + for<'r> Module<Begin<(GB, Live<&'r Owned<Width<Z>, Span>, Capacity>)>, Output = GS>
+        + for<'r> Module<Begin<(GB, Live<&'r Owned<Width<C>, Span>, Capacity>)>, Output = GS>
         + for<'r, 'x> Module<
             (
-                (GS, Live<&'r Owned<Width<Z>, Span>, Capacity>),
+                (GS, Live<&'r Owned<Width<C>, Span>, Capacity>),
                 &'x mut T::GateUp,
             ),
             Output = GO,
@@ -364,14 +350,14 @@ where
         + Module<Live<(DS, DP), Capacity>, Output = DL>
         + Module<(DL, DP), Output = DR>
         + for<'f> Module<Begin<Live<(DR, &'f DF), Capacity>>, Output = DX>
-        + for<'x> Module<(Live<DX, Capacity>, &'x mut T::Down), Output = Owned<Width<Z>, Span>>,
+        + for<'x> Module<(Live<DX, Capacity>, &'x mut T::Down), Output = Owned<Width<C>, Span>>,
 {
-    type Begun = Front<Gain<Z, E>, VB, KB, Begin<QS>, QNB, KNB>;
-    type Front = Front<Gain<Z, E>, VB, KB, QB, QNB, KNB>;
+    type Begun = Front<Gain<C, E>, VB, KB, Begin<QS>, QNB, KNB>;
+    type Front = Front<Gain<C, E>, VB, KB, QB, QNB, KNB>;
     type Landed = OL;
     type First = DF;
-    type Staged = Staged<DR, Z>;
-    type Exchanging = Staged<DX, Z>;
+    type Staged = Staged<DR, C>;
+    type Exchanging = Staged<DX, C>;
 
     fn front(&self, device: &mut Device, tile: Live<(), Capacity>) -> Self::Begun {
         let PreNorm {
@@ -451,10 +437,10 @@ where
     fn start(
         &self,
         device: &mut Device,
-        call: Launched<'_, '_, Z>,
+        call: Launched<'_, '_, C>,
         front: Self::Front,
-        rows: RowTile<Z>,
-        (stored, adapters): (&mut Stored<Z>, &mut T),
+        rows: RowTile<C>,
+        (stored, adapters): (&mut Stored<C>, &mut T),
         (projecting, last): (&mut OL, usize),
     ) {
         let PreNorm {
@@ -498,7 +484,7 @@ where
             let landed = value.forward(&mut *device, (next, tile));
             // A period's coefficients land behind its rows and ahead of its projection: commands
             // issue in order, and the projection holds back the ones behind it until it ends.
-            let landing = ToDm::<TilePair, QueryHeads<Z>>(PhantomData);
+            let landing = ToDm::<TilePair, QueryHeads<C>>(PhantomData);
             let landed = (
                 Module::forward(&landing, &mut *device, (rotation, start / Pair::SIZE)),
                 landed,
@@ -527,7 +513,7 @@ where
             let start = tile.tile::<Tile>(2 * pairs).start();
             let next = launch.period::<Tiles<1>>(&home, pairs);
             let landed = value.forward(&mut *device, (next, tile));
-            let landing = ToDm::<Tiles<1>, QueryHeads<Z>>(PhantomData);
+            let landing = ToDm::<Tiles<1>, QueryHeads<C>>(PhantomData);
             let landed = (
                 Module::forward(&landing, &mut *device, (rotation, start / Tile::SIZE)),
                 landed,
@@ -551,8 +537,8 @@ where
     fn end(
         &self,
         device: &mut Device,
-        (attended, landed): Output<'_, Z, OL>,
-        input: Live<&Rows<Z>, Capacity>,
+        (attended, landed): Output<'_, C, OL>,
+        input: Live<&Rows<C>, Capacity>,
         adapters: &mut T,
     ) -> Self::Staged {
         let PreNorm {
@@ -607,7 +593,7 @@ where
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut T,
-    ) -> RowTile<Z> {
+    ) -> RowTile<C> {
         let PreNorm {
             mlp, mlp_add: sum, ..
         } = self;
@@ -622,14 +608,14 @@ where
 /// A tile of the embedded rows through the first layer up to its attention's store, its
 /// projections running with `adapters`, the tile's rows stored as the first layer's input; a
 /// launch's last tile lands the layer's output projection `ahead`.
-impl<'l, 'c, 'a, 's, Z: Shape, T: States, X: Cut<Z, T, Landed = L>, L>
+impl<'l, 'c, 'a, 's, const C: Config, T: States, X: Cut<C, T, Landed = L>, L>
     Module<(
         Live<(), Capacity>,
-        Launched<'c, 'a, Z>,
-        (&'s mut Stored<Z>, &'s mut T, (&'s mut L, usize)),
-    )> for Tokenwise<&'l Rows<Z>, &'l X>
+        Launched<'c, 'a, C>,
+        (&'s mut Stored<C>, &'s mut T, (&'s mut L, usize)),
+    )> for Tokenwise<&'l Rows<C>, &'l X>
 where
-    Fill: for<'p> Module<(&'p Rows<Z>, Live<(), Capacity>), Output = Owned<Width<Z>, Span>>,
+    Fill: for<'p> Module<(&'p Rows<C>, Live<(), Capacity>), Output = Owned<Width<C>, Span>>,
 {
     type Output = ();
 
@@ -638,8 +624,8 @@ where
         device: &mut Device,
         (tile, call, (stored, adapters, ahead)): (
             Live<(), Capacity>,
-            Launched<'c, 'a, Z>,
-            (&'s mut Stored<Z>, &'s mut T, (&'s mut L, usize)),
+            Launched<'c, 'a, C>,
+            (&'s mut Stored<C>, &'s mut T, (&'s mut L, usize)),
         ),
     ) -> Self::Output {
         let Self(embedded, layer) = *self;
@@ -656,11 +642,11 @@ where
 /// MLP projects, all of it but what would delay the exchange that ends the down projection, which
 /// lands behind it; the down projection reads the `first` panel its attention landed, and a
 /// launch's `last` tile lands the next layer's output projection where this one's was read.
-impl<'l, 'c, 'a, 'p, 's, 'f, Z: Shape, T: States, X: Cut<Z, T, Landed = L, First = F>, L, F>
+impl<'l, 'c, 'a, 'p, 's, 'f, const C: Config, T: States, X: Cut<C, T, Landed = L, First = F>, L, F>
     Module<(
-        Output<'p, Z, L>,
-        Launched<'c, 'a, Z>,
-        (&'s mut Stored<Z>, (&'s mut T, &'s mut T), (&'f F, usize)),
+        Output<'p, C, L>,
+        Launched<'c, 'a, C>,
+        (&'s mut Stored<C>, (&'s mut T, &'s mut T), (&'f F, usize)),
     )> for Tokenwise<&'l X, &'l X>
 {
     type Output = ();
@@ -669,9 +655,9 @@ impl<'l, 'c, 'a, 'p, 's, 'f, Z: Shape, T: States, X: Cut<Z, T, Landed = L, First
         &self,
         device: &mut Device,
         ((attended, landed), call, (stored, (adapters, following), (first, last))): (
-            Output<'p, Z, L>,
-            Launched<'c, 'a, Z>,
-            (&'s mut Stored<Z>, (&'s mut T, &'s mut T), (&'f F, usize)),
+            Output<'p, C, L>,
+            Launched<'c, 'a, C>,
+            (&'s mut Stored<C>, (&'s mut T, &'s mut T), (&'f F, usize)),
         ),
     ) -> Self::Output {
         let Self(layer, next) = *self;
@@ -704,29 +690,29 @@ impl<
     'i,
     's,
     'f,
-    Z: Shape,
+    const C: Config,
     T: States,
-    X: Cut<Z, T, Landed = L, First = F>,
+    X: Cut<C, T, Landed = L, First = F>,
     L,
     F,
     const E: usize,
 >
     Module<(
-        (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity>),
-        Launched<'c, 'a, Z>,
+        (Output<'p, C, L>, Live<&'i Rows<C>, Capacity>),
+        Launched<'c, 'a, C>,
         (&'s mut T, &'f F),
-    )> for Tokenwise<&'l X, &'l FinalNorm<Z, E>>
+    )> for Tokenwise<&'l X, &'l FinalNorm<C, E>>
 where
-    FinalNorm<Z, E>: for<'r> Module<&'r RowTile<Z>, Output = RowTile<Z>>,
+    FinalNorm<C, E>: for<'r> Module<&'r RowTile<C>, Output = RowTile<C>>,
 {
-    type Output = RowTile<Z>;
+    type Output = RowTile<C>;
 
     fn forward(
         &self,
         device: &mut Device,
         ((output, input), _, (adapters, first)): (
-            (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity>),
-            Launched<'c, 'a, Z>,
+            (Output<'p, C, L>, Live<&'i Rows<C>, Capacity>),
+            Launched<'c, 'a, C>,
             (&'s mut T, &'f F),
         ),
     ) -> Self::Output {
@@ -752,46 +738,39 @@ impl<
     'a,
     's,
     'b,
-    Z,
-    P,
-    N,
-    T,
-    const DEPTH: usize,
-    H,
+    const C: Config,
     const E: usize,
-    const C: usize,
-    const L: usize,
+    const DEPTH: usize,
+    Q,
+    K,
+    V,
+    H,
+    O,
+    G,
+    D,
+    T,
     OL,
     DF,
 >
     Module<(
-        &'i mut decoder::Input<'a, Z>,
-        decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
-    )> for Decoder<&'m decoder::Base<Z, P, N, DEPTH, E>>
+        &'i mut decoder::Input<'a, C>,
+        decoder::Body<'s, C, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
+    )> for Decoder<&'m decoder::Base<C, qwen3::Layer<C, Q, K, V, O, G, D, H, E>, DEPTH, E>>
 where
-    Z: Shape<Hidden = H, First: decoder::Attention<Heads = KvHeads, Head = Head>>,
-    N: Transfer,
-    H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
-    P: Leaves,
     T: States,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    SizedLayer<P, Z, N, E>: Cut<Z, T, Landed = OL, First = DF>
-        + Transfer<
-            In<Dram> = SizedLayer<P, Z, N, E>,
-            In<(Depth<DEPTH>, Dram)> = qwen3::Layer<Z, P, bf16, N, E, (Depth<DEPTH>, Dram)>,
-        >,
-    OutputProjection<P>: Module<Begin<()>, Output = OL>,
-    DownProjection<P>:
-        Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
+    qwen3::Layer<C, Q, K, V, O, G, D, H, E>: Cut<C, T, Landed = OL, First = DF>
+        + Transfer<In<Dram> = qwen3::Layer<C, Q, K, V, O, G, D, H, E>>,
+    O: Module<Begin<()>, Output = OL>,
+    D: Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
 {
-    type Output = (Rows<Z>, &'a Selected<Capacity>);
+    type Output = (Rows<C>, &'a Selected<Capacity>);
 
     fn forward(
         &self,
         device: &mut Device,
         (input, body): (
-            &'i mut decoder::Input<'a, Z>,
-            decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
+            &'i mut decoder::Input<'a, C>,
+            decoder::Body<'s, C, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
         ),
     ) -> Self::Output {
         let model = self.0;
@@ -817,9 +796,9 @@ where
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
-                      layer: &SizedLayer<P, Z, N, E>,
+                      layer: &qwen3::Layer<C, Q, K, V, O, G, D, H, E>,
                       mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
-                      places: &mut Places<Z>| {
+                      places: &mut Places<C>| {
             let PreNorm {
                 self_attn: attention,
                 mlp,
@@ -855,7 +834,7 @@ where
             panel
         };
         let slice = |index| {
-            let Ok(layer) = <SizedLayer<P, Z, N, E> as Transfer>::map::<
+            let Ok(layer) = <qwen3::Layer<C, Q, K, V, O, G, D, H, E> as Transfer>::map::<
                 (Depth<DEPTH>, Dram),
                 Dram,
                 _,
@@ -910,7 +889,7 @@ where
         };
         let panel = attend(&mut *device, &final_layer, pool, &mut places);
         let mut adapters = slots[DEPTH - 1].1;
-        let mut head: Rows<Z> = HbmTensor::new();
+        let mut head: Rows<C> = HbmTensor::new();
         for span in 0..spans {
             let tile = live.tile::<Span>(span);
             let input = tile.with(&places.stored.rows);
@@ -924,24 +903,24 @@ where
     }
 }
 
-/// The base model's loops over a launch of axes `Z`: the head's rows and the rows it selects.
-type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity>);
+/// The base model's loops over a launch of dimensions `C`: the head's rows and the rows it selects.
+type Loops<'a, const C: Config> = (Rows<C>, &'a Selected<Capacity>);
 
 /// A launch of a causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
-impl<'i, 'a, 's, Z: Shape, B, P, H, L, const N: usize, const TIED: bool>
-    Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
-    for ForCausalLM<Z, decoder::Over<Z, B, P, H, N>, LmHead<Z, Dram>, P, TIED>
+impl<'i, 'a, 's, const C: Config, B, D, L, const N: usize, const TIED: bool>
+    Module<(&'i mut decoder::Input<'a, C>, decoder::State<'s, C, L>)>
+    for ForCausalLM<C, decoder::Over<C, B, D, N>, LmHead<C>, TIED>
 where
-    for<'m> Decoder<&'m decoder::Over<Z, B, P, H, N>>:
-        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m decoder::Over<C, B, D, N>>:
+        Module<(&'i mut decoder::Input<'a, C>, decoder::Body<'s, C, L>), Output = Loops<'a, C>>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, state): (&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>),
+        (input, state): (&'i mut decoder::Input<'a, C>, decoder::State<'s, C, L>),
     ) {
         let (body, tokens) = state;
         let (head, selected) = Decoder(&self.model).forward(&mut *device, (input, body));
@@ -950,14 +929,14 @@ where
 }
 
 /// A launch of a base model: its loops, then the selected rows' hidden values.
-impl<'i, 'a, 's, Z: Shape, B, P, H, L, const N: usize>
+impl<'i, 'a, 's, const C: Config, B, D, L, const N: usize>
     Module<(
-        &'i mut decoder::Input<'a, Z>,
-        decoder::State<'s, Z, L, decoder::Values<Z>>,
-    )> for decoder::Over<Z, B, P, H, N>
+        &'i mut decoder::Input<'a, C>,
+        decoder::State<'s, C, L, decoder::Values<C>>,
+    )> for decoder::Over<C, B, D, N>
 where
     for<'m> Decoder<&'m Self>:
-        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+        Module<(&'i mut decoder::Input<'a, C>, decoder::Body<'s, C, L>), Output = Loops<'a, C>>,
 {
     type Output = ();
 
@@ -965,8 +944,8 @@ where
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Z>,
-            decoder::State<'s, Z, L, decoder::Values<Z>>,
+            &'i mut decoder::Input<'a, C>,
+            decoder::State<'s, C, L, decoder::Values<C>>,
         ),
     ) {
         let (body, rows) = state;
@@ -977,14 +956,14 @@ where
 
 /// A launch of a sequence classifier: its base model's loops, then the selected rows'
 /// scores.
-impl<'i, 'a, 's, Z: Shape, B, P, H, L, const N: usize>
+impl<'i, 'a, 's, const C: Config, B, D, L, const N: usize>
     Module<(
-        &'i mut decoder::Input<'a, Z>,
-        decoder::State<'s, Z, L, decoder::Scores>,
-    )> for ForSequenceClassification<Z, decoder::Over<Z, B, P, H, N>, Classifier<Width<Z>>, P>
+        &'i mut decoder::Input<'a, C>,
+        decoder::State<'s, C, L, decoder::Scores>,
+    )> for ForSequenceClassification<C, decoder::Over<C, B, D, N>, Classifier<Width<C>>>
 where
-    for<'m> Decoder<&'m decoder::Over<Z, B, P, H, N>>:
-        Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
+    for<'m> Decoder<&'m decoder::Over<C, B, D, N>>:
+        Module<(&'i mut decoder::Input<'a, C>, decoder::Body<'s, C, L>), Output = Loops<'a, C>>,
 {
     type Output = ();
 
@@ -992,8 +971,8 @@ where
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Z>,
-            decoder::State<'s, Z, L, decoder::Scores>,
+            &'i mut decoder::Input<'a, C>,
+            decoder::State<'s, C, L, decoder::Scores>,
         ),
     ) {
         let (body, scores) = state;
@@ -1007,21 +986,20 @@ where
 /// rotation's `coefficients` and its rows landed: the queries projected, normalized, rotated and
 /// stored while the keys and values project, then the keys normalized, rotated and stored with the
 /// values.
-fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
+fn period<const C: Config, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
     device: &mut Device,
     positions: &Rotary<Head>,
     ((query, key, value), (query_norm, key_norm)): ((&Q, &K, &V), (&QN, &KN)),
     tile: Live<(), Capacity>,
-    (coefficients, rows): (Coefficients<G, Z>, P),
+    (coefficients, rows): (Coefficients<G, C>, P),
     start: usize,
-    (stored, adapters): (&mut Stored<Z>, &mut T),
+    (stored, adapters): (&mut Stored<C>, &mut T),
 ) where
-    Z: Shape<First: decoder::Attention<Heads = KvHeads, Head = Head>>,
     G: Group,
     V: for<'r, 'x> Module<(&'r P, Live<(), Capacity>, &'x mut T::Value), Output = Pairs<G>>,
     K: for<'r, 'x> Module<(&'r P, Live<(), Capacity>, &'x mut T::Key), Output = KH>,
     Q: for<'r, 'x> Module<(&'r P, Live<(), Capacity>, &'x mut T::Query), Output = QH>,
-    QN: Module<(QH, Live<(), Capacity>), Output = Queries<G, Z>>,
+    QN: Module<(QH, Live<(), Capacity>), Output = Queries<G, C>>,
     KN: Module<(KH, Live<(), Capacity>), Output = Pairs<G>>,
 {
     let Stored {
@@ -1044,49 +1022,112 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::decoder::{
-        BlockScaled, ChannelScaled, Chunks, Dense, Windows, llama, mistral,
+    use crate::models::decoder::qwen3::{
+        BlockScaled, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B,
+        Qwen3ForCausalLM, Qwen3ForSequenceClassification, Qwen3Model,
     };
+    use crate::models::decoder::{llama, mistral};
 
     /// Each root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head
     /// writes: the causal model's tokens, the base model's hidden values, the classifier's scores.
     #[test]
     fn every_root_runs_by_the_loop() {
-        fn runs<R, Z: Shape, O, const N: usize>()
+        fn runs<R, const C: Config, O, const N: usize>()
         where
             for<'i, 'a, 's, 'b> R: Module<(
-                &'i mut decoder::Input<'a, Z>,
-                decoder::State<'s, Z, decoder::Stack<'b, [decoder::Layer; N]>, O>,
+                &'i mut decoder::Input<'a, C>,
+                decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; N]>, O>,
             )>,
         {
         }
-        type A = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
-        type B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
-        type C = qwen3::Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
-        type D = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
-        runs::<qwen3::Qwen3ForCausalLM<A, Dense<A>, 28, true>, A, decoder::Tokens, 28>();
-        runs::<qwen3::Qwen3Model<A, Dense<A>, 28>, A, decoder::Values<A>, 28>();
-        runs::<qwen3::Qwen3ForSequenceClassification<A, Dense<A>, 28>, A, decoder::Scores, 28>();
-        runs::<qwen3::Qwen3ForCausalLM<B, Dense<B>, 28, true>, B, decoder::Tokens, 28>();
-        runs::<qwen3::Qwen3Model<B, Dense<B>, 28>, B, decoder::Values<B>, 28>();
-        runs::<qwen3::Qwen3ForSequenceClassification<B, Dense<B>, 28>, B, decoder::Scores, 28>();
-        runs::<qwen3::Qwen3ForCausalLM<C, Dense<C>, 36, true>, C, decoder::Tokens, 36>();
-        runs::<qwen3::Qwen3Model<C, Dense<C>, 36>, C, decoder::Values<C>, 36>();
-        runs::<qwen3::Qwen3ForSequenceClassification<C, Dense<C>, 36>, C, decoder::Scores, 36>();
-        runs::<qwen3::Qwen3ForCausalLM<D, Dense<D>, 36, false>, D, decoder::Tokens, 36>();
-        runs::<qwen3::Qwen3Model<D, Dense<D>, 36>, D, decoder::Values<D>, 36>();
-        runs::<qwen3::Qwen3ForSequenceClassification<D, Dense<D>, 36>, D, decoder::Scores, 36>();
-        runs::<qwen3::Qwen3ForCausalLM<A, ChannelScaled<A>, 28, true>, A, decoder::Tokens, 28>();
-        runs::<qwen3::Qwen3ForCausalLM<B, ChannelScaled<B>, 28, true>, B, decoder::Tokens, 28>();
-        runs::<qwen3::Qwen3ForCausalLM<C, ChannelScaled<C>, 36, true>, C, decoder::Tokens, 36>();
-        runs::<qwen3::Qwen3ForCausalLM<D, BlockScaled<D>, 36, false>, D, decoder::Tokens, 36>();
-        type Llama = llama::Dimensions;
-        runs::<llama::LlamaForCausalLM<Llama, Dense<Llama>, 32>, Llama, decoder::Tokens, 32>();
-        type Mistral = mistral::paged::Dimensions;
         runs::<
-            mistral::paged::MistralForCausalLM<Mistral, Dense<Mistral>, 32>,
-            Mistral,
+            Qwen3ForCausalLM<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28, true>,
+            QWEN3_0_6B,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<
+            Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>,
+            QWEN3_0_6B,
+            decoder::Values<QWEN3_0_6B>,
+            28,
+        >();
+        runs::<
+            Qwen3ForSequenceClassification<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>,
+            QWEN3_0_6B,
+            decoder::Scores,
+            28,
+        >();
+        runs::<
+            Qwen3ForCausalLM<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28, true>,
+            QWEN3_1_7B,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<
+            Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>,
+            QWEN3_1_7B,
+            decoder::Values<QWEN3_1_7B>,
+            28,
+        >();
+        runs::<
+            Qwen3ForSequenceClassification<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>,
+            QWEN3_1_7B,
+            decoder::Scores,
+            28,
+        >();
+        runs::<Qwen3ForCausalLM<QWEN3_4B, Dense<QWEN3_4B>, 36, true>, QWEN3_4B, decoder::Tokens, 36>(
+        );
+        runs::<Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, decoder::Values<QWEN3_4B>, 36>(
+        );
+        runs::<
+            Qwen3ForSequenceClassification<QWEN3_4B, Dense<QWEN3_4B>, 36>,
+            QWEN3_4B,
+            decoder::Scores,
+            36,
+        >();
+        runs::<Qwen3ForCausalLM<QWEN3_8B, Dense<QWEN3_8B>, 36, false>, QWEN3_8B, decoder::Tokens, 36>(
+        );
+        runs::<Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, decoder::Values<QWEN3_8B>, 36>(
+        );
+        runs::<
+            Qwen3ForSequenceClassification<QWEN3_8B, Dense<QWEN3_8B>, 36>,
+            QWEN3_8B,
+            decoder::Scores,
+            36,
+        >();
+        runs::<
+            Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>,
+            QWEN3_0_6B,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<
+            Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>,
+            QWEN3_1_7B,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<
+            Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>,
+            QWEN3_4B,
+            decoder::Tokens,
+            36,
+        >();
+        runs::<
+            Qwen3ForCausalLM<QWEN3_8B, BlockScaled<QWEN3_8B>, 36, false>,
+            QWEN3_8B,
+            decoder::Tokens,
+            36,
+        >();
+        const LLAMA: Config = llama::CONFIG;
+        runs::<llama::LlamaForCausalLM<LLAMA, llama::Dense<LLAMA>, 32>, LLAMA, decoder::Tokens, 32>(
+        );
+        const MISTRAL: Config = mistral::paged::CONFIG;
+        runs::<
+            mistral::paged::MistralForCausalLM<MISTRAL, llama::Dense<MISTRAL>, 32>,
+            MISTRAL,
             decoder::Tokens,
             32,
         >();

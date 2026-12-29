@@ -5,8 +5,7 @@ use super::{Decoder, Tokenwise};
 use crate::Module;
 use crate::models::decoder;
 use crate::models::decoder::llama;
-use crate::models::decoder::qwen3::QueryHeads;
-use crate::models::decoder::{Head, KvHeads, TokenScaled};
+use crate::models::decoder::{Config, Head, KvHeads, QueryHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;
@@ -28,29 +27,29 @@ use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
-type S = llama::Dimensions;
-type Width = super::Width<S>;
+const C: Config = llama::CONFIG;
+type Width = super::Width<C>;
 type Queries = llama::QWidth;
 type Intermediate = llama::Intermediate;
 type Capacity = super::Capacity;
-type Layer = super::SizedLayer<TokenScaled<S>, S, (), { llama::EPSILON }>;
-type Rows = super::Rows<S>;
+type Layer = llama::TokenScaled;
+type Rows = super::Rows<C>;
 struct Stored {
-    queries: super::QueryRows<S>,
+    queries: super::QueryRows<C>,
     retained: (super::KeyRows, super::KeyRows),
 }
 struct Places {
     stored: Stored,
-    attended: super::Attended<S>,
+    attended: super::Attended<C>,
 }
-type FinalNorm = super::FinalNorm<S, { llama::EPSILON }>;
+type FinalNorm = super::FinalNorm<C, { llama::EPSILON }>;
 #[derive(Clone, Copy)]
 struct Launched<'c, 'a> {
-    call: super::Launched<'c, 'a, S>,
+    call: super::Launched<'c, 'a, C>,
     live: Live<(), Capacity>,
 }
 impl<'c, 'a> core::ops::Deref for Launched<'c, 'a> {
-    type Target = super::Launched<'c, 'a, S>;
+    type Target = super::Launched<'c, 'a, C>;
     fn deref(&self) -> &Self::Target {
         &self.call
     }
@@ -59,13 +58,13 @@ type Projecting = crate::ops::linear::output::fp8::Landed<Width, Queries, Span, 
 type FullPanel = mlp::FullPanel<Width>;
 type RawRow = crate::ops::attention::full::paged::SingleRow<Queries>;
 type AttentionReady = (FullPanel, RawRow);
-type Output<'p> = super::Output<'p, S, Projecting>;
+type Output<'p> = super::Output<'p, C, Projecting>;
 
 struct Front {
-    gain: super::Gain<S, { llama::EPSILON }>,
+    gain: super::Gain<C, { llama::EPSILON }>,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
-    query: qkv::Prepared<Width, QueryHeads<S>, Head>,
+    query: qkv::Prepared<Width, QueryHeads<C>, Head>,
 }
 struct Staged {
     product: mlp::Staging<Intermediate, Span>,
@@ -184,9 +183,9 @@ impl<'l, 'c, 'a, 'p, 's> Module<((Output<'p>, &'s Rows), Launched<'c, 'a>, &'s A
 /// next layer's store or the head, from whose rows the selected rows' tokens are read.
 impl<'m, 'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, S>,
-        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
-    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled<S>, { llama::DEPTH }>>
+        &'i mut decoder::Input<'a, C>,
+        decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
+    )> for Decoder<&'m llama::LlamaForCausalLM<C, Layer, { llama::DEPTH }>>
 {
     type Output = ();
 
@@ -194,8 +193,8 @@ impl<'m, 'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, S>,
-            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
+            &'i mut decoder::Input<'a, C>,
+            decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
         ),
     ) {
         const LAYERS: usize = llama::DEPTH;
@@ -324,8 +323,8 @@ impl<'m, 'i, 'a, 's, 'b>
 /// Native channel-scaled FP8 Llama 3.1's launch runs its model by the decoder family's loops.
 impl<'i, 'a, 's, 'b>
     Module<(
-        &'i mut decoder::Input<'a, S>,
-        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
+        &'i mut decoder::Input<'a, C>,
+        decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
     )> for llama::TokenScaledForCausalLM
 {
     type Output = ();
@@ -334,8 +333,8 @@ impl<'i, 'a, 's, 'b>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, S>,
-            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
+            &'i mut decoder::Input<'a, C>,
+            decoder::State<'s, C, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
         ),
     ) {
         Decoder(&self.model).forward(device, (input, state))
@@ -350,8 +349,8 @@ fn run<P, A>(
     (mut first, mut attend, mut step, mut last, read): (
         impl FnMut(&mut Device, Live<(), Capacity>, &mut Stored, &mut Rows, &mut A),
         impl FnMut(&mut Device, usize, &mut Places) -> P,
-        impl FnMut(&mut Device, usize, super::Output<'_, S, P>, &mut Rows, &mut Stored, &mut A),
-        impl FnMut(&mut Device, super::Output<'_, S, P>, &Rows, &mut A) -> super::RowTile<S>,
+        impl FnMut(&mut Device, usize, super::Output<'_, C, P>, &mut Rows, &mut Stored, &mut A),
+        impl FnMut(&mut Device, super::Output<'_, C, P>, &Rows, &mut A) -> super::RowTile<C>,
         impl FnOnce(&mut Device, &Rows),
     ),
 ) {
@@ -419,14 +418,14 @@ fn store_period<G: Group>(
     coefficients: &rotary::SplitHalf<
         Head,
         group::Coefficients<
-            query::Cluster<QueryHeads<S>>,
-            query::QuerySlices<G, QueryHeads<S>>,
+            query::Cluster<QueryHeads<C>>,
+            query::QuerySlices<G, QueryHeads<C>>,
             rotary::Row<Head>,
         >,
     >,
     stored: &mut Stored,
     start: usize,
-    q: query::Queries<G, QueryHeads<S>, Head>,
+    q: query::Queries<G, QueryHeads<C>, Head>,
     project_key: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
     project_value: impl FnOnce(&mut Device) -> query::Pairs<G, KvHeads, Head>,
 ) {
@@ -483,12 +482,12 @@ fn start(
                                 prepared: Option<(_, _)>| {
             let at = tile.tile::<<TilePair as Group>::Period>(pair);
             let coefficients = Module::forward(
-                &group::ToDm::<TilePair, QueryHeads<S>>(PhantomData),
+                &group::ToDm::<TilePair, QueryHeads<C>>(PhantomData),
                 device,
                 (rotation, first + pair),
             );
             if !single && pair + 1 == pairs {
-                super::rows::store::<S>(device, rows.value(), residual, tile);
+                super::rows::store::<C>(device, rows.value(), residual, tile);
             }
             let (operand, row) = match prepared {
                 Some((operand, row)) => (operand, Some(row)),
@@ -498,7 +497,7 @@ fn start(
             if last_span && !single && pair + 1 == pairs {
                 output.forward(device, &mut *projecting);
             }
-            let q: query::Queries<TilePair, QueryHeads<S>, Head> =
+            let q: query::Queries<TilePair, QueryHeads<C>, Head> =
                 current.project_ready_with_row(device, &front.query, &operand, channels, row);
             store_period::<TilePair>(
                 device,
@@ -531,16 +530,16 @@ fn start(
             (&home, (at.start(), Tile::SIZE), groups),
         );
         let coefficients = Module::forward(
-            &group::ToDm::<Tiles<1>, QueryHeads<S>>(PhantomData),
+            &group::ToDm::<Tiles<1>, QueryHeads<C>>(PhantomData),
             device,
             (rotation, at.start() / Tile::SIZE),
         );
-        super::rows::store::<S>(device, rows.value(), residual, tile);
+        super::rows::store::<C>(device, rows.value(), residual, tile);
         let period = qkv::Period::quantize(device, &input, groups);
         let operand = period.fill(device);
         let early = last_span && short_decode(call);
         let mut key_channels = DmTensor::new();
-        let q: query::Queries<Tiles<1>, QueryHeads<S>, Head> =
+        let q: query::Queries<Tiles<1>, QueryHeads<C>, Head> =
             period.project_with_prefetch(device, &front.query, &operand, |device| {
                 if last_span {
                     if early {
@@ -598,12 +597,12 @@ fn end(
             tile,
             resident,
             call.live.rows() == 1 && call.context.0.read.single_wide(),
-            |device| tile.with(super::rows::load::<S>(device, residual, tile)),
+            |device| tile.with(super::rows::load::<C>(device, residual, tile)),
             |device| gate_up.forward(device, Begin(())),
         )
     } else {
         let input = output.begin_span(device, landed, &attended.value().0, tile, |device| {
-            tile.with(super::rows::load::<S>(device, residual, tile))
+            tile.with(super::rows::load::<C>(device, residual, tile))
         });
         let mut step =
             |device: &mut Device| output.forward(device, (&mut *landed, &attended.value().0, tile));
