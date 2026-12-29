@@ -26,7 +26,7 @@ use furiosa_opt_kernels::ops::pointwise::add::Add;
 use furiosa_opt_kernels::ops::pointwise::cast::Convert;
 use furiosa_opt_kernels::ops::pointwise::clamp::Clamp;
 use furiosa_opt_kernels::ops::pointwise::gated::Add as GatedAdd;
-use furiosa_opt_kernels::ops::pointwise::multiply::{Multiply, QueryScale, Scale};
+use furiosa_opt_kernels::ops::pointwise::multiply::{Multiply, Scale};
 use furiosa_opt_kernels::ops::pointwise::rescale::Denormalize;
 use furiosa_opt_kernels::ops::pointwise::softplus::Softplus;
 use furiosa_opt_kernels::ops::pointwise::subtract::Subtract;
@@ -483,12 +483,6 @@ impl Load for Tanh {
 }
 
 impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for QueryScale {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

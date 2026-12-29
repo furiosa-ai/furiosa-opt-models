@@ -27,9 +27,7 @@ use crate::ops::linear;
 pub use crate::ops::linear::affine::{COLUMNS, Columns};
 #[doc(inline)]
 pub use crate::ops::linear::lora::{RANK, Rank};
-#[doc(inline)]
-pub use crate::ops::pointwise::multiply::Temperature;
-use crate::ops::pointwise::multiply::{Multiply, QueryScale};
+use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::rotary;
 use crate::tensor::live;
 use crate::tensor::mapping::Reshape;
@@ -266,71 +264,6 @@ pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
     >,
     P,
 >;
-
-/// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which
-/// multiplies them by the temperature of the row's position.
-pub trait Query: 'static {
-    /// The position op of a group that positions its queries and keys with `Op`.
-    type Position<Op>;
-
-    /// What the op reads from the checkpoint: nothing, or the temperature of every position.
-    type Parameter: Copy + Send + Debug;
-
-    /// The parameter of a checkpoint that declares `temperature`; a temperature the op does not
-    /// read, or a missing one it does, is refused.
-    fn bind(temperature: Option<Temperature>) -> Result<Self::Parameter, crate::Error>;
-}
-
-impl Query for () {
-    type Position<Op> = Op;
-
-    type Parameter = ();
-
-    fn bind(temperature: Option<Temperature>) -> Result<(), crate::Error> {
-        match temperature {
-            None => Ok(()),
-            Some(temperature) => Err(crate::Error::Unsupported(format!(
-                "found query temperature {temperature:?}, compiled unscaled queries"
-            ))),
-        }
-    }
-}
-
-impl Query for QueryScale {
-    type Position<Op> = Scaled<Op>;
-
-    type Parameter = Temperature;
-
-    fn bind(temperature: Option<Temperature>) -> Result<Temperature, crate::Error> {
-        temperature.ok_or_else(|| {
-            crate::Error::Unsupported(
-                "found no query temperature, compiled queries that scale by one".into(),
-            )
-        })
-    }
-}
-
-/// Positions queries and keys with `Op`, then scales the queries by their rows' temperatures: the
-/// positions hold the rotation's operand, then the temperatures.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Scaled<Op>(pub Op);
-
-impl<'x, Q, K, R, T, Y, Z, Op> Module<((Q, K), &'x (R, T))> for Scaled<Op>
-where
-    Op: Module<((Q, K), &'x R), Output = Y>,
-    QueryScale: Module<(Y, &'x T), Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (heads, (rotation, temperatures)): ((Q, K), &'x (R, T)),
-    ) -> Z {
-        let rotated = self.0.forward(&mut *device, (heads, rotation));
-        QueryScale.forward(device, (rotated, temperatures))
-    }
-}
 
 /// One attention group: `Heads` key/value heads of `Head`, `Groups` query heads each, both
 /// projection widths, each head's `Rotated` axis and the `Windows` of cache blocks a row reads.

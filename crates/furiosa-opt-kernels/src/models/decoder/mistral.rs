@@ -1,7 +1,7 @@
 //! Mistral's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::{self, Attention, Envelope, ProjectedHeads, Query, Shape};
+use crate::models::decoder::{self, Attention, Envelope, ProjectedHeads, Shape};
 use crate::modules::attention;
 use crate::modules::language;
 use crate::modules::parallel::RowParallel;
@@ -19,7 +19,7 @@ use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
 /// Mistral's decoder: cache scalar `D`, placement `P`, axes `G`, `N` layers, norm `EPSILON` and
-/// score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
+/// score `SCALE` as FP32 bits, and call rows `R`.
 pub type MistralForCausalLM<
     D = bf16,
     P = Parallel<1>,
@@ -27,16 +27,13 @@ pub type MistralForCausalLM<
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
-    Q = (),
     R = Single,
 > = language::Decoder<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden, <P as Parallelism>::Chip>,
     [PreNorm<
         attention::Cached<
             Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, D, P, R>,
-            <Q as Query>::Position<
-                decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>,
-            >,
+            decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>,
             Scatter,
             (),
             decoder::Attend<<G as Shape>::First, SCALE, P>,
@@ -70,9 +67,8 @@ pub type Body<
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
-    Q = (),
     R = Single,
-> = MistralForCausalLM<D, P, G, N, EPSILON, SCALE, Q, R>::Body;
+> = MistralForCausalLM<D, P, G, N, EPSILON, SCALE, R>::Body;
 // --8<-- [end:composition]
 
 type Qkv<Hidden, Queries, A, D, P, R> = attention::Projection<

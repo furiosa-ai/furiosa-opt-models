@@ -4,14 +4,12 @@ use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
 use crate::Module;
-use crate::ops::lanes::Single;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
-use std::num::NonZeroUsize;
 
 /// Multiply a single-chip tensor by an FP32 scalar; the kernel requires eight padded cells.
 #[derive(DeviceSend, Transfer)]
@@ -40,50 +38,6 @@ impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTe
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
         Window::<S>::combine::<_, true, Chips>(device, left, right)
-    }
-}
-
-/// Multiply the queries of a positioned query/key pair by the step's FP32 scalar; the keys,
-/// and so the cache, keep their values.
-#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct QueryScale;
-
-impl<'s, D: Float, S: M + 'static, K, Chips: M + 'static>
-    Module<(
-        (HbmTensor<D, Chips, S>, K),
-        &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
-    )> for QueryScale
-{
-    type Output = (HbmTensor<D, Chips, S>, K);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key), factor): (
-            (HbmTensor<D, Chips, S>, K),
-            &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
-        ),
-    ) -> Self::Output {
-        (Scale::rows(device, &query, factor), key)
-    }
-}
-
-/// The query scale `1 + beta * ln(1 + floor(position / original))` of a token, which grows
-/// once per `original` positions past the context the model was trained on.
-#[derive(Clone, Copy, Debug)]
-pub struct Temperature {
-    /// Coefficient of the logarithm.
-    pub beta: f32,
-    /// Positions per step: the context length before extension.
-    pub original: NonZeroUsize,
-}
-
-impl Temperature {
-    /// The scale at a token's sequence position (not its cache slot), computed in FP32 and
-    /// rounded to the BF16 the queries are multiplied by.
-    pub fn at(&self, position: usize) -> bf16 {
-        let steps = (position as f32 / self.original.get() as f32).floor();
-        bf16::from_f32(1.0 + self.beta * (1.0 + steps).ln())
     }
 }
 
@@ -209,22 +163,5 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
         .commit_trim::<m![W % 8]>()
         .commit();
         left.with(value)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Temperature;
-    use std::num::NonZeroUsize;
-
-    /// The scale steps at multiples of the original context and is BF16 in between.
-    #[test]
-    fn steps_at_each_original_context() {
-        let temperature = Temperature {
-            beta: 0.1,
-            original: NonZeroUsize::new(16384).unwrap(),
-        };
-        let scales = [0, 16383, 16384, 32767, 32768].map(|at| temperature.at(at).to_f32());
-        assert_eq!(scales, [1.0, 1.0, 1.0703125, 1.0703125, 1.109375]);
     }
 }

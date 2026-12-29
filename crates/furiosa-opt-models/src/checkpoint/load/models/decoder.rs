@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, ProjectedHeads,
-    Scaled, Shape, llama,
+    Shape, llama,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
@@ -80,12 +80,6 @@ impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
 }
 
 impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Op: Load> Load for Scaled<Op> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
