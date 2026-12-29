@@ -2,6 +2,7 @@
 //! exhausted memory, a broken engine invariant, or a failed operating system call.
 
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 
@@ -52,6 +53,13 @@ impl From<io::Error> for Error {
                 _ => Self::Io(error),
             },
         }
+    }
+}
+
+/// The refusal of a conversion that never fails, such as host bytes into themselves.
+impl From<Infallible> for Error {
+    fn from(refused: Infallible) -> Self {
+        match refused {}
     }
 }
 

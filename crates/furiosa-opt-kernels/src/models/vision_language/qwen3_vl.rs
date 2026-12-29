@@ -16,12 +16,8 @@ use furiosa_opt_std::prelude::*;
 pub struct Size<const N: &'static str>;
 
 /// The norm of every Qwen3-VL size's text model: `rms_norm_eps` 1e-6.
-type Norm<W, Space> = RmsNorm<
-    W,
-    { EPSILON },
-    m![1],
-    Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
->;
+type Norm<W, X> =
+    RmsNorm<W, { EPSILON }, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
@@ -36,7 +32,7 @@ impl Geometry for Size<"32B"> {
     type Groups = QueryGroups<8>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = Norm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = Norm<W, X>;
 
     const LAYERS: usize = 64;
     const EPSILON: usize = EPSILON;

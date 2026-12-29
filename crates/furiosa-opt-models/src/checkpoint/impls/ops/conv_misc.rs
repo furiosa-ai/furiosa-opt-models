@@ -33,7 +33,7 @@ use furiosa_opt_kernels::ops::pointwise::subtract::Subtract;
 use furiosa_opt_kernels::ops::pointwise::sum::Sum as PointwiseSum;
 use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
-use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
+use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
@@ -47,7 +47,7 @@ fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
     Arc::new(move || Ok(values.clone()))
 }
 
-fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static>(
+fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
@@ -62,11 +62,11 @@ fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static
             bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
         };
         let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
-        coefficients.repeat(X::SIZE)
+        coefficients.repeat(Chips::SIZE)
     }))
 }
 
-fn band_values<C: AxisName, X: M + 'static>(
+fn band_values<C: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<RawReader<bf16>, Error> {
     const TAPS: usize = 7;
@@ -87,11 +87,11 @@ fn band_values<C: AxisName, X: M + 'static>(
                 })
             })
             .collect();
-        band.repeat(X::SIZE)
+        band.repeat(Chips::SIZE)
     }))
 }
 
-fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static>(
+fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<(RawReader<bf16>, RawReader<f32>), Error> {
     const THREE: usize = 3;
@@ -136,19 +136,19 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'st
                 }
             }
         }
-        phased.repeat(X::SIZE)
+        phased.repeat(Chips::SIZE)
     });
-    let bias = mapped(bias, |bias: Vec<f32>| bias.repeat(STRIDE * X::SIZE));
+    let bias = mapped(bias, |bias: Vec<f32>| bias.repeat(STRIDE * Chips::SIZE));
     Ok((phased, bias))
 }
 
-fn snake_forms<C: AxisName, X: M + 'static>(
+fn snake_forms<C: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<
     (
-        HostReader<i32, m![{ X }, { m![C] }]>,
-        HostReader<i32, m![{ X }, { m![C] }]>,
-        HostReader<f32, m![{ X }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<f32, m![{ Chips }, { m![C] }]>,
     ),
     Error,
 > {
@@ -173,9 +173,9 @@ fn snake_forms<C: AxisName, X: M + 'static>(
         beta.into_iter().map(|b| -scale(b) as f32).collect()
     });
     Ok((
-        replicated::<X, _, _>(periods),
-        replicated::<X, _, _>(offset),
-        replicated::<X, _, _>(weight),
+        replicated::<Chips, _, _>(periods),
+        replicated::<Chips, _, _>(offset),
+        replicated::<Chips, _, _>(weight),
     ))
 }
 
@@ -228,8 +228,8 @@ fn learned_registers<
 
 // Convolution
 
-impl<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static, T, B, const D: usize, P> Load
-    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
+impl<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static, T, B, const D: usize, P> Load
+    for Convolution<Coefficients<In, Out, Tap, Chips, T>, B, 1, D, P>
 where
     T: Target<RawReader<bf16>>,
     B: Load,
@@ -238,7 +238,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
-                load_raw(l, dense_coefficients::<In, Out, Tap, X>)
+                load_raw(l, dense_coefficients::<In, Out, Tap, Chips>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", B::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -251,10 +251,12 @@ where
     }
 }
 
-impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convolution<Band<C, X, T>> {
+impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
+    for Convolution<Band<C, Chips, T>>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
+            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, Chips>))?;
             Ok(Self {
                 weight,
                 bias: (),
@@ -266,20 +268,20 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
 
 leaves! {
     [W, B; const STRIDE: usize, const DILATION: usize, P] Convolution<W, B, STRIDE, DILATION, P>;
-    In<Space> = Convolution<W::In<Space>, B::In<Space>, STRIDE, DILATION, P>;
+    In<X> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
     { weight: W, bias: B; pads: PhantomData }
 }
 
 // ConvolutionTranspose
 
-impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P> Load
-    for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
+impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
+    for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, Chips, T>, B, STRIDE, P>
 where
     (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, X>)?;
+            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, Chips>)?;
             Ok(Self {
                 weight: TransposeCoefficients::new(weight),
                 bias,
@@ -291,23 +293,23 @@ where
 
 leaves! {
     [W, B; const STRIDE: usize, P] ConvolutionTranspose<W, B, STRIDE, P>;
-    In<Space> = ConvolutionTranspose<W::In<Space>, B::In<Space>, STRIDE, P>;
+    In<X> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
     { weight: W, bias: B; pads: PhantomData }
 }
 
 // Snake
 
-impl<C: AxisName, X: M + 'static, I, F> Load for Snake<C, X, I, F>
+impl<C: AxisName, Chips: M + 'static, I, F> Load for Snake<C, Chips, I, F>
 where
     (I, I, F): Target<(
-        HostReader<i32, m![{ X }, { m![C] }]>,
-        HostReader<i32, m![{ X }, { m![C] }]>,
-        HostReader<f32, m![{ X }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<f32, m![{ Chips }, { m![C] }]>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (periods, offset, weight) = load_triple(l, snake_forms::<C, X>)?;
+            let (periods, offset, weight) = load_triple(l, snake_forms::<C, Chips>)?;
             Ok(Self {
                 periods,
                 offset,
@@ -319,8 +321,8 @@ where
 }
 
 leaves! {
-    [I, F; C: AxisName, X: M] Snake<C, X, I, F>;
-    In<Space> = Snake<C, X, I::In<Space>, F::In<Space>>;
+    [I, F; C: AxisName, Chips: M] Snake<C, Chips, I, F>;
+    In<X> = Snake<C, Chips, I::In<X>, F::In<X>>;
     {
         periods: I,
         offset: I,
@@ -331,10 +333,10 @@ leaves! {
 
 // Waveform
 
-impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, X, T> {
+impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| load_raw(l, band_values::<C, X>))?;
+            let band = l.field("band", "", |l| load_raw(l, band_values::<C, Chips>))?;
             Ok(Self {
                 band,
                 shape: PhantomData,
@@ -344,8 +346,8 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<
 }
 
 leaves! {
-    [T; C: AxisName, X: M] Waveform<C, X, T>;
-    In<Space> = Waveform<C, X, T::In<Space>>;
+    [T; C: AxisName, Chips: M] Waveform<C, Chips, T>;
+    In<X> = Waveform<C, Chips, T::In<X>>;
     { band: T; shape: PhantomData }
 }
 
@@ -378,7 +380,7 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
 
 leaves! {
     [Indices; V: AxisName, Chips: M] Argmax<V, Chips, Indices>;
-    In<Space> = Argmax<V, Chips, Indices::In<Space>>;
+    In<X> = Argmax<V, Chips, Indices::In<X>>;
     { indices: Indices; vocabulary: PhantomData }
 }
 
@@ -413,7 +415,7 @@ impl<
 leaves! {
     [T; W: AxisName, const AT: usize, const N: usize, Chips: M, const SHAPE: RegisterShape]
     Registers<W, AT, N, Chips, T, SHAPE>;
-    In<Space> = Registers<W, AT, N, Chips, T::In<Space>, SHAPE>;
+    In<X> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
     { rows: T; shape: PhantomData }
 }
 
@@ -423,11 +425,11 @@ parameters! {
 
 // Derive
 
-impl<Rows: AxisName, Chips: M + 'static, Space: Memory> Load for Derive<Rows, Chips, Space>
+impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
 where
-    Space::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
-    Space::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
-    Space::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
@@ -463,8 +465,8 @@ where
 }
 
 leaves! {
-    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Hbm>;
-    In<Space> = Derive<Rows, Chips, Space>;
+    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Dram>;
+    In<X> = Derive<Rows, Chips, X>;
     {
         iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
         grid: HbmTensor<i32, Chips, Grid<Rows>>,

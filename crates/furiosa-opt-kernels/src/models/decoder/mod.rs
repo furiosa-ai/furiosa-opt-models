@@ -35,7 +35,7 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::Single,
-    memory::{Hbm, Layered, Memory, StackedMemory},
+    memory::{Depth, Dram, Memory},
     parallel::{Parallel, Parallelism},
     scalar::F32,
 };
@@ -105,8 +105,8 @@ pub trait Geometry {
     /// `num_hidden_layers` layers of `L`.
     type Layers<L>;
 
-    /// A norm of `W` features of memory `Space` with the size's `rms_norm_eps`.
-    type Norm<W: AxisName, Space: Memory>;
+    /// A norm of `W` features of memory `X` with the size's `rms_norm_eps`.
+    type Norm<W: AxisName, X: Memory>;
 
     /// The hub spelling of the size, as `"0.6B"`.
     const SIZE: &'static str;
@@ -490,108 +490,89 @@ pub trait Shape: 'static {
 
 /// A projection's parameter form: the leaf that projects `In`-wide rows to `Out` features of
 /// scalar `D` on chips `Chips`, its weight's stored values held as `V` and its other leaves in
-/// memory `Space`. A form without a scalar or chip choice ignores them.
+/// memory `X`. A form without a scalar or chip choice ignores them.
 pub trait Form: 'static {
     /// The scalar a weight stores its values in: BF16 values, or the codes its scales restore.
     type Stored: MaterializableScalar;
 
-    type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V>;
+    type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V>;
 }
 
 /// A [`Form`] that also binds the six projections of a head-major decoder layer, each over the
-/// axes it projects and the memory `Space` of its leaves.
+/// axes it projects and the memory `X` of its leaves.
 pub trait HeadMajorForm: Form {
     /// The projection of `Hidden` rows to `Heads` query heads of `Head` features.
-    type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory>;
+    type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
 
     /// The projection of `Hidden` rows to `Heads` key heads of `Head` features.
-    type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory>;
+    type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
 
     /// The projection of `Hidden` rows to `Heads` value heads of `Head` features.
-    type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory>;
+    type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
 
     /// The projection of the attended `Queries` features back to `Hidden` rows.
-    type Output<Queries: AxisName, Hidden: AxisName, Space: Memory>;
+    type Output<Queries: AxisName, Hidden: AxisName, X: Memory>;
 
     /// The packed gate and up projections of `Hidden` rows to `Intermediate` features each.
-    type GateUp<Hidden: AxisName, Intermediate: AxisName, Space: Memory>;
+    type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
 
     /// The projection of `Intermediate` features back to `Hidden` rows.
-    type Down<Hidden: AxisName, Intermediate: AxisName, Space: Memory>;
+    type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
 }
 
 /// The projection in form `F` whose weight a checkpoint stores as one `[Out, In]` tensor, every
-/// leaf in memory `Space`.
-pub type Projection<F, In, Out, D = bf16, Chips = Chip, Space = Hbm> = <F as Form>::Of<
+/// leaf in memory `X`.
+pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Dram> = <F as Form>::Of<
     In,
     Out,
     D,
     Chips,
-    Space,
-    <Space as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
+    X,
+    <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
 >;
 
 pub(crate) trait SliceForm: HeadMajorForm {
-    fn query<
-        Hidden: AxisName,
-        Heads: AxisName,
-        Head: AxisName,
-        Space: StackedMemory,
-        const N: usize,
-    >(
-        from: &Self::Query<Hidden, Heads, Head, Layered<N, Space>>,
+    fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+        from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::Query<Hidden, Heads, Head, Hbm>;
+    ) -> Self::Query<Hidden, Heads, Head, Dram>;
 
-    fn key<
-        Hidden: AxisName,
-        Heads: AxisName,
-        Head: AxisName,
-        Space: StackedMemory,
-        const N: usize,
-    >(
-        from: &Self::Key<Hidden, Heads, Head, Layered<N, Space>>,
+    fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+        from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::Key<Hidden, Heads, Head, Hbm>;
+    ) -> Self::Key<Hidden, Heads, Head, Dram>;
 
-    fn value<
-        Hidden: AxisName,
-        Heads: AxisName,
-        Head: AxisName,
-        Space: StackedMemory,
-        const N: usize,
-    >(
-        from: &Self::Value<Hidden, Heads, Head, Layered<N, Space>>,
+    fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+        from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::Value<Hidden, Heads, Head, Hbm>;
+    ) -> Self::Value<Hidden, Heads, Head, Dram>;
 
-    fn output<Queries: AxisName, Hidden: AxisName, Space: StackedMemory, const N: usize>(
-        from: &Self::Output<Queries, Hidden, Layered<N, Space>>,
+    fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
+        from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::Output<Queries, Hidden, Hbm>;
+    ) -> Self::Output<Queries, Hidden, Dram>;
 
-    fn gate_up<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-        from: &Self::GateUp<Hidden, Intermediate, Layered<N, Space>>,
+    fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+        from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::GateUp<Hidden, Intermediate, Hbm>;
+    ) -> Self::GateUp<Hidden, Intermediate, Dram>;
 
-    fn down<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-        from: &Self::Down<Hidden, Intermediate, Layered<N, Space>>,
+    fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+        from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
         index: usize,
-    ) -> Self::Down<Hidden, Intermediate, Hbm>;
+    ) -> Self::Down<Hidden, Intermediate, Dram>;
 }
 
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
     use super::{
-        Form, HeadMajorForm, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory,
-        fp8, linear,
+        Depth, Form, HeadMajorForm, Memory, PhantomData, Projection, SliceForm, fp8, linear,
     };
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
     use crate::tensor::Weight;
-    use crate::tensor::memory::Hbm;
+    use crate::tensor::memory::Dram;
     use crate::tensor::parallel::Chip;
     use crate::tensor::quant::BlockScaled as BlockWeight;
     use crate::tensor::quant::fp8::{Block, Cancelled, Scales};
@@ -608,8 +589,8 @@ pub mod form {
     impl<WholeIn: AxisName, WholeOut: AxisName> Form for ShardedAffine<WholeIn, WholeOut> {
         type Stored = bf16;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
-            linear::Affine<linear::sharded::Sharded<In, Out, WholeIn, WholeOut, Chips, Space>, ()>;
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
+            linear::Affine<linear::sharded::Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
     }
 
     /// FP8 weights with one FP32 scale per output channel.
@@ -648,208 +629,162 @@ pub mod form {
     impl Form for Affine {
         type Stored = bf16;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<V, ()>;
     }
 
     impl HeadMajorForm for Affine {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            linear::Affine<Space::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            linear::Affine<Space::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Key<Hidden, Heads, Head, Space>;
-        type Output<Queries: AxisName, Hidden: AxisName, Space: Memory> =
-            linear::Affine<Space::Tensor<bf16, Chip, m![Hidden, Queries]>, ()>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, Space: Memory> = linear::Linear<
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Key<Hidden, Heads, Head, X>;
+        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
+            linear::Affine<X::Tensor<bf16, Chip, m![Hidden, Queries]>, ()>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
             Hidden,
             swiglu::GateUp<Intermediate>,
             Chip,
-            Space::Tensor<bf16, Chip, m![{ Symbol<swiglu::GateUp<Intermediate>> }, Hidden]>,
+            X::Tensor<bf16, Chip, m![{ Symbol<swiglu::GateUp<Intermediate>> }, Hidden]>,
         >;
-        type Down<Hidden: AxisName, Intermediate: AxisName, Space: Memory> = linear::Linear<
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
             Intermediate,
             Hidden,
             Chip,
-            Space::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
+            X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
         >;
     }
 
     impl SliceForm for Affine {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, Space>>,
+        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(Space::slice(&from.weight, index), ())
+        ) -> Self::Query<Hidden, Heads, Head, Dram> {
+            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
         }
 
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, Space>>,
+        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            linear::Affine::new(Space::slice(&from.weight, index), ())
+        ) -> Self::Key<Hidden, Heads, Head, Dram> {
+            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
         }
 
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, Space>>,
+        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::key::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Value<Hidden, Heads, Head, Dram> {
+            Self::key::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn output<Queries: AxisName, Hidden: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, Space>>,
+        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
+            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
-            linear::Affine::new(Space::slice(&from.weight, index), ())
+        ) -> Self::Output<Queries, Hidden, Dram> {
+            linear::Affine::new(Depth::<N>::layer(&from.weight, index), ())
         }
 
-        fn gate_up<
-            Hidden: AxisName,
-            Intermediate: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, Space>>,
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
-            linear::Linear::new(Weight::new(Space::slice(&from.affine.weight, index)))
+        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
+            linear::Linear::new(Weight::new(Depth::<N>::layer(&from.affine.weight, index)))
         }
 
-        fn down<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, Space>>,
+        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
-            linear::Linear::new(Weight::new(Space::slice(&from.affine.weight, index)))
+        ) -> Self::Down<Hidden, Intermediate, Dram> {
+            linear::Linear::new(Weight::new(Depth::<N>::layer(&from.affine.weight, index)))
         }
     }
 
     impl Form for ChannelScaled {
         type Stored = f8e4m3;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
-            fp8::ChannelScaled<In, Out, Space>;
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
+            fp8::ChannelScaled<In, Out, X>;
     }
 
     impl HeadMajorForm for ChannelScaled {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            query::matrix::ChannelScaled<Hidden, Heads, Head, Space>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Query<Hidden, Heads, Head, Space>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Key<Hidden, Heads, Head, Space>;
-        type Output<Queries: AxisName, Hidden: AxisName, Space: Memory> =
-            output::matrix::ChannelScaled<Queries, Hidden, Space>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, Space: Memory> = linear::Linear<
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Query<Hidden, Heads, Head, X>;
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Key<Hidden, Heads, Head, X>;
+        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
+            output::matrix::ChannelScaled<Queries, Hidden, X>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
             Hidden,
             swiglu::GateUp<Intermediate>,
             Chip,
-            Projection<Self, Hidden, swiglu::GateUp<Intermediate>, bf16, Chip, Space>,
+            Projection<Self, Hidden, swiglu::GateUp<Intermediate>, bf16, Chip, X>,
         >;
-        type Down<Hidden: AxisName, Intermediate: AxisName, Space: Memory> = linear::Linear<
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
             Intermediate,
             Hidden,
             Chip,
-            Projection<Self, Intermediate, Hidden, bf16, Chip, Space>,
+            Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
         >;
     }
 
     impl SliceForm for ChannelScaled {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, Space>>,
+        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+        ) -> Self::Query<Hidden, Heads, Head, Dram> {
             Weight::new(BlockWeight::new(
-                Space::slice(&from.tensor.weight, index),
-                Space::slice(&from.tensor.weight_scale, index),
+                Depth::<N>::layer(&from.tensor.weight, index),
+                Depth::<N>::layer(&from.tensor.weight_scale, index),
                 (),
             ))
         }
 
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, Space>>,
+        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Key<Hidden, Heads, Head, Dram> {
+            Self::query::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, Space>>,
+        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::key::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Value<Hidden, Heads, Head, Dram> {
+            Self::key::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn output<Queries: AxisName, Hidden: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, Space>>,
+        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
+            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
+        ) -> Self::Output<Queries, Hidden, Dram> {
             Weight::new(BlockWeight::new(
-                Space::slice(&from.tensor.weight, index),
-                Space::slice(&from.tensor.weight_scale, index),
+                Depth::<N>::layer(&from.tensor.weight, index),
+                Depth::<N>::layer(&from.tensor.weight_scale, index),
                 (),
             ))
         }
 
-        fn gate_up<
-            Hidden: AxisName,
-            Intermediate: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, Space>>,
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
             linear::Linear::new(Weight::new(BlockWeight::new(
-                Space::slice(&from.affine.weight.weight, index),
-                Space::slice(&from.affine.weight.weight_scale, index),
+                Depth::<N>::layer(&from.affine.weight.weight, index),
+                Depth::<N>::layer(&from.affine.weight.weight_scale, index),
                 (),
             )))
         }
 
-        fn down<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, Space>>,
+        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+        ) -> Self::Down<Hidden, Intermediate, Dram> {
             linear::Linear::new(Weight::new(BlockWeight::new(
-                Space::slice(&from.affine.weight.weight, index),
-                Space::slice(&from.affine.weight.weight_scale, index),
+                Depth::<N>::layer(&from.affine.weight.weight, index),
+                Depth::<N>::layer(&from.affine.weight.weight_scale, index),
                 (),
             )))
         }
@@ -857,13 +792,13 @@ pub mod form {
 
     impl Form for TokenScaled {
         type Stored = f8e4m3;
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
                 tensor::quant::fp8::ChannelScaled<
                     m![In],
                     m![Out],
                     V,
-                    Space::Tensor<f32, Chips, m![Out]>,
+                    X::Tensor<f32, Chips, m![Out]>,
                     tensor::quant::fp8::Channel,
                 >,
                 (),
@@ -871,104 +806,81 @@ pub mod form {
     }
 
     impl HeadMajorForm for TokenScaled {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, Space>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Query<Hidden, Heads, Head, Space>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Query<Hidden, Heads, Head, Space>;
-        type Output<Queries: AxisName, Hidden: AxisName, Space: Memory> =
-            output::fp8::channel::StoredIn<Hidden, Queries, Space>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, Space: Memory> =
-            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, Space>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, Space: Memory> =
-            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, Space>;
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, X>, ()>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Query<Hidden, Heads, Head, X>;
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Query<Hidden, Heads, Head, X>;
+        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
+            output::fp8::channel::StoredIn<Hidden, Queries, X>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
+            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
+            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
     }
 
     impl SliceForm for TokenScaled {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, Space>>,
+        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+        ) -> Self::Query<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
                 tensor::quant::fp8::ChannelScaled::new(
-                    Space::slice(&from.weight.0, index),
-                    Space::slice(&from.weight.1, index),
+                    Depth::<N>::layer(&from.weight.0, index),
+                    Depth::<N>::layer(&from.weight.1, index),
                 ),
                 (),
             )
         }
 
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, Space>>,
+        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Key<Hidden, Heads, Head, Dram> {
+            Self::query::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, Space>>,
+        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Value<Hidden, Heads, Head, Dram> {
+            Self::query::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn output<Queries: AxisName, Hidden: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, Space>>,
+        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
+            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
+        ) -> Self::Output<Queries, Hidden, Dram> {
             linear::Affine::new(
                 tensor::quant::fp8::ChannelScaled::new(
-                    Space::slice(&from.weight.0, index),
-                    Space::slice(&from.weight.1, index),
+                    Depth::<N>::layer(&from.weight.0, index),
+                    Depth::<N>::layer(&from.weight.1, index),
                 ),
                 (),
             )
         }
 
-        fn gate_up<
-            Hidden: AxisName,
-            Intermediate: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, Space>>,
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
             tensor::quant::fp8::ChannelScaled::new(
-                Space::slice(&from.0, index),
-                Space::slice(&from.1, index),
+                Depth::<N>::layer(&from.0, index),
+                Depth::<N>::layer(&from.1, index),
             )
         }
 
-        fn down<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, Space>>,
+        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+        ) -> Self::Down<Hidden, Intermediate, Dram> {
             tensor::quant::fp8::ChannelScaled::new(
                 (
-                    Space::slice(&from.0.0, index),
-                    Space::slice(&from.0.1, index),
+                    Depth::<N>::layer(&from.0.0, index),
+                    Depth::<N>::layer(&from.0.1, index),
                 ),
-                Space::slice(&from.1, index),
+                Depth::<N>::layer(&from.1, index),
             )
         }
     }
@@ -976,130 +888,106 @@ pub mod form {
     impl Form for TensorScaled {
         type Stored = f8e4m3;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
-            fp8::TensorScaled<In, Out, D, Chips, V, Space::Tensor<f32, Chips, m![1 # 8]>>;
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
+            fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
     }
 
     impl Form for BlockScaled {
         type Stored = f8e4m3;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
-            tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, Space>;
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
+            tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, X>;
     }
 
     impl HeadMajorForm for BlockScaled {
         /// Each run of heads spread over the slices, the values' with their heads' scales (the head
-        /// norms cancel the queries' and keys'), in memory `Space`.
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, Space>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            Self::Query<Hidden, Heads, Head, Space>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, Space: Memory> =
-            linear::Affine<
-                query::fp8::WeightsIn<
-                    Hidden,
-                    Heads,
-                    Head,
-                    query::fp8::HeadScalesIn<Heads, Head, f32, Space>,
-                    Space,
-                >,
-                (),
-            >;
-        type Output<Queries: AxisName, Hidden: AxisName, Space: Memory> =
-            output::fp8::StoredIn<Hidden, Queries, Block, f32, Space>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, Space: Memory> =
-            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, Space>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, Space: Memory> =
-            swiglu::spans::fp8::DownWeights<Hidden, Intermediate, Space>;
+        /// norms cancel the queries' and keys'), in memory `X`.
+        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()>;
+        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Query<Hidden, Heads, Head, X>;
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
+            query::fp8::WeightsIn<
+                Hidden,
+                Heads,
+                Head,
+                query::fp8::HeadScalesIn<Heads, Head, f32, X>,
+                X,
+            >,
+            (),
+        >;
+        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
+            output::fp8::StoredIn<Hidden, Queries, Block, f32, X>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
+            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
+            swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
     }
 
     impl SliceForm for BlockScaled {
-        fn query<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Query<Hidden, Heads, Head, Layered<N, Space>>,
+        fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Query<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+        ) -> Self::Query<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
                 tensor::quant::fp8::ChannelScaled::new(
-                    Space::slice(&from.weight.0, index),
+                    Depth::<N>::layer(&from.weight.0, index),
                     Cancelled,
                 ),
                 (),
             )
         }
 
-        fn key<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Key<Hidden, Heads, Head, Layered<N, Space>>,
+        fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Key<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query::<Hidden, Heads, Head, Space, N>(from, index)
+        ) -> Self::Key<Hidden, Heads, Head, Dram> {
+            Self::query::<Hidden, Heads, Head, N>(from, index)
         }
 
-        fn value<
-            Hidden: AxisName,
-            Heads: AxisName,
-            Head: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::Value<Hidden, Heads, Head, Layered<N, Space>>,
+        fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, const N: usize>(
+            from: &Self::Value<Hidden, Heads, Head, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
+        ) -> Self::Value<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
                 tensor::quant::fp8::ChannelScaled::new(
-                    Space::slice(&from.weight.0, index),
-                    Space::slice(&from.weight.1, index),
+                    Depth::<N>::layer(&from.weight.0, index),
+                    Depth::<N>::layer(&from.weight.1, index),
                 ),
                 (),
             )
         }
 
-        fn output<Queries: AxisName, Hidden: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Output<Queries, Hidden, Layered<N, Space>>,
+        fn output<Queries: AxisName, Hidden: AxisName, const N: usize>(
+            from: &Self::Output<Queries, Hidden, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Output<Queries, Hidden, Hbm> {
+        ) -> Self::Output<Queries, Hidden, Dram> {
             linear::Affine::new(
                 tensor::quant::fp8::ChannelScaled::new(
-                    Space::slice(&from.weight.0, index),
-                    Space::slice(&from.weight.1, index),
+                    Depth::<N>::layer(&from.weight.0, index),
+                    Depth::<N>::layer(&from.weight.1, index),
                 ),
                 (),
             )
         }
 
-        fn gate_up<
-            Hidden: AxisName,
-            Intermediate: AxisName,
-            Space: StackedMemory,
-            const N: usize,
-        >(
-            from: &Self::GateUp<Hidden, Intermediate, Layered<N, Space>>,
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+        ) -> Self::GateUp<Hidden, Intermediate, Dram> {
             swiglu::spans::fp8::GateUpWeights(
-                Space::slice(&from.0, index),
-                Space::slice(&from.1, index),
+                Depth::<N>::layer(&from.0, index),
+                Depth::<N>::layer(&from.1, index),
             )
         }
 
-        fn down<Hidden: AxisName, Intermediate: AxisName, Space: StackedMemory, const N: usize>(
-            from: &Self::Down<Hidden, Intermediate, Layered<N, Space>>,
+        fn down<Hidden: AxisName, Intermediate: AxisName, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
-        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+        ) -> Self::Down<Hidden, Intermediate, Dram> {
             swiglu::spans::fp8::DownWeights(
-                Space::slice(&from.0, index),
-                Space::slice(&from.1, index),
+                Depth::<N>::layer(&from.0, index),
+                Depth::<N>::layer(&from.1, index),
             )
         }
     }
@@ -1107,7 +995,7 @@ pub mod form {
     impl Form for Nvfp4 {
         type Stored = f4e2m1;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
                 tensor::quant::BlockScaled<
                     In,
@@ -1115,9 +1003,9 @@ pub mod form {
                     f4e2m1,
                     f8e4m3,
                     nvfp4::Scales<In, Out>,
-                    Early<W4A16, Space>,
+                    Early<W4A16, X>,
                     Chip,
-                    Space,
+                    X,
                 >,
                 (),
             >;
@@ -1126,48 +1014,48 @@ pub mod form {
     impl Form for Nvfp4Summed {
         type Stored = f4e2m1;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
                 f8e4m3,
                 nvfp4::Scales<In, Out>,
-                Summed<W4A16, Space>,
+                Summed<W4A16, X>,
                 Chip,
-                Space,
+                X,
             >;
     }
 
     impl Form for Nvfp4BlockScaled {
         type Stored = f4e2m1;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
                 f8e4m3,
                 nvfp4::Scales<In, Out>,
-                Late<W4A4<Space>, Space>,
+                Late<W4A4<X>, X>,
                 Chip,
-                Space,
+                X,
             >;
     }
 
     impl Form for Nvfp4BlockScaled<W4A16> {
         type Stored = f4e2m1;
 
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, Space: Memory, V> =
+        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             tensor::quant::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
                 f8e4m3,
                 nvfp4::Scales<In, Out>,
-                Late<W4A16, Space>,
+                Late<W4A16, X>,
                 Chip,
-                Space,
+                X,
             >;
     }
 }
@@ -1224,8 +1112,8 @@ where
 
 /// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
 /// `P` holding its part of them, read as `View`.
-pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, Space = Hbm> = ProjectedHeads<
-    Projection<F, Hidden, <P as Parallelism>::Local<Width>, D, <P as Parallelism>::Chip, Space>,
+pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Dram> = ProjectedHeads<
+    Projection<F, Hidden, <P as Parallelism>::Local<Width>, D, <P as Parallelism>::Chip, X>,
     View,
 >;
 
@@ -1274,21 +1162,21 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
 
 /// Group `A`'s attended heads projected back to `Hidden` rows in form `F`, the chips of placement
 /// `P` summing their parts.
-pub type Output<F, Hidden, A, P = Parallel<1>, Space = Hbm> = RowParallel<
+pub type Output<F, Hidden, A, P = Parallel<1>, X = Dram> = RowParallel<
     Projection<
         F,
         <P as Parallelism>::Local<<A as Attention>::QueryWidth>,
         Hidden,
         bf16,
         <P as Parallelism>::Chip,
-        Space,
+        X,
     >,
     P,
 >;
 
 /// The `Activation` of the gate projection times the up projection, both in form `GateUp`,
 /// projected back to `Hidden` in form `Down`; each chip of `P` holds its part of the features.
-pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Parallel<1>, Space = Hbm> =
+pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Parallel<1>, X = Dram> =
     Glu<
         Projection<
             GateUp,
@@ -1296,7 +1184,7 @@ pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Paralle
             <P as Parallelism>::Local<Intermediate>,
             bf16,
             <P as Parallelism>::Chip,
-            Space,
+            X,
         >,
         Activation,
         Projection<
@@ -1305,7 +1193,7 @@ pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Paralle
             <P as Parallelism>::Local<Intermediate>,
             bf16,
             <P as Parallelism>::Chip,
-            Space,
+            X,
         >,
         Multiply,
         RowParallel<
@@ -1315,7 +1203,7 @@ pub type FeedForward<GateUp, Down, Hidden, Intermediate, Activation, P = Paralle
                 Hidden,
                 bf16,
                 <P as Parallelism>::Chip,
-                Space,
+                X,
             >,
             P,
         >,

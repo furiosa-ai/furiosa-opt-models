@@ -12,7 +12,7 @@ use crate::ops::linear::{Affine, Matrix, fp8};
 use crate::schedule::Begin;
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
-use crate::tensor::memory::Hbm;
+use crate::tensor::memory::Dram;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -35,7 +35,7 @@ type Coded<Hidden, Heads, Head> = fp8::ChannelScaled<Hidden, Width<Heads, Head>>
 
 /// A projection's channel-scaled weight: `Heads` heads of `Head` rows over `Hidden` inputs, the
 /// E4M3 codes and the FP32 scale of each row in memory `Space`.
-pub type ChannelScaled<Hidden, Heads, Head, Space = Hbm> =
+pub type ChannelScaled<Hidden, Heads, Head, Space = Dram> =
     Weight<m![Heads, Head, Hidden], Chip, fp8::ChannelScaled<Hidden, Width<Heads, Head>, Space>>;
 
 /// A period's live rows where the launch stored them, as the dense contraction reads them.

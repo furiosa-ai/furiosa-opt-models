@@ -21,7 +21,7 @@ use crate::ops::{
 use crate::tensor::{
     Weight,
     mapping::Reshape,
-    memory::{Hbm, Memory},
+    memory::{Dram, Memory},
     parallel::{Parallel, Parallelism},
 };
 use furiosa_opt_std::prelude::*;
@@ -34,63 +34,63 @@ pub mod request;
 /// The upstream encoder contract reads the first 50 language layers, before final normalization.
 /// The encoder's language body, without final normalization or a vocabulary readout.
 /// Arrays retain independently loadable layers; `N` also permits a one-layer launch.
-pub type Body<P = Parallel<4>, Space = Hbm, const N: usize = LAYERS> =
-    Backbone<Embedding<P, Space>, [Layer<P, Space>; N]>;
+pub type Body<P = Parallel<4>, X = Dram, const N: usize = LAYERS> =
+    Backbone<Embedding<P, X>, [Layer<P, X>; N]>;
 
 /// The complete token table, replicated on the four chips.
-pub type Embedding<P = Parallel<4>, Space = Hbm> = embedding::Embedding<
+pub type Embedding<P = Parallel<4>, X = Dram> = embedding::Embedding<
     Vocabulary,
     Hidden,
     Chips<P>,
     Weight<
         m![Vocabulary, Hidden],
         Chips<P>,
-        <Space as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
+        <X as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
     >,
 >;
 
 /// One pre-norm Qwen3 encoder layer over a full prompt.
-pub type Layer<P = Parallel<4>, Space = Hbm> =
-    transformer::PreNorm<Attention<P, Space>, Mlp<P, Space>, Norm<Hidden, P, Space>, Add>;
+pub type Layer<P = Parallel<4>, X = Dram> =
+    transformer::PreNorm<Attention<P, X>, Mlp<P, X>, Norm<Hidden, P, X>, Add>;
 
 /// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
-pub type Attention<P = Parallel<4>, Space = Hbm> = attention::Full<
+pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
     attention::Positioned<
         DeferredQkv<
             attention::NormalizedQkv<
                 attention::Projection<
-                    BlockedHeads<QueryWidth, Queries, P, Space>,
-                    Heads<KvWidth, KvHeads, P, Space>,
-                    Heads<KvWidth, KvHeads, P, Space>,
+                    BlockedHeads<QueryWidth, Queries, P, X>,
+                    Heads<KvWidth, KvHeads, P, X>,
+                    Heads<KvWidth, KvHeads, P, X>,
                 >,
-                PerRow<Norm<Head, P, Space>>,
-                PerRow<Norm<Head, P, Space>>,
+                PerRow<Norm<Head, P, X>>,
+                PerRow<Norm<Head, P, X>>,
             >,
         >,
         decoder::Position<Group, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, Space>,
+    decoder::Output<ShardedAffine<QueryWidth, Hidden>, Hidden, Group, P, X>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, Space = Hbm> = decoder::FeedForward<
+pub type Mlp<P = Parallel<4>, X = Dram> = decoder::FeedForward<
     ShardedAffine<Hidden, Intermediate>,
     ShardedAffine<Intermediate, Hidden>,
     Hidden,
     Intermediate,
     Silu,
     P,
-    Space,
+    X,
 >;
 
 type Chips<P> = <P as Parallelism>::Chip;
 type Local<P, W> = <P as Parallelism>::Local<W>;
-type Norm<W, P, Space> = RmsNorm<
+type Norm<W, P, X> = RmsNorm<
     W,
     EPSILON,
     Chips<P>,
-    Weight<m![W], Chips<P>, <Space as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
+    Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
 #[derive(Debug, DeviceSend)]
@@ -135,7 +135,7 @@ where
     }
 }
 
-type BlockedHeads<Width, Count, P, Space> = BlockedHeadProjection<
+type BlockedHeads<Width, Count, P, X> = BlockedHeadProjection<
     Blocked<
         decoder::Projection<
             ShardedAffine<Hidden, Width>,
@@ -143,20 +143,20 @@ type BlockedHeads<Width, Count, P, Space> = BlockedHeadProjection<
             Local<P, Width>,
             bf16,
             Chips<P>,
-            Space,
+            X,
         >,
         NormChunk<Head>,
     >,
     decoder::HeadView<Local<P, Count>, Head>,
 >;
-type Heads<Width, Count, P, Space> = decoder::Heads<
+type Heads<Width, Count, P, X> = decoder::Heads<
     ShardedAffine<Hidden, Width>,
     Hidden,
     Width,
     decoder::HeadView<Local<P, Count>, Head>,
     bf16,
     P,
-    Space,
+    X,
 >;
 
 /// Full-head rotation and grouped-query attention geometry.

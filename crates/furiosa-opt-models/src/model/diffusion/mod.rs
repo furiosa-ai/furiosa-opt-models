@@ -8,6 +8,7 @@
 
 use crate::Error;
 use crate::checkpoint::{Checkpoint, View};
+use crate::model::State;
 use crate::registry::{self, Implementation};
 use crate::{HostMemory, Tensor, device, host};
 use furiosa_opt_std::prelude::{Device, Placement};
@@ -102,38 +103,30 @@ pub enum Output {
 #[derive(Clone, Debug)]
 pub struct Context(Arc<minimax_h3::model::StepContext>);
 
-#[derive(Clone)]
-enum Backing {
-    Storage {
-        checkpoint: Arc<Checkpoint>,
-        inputs: Arc<minimax_h3::Inputs>,
-    },
-    Host(Arc<minimax_h3::Prepared>),
-    Device(Arc<minimax_h3::Model>),
+type Weights = State<Arc<minimax_h3::Prepared>, Arc<minimax_h3::Model>>;
+
+/// The pipeline in memory `X` that a root and its component views share.
+struct Shared<X> {
+    state: Weights,
+    _memory: PhantomData<X>,
 }
 
-/// The pipeline in memory `Space` that a root and its component views share.
-struct Shared<Space> {
-    backing: Backing,
-    _memory: PhantomData<Space>,
-}
-
-impl<Space> Shared<Space> {
-    fn new(backing: Backing) -> Self {
+impl<X> Shared<X> {
+    fn new(state: Weights) -> Self {
         Self {
-            backing,
+            state,
             _memory: PhantomData,
         }
     }
 }
 
-impl<Space> Clone for Shared<Space> {
+impl<X> Clone for Shared<X> {
     fn clone(&self) -> Self {
-        Self::new(self.backing.clone())
+        Self::new(self.state.clone())
     }
 }
 
-impl<Space> fmt::Debug for Shared<Space> {
+impl<X> fmt::Debug for Shared<X> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Shared")
@@ -144,20 +137,20 @@ impl<Space> fmt::Debug for Shared<Space> {
 
 impl Shared<device::Dram> {
     fn model(&self) -> &minimax_h3::Model {
-        let Backing::Device(model) = &self.backing else {
+        let State::Dram(model) = &self.state else {
             unreachable!("device memory holds a placed model")
         };
         model
     }
 }
 
-/// Diffusion pipeline root in memory `Space`.
-pub struct Diffusion<Space = device::Dram> {
+/// Diffusion pipeline root in memory `X`.
+pub struct Diffusion<X = device::Dram> {
     spec: Spec,
-    shared: Shared<Space>,
+    shared: Shared<X>,
 }
 
-impl<Space> fmt::Debug for Diffusion<Space> {
+impl<X> fmt::Debug for Diffusion<X> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Diffusion")
@@ -167,25 +160,25 @@ impl<Space> fmt::Debug for Diffusion<Space> {
     }
 }
 
-impl<Space> Diffusion<Space> {
+impl<X> Diffusion<X> {
     /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
     pub fn spec(&self) -> &Spec {
         &self.spec
     }
 
     /// Text encoder view retaining this pipeline.
-    pub fn text(&self) -> Text<Space> {
+    pub fn text(&self) -> Text<X> {
         Text(self.shared.clone())
     }
 
     /// Named denoiser expert views retaining this pipeline.
-    pub fn experts(&self) -> BTreeMap<String, Denoiser<Space>> {
+    pub fn experts(&self) -> BTreeMap<String, Denoiser<X>> {
         let denoiser = Denoiser::new(self.shared.clone());
         BTreeMap::from([("default".to_owned(), denoiser)])
     }
 
     /// Video VAE decoder view retaining this pipeline.
-    pub fn video(&self) -> Vae<Space> {
+    pub fn video(&self) -> Vae<X> {
         Vae {
             shared: self.shared.clone(),
             media: Media::Video,
@@ -193,7 +186,7 @@ impl<Space> Diffusion<Space> {
     }
 
     /// Optional audio VAE decoder view retaining this pipeline.
-    pub fn audio(&self) -> Option<Vae<Space>> {
+    pub fn audio(&self) -> Option<Vae<X>> {
         Some(Vae {
             shared: self.shared.clone(),
             media: Media::Audio,
@@ -211,13 +204,13 @@ impl<Space> Diffusion<Space> {
         prepared: minimax_h3::Prepared,
         device: &mut Device,
     ) -> Result<Diffusion<device::Dram>, Error> {
-        Ok(self.with_backing(Backing::Device(prepared.place(device)?)))
+        Ok(self.with(State::Dram(prepared.place(device)?)))
     }
 
-    fn with_backing<N>(&self, backing: Backing) -> Diffusion<N> {
+    fn with<N>(&self, state: Weights) -> Diffusion<N> {
         Diffusion {
             spec: self.spec,
-            shared: Shared::new(backing),
+            shared: Shared::new(state),
         }
     }
 }
@@ -244,7 +237,7 @@ impl Diffusion<host::Storage> {
             });
         }
         implementation.check(source)?;
-        let inputs = minimax_h3::Inputs::read(source)?;
+        minimax_h3::Inputs::read(source)?;
         Ok(Self {
             spec: Spec {
                 architecture,
@@ -253,16 +246,13 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            shared: Shared::new(Backing::Storage {
-                checkpoint: Arc::new(checkpoint.clone()),
-                inputs: Arc::new(inputs),
-            }),
+            shared: Shared::new(State::Storage(Arc::new(checkpoint.clone()))),
         })
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
     pub fn to_host(&self) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(self.with_backing(Backing::Host(Arc::new(self.prepare()?))))
+        Ok(self.with(State::Host(Arc::new(self.prepare()?))))
     }
 
     /// Validate placement, load weights into host memory, and place the pipeline on `device`.
@@ -272,10 +262,11 @@ impl Diffusion<host::Storage> {
     }
 
     fn prepare(&self) -> Result<minimax_h3::Prepared, Error> {
-        let Backing::Storage { checkpoint, inputs } = &self.shared.backing else {
-            unreachable!("Storage holds a checkpoint and checked documents")
+        let State::Storage(checkpoint) = &self.shared.state else {
+            unreachable!("Storage holds a checkpoint")
         };
-        minimax_h3::Prepared::from_inputs(checkpoint.view(), minimax_h3::Inputs::clone(inputs))
+        let source = checkpoint.view();
+        minimax_h3::Prepared::from_inputs(source, minimax_h3::Inputs::read(source)?)
     }
 }
 
@@ -283,7 +274,7 @@ impl Diffusion<host::Dram> {
     /// Validate placement and upload this pipeline's host-staged weights onto `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
         self.check_placement(device.placement())?;
-        let Backing::Host(prepared) = &self.shared.backing else {
+        let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
         self.place(minimax_h3::Prepared::clone(prepared), device)
@@ -291,27 +282,27 @@ impl Diffusion<host::Dram> {
 
     /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
     /// every other leaf zero-copy.
-    pub fn replace<Space: HostMemory>(
+    pub fn replace<X: HostMemory>(
         &self,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<Self, Error> {
-        let Backing::Host(prepared) = &self.shared.backing else {
+        let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
         let next = prepared.replace(View::from_tensors(updates))?;
-        Ok(self.with_backing(Backing::Host(Arc::new(next))))
+        Ok(self.with(State::Host(Arc::new(next))))
     }
 
     /// Overwrite this host pipeline atomically with the tensors of `updates`.
-    pub fn overwrite<Space: HostMemory>(
+    pub fn overwrite<X: HostMemory>(
         &mut self,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<(), Error> {
-        let Backing::Host(prepared) = &self.shared.backing else {
+        let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
         let next = prepared.replace(View::from_tensors(updates))?;
-        self.shared = Shared::new(Backing::Host(Arc::new(next)));
+        self.shared = Shared::new(State::Host(Arc::new(next)));
         Ok(())
     }
 }
@@ -320,31 +311,31 @@ impl Diffusion<device::Dram> {
     /// Download this pipeline's weights from `device` into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<host::Dram>, Error> {
         let prepared = self.shared.model().to_host(device)?;
-        Ok(self.with_backing(Backing::Host(Arc::new(prepared))))
+        Ok(self.with(State::Host(Arc::new(prepared))))
     }
 
     /// Build a new device pipeline from the tensors of `updates`, by their checkpoint names,
     /// aliasing every other leaf zero-copy.
-    pub fn replace<Space: HostMemory>(
+    pub fn replace<X: HostMemory>(
         &self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<Self, Error> {
         let next = self
             .shared
             .model()
             .replace(device, View::from_tensors(updates))?;
-        Ok(self.with_backing(Backing::Device(next)))
+        Ok(self.with(State::Dram(next)))
     }
 
     /// Overwrite this device pipeline in place with the tensors of `updates`, refusing shared
     /// aliases and component views.
-    pub fn overwrite<Space: HostMemory>(
+    pub fn overwrite<X: HostMemory>(
         &mut self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<(), Error> {
-        let Backing::Device(model) = &mut self.shared.backing else {
+        let State::Dram(model) = &mut self.shared.state else {
             unreachable!("device memory holds a placed model")
         };
         let Some(model) = Arc::get_mut(model) else {
@@ -356,15 +347,15 @@ impl Diffusion<device::Dram> {
     }
 }
 
-/// Denoiser expert component view in memory `Space`, retaining its pipeline.
+/// Denoiser expert component view in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Denoiser<Space = device::Dram> {
-    shared: Shared<Space>,
-    blocks: Vec<Layer<Space>>,
+pub struct Denoiser<X = device::Dram> {
+    shared: Shared<X>,
+    blocks: Vec<Layer<X>>,
 }
 
-impl<Space> Denoiser<Space> {
-    fn new(shared: Shared<Space>) -> Self {
+impl<X> Denoiser<X> {
+    fn new(shared: Shared<X>) -> Self {
         let blocks = (0..minimax_h3::Model::DEPTH)
             .map(|index| Layer {
                 shared: shared.clone(),
@@ -375,17 +366,17 @@ impl<Space> Denoiser<Space> {
     }
 
     /// Embedding stage view retaining this pipeline.
-    pub fn embed(&self) -> Embedder<Space> {
+    pub fn embed(&self) -> Embedder<X> {
         Embedder(self.shared.clone())
     }
 
     /// Ordered transformer block views retaining this pipeline.
-    pub fn blocks(&self) -> &[Layer<Space>] {
+    pub fn blocks(&self) -> &[Layer<X>] {
         &self.blocks
     }
 
     /// Output head stage view retaining this pipeline.
-    pub fn head(&self) -> Head<Space> {
+    pub fn head(&self) -> Head<X> {
         Head(self.shared.clone())
     }
 }
@@ -397,9 +388,9 @@ impl Denoiser<device::Dram> {
     }
 }
 
-/// Embedding stage view of a [`Denoiser`] in memory `Space`, retaining its pipeline.
+/// Embedding stage view of a [`Denoiser`] in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Embedder<Space = device::Dram>(Shared<Space>);
+pub struct Embedder<X = device::Dram>(Shared<X>);
 
 impl Embedder<device::Dram> {
     /// Project media, timesteps, and condition into joint hidden rows and step context on `device`.
@@ -413,10 +404,10 @@ impl Embedder<device::Dram> {
     }
 }
 
-/// One transformer block view of a [`Denoiser`] in memory `Space`, retaining its pipeline.
+/// One transformer block view of a [`Denoiser`] in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Layer<Space = device::Dram> {
-    shared: Shared<Space>,
+pub struct Layer<X = device::Dram> {
+    shared: Shared<X>,
     index: usize,
 }
 
@@ -435,9 +426,9 @@ impl Layer<device::Dram> {
     }
 }
 
-/// Output head stage view of a [`Denoiser`] in memory `Space`, retaining its pipeline.
+/// Output head stage view of a [`Denoiser`] in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Head<Space = device::Dram>(Shared<Space>);
+pub struct Head<X = device::Dram>(Shared<X>);
 
 impl Head<device::Dram> {
     /// Project final `hidden` rows with `context` into velocity outputs on `device`.
@@ -451,9 +442,9 @@ impl Head<device::Dram> {
     }
 }
 
-/// Text encoder component view in memory `Space`, retaining its pipeline.
+/// Text encoder component view in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Text<Space = device::Dram>(Shared<Space>);
+pub struct Text<X = device::Dram>(Shared<X>);
 
 impl Text<device::Dram> {
     /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` on
@@ -469,10 +460,10 @@ enum Media {
     Audio,
 }
 
-/// VAE decoder component view in memory `Space`, retaining its pipeline.
+/// VAE decoder component view in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
-pub struct Vae<Space = device::Dram> {
-    shared: Shared<Space>,
+pub struct Vae<X = device::Dram> {
+    shared: Shared<X>,
     media: Media,
 }
 

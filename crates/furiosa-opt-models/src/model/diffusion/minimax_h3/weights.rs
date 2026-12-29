@@ -97,7 +97,8 @@ impl Prepared {
             text: self.text.replace(&delta.text)?,
         })
     }
-    /// Reuses checked documents from the open boundary; no second sidecar read.
+
+    /// Stages the weights of `source`, whose documents say `inputs`.
     pub(crate) fn from_inputs(source: View<'_>, inputs: Inputs) -> Result<Self, Error> {
         Loader::new(source).strict(|loader| {
             // Check text capacity first so invalid capacities fail before reading larger trees.

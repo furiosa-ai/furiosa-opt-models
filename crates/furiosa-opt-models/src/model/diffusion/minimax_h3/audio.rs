@@ -13,7 +13,7 @@ use furiosa_opt_kernels::ops::convolution::{
     frames::{Stereo, Window},
     input::Latent as Channels,
 };
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
 /// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
@@ -24,16 +24,16 @@ pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SA
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: audio::Decoder<Chips, Hbm>,
+    model: audio::Decoder<Chips, Dram>,
 }
 
 impl Decoder {
     /// Primes the four-chip audio decoder entry on `device` for already uploaded weights.
     pub(super) fn new(
-        model: audio::Decoder<Chips, Hbm>,
+        model: audio::Decoder<Chips, Dram>,
         device: &mut Device,
     ) -> Result<Self, Error> {
-        Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
+        Loadable::<(&mut Device, &&audio::Decoder<Chips, &Dram>, &audio::Input)>::load(
             kernel::decode,
             device,
         )

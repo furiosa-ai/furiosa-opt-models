@@ -3,7 +3,7 @@
 use super::{QueryHeads, Size};
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::{self, Geometry, Head};
-use crate::tensor::memory::Hbm;
+use crate::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
 const _: () =
@@ -11,6 +11,6 @@ const _: () =
 
 /// HF `Qwen3ForCausalLM` of a block-scaled E4M3 Qwen3-8B checkpoint: the model its launches run.
 #[derive(DeviceSend)]
-pub struct ForCausalLM<Model = decoder::Model<Size<"8B">, BlockScaled, Hbm>> {
+pub struct ForCausalLM<Model = decoder::Model<Size<"8B">, BlockScaled, Dram>> {
     pub model: Model,
 }

@@ -1,7 +1,7 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
 //! MiniMax H3 video decoder structs.
 
-use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
+use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -88,7 +88,7 @@ where
 
 leaves! {
     [T, B; C: M] Folded<C, T, B>;
-    In<Space> = Folded<C, T::In<Space>, B::In<Space>>;
+    In<X> = Folded<C, T::In<X>, B::In<X>>;
     { weight: T, bias: B; shape: PhantomData }
 }
 
@@ -172,26 +172,22 @@ fn split_bf16(value: f32) -> [bf16; 2] {
 
 // video::parameters::Dense
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> Segments
-    for Dense<In, Out, C, Space>
-{
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Segments for Dense<In, Out, C, X> {
     const OUTPUT: &'static str = "to_out";
     const MLP: [&'static str; 2] = ["w1", "w2"];
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> Load for Dense<In, Out, C, Space>
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Dense<In, Out, C, X>
 where
-    Space::Tensor<bf16, C, m![Out, In]>: Load,
-    Bf16Rounded<C, m![Out], Space>: Load,
+    X::Tensor<bf16, C, m![Out, In]>: Load,
+    Bf16Rounded<C, m![Out], X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                if !l.has_layer_slot() {
-                    check_shape(l, &[Out::SIZE, In::SIZE])?;
-                }
-                <Space::Tensor<bf16, C, m![Out, In]> as Load>::load(l)
+                check_shape(l, &[Out::SIZE, In::SIZE])?;
+                <X::Tensor<bf16, C, m![Out, In]> as Load>::load(l)
             }))?;
             let bias = children.ask(l.field("bias", "bias", Bf16Rounded::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -205,31 +201,20 @@ where
 }
 
 leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static] Dense<In, Out, C, Hbm>;
-    In<Space> = Dense<In, Out, C, Space>;
+    [; In: AxisName, Out: AxisName, C: M + 'static] Dense<In, Out, C, Dram>;
+    In<X> = Dense<In, Out, C, X>;
     {
         weight: HbmTensor<bf16, C, m![Out, In]>,
-        bias: Bf16Rounded<C, m![Out], Hbm>;
-        shape: PhantomData,
-    }
-}
-
-leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static, const N: usize]
-    Dense<In, Out, C, Layered<N, Hbm>>;
-    In<Space> = Dense<In, Out, C, Layered<N, Space>>;
-    {
-        weight: StackedTensor<bf16, C, m![Out, In], N>,
-        bias: Bf16Rounded<C, m![Out], Layered<N, Hbm>>;
+        bias: Bf16Rounded<C, m![Out], Dram>;
         shape: PhantomData,
     }
 }
 
 // video::parameters::Readout
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> Load for Readout<In, Out, C, Space>
+impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Readout<In, Out, C, X>
 where
-    Dense<In, Out, C, Space>: Load,
+    Dense<In, Out, C, X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Dense::load).map(Self))
@@ -237,23 +222,16 @@ where
 }
 
 leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static] Readout<In, Out, C, Hbm>;
-    In<Space> = Readout<In, Out, C, Space>;
-    { 0: Dense<In, Out, C, Hbm> }
-}
-
-leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static, const N: usize]
-    Readout<In, Out, C, Layered<N, Hbm>>;
-    In<Space> = Readout<In, Out, C, Layered<N, Space>>;
-    { 0: Dense<In, Out, C, Layered<N, Hbm>> }
+    [; In: AxisName, Out: AxisName, C: M + 'static] Readout<In, Out, C, Dram>;
+    In<X> = Readout<In, Out, C, X>;
+    { 0: Dense<In, Out, C, Dram> }
 }
 
 // video::parameters::Scale
 
-impl<C: M + 'static, Space: Memory> Load for Scale<C, Space>
+impl<C: M + 'static, X: Memory> Load for Scale<C, X>
 where
-    Bf16Rounded<C, m![Hidden], Space, Gate>: Load,
+    Bf16Rounded<C, m![Hidden], X, Gate>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -264,15 +242,9 @@ where
 }
 
 leaves! {
-    [; C: M + 'static] Scale<C, Hbm>;
-    In<Space> = Scale<C, Space>;
-    { weight: Bf16Rounded<C, m![Hidden], Hbm, Gate> }
-}
-
-leaves! {
-    [; C: M + 'static, const N: usize] Scale<C, Layered<N, Hbm>>;
-    In<Space> = Scale<C, Layered<N, Space>>;
-    { weight: Bf16Rounded<C, m![Hidden], Layered<N, Hbm>, Gate> }
+    [; C: M + 'static] Scale<C, Dram>;
+    In<X> = Scale<C, X>;
+    { weight: Bf16Rounded<C, m![Hidden], Dram, Gate> }
 }
 
 // video::parameters::FinalNorm
@@ -284,9 +256,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("norm", "", |l| {
-                if !l.has_layer_slot() {
-                    check_norm_shapes(l)?;
-                }
+                check_norm_shapes(l)?;
                 Ok(Self {
                     norm: LayerNorm::load(l)?,
                     shape: PhantomData,
@@ -298,7 +268,7 @@ where
 
 leaves! {
     [T, E; C: M] FinalNorm<C, T, E>;
-    In<Space> = FinalNorm<C, T::In<Space>, E::In<Space>>;
+    In<X> = FinalNorm<C, T::In<X>, E::In<X>>;
     { norm: LayerNorm<T, E, EPSILON>; shape: PhantomData }
 }
 
@@ -340,7 +310,7 @@ type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
 
 leaves! {
     [T, B; C: M] Fused<C, T, B>;
-    In<Space> = Fused<C, T::In<Space>, B::In<Space>>;
+    In<X> = Fused<C, T::In<X>, B::In<X>>;
     { projection: attention::Projection<Part<C, T, B>> }
 }
 

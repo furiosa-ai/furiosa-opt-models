@@ -20,7 +20,7 @@ use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 
 axes![
@@ -51,33 +51,31 @@ pub type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
 /// `2 position + coordinate`.
 pub type Table = m![{ m![Positions, Coordinates] }, Embed];
 
-/// The media encoder of the published size over the memory `Space`.
-pub type Encoder<Space> = Embedders<
+/// The media encoder of the published size over the memory `X`.
+pub type Encoder<X> = Embedders<
     VisionEmbedder<
-        Norm<Patch, Space>,
-        Norm<Embed, Space>,
+        Norm<Patch, X>,
+        Norm<Embed, X>,
         Affine<
-            <Space as Memory>::Tensor<bf16, Chip, m![Embed, Patch]>,
-            <Space as Memory>::Tensor<f32, Chip, m![Embed]>,
+            <X as Memory>::Tensor<bf16, Chip, m![Embed, Patch]>,
+            <X as Memory>::Tensor<f32, Chip, m![Embed]>,
         >,
-        <Space as Memory>::Tensor<bf16, Chip, Table>,
+        <X as Memory>::Tensor<bf16, Chip, Table>,
     >,
-    MultimodalEmbedder<Unit<Embed, Space>, TextProjection<Embed, Space>>,
-    MultimodalEmbedder<Unit<Samples, Space>, TextProjection<Samples, Space>>,
+    MultimodalEmbedder<Unit<Embed, X>, TextProjection<Embed, X>>,
+    MultimodalEmbedder<Unit<Samples, X>, TextProjection<Samples, X>>,
 >;
 
 /// The embedders' `nn.LayerNorm`, epsilon 1e-5, over BF16 parameters.
-type Norm<W, Space> = LayerNorm<
-    <Space as Memory>::Tensor<bf16, Chip, m![W]>,
-    <Space as Memory>::Tensor<f32, Chip, m![1]>,
->;
+type Norm<W, X> =
+    LayerNorm<<X as Memory>::Tensor<bf16, Chip, m![W]>, <X as Memory>::Tensor<f32, Chip, m![1]>>;
 
 /// The embedders' unit-gain RMS norm, of epsilon `rms_norm_eps`.
-type Unit<W, Space> = UnitRmsNorm<W, EPSILON, Chip, <Space as Memory>::Tensor<bf16, Chip, m![W]>>;
+type Unit<W, X> = UnitRmsNorm<W, EPSILON, Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>;
 
 /// The bias-free projection of `In` rows into the text width.
-type TextProjection<In, Space> =
-    Linear<In, Text, Chip, <Space as Memory>::Tensor<bf16, Chip, m![Text, In]>>;
+type TextProjection<In, X> =
+    Linear<In, Text, Chip, <X as Memory>::Tensor<bf16, Chip, m![Text, In]>>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
@@ -253,11 +251,11 @@ where
 
 /// Launches of 512 or 2304 rows; a patch's operand is the byte offset of the [`Table`] row its
 /// coordinate reads.
-impl multimodal::Encoder for Encoder<Hbm> {
+impl multimodal::Encoder for Encoder<Dram> {
     type Text = Text;
 }
 
-impl multimodal::Vision for Encoder<Hbm> {
+impl multimodal::Vision for Encoder<Dram> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Patch = Patch;
@@ -270,7 +268,7 @@ impl multimodal::Vision for Encoder<Hbm> {
     }
 }
 
-impl multimodal::Audio for Encoder<Hbm> {
+impl multimodal::Audio for Encoder<Dram> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Samples = Samples;

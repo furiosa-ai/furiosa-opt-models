@@ -375,7 +375,7 @@ impl Device {
                 }
             }
             let slices = (slices.into_iter()).map(|slice| slice.expect("every pair has a slice"));
-            Ok::<_, Error>(models::download(device, .., sources.iter().zip(slices))?)
+            Ok::<_, Error>(models::to_host(device, sources.iter().zip(slices))?)
         })?;
         Submitted::on(py, copy, &hosts)
     }
@@ -419,7 +419,7 @@ impl Device {
                 .map(|(owner, range)| guards[*owner].slice(range.clone()))
                 .collect::<Result<Vec<_>, prelude::Error>>()?;
             let pairs = slices.into_iter().zip(&mut targets);
-            Ok::<_, Error>(models::upload(device, pairs))
+            Ok::<_, Error>(models::to_device(device, pairs))
         })?;
         Submitted::on(py, copy, &hosts)
     }

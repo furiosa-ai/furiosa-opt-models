@@ -299,12 +299,8 @@ impl Geometry for Size<"Lite"> {
     type Groups = QueryGroups<1>;
     type Head = Value;
     type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, Space: Memory> = RmsNorm<
-        W,
-        EPSILON,
-        m![1],
-        Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
-    >;
+    type Norm<W: AxisName, X: Memory> =
+        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
     const LAYERS: usize = LAYERS;
     const EPSILON: usize = EPSILON;

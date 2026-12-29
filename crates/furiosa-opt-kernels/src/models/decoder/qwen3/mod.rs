@@ -35,11 +35,11 @@ use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
 use crate::tensor::axis::{self, Limit};
-use crate::tensor::memory::{Hbm, Layered, Memory, StackedMemory};
+use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use depth::Depth;
 use furiosa_opt_std::prelude::*;
+use stack::Stack;
 
 pub mod fp8;
 
@@ -48,24 +48,20 @@ pub struct Size<const N: &'static str>;
 
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
-pub type LmHead<S, Space> = Greedy<
+pub type LmHead<S, X> = Greedy<
     Hidden<S>,
     Vocabulary<S>,
     Affine<
-        <Space as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
-        <Space as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
+        <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+        <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
     >,
-    Argmax<
-        Vocabulary<S>,
-        Chip,
-        <Space as Memory>::Tensor<i32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
-    >,
+    Argmax<Vocabulary<S>, Chip, <X as Memory>::Tensor<i32, Chip, m![{ Symbol<Vocabulary<S>> }]>>,
 >;
 
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;
 type Groups<S> = <S as Geometry>::Groups;
-type Norm<S, W, Space> = <S as Geometry>::Norm<W, Space>;
+type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 
 /// Whether a family normalizes each query and key head of a row: Qwen3 does by `Norm`, Llama
 /// takes the heads as projected.
@@ -93,12 +89,8 @@ type Intermediate<S> = <S as Geometry>::Intermediate;
 const SCALE: usize = scale(Head::SIZE);
 
 /// The norm of every Qwen3 size: `rms_norm_eps` 1e-6.
-type QwenNorm<W, Space> = RmsNorm<
-    W,
-    { EPSILON },
-    m![1],
-    Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
->;
+type QwenNorm<W, X> =
+    RmsNorm<W, { EPSILON }, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
@@ -113,7 +105,7 @@ impl Geometry for Size<"0.6B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = QwenNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
     const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
@@ -131,7 +123,7 @@ impl Geometry for Size<"1.7B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = QwenNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
     const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
@@ -149,7 +141,7 @@ impl Geometry for Size<"4B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = QwenNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
     const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
@@ -167,7 +159,7 @@ impl Geometry for Size<"8B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = QwenNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
     const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
@@ -236,10 +228,10 @@ impl Tiled for geometry::Hidden<4096> {
 }
 
 /// What the one binding is generic over, private to Qwen3.
-mod depth {
+mod stack {
     /// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
-    /// over `Mem`, at the layer count the size's layer array holds.
-    pub trait Depth<ModelSize, Projection, Element, Mem> {
+    /// over `X`, at the layer count the size's layer array holds.
+    pub trait Stack<ModelSize, Projection, Element, X> {
         type Body;
     }
 }
@@ -268,38 +260,38 @@ type HeadOf<S> = <S as Geometry>::Head;
 type KvHeadsOf<S> = <S as Geometry>::KvHeads;
 
 /// The norm of each query and key head, its gain replicated over the slices.
-type HeadNorm<S, Space> = full::HeadNorm<
+type HeadNorm<S, X> = full::HeadNorm<
     <S as Geometry>::Head,
     Chip,
     Weight<
         Replicated<<S as Geometry>::Head>,
         Chip,
-        <Space as Memory>::Tensor<bf16, Chip, Replicated<<S as Geometry>::Head>>,
+        <X as Memory>::Tensor<bf16, Chip, Replicated<<S as Geometry>::Head>>,
     >,
     F32<EPSILON>,
 >;
 
-type Embed<S, Space> = Embedding<
+type Embed<S, X> = Embedding<
     Vocabulary<S>,
     Hidden<S>,
     Chip,
     Weight<
         m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }],
         Chip,
-        <Space as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+        <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
     >,
 >;
 
 /// The norm of a layer's query or key heads, as the size's front takes it.
-type FrontNorm<S, Space> = <S as Front>::HeadNorm<HeadNorm<S, Space>>;
+type FrontNorm<S, X> = <S as Front>::HeadNorm<HeadNorm<S, X>>;
 
 /// A layer's query, key and value projections in form `P` and its head norms.
-type Heads<S, P, Space> = NormalizedQkv<Qkv<S, P, Space>, FrontNorm<S, Space>, FrontNorm<S, Space>>;
+type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, FrontNorm<S, X>, FrontNorm<S, X>>;
 
-type Qkv<S, P, Space> = attention::Projection<
-    <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, Space>,
-    <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, Space>,
-    <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, Space>,
+type Qkv<S, P, X> = attention::Projection<
+    <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>,
+    <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
+    <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
 >;
 
 type Attend<S> = full::Attention<
@@ -307,95 +299,88 @@ type Attend<S> = full::Attention<
     F32<SCALE>,
 >;
 
-type Ffn<S, P, Space> = swiglu::Mlp<
+type Ffn<S, P, X> = swiglu::Mlp<
     Hidden<S>,
     Intermediate<S>,
-    <P as HeadMajorForm>::GateUp<Hidden<S>, Intermediate<S>, Space>,
-    <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, Space>,
+    <P as HeadMajorForm>::GateUp<Hidden<S>, Intermediate<S>, X>,
+    <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, X>,
 >;
 
 /// One layer of the binding, `model.layers.N`: a subtree that loads alone.
-pub type Layer<S, P, C, Space> = decoder::Qwen2Layer<
-    Heads<S, P, Space>,
+pub type Layer<S, P, C, X> = decoder::Qwen2Layer<
+    Heads<S, P, X>,
     Rotary<HeadOf<S>, HeadOf<S>, C>,
     Scatter,
     Gather,
     Attend<S>,
-    <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, Space>,
-    Ffn<S, P, Space>,
-    Norm<S, Hidden<S>, Space>,
+    <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
+    Ffn<S, P, X>,
+    Norm<S, Hidden<S>, X>,
     Add,
 >;
 
 /// The family's causal model of `N` layers over `ModelSize`'s axes and `Projection`'s weights:
 /// `Qwen3ForCausalLM`, or `LlamaForCausalLM` as Qwen2's.
-type Bound<ModelSize, Projection, Element, Mem, const N: usize> = language::Decoder<
-    Embed<ModelSize, Mem>,
-    Layer<ModelSize, Projection, Element, Layered<N, Mem>>,
-    Norm<ModelSize, Hidden<ModelSize>, Mem>,
-    LmHead<ModelSize, Mem>,
+type Bound<ModelSize, Projection, Element, X, const N: usize> = language::Decoder<
+    Embed<ModelSize, X>,
+    Layer<ModelSize, Projection, Element, (Depth<N>, X)>,
+    Norm<ModelSize, Hidden<ModelSize>, X>,
+    LmHead<ModelSize, X>,
 >;
 
 impl<
     ModelSize: Geometry + Front + 'static,
     Projection: HeadMajorForm,
     Element: Scalar,
-    Space: Memory,
+    X: Memory,
     const N: usize,
-> Depth<ModelSize, Projection, Element, Space> for [(); N]
+> Stack<ModelSize, Projection, Element, X> for [(); N]
 where
     swiglu::Down<Intermediate<ModelSize>>: AxisName,
 {
-    type Body = Bound<ModelSize, Projection, Element, Space, N>::Body;
+    type Body = Bound<ModelSize, Projection, Element, X, N>::Body;
 }
 
 /// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values over
-/// memory `Mem`: the embedding, the layers and the final norm.
-pub type CatalogBody<ModelSize, Projection, Element, Mem> =
-    <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Body;
+/// memory `X`: the embedding, the layers and the final norm.
+pub type CatalogBody<ModelSize, Projection, Element, X> =
+    <<ModelSize as Geometry>::Layers<()> as Stack<ModelSize, Projection, Element, X>>::Body;
 
-pub(crate) fn layer<S, P, C, Space, H, const E: usize, const N: usize>(
-    stack: &Layer<S, P, C, Layered<N, Space>>,
+pub(crate) fn layer<S, P, C, H, const E: usize, const N: usize>(
+    stack: &Layer<S, P, C, (Depth<N>, Dram)>,
     index: usize,
-) -> Layer<S, P, C, Hbm>
+) -> Layer<S, P, C, Dram>
 where
     S: Geometry<
             Hidden = H,
-            Norm<H, Layered<N, Space>> = RmsNorm<
+            Norm<H, (Depth<N>, Dram)> = RmsNorm<
                 H,
                 E,
                 Chip,
-                Weight<m![H], Chip, <Layered<N, Space> as Memory>::Tensor<bf16, Chip, m![H]>>,
+                Weight<m![H], Chip, <(Depth<N>, Dram) as Memory>::Tensor<bf16, Chip, m![H]>>,
             >,
-            Norm<H, Hbm> = RmsNorm<H, E, Chip>,
+            Norm<H, Dram> = RmsNorm<H, E, Chip>,
         > + Front
         + 'static,
     H: AxisName,
     P: SliceForm,
     C: Scalar,
-    Space: StackedMemory,
     swiglu::Down<Intermediate<S>>: AxisName,
 {
-    let slice_norm = |norm: &S::Norm<H, Layered<N, Space>>| {
-        RmsNorm::new(Weight::new(Space::slice(&norm.weight.tensor, index)))
+    let slice_norm = |norm: &S::Norm<H, (Depth<N>, Dram)>| {
+        RmsNorm::new(Weight::new(Depth::<N>::layer(&norm.weight.tensor, index)))
     };
-    let slice_head = |norm: &HeadNorm<S, Layered<N, Space>>| full::HeadNorm {
-        weight: Weight::new(Space::slice(&norm.weight.tensor, index)),
+    let slice_head = |norm: &HeadNorm<S, (Depth<N>, Dram)>| full::HeadNorm {
+        weight: Weight::new(Depth::<N>::layer(&norm.weight.tensor, index)),
         epsilon: norm.epsilon,
         head: PhantomData,
     };
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;
     let projection = attention::Projection {
-        query: P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, Space, N>(
-            &qkv.projection.query,
-            index,
-        ),
-        key: P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, Space, N>(&qkv.projection.key, index),
-        value: P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, Space, N>(
-            &qkv.projection.value,
-            index,
-        ),
+        query: P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, N>(&qkv.projection.query, index),
+        key: P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, N>(&qkv.projection.key, index),
+        value: P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, N>(&qkv.projection.value, index),
     };
     let qkv = NormalizedQkv {
         projection,
@@ -412,11 +397,11 @@ where
             read: Gather,
         },
         attend: full::Attention::default(),
-        output: P::output::<S::Queries, Hidden<S>, Space, N>(&attn.output, index),
+        output: P::output::<S::Queries, Hidden<S>, N>(&attn.output, index),
     };
     let mlp = swiglu::Mlp::new(
-        P::gate_up::<Hidden<S>, Intermediate<S>, Space, N>(&stack.mlp.gate_up, index),
-        P::down::<Hidden<S>, Intermediate<S>, Space, N>(&stack.mlp.down, index),
+        P::gate_up::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.gate_up, index),
+        P::down::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.down, index),
     );
     transformer::PreNorm {
         input_layernorm: slice_norm(&stack.input_layernorm),

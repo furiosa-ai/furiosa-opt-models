@@ -7,18 +7,20 @@
 //!   slices share; one on a device also names the [`Mapping`]s of its chips and elements.
 //! - [`Rows`] types the rows a device tensor stores.
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
-//! - A copy between a host and a device is [`Prepared`] work: `.await` runs it, `.submit()` only
-//!   starts it, and [`Prepared::output`] writes it into an existing tensor.
-//! - Every such copy moves the values of a [`Replicated`] tensor, which each chip holds.
+//! - A copy of one tensor between a host and a device is [`Prepared`] work: `.await` runs it,
+//!   `.submit()` only starts it, and [`Prepared::output`] writes it into an existing tensor. It moves
+//!   the tensor's values once, whichever chips hold them.
+//! - [`to_host`], [`to_device`] and [`copy`] move the bytes of many tensors on every chip in one
+//!   batch.
 
 mod rows;
 mod weights;
 
 pub(crate) use rows::Rows;
-pub(crate) use weights::{Delta, Lazy, Source, Staged, StagedTensor};
+pub(crate) use weights::{Delta, Image, Lazy, Source, Staged, StagedTensor, depth, layer};
 
 use std::any::TypeId;
-use std::borrow::{Borrow, BorrowMut, Cow};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future;
 use std::io;
@@ -28,12 +30,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use furiosa_opt_std::prelude::{
-    self, Chips, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut,
-    Ident, M, Mapping, Scalar, bf16, f8e4m3,
+    self, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut, Ident, M,
+    Mapping, Scalar, bf16, f8e4m3,
 };
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
 use crate::Error;
+use crate::checkpoint::Entries;
+use sealed::{Backing, HostBacking};
 
 /// A started copy, which borrows nothing.
 type Running<T> = Pin<Box<dyn Future<Output = Result<T, prelude::Error>> + Send>>;
@@ -126,7 +130,7 @@ impl fmt::Display for Dtype {
 }
 
 /// A stored tensor's values, borrowed with their dtype and shape.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TensorView<'a> {
     dtype: Dtype,
     shape: Vec<usize>,
@@ -173,7 +177,7 @@ pub mod device {
 
 /// The bytes of a stored tensor: a range of a mapped checkpoint file, or of host memory.
 #[derive(Clone)]
-pub(crate) struct StorageBuffer {
+pub struct StorageBuffer {
     bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
     range: Range<usize>,
 }
@@ -187,12 +191,27 @@ impl fmt::Debug for StorageBuffer {
     }
 }
 
-/// What holds a tensor's bytes in a memory; private, so no other crate adds a memory.
-pub(crate) trait Backing {
-    type Buffer: fmt::Debug + Send + Sync;
+/// What a memory implements, which no other crate names, so this one alone defines memories.
+mod sealed {
+    use super::{Entries, Tensor};
+    use std::collections::BTreeMap;
+    use std::fmt;
 
-    /// Another owner of the same bytes.
-    fn share(buffer: &Self::Buffer) -> Self::Buffer;
+    /// What holds a tensor's bytes in a memory.
+    pub trait Backing {
+        type Buffer: fmt::Debug + Send + Sync;
+
+        /// Another owner of the same bytes.
+        fn share(buffer: &Self::Buffer) -> Self::Buffer;
+    }
+
+    /// A memory whose bytes the host reads without a device.
+    pub trait HostBacking: super::Memory + Sized {
+        fn bytes(buffer: &Self::Buffer) -> &[u8];
+
+        /// The tensors a load reads by name.
+        fn entries(tensors: &BTreeMap<String, Tensor<Self>>) -> Entries<'_>;
+    }
 }
 
 impl Backing for host::Storage {
@@ -214,7 +233,7 @@ impl Backing for host::Dram {
 
 /// Device memory and where a tensor's elements lie in it.
 #[derive(Debug)]
-pub(crate) struct DeviceBuffer {
+pub struct DeviceBuffer {
     buffer: HbmBuffer,
     /// The mappings of the chips and of the elements each holds, shared so that enums of tensors
     /// stay small.
@@ -278,14 +297,13 @@ impl Backing for device::Dram {
     }
 }
 
-/// A buffer whose bytes the host reads without a device.
-pub(crate) trait HostBacking: Backing {
-    fn bytes(buffer: &Self::Buffer) -> &[u8];
-}
-
 impl HostBacking for host::Storage {
     fn bytes(buffer: &StorageBuffer) -> &[u8] {
         &(*buffer.bytes).as_ref()[buffer.range.clone()]
+    }
+
+    fn entries(tensors: &BTreeMap<String, Tensor<Self>>) -> Entries<'_> {
+        Entries::Storage(tensors)
     }
 }
 
@@ -293,10 +311,13 @@ impl HostBacking for host::Dram {
     fn bytes(buffer: &Arc<HostBuffer>) -> &[u8] {
         buffer
     }
+
+    fn entries(tensors: &BTreeMap<String, Tensor<Self>>) -> Entries<'_> {
+        Entries::Dram(tensors)
+    }
 }
 
 /// A memory a [`Tensor`] lies in: [`host::Storage`], [`host::Dram`] or [`device::Dram`].
-#[allow(private_bounds, reason = "the crate alone defines memories")]
 pub trait Memory: Backing + 'static {}
 
 impl Memory for host::Storage {}
@@ -304,36 +325,27 @@ impl Memory for host::Dram {}
 impl Memory for device::Dram {}
 
 /// A memory whose bytes the host reads without a device.
-#[allow(private_bounds, reason = "the crate alone defines memories")]
 pub trait HostMemory: Memory + HostBacking {}
 
 impl HostMemory for host::Storage {}
 impl HostMemory for host::Dram {}
 
-/// The element type and shape of a tensor, without its values.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct TensorMeta {
-    pub(crate) dtype: Dtype,
-    pub(crate) shape: Vec<usize>,
-}
-
-/// A runtime-typed tensor in memory `Space`: its values, its shape, and its dtype.
+/// A runtime-typed tensor in memory `X`: its values, its shape, and its dtype.
 #[derive(Debug)]
-pub struct Tensor<Space: Memory = device::Dram> {
-    buffer: Space::Buffer,
+pub struct Tensor<X: Memory = device::Dram> {
+    buffer: X::Buffer,
     shape: Vec<usize>,
     dtype: Dtype,
 }
 
 /// Another owner of the same bytes.
-impl<Space: Memory> Clone for Tensor<Space> {
+impl<X: Memory> Clone for Tensor<X> {
     fn clone(&self) -> Self {
-        self.with(Space::share(&self.buffer))
+        self.with(X::share(&self.buffer))
     }
 }
 
-impl<Space: Memory> Tensor<Space> {
+impl<X: Memory> Tensor<X> {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -345,7 +357,7 @@ impl<Space: Memory> Tensor<Space> {
     /// The tensor `buffer` of `size` bytes holds, refused unless they are exactly `shape` of
     /// `dtype`.
     fn checked(
-        buffer: Space::Buffer,
+        buffer: X::Buffer,
         size: usize,
         shape: Vec<usize>,
         dtype: Dtype,
@@ -359,7 +371,7 @@ impl<Space: Memory> Tensor<Space> {
     }
 
     /// `buffer`, which holds the same number of bytes, under this tensor's shape and dtype.
-    fn with(&self, buffer: Space::Buffer) -> Self {
+    fn with(&self, buffer: X::Buffer) -> Self {
         Self {
             buffer,
             shape: self.shape.clone(),
@@ -368,12 +380,12 @@ impl<Space: Memory> Tensor<Space> {
     }
 }
 
-impl<Space: HostMemory> Tensor<Space> {
+impl<X: HostMemory> Tensor<X> {
     pub(crate) fn view(&self) -> TensorView<'_> {
         TensorView {
             dtype: self.dtype,
             shape: self.shape.clone(),
-            data: Space::bytes(&self.buffer),
+            data: X::bytes(&self.buffer),
         }
     }
 }
@@ -407,7 +419,7 @@ impl Tensor<host::Storage> {
     /// Stages the bytes in page-locked memory and prepares their copy to every chip of `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
         Prepared::new(ToDevice {
-            source: Cow::Owned(HostBuffer::from(self.bytes())),
+            source: Bytes::Staged(HostBuffer::from(self.bytes())),
             shape: &self.shape,
             dtype: self.dtype,
             device,
@@ -464,13 +476,7 @@ impl Tensor<host::Dram> {
 
     /// Prepares a copy of this tensor to every chip of `device`.
     pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a>> {
-        Prepared::new(ToDevice {
-            source: Cow::Borrowed(&*self.buffer),
-            shape: &self.shape,
-            dtype: self.dtype,
-            device,
-            output: Returned,
-        })
+        ToDevice::from_slice(self.into(), &self.shape, self.dtype, device)
     }
 }
 
@@ -606,15 +612,39 @@ impl Tensor<device::Dram> {
     }
 }
 
-/// A copy of a host tensor to every chip of a device, as a [`Prepared`] holds it: into a new
-/// tensor, or into `output` once [`Prepared::output`] names it.
-#[doc(hidden)]
+/// The host bytes a copy to a device reads: a caller's, or a stored tensor's own staged copy.
+enum Bytes<'a> {
+    Slice(HostBufferSlice<'a>),
+    Staged(HostBuffer),
+}
+
+/// A copy of host values to every chip of a device, as a [`Prepared`] holds it: into a new tensor,
+/// or into `output` once [`Prepared::output`] names it.
 pub struct ToDevice<'a, Output = Returned> {
-    source: Cow<'a, HostBuffer>,
+    source: Bytes<'a>,
     shape: &'a [usize],
     dtype: Dtype,
     device: &'a mut Device,
     output: Output,
+}
+
+impl<'a> ToDevice<'a> {
+    /// Prepares a copy of `source`, the row-major `shape` elements of `dtype`, to `device`; it fails
+    /// if they do not fill `source`.
+    pub fn from_slice(
+        source: HostBufferSlice<'a>,
+        shape: &'a [usize],
+        dtype: Dtype,
+        device: &'a mut Device,
+    ) -> Prepared<Self> {
+        Prepared::new(Self {
+            source: Bytes::Slice(source),
+            shape,
+            dtype,
+            device,
+            output: Returned,
+        })
+    }
 }
 
 impl Work for ToDevice<'_> {
@@ -630,13 +660,14 @@ impl Work for ToDevice<'_> {
             output: Returned,
         } = self;
         let copy = (|| {
-            let buffer = allocate(device, source.len())?;
+            let size = byte_size(dtype, shape)
+                .map_err(|_| prelude::Error::Invalid("the tensor's size overflows"))?;
             let mut target = Tensor::<device::Dram> {
-                buffer: DeviceBuffer::replicated(buffer, device, shape),
+                buffer: DeviceBuffer::replicated(allocate(device, size)?, device, shape),
                 shape: shape.to_vec(),
                 dtype,
             };
-            let copy = Replicated(&mut target).upload(device, source.slice(..)?)?;
+            let copy = upload(device, source, &mut target)?;
             Ok::<_, prelude::Error>((copy, target))
         })();
         submitted(async move {
@@ -659,17 +690,13 @@ impl Work for ToDevice<'_, &mut Tensor<device::Dram>> {
             device,
             output,
         } = self;
-        let copy = (|| -> Result<Running<()>, prelude::Error> {
-            let mut target = Replicated::new(output, shape, dtype)?;
-            target.upload(device, source.slice(..)?)
-        })();
+        let copy = alike(output, shape, dtype).and_then(|()| upload(device, source, output));
         submitted(async move { copy?.await })
     }
 }
 
-/// A copy of a device tensor's first chip to host memory, as a [`Prepared`] holds it: into a new
+/// A copy of a device tensor's values to host memory, as a [`Prepared`] holds it: into a new
 /// tensor, or into `output` once [`Prepared::output`] names it.
-#[doc(hidden)]
 pub struct ToHost<'a, Output = Returned> {
     source: &'a Tensor<device::Dram>,
     device: &'a mut Device,
@@ -689,7 +716,7 @@ impl Work for ToHost<'_> {
         let copy = (|| {
             let shards = chip_shards(source.mapping().0);
             let mut host = HostBuffer::zero(source.buffer().size() * shards);
-            let copy = Replicated(source).download(device, host.slice_mut(..)?)?;
+            let copy = download(device, source, host.slice_mut(..)?)?;
             Ok::<_, prelude::Error>((copy, host))
         })();
         let (shape, dtype) = (source.shape.clone(), source.dtype);
@@ -715,13 +742,19 @@ impl Work for ToHost<'_, &mut Tensor<host::Dram>> {
             device,
             output,
         } = self;
-        let copy = (|| -> Result<Running<()>, prelude::Error> {
-            let source = Replicated::new(source, &output.shape, output.dtype)?;
-            let host = Arc::get_mut(&mut output.buffer).ok_or(prelude::Error::Invalid(
-                "another owner shares the target tensor's host memory",
-            ))?;
-            source.download(device, host.slice_mut(..)?)
-        })();
+        let copy = alike(source, &output.shape, output.dtype)
+            .and_then(|()| HostBufferSliceMut::try_from(output))
+            .and_then(|host| download(device, source, host));
+        submitted(async move { copy?.await })
+    }
+}
+
+impl Work for ToHost<'_, HostBufferSliceMut<'_>> {
+    type Output = ();
+    type Future = Running<()>;
+
+    fn submit(self) -> Submitted<Self::Future> {
+        let copy = download(self.device, self.source, self.output);
         submitted(async move { copy?.await })
     }
 }
@@ -753,14 +786,22 @@ impl<'a, 'h> IntoOutput<&'h mut Tensor<host::Dram>> for ToHost<'a> {
     type Write = ToHost<'a, &'h mut Tensor<host::Dram>>;
 
     fn output(self, output: &'h mut Tensor<host::Dram>) -> Self::Write {
-        let Self {
-            source,
-            device,
-            output: Returned,
-        } = self;
         ToHost {
-            source,
-            device,
+            source: self.source,
+            device: self.device,
+            output,
+        }
+    }
+}
+
+/// Fails if the target is not as long as the tensor's values.
+impl<'a, 'h> IntoOutput<HostBufferSliceMut<'h>> for ToHost<'a> {
+    type Write = ToHost<'a, HostBufferSliceMut<'h>>;
+
+    fn output(self, output: HostBufferSliceMut<'h>) -> Self::Write {
+        ToHost {
+            source: self.source,
+            device: self.device,
             output,
         }
     }
@@ -773,66 +814,67 @@ fn submitted<T>(
     Submitted::new(Box::pin(copy))
 }
 
-/// A device tensor of the same shape and dtype as the host values a copy moves: every chip holds
-/// the values, so they go to all of them and come back from the first.
-#[doc(hidden)]
-pub struct Replicated<T>(T);
-
-impl<T: Borrow<Tensor>> Replicated<T> {
-    /// `tensor`, refused unless it has the host values' `shape` and `dtype`.
-    pub fn new(tensor: T, shape: &[usize], dtype: Dtype) -> Result<Self, prelude::Error> {
-        let placed: &Tensor = tensor.borrow();
-        if placed.shape != shape || placed.dtype != dtype {
-            return Err(prelude::Error::Invalid(
-                "the host and device tensors differ in shape or dtype",
-            ));
-        }
-        Ok(Self(tensor))
+/// Refuses `tensor` unless it has the `shape` and `dtype` of the values a copy moves.
+fn alike(tensor: &Tensor, shape: &[usize], dtype: Dtype) -> Result<(), prelude::Error> {
+    if tensor.shape != shape || tensor.dtype != dtype {
+        return Err(prelude::Error::Invalid(
+            "the host and device tensors differ in shape or dtype",
+        ));
     }
+    Ok(())
+}
 
-    /// Starts a copy of the values to `host`.
-    pub fn download<'a>(
-        &'a self,
-        device: &'a mut Device,
-        host: HostBufferSliceMut<'a>,
-    ) -> Result<Running<()>, prelude::Error> {
-        let source: &Tensor = self.0.borrow();
-        if source.buffer().size() == 0 {
-            return Ok(Box::pin(future::ready(Ok(()))));
-        }
-        if chip_shards(source.mapping().0) > 1 {
-            download(device, .., [(source, host)])
-        } else {
-            download(device, 0usize, [(source, host)])
-        }
+/// Starts a copy of the values of `source` to `host`: the first chip's when every chip holds them,
+/// or each chip's run in turn.
+fn download(
+    device: &mut Device,
+    source: &Tensor,
+    host: HostBufferSliceMut<'_>,
+) -> Result<Running<()>, prelude::Error> {
+    if source.buffer().size() == 0 {
+        return Ok(Box::pin(future::ready(Ok(()))));
     }
+    let values = match chip_shards(source.mapping().0) {
+        1 => source.buffer().slice(0usize, ..)?,
+        _ => source.buffer().slice(.., ..)?,
+    };
+    Ok(Box::pin(device.pdma.to_host([(values, host)]).submit()))
+}
 
-    /// Starts a copy of the values `host` holds to the tensor.
-    pub fn upload<'a>(
-        &'a mut self,
-        device: &'a mut Device,
-        host: HostBufferSlice<'a>,
-    ) -> Result<Running<()>, prelude::Error>
-    where
-        T: BorrowMut<Tensor>,
-    {
-        let target: &mut Tensor = self.0.borrow_mut();
-        if target.buffer().size() == 0 {
-            return Ok(Box::pin(future::ready(Ok(()))));
+/// Starts a copy of the values `source` holds to every chip of `target`, or to each chip its run.
+fn upload(
+    device: &mut Device,
+    source: Bytes<'_>,
+    target: &mut Tensor,
+) -> Result<Running<()>, prelude::Error> {
+    let staged;
+    let source = match source {
+        Bytes::Slice(source) => source,
+        Bytes::Staged(buffer) => {
+            staged = buffer;
+            HostBufferSlice::from(&staged)
         }
-        let chips = usize::from(device.topology().chips);
-        let shards = chip_shards(target.mapping().0);
-        if shards > 1 && shards != chips {
-            return Err(prelude::Error::Invalid(
-                "sharded tensor chip count does not match device",
-            ));
-        }
-        if chips == 1 || shards == chips {
-            return Ok(upload(device, [(host, target)]));
-        }
-        let copies = HostBuffer::from(host.bytes()?.repeat(chips).as_slice());
-        Ok(upload(device, [(copies.slice(..)?, target)]))
+    };
+    if target.buffer().size() == 0 {
+        return match source.bytes()?.is_empty() {
+            true => Ok(Box::pin(future::ready(Ok(())))),
+            false => Err(prelude::Error::Invalid("the tensor holds no elements")),
+        };
     }
+    let chips = usize::from(device.topology().chips);
+    let shards = chip_shards(target.mapping().0);
+    if shards > 1 && shards != chips {
+        return Err(prelude::Error::Invalid(
+            "sharded tensor chip count does not match device",
+        ));
+    }
+    let target = &mut target.buffer.buffer;
+    if chips == 1 || shards == chips {
+        return Ok(Box::pin(device.pdma.to_hbm([(source, target)]).submit()));
+    }
+    let copies = HostBuffer::from(source.bytes()?.repeat(chips).as_slice());
+    let pairs = [(HostBufferSlice::from(&copies), target)];
+    Ok(Box::pin(device.pdma.to_hbm(pairs).submit()))
 }
 
 /// Copies the bytes of each `(source, target)` pair on every chip of `device` as if in turn and
@@ -905,36 +947,63 @@ pub(crate) fn copy_buffers<'a>(
     }
 }
 
-/// Copies the bytes of each tensor on `chips`, chip after chip, to its host bytes in one batch, for
-/// a host memory that is no [`Tensor`].
-#[doc(hidden)]
-pub fn download<'a>(
+/// Copies the bytes each source holds on every chip, chip after chip, to its host memory in one
+/// batch, a tensor's or part of a [`HostBuffer`]; returns once submitted, with a future of the
+/// result.
+///
+/// Refuses a host tensor whose memory another owner shares, and, through the future, the whole batch
+/// when a pair's lengths differ.
+pub fn to_host<'a, H>(
     device: &'a mut Device,
-    chips: impl Into<Chips> + Copy,
-    pairs: impl IntoIterator<Item = (&'a Tensor, HostBufferSliceMut<'a>)>,
-) -> Result<Running<()>, prelude::Error> {
+    pairs: impl IntoIterator<Item = (&'a Tensor, H)>,
+) -> Result<Submitted<Running<()>>, Error>
+where
+    H: TryInto<HostBufferSliceMut<'a>>,
+    Error: From<H::Error>,
+{
     let pairs = (pairs.into_iter())
-        .map(|(source, host)| Ok((source.buffer().slice(chips, ..)?, host)))
-        .collect::<Result<Vec<_>, prelude::Error>>()?;
-    Ok(Box::pin(device.pdma.to_host(pairs).submit()))
+        .map(|(source, host)| Ok((source.buffer(), host.try_into()?)))
+        .collect::<Result<Vec<(_, HostBufferSliceMut<'a>)>, Error>>()?;
+    Ok(submitted(device.pdma.to_host(pairs).submit()))
 }
 
-/// Copies host bytes, every chip's share in turn, to each tensor in one batch; the reverse of
-/// [`download`] from every chip.
-#[doc(hidden)]
-pub fn upload<'a>(
+/// Copies host memory, a tensor's or part of a [`HostBuffer`], that holds every chip's bytes in turn
+/// to its target in one batch: the reverse of [`to_host`].
+///
+/// Refuses, through the future, the whole batch when a pair's lengths differ.
+pub fn to_device<'a>(
     device: &'a mut Device,
-    pairs: impl IntoIterator<Item = (HostBufferSlice<'a>, &'a mut Tensor)>,
-) -> Running<()> {
+    pairs: impl IntoIterator<Item = (impl Into<HostBufferSlice<'a>>, &'a mut Tensor)>,
+) -> Submitted<Running<()>> {
     let pairs = pairs.into_iter();
     let pairs = pairs.map(|(host, target)| (host, &mut target.buffer.buffer));
-    Box::pin(device.pdma.to_hbm(pairs).submit())
+    submitted(device.pdma.to_hbm(pairs).submit())
 }
 
-/// The host memory `tensor` holds, without a copy unless another owner shares it.
-#[doc(hidden)]
-pub fn into_host(tensor: Tensor<host::Dram>) -> HostBuffer {
-    Arc::unwrap_or_clone(tensor.buffer)
+/// The tensor's memory, without a copy unless another owner shares it.
+impl From<Tensor<host::Dram>> for HostBuffer {
+    fn from(tensor: Tensor<host::Dram>) -> Self {
+        Arc::unwrap_or_clone(tensor.buffer)
+    }
+}
+
+/// The tensor's bytes, to copy to a device.
+impl<'a> From<&'a Tensor<host::Dram>> for HostBufferSlice<'a> {
+    fn from(tensor: &'a Tensor<host::Dram>) -> Self {
+        Self::from(&*tensor.buffer)
+    }
+}
+
+/// The tensor's memory, to copy from a device into; refused while another owner shares it.
+impl<'a> TryFrom<&'a mut Tensor<host::Dram>> for HostBufferSliceMut<'a> {
+    type Error = prelude::Error;
+
+    fn try_from(tensor: &'a mut Tensor<host::Dram>) -> Result<Self, prelude::Error> {
+        let buffer = Arc::get_mut(&mut tensor.buffer).ok_or(prelude::Error::Invalid(
+            "another owner shares the target tensor's host memory",
+        ))?;
+        buffer.slice_mut(..)
+    }
 }
 
 /// `size` uninitialized bytes on each chip of `device`.
@@ -1002,7 +1071,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, Tensor, copy, device, download, host};
+    use super::{Dtype, Tensor, copy, device, host, to_device, to_host};
     use crate::Error;
     use furiosa_opt_std::prelude::{self, Device, HbmBuffer, Ident, Mapping, Topology};
     use std::io;
@@ -1113,7 +1182,7 @@ mod tests {
                 expected.copy_within(source.clone(), target.start);
             }
             let mut copied = prelude::HostBuffer::zero(usize::from(chips) * bytes.len());
-            download(&mut device, .., [(&values, copied.slice_mut(..)?)])?.await?;
+            to_host(&mut device, [(&values, copied.slice_mut(..)?)])?.await?;
             assert_eq!(*copied, expected.repeat(chips.into()), "{batch:?}");
         }
 
@@ -1126,6 +1195,31 @@ mod tests {
             );
         }
         assert_eq!(values.to_host(&mut device).await?.bytes()?, bytes);
+        Ok(())
+    }
+
+    /// A batch moves every chip's bytes in turn between device tensors and host memory, a tensor's or
+    /// any other; a host tensor whose memory another owner shares is refused as a target.
+    #[tokio::test]
+    async fn moves_the_bytes_of_every_chip() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 2, pes: 8 });
+        let bytes: Vec<u8> = (0..32).collect();
+        let source = Tensor::<host::Dram>::from_bytes(&bytes, vec![2, 4], Dtype::I32)?;
+        let mut placed = Tensor::<device::Dram>::empty(&device, vec![4], Dtype::I32)?;
+        to_device(&mut device, [(&source, &mut placed)]).await?;
+
+        let mut whole = Tensor::<host::Dram>::empty(vec![2, 4], Dtype::I32)?;
+        to_host(&mut device, [(&placed, &mut whole)])?.await?;
+        assert_eq!(whole.bytes()?, bytes);
+        let mut first = [0; 16];
+        let values = placed.to_host(&mut device);
+        let target = prelude::HostBufferSliceMut::from(&mut first);
+        values.output(target).await?;
+        assert_eq!(first, bytes[..16]);
+
+        let owner = whole.clone();
+        assert!(to_host(&mut device, [(&placed, &mut whole)]).is_err());
+        assert_eq!(owner.bytes()?, bytes);
         Ok(())
     }
 
@@ -1176,7 +1270,7 @@ mod tests {
             assert_eq!(tensor.slice(1..3)?.mapping(), (&chips, &element));
         }
         let mut held = prelude::HostBuffer::zero(4 * stored.bytes().len());
-        download(&mut device, .., [(&placed, held.slice_mut(..)?)])?.await?;
+        to_host(&mut device, [(&placed, held.slice_mut(..)?)])?.await?;
         assert_eq!(*held, stored.bytes().repeat(4));
         assert_eq!(placed.to_host(&mut device).await?.bytes()?, stored.bytes());
 

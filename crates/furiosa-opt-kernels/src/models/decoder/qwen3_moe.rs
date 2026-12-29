@@ -177,8 +177,8 @@ impl<const N: usize> AxisName for Selected<N> {
 pub struct Size<const N: &'static str>;
 
 /// The norm of every Qwen3 MoE size: `rms_norm_eps` 1e-6.
-type MoeNorm<W, Space> =
-    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>>;
+type MoeNorm<W, X> =
+    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
@@ -193,7 +193,7 @@ impl Geometry for Size<"30B-A3B"> {
     type Groups = Groups<Queries<32>, Heads>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = MoeNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = MoeNorm<W, X>;
 
     const LAYERS: usize = LAYERS;
     const EPSILON: usize = EPSILON;
@@ -211,7 +211,7 @@ impl Geometry for Size<"235B-A22B"> {
     type Groups = Groups<Queries<64>, Heads>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = MoeNorm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = MoeNorm<W, X>;
 
     const LAYERS: usize = 94;
     const EPSILON: usize = EPSILON;

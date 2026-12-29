@@ -7,14 +7,14 @@ use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
 use crate::modules::attention;
 use crate::ops::linear::PerHead;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::*;
 
-/// Three projections replicated on `C`, each retained in the memory selected by `Space`.
-pub type Projection<C = Chips, Space = Hbm> = Fused<
+/// Three projections replicated on `C`, each retained in the memory selected by `X`.
+pub type Projection<C = Chips, X = Dram> = Fused<
     C,
-    <Space as Memory>::Tensor<bf16, C, WeightLayout>,
-    <Space as Memory>::Tensor<f32, C, BiasLayout>,
+    <X as Memory>::Tensor<bf16, C, WeightLayout>,
+    <X as Memory>::Tensor<f32, C, BiasLayout>,
 >;
 
 /// Conversion owns no alternate numerical path: the children are public `PerHead` leaves.

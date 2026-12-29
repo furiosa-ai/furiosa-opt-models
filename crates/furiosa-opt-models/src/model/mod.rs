@@ -7,13 +7,14 @@
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
 //! - Nothing loads an entry before a call, and loading a tree binds none; a binary that loads
 //!   through the registry still compiles every listed decoder's kernels, which a load may return.
-//! - `HbmWeights` holds a loaded tree and refuses writes to shared or torn weights.
+//! - `State` is where a root's weights lie; `HbmWeights` holds a loaded tree and refuses writes to shared or torn weights.
 
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 
 use crate::Error;
+use crate::checkpoint::Checkpoint;
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device};
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -34,6 +35,15 @@ where
     module.forward(device, args)
 }
 // --8<-- [end:entry]
+
+/// The weights of a root in the memory it is in: a checkpoint none of them is read from yet, `H` on
+/// the host, or `D` on a device.
+#[derive(Clone)]
+pub(crate) enum State<H, D> {
+    Storage(Arc<Checkpoint>),
+    Host(H),
+    Dram(D),
+}
 
 /// Exclusive ownership and poison state for HBM-resident weight trees.
 pub(crate) struct HbmWeights<T> {

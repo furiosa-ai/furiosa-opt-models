@@ -3,9 +3,8 @@
 //!
 //! - `parameters!` declares a tree whose children load themselves; `leaves!` pairs with a custom
 //!   `Load`.
-//! - [`Target`] adapts single-layer checkpoint parsers across `Lazy`, `Delta`,
-//!   `Layered<N, Lazy>`, and `Layered<N, Delta>` while preserving per-leaf layout transposition
-//!   through [`lay_out`].
+//! - A parser reads one layer of a leaf as [`Values`]. [`Target`] runs it for each layer the leaf
+//!   holds, in `Lazy` and in `Delta`, and lays the values out as the leaf's layer.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -15,11 +14,12 @@ use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
-use furiosa_opt_std::prelude::{AxisName, HostTensor, M, MaterializableScalar, bf16};
+use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, Loader, Reader, lay_out};
+use super::decode::lay_out;
+use super::{Children, Loader, Reader};
 use crate::Error;
-use crate::tensor::Source;
+use crate::tensor::{Source, depth, layer};
 
 mod decoder;
 mod encoder;
@@ -90,8 +90,28 @@ pub(super) fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawRead
     }))
 }
 
-/// Adapts single-layer checkpoint parsers across `Lazy`, `Delta`, `Layered<N, Lazy>`,
-/// `Layered<N, Delta>`, and layout-converting wrappers.
+/// What a parser reads of one layer of a leaf of `Element` cells on each chip of `Chip`.
+pub(super) trait Values<D: MaterializableScalar, Chip: M, Element: M> {
+    /// The bytes of the layer as the leaf holds them, every chip's in turn.
+    fn image(self) -> Reader<HostBuffer>;
+}
+
+impl<D: MaterializableScalar, Chip: M, Element: M> Values<D, Chip, Element> for RawReader<D> {
+    fn image(self) -> Reader<HostBuffer> {
+        mapped(self, |values: Vec<D>| D::to_buf(&values).into())
+    }
+}
+
+impl<D: MaterializableScalar, Chip: M, Element: M, E: M + 'static> Values<D, Chip, Element>
+    for HostReader<D, E>
+{
+    fn image(self) -> Reader<HostBuffer> {
+        let layout = Chip::to_value().pair(layer::<Element>());
+        mapped(self, move |host| lay_out(host, &layout))
+    }
+}
+
+/// Runs a single-layer checkpoint parser for a leaf of any memory, or a tree that wraps one.
 pub(super) trait Target<V>: Sized {
     fn load_with(
         loader: &mut Loader<'_>,
@@ -196,108 +216,30 @@ where
     T::load_with(loader, parse)
 }
 
-fn load_layers<T, const N: usize>(
-    loader: &mut Loader<'_>,
-    mut load_one: impl FnMut(&mut Loader<'_>) -> Result<T, Error>,
-) -> Result<[T; N], Error> {
-    loader.strict(|l| {
-        let mut children = Children::default();
-        let built = (0..N)
-            .map(|index| {
-                let segment = index.to_string();
-                let item = if l.has_layer_slot() {
-                    l.at_layer(&segment, |l| load_one(l))
-                } else {
-                    l.field(&segment, &segment, |l| load_one(l))
-                };
-                children.ask(item)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let built = children.node(built.into_iter().collect::<Option<Vec<_>>>())?;
-        Ok(built.try_into().ok().expect("one element per layer"))
-    })
-}
-
-fn load_pair_layers<A, B, const N: usize>(
-    loader: &mut Loader<'_>,
-    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B), Error>,
-) -> Result<([A; N], [B; N]), Error> {
-    let (first, second): (Vec<_>, Vec<_>) =
-        load_layers::<_, N>(loader, load_one)?.into_iter().unzip();
-    Ok((
-        first.try_into().ok().expect("one first leaf per layer"),
-        second.try_into().ok().expect("one second leaf per layer"),
-    ))
-}
-
-fn load_triple_layers<A, B, C, const N: usize>(
-    loader: &mut Loader<'_>,
-    load_one: impl FnMut(&mut Loader<'_>) -> Result<(A, B, C), Error>,
-) -> Result<([A; N], [B; N], [C; N]), Error> {
-    let built = load_layers::<_, N>(loader, load_one)?;
-    let mut first = Vec::with_capacity(N);
-    let mut second = Vec::with_capacity(N);
-    let mut third = Vec::with_capacity(N);
-    for (a, b, c) in built {
-        first.push(a);
-        second.push(b);
-        third.push(c);
-    }
-    Ok((
-        first.try_into().ok().expect("one first leaf per layer"),
-        second.try_into().ok().expect("one second leaf per layer"),
-        third.try_into().ok().expect("one third leaf per layer"),
-    ))
-}
-
-impl<D: MaterializableScalar + Copy + Send + Sync + 'static, C: M + 'static, S: M + 'static>
-    Target<RawReader<D>> for Source<D, C, S>
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, V: Values<D, C, S>> Target<V>
+    for Source<D, C, S>
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
             l.leaf_source(|l| {
-                let reader = parse(l)?;
-                Ok(Source::new(move || Ok(HostTensor::from_vec(reader()?))))
+                let layers = l.layers(depth::<S>(), parse)?;
+                Ok(Source::new(
+                    layers.into_iter().map(|layer| layer.map(V::image)),
+                ))
             })
         })
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, Error>,
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
-            let reader = build(l)?;
-            Ok(Source::new(move || Ok(HostTensor::from_vec(reader()?))))
-        })
-    }
-}
-
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
-    Target<HostReader<D, E>> for Source<D, C, S>
-{
-    fn load_with(
-        loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
-    ) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.leaf_source(|l| {
-                let reader = parse(l)?;
-                Ok(Source::new(move || Ok(lay_out::<D, C, S, E>(reader()?))))
-            })
-        })
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, Error>,
-    ) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let reader = build(l)?;
-            Ok(Source::new(move || Ok(lay_out::<D, C, S, E>(reader()?))))
+            let image = build(l)?.image();
+            Ok(Source::new(vec![Some(image); depth::<S>().unwrap_or(1)]))
         })
     }
 }
@@ -315,23 +257,6 @@ impl<V, T: Target<V>> Target<V> for Option<T> {
         _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         loader.strict(|_| Ok(None))
-    }
-}
-
-impl<V, T: Target<V> + Clone, const N: usize> Target<V> for [T; N] {
-    fn load_with(
-        loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        load_layers(loader, |l| T::load_with(l, &mut parse))
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        let item = T::load_const(loader, build)?;
-        Ok(std::array::from_fn(|_| item.clone()))
     }
 }
 
@@ -393,16 +318,16 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
     }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static, Space: Memory> Target<RawReader<f32>>
-    for Bf16Rounded<C, S, Space, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<RawReader<f32>>
+    for Bf16Rounded<C, S, X, E>
 where
-    Space::Tensor<f32, C, E>: Target<RawReader<f32>>,
+    X::Tensor<f32, C, E>: Target<RawReader<f32>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
     ) -> Result<Self, Error> {
-        load_raw::<f32, Space::Tensor<f32, C, E>>(loader, |l| {
+        load_raw::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
@@ -415,7 +340,7 @@ where
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
     ) -> Result<Self, Error> {
-        load_raw_const::<f32, Space::Tensor<f32, C, E>>(loader, |l| {
+        load_raw_const::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
@@ -425,16 +350,16 @@ where
     }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, Space: Memory>
-    Target<HostReader<f32, L>> for Bf16Rounded<C, S, Space, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
+    Target<HostReader<f32, L>> for Bf16Rounded<C, S, X, E>
 where
-    Space::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
+    X::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
     ) -> Result<Self, Error> {
-        load_host::<f32, L, Space::Tensor<f32, C, E>>(loader, |l| {
+        load_host::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
@@ -445,7 +370,7 @@ where
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
     ) -> Result<Self, Error> {
-        load_host_const::<f32, L, Space::Tensor<f32, C, E>>(loader, |l| {
+        load_host_const::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
@@ -473,79 +398,40 @@ parameters! {
     [const BITS: usize] F32<BITS> => Self,
 }
 
-impl<D1, C1, S1, D2, C2, S2> Target<(RawReader<D1>, RawReader<D2>)>
-    for (Source<D1, C1, S1>, Source<D2, C2, S2>)
-where
-    D1: MaterializableScalar + Copy + Send + Sync + 'static,
-    C1: M + 'static,
-    S1: M + 'static,
-    D2: MaterializableScalar + Copy + Send + Sync + 'static,
-    C2: M + 'static,
-    S2: M + 'static,
-{
-    fn load_with(
-        loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), Error>,
-    ) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let (first, second) = parse(l)?;
-            Ok((
-                Source::new(move || Ok(HostTensor::from_vec(first()?))),
-                Source::new(move || Ok(HostTensor::from_vec(second()?))),
-            ))
-        })
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<(RawReader<D1>, RawReader<D2>), Error>,
-    ) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let (first, second) = build(l)?;
-            Ok((
-                Source::new(move || Ok(HostTensor::from_vec(first()?))),
-                Source::new(move || Ok(HostTensor::from_vec(second()?))),
-            ))
-        })
-    }
-}
-
-impl<D1, C1, S1, E1, D2, C2, S2, E2> Target<(HostReader<D1, E1>, HostReader<D2, E2>)>
-    for (Source<D1, C1, S1>, Source<D2, C2, S2>)
+impl<D1, C1, S1, V1, D2, C2, S2, V2> Target<(V1, V2)> for (Source<D1, C1, S1>, Source<D2, C2, S2>)
 where
     D1: MaterializableScalar,
     C1: M + 'static,
     S1: M + 'static,
-    E1: M + 'static,
+    V1: Values<D1, C1, S1>,
     D2: MaterializableScalar,
     C2: M + 'static,
     S2: M + 'static,
-    E2: M + 'static,
+    V2: Values<D2, C2, S2>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(
-            &mut Loader<'_>,
-        ) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), Error>,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<(V1, V2), Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (first, second) = parse(l)?;
-            Ok((
-                Source::new(move || Ok(lay_out::<D1, C1, S1, E1>(first()?))),
-                Source::new(move || Ok(lay_out::<D2, C2, S2, E2>(second()?))),
-            ))
+            let layers = l.layers(depth::<S1>(), parse)?.into_iter();
+            let (first, second): (Vec<_>, Vec<_>) = layers
+                .map(|layer| layer.map(|(a, b)| (a.image(), b.image())).unzip())
+                .unzip();
+            Ok((Source::new(first), Source::new(second)))
         })
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<(HostReader<D1, E1>, HostReader<D2, E2>), Error>,
+        build: impl FnOnce(&mut Loader<'_>) -> Result<(V1, V2), Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second) = build(l)?;
+            let layers = depth::<S1>().unwrap_or(1);
             Ok((
-                Source::new(move || Ok(lay_out::<D1, C1, S1, E1>(first()?))),
-                Source::new(move || Ok(lay_out::<D2, C2, S2, E2>(second()?))),
+                Source::new(vec![Some(first.image()); layers]),
+                Source::new(vec![Some(second.image()); layers]),
             ))
         })
     }
@@ -572,29 +458,6 @@ where
         _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         loader.strict(|_| Ok((None, None)))
-    }
-}
-
-impl<V, A: Clone, B: Clone, const N: usize> Target<V> for ([A; N], [B; N])
-where
-    (A, B): Target<V>,
-{
-    fn load_with(
-        loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        load_pair_layers(loader, |l| <(A, B)>::load_with(l, &mut parse))
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        let (first, second) = <(A, B)>::load_const(loader, build)?;
-        Ok((
-            std::array::from_fn(|_| first.clone()),
-            std::array::from_fn(|_| second.clone()),
-        ))
     }
 }
 
@@ -652,57 +515,53 @@ where
     }
 }
 
-impl<D1, C1, S1, E1, D2, C2, S2, E2, D3, C3, S3, E3>
-    Target<(HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>)>
+impl<D1, C1, S1, V1, D2, C2, S2, V2, D3, C3, S3, V3> Target<(V1, V2, V3)>
     for (Source<D1, C1, S1>, Source<D2, C2, S2>, Source<D3, C3, S3>)
 where
     D1: MaterializableScalar,
     C1: M + 'static,
     S1: M + 'static,
-    E1: M + 'static,
+    V1: Values<D1, C1, S1>,
     D2: MaterializableScalar,
     C2: M + 'static,
     S2: M + 'static,
-    E2: M + 'static,
+    V2: Values<D2, C2, S2>,
     D3: MaterializableScalar,
     C3: M + 'static,
     S3: M + 'static,
-    E3: M + 'static,
+    V3: Values<D3, C3, S3>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(
-            &mut Loader<'_>,
-        ) -> Result<
-            (HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>),
-            Error,
-        >,
+        parse: impl FnMut(&mut Loader<'_>) -> Result<(V1, V2, V3), Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (first, second, third) = parse(l)?;
-            Ok((
-                Source::new(move || Ok(lay_out::<D1, C1, S1, E1>(first()?))),
-                Source::new(move || Ok(lay_out::<D2, C2, S2, E2>(second()?))),
-                Source::new(move || Ok(lay_out::<D3, C3, S3, E3>(third()?))),
-            ))
+            let layers = l.layers(depth::<S1>(), parse)?;
+            let (mut first, mut second, mut third) = (Vec::new(), Vec::new(), Vec::new());
+            for layer in layers {
+                let (a, b, c) = match layer {
+                    Some((a, b, c)) => (Some(a.image()), Some(b.image()), Some(c.image())),
+                    None => (None, None, None),
+                };
+                first.push(a);
+                second.push(b);
+                third.push(c);
+            }
+            Ok((Source::new(first), Source::new(second), Source::new(third)))
         })
     }
 
     fn load_const(
         loader: &mut Loader<'_>,
-        build: impl FnOnce(
-            &mut Loader<'_>,
-        ) -> Result<
-            (HostReader<D1, E1>, HostReader<D2, E2>, HostReader<D3, E3>),
-            Error,
-        >,
+        build: impl FnOnce(&mut Loader<'_>) -> Result<(V1, V2, V3), Error>,
     ) -> Result<Self, Error> {
         loader.strict(|l| {
             let (first, second, third) = build(l)?;
+            let layers = depth::<S1>().unwrap_or(1);
             Ok((
-                Source::new(move || Ok(lay_out::<D1, C1, S1, E1>(first()?))),
-                Source::new(move || Ok(lay_out::<D2, C2, S2, E2>(second()?))),
-                Source::new(move || Ok(lay_out::<D3, C3, S3, E3>(third()?))),
+                Source::new(vec![Some(first.image()); layers]),
+                Source::new(vec![Some(second.image()); layers]),
+                Source::new(vec![Some(third.image()); layers]),
             ))
         })
     }
@@ -731,29 +590,5 @@ where
         _: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<Self, Error> {
         loader.strict(|_| Ok((None, None, None)))
-    }
-}
-
-impl<V, A: Clone, B: Clone, C: Clone, const N: usize> Target<V> for ([A; N], [B; N], [C; N])
-where
-    (A, B, C): Target<V>,
-{
-    fn load_with(
-        loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        load_triple_layers(loader, |l| <(A, B, C)>::load_with(l, &mut parse))
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
-    ) -> Result<Self, Error> {
-        let (first, second, third) = <(A, B, C)>::load_const(loader, build)?;
-        Ok((
-            std::array::from_fn(|_| first.clone()),
-            std::array::from_fn(|_| second.clone()),
-            std::array::from_fn(|_| third.clone()),
-        ))
     }
 }

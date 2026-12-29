@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 
 /// A chip-local numerical projection partitioned from a whole `[WholeOut, WholeIn]` matrix, held
 /// in memory `Space`.
@@ -17,7 +17,7 @@ pub struct Sharded<
     WholeIn: AxisName,
     WholeOut: AxisName,
     C: M + 'static,
-    Space: Memory = Hbm,
+    Space: Memory = Dram,
 > {
     pub tensor: Space::Tensor<bf16, C, m![Out, In]>,
     pub shape: PhantomData<fn() -> (In, Out, WholeIn, WholeOut, C)>,

@@ -64,7 +64,7 @@ type Output<'p> = super::Output<'p, S, Projecting>;
 
 struct Front {
     gain:
-        <Stage as Module<&'static <S as Geometry>::Norm<Width, crate::tensor::memory::Hbm>>>::Output,
+        <Stage as Module<&'static <S as Geometry>::Norm<Width, crate::tensor::memory::Dram>>>::Output,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
     query: qkv::Prepared<Width, QueryHeads<S>, Head>,
@@ -539,15 +539,9 @@ impl<'m, 'i, 'a, 's, 'b>
             (panel, output)
         };
         let slice = |index| {
-            qwen3::layer::<
-                S,
-                TokenScaled,
-                bf16,
-                crate::tensor::memory::Hbm,
-                Width,
-                { <S as Geometry>::EPSILON },
-                LAYERS,
-            >(layers, index)
+            qwen3::layer::<S, TokenScaled, bf16, Width, { <S as Geometry>::EPSILON }, LAYERS>(
+                layers, index,
+            )
         };
         let PreNorm {
             self_attn: attention,

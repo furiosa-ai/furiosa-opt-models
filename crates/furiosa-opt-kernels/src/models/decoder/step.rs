@@ -25,7 +25,7 @@ use crate::ops::rotary::{
 };
 use crate::ops::swiglu::GateUp;
 use crate::tensor::cache::Blocks;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -92,21 +92,21 @@ pub type Operands<S> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-type Position<S, Space = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<Head>, Space>>;
+type Position<S, X = Dram> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<Head>, X>>;
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-pub type Over<S, B, P, Space = Hbm> = BaseModel<S, B, Position<S, Space>, P>;
+pub type Over<S, B, P, X = Dram> = BaseModel<S, B, Position<S, X>, P>;
 
 /// The base model of size `S` in form `P`.
-pub type Base<S, P, Space = Hbm> = Over<S, CatalogBody<S, P, bf16, Space>, P, Space>;
+pub type Base<S, P, X = Dram> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
 
 /// The causal model of size `S` in form `P`: the base model and the greedy head.
-pub type Model<S, P, Space = Hbm> = ForCausalLM<S, Base<S, P, Space>, LmHead<S, Space>, P>;
+pub type Model<S, P, X = Dram> = ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P>;
 
 /// The sequence classifier of size `S` in form `P`: the base model and its score head.
-pub type Classifier<S, P, Space = Hbm> =
-    ForSequenceClassification<S, Base<S, P, Space>, language::Classifier<Hidden<S>, Space>, P>;
+pub type Classifier<S, P, X = Dram> =
+    ForSequenceClassification<S, Base<S, P, X>, language::Classifier<Hidden<S>, X>, P>;
 
 /// The slots of an attention's front: its projections', then its norms'; none holds anything.
 type Front = (((), (), ()), (), ());
@@ -137,24 +137,24 @@ pub type State<'s, S, L, O = Tokens<S>> = &'s mut (
     O,
 );
 
-/// A LoRA adapter of the size `S` over memory `Space`: each layer's [`Terms`].
-pub type Adapter<S, Space> = <S as Geometry>::Layers<Terms<S, Space>>;
+/// A LoRA adapter of the size `S` over memory `X`: each layer's [`Terms`].
+pub type Adapter<S, X> = <S as Geometry>::Layers<Terms<S, X>>;
 
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
 /// and of its feed-forward's packed gate/up and down projections.
-pub type Terms<S, Space> = lora::Layer<
-    Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, Space>,
-    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, Space>,
-    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, Space>,
-    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, Space>,
-    lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, Space>>,
-    Factors<Rank<1>, Intermediate<S>, Hidden<S>, Space>,
+pub type Terms<S, X> = lora::Layer<
+    Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
+    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, X>,
+    lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, X>>,
+    Factors<Rank<1>, Intermediate<S>, Hidden<S>, X>,
 >;
 
-/// An update's `[K, In]` and `[Out, K]` factors in memory `Space`.
-type Factors<K, In, Out, Space> = lora::Term<
-    <Space as Memory>::Tensor<bf16, Chip, m![K, In]>,
-    <Space as Memory>::Tensor<bf16, Chip, m![Out, K]>,
+/// An update's `[K, In]` and `[Out, K]` factors in memory `X`.
+type Factors<K, In, Out, X> = lora::Term<
+    <X as Memory>::Tensor<bf16, Chip, m![K, In]>,
+    <X as Memory>::Tensor<bf16, Chip, m![Out, K]>,
 >;
 
 type Intermediate<S> = <S as Geometry>::Intermediate;
@@ -182,7 +182,7 @@ pub type Adapted<'t, S, const N: usize> = lora::Layer<
 
 /// A projection's adapters from `In` to `Out` features over `K` rank columns.
 type Projected<'t, S, Out, In, K, const N: usize> =
-    lora::Adapters<'t, Factors<K, In, Out, Hbm>, Selection<S, K>, N>;
+    lora::Adapters<'t, Factors<K, In, Out, Dram>, Selection<S, K>, N>;
 
 /// What a launch's leaves read beside its token IDs, prepared once before its first layer runs:
 /// its rows' rotation and cache slots, its attention work and the rows it returns.
@@ -197,12 +197,12 @@ pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
 
 /// Layer `layer`'s adapters of `held`, a call's adapters, with their `selections`.
 pub fn adapted<'t, S: Geometry + Decode + 'static, const N: usize>(
-    held: [&'t Adapter<S, Hbm>; N],
+    held: [&'t Adapter<S, Dram>; N],
     layer: usize,
     (one, two): &'t Selections<S, N>,
 ) -> Adapted<'t, S, N>
 where
-    <S as Geometry>::Layers<Terms<S, Hbm>>: AsRef<[Terms<S, Hbm>]>,
+    <S as Geometry>::Layers<Terms<S, Dram>>: AsRef<[Terms<S, Dram>]>,
 {
     let terms = held.map(|adapter| &adapter.as_ref()[layer]);
     lora::Layer {

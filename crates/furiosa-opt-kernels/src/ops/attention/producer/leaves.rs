@@ -17,7 +17,7 @@ use crate::tensor::weight;
 use crate::tensor::{
     axis::{self, Lanes, Single},
     live::Live,
-    memory::Hbm,
+    memory::Dram,
 };
 use std::borrow::Borrow;
 
@@ -115,7 +115,7 @@ impl<R: AxisName, KvHeads: AxisName, Head: AxisName> Projection<R, KvHeads, Head
 /// Every live row group's query, key and value heads, in the producer's row tiles: the query
 /// weight first, then the key and value weights.
 impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Module<&'x Live<Spread<Hidden, R>, R>>
-    for Affine<split::Packed<KvHeads, m![KvHeads, QkvRows, Head, Hidden], &'w Hbm>, ()>
+    for Affine<split::Packed<KvHeads, m![KvHeads, QkvRows, Head, Hidden], &'w Dram>, ()>
 {
     type Output = Live<Projection<R, KvHeads, Head>, R>;
 

@@ -2,13 +2,13 @@
 //! Checkpoint codes are preserved; the layers are the decoder family's.
 
 use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form::TokenScaled, qwen3};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::*;
 
 /// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
 #[derive(DeviceSend)]
-pub struct ForCausalLM<Model = decoder::Model<Size<"8B">, TokenScaled, Hbm>> {
+pub struct ForCausalLM<Model = decoder::Model<Size<"8B">, TokenScaled, Dram>> {
     pub model: Model,
 }
 
@@ -34,7 +34,7 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, Space: Memory> = <Original as Geometry>::Norm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;

@@ -9,12 +9,12 @@ use super::execution::{Adapting, Root, limits};
 use super::{Adapter, Batch, Limits, Output, Packed};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Quantization, Transfer, View};
-use crate::model::HbmWeights;
+use crate::model::{HbmWeights, State};
 use crate::registry::ErasedDecoder;
 use crate::tensor::{Delta, Lazy, Staged, Tensor, host};
 use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling};
 use furiosa_opt_kernels::tensor::cache::Blocks as CacheBlocks;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::pin::Pin;
@@ -27,34 +27,30 @@ pub(crate) fn serve<D>(
     quantization: Option<Quantization>,
 ) -> Box<dyn ErasedDecoder>
 where
-    D: Root + Transfer<In<Hbm> = D> + 'static,
+    D: Root + Transfer<In<Dram> = D> + 'static,
     D::In<Lazy>: Load,
     D::In<Delta>: Load,
     D::In<Staged>: Send + Sync + 'static,
 {
     Box::new(TypedDecoder::<D> {
-        state: DecoderState::Storage(checkpoint),
+        state: State::Storage(checkpoint.into()),
         tiling,
         scope,
         quantization,
     })
 }
 
-enum DecoderState<D: Transfer> {
-    Storage(Checkpoint),
-    Host(D::In<Staged>),
-    Hbm(HbmWeights<D>),
-}
+type Weights<D> = State<<D as Transfer>::In<Staged>, HbmWeights<D>>;
 
 struct TypedDecoder<D: Transfer> {
-    state: DecoderState<D>,
+    state: Weights<D>,
     tiling: Tiling,
     scope: &'static str,
     quantization: Option<Quantization>,
 }
 
 impl<D: Transfer> TypedDecoder<D> {
-    fn with(&self, state: DecoderState<D>) -> Self {
+    fn with(&self, state: Weights<D>) -> Self {
         Self {
             state,
             tiling: self.tiling,
@@ -66,7 +62,7 @@ impl<D: Transfer> TypedDecoder<D> {
 
 impl<D> ErasedDecoder for TypedDecoder<D>
 where
-    D: Root + Transfer<In<Hbm> = D> + 'static,
+    D: Root + Transfer<In<Dram> = D> + 'static,
     D::In<Lazy>: Load,
     D::In<Delta>: Load,
     D::In<Staged>: Send + Sync + 'static,
@@ -85,34 +81,32 @@ where
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match (&self.state, device) {
-            (DecoderState::Storage(checkpoint), None) => {
+            (State::Storage(checkpoint), None) => {
                 checkpoint::read_quantized(checkpoint.view(), self.quantization, |source| {
                     let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_host::<D>(&storage)
                 })?
             }
-            (DecoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 checkpoint::download::<D>(weights.check()?, device)?
             }
-            _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
+            _ => unreachable!("to_host expects Storage without a device or Dram with a device"),
         };
-        Ok(Box::new(self.with(DecoderState::Host(decoder))))
+        Ok(Box::new(self.with(State::Host(decoder))))
     }
 
     fn to_device(&self, device: &mut Device) -> Result<Box<dyn ErasedDecoder>, Error> {
         let decoder = match &self.state {
-            DecoderState::Storage(checkpoint) => {
+            State::Storage(checkpoint) => {
                 checkpoint::read_quantized(checkpoint.view(), self.quantization, |source| {
                     let storage = checkpoint::load_at::<D::In<Lazy>>(source, self.scope)?;
                     checkpoint::to_hbm::<D>(&storage, device)
                 })?
             }
-            DecoderState::Host(decoder) => checkpoint::upload::<D>(decoder, device)?,
-            DecoderState::Hbm(_) => unreachable!("HBM decoder is already in HBM"),
+            State::Host(decoder) => checkpoint::upload::<D>(decoder, device)?,
+            State::Dram(_) => unreachable!("HBM decoder is already in HBM"),
         };
-        Ok(Box::new(
-            self.with(DecoderState::Hbm(HbmWeights::new(decoder))),
-        ))
+        Ok(Box::new(self.with(State::Dram(HbmWeights::new(decoder)))))
     }
 
     fn replace(
@@ -121,23 +115,23 @@ where
         updates: View<'_>,
     ) -> Result<Box<dyn ErasedDecoder>, Error> {
         let state = match (&self.state, device) {
-            (DecoderState::Host(decoder), None) => {
+            (State::Host(decoder), None) => {
                 let next = checkpoint::read_quantized(updates, self.quantization, |source| {
                     let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
                     checkpoint::replace_host::<D>(decoder, &patch)
                 })?;
-                DecoderState::Host(next)
+                State::Host(next)
             }
-            (DecoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 let next = weights.replace(|decoder| {
                     checkpoint::read_quantized(updates, self.quantization, |source| {
                         let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
                         checkpoint::replace::<D>(decoder, &patch, device)
                     })
                 })?;
-                DecoderState::Hbm(next)
+                State::Dram(next)
             }
-            _ => unreachable!("replace expects Host without a device or Hbm with a device"),
+            _ => unreachable!("replace expects Host without a device or Dram with a device"),
         };
         Ok(Box::new(self.with(state)))
     }
@@ -146,7 +140,7 @@ where
         let scope = self.scope;
         let quantization = self.quantization;
         match (&mut self.state, device) {
-            (DecoderState::Host(decoder), None) => {
+            (State::Host(decoder), None) => {
                 let next = checkpoint::read_quantized(updates, quantization, |source| {
                     let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
                     checkpoint::replace_host::<D>(decoder, &patch)
@@ -154,14 +148,14 @@ where
                 *decoder = next;
                 Ok(())
             }
-            (DecoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 weights.check_exclusive()?;
                 let patch = checkpoint::read_quantized(updates, quantization, |source| {
                     checkpoint::load_delta_at::<D::In<Delta>>(source, scope)
                 })?;
                 weights.overwrite(|decoder| checkpoint::overwrite::<D>(decoder, &patch, device))
             }
-            _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
+            _ => unreachable!("overwrite expects Host without a device or Dram with a device"),
         }
     }
 
@@ -171,7 +165,7 @@ where
         caches: &'a [&'a Cache],
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = Result<Tensor, Error>> + Send + 'a>> {
-        let DecoderState::Hbm(weights) = &self.state else {
+        let State::Dram(weights) = &self.state else {
             unreachable!("HBM memory holds loaded weights");
         };
         let tiling = self.tiling;

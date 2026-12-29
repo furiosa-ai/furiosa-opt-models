@@ -19,7 +19,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
 use furiosa_opt_kernels::ops::attention::{flash::Span, single};
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use half::f16;
 use std::sync::Arc;
@@ -56,19 +56,19 @@ type DecoderState = [video::LayerState; video::DEPTH];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    model: video::Decoder<Chips, Hbm>,
+    model: video::Decoder<Chips, Dram>,
     context: Arc<video::Context>,
 }
 
 impl Decoder {
     /// Primes the four-chip video decoder entry and uploads tile rotation metadata on `device`.
     pub(super) fn new(
-        model: video::Decoder<Chips, Hbm>,
+        model: video::Decoder<Chips, Dram>,
         device: &mut Device,
     ) -> Result<Self, Error> {
         Loadable::<(
             &mut Device,
-            &&video::Decoder<Chips, &Hbm>,
+            &&video::Decoder<Chips, &Dram>,
             (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
         )>::load(forward, device)
         .map_err(Error::device("video decoder"))?;

@@ -1,9 +1,9 @@
-//! Declarative [`Load`](super::Load) and [`Transfer`](super::Transfer) implementations.
+//! Declarative [`Load`](super::Load) and [`Transfer`](super::transfer::Transfer) implementations.
 //!
 //! - A tree lists its children in visit order, each with its type; `; field: value` rebuilds the
 //!   fields that hold no weight.
 //! - `Tree<A, B> { .. }` is a tree whose parameters are all children. `[A, B; N: Bound] Tree<..>;
-//!   In<Space> = ..;` names the children first, then the other generics and the tree in memory `X`.
+//!   In<X> = ..;` names the children first, then the other generics and the tree in memory `X`.
 //! - A path before the braces, `Tree::new { .. }`, builds the tree through that constructor.
 //! - `Marker => value` is a weightless node.
 
@@ -12,34 +12,34 @@ macro_rules! leaves {
     ($(
         $([$($generics:tt)*])? $($Marker:ident)::+ $(<$($Arg:ident),+>)? => $value:expr
     ),+ $(,)?) => {$(
-        impl $(<$($generics)*>)? $crate::checkpoint::Transfer
+        impl $(<$($generics)*>)? $crate::checkpoint::transfer::Transfer
             for $($Marker)::+ $(<$($Arg),+>)?
         {
-            type In<Space: $crate::checkpoint::Memory> = Self;
+            type In<X: $crate::checkpoint::Memory> = Self;
 
             fn map<
                 'a,
-                From: $crate::checkpoint::Memory,
-                To: $crate::checkpoint::Memory,
-                Visitor: $crate::checkpoint::LeafOp<'a, From, To>,
+                Old: $crate::checkpoint::Memory,
+                New: $crate::checkpoint::Memory,
+                Visitor: $crate::checkpoint::transfer::Map<'a, Old, New>,
             >(
                 _: &'a Self,
                 _: &mut Visitor,
-                _: &mut $crate::checkpoint::Path,
+                _: &mut $crate::checkpoint::transfer::Path,
             ) -> Result<Self, $crate::Error> {
                 Ok($value)
             }
 
             fn patch<
                 'a,
-                Target: $crate::checkpoint::Memory,
-                Patch: $crate::checkpoint::Memory,
-                Visitor: $crate::checkpoint::PatchOp<'a, Target, Patch>,
+                Old: $crate::checkpoint::Memory,
+                New: $crate::checkpoint::Memory,
+                Visitor: $crate::checkpoint::transfer::Patch<'a, Old, New>,
             >(
                 _: &mut Self,
                 _: &'a Self,
                 _: &mut Visitor,
-                _: &mut $crate::checkpoint::Path,
+                _: &mut $crate::checkpoint::transfer::Path,
             ) -> Result<(), $crate::Error> {
                 Ok(())
             }
@@ -48,7 +48,7 @@ macro_rules! leaves {
     ($($Tree:ident)::+ <$($Child:ident),+> $($body:tt)+) => {
         leaves! {
             [$($Child),+] $($Tree)::+ <$($Child),+>;
-            In<Space> = $($Tree)::+ <$($Child::In<Space>),+>;
+            In<X> = $($Tree)::+ <$($Child::In<X>),+>;
             $($body)+
         }
     };
@@ -61,27 +61,27 @@ macro_rules! leaves {
             $(; $($rest:tt: $value:expr),+ $(,)?)?
         }
     ) => {
-        impl<$($Child: $crate::checkpoint::Transfer,)* $($($generics)+)?>
-            $crate::checkpoint::Transfer for $Tree
+        impl<$($Child: $crate::checkpoint::transfer::Transfer,)* $($($generics)+)?>
+            $crate::checkpoint::transfer::Transfer for $Tree
         $(where $($bounds)+)?
         {
             type In<$X: $crate::checkpoint::Memory> = $In;
 
             fn map<
                 'a,
-                From: $crate::checkpoint::Memory,
-                To: $crate::checkpoint::Memory,
-                Visitor: $crate::checkpoint::LeafOp<'a, From, To>,
+                Old: $crate::checkpoint::Memory,
+                New: $crate::checkpoint::Memory,
+                Visitor: $crate::checkpoint::transfer::Map<'a, Old, New>,
             >(
-                from: &'a Self::In<From>,
-                op: &mut Visitor,
-                path: &mut $crate::checkpoint::Path,
-            ) -> Result<Self::In<To>, $crate::Error> {
-                Ok(leaves!(@build [$($new)::*] [Self::In::<To>] {
+                from: &'a Self::In<Old>,
+                visitor: &mut Visitor,
+                path: &mut $crate::checkpoint::transfer::Path,
+            ) -> Result<Self::In<New>, $crate::Error> {
+                Ok(leaves!(@build [$($new)::*] [Self::In::<New>] {
                     $($field: path.push(leaves!(@segment $field $($segment)?), |path| {
-                        <$Leaf as $crate::checkpoint::Transfer>::map::<From, To, Visitor>(
+                        <$Leaf as $crate::checkpoint::transfer::Transfer>::map::<Old, New, Visitor>(
                             &from.$field,
-                            op,
+                            visitor,
                             path,
                         )
                     })?,)+
@@ -91,20 +91,20 @@ macro_rules! leaves {
 
             fn patch<
                 'a,
-                Target: $crate::checkpoint::Memory,
-                Patch: $crate::checkpoint::Memory,
-                Visitor: $crate::checkpoint::PatchOp<'a, Target, Patch>,
+                Old: $crate::checkpoint::Memory,
+                New: $crate::checkpoint::Memory,
+                Visitor: $crate::checkpoint::transfer::Patch<'a, Old, New>,
             >(
-                target: &mut Self::In<Target>,
-                patch: &'a Self::In<Patch>,
-                op: &mut Visitor,
-                path: &mut $crate::checkpoint::Path,
+                target: &mut Self::In<Old>,
+                update: &'a Self::In<New>,
+                visitor: &mut Visitor,
+                path: &mut $crate::checkpoint::transfer::Path,
             ) -> Result<(), $crate::Error> {
                 $(path.push(leaves!(@segment $field $($segment)?), |path| {
-                    <$Leaf as $crate::checkpoint::Transfer>::patch::<Target, Patch, Visitor>(
+                    <$Leaf as $crate::checkpoint::transfer::Transfer>::patch::<Old, New, Visitor>(
                         &mut target.$field,
-                        &patch.$field,
-                        op,
+                        &update.$field,
+                        visitor,
                         path,
                     )
                 })?;)+
@@ -144,7 +144,7 @@ macro_rules! parameters {
     ($($Tree:ident)::+ <$($Child:ident),+> $($body:tt)+) => {
         parameters! {
             [$($Child),+] $($Tree)::+ <$($Child),+>;
-            In<Space> = $($Tree)::+ <$($Child::In<Space>),+>;
+            In<X> = $($Tree)::+ <$($Child::In<X>),+>;
             $($body)+
         }
     };

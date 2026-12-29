@@ -4,7 +4,8 @@
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 
-use super::{Children, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+use super::transfer::{Map, Patch, Path, Transfer};
+use super::{Children, Load, Loader};
 use crate::Error;
 
 impl Load for () {
@@ -14,20 +15,20 @@ impl Load for () {
 }
 
 impl Transfer for () {
-    type In<Space: Memory> = Self;
+    type In<X: Memory> = Self;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
         _: &'a Self,
-        _: &mut O,
+        _: &mut V,
         _: &mut Path,
     ) -> Result<Self, Error> {
         Ok(())
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
         _: &mut Self,
         _: &'a Self,
-        _: &mut O,
+        _: &mut V,
         _: &mut Path,
     ) -> Result<(), Error> {
         Ok(())
@@ -41,20 +42,20 @@ impl<T: ?Sized> Load for PhantomData<T> {
 }
 
 impl<T: ?Sized> Transfer for PhantomData<T> {
-    type In<Space: Memory> = Self;
+    type In<X: Memory> = Self;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
         _: &'a Self,
-        _: &mut O,
+        _: &mut V,
         _: &mut Path,
     ) -> Result<Self, Error> {
         Ok(PhantomData)
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
         _: &mut Self,
         _: &'a Self,
-        _: &mut O,
+        _: &mut V,
         _: &mut Path,
     ) -> Result<(), Error> {
         Ok(())
@@ -68,12 +69,7 @@ impl<T: Load, const N: usize> Load for [T; N] {
             let built = (0..N)
                 .map(|index| {
                     let segment = index.to_string();
-                    let item = if T::IS_LEAF && l.has_layer_slot() {
-                        l.at_layer(&segment, T::load)
-                    } else {
-                        l.field(&segment, &segment, T::load)
-                    };
-                    children.ask(item)
+                    children.ask(l.field(&segment, &segment, T::load))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let built = children.node(built.into_iter().collect::<Option<Vec<T>>>())?;
@@ -83,62 +79,64 @@ impl<T: Load, const N: usize> Load for [T; N] {
 }
 
 impl<T: Transfer, const N: usize> Transfer for [T; N] {
-    type In<Space: Memory> = [T::In<Space>; N];
+    type In<X: Memory> = [T::In<X>; N];
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
+    ) -> Result<Self::In<New>, Error> {
         let items = from
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                path.push(&index.to_string(), |p| T::map::<From, To, O>(item, op, p))
+                path.push(&index.to_string(), |p| {
+                    T::map::<Old, New, V>(item, visitor, p)
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items.try_into().ok().expect("one item per element"))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         target
             .iter_mut()
-            .zip(patch.iter())
+            .zip(update.iter())
             .enumerate()
             .try_for_each(|(index, (t, d))| {
                 path.push(&index.to_string(), |p| {
-                    T::patch::<Target, Patch, O>(t, d, op, p)
+                    T::patch::<Old, New, V>(t, d, visitor, p)
                 })
             })
     }
 }
 
 impl<T: Transfer> Transfer for Option<T> {
-    type In<Space: Memory> = Option<T::In<Space>>;
+    type In<X: Memory> = Option<T::In<X>>;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
+    ) -> Result<Self::In<New>, Error> {
         from.as_ref()
-            .map(|item| T::map::<From, To, O>(item, op, path))
+            .map(|item| T::map::<Old, New, V>(item, visitor, path))
             .transpose()
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
-        match (target, patch) {
-            (Some(t), Some(d)) => T::patch::<Target, Patch, O>(t, d, op, path),
+        match (target, update) {
+            (Some(t), Some(d)) => T::patch::<Old, New, V>(t, d, visitor, path),
             (None, None) => Ok(()),
             _ => panic!("mismatched Option variants in Transfer::patch"),
         }
@@ -160,29 +158,29 @@ impl<A: Load, B: Load> Load for (A, B) {
 }
 
 impl<A: Transfer, B: Transfer> Transfer for (A, B) {
-    type In<Space: Memory> = (A::In<Space>, B::In<Space>);
+    type In<X: Memory> = (A::In<X>, B::In<X>);
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
-        let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
+    ) -> Result<Self::In<New>, Error> {
+        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
+        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
         Ok((a, b))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("0", |p| {
-            A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
         })?;
         path.push("1", |p| {
-            B::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
         })
     }
 }
@@ -203,33 +201,33 @@ impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
-    type In<Space: Memory> = (A::In<Space>, B::In<Space>, C::In<Space>);
+    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>);
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
-        let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
-        let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
+    ) -> Result<Self::In<New>, Error> {
+        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
+        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
+        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
         Ok((a, b, c))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("0", |p| {
-            A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
         })?;
         path.push("1", |p| {
-            B::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
         })?;
         path.push("2", |p| {
-            C::patch::<Target, Patch, O>(&mut target.2, &patch.2, op, p)
+            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
         })
     }
 }
@@ -251,37 +249,37 @@ impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, D) {
-    type In<Space: Memory> = (A::In<Space>, B::In<Space>, C::In<Space>, D::In<Space>);
+    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>);
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
-        let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
-        let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
-        let d = path.push("3", |p| D::map::<From, To, O>(&from.3, op, p))?;
+    ) -> Result<Self::In<New>, Error> {
+        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
+        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
+        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
+        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
         Ok((a, b, c, d))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("0", |p| {
-            A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
         })?;
         path.push("1", |p| {
-            B::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
         })?;
         path.push("2", |p| {
-            C::patch::<Target, Patch, O>(&mut target.2, &patch.2, op, p)
+            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
         })?;
         path.push("3", |p| {
-            D::patch::<Target, Patch, O>(&mut target.3, &patch.3, op, p)
+            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
         })
     }
 }
@@ -304,47 +302,41 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer for (A, B, C, D, E) {
-    type In<Space: Memory> = (
-        A::In<Space>,
-        B::In<Space>,
-        C::In<Space>,
-        D::In<Space>,
-        E::In<Space>,
-    );
+    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>);
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
-        let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
-        let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
-        let d = path.push("3", |p| D::map::<From, To, O>(&from.3, op, p))?;
-        let e = path.push("4", |p| E::map::<From, To, O>(&from.4, op, p))?;
+    ) -> Result<Self::In<New>, Error> {
+        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
+        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
+        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
+        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
+        let e = path.push("4", |p| E::map::<Old, New, V>(&from.4, visitor, p))?;
         Ok((a, b, c, d, e))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("0", |p| {
-            A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
         })?;
         path.push("1", |p| {
-            B::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
         })?;
         path.push("2", |p| {
-            C::patch::<Target, Patch, O>(&mut target.2, &patch.2, op, p)
+            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
         })?;
         path.push("3", |p| {
-            D::patch::<Target, Patch, O>(&mut target.3, &patch.3, op, p)
+            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
         })?;
         path.push("4", |p| {
-            E::patch::<Target, Patch, O>(&mut target.4, &patch.4, op, p)
+            E::patch::<Old, New, V>(&mut target.4, &update.4, visitor, p)
         })
     }
 }
@@ -370,52 +362,45 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D,
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfer> Transfer
     for (A, B, C, D, E, F)
 {
-    type In<Space: Memory> = (
-        A::In<Space>,
-        B::In<Space>,
-        C::In<Space>,
-        D::In<Space>,
-        E::In<Space>,
-        F::In<Space>,
-    );
+    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>, F::In<X>);
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
-        let a = path.push("0", |p| A::map::<From, To, O>(&from.0, op, p))?;
-        let b = path.push("1", |p| B::map::<From, To, O>(&from.1, op, p))?;
-        let c = path.push("2", |p| C::map::<From, To, O>(&from.2, op, p))?;
-        let d = path.push("3", |p| D::map::<From, To, O>(&from.3, op, p))?;
-        let e = path.push("4", |p| E::map::<From, To, O>(&from.4, op, p))?;
-        let f = path.push("5", |p| F::map::<From, To, O>(&from.5, op, p))?;
+    ) -> Result<Self::In<New>, Error> {
+        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
+        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
+        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
+        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
+        let e = path.push("4", |p| E::map::<Old, New, V>(&from.4, visitor, p))?;
+        let f = path.push("5", |p| F::map::<Old, New, V>(&from.5, visitor, p))?;
         Ok((a, b, c, d, e, f))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("0", |p| {
-            A::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, p)
+            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
         })?;
         path.push("1", |p| {
-            B::patch::<Target, Patch, O>(&mut target.1, &patch.1, op, p)
+            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
         })?;
         path.push("2", |p| {
-            C::patch::<Target, Patch, O>(&mut target.2, &patch.2, op, p)
+            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
         })?;
         path.push("3", |p| {
-            D::patch::<Target, Patch, O>(&mut target.3, &patch.3, op, p)
+            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
         })?;
         path.push("4", |p| {
-            E::patch::<Target, Patch, O>(&mut target.4, &patch.4, op, p)
+            E::patch::<Old, New, V>(&mut target.4, &update.4, visitor, p)
         })?;
         path.push("5", |p| {
-            F::patch::<Target, Patch, O>(&mut target.5, &patch.5, op, p)
+            F::patch::<Old, New, V>(&mut target.5, &update.5, visitor, p)
         })
     }
 }

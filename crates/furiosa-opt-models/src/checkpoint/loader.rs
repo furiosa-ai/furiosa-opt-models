@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
-use super::view::StoredEntry;
-use super::{Checkpoint, View};
+use super::view::Stored;
+use super::{Checkpoint, Children, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView};
 
@@ -122,11 +122,6 @@ impl<'a> Loader<'a> {
         self.cursor.config.as_deref()
     }
 
-    /// Whether a rolled layer stack has registered an index slot above the current position.
-    pub(crate) fn has_layer_slot(&self) -> bool {
-        self.cursor.layer_slot.is_some()
-    }
-
     /// Runs `visit` one field down: `tree` and `checkpoint` segments, both restored after it.
     pub(crate) fn field<R>(
         &mut self,
@@ -142,8 +137,8 @@ impl<'a> Loader<'a> {
         result
     }
 
-    /// Enters a rolled layer stack field: leaf stacks inside `visit` insert their layer index right
-    /// after this field's segment rather than at the leaf's tail.
+    /// Runs `visit` for a field that may be a stack: its leaves store each layer under this field's
+    /// segment and the layer's index, which [`Self::layers`] inserts.
     pub(crate) fn layered<R>(
         &mut self,
         tree: &str,
@@ -164,19 +159,44 @@ impl<'a> Loader<'a> {
         result
     }
 
-    /// Runs `visit` with `segment` inserted at the active rolled-layer slot.
-    pub(crate) fn at_layer<R>(&mut self, segment: &str, visit: impl FnOnce(&mut Self) -> R) -> R {
-        let (tree_pos, path_pos) = self
-            .cursor
-            .layer_slot
-            .take()
-            .expect("at_layer requires an active layered scope");
-        self.cursor.tree.insert(tree_pos, segment.into());
-        self.cursor.path.insert(path_pos, segment.into());
+    /// Runs `read` once for a leaf, or at each of the `depth` layers of a stack's; an update leaves
+    /// out the layers it lacks, and is `Missing` all of them when it holds none.
+    pub(crate) fn layers<T>(
+        &mut self,
+        depth: Option<usize>,
+        mut read: impl FnMut(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<Option<T>>, Error> {
+        let Some(depth) = depth else {
+            return Ok(vec![Some(read(self)?)]);
+        };
+        let start = self.read.len();
+        let mut children = Children::default();
+        let layers = (0..depth)
+            .map(|index| {
+                let layer = self.at_layer(index, |l| match l.optional {
+                    true => l.optional(&mut read),
+                    false => read(l).map(Some),
+                });
+                children.ask(layer)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let layers = children.node(layers.into_iter().collect::<Option<Vec<_>>>())?;
+        match layers.iter().all(Option::is_none) {
+            true => Err(Error::missing(self.read[start..].iter().cloned())),
+            false => Ok(layers),
+        }
+    }
+
+    /// Runs `visit` with `index` inserted at the stack's segment.
+    fn at_layer<R>(&mut self, index: usize, visit: impl FnOnce(&mut Self) -> R) -> R {
+        let slot = self.cursor.layer_slot.take();
+        let (tree, path) = slot.expect("a stack's leaf lies in a layered field");
+        self.cursor.tree.insert(tree, index.to_string());
+        self.cursor.path.insert(path, index.to_string());
         let result = visit(self);
-        self.cursor.path.remove(path_pos);
-        self.cursor.tree.remove(tree_pos);
-        self.cursor.layer_slot = Some((tree_pos, path_pos));
+        self.cursor.path.remove(path);
+        self.cursor.tree.remove(tree);
+        self.cursor.layer_slot = slot;
         result
     }
 
@@ -319,15 +339,13 @@ impl<'a> Loader<'a> {
     /// scalar's value is read this early: a weight's are left to a [`Reader`].
     pub(crate) fn tensor(&mut self) -> Result<(String, TensorView<'a>), Error> {
         let source = self.source;
-        let (name, entry) = self.find(|name| source.entry(name))?;
-        let view = entry.view(&name)?;
-        Ok((name, view))
+        self.find(|name| source.tensor(name))
     }
 
     /// A handle to `name`, whose header this loader found, for a leaf that reads its values later.
-    pub(crate) fn stored(&self, name: &str) -> Box<dyn StoredEntry> {
-        let entry = self.source.entry(name);
-        entry.expect("header found this tensor").share()
+    pub(crate) fn stored(&self, name: &str) -> Stored {
+        let stored = self.source.stored(name);
+        stored.expect("header found this tensor")
     }
 
     /// The dtype and shape of the tensor at the current name, read without its values.
@@ -363,7 +381,7 @@ impl<'a> Loader<'a> {
         }
         let stored = self.stored(&name);
         Ok(Arc::new(move || {
-            read(&stored.view(&name)?).map_err(|reason| Error::InvalidData {
+            read(&stored.view()).map_err(|reason| Error::InvalidData {
                 name: name.clone(),
                 reason,
             })
@@ -460,18 +478,12 @@ impl<'a> Loader<'a> {
         let copy = Self::join(&[own.clone(), rest.trim_start_matches('.').into()]);
         self.read(&name);
         let source = self.source;
-        let Some(stored) = source.entry(&copy) else {
+        let Some(stored) = source.tensor(&copy) else {
             return Ok(());
         };
         self.read(&copy);
-        let (target_name, target) = self.find(|n| source.entry(n))?;
-        let matches = stored.meta() == target.meta()
-            && match (stored.view(&copy), target.view(&target_name)) {
-                (Ok(a), Ok(b)) => a.data() == b.data(),
-                // Headers hold no values to compare.
-                _ => true,
-            };
-        match matches {
+        let (target_name, target) = self.tensor()?;
+        match stored == target {
             true => Ok(()),
             false => Err(Error::InvalidData {
                 name: copy,
@@ -567,45 +579,35 @@ mod tests {
     use super::Loader;
     use crate::Error;
     use crate::checkpoint::{Load, View};
-    use crate::tensor::{Dtype, Source, TensorMeta};
+    use crate::tensor::{Dtype, Source, Tensor, host};
     use furiosa_opt_std::prelude::*;
     use std::collections::BTreeMap;
 
     axes![Head = 4];
     type Leaf = Source<bf16, m![1], m![Head]>;
 
-    /// The leaf a load of a `weight` of `dtype` and `shape` parses from its header alone.
-    fn load(dtype: Dtype, shape: &[usize]) -> Result<Leaf, Error> {
-        let shape = shape.to_vec();
-        let headers = BTreeMap::from([("weight".to_owned(), TensorMeta { dtype, shape })]);
-        Loader::new(View::from_tensors(&headers))
-            .strict(|l| l.field("weight", "weight", Leaf::load))
-    }
-
-    /// Stage-1 header parsing refuses a non-float dtype or a wrong shape without reading values.
+    /// Stage 1 refuses a tensor of a non-float dtype or of another shape.
     #[test]
-    fn rejects_invalid_headers() {
-        for (dtype, shape) in [(Dtype::U8, &[4][..]), (Dtype::Bf16, &[2, 2])] {
+    fn rejects_invalid_headers() -> Result<(), Error> {
+        for (dtype, shape) in [(Dtype::U8, vec![4]), (Dtype::Bf16, vec![2, 2])] {
+            let weight = Tensor::<host::Dram>::empty(shape, dtype)?;
+            let tensors = BTreeMap::from([("weight".to_owned(), weight)]);
+            let loaded = Loader::new(View::from_tensors(&tensors))
+                .strict(|l| l.field("weight", "weight", Leaf::load));
             assert!(matches!(
-                load(dtype, shape),
+                loaded,
                 Err(Error::InvalidData { name, .. }) if name == "weight"
             ));
         }
-    }
-
-    /// A header parses as its leaf, whose values are refused when read.
-    #[test]
-    fn refuses_values_of_a_header() {
-        let leaf = load(Dtype::Bf16, &[4]).unwrap();
-        assert!(matches!(leaf.read(), Err(Error::InvalidInput(_))));
+        Ok(())
     }
 
     /// A vocabulary table of an update, which has no config, holds the rows it stores, at most the
     /// leaf's; one of a whole checkpoint needs the config's count.
     #[test]
     fn counts_the_vocabulary_rows_of_an_update() {
-        let headers = BTreeMap::<String, TensorMeta>::new();
-        let source = View::from_tensors(&headers);
+        let tensors = BTreeMap::<String, Tensor<host::Dram>>::new();
+        let source = View::from_tensors(&tensors);
         let rows = |mut loader: Loader<'_>, rows| loader.vocab_rows(&[rows, Head::SIZE], 8);
         assert_eq!(rows(Loader::delta(source), 6).unwrap(), 6);
         assert!(matches!(

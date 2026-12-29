@@ -5,7 +5,7 @@ use super::{block, panels::Panels};
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
@@ -19,7 +19,7 @@ mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
 #[derive(DeviceSend)]
-pub struct Mlp<H: AxisName, I: AxisName, Space: Memory = Hbm> {
+pub struct Mlp<H: AxisName, I: AxisName, Space: Memory = Dram> {
     pub gate_proj: Panels<H, I, Space>,
     pub up_proj: Panels<H, I, Space>,
     pub down_proj: Down<I, H, Space>,
@@ -369,7 +369,7 @@ mod tests {
                 key: projection(&mut device).await,
                 value: projection(&mut device).await,
             };
-            let norm = Norm::<crate::tensor::memory::Hbm>::new(Weight::new(
+            let norm = Norm::<crate::tensor::memory::Dram>::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],

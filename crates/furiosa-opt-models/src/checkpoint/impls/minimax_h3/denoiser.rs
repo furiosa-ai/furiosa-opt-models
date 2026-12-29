@@ -110,7 +110,7 @@ parameters! {
 
 parameters! {
     [Projection; View] BlockedHeadProjection<Projection, View>;
-    In<Space> = BlockedHeadProjection<Projection::In<Space>, View>;
+    In<X> = BlockedHeadProjection<Projection::In<X>, View>;
     { projection: Projection = ""; reshape: Reshape::new() }
 }
 

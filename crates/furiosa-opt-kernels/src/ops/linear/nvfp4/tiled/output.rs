@@ -7,13 +7,13 @@ use crate::Module;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 
 #[derive(DeviceSend)]
-pub struct Output<I: AxisName, O: AxisName, Space: Memory = Hbm> {
+pub struct Output<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }
 pub type Stored<I, O> = m![I / (I / 2), O / 256, I % (I / 2) / 128, O % 256, I % 128];

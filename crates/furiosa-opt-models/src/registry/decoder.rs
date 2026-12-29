@@ -12,93 +12,93 @@ use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Hbm>,
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
+        llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Dram>,
+        llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Dram>,
     >(<llama::nvfp4::Size<"8B">>::SIZE, llama_nvfp4),
     Implementation::of::<llama::fp8::ForCausalLM>(<llama::fp8::Size<"8B">>::SIZE, llama_fp8),
-    Implementation::of::<Model<llama::Size<"8B">, form::Affine, Hbm>>(
+    Implementation::of::<Model<llama::Size<"8B">, form::Affine, Dram>>(
         <llama::Size<"8B">>::SIZE,
         root::<llama::Size<"8B">, form::Affine>,
     ),
 ];
 
 pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<
-    Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
+    Model<llama::Size<"Mistral-7B">, form::Affine, Dram>,
 >(
     <llama::Size<"Mistral-7B">>::SIZE,
     root::<llama::Size<"Mistral-7B">, form::Affine>,
 )];
 
 pub(super) const QWEN3: &[Implementation] = &[
-    Implementation::of::<Model<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"0.6B">, form::Affine, Dram>>(
         <qwen3::Size<"0.6B">>::SIZE,
         root::<qwen3::Size<"0.6B">, form::Affine>,
     ),
-    Implementation::of::<Model<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"1.7B">, form::Affine, Dram>>(
         <qwen3::Size<"1.7B">>::SIZE,
         root::<qwen3::Size<"1.7B">, form::Affine>,
     ),
-    Implementation::of::<Model<qwen3::Size<"4B">, form::Affine, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"4B">, form::Affine, Dram>>(
         <qwen3::Size<"4B">>::SIZE,
         root::<qwen3::Size<"4B">, form::Affine>,
     ),
-    Implementation::of::<Model<qwen3::Size<"8B">, form::Affine, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"8B">, form::Affine, Dram>>(
         <qwen3::Size<"8B">>::SIZE,
         root::<qwen3::Size<"8B">, form::Affine>,
     ),
     Implementation::of::<qwen3::fp8::ForCausalLM>(<qwen3::Size<"8B">>::SIZE, qwen3_fp8),
-    Implementation::of::<Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"0.6B">, form::ChannelScaled, Dram>>(
         <qwen3::Size<"0.6B">>::SIZE,
         root::<qwen3::Size<"0.6B">, form::ChannelScaled>,
     ),
-    Implementation::of::<Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"1.7B">, form::ChannelScaled, Dram>>(
         <qwen3::Size<"1.7B">>::SIZE,
         root::<qwen3::Size<"1.7B">, form::ChannelScaled>,
     ),
-    Implementation::of::<Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>>(
+    Implementation::of::<Model<qwen3::Size<"4B">, form::ChannelScaled, Dram>>(
         <qwen3::Size<"4B">>::SIZE,
         root::<qwen3::Size<"4B">, form::ChannelScaled>,
     ),
 ];
 
 pub(super) const QWEN3_BASE: &[Implementation] = &[
-    Implementation::of::<Base<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+    Implementation::of::<Base<qwen3::Size<"0.6B">, form::Affine, Dram>>(
         <qwen3::Size<"0.6B">>::SIZE,
         base::<qwen3::Size<"0.6B">, form::Affine>,
     ),
-    Implementation::of::<Base<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+    Implementation::of::<Base<qwen3::Size<"1.7B">, form::Affine, Dram>>(
         <qwen3::Size<"1.7B">>::SIZE,
         base::<qwen3::Size<"1.7B">, form::Affine>,
     ),
-    Implementation::of::<Base<qwen3::Size<"4B">, form::Affine, Hbm>>(
+    Implementation::of::<Base<qwen3::Size<"4B">, form::Affine, Dram>>(
         <qwen3::Size<"4B">>::SIZE,
         base::<qwen3::Size<"4B">, form::Affine>,
     ),
-    Implementation::of::<Base<qwen3::Size<"8B">, form::Affine, Hbm>>(
+    Implementation::of::<Base<qwen3::Size<"8B">, form::Affine, Dram>>(
         <qwen3::Size<"8B">>::SIZE,
         base::<qwen3::Size<"8B">, form::Affine>,
     ),
 ];
 
 pub(super) const QWEN3_CLASSIFIER: &[Implementation] = &[
-    Implementation::of::<Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+    Implementation::of::<Classifier<qwen3::Size<"0.6B">, form::Affine, Dram>>(
         <qwen3::Size<"0.6B">>::SIZE,
         root::<qwen3::Size<"0.6B">, form::Affine>,
     ),
-    Implementation::of::<Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+    Implementation::of::<Classifier<qwen3::Size<"1.7B">, form::Affine, Dram>>(
         <qwen3::Size<"1.7B">>::SIZE,
         root::<qwen3::Size<"1.7B">, form::Affine>,
     ),
-    Implementation::of::<Classifier<qwen3::Size<"4B">, form::Affine, Hbm>>(
+    Implementation::of::<Classifier<qwen3::Size<"4B">, form::Affine, Dram>>(
         <qwen3::Size<"4B">>::SIZE,
         root::<qwen3::Size<"4B">, form::Affine>,
     ),
-    Implementation::of::<Classifier<qwen3::Size<"8B">, form::Affine, Hbm>>(
+    Implementation::of::<Classifier<qwen3::Size<"8B">, form::Affine, Dram>>(
         <qwen3::Size<"8B">>::SIZE,
         root::<qwen3::Size<"8B">, form::Affine>,
     ),
@@ -108,7 +108,7 @@ impl Implementation {
     /// The decoder implementation for canonical HBM type `D`.
     const fn of<D>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
-        D: Transfer<In<Hbm> = D> + Root + 'static,
+        D: Transfer<In<Dram> = D> + Root + 'static,
         D::In<Lazy>: Load,
         D::In<Delta>: Load,
         D::In<Staged>: Send + Sync + 'static,
@@ -119,11 +119,11 @@ impl Implementation {
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A, F>(size: &'static str, match_checkpoint: Matcher) -> Self
     where
-        A: Transfer<In<Hbm> = A> + Root + 'static,
+        A: Transfer<In<Dram> = A> + Root + 'static,
         A::In<Lazy>: Load,
         A::In<Delta>: Load,
         A::In<Staged>: Send + Sync + 'static,
-        F: Transfer<In<Hbm> = F> + Root + 'static,
+        F: Transfer<In<Dram> = F> + Root + 'static,
         F::In<Lazy>: Load,
         F::In<Delta>: Load,
         F::In<Staged>: Send + Sync + 'static,
@@ -242,7 +242,8 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
-    use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
+    use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
+    use crate::checkpoint::{Checkpoint, Load, Loader, View};
     use crate::model::decoder::{Output, Packed, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
@@ -279,20 +280,20 @@ pub(super) mod tests {
     }
 
     impl<const LARGE: bool> Transfer for Fixture<LARGE> {
-        type In<Space: Memory> = Self;
+        type In<X: Memory> = Self;
 
-        fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
             _: &'a Self,
-            _: &mut O,
+            _: &mut V,
             _: &mut Path,
         ) -> Result<Self, Error> {
             Ok(Self)
         }
 
-        fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+        fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
             _: &mut Self,
             _: &'a Self,
-            _: &mut O,
+            _: &mut V,
             _: &mut Path,
         ) -> Result<(), Error> {
             Ok(())

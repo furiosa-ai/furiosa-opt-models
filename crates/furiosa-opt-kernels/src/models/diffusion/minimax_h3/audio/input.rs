@@ -18,15 +18,12 @@ use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::Lifted;
 use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
 use crate::tensor::Weight;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 
-/// The folded input convolution with both leaves in memory `Space`, replicated on chips `C`.
-pub type Input<C = Chip, Space = Hbm> = Folded<
-    C,
-    <Space as Memory>::Tensor<bf16, C, Layout>,
-    <Space as Memory>::Tensor<f32, C, BiasLayout>,
->;
+/// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
+pub type Input<C = Chip, X = Dram> =
+    Folded<C, <X as Memory>::Tensor<bf16, C, Layout>, <X as Memory>::Tensor<f32, C, BiasLayout>>;
 
 /// A folded coefficient image and the unchanged first-convolution bias, owned or borrowed.
 ///

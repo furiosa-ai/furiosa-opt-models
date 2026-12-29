@@ -19,8 +19,7 @@ use crate::ops::{
     recurrent::SelectiveScan,
 };
 use crate::tensor::Weight;
-use crate::tensor::memory::Memory;
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::memory::{Memory, ScalarTensor};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
@@ -218,12 +217,8 @@ impl Geometry for Size<"130m"> {
     type Hidden = geometry::Hidden<768>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, Space: Memory> = RmsNorm<
-        W,
-        EPSILON,
-        m![1],
-        Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
-    >;
+    type Norm<W: AxisName, X: Memory> =
+        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
     const LAYERS: usize = 24;
     const EPSILON: usize = EPSILON;

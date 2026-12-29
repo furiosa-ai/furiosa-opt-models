@@ -19,7 +19,8 @@
 //!   [`output`](Prepared::output) writes it into an existing tensor.
 //! - A [`Tensor`] on a device names where its elements lie with [`Mapping`]s, as `mapping` returns
 //!   them.
-//! - [`copy`] moves bytes between tensors of one device without the host.
+//! - [`to_device`], [`to_host`] and [`copy`] move the bytes of many tensors in one batch: from host
+//!   memory, to it, and between tensors of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and packs them, then
@@ -58,6 +59,5 @@ pub use model::diffusion::Diffusion;
 pub use model::encoder::{Audio, Vision};
 pub use model::{decoder, diffusion, encoder};
 pub use tensor::{
-    Dtype, HostMemory, Memory, Replicated, Tensor, ToDevice, ToHost, copy, device, download, host,
-    into_host, upload,
+    Dtype, HostMemory, Memory, Tensor, ToDevice, ToHost, copy, device, host, to_device, to_host,
 };

@@ -11,7 +11,7 @@ use super::Placement;
 use crate::modules::diffusion;
 use crate::ops::linear::{Linear, modulation, split};
 use crate::ops::normalization::adaptive;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::quant::split::{Sides, Stacked};
 use furiosa_opt_std::prelude::*;
@@ -34,17 +34,17 @@ pub struct Embeddings<
 }
 
 /// BF16 prompt rows times a BF16 matrix, with the FP32 bias added before the BF16 rounding.
-pub type Text<In = Condition, Out = Width, C = Chips, Space = Hbm> = split::Biased<
+pub type Text<In = Condition, Out = Width, C = Chips, X = Dram> = split::Biased<
     In,
     Out,
     C,
-    Linear<In, Out, C, <Space as Memory>::Tensor<bf16, C, m![Out, In]>>,
-    <Space as Memory>::Tensor<f32, C, m![Out]>,
+    Linear<In, Out, C, <X as Memory>::Tensor<bf16, C, m![Out, In]>>,
+    <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
 /// FP32 input and coefficient values split into BF16 parts; the result rounds once to BF16.
 /// Its stored matrix is `[Out, In]`; its prepared image is `[2*Out, 2*In]`.
-pub type Input<In, Out = Width, C = Chips, Space = Hbm> = split::ResidentEmbedding<
+pub type Input<In, Out = Width, C = Chips, X = Dram> = split::ResidentEmbedding<
     In,
     Out,
     C,
@@ -52,26 +52,26 @@ pub type Input<In, Out = Width, C = Chips, Space = Hbm> = split::ResidentEmbeddi
         Sides<In>,
         Stacked<Out>,
         C,
-        <Space as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
     >,
-    <Space as Memory>::Tensor<f32, C, m![Out]>,
+    <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
 /// Cosines then sines, an FP32 projection, FP32 SiLU, and an FP32 projection. The two projections
 /// use the ordinary split loader, under the checkpoint's actual `proj_in` and `proj_out` names.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Timesteps<Hidden = Width, Out = Time, C = Chips, Space = Hbm> = split::TimeEmbedding<
+pub type Timesteps<Hidden = Width, Out = Time, C = Chips, X = Dram> = split::TimeEmbedding<
     Hidden,
     Out,
     C,
-    TimestepProjection<split::Sinusoid, Hidden, C, Space>,
-    TimestepProjection<Hidden, Out, C, Space>,
-    <Space as Memory>::Tensor<f32, C, m![{ Symbol<split::Frequency> }]>,
+    TimestepProjection<split::Sinusoid, Hidden, C, X>,
+    TimestepProjection<Hidden, Out, C, X>,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<split::Frequency> }]>,
 >;
 
 /// Timestep projections write and combine stacked FP32 sums before the next activation.
-type TimestepProjection<In, Out, C, Space> = split::Embedding<
+type TimestepProjection<In, Out, C, X> = split::Embedding<
     In,
     Out,
     C,
@@ -79,53 +79,48 @@ type TimestepProjection<In, Out, C, Space> = split::Embedding<
         Sides<In>,
         Stacked<Out>,
         C,
-        <Space as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
     >,
-    <Space as Memory>::Tensor<f32, C, m![Out]>,
+    <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
 /// Video uses timestep 0 and projects to a 2×2 patch of the 24-channel latent.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, Space = Hbm> =
-    diffusion::Head<Modulation<0, T, W, C, Space>, Norm<W, C, Space>, Output<O, W, C, Space>>;
+pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Dram> =
+    diffusion::Head<Modulation<0, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// Audio uses timestep 1 and projects to the stereo decoder's 32-channel latent.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, Space = Hbm> =
-    diffusion::Head<Modulation<1, T, W, C, Space>, Norm<W, C, Space>, Output<O, W, C, Space>>;
+pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Dram> =
+    diffusion::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// One timestep's final shift/scale: FP32 SiLU, BF16 rounding, biased BF16 projection, BF16 result.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, Space = Hbm> =
+pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram> =
     modulation::HeadModulation<
         In,
         W,
         STEP,
         C,
-        <Space as Memory>::Tensor<bf16, C, m![{ Symbol<modulation::ShiftScale<W>> }, In]>,
-        <Space as Memory>::Tensor<f32, C, m![{ Symbol<modulation::ShiftScale<W>> }, 1 # 8]>,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<modulation::ShiftScale<W>> }, In]>,
+        <X as Memory>::Tensor<f32, C, m![{ Symbol<modulation::ShiftScale<W>> }, 1 # 8]>,
     >;
 
 /// RMS normalization rounds to BF16 before shift/scale modulation, which rounds again.
-pub type Norm<W = Width, C = Chips, Space = Hbm> =
-    adaptive::FinalNorm<W, EPSILON, C, <Space as Memory>::Tensor<bf16, C, m![W]>>;
+pub type Norm<W = Width, C = Chips, X = Dram> =
+    adaptive::FinalNorm<W, EPSILON, C, <X as Memory>::Tensor<bf16, C, m![W]>>;
 
 /// BF16 hidden rows times the FP32 matrix's BF16 high/low images, summed with FP32 bias into
 /// FP32 velocities. Its prepared coefficient image is `[2*Out, In]`.
-pub type Output<Out, In = Width, C = Chips, Space = Hbm> = split::Precise<
+pub type Output<Out, In = Width, C = Chips, X = Dram> = split::Precise<
     In,
     Out,
     C,
-    Linear<
-        In,
-        Stacked<Out>,
-        C,
-        <Space as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, In]>,
-    >,
-    <Space as Memory>::Tensor<f32, C, m![Out]>,
+    Linear<In, Stacked<Out>, C, <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, In]>>,
+    <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
 axes![

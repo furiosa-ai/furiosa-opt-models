@@ -1,7 +1,6 @@
 //! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for custom-load
 //! head, LoRA, and MoE routing modules.
 
-use furiosa_opt_kernels::tensor::memory::Memory;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -11,17 +10,16 @@ use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
 use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
 use furiosa_opt_kernels::ops::reduction::Argmax;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 use super::super::{
-    HostReader, RawReader, Target, host_vec, load_host, load_host_const, mapped, ready_vec,
+    HostReader, RawReader, Target, Values, host_vec, load_host, load_host_const, mapped, ready_vec,
 };
 use crate::Error;
-use crate::checkpoint::{
-    Checkpoint, Children, LeafOp, Load, Loader, PatchOp, Path, Transfer, lay_out,
-};
+use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Delta, Lazy, Source, TensorView};
 
 // Valid classifier label counts are 1..=COLUMNS, so COLUMNS + 1 marks an untouched delta slice.
@@ -46,7 +44,7 @@ fn vocab_table<V: AxisName, H: AxisName>(
     }
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name)?;
+        let view = stored.view();
         let total = V::SIZE * H::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -101,7 +99,7 @@ where
 
 leaves! {
     [Head, Select; H: AxisName, V: AxisName] Greedy<H, V, Head, Select>;
-    In<Space> = Greedy<H, V, Head::In<Space>, Select::In<Space>>;
+    In<X> = Greedy<H, V, Head::In<X>, Select::In<X>>;
     Greedy::new { head: Head, argmax: Select }
 }
 
@@ -123,9 +121,9 @@ fn token_id(tokenizer: &serde_json::Value, token: &str) -> Option<usize> {
 /// A reader of row `index`, `width` values long, of the float tensor `name`, whose header `loader`
 /// checked.
 fn float_row(loader: &Loader<'_>, name: &str, index: usize, width: usize) -> RawReader<f32> {
-    let (name, stored) = (name.to_owned(), loader.stored(name));
+    let stored = loader.stored(name);
     Arc::new(move || {
-        let view = stored.view(&name)?;
+        let view = stored.view();
         let bytes = width * view.dtype().size();
         let row = &view.data()[index * bytes..][..bytes];
         let row = TensorView::new(view.dtype(), vec![width], row)?;
@@ -354,21 +352,23 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
     }
 }
 
-impl<H: AxisName> Transfer for Classifier<H, Hbm> {
-    type In<Space: Memory> = Classifier<H, Space>;
+impl<H: AxisName> Transfer for Classifier<H, Dram> {
+    type In<X: Memory> = Classifier<H, X>;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
+    ) -> Result<Self::In<New>, Error> {
         let weight = from
             .0
             .weight
             .iter()
             .enumerate()
             .map(|(label, row)| {
-                path.push(&label.to_string(), |p| op.leaf::<f32, m![1], m![H]>(row, p))
+                path.push(&label.to_string(), |p| {
+                    visitor.leaf::<f32, m![1], m![H]>(row, p)
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let bias = path.push("bias", |p| {
@@ -377,7 +377,9 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
                 .iter()
                 .enumerate()
                 .map(|(label, row)| {
-                    p.push(&label.to_string(), |p| op.leaf::<f32, m![1], m![4]>(row, p))
+                    p.push(&label.to_string(), |p| {
+                        visitor.leaf::<f32, m![1], m![4]>(row, p)
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -387,13 +389,13 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
         )))
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
-        let weight_len = patch.0.weight.len();
+        let weight_len = update.0.weight.len();
         if weight_len != UNTOUCHED_LABELS {
             if weight_len != target.0.weight.len() {
                 return Err(Error::InvalidData {
@@ -408,16 +410,16 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
                 .0
                 .weight
                 .iter_mut()
-                .zip(patch.0.weight.iter())
+                .zip(update.0.weight.iter())
                 .enumerate()
             {
                 path.push(&label.to_string(), |p| {
-                    op.leaf::<f32, m![1], m![H]>(t, d, p)
+                    visitor.leaf::<f32, m![1], m![H]>(t, d, p)
                 })?;
             }
         }
         path.push("bias", |p| {
-            let bias_len = patch.0.bias.len();
+            let bias_len = update.0.bias.len();
             if bias_len == UNTOUCHED_LABELS {
                 return Ok(());
             }
@@ -434,11 +436,11 @@ impl<H: AxisName> Transfer for Classifier<H, Hbm> {
                 .0
                 .bias
                 .iter_mut()
-                .zip(patch.0.bias.iter())
+                .zip(update.0.bias.iter())
                 .enumerate()
             {
                 p.push(&label.to_string(), |p| {
-                    op.leaf::<f32, m![1], m![4]>(t, d, p)
+                    visitor.leaf::<f32, m![1], m![4]>(t, d, p)
                 })?;
             }
             Ok(())
@@ -545,16 +547,8 @@ fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
     a: RawReader<bf16>,
     b: RawReader<bf16>,
 ) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let lora_a = Source::new(move || {
-        Ok(lay_out::<bf16, Chip, m![K, In], m![K, In]>(
-            HostTensor::from_vec(a()?),
-        ))
-    });
-    let lora_b = Source::new(move || {
-        Ok(lay_out::<bf16, Chip, m![Out, K], m![Out, K]>(
-            HostTensor::from_vec(b()?),
-        ))
-    });
+    let lora_a = Source::new([Some(Values::<bf16, Chip, m![K, In]>::image(a))]);
+    let lora_b = Source::new([Some(Values::<bf16, Chip, m![Out, K]>::image(b))]);
     Term {
         lora_a: Affine::new(lora_a, ()),
         lora_b: Affine::new(lora_b, ()),
@@ -573,18 +567,18 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
 }
 
 impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
-    type In<Space: Memory> = Term<A::In<Space>, B::In<Space>>;
+    type In<X: Memory> = Term<A::In<X>, B::In<X>>;
 
-    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
-        from: &'a Self::In<From>,
-        op: &mut O,
+    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
+        from: &'a Self::In<Old>,
+        visitor: &mut V,
         path: &mut Path,
-    ) -> Result<Self::In<To>, Error> {
+    ) -> Result<Self::In<New>, Error> {
         let lora_a = path.push("lora_a", |p| {
-            A::map::<From, To, O>(&from.lora_a.weight, op, p)
+            A::map::<Old, New, V>(&from.lora_a.weight, visitor, p)
         })?;
         let lora_b = path.push("lora_b", |p| {
-            B::map::<From, To, O>(&from.lora_b.weight, op, p)
+            B::map::<Old, New, V>(&from.lora_b.weight, visitor, p)
         })?;
         Ok(Term {
             lora_a: Affine::new(lora_a, ()),
@@ -592,17 +586,17 @@ impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
         })
     }
 
-    fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
-        target: &mut Self::In<Target>,
-        patch: &'a Self::In<Patch>,
-        op: &mut O,
+    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
+        target: &mut Self::In<Old>,
+        update: &'a Self::In<New>,
+        visitor: &mut V,
         path: &mut Path,
     ) -> Result<(), Error> {
         path.push("lora_a", |p| {
-            A::patch::<Target, Patch, O>(&mut target.lora_a.weight, &patch.lora_a.weight, op, p)
+            A::patch::<Old, New, V>(&mut target.lora_a.weight, &update.lora_a.weight, visitor, p)
         })?;
         path.push("lora_b", |p| {
-            B::patch::<Target, Patch, O>(&mut target.lora_b.weight, &patch.lora_b.weight, op, p)
+            B::patch::<Old, New, V>(&mut target.lora_b.weight, &update.lora_b.weight, visitor, p)
         })
     }
 }
@@ -661,7 +655,7 @@ where
 
 leaves! {
     [Ranks; Experts, Selected, C] TopK<Experts, Selected, C, Ranks>;
-    In<Space> = TopK<Experts, Selected, C, Ranks::In<Space>>;
+    In<X> = TopK<Experts, Selected, C, Ranks::In<X>>;
     TopK::new { ranks: Ranks }
 }
 

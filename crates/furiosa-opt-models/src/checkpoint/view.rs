@@ -1,7 +1,6 @@
 //! What a load reads: documents and tensors by name, and the quantization the load applies to them.
 //!
-//! - A [`View`] hides which memory a tensor lies in and whether an entry is its header alone, so
-//!   one parser checks all; reading the values of a header fails.
+//! - A [`View`] hides which memory a tensor lies in, so one parser checks all.
 //! - A view reads one document as its config: `config.json` unless [`View::configured`] names
 //!   another. A view of tensors alone, which update a loaded model, reads a null config.
 //! - Neither knows a quantization: [`View::quantized`] adds the one a load asks for.
@@ -12,69 +11,65 @@ use serde_json::Value;
 
 use super::{Checkpoint, Quantization};
 use crate::Error;
-#[cfg(test)]
-use crate::tensor::TensorMeta;
-use crate::tensor::{Dtype, HostMemory, Tensor, TensorView};
+use crate::tensor::{Dtype, HostMemory, Tensor, TensorView, host};
 
 static NO_CONFIG: Value = Value::Null;
 
 static NO_CONFIGS: BTreeMap<String, Value> = BTreeMap::new();
 
-/// One checkpoint entry: a header, and the values it describes when the checkpoint holds them.
-pub(crate) trait StoredEntry: Send + Sync + 'static {
-    fn meta(&self) -> (Dtype, &[usize]);
-
-    /// The entry's values, refused for a header; `name` is what the refusal calls it.
-    fn view(&self, name: &str) -> Result<TensorView<'_>, Error>;
-
-    /// Another handle to the same values, for a leaf that reads them after the parse.
-    fn share(&self) -> Box<dyn StoredEntry>;
+/// Another handle to a stored tensor's values, for a leaf that reads them after the parse.
+pub(crate) enum Stored {
+    Storage(Tensor<host::Storage>),
+    Dram(Tensor<host::Dram>),
 }
 
-impl<Space: HostMemory> StoredEntry for Tensor<Space> {
-    fn meta(&self) -> (Dtype, &[usize]) {
-        (self.dtype(), self.shape())
-    }
-
-    fn view(&self, _: &str) -> Result<TensorView<'_>, Error> {
-        Ok(Tensor::view(self))
-    }
-
-    fn share(&self) -> Box<dyn StoredEntry> {
-        Box::new(self.clone())
+impl Stored {
+    pub(crate) fn view(&self) -> TensorView<'_> {
+        match self {
+            Self::Storage(tensor) => tensor.view(),
+            Self::Dram(tensor) => tensor.view(),
+        }
     }
 }
 
-#[cfg(test)]
-impl StoredEntry for TensorMeta {
-    fn meta(&self) -> (Dtype, &[usize]) {
-        (self.dtype, &self.shape)
-    }
-
-    fn view(&self, name: &str) -> Result<TensorView<'_>, Error> {
-        Err(Error::InvalidInput(format!(
-            "{name} is a header without values"
-        )))
-    }
-
-    fn share(&self) -> Box<dyn StoredEntry> {
-        Box::new(self.clone())
-    }
+/// Tensors by name, all in one memory the host reads.
+#[derive(Clone, Copy)]
+pub enum Entries<'a> {
+    Storage(&'a BTreeMap<String, Tensor<host::Storage>>),
+    Dram(&'a BTreeMap<String, Tensor<host::Dram>>),
 }
 
-trait Entries {
-    fn find(&self, name: &str) -> Option<&dyn StoredEntry>;
-
-    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_>;
-}
-
-impl<T: StoredEntry> Entries for BTreeMap<String, T> {
-    fn find(&self, name: &str) -> Option<&dyn StoredEntry> {
-        self.get(name).map(|entry| entry as &dyn StoredEntry)
+impl<'a> Entries<'a> {
+    fn stored(self, name: &str) -> Option<Stored> {
+        match self {
+            Self::Storage(tensors) => tensors.get(name).cloned().map(Stored::Storage),
+            Self::Dram(tensors) => tensors.get(name).cloned().map(Stored::Dram),
+        }
     }
 
-    fn names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
-        Box::new(self.keys().map(String::as_str))
+    fn tensor(self, name: &str) -> Option<TensorView<'a>> {
+        match self {
+            Self::Storage(tensors) => tensors.get(name).map(Tensor::view),
+            Self::Dram(tensors) => tensors.get(name).map(Tensor::view),
+        }
+    }
+
+    fn header(self, name: &str) -> Option<(Dtype, &'a [usize])> {
+        match self {
+            Self::Storage(tensors) => tensors.get(name).map(|t| (t.dtype(), t.shape())),
+            Self::Dram(tensors) => tensors.get(name).map(|t| (t.dtype(), t.shape())),
+        }
+    }
+
+    fn names(self) -> impl Iterator<Item = &'a str> {
+        let (storage, dram) = match self {
+            Self::Storage(tensors) => (Some(tensors.keys()), None),
+            Self::Dram(tensors) => (None, Some(tensors.keys())),
+        };
+        let storage = storage.into_iter().flatten();
+        storage
+            .chain(dram.into_iter().flatten())
+            .map(String::as_str)
     }
 }
 
@@ -84,7 +79,7 @@ pub(crate) struct View<'a> {
     configs: &'a BTreeMap<String, Value>,
     /// The document the load reads as its config.
     document: &'a str,
-    entries: &'a dyn Entries,
+    entries: Entries<'a>,
     quantization: Option<Quantization>,
 }
 
@@ -100,11 +95,11 @@ impl Checkpoint {
 
 impl<'a> View<'a> {
     /// `tensors` alone, with a null config.
-    pub(crate) fn from_tensors<T: StoredEntry>(tensors: &'a BTreeMap<String, T>) -> Self {
+    pub(crate) fn from_tensors<X: HostMemory>(tensors: &'a BTreeMap<String, Tensor<X>>) -> Self {
         Self {
             configs: &NO_CONFIGS,
             document: "config.json",
-            entries: tensors,
+            entries: X::entries(tensors),
             quantization: None,
         }
     }
@@ -178,15 +173,21 @@ impl<'a> View<'a> {
     }
 
     pub(crate) fn contains(self, name: &str) -> bool {
-        self.entry(name).is_some()
+        self.header(name).is_some()
     }
 
-    pub(crate) fn entry(self, name: &str) -> Option<&'a dyn StoredEntry> {
-        self.entries.find(name)
+    /// Another handle to tensor `name`.
+    pub(crate) fn stored(self, name: &str) -> Option<Stored> {
+        self.entries.stored(name)
+    }
+
+    /// Tensor `name`'s values, borrowed with their dtype and shape.
+    pub(crate) fn tensor(self, name: &str) -> Option<TensorView<'a>> {
+        self.entries.tensor(name)
     }
 
     /// Tensor `name`'s dtype and shape, read without its values.
     pub(crate) fn header(self, name: &str) -> Option<(Dtype, &'a [usize])> {
-        self.entry(name).map(StoredEntry::meta)
+        self.entries.header(name)
     }
 }

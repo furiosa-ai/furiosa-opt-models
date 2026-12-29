@@ -12,7 +12,7 @@ use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
@@ -32,10 +32,10 @@ type P = Parallel<4>;
 
 /// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
 pub(crate) struct Encoder {
-    embedding: text::Embedding<P, Hbm>,
+    embedding: text::Embedding<P, Dram>,
     rotation: Arc<RotationTable>,
     mask: Arc<DiagonalMask>,
-    resident: Vec<text::Layer<P, Hbm>>,
+    resident: Vec<text::Layer<P, Dram>>,
     streamed: Vec<text::Layer<P, Staged>>,
     capacity: usize,
     fit: Fit,
@@ -232,7 +232,7 @@ impl Encoder {
         &self,
         device: &mut Device,
         at: usize,
-    ) -> Result<text::Layer<P, Hbm>, Error> {
+    ) -> Result<text::Layer<P, Dram>, Error> {
         upload::<text::Layer<P>>(&self.streamed[at - self.resident.len()], device)
     }
 }

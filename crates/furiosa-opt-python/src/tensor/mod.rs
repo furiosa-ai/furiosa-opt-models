@@ -55,7 +55,7 @@ enum TensorMemory {
 }
 
 /// Bytes the values of `tensor` span, on each chip.
-fn nbytes<Space: models::Memory>(tensor: &models::Tensor<Space>) -> usize {
+fn nbytes<X: models::Memory>(tensor: &models::Tensor<X>) -> usize {
     (tensor.shape().iter()).fold(tensor.dtype().size(), |size, &axis| size * axis)
 }
 
@@ -655,7 +655,7 @@ impl Tensor {
 
     pub(super) fn from_host(tensor: models::Tensor<models::host::Dram>) -> Self {
         let (shape, dtype) = (tensor.shape().to_vec(), tensor.dtype());
-        Self::from_host_buffer(models::into_host(tensor), shape, dtype)
+        Self::from_host_buffer(tensor.into(), shape, dtype)
     }
 
     pub(super) fn from_device(tensor: models::Tensor) -> Self {
@@ -712,17 +712,17 @@ impl Tensor {
         target: &models::Tensor,
     ) -> PyResult<Submitted> {
         let (source, shape, dtype) = self.as_host()?;
-        let mut target =
-            models::Replicated::new(target.clone(), shape, dtype).map_err(Error::from)?;
+        Self::alike(target, shape, dtype)?;
         if source.len() == 0 {
             return Ok(Submitted::ended());
         }
-        let memory = Arc::clone(&source.memory);
+        let (memory, mut target) = (Arc::clone(&source.memory), target.clone());
         let bytes = source.bytes.clone();
         let copy = device.transfer(py, async move |device| {
             let memory = memory.lend()?;
             let host = memory.slice(bytes)?;
-            Ok::<_, Error>(target.upload(device, host)?)
+            let copy = models::ToDevice::from_slice(host, shape, dtype, device);
+            Ok::<_, Error>(copy.output(&mut target).submit())
         })?;
         Submitted::on(py, copy, [source])
     }
@@ -734,7 +734,7 @@ impl Tensor {
         target: &Tensor,
     ) -> PyResult<Submitted> {
         let (host, shape, dtype) = target.as_host()?;
-        let source = models::Replicated::new(source.clone(), shape, dtype).map_err(Error::from)?;
+        Self::alike(source, shape, dtype)?;
         if host.len() == 0 {
             return Ok(Submitted::ended());
         }
@@ -743,9 +743,18 @@ impl Tensor {
         let copy = device.transfer(py, async move |device| {
             let mut memory = memory.lend()?;
             let host = memory.slice_mut(bytes)?;
-            Ok::<_, Error>(source.download(device, host)?)
+            Ok::<_, Error>(source.to_host(device).output(host).submit())
         })?;
         Submitted::on(py, copy, [host])
+    }
+
+    /// Refuses `placed` unless it has the shape and dtype of the host values a copy moves.
+    fn alike(placed: &models::Tensor, shape: &[usize], dtype: Dtype) -> Result<(), Error> {
+        if placed.shape() != shape || placed.dtype() != dtype {
+            let refused = "the host and device tensors differ in shape or dtype";
+            return Err(prelude::Error::Invalid(refused).into());
+        }
+        Ok(())
     }
 }
 

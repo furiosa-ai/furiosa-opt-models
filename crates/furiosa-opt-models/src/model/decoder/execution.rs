@@ -22,7 +22,7 @@ use furiosa_opt_kernels::modules::language::{
     Classifier as LanguageClassifier, Input as LanguageInput, Selected,
 };
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks as CacheBlocks};
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -100,7 +100,7 @@ macro_rules! launches {
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Hbm>, P>
+    for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Dram>, P>
 where
     Self: DeviceSend + Send + Sync,
     Slots<S, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,
@@ -244,17 +244,18 @@ pub(crate) trait Adapting<S: Geometry + Decode + 'static> {
 /// Dense BF16 projections add each adapter's update of the rows it selects.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
-    decoder::Adapter<S, Hbm>: Transfer<In<Hbm> = decoder::Adapter<S, Hbm>> + Send + Sync + 'static,
-    <decoder::Adapter<S, Hbm> as Transfer>::In<Lazy>: Load,
-    <decoder::Adapter<S, Hbm> as Transfer>::In<Staged>: Send + Sync + 'static,
-    <S as Geometry>::Layers<decoder::Terms<S, Hbm>>: AsRef<[decoder::Terms<S, Hbm>]>,
+    decoder::Adapter<S, Dram>:
+        Transfer<In<Dram> = decoder::Adapter<S, Dram>> + Send + Sync + 'static,
+    <decoder::Adapter<S, Dram> as Transfer>::In<Lazy>: Load,
+    <decoder::Adapter<S, Dram> as Transfer>::In<Staged>: Send + Sync + 'static,
+    <S as Geometry>::Layers<decoder::Terms<S, Dram>>: AsRef<[decoder::Terms<S, Dram>]>,
 {
-    type Adapter = decoder::Adapter<S, Hbm>;
+    type Adapter = decoder::Adapter<S, Dram>;
     type States<'t> = decoder::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
     fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        Adapter::<host::Storage>::stored::<decoder::Adapter<S, Hbm>>(checkpoint)
+        Adapter::<host::Storage>::stored::<decoder::Adapter<S, Dram>>(checkpoint)
     }
 
     fn states<'t>(

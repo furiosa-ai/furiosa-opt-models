@@ -1,7 +1,7 @@
 //! E4M3 projection with per-row activation scales and per-channel weight scales.
 
 use super::*;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quant::fp8::ChannelScaled;
 pub(crate) use to_dm::ToDm;
 
@@ -82,17 +82,22 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f
     >,
     (),
 >;
-pub type StoredIn<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32, Space = Hbm> =
-    Affine<
-        ChannelScaled<
-            m![QWidth],
-            m![Hidden],
-            <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
-            <Space as Memory>::Tensor<S, Chip, m![Hidden]>,
-            Format,
-        >,
-        (),
-    >;
+pub type StoredIn<
+    Hidden,
+    QWidth,
+    Format = crate::tensor::quant::fp8::Block,
+    S = f32,
+    Space = Dram,
+> = Affine<
+    ChannelScaled<
+        m![QWidth],
+        m![Hidden],
+        <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
+        <Space as Memory>::Tensor<S, Chip, m![Hidden]>,
+        Format,
+    >,
+    (),
+>;
 pub(crate) type Staged<Hidden, QWidth, S = f32> =
     Affine<(Weight<Hidden, QWidth>, Channels<Hidden, QWidth, S>), ()>;
 

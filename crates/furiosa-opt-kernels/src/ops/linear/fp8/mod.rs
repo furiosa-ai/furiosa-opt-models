@@ -4,7 +4,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use crate::ops::pointwise::cast::convert;
-use crate::tensor::memory::Hbm;
+use crate::tensor::memory::Dram;
 use crate::tensor::quant::BlockScaled;
 use crate::{
     Module,
@@ -29,7 +29,7 @@ type Tile<I, O, const ROWS: usize, Chips> =
 
 /// One FP32 weight scale per output channel: a block of one output row by every input, under no
 /// contract, held in memory `Space`.
-pub(crate) type ChannelScaled<In, Out, Space = Hbm> =
+pub(crate) type ChannelScaled<In, Out, Space = Dram> =
     BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, Space>;
 
 /// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and

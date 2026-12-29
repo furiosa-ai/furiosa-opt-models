@@ -2370,7 +2370,7 @@ pub mod group {
     use crate::ops::linear::query::group::{Group, PairOrTile};
     use crate::ops::linear::query::{Cluster, SpreadCopies, Tile, fp8};
     use crate::tensor::live::Live;
-    use crate::tensor::memory::{Hbm, Memory};
+    use crate::tensor::memory::{Dram, Memory};
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
@@ -2384,7 +2384,7 @@ pub mod group {
     pub type HostTable<Position, Half> =
         Arc<HostTensor<bf16, m![{ Chip }, { m![Position, Half, OutputHalf, InputHalf] }]>>;
 
-    pub type TableIn<Position, Half, Space = Hbm> =
+    pub type TableIn<Position, Half, Space = Dram> =
         <Space as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
 
     /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.

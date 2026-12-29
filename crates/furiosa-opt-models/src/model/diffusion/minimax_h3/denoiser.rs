@@ -14,7 +14,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Latent, Patch, Width},
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 use std::sync::Arc;
@@ -179,7 +179,7 @@ impl<
     /// Queue embeddings, all blocks in order, and heads through two reusable local row slots.
     pub(super) async fn forward(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
         sample: Sample<A, V>,
@@ -226,7 +226,7 @@ impl<
     /// Run only the embedding stage and return the joint hidden rows and embedded timesteps.
     pub(super) async fn embed(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
         sample: Sample<A, V>,
@@ -275,7 +275,7 @@ impl<
     /// Run one transformer block over `input` and return the next hidden state.
     pub(super) async fn block(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         index: usize,
         state: Arc<State<R, K, T, A, V>>,
@@ -319,7 +319,7 @@ impl<
     /// Run the output heads over final `input` hidden rows, returning video then audio buffers.
     pub(super) async fn head(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         state: Arc<State<R, K, T, A, V>>,
         time: Arc<TimeBuffer>,
@@ -345,7 +345,7 @@ impl<
 
     fn submit_embeddings<W>(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> EmbeddingSlots<'a, State<R, K, T, A, V>, A, V>,
@@ -381,7 +381,7 @@ impl<
 
     fn submit_blocks<W>(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
@@ -413,7 +413,7 @@ impl<
 
     fn submit_heads<W>(
         &self,
-        weights: &model::Denoiser<Hbm>,
+        weights: &model::Denoiser<Dram>,
         device: &mut Device,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> HeadSlots<'a, State<R, K, T, A, V>>,

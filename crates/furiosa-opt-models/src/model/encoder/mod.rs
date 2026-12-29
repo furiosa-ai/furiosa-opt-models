@@ -26,20 +26,20 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
-/// Media encoder root of `Input` media in memory `Space`.
-pub struct Encoder<Input, Space = device::Dram> {
+/// Media encoder root of `Input` media in memory `X`.
+pub struct Encoder<Input, X = device::Dram> {
     spec: Spec,
     backend: Box<dyn ErasedEncoder<Input>>,
-    _memory: PhantomData<Space>,
+    _memory: PhantomData<X>,
 }
 
 /// Vision encoder root, which embeds each [`Image`].
-pub type Vision<Space = device::Dram> = Encoder<Image, Space>;
+pub type Vision<X = device::Dram> = Encoder<Image, X>;
 
 /// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<Space = device::Dram> = Encoder<Clip, Space>;
+pub type Audio<X = device::Dram> = Encoder<Clip, X>;
 
-impl<Input, Space> fmt::Debug for Encoder<Input, Space> {
+impl<Input, X> fmt::Debug for Encoder<Input, X> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Encoder")
@@ -49,7 +49,7 @@ impl<Input, Space> fmt::Debug for Encoder<Input, Space> {
     }
 }
 
-impl<Input, Space> Encoder<Input, Space> {
+impl<Input, X> Encoder<Input, X> {
     /// Capabilities, topology and tensor widths of this encoder.
     pub fn spec(&self) -> &Spec {
         &self.spec
@@ -98,18 +98,18 @@ impl<Input> Encoder<Input, host::Dram> {
 
     /// Build a new host encoder from the tensors of `updates`, by their checkpoint names, sharing
     /// every other leaf zero-copy.
-    pub fn replace<Space: HostMemory>(
+    pub fn replace<X: HostMemory>(
         &self,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<Self, Error> {
         let updates = View::from_tensors(updates);
         Ok(self.with_backend(self.backend.replace(None, updates)?))
     }
 
     /// Overwrite this host encoder atomically with the tensors of `updates`.
-    pub fn overwrite<Space: HostMemory>(
+    pub fn overwrite<X: HostMemory>(
         &mut self,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<(), Error> {
         self.backend.overwrite(None, View::from_tensors(updates))
     }
@@ -123,10 +123,10 @@ impl<Input> Encoder<Input, device::Dram> {
 
     /// Build a new device encoder from the tensors of `updates`, by their checkpoint names,
     /// aliasing every other leaf zero-copy.
-    pub fn replace<Space: HostMemory>(
+    pub fn replace<X: HostMemory>(
         &self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<Self, Error> {
         let updates = View::from_tensors(updates);
         Ok(self.with_backend(self.backend.replace(Some(device), updates)?))
@@ -134,10 +134,10 @@ impl<Input> Encoder<Input, device::Dram> {
 
     /// Overwrite this device encoder in place with the tensors of `updates`, refusing shared
     /// aliases.
-    pub fn overwrite<Space: HostMemory>(
+    pub fn overwrite<X: HostMemory>(
         &mut self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<Space>>,
+        updates: &BTreeMap<String, Tensor<X>>,
     ) -> Result<(), Error> {
         self.backend
             .overwrite(Some(device), View::from_tensors(updates))

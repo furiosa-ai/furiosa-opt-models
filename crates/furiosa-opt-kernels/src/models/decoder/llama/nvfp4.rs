@@ -18,7 +18,7 @@ use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::{
     Weight,
-    memory::{Hbm, Layered, Memory, StackedMemory},
+    memory::{Depth, Dram, Memory},
     parallel::Chip,
     quant::{BlockScaled, nvfp4::W4A16},
     scalar::F32,
@@ -47,11 +47,11 @@ impl Mode for Invariant {
 
 /// The served causal model: a native weight tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
-pub struct ForCausalLM<M: Mode = Adaptive, Space: Memory = Hbm> {
+pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Dram> {
     pub model: decoder::ForCausalLM<
         Size<"8B">,
-        decoder::Over<Size<"8B">, Body<Space>, form::Nvfp4BlockScaled<W4A16>, Space>,
-        qwen3::LmHead<Size<"8B">, Space>,
+        decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+        qwen3::LmHead<Size<"8B">, X>,
         form::Nvfp4BlockScaled<W4A16>,
     >,
     pub calibration: Calibration,
@@ -59,7 +59,7 @@ pub struct ForCausalLM<M: Mode = Adaptive, Space: Memory = Hbm> {
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-type Tree<Space> = language::Decoder<
+type Tree<X> = language::Decoder<
     Embedding<
         Vocabulary,
         Hidden,
@@ -67,45 +67,39 @@ type Tree<Space> = language::Decoder<
         Weight<
             m![Vocabulary, Hidden],
             Chip,
-            <Space as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
+            <X as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
         >,
     >,
-    Layer<Layered<DEPTH, Space>>,
-    Norm<Space>,
-    qwen3::LmHead<Size<"8B">, Space>,
+    Layer<(Depth<DEPTH>, X)>,
+    Norm<X>,
+    qwen3::LmHead<Size<"8B">, X>,
 >;
-pub type Layer<Space = Hbm> = decoder::Qwen2Layer<
-    Qkv<Space>,
+pub type Layer<X = Dram> = decoder::Qwen2Layer<
+    Qkv<X>,
     Rotary<Head, Head, bf16>,
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Output<QWidth, Hidden, Space>,
-    Mlp<Hidden, Intermediate, Space>,
-    Norm<Space>,
+    Output<QWidth, Hidden, X>,
+    Mlp<Hidden, Intermediate, X>,
+    Norm<X>,
     Add,
 >;
-pub type Body<Space = Hbm> = Tree<Space>::Body;
-pub type Qkv<Space = Hbm> = Projection<
-    QkvProjection<Hidden, QWidth, Space>,
-    QkvProjection<Hidden, KvWidth, Space>,
-    QkvProjection<Hidden, KvWidth, Space>,
+pub type Body<X = Dram> = Tree<X>::Body;
+pub type Qkv<X = Dram> = Projection<
+    QkvProjection<Hidden, QWidth, X>,
+    QkvProjection<Hidden, KvWidth, X>,
+    QkvProjection<Hidden, KvWidth, X>,
 >;
-pub type Norm<Space = Hbm> = RmsNorm<
+pub type Norm<X = Dram> = RmsNorm<
     Hidden,
     EPSILON,
     Chip,
-    Weight<m![Hidden], Chip, <Space as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
+    Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
-impl Layer<Layered<DEPTH, Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
-        slice_layer(self, index)
-    }
-}
-
-impl Layer<Layered<DEPTH, &Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
+impl Layer<(Depth<DEPTH>, Dram)> {
+    pub fn layer(&self, index: usize) -> Layer {
         slice_layer(self, index)
     }
 }
@@ -134,7 +128,7 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, Space: Memory> = <Original as Geometry>::Norm<W, Space>;
+    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
@@ -153,25 +147,25 @@ impl Decode for Size<"8B"> {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Calibration;
 
-fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, Space: StackedMemory>(
-    from: &tiled::Weights<I, O, W, B, Layered<DEPTH, Space>>,
+fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>(
+    from: &tiled::Weights<I, O, W, B, (Depth<DEPTH>, Dram)>,
     index: usize,
-) -> tiled::Weights<I, O, W, B, Hbm> {
+) -> tiled::Weights<I, O, W, B, Dram> {
     BlockScaled::new(
-        Space::slice(&from.weight, index),
-        Space::slice(&from.weight_scale, index),
+        Depth::<DEPTH>::layer(&from.weight, index),
+        Depth::<DEPTH>::layer(&from.weight_scale, index),
         tiled::Scales {
-            output: Space::slice(&from.contract.output, index),
+            output: Depth::<DEPTH>::layer(&from.contract.output, index),
         },
     )
 }
 
-fn slice_layer<Space: StackedMemory>(
-    stack: &Layer<Layered<DEPTH, Space>>,
-    index: usize,
-) -> Layer<Hbm> {
-    let slice_norm = |norm: &Norm<Layered<DEPTH, Space>>| {
-        RmsNorm::new(Weight::new(Space::slice(&norm.weight.tensor, index)))
+fn slice_layer(stack: &Layer<(Depth<DEPTH>, Dram)>, index: usize) -> Layer {
+    let slice_norm = |norm: &Norm<(Depth<DEPTH>, Dram)>| {
+        RmsNorm::new(Weight::new(Depth::<DEPTH>::layer(
+            &norm.weight.tensor,
+            index,
+        )))
     };
     let attn = &stack.self_attn;
     let qkv = &attn.qkv.projection;

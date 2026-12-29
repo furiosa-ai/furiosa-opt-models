@@ -14,7 +14,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser as model_denoiser, video as model_video,
 };
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ pub(super) struct Components<const N: usize, R, K, T: AxisName, A, V> {
     inputs: Inputs,
     envelope: Envelope<R, K>,
     encoder: text::Encoder,
-    denoiser_weights: model_denoiser::Denoiser<Hbm>,
+    denoiser_weights: model_denoiser::Denoiser<Dram>,
     conditioner: Conditioner<N, T>,
     denoiser: denoiser::Denoiser<R, K, T, A, V>,
     video: video::Decoder,
@@ -121,7 +121,7 @@ impl<
         &self.denoiser
     }
 
-    pub(super) fn denoiser_weights(&self) -> &model_denoiser::Denoiser<Hbm> {
+    pub(super) fn denoiser_weights(&self) -> &model_denoiser::Denoiser<Dram> {
         &self.denoiser_weights
     }
 

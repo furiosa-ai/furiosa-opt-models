@@ -7,7 +7,7 @@ use super::Linear;
 use crate::Module;
 use crate::tensor::Weight;
 use crate::tensor::live::{BlockPrefix, Live};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::*;
 
 const OUTPUT_BLOCK: usize = 32;
@@ -32,7 +32,7 @@ impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
 
 /// BF16 coefficients packed by output block and K group, held in memory `Space`.
 #[derive(DeviceSend)]
-pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], Space: Memory = Hbm> {
+pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], Space: Memory = Dram> {
     pub weight: Space::Tensor<bf16, Chips, Layout<In, Out>>,
     pub shape: PhantomData<fn() -> (In, Out, Chips)>,
 }
@@ -270,7 +270,7 @@ mod prefix_tests {
     use crate::tensor::Weight;
     use crate::tensor::axis::Rows;
     use crate::tensor::live::{BlockPrefix, Live};
-    use crate::tensor::memory::Hbm;
+    use crate::tensor::memory::Dram;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -282,7 +282,7 @@ mod prefix_tests {
     type Input = HbmTensor<bf16, m![1], m![R, In]>;
     type Output = HbmTensor<bf16, m![1], m![R, Out]>;
     type Owned = Linear<In, Out, m![1], Grouped<In, Out>>;
-    type Borrowed<'a> = Linear<In, Out, m![1], Grouped<In, Out, m![1], &'a Hbm>>;
+    type Borrowed<'a> = Linear<In, Out, m![1], Grouped<In, Out, m![1], &'a Dram>>;
 
     type FullIn = Hidden<5376>;
     type FullOut = ProjectionWidth<28672>;

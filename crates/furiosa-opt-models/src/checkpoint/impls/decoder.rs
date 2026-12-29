@@ -2,6 +2,7 @@
 //! decoder root structs and config-derived rotary tables.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
@@ -11,11 +12,12 @@ use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
+use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 
+use super::load_raw_const;
 use crate::Error;
 use crate::checkpoint::config;
 use crate::checkpoint::config::scaling::Spectrum;
@@ -55,31 +57,31 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
 
 leaves! {
     [Inner, Head; G: Geometry, P] ForCausalLM<G, Inner, Head, P>;
-    In<Space> = ForCausalLM<G, Inner::In<Space>, Head::In<Space>, P>;
+    In<X> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
     ForCausalLM::new { model: Inner, lm_head: Head }
 }
 
 parameters! {
     [Body, Rotary; G: Geometry, P] BaseModel<G, Body, Rotary, P>;
-    In<Space> = BaseModel<G, Body::In<Space>, Rotary::In<Space>, P>;
+    In<X> = BaseModel<G, Body::In<X>, Rotary::In<X>, P>;
     BaseModel::new { body: Body = "", rotary_emb: Rotary }
 }
 
 parameters! {
     [Inner, Score; G: Geometry, P] ForSequenceClassification<G, Inner, Score, P>;
-    In<Space> = ForSequenceClassification<G, Inner::In<Space>, Score::In<Space>, P>;
+    In<X> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
     ForSequenceClassification::new { model: Inner, score: Score }
 }
 
 parameters! {
     [Projection; P] GatheredLogits<Projection, P>;
-    In<Space> = GatheredLogits<Projection::In<Space>, P>;
+    In<X> = GatheredLogits<Projection::In<X>, P>;
     GatheredLogits::new { projection: Projection = "" }
 }
 
 parameters! {
     [Projection; View] ProjectedHeads<Projection, View>;
-    In<Space> = ProjectedHeads<Projection::In<Space>, View>;
+    In<X> = ProjectedHeads<Projection::In<X>, View>;
     ProjectedHeads::new { projection: Projection = "" }
 }
 
@@ -136,14 +138,14 @@ leaves! {
     llama::nvfp4::Calibration => Self,
 }
 
-impl<Mode: llama::nvfp4::Mode, Space: Memory> Load for llama::nvfp4::ForCausalLM<Mode, Space>
+impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
 where
-    Nvfp4Inner<Space>: Load,
+    Nvfp4Inner<X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let model = children.ask(l.field("model", "", Nvfp4Inner::<Space>::load))?;
+            let model = children.ask(l.field("model", "", Nvfp4Inner::<X>::load))?;
             let calibration =
                 children.ask(l.field("calibration", "", llama::nvfp4::Calibration::load))?;
             children
@@ -158,9 +160,9 @@ where
 }
 
 leaves! {
-    [; Mode: llama::nvfp4::Mode] llama::nvfp4::ForCausalLM<Mode, Hbm>;
-    In<Space> = llama::nvfp4::ForCausalLM<Mode, Space>;
-    { model: Nvfp4Inner<Hbm>, calibration: llama::nvfp4::Calibration; mode: PhantomData }
+    [; Mode: llama::nvfp4::Mode] llama::nvfp4::ForCausalLM<Mode, Dram>;
+    In<X> = llama::nvfp4::ForCausalLM<Mode, X>;
+    { model: Nvfp4Inner<Dram>, calibration: llama::nvfp4::Calibration; mode: PhantomData }
 }
 
 // Config-derived SplitHalf rotary table
@@ -178,22 +180,22 @@ impl<Head: AxisName, Position: AxisName> Load
             let frequencies = spectrum
                 .bind::<Head, Head>()
                 .map_err(config::refusal_load)?;
-            let frequency = l.field("frequency", "", |_| {
-                Source::new(move || {
-                    let amplitude = f64::from(frequencies.amplitude());
-                    let pairs = frequencies.pairs();
-                    let table = (0..Position::SIZE).flat_map(|position| {
-                        pairs.iter().flat_map(move |&frequency| {
-                            let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
-                            [cos, -sin, sin, cos]
-                                .map(|value| bf16::from_f32((amplitude * value) as f32))
-                        })
-                    });
-                    Ok(HostTensor::from_vec(
-                        table.collect::<Vec<_>>().repeat(Chip::SIZE),
-                    ))
+            let frequency = l.field("frequency", "", |l| {
+                load_raw_const::<bf16, _>(l, |_| {
+                    Ok(Arc::new(move || {
+                        let amplitude = f64::from(frequencies.amplitude());
+                        let pairs = frequencies.pairs();
+                        let table = (0..Position::SIZE).flat_map(|position| {
+                            pairs.iter().flat_map(move |&frequency| {
+                                let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
+                                [cos, -sin, sin, cos]
+                                    .map(|value| bf16::from_f32((amplitude * value) as f32))
+                            })
+                        });
+                        Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
+                    }))
                 })
-            });
+            })?;
             Ok(Self {
                 frequency,
                 head: PhantomData,

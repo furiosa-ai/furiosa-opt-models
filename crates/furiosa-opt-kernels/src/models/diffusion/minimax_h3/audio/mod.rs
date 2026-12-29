@@ -22,7 +22,7 @@ use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
 use crate::ops::convolution::residual::{Mean, Sum};
 use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
 use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 
 // The folded input's output axis must also name the first stage's input axis.
 pub use input::{C1024, K7};
@@ -33,11 +33,10 @@ pub mod input;
 /// The upstream audio-decoder component contract, bound to the stereo latent geometry below.
 /// Lifted stereo latents, the folded input convolution, seven stages, then clamped FP32 samples.
 ///
-/// `Space` selects the storage of every retained coefficient, bias, filter and SnakeBeta parameter;
-/// `&Space` borrows those same leaves. The default mapping replicates the decoder over the
+/// `X` selects the storage of every retained coefficient, bias, filter and SnakeBeta parameter;
+/// `&X` borrows those same leaves. The default mapping replicates the decoder over the
 /// deployment's four chips.
-pub type Decoder<C = Chips, Space = Hbm> =
-    BigVGAN<Lift, input::Input<C, Space>, Stages<C, Space>, Head<C, Space>>;
+pub type Decoder<C = Chips, X = Dram> = BigVGAN<Lift, input::Input<C, X>, Stages<C, X>, Head<C, X>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
 #[derive(Debug, DeviceSend)]
@@ -79,48 +78,48 @@ where
 ///
 /// Only the final average repeats its edge samples, preparing the post activation; earlier averages
 /// zero their padding rows.
-pub type Stages<C = Chips, Space = Hbm> = StageChain<
+pub type Stages<C = Chips, X = Dram> = StageChain<
     Stage<
-        Upsample<C1024, C512, 5, C, Space>,
-        Block<C512, K3, C, Space>,
-        Block<C512, K7, C, Space>,
-        Block<C512, K11, C, Space>,
+        Upsample<C1024, C512, 5, C, X>,
+        Block<C512, K3, C, X>,
+        Block<C512, K7, C, X>,
+        Block<C512, K11, C, X>,
     >,
     Stage<
-        Upsample<C512, C256, 5, C, Space>,
-        Block<C256, K3, C, Space>,
-        Block<C256, K7, C, Space>,
-        Block<C256, K11, C, Space>,
+        Upsample<C512, C256, 5, C, X>,
+        Block<C256, K3, C, X>,
+        Block<C256, K7, C, X>,
+        Block<C256, K11, C, X>,
     >,
     Stage<
-        Upsample<C256, C128, 2, C, Space>,
-        Block<C128, K3, C, Space>,
-        Block<C128, K7, C, Space>,
-        Block<C128, K11, C, Space>,
+        Upsample<C256, C128, 2, C, X>,
+        Block<C128, K3, C, X>,
+        Block<C128, K7, C, X>,
+        Block<C128, K11, C, X>,
     >,
     Stage<
-        Upsample<C128, C64, 2, C, Space>,
-        Block<C64, K3, C, Space>,
-        Block<C64, K7, C, Space>,
-        Block<C64, K11, C, Space>,
+        Upsample<C128, C64, 2, C, X>,
+        Block<C64, K3, C, X>,
+        Block<C64, K7, C, X>,
+        Block<C64, K11, C, X>,
     >,
     Stage<
-        Upsample<C64, C32, 2, C, Space>,
-        Block<C32, K3, C, Space>,
-        Block<C32, K7, C, Space>,
-        Block<C32, K11, C, Space>,
+        Upsample<C64, C32, 2, C, X>,
+        Block<C32, K3, C, X>,
+        Block<C32, K7, C, X>,
+        Block<C32, K11, C, X>,
     >,
     Stage<
-        Upsample<C32, C16, 2, C, Space>,
-        Block<C16, K3, C, Space>,
-        Block<C16, K7, C, Space>,
-        Block<C16, K11, C, Space>,
+        Upsample<C32, C16, 2, C, X>,
+        Block<C16, K3, C, X>,
+        Block<C16, K7, C, X>,
+        Block<C16, K11, C, X>,
     >,
     Stage<
-        Upsample<C16, C8, 2, C, Space>,
-        Block<C8, K3, C, Space>,
-        Block<C8, K7, C, Space>,
-        Block<C8, K11, C, Space>,
+        Upsample<C16, C8, 2, C, X>,
+        Block<C8, K3, C, X>,
+        Block<C8, K7, C, X>,
+        Block<C8, K11, C, X>,
         Edge,
     >,
 >;
@@ -131,62 +130,62 @@ pub type Stage<Upsample, Narrow, Medium, Wide, P = Zero> =
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
-pub type Upsample<In, Out, const STRIDE: usize, C = Chips, Space = Hbm> =
+pub type Upsample<In, Out, const STRIDE: usize, C = Chips, X = Dram> =
     transpose::ConvolutionTranspose<
         transpose::Coefficients<
             In,
             Out,
             STRIDE,
             C,
-            <Space as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
+            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
         >,
-        <Space as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
+        <X as Memory>::Tensor<f32, C, m![{ Symbol<Phased<Out, STRIDE>> }]>,
         STRIDE,
         Edge,
     >;
 
 /// Three residual units of one kernel width, at dilations 1, 3 and 5.
-pub type Block<Channels, Tap, C = Chips, Space = Hbm> = AmpBlock<
-    Activation<Channels, C, Space>,
-    Dilated<Channels, Tap, 1, C, Space>,
-    Dilated<Channels, Tap, 3, C, Space>,
-    Dilated<Channels, Tap, 5, C, Space>,
-    Dilated<Channels, Tap, 1, C, Space>,
+pub type Block<Channels, Tap, C = Chips, X = Dram> = AmpBlock<
+    Activation<Channels, C, X>,
+    Dilated<Channels, Tap, 1, C, X>,
+    Dilated<Channels, Tap, 3, C, X>,
+    Dilated<Channels, Tap, 5, C, X>,
+    Dilated<Channels, Tap, 1, C, X>,
     Sum,
 >;
 
 /// A residual unit of [`Block`].
-pub type Unit<Channels, Tap, const DILATION: usize, C = Chips, Space = Hbm> = AmpUnit<
-    Activation<Channels, C, Space>,
-    Dilated<Channels, Tap, DILATION, C, Space>,
-    Dilated<Channels, Tap, 1, C, Space>,
+pub type Unit<Channels, Tap, const DILATION: usize, C = Chips, X = Dram> = AmpUnit<
+    Activation<Channels, C, X>,
+    Dilated<Channels, Tap, DILATION, C, X>,
+    Dilated<Channels, Tap, 1, C, X>,
     Sum,
 >;
 
 /// Dense normalized BF16 coefficients and FP32 bias; edge padding prepares the next activation.
-pub type Dilated<Channels, Tap, const DILATION: usize, C = Chips, Space = Hbm> = Convolution<
+pub type Dilated<Channels, Tap, const DILATION: usize, C = Chips, X = Dram> = Convolution<
     convolution::Coefficients<
         Channels,
         Channels,
         Tap,
         C,
-        <Space as Memory>::Tensor<bf16, C, m![{ Symbol<Produced<Channels>> }, Tap, Channels]>,
+        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Produced<Channels>> }, Tap, Channels]>,
     >,
-    <Space as Memory>::Tensor<f32, C, m![{ Symbol<Produced<Channels>> }]>,
+    <X as Memory>::Tensor<f32, C, m![{ Symbol<Produced<Channels>> }]>,
     1,
     DILATION,
     Edge,
 >;
 
-/// The stored up/down filters around SnakeBeta, with all four storage kinds selected by `Space`.
+/// The stored up/down filters around SnakeBeta, with all four storage kinds selected by `X`.
 /// The existing loader owns filter packing and the log-scale parameter conversion under `act`.
-pub type Activation<Channels, C = Chips, Space = Hbm> = AntiAliased<
+pub type Activation<Channels, C = Chips, X = Dram> = AntiAliased<
     Channels,
     C,
-    <Space as Memory>::Tensor<bf16, C, m![Quad, Phase, Half, Split, Term, Lag]>,
-    <Space as Memory>::Tensor<bf16, C, m![Lane, Split, Term, Reach]>,
-    <Space as Memory>::Tensor<i32, C, m![Channels]>,
-    <Space as Memory>::Tensor<f32, C, m![Channels]>,
+    <X as Memory>::Tensor<bf16, C, m![Quad, Phase, Half, Split, Term, Lag]>,
+    <X as Memory>::Tensor<bf16, C, m![Lane, Split, Term, Reach]>,
+    <X as Memory>::Tensor<i32, C, m![Channels]>,
+    <X as Memory>::Tensor<f32, C, m![Channels]>,
 >;
 
 /// Post activation followed by the output waveform convolution.
@@ -210,9 +209,9 @@ where
 }
 
 /// Post activation, then the bias-free seven-tap output convolution and waveform clamp.
-pub type Head<C = Chips, Space = Hbm> = WaveformHead<
-    Activation<C8, C, Space>,
-    Waveform<C8, C, <Space as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
+pub type Head<C = Chips, X = Dram> = WaveformHead<
+    Activation<C8, C, X>,
+    Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
 >;
 
 /// Stereo latent rows, 207 live out of 208 allocated rows per channel.

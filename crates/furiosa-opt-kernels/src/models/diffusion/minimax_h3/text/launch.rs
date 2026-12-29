@@ -15,7 +15,7 @@ use crate::ops::{
 };
 use crate::tensor::{
     live::{BlockPrefix, Live},
-    memory::Hbm,
+    memory::Dram,
     parallel::{Parallel, Parallelism},
     scalar::Value,
 };
@@ -46,7 +46,7 @@ pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
 /// Gather the prompt's padded embedding panels. Padding uses a valid vocabulary ID.
 #[derive(DeviceSend)]
-pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Hbm>);
+pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Dram>);
 
 impl fmt::Debug for Embed<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,7 +57,7 @@ impl fmt::Debug for Embed<'_, '_> {
 /// Apply one streamed layer to all prompt rows.
 #[derive(DeviceSend)]
 pub struct Layer<'a, 'w: 'a> {
-    pub layer: &'a text::Layer<P, &'w Hbm>,
+    pub layer: &'a text::Layer<P, &'w Dram>,
     pub rotation: &'a RotationTable,
     pub mask: &'a DiagonalMask,
 }
@@ -146,7 +146,7 @@ mod tests {
     #[device(chip = 4)]
     fn embed_prompt(
         device: &mut Device,
-        table: &text::Embedding<P, &Hbm>,
+        table: &text::Embedding<P, &Dram>,
         prompt: &Tokens,
     ) -> HiddenChunk {
         Embed(table).forward(device, prompt)
@@ -182,7 +182,7 @@ mod tests {
             .unwrap();
 
         let table = alias(&table, ..).unwrap();
-        let embedding = text::Embedding::<P, &Hbm>::new(Weight::new(&table));
+        let embedding = text::Embedding::<P, &Dram>::new(Weight::new(&table));
         for count in [1, KeyPanel::SIZE, KeyPanel::SIZE + 1, ChunkRows::SIZE] {
             let ids: Vec<i32> = (0..count)
                 .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)

@@ -41,19 +41,19 @@ parameters! {
 
 parameters! {
     [L; P: Parallelism] RowParallel<L, P>;
-    In<Space> = RowParallel<L::In<Space>, P>;
+    In<X> = RowParallel<L::In<X>, P>;
     RowParallel::new { operation: L = "" }
 }
 
 parameters! {
     [L; P: Parallelism, Strategy] Gathered<L, P, Strategy>;
-    In<Space> = Gathered<L::In<Space>, P, Strategy>;
+    In<X> = Gathered<L::In<X>, P, Strategy>;
     Gathered::new { operation: L = "" }
 }
 
 parameters! {
     [L; P: Parallelism] Exchanged<L, P>;
-    In<Space> = Exchanged<L::In<Space>, P>;
+    In<X> = Exchanged<L::In<X>, P>;
     Exchanged::new { operation: L = "" }
 }
 
@@ -72,13 +72,13 @@ parameters! {
 
 parameters! {
     [First, Layer; const REPEATS: usize] Stack<First, Layer, REPEATS>;
-    In<Space> = Stack<First::In<Space>, Layer::In<Space>, REPEATS>;
+    In<X> = Stack<First::In<X>, Layer::In<X>, REPEATS>;
     { first: First = "", layers: [Layer; REPEATS] = "" }
 }
 
 // AntiAliased
 
-fn filter_bands<X: M + 'static>(
+fn filter_bands<Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<(RawReader<bf16>, RawReader<bf16>), Error> {
     let mut children = Children::default();
@@ -88,8 +88,8 @@ fn filter_bands<X: M + 'static>(
         children.ask(loader.field("down", "downsample.lowpass.filter", |l| l.floats(&shape)))?;
     let (up, down) = children.node(up.zip(down))?;
     Ok((
-        mapped(up, |taps: Vec<f32>| upsampling(&taps).repeat(X::SIZE)),
-        mapped(down, |taps: Vec<f32>| lowpass(&taps).repeat(X::SIZE)),
+        mapped(up, |taps: Vec<f32>| upsampling(&taps).repeat(Chips::SIZE)),
+        mapped(down, |taps: Vec<f32>| lowpass(&taps).repeat(Chips::SIZE)),
     ))
 }
 
@@ -144,16 +144,16 @@ fn lowpass(taps: &[f32]) -> Vec<bf16> {
     band
 }
 
-impl<C: AxisName, X: M + 'static, U, D, I, F> Load for AntiAliased<C, X, U, D, I, F>
+impl<C: AxisName, Chips: M + 'static, U, D, I, F> Load for AntiAliased<C, Chips, U, D, I, F>
 where
     (U, D): Target<(RawReader<bf16>, RawReader<bf16>)>,
-    Snake<C, X, I, F>: Load,
+    Snake<C, Chips, I, F>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let bands = children.ask(load_raw_pair(l, filter_bands::<X>))?;
-            let snake = children.ask(l.field("snake", "act", Snake::<C, X, I, F>::load))?;
+            let bands = children.ask(load_raw_pair(l, filter_bands::<Chips>))?;
+            let snake = children.ask(l.field("snake", "act", Snake::<C, Chips, I, F>::load))?;
             let ((up, down), snake) = children.node(bands.zip(snake))?;
             Ok(Self {
                 up: ConvolutionTranspose {
@@ -173,11 +173,11 @@ where
 }
 
 leaves! {
-    [U, D, I, F; C: AxisName, X: M] AntiAliased<C, X, U, D, I, F>;
-    In<Space> = AntiAliased<C, X, U::In<Space>, D::In<Space>, I::In<Space>, F::In<Space>>;
+    [U, D, I, F; C: AxisName, Chips: M] AntiAliased<C, Chips, U, D, I, F>;
+    In<X> = AntiAliased<C, Chips, U::In<X>, D::In<X>, I::In<X>, F::In<X>>;
     {
         up: ConvolutionTranspose<U, (), 2>,
-        snake: Snake<C, X, I, F>,
+        snake: Snake<C, Chips, I, F>,
         down: Convolution<D, (), 2>,
     }
 }

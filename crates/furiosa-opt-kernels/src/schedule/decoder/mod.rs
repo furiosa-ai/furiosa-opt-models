@@ -54,7 +54,7 @@ use crate::tensor::Weight;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::memory::{Hbm, Layered, StackedTensor};
+use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -71,7 +71,7 @@ struct Decoder<M>(M);
 
 /// The family's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
 /// form's leaves.
-type SizedLayer<P, Z> = qwen3::Layer<Z, P, bf16, Hbm>;
+type SizedLayer<P, Z> = qwen3::Layer<Z, P, bf16, Dram>;
 /// A pre-norm layer of the size `Z` over the leaves its form chooses: the query, key and value
 /// projections `Q`, `K`, `V`, their head norms `QN`, `KN`, the attention `A`, the output projection
 /// `O` and the MLP's gate/up and down projections `G`, `D`; the family's layer in every form.
@@ -87,9 +87,10 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
     Add,
 >;
 /// The layer's output projection in form `P`.
-type OutputProjection<P, Z> = <P as HeadMajorForm>::Output<<Z as Geometry>::Queries, Width<Z>, Hbm>;
+type OutputProjection<P, Z> =
+    <P as HeadMajorForm>::Output<<Z as Geometry>::Queries, Width<Z>, Dram>;
 /// The layer's down projection in form `P`.
-type DownProjection<P, Z> = <P as HeadMajorForm>::Down<Width<Z>, Intermediate<Z>, Hbm>;
+type DownProjection<P, Z> = <P as HeadMajorForm>::Down<Width<Z>, Intermediate<Z>, Dram>;
 type Capacity<Z> = decoder::Capacity<Z>;
 type Reach<Z> = <Z as Decode>::Reach;
 type Width<Z> = <Z as Geometry>::Hidden;
@@ -102,7 +103,7 @@ type QueryRows<Z> =
     HbmTensor<bf16, Chip, m![{ Symbol<Reach<Z>> }, KvHeads, { Symbol<Groups<Z>> }, Head]>;
 /// A launch's rows of each KV head: its keys or its values.
 type KeyRows<Z> = HbmTensor<bf16, Chip, m![{ Symbol<Reach<Z>> }, KvHeads, Head]>;
-type Norm<Z> = <Z as Geometry>::Norm<Width<Z>, Hbm>;
+type Norm<Z> = <Z as Geometry>::Norm<Width<Z>, Dram>;
 /// The final norm, where the head starts.
 type FinalNorm<Z> = Norm<Z>;
 /// A norm's gain staged for a tile's rows.
@@ -316,7 +317,7 @@ impl<
 > Cut<Z, T> for Layer<Z, Q, K, V, QN, KN, A, O, G, D>
 where
     T: States,
-    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Hbm> = RmsNorm<H, E, Chip>>
+    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Dram> = RmsNorm<H, E, Chip>>
         + Decode
         + 'static,
     H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
@@ -827,12 +828,12 @@ where
             KvHeads = KvHeads,
             Head = Head,
             Hidden = H,
-            Norm<H, Hbm> = RmsNorm<H, E, Chip>,
-            Norm<H, Layered<DEPTH, Hbm>> = RmsNorm<
+            Norm<H, Dram> = RmsNorm<H, E, Chip>,
+            Norm<H, (Depth<DEPTH>, Dram)> = RmsNorm<
                 H,
                 E,
                 Chip,
-                Weight<m![H], Chip, StackedTensor<bf16, Chip, m![H], DEPTH>>,
+                Weight<m![H], Chip, HbmTensor<bf16, Chip, m![{ Symbol<Depth<DEPTH>> }, H]>>,
             >,
             Layers<()> = [(); DEPTH],
         > + Decode
@@ -917,7 +918,7 @@ where
             stage.forward(device, (rows, &mut pool));
             panel
         };
-        let slice = |index| qwen3::layer::<Z, P, bf16, Hbm, H, E, DEPTH>(layers, index);
+        let slice = |index| qwen3::layer::<Z, P, bf16, H, E, DEPTH>(layers, index);
         let mut places = Places::new();
         let first = slice(0);
         let mut adapters = slots[0].1;
@@ -987,7 +988,7 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity<Z>>);
 /// tokens.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L>
     Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
-    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Hbm>, P>
+    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Dram>, P>
 where
     for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
         Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,

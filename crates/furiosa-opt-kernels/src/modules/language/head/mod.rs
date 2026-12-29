@@ -12,7 +12,7 @@ use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -301,8 +301,8 @@ where
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
 /// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend)]
-pub struct Classifier<H: AxisName, Space: Memory = Hbm>(
-    pub Affine<Slice<Space::Tensor<f32, m![1], m![H]>>, Slice<Space::Tensor<f32, m![1], m![4]>>>,
+pub struct Classifier<H: AxisName, X: Memory = Dram>(
+    pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
 );
 
 impl<H: AxisName> Classifier<H> {

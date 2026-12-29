@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 /// Each cluster owns half the intermediate features and accumulates full-width outputs.
 #[derive(DeviceSend)]
-pub struct Down<I: AxisName, O: AxisName, Space: Memory = Hbm> {
+pub struct Down<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }
 pub type Stored<I, O> = m![

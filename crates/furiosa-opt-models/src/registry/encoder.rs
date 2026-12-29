@@ -6,13 +6,13 @@ use crate::checkpoint::config::{kinds, refusal_load};
 use crate::checkpoint::{Checkpoint, View};
 use crate::model::encoder::{self, Clip, Image};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 
 pub(super) const GEMMA4_UNIFIED: &[Implementation] = &[Implementation::encoder(
     "12B",
     gemma4_encoder,
-    Some(encoder::serve_vision::<gemma4_unified::Encoder<Hbm>>),
-    Some(encoder::serve_audio::<gemma4_unified::Encoder<Hbm>>),
+    Some(encoder::serve_vision::<gemma4_unified::Encoder<Dram>>),
+    Some(encoder::serve_audio::<gemma4_unified::Encoder<Dram>>),
 )];
 
 impl Implementation {

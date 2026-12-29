@@ -15,7 +15,7 @@ use crate::ops::{
         packed::{Join, RowInputs, RowPlan, Timestep, Trim},
     },
 };
-use crate::tensor::{axis::Rows, memory::Hbm};
+use crate::tensor::{axis::Rows, memory::Dram};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 
@@ -33,7 +33,7 @@ pub type Times = HbmTensor<f32, Chips, m![{ Symbol<Rows<64>> }, 1 # 8]>;
 #[derive(DeviceSend)]
 pub struct Condition<'a, 'w: 'a> {
     /// Borrowed text projection weights.
-    pub model: &'a embeddings::Text<Encoded, Width, Chips, &'w Hbm>,
+    pub model: &'a embeddings::Text<Encoded, Width, Chips, &'w Dram>,
 }
 
 impl fmt::Debug for Condition<'_, '_> {
@@ -63,8 +63,12 @@ impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Condition<'_, '_> {
 #[derive(DeviceSend)]
 pub struct RefinerLayer<'a, 'w: 'a> {
     /// Borrowed weights for one text-refiner layer.
-    pub model:
-        &'a transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, &'w Hbm>,
+    pub model: &'a transformer::RefinerLayer<
+        Width,
+        transformer::Attended,
+        transformer::Expanded,
+        &'w Dram,
+    >,
 }
 
 impl fmt::Debug for RefinerLayer<'_, '_> {
@@ -104,7 +108,7 @@ impl<'e, const N: usize, K: AxisName>
 #[derive(DeviceSend)]
 pub struct RefinerNorm<'a, 'w: 'a> {
     /// Borrowed final normalization weights.
-    pub model: &'a transformer::Norm<Width, &'w Hbm>,
+    pub model: &'a transformer::Norm<Width, &'w Dram>,
 }
 
 impl fmt::Debug for RefinerNorm<'_, '_> {
@@ -138,7 +142,7 @@ pub type StepInput<'a, T, A, V> = (&'a Times, (&'a Video<V>, &'a Audio<A>), &'a 
 #[derive(DeviceSend)]
 pub struct Embed<'a, 'w: 'a> {
     /// Borrowed media and timestep projections.
-    pub model: &'a denoiser::Embeddings<&'w Hbm>,
+    pub model: &'a denoiser::Embeddings<&'w Dram>,
 }
 
 impl fmt::Debug for Embed<'_, '_> {
@@ -195,7 +199,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName>
 #[derive(DeviceSend)]
 pub struct Block<'a, 'w: 'a> {
     /// Borrowed transformer block weights.
-    pub model: &'a denoiser::Block<&'w Hbm>,
+    pub model: &'a denoiser::Block<&'w Dram>,
 }
 
 impl fmt::Debug for Block<'_, '_> {
@@ -240,7 +244,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 #[derive(DeviceSend)]
 pub struct Heads<'a, 'w: 'a> {
     /// Borrowed video and audio readout weights.
-    pub model: &'a denoiser::Readout<&'w Hbm>,
+    pub model: &'a denoiser::Readout<&'w Dram>,
 }
 
 impl fmt::Debug for Heads<'_, '_> {

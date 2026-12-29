@@ -18,7 +18,7 @@ use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Weight;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quant::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
@@ -133,23 +133,19 @@ where
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py
 /// The upstream video-decoder component contract, bound to one latent tile per chip.
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
-/// `Space` chooses retained storage; `&Space` borrows those same leaves for execution.
-pub type Decoder<C = Chips, Space = Hbm> = VideoDecoder<
-    Embedding<C, Space>,
-    [Layer<C, Space>; DEPTH],
-    FinalNorm<C, Space>,
-    Head<C, Space>,
->;
+/// `X` chooses retained storage; `&X` borrows those same leaves for execution.
+pub type Decoder<C = Chips, X = Dram> =
+    VideoDecoder<Embedding<C, X>, [Layer<C, X>; DEPTH], FinalNorm<C, X>, Head<C, X>>;
 
 /// Fold the input projection, then overwrite four learned registers and the zero class row.
-pub type Embedding<C = Chips, Space = Hbm> = VideoEmbedding<
-    input::Input<C, Space>,
+pub type Embedding<C = Chips, X = Dram> = VideoEmbedding<
+    input::Input<C, X>,
     Registers<
         Hidden,
         TOKENS,
         REGISTER_ROWS,
         C,
-        Bf16Rounded<C, RegisterRows, Space>,
+        Bf16Rounded<C, RegisterRows, X>,
         { RegisterShape::Batched(LEARNED_REGISTERS) },
     >,
 >;
@@ -157,55 +153,50 @@ pub type Embedding<C = Chips, Space = Hbm> = VideoEmbedding<
 type RegisterRows = m![{ Symbol<Run<REGISTER_ROWS>> }, Hidden];
 
 /// One FP32 pre-norm transformer layer, with independent attention and MLP scales.
-pub type Layer<C = Chips, Space = Hbm> =
-    VideoLayer<Attention<C, Space>, Mlp<C, Space>, Norm<C, Space>, Add<C, Space>>;
+pub type Layer<C = Chips, X = Dram> = VideoLayer<Attention<C, X>, Mlp<C, X>, Norm<C, X>, Add<C, X>>;
 
 /// Empty child state for attention, in layer order.
 pub type LayerState = ();
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
-pub type Attention<C = Chips, Space = Hbm> = attention::Full<
+pub type Attention<C = Chips, X = Dram> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
-            qkv::Projection<C, Space>,
+            qkv::Projection<C, X>,
             UnitDivision<HeadWidth, EPSILON>,
             UnitDivision<HeadWidth, EPSILON>,
         >,
     >,
     Attend<PhantomData<Heads>, F32<SCALE>>,
-    Linear<AttentionWidth, Hidden, C, Space>,
+    Linear<AttentionWidth, Hidden, C, X>,
 >;
 
 /// Packed gate/up projection, BF16 SiLU then product, and the BF16 down projection.
-pub type Mlp<C = Chips, Space = Hbm> = feedforward::Mlp<
-    Linear<Hidden, GateUp<Intermediate>, C, Space>,
+pub type Mlp<C = Chips, X = Dram> = feedforward::Mlp<
+    Linear<Hidden, GateUp<Intermediate>, C, X>,
     SwiGlu,
-    Linear<Intermediate, Hidden, C, Space>,
+    Linear<Intermediate, Hidden, C, X>,
 >;
 
 /// Ordinary BF16 coefficients and a BF16-rounded FP32 bias, retaining generic storage.
-pub type Linear<In, Out, C = Chips, Space = Hbm> = parameters::Dense<In, Out, C, Space>;
+pub type Linear<In, Out, C = Chips, X = Dram> = parameters::Dense<In, Out, C, X>;
 
 /// RMS normalization into BF16, with a `1e-5` stabilizer.
-pub type Norm<C = Chips, Space = Hbm> = RmsNorm<
-    Hidden,
-    EPSILON,
-    C,
-    Weight<m![Hidden], C, <Space as Memory>::Tensor<bf16, C, m![Hidden]>>,
->;
+pub type Norm<C = Chips, X = Dram> =
+    RmsNorm<Hidden, EPSILON, C, Weight<m![Hidden], C, <X as Memory>::Tensor<bf16, C, m![Hidden]>>>;
 
 /// BF16-rounded learned FP32 gate applied to the branch before the FP32 residual add.
-pub type Add<C = Chips, Space = Hbm> = parameters::Scale<C, Space>;
+pub type Add<C = Chips, X = Dram> = parameters::Scale<C, X>;
 
 /// Final BF16 LayerNorm parameters and an FP32 `1e-5` epsilon on every chip.
-pub type FinalNorm<C = Chips, Space = Hbm> = parameters::FinalNorm<
+pub type FinalNorm<C = Chips, X = Dram> = parameters::FinalNorm<
     C,
-    <Space as Memory>::Tensor<bf16, C, m![Hidden]>,
-    <Space as Memory>::Tensor<f32, C, m![1]>,
+    <X as Memory>::Tensor<bf16, C, m![Hidden]>,
+    <X as Memory>::Tensor<f32, C, m![1]>,
 >;
 
 /// BF16 coefficients and rounded FP32 bias, with FP32 sums returned by public `Unrounded`.
-pub type Head<C = Chips, Space = Hbm> = parameters::Readout<Hidden, Patch, C, Space>;
+pub type Head<C = Chips, X = Dram> = parameters::Readout<Hidden, Patch, C, X>;
 
 /// Split-BF16 latent parts; callers initialize padding rows to finite zero values.
 pub type Latent<C = Chips> = HbmTensor<bf16, C, m![Rows, Parts]>;

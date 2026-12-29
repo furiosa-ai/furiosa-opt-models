@@ -17,7 +17,7 @@ use furiosa_opt_kernels::ops::normalization::{
 };
 use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
-use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
+use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -30,7 +30,7 @@ use crate::tensor::{Dtype, dtype};
 parameters! {
     [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
     RmsNorm<Width, EPSILON, Chips, Parameter>;
-    In<Space> = RmsNorm<Width, EPSILON, Chips, Parameter::In<Space>>;
+    In<X> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
     RmsNorm::new { weight: Parameter }
 }
 
@@ -58,7 +58,7 @@ where
 
 leaves! {
     [T; Width: AxisName, const EPSILON: usize, Chips: M] UnitRmsNorm<Width, EPSILON, Chips, T>;
-    In<Space> = UnitRmsNorm<Width, EPSILON, Chips, T::In<Space>>;
+    In<X> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
     { 0: RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>> }
 }
 
@@ -88,7 +88,7 @@ where
 
 leaves! {
     [W, Epsilon; const EPSILON: usize] LayerNorm<W, Epsilon, EPSILON>;
-    In<Space> = LayerNorm<W::In<Space>, Epsilon::In<Space>, EPSILON>;
+    In<X> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
     LayerNorm::new {
         weight: W,
         bias: W,
@@ -98,13 +98,13 @@ leaves! {
 
 parameters! {
     [T; Width: AxisName, const EPSILON: usize, Chips: M] AdaptiveRms<Width, EPSILON, Chips, T>;
-    In<Space> = AdaptiveRms<Width, EPSILON, Chips, T::In<Space>>;
+    In<X> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
     { weight: Weight<m![Width], Chips, T> }
 }
 
 parameters! {
     [T; Width: AxisName, const EPSILON: usize, Chips: M] FinalNorm<Width, EPSILON, Chips, T>;
-    In<Space> = FinalNorm<Width, EPSILON, Chips, T::In<Space>>;
+    In<X> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
     { weight: Weight<m![Width], Chips, T> }
 }
 
@@ -133,7 +133,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     }
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name)?;
+        let view = stored.view();
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
         let table = match Checkpoint::bf16(&view, &name)? {
             Cow::Owned(mut table) => {
@@ -172,7 +172,7 @@ where
 leaves! {
     [Parameter; Vocabulary: AxisName, Hidden: AxisName, Chips: M]
     Embedding<Vocabulary, Hidden, Chips, Parameter>;
-    In<Space> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<Space>>;
+    In<X> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
     Embedding::new { weight: Parameter }
 }
 
@@ -189,7 +189,7 @@ parameters! {
 
 leaves! {
     [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
-    In<Space> = SplitHalf<Head, Frequency::In<Space>>;
+    In<X> = SplitHalf<Head, Frequency::In<X>>;
     { frequency: Frequency; head: PhantomData }
 }
 
@@ -199,7 +199,7 @@ parameters! {
 
 parameters! {
     [T; Rotated: AxisName, Chips: M] Coefficients<Rotated, Chips, T>;
-    In<Space> = Coefficients<Rotated, Chips, T::In<Space>>;
+    In<X> = Coefficients<Rotated, Chips, T::In<X>>;
     {
         low: Component<T>,
         high: Component<T>,
@@ -211,7 +211,7 @@ parameters! {
 parameters! {
     [Heads, Scale; const STRATEGY: Strategy, const FLASH: Flash]
     Attention<Heads, Scale, STRATEGY, FLASH>;
-    In<Space> = Attention<Heads::In<Space>, Scale::In<Space>, STRATEGY, FLASH>;
+    In<X> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
     { heads: Heads, scale: Scale }
 }
 
@@ -291,7 +291,7 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
     }
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name)?;
+        let view = stored.view();
         let values = Checkpoint::floats(&view).expect("float dtype admitted above");
         let mut ordered = vec![0.0_f32; Head::SIZE];
         for (dim, value) in values.into_iter().enumerate() {
@@ -338,7 +338,7 @@ where
 leaves! {
     [Parameter, Epsilon; Head: AxisName, Chips: M, const EPSILON: usize, Rotated]
     HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>;
-    In<Space> = HeadNorm<Head, Chips, Parameter::In<Space>, Epsilon::In<Space>, EPSILON, Rotated>;
+    In<X> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
     { weight: Parameter, epsilon: Epsilon; head: PhantomData }
 }
 
@@ -377,7 +377,7 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
     Checkpoint::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
-        let view = stored.view(&name)?;
+        let view = stored.view();
         let data = Checkpoint::bf16(&view, &name)?;
         let src: &[u8] = &data;
         let (count, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
@@ -460,7 +460,7 @@ where
 
 leaves! {
     [L; Head, Rotated] Projection<L, Head, Rotated>;
-    In<Space> = Projection<L::In<Space>, Head, Rotated>;
+    In<X> = Projection<L::In<X>, Head, Rotated>;
     Projection::new { 0: L }
 }
 
@@ -547,10 +547,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
         (part, entry)
     });
     Ok(Arc::new(move || {
-        let views = stored
-            .iter()
-            .map(|(part, entry)| entry.view(part))
-            .collect::<Result<Vec<_>, _>>()?;
+        let views: Vec<_> = stored.iter().map(|(_, entry)| entry.view()).collect();
         let data = views
             .iter()
             .zip(&stored)
@@ -575,10 +572,10 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }))
 }
 
-impl<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar> Load
-    for Packed<KvHeads, S, Space, D>
+impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
+    for Packed<KvHeads, S, X, D>
 where
-    Space::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
+    X::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -588,7 +585,7 @@ where
 }
 
 leaves! {
-    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Hbm, D>;
-    In<Space> = Packed<KvHeads, S, Space, D>;
+    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Dram, D>;
+    In<X> = Packed<KvHeads, S, X, D>;
     { 0 as "": HbmTensor<D, m![1], S>; 1: PhantomData }
 }

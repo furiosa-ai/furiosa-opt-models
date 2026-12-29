@@ -18,7 +18,7 @@ use furiosa_opt_kernels::ops::{
     index::{gather::RowStorage, packed::Span},
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// four parts once per request. The checked packing determines each part's valid text rows.
     pub(super) async fn prepare(
         &self,
-        weights: &Denoiser<Hbm>,
+        weights: &Denoiser<Dram>,
         device: &mut Device,
         packing: Packing,
         rows: Vec<HbmBuffer>,

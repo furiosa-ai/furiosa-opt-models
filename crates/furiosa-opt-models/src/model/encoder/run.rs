@@ -2,12 +2,12 @@ use super::pack::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
-use crate::model::{HbmWeights, forward};
+use crate::model::{HbmWeights, State, forward};
 use crate::registry::ErasedEncoder;
 use crate::tensor::{Delta, Lazy, Rows, Staged, Tensor, alias, copy_buffers};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
-use furiosa_opt_kernels::tensor::memory::Hbm;
+use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -51,12 +51,12 @@ pub(crate) fn serve_vision<E>(
     scope: &'static str,
 ) -> Box<dyn ErasedEncoder<Image>>
 where
-    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Hbm> = E> + Send + Sync + 'static,
+    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
-    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
+    for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::LargeRows>, Output = ()>,
 {
     const {
@@ -75,7 +75,7 @@ where
         );
     }
     Box::new(TypedEncoder::<E, Image> {
-        state: EncoderState::Storage(checkpoint),
+        state: State::Storage(checkpoint.into()),
         scope,
         input_width: <E as multimodal::Vision>::Patch::SIZE,
         embed: embed_vision::<E>,
@@ -88,12 +88,12 @@ pub(crate) fn serve_audio<E>(
     scope: &'static str,
 ) -> Box<dyn ErasedEncoder<Clip>>
 where
-    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Hbm> = E> + Send + Sync + 'static,
+    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
-    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
+    for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::LargeRows>, Output = ()>,
 {
     const {
@@ -111,28 +111,24 @@ where
         );
     }
     Box::new(TypedEncoder::<E, Clip> {
-        state: EncoderState::Storage(checkpoint),
+        state: State::Storage(checkpoint.into()),
         scope,
         input_width: <E as multimodal::Audio>::Samples::SIZE,
         embed: embed_audio::<E>,
     })
 }
 
-enum EncoderState<E: Transfer> {
-    Storage(Checkpoint),
-    Host(E::In<Staged>),
-    Hbm(HbmWeights<E>),
-}
+type Weights<E> = State<<E as Transfer>::In<Staged>, HbmWeights<E>>;
 
 struct TypedEncoder<E: Transfer, Input> {
-    state: EncoderState<E>,
+    state: Weights<E>,
     scope: &'static str,
     input_width: usize,
     embed: EmbedFn<E, Input>,
 }
 
 impl<E: Transfer, Input> TypedEncoder<E, Input> {
-    fn with(&self, state: EncoderState<E>) -> Self {
+    fn with(&self, state: Weights<E>) -> Self {
         Self {
             state,
             scope: self.scope,
@@ -144,7 +140,7 @@ impl<E: Transfer, Input> TypedEncoder<E, Input> {
 
 impl<E, Input> ErasedEncoder<Input> for TypedEncoder<E, Input>
 where
-    E: multimodal::Encoder + Transfer<In<Hbm> = E> + Send + Sync + 'static,
+    E: multimodal::Encoder + Transfer<In<Dram> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
@@ -160,30 +156,28 @@ where
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let encoder = match (&self.state, device) {
-            (EncoderState::Storage(checkpoint), None) => {
+            (State::Storage(checkpoint), None) => {
                 let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint.view(), self.scope)?;
                 checkpoint::to_host::<E>(&storage)?
             }
-            (EncoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 checkpoint::download::<E>(weights.check()?, device)?
             }
-            _ => unreachable!("to_host expects Storage without a device or Hbm with a device"),
+            _ => unreachable!("to_host expects Storage without a device or Dram with a device"),
         };
-        Ok(Box::new(self.with(EncoderState::Host(encoder))))
+        Ok(Box::new(self.with(State::Host(encoder))))
     }
 
     fn to_device(&self, device: &mut Device) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let encoder = match &self.state {
-            EncoderState::Storage(checkpoint) => {
+            State::Storage(checkpoint) => {
                 let storage = checkpoint::load_at::<E::In<Lazy>>(checkpoint.view(), self.scope)?;
                 checkpoint::to_hbm::<E>(&storage, device)?
             }
-            EncoderState::Host(encoder) => checkpoint::upload::<E>(encoder, device)?,
-            EncoderState::Hbm(_) => unreachable!("HBM encoder is already in HBM"),
+            State::Host(encoder) => checkpoint::upload::<E>(encoder, device)?,
+            State::Dram(_) => unreachable!("HBM encoder is already in HBM"),
         };
-        Ok(Box::new(
-            self.with(EncoderState::Hbm(HbmWeights::new(encoder))),
-        ))
+        Ok(Box::new(self.with(State::Dram(HbmWeights::new(encoder)))))
     }
 
     fn replace(
@@ -192,18 +186,18 @@ where
         updates: View<'_>,
     ) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
         let state = match (&self.state, device) {
-            (EncoderState::Host(encoder), None) => {
+            (State::Host(encoder), None) => {
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, self.scope)?;
-                EncoderState::Host(checkpoint::replace_host::<E>(encoder, &patch)?)
+                State::Host(checkpoint::replace_host::<E>(encoder, &patch)?)
             }
-            (EncoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 let next = weights.replace(|encoder| {
                     let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, self.scope)?;
                     checkpoint::replace::<E>(encoder, &patch, device)
                 })?;
-                EncoderState::Hbm(next)
+                State::Dram(next)
             }
-            _ => unreachable!("replace expects Host without a device or Hbm with a device"),
+            _ => unreachable!("replace expects Host without a device or Dram with a device"),
         };
         Ok(Box::new(self.with(state)))
     }
@@ -211,17 +205,17 @@ where
     fn overwrite(&mut self, device: Option<&mut Device>, updates: View<'_>) -> Result<(), Error> {
         let scope = self.scope;
         match (&mut self.state, device) {
-            (EncoderState::Host(encoder), None) => {
+            (State::Host(encoder), None) => {
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, scope)?;
                 *encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
                 Ok(())
             }
-            (EncoderState::Hbm(weights), Some(device)) => {
+            (State::Dram(weights), Some(device)) => {
                 weights.check_exclusive()?;
                 let patch = checkpoint::load_delta_at::<E::In<Delta>>(updates, scope)?;
                 weights.overwrite(|encoder| checkpoint::overwrite::<E>(encoder, &patch, device))
             }
-            _ => unreachable!("overwrite expects Host without a device or Hbm with a device"),
+            _ => unreachable!("overwrite expects Host without a device or Dram with a device"),
         }
     }
 
@@ -230,7 +224,7 @@ where
         device: &'a mut Device,
         inputs: &'a [Input],
     ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>> {
-        let EncoderState::Hbm(weights) = &self.state else {
+        let State::Dram(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
         match weights.check() {
@@ -257,9 +251,9 @@ fn embed_vision<'a, E>(
     images: &'a [Image],
 ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
 where
-    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Hbm> = E> + Sync + 'static,
-    for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
-    for<'b, 'x, 's> E::In<&'b Hbm>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
+    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Dram> = E> + Sync + 'static,
+    for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
+    for<'b, 'x, 's> E::In<&'b Dram>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
         + Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::LargeRows>, Output = ()>,
 {
     Box::pin(async move {
@@ -304,9 +298,9 @@ fn embed_audio<'a, E>(
     clips: &'a [Clip],
 ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
 where
-    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Hbm> = E> + Sync + 'static,
-    for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
-    for<'b, 'x, 's> E::In<&'b Hbm>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
+    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Dram> = E> + Sync + 'static,
+    for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
+    for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::LargeRows>, Output = ()>,
 {
     Box::pin(async move {
@@ -345,10 +339,10 @@ async fn embed_patches<E, R>(
     )],
 ) -> Result<Vec<Rows<bf16, Symbol<<E as multimodal::Encoder>::Text>>>, Error>
 where
-    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Hbm> = E> + Sync,
+    E: multimodal::Encoder + multimodal::Vision + Transfer<In<Dram> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
+    for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
 {
     let offsets = |coordinate: multimodal::Coordinate| {
         let positions = items.iter().flat_map(|(_, positions)| positions.iter());
@@ -395,10 +389,10 @@ async fn embed_frames<E, R>(
     items: &[&Rows<bf16, Symbol<<E as multimodal::Audio>::Samples>>],
 ) -> Result<Vec<Rows<bf16, Symbol<<E as multimodal::Encoder>::Text>>>, Error>
 where
-    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Hbm> = E> + Sync,
+    E: multimodal::Encoder + multimodal::Audio + Transfer<In<Dram> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, R>, Output = ()>,
+    for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, R>, Output = ()>,
 {
     let launch = Launch::new::<R, _>(device, items)?;
     let frames: LaunchTensor<R, <E as multimodal::Audio>::Samples> = alias(&launch.input, ..)?;
@@ -566,7 +560,8 @@ mod tests {
         EncoderState, Image, TypedEncoder, keep_rows, multimodal, output_buffers, output_tensors,
     };
     use crate::Error;
-    use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer};
+    use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
+    use crate::checkpoint::{Checkpoint, Load, Loader};
     use crate::registry::ErasedEncoder;
     use crate::tensor::{Dtype, Rows, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::Memory;
@@ -590,20 +585,20 @@ mod tests {
     }
 
     impl Transfer for Single {
-        type In<Space: Memory> = Single<<Weight as Transfer>::In<Space>>;
+        type In<X: Memory> = Single<<Weight as Transfer>::In<X>>;
 
-        fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
             from: &'a Self::In<From>,
-            op: &mut O,
+            visitor: &mut V,
             path: &mut Path,
         ) -> Result<Self::In<To>, Error> {
             <Weight as Transfer>::map::<From, To, O>(&from.0, op, path).map(Single)
         }
 
-        fn patch<'a, Target: Memory, Patch: Memory, O: PatchOp<'a, Target, Patch>>(
+        fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
             target: &mut Self::In<Target>,
             patch: &'a Self::In<Patch>,
-            op: &mut O,
+            visitor: &mut V,
             path: &mut Path,
         ) -> Result<(), Error> {
             <Weight as Transfer>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
@@ -625,7 +620,7 @@ mod tests {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let valid = checkpoint(Width::SIZE)?;
         let mut encoder = TypedEncoder::<Single, Image> {
-            state: EncoderState::Storage(valid.clone()),
+            state: State::Storage(valid.clone()),
             scope: "weight",
             input_width: Width::SIZE,
             embed: |_, _, _| unreachable!("no input is embedded"),
