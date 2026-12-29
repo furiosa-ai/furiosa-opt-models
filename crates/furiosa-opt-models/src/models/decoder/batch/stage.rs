@@ -104,7 +104,10 @@ mod tests {
     use super::super::super::{Batch, Cache, Input, Keep, Limits, Mask, Position, Sequence};
     use super::*;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::tensor::parallel::{Chip, Parallel, Parallelism};
+    use furiosa_opt_kernels::tensor::{
+        Chip,
+        parallel::{Parallel, Parallelism},
+    };
     use std::num::NonZeroUsize;
 
     axes![Envelope = 8];

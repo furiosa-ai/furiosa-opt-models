@@ -201,8 +201,8 @@ mod tests {
 
     use crate::ops::attention::geometry::{ProjectionWidth, QueryGroups};
     use crate::ops::attention::tests::{Head, KvHeads};
+    use crate::tensor::Chip;
     use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
-    use crate::tensor::parallel::Chip;
 
     use super::Split;
     use crate::Module;

@@ -14,7 +14,7 @@
 //!   each span it computes, and how its spans relate ([`Doubled`]).
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use core::marker::PhantomData;
 
 axes![Stereo = 2, Phase = 2];

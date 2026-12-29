@@ -3,8 +3,8 @@ use furiosa_opt_std::prelude::*;
 use super::tiling::{capacity, last};
 use crate::Module;
 use crate::ops::normalization::{FeatureSlices, Offset, Part, Squares};
+use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::parallel::Chip;
 
 pub(crate) use residency::Selection;
 

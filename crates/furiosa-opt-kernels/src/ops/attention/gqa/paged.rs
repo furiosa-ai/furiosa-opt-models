@@ -7,7 +7,7 @@ use crate::tensor::scalar::Value;
 use crate::{Module, ops::pointwise::cast::Convert};
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::{mapping::BroadcastClusters as Cluster, parallel::Chip};
+use crate::tensor::{Chip, mapping::BroadcastClusters as Cluster};
 
 type Slices<Heads> = m![Heads, 1 # (16 / Heads), Cache / 32];
 type Merged<Heads> = m![Heads, 1 # (16 / Heads), 1 # 16];

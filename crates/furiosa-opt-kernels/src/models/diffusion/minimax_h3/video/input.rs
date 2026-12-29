@@ -14,8 +14,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::linear::{Affine, Unrounded};
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 
 /// The folded input projection with both leaves in memory `X`, replicated on chips `C`.
 pub type Input<C = Chip, X = Dram> =

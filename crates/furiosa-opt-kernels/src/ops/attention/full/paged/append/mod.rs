@@ -4,9 +4,9 @@ use super::Attention;
 use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
 use crate::Module;
 use crate::ops::index::gather::Gather;
+use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 
 use super::chunks::Query;

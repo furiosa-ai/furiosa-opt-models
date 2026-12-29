@@ -28,9 +28,9 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::image::{Grid, Image};
 use crate::ops::linear;
+use crate::tensor::Chip;
 use crate::tensor::Weight;
 use crate::tensor::live::Single;
-use crate::tensor::parallel::Chip;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
@@ -632,7 +632,7 @@ pub(crate) mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::frames::{self, FrameRows, Frames, LEAD, Span, Stereo, Window};
-    use crate::tensor::parallel::Chip;
+    use crate::tensor::Chip;
 
     /// Pseudo-random values in `[-1, 1)`.
     impl Case {

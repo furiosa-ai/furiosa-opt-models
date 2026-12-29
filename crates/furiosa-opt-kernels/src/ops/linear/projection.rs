@@ -6,7 +6,7 @@ use crate::ops::normalization::Spread;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use crate::tensor::quantization::BlockScaled;
-use crate::{Module, tensor::parallel::Chip};
+use crate::{Module, tensor::Chip};
 use furiosa_opt_std::prelude::*;
 
 pub(super) use crate::tensor::mapping::BroadcastClusters as Cluster;

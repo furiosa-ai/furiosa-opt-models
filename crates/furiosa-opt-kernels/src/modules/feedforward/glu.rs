@@ -106,7 +106,7 @@ mod tests {
     use crate::ops::swiglu::Intermediate;
     use crate::ops::swiglu::tests::{inputs, oracle, weights};
     use crate::tensor::live::{Lanes, Live, Rows, Sixteen, tests::count};
-    use crate::tensor::{parallel::Chip, scalar::Value};
+    use crate::tensor::{Chip, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

@@ -12,9 +12,9 @@ use crate::tensor::memory::Transfer;
 use crate::Module;
 use crate::ops::attention::full::paged;
 use crate::ops::index::scatter;
+use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::{Live, Spill};
-use crate::tensor::parallel::Chip;
 use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
 

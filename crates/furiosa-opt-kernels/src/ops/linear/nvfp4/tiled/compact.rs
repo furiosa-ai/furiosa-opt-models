@@ -1,7 +1,7 @@
 //! Eight-/sixteen-row contractions retaining the four 1024-feature input slabs.
 //! Reduction keeps one owner per eight input slices instead of distributing 64 rows.
 use crate::ops::normalization::span::Owned;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 axes![Owner = 64, Term = 2];

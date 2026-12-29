@@ -18,10 +18,10 @@ use crate::ops::normalization::{
     span::{self, Span, Stage},
 };
 use crate::ops::pointwise::add::Add;
+use crate::tensor::Chip;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;

@@ -4,7 +4,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::ops::linear::Groups;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use product::Halves;
 
 pub mod fp8;

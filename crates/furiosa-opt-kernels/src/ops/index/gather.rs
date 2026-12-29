@@ -2,12 +2,12 @@
 
 use crate::Module;
 use crate::ops::index::table::{self, Access, Offsets};
+use crate::tensor::Chip;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::live::{Live, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Transfer;
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};

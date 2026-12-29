@@ -9,7 +9,7 @@ use crate::tensor::quantization::{
     BlockScaled,
     nvfp4::{Early, Held, Scale, Scales, W4A16},
 };
-use crate::tensor::{parallel::Chip, scalar};
+use crate::tensor::{Chip, scalar};
 use core::borrow::Borrow;
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;

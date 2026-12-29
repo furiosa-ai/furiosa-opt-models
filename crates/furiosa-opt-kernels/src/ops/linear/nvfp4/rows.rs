@@ -24,7 +24,7 @@ use crate::tensor::quantization::{
     BlockScaled,
     nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16},
 };
-use crate::{Module, tensor::parallel::Chip};
+use crate::{Module, tensor::Chip};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 

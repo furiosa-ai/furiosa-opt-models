@@ -18,7 +18,7 @@ use crate::tensor::quantization::{
     BlockScaled,
     nvfp4::{Held, Scale, Scales, Summed, W4A16},
 };
-use crate::tensor::{live::Live, parallel::Chip, scalar};
+use crate::tensor::{Chip, live::Live, scalar};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
@@ -219,7 +219,7 @@ fn project<I: AxisName, O: AxisName>(
 #[cfg(test)]
 mod tests {
     use crate::Module;
-    use crate::tensor::parallel::Chip;
+    use crate::tensor::Chip;
     use crate::tensor::quantization::{
         BlockScaled,
         nvfp4::{Scales, Summed, W4A16},

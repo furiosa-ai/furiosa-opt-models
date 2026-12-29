@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Frames, Stereo, Window};
 use crate::Module;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 
 axes![Latent = 32, Halves = 2];
 

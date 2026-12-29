@@ -166,9 +166,9 @@ fn clear_guards<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_R
 mod tests {
     use super::*;
     use crate::ops::index::packed::Group;
+    use crate::tensor::Chip;
     use crate::tensor::Weight;
     use crate::tensor::live;
-    use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

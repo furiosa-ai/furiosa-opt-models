@@ -11,7 +11,7 @@ use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;

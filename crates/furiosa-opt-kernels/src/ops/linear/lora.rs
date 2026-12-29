@@ -22,8 +22,8 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::linear::Affine;
 use crate::ops::pointwise::{add::Add, multiply::Multiply};
+use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use crate::tensor::parallel::Chip;
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
 /// a contraction part holds at least 32 inputs (`ops::linear::tiling`).

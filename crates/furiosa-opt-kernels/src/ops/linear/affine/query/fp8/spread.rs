@@ -3,7 +3,7 @@ use crate::Module;
 use crate::ops::linear::affine::query::Tile;
 use crate::ops::linear::query::group::TilePair;
 use crate::ops::vector::Quantization;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

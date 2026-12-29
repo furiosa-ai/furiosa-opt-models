@@ -1,8 +1,8 @@
 //! W4A16 tiled projections: packed weights, BF16 inputs and a late FP32 tensor scale.
 //! The panel layouts and transfer overlap follow internal PR #457 (d2186073c).
 
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 use crate::tensor::quantization::{BlockScaled, nvfp4};
 use furiosa_opt_std::prelude::*;
 

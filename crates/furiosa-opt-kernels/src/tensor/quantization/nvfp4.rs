@@ -16,8 +16,8 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 
 /// FP32 scalar in the first lane of an eight-element padded vector.
 pub type Scale = HbmTensor<f32, Chip, m![1 # 8]>;

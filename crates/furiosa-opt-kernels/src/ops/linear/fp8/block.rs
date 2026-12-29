@@ -318,7 +318,7 @@ where
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::tensor::parallel::Chip;
+    use crate::tensor::Chip;
     use crate::tests::DEVICE;
 
     axes![

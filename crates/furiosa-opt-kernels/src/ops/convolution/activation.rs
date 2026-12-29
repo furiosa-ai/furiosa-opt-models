@@ -11,7 +11,7 @@ use super::Term;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
 use crate::Module;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.

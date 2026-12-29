@@ -27,10 +27,10 @@ use crate::ops::rotary::{
     group::{self, TableIn},
 };
 use crate::ops::swiglu::GateUp;
+use crate::tensor::Chip;
 use crate::tensor::cache::Blocks;
 use crate::tensor::live;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

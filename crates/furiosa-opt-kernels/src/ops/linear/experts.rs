@@ -8,9 +8,9 @@
 use crate::Module;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{Chunk, FeatureSlices};
+use crate::tensor::Chip;
 use crate::tensor::live::SixtyFour;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

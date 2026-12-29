@@ -8,8 +8,8 @@ use crate::ops::Begin;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::pointwise::add::{Add, Term};
+use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use core::task::Poll;
 

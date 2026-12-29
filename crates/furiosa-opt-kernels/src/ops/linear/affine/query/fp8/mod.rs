@@ -5,8 +5,8 @@ pub(crate) use super::{
 };
 use crate::ops::linear::query::group::Group;
 use crate::ops::normalization::Scaled;
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::parallel::Chip;
 use crate::{Module, ops::linear::Affine};
 pub(crate) use activation::{Fill, Quantize, RowScales};
 use furiosa_opt_std::prelude::*;

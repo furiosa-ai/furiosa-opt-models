@@ -6,8 +6,8 @@ use super::block;
 use super::prefetch::{Points, Stage};
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::normalization::span::Owned;
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 type Cluster<O> = m![O / (O / 2)];
 /// Heads in the layout consumed by Llama's RoPE/cache path.

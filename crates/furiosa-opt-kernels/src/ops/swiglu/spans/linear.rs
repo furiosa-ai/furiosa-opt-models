@@ -9,8 +9,8 @@ use crate::ops::linear::{Affine, Linear, Matrix};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
+use crate::tensor::Chip;
 use crate::tensor::live::{Fill, Live};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 /// A span's rows in HBM, row by row, as the SwiGLU over rows and the projections write them.

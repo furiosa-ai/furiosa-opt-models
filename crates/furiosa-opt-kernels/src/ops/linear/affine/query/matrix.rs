@@ -10,10 +10,10 @@ use crate::Module;
 use crate::ops::Begin;
 use crate::ops::linear::lora::{self, Term};
 use crate::ops::linear::{Affine, Matrix, fp8};
+use crate::tensor::Chip;
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Dram;
-use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

@@ -3,10 +3,10 @@
 
 use super::{CACHED, Fields, Grid, LEN, Logical, Pairs, Quad, START, Segment, TABLE};
 use crate::Module;
+use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 

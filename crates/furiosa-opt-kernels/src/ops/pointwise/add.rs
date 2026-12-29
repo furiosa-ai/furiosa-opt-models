@@ -429,8 +429,8 @@ mod tests {
     use super::Add;
     use crate::Module;
     use crate::ops::pointwise::gated;
+    use crate::tensor::Chip;
     use crate::tensor::live::{Eight, Single};
-    use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 
     axes![Pinned = 1024];

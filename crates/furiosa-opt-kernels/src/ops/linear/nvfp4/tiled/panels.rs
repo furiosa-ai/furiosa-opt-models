@@ -1,7 +1,7 @@
 //! Packed gate/up weights: 1024-feature slabs staged for the MLP contraction kernels.
 use crate::ops::linear::nvfp4::tiled::Weights;
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend, Transfer)]

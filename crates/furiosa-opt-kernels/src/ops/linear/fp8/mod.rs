@@ -8,7 +8,7 @@ use crate::tensor::memory::Dram;
 use crate::tensor::quantization::BlockScaled;
 use crate::{
     Module,
-    tensor::{parallel::Chip, scalar},
+    tensor::{Chip, scalar},
 };
 use furiosa_opt_std::prelude::*;
 

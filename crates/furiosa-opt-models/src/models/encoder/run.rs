@@ -6,8 +6,8 @@ use crate::models::{Weights, forward};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::modules::multimodal;
+use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -479,8 +479,8 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Load, Loader};
     use crate::models::Weights;
     use crate::tensor::{Dtype, Rows, Tensor, host};
+    use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch, Transfer};
-    use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
 
     axes![Width = 8];

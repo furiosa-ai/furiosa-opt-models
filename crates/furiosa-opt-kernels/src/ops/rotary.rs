@@ -17,8 +17,8 @@ use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector;
+use crate::tensor::Chip;
 use crate::tensor::live::{self, Lanes};
-use crate::tensor::parallel::Chip;
 use crate::tensor::{live::Live, mapping::RowGroups as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
@@ -2368,9 +2368,9 @@ pub mod group {
     use crate::Module;
     use crate::ops::linear::query::group::{Group, PairOrTile};
     use crate::ops::linear::query::{Cluster, SpreadCopies, Tile, fp8};
+    use crate::tensor::Chip;
     use crate::tensor::live::Live;
     use crate::tensor::memory::{Dram, Memory};
-    use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
     use std::sync::Arc;

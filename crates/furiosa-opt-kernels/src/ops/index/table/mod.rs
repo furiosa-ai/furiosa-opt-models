@@ -5,12 +5,12 @@ use crate::Module;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::linear::Groups;
+use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::live::{Lanes, Live, Single};
 use crate::tensor::mapping::{
     BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, RowGroups as Layout,
 };
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::{self, Value};
 pub use derive::Derive;
 use furiosa_opt_std::prelude::*;

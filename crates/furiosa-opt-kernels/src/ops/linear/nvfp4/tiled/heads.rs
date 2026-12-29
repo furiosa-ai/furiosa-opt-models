@@ -7,7 +7,7 @@ use crate::ops::rotary::{
     self as rope, SplitHalf,
     group::{self, Coefficients, InputHalf, OutputHalf},
 };
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 type Wave = crate::ops::linear::query::Tile;

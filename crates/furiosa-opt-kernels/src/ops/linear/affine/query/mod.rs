@@ -1,7 +1,7 @@
 use crate::tensor::live;
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use group::Group;
 
 pub mod fp8;

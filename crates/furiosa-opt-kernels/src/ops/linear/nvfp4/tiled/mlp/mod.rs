@@ -5,8 +5,8 @@ use super::{block, panels::Panels};
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
 

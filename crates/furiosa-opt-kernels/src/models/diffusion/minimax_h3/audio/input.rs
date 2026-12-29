@@ -17,9 +17,9 @@ use crate::Module;
 use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::Lifted;
 use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
+use crate::tensor::Chip;
 use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 
 /// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
 pub type Input<C = Chip, X = Dram> =

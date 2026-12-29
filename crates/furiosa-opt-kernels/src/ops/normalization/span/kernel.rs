@@ -2,7 +2,7 @@
 //! be partial, each normalized from its rows' variances and the gain.
 
 use crate::ops::normalization::{Lanes, Root, Scale};
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 /// How a norm's `T` rows of `E` features each move through its passes.

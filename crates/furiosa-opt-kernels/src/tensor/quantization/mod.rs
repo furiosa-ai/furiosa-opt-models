@@ -7,8 +7,8 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 
 pub mod fp8;
 pub mod nvfp4;

@@ -2,11 +2,11 @@
 
 use crate::Module;
 use crate::ops::linear;
+use crate::tensor::Chip;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Single, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Transfer;
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 pub use split::{Packed, Split};

@@ -48,10 +48,10 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
+use crate::tensor::Chip;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{self, Fill, Live, Spill};
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
-use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 

@@ -587,7 +587,7 @@ mod tests {
     use furiosa_opt_kernels::ops::convolution::frames::{
         FrameRows, Frames, LEAD, Span, Stereo, Window,
     };
-    use furiosa_opt_kernels::tensor::parallel::Chip;
+    use furiosa_opt_kernels::tensor::Chip;
     use std::collections::BTreeMap;
 
     axes![Channels = 8];

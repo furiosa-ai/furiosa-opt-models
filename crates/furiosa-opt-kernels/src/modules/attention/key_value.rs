@@ -7,7 +7,7 @@ use crate::modules::language::Selected;
 use crate::ops::attention::full::paged;
 use crate::ops::linear::query::Tile;
 use crate::ops::rotary::{self, SplitHalf, group};
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::tensor::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

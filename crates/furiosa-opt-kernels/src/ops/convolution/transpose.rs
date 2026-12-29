@@ -17,8 +17,8 @@ use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Win
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
+use crate::tensor::Chip;
 use crate::tensor::Weight;
-use crate::tensor::parallel::Chip;
 
 axes![Three = 3, Quad = 4, Half = 2];
 
@@ -233,7 +233,7 @@ mod tests {
 
     use super::super::frames::{FrameRows, Frames, LEAD, Span, Stereo, Window};
     use super::Phased;
-    use crate::tensor::parallel::Chip;
+    use crate::tensor::Chip;
     use crate::tests::DEVICE;
 
     struct Fixture;

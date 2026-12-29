@@ -22,8 +22,8 @@ use super::{
 };
 use crate::Module;
 use crate::ops::attention::{Attention, Flash, Strategy};
+use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use std::marker::PhantomData;
 

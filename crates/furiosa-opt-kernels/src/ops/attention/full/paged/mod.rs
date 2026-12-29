@@ -13,7 +13,7 @@
 use crate::Module;
 use crate::ops::attention;
 use crate::ops::attention::gqa::Attended;
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::tensor::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use std::io;

@@ -18,8 +18,8 @@ use furiosa_opt_std::prelude::*;
 
 use super::{GateUp, Term, silu_dm};
 use crate::ops::vector;
+use crate::tensor::Chip;
 use crate::tensor::live::{BlockPrefix, Live, Rows};
-use crate::tensor::parallel::Chip;
 use crate::{Module, ops::pointwise::SwiGlu};
 
 /// The slices a row's features spread over: the slices of a cluster over its half of the rows.

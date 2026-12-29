@@ -25,10 +25,10 @@ use crate::ops::pointwise::add::Add;
 use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
+use crate::tensor::Chip;
 use crate::tensor::Weight;
 use crate::tensor::live;
 use crate::tensor::memory::{Depth, Memory, Transfer};
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 

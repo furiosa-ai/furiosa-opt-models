@@ -8,7 +8,7 @@ use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::tensor::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend, Transfer)]

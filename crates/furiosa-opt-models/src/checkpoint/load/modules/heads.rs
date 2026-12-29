@@ -10,7 +10,7 @@ use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
 use furiosa_opt_kernels::ops::linear::lora::{GateUp, RANK, Term};
 use furiosa_opt_kernels::ops::reduction::Argmax;
-use furiosa_opt_kernels::tensor::parallel::Chip;
+use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;

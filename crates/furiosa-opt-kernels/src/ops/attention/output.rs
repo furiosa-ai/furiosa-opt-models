@@ -3,10 +3,10 @@ use crate::Module;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
 use crate::ops::vector;
+use crate::tensor::Chip;
 use crate::tensor::live::{self, Lanes, Live};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Memory;
-use crate::tensor::parallel::Chip;
 use crate::tensor::quantization::{
     BlockScaled,
     nvfp4::{Held, Late, Scale, Scales},

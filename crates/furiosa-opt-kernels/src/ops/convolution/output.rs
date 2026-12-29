@@ -11,7 +11,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
 use crate::Module;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 
 pub use super::{Band, Lag, Lane, Term};
 

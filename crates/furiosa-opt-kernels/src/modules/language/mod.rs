@@ -9,7 +9,7 @@ pub use head::{
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{parallel::Chip, scalar::Value};
+use crate::tensor::{Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

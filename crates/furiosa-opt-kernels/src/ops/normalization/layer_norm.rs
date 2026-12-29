@@ -253,7 +253,7 @@ mod tests {
     use super::LayerNorm;
     use crate::Module;
     use crate::ops::normalization::tests::{random, residual};
-    use crate::tensor::parallel::Chip;
+    use crate::tensor::Chip;
     use crate::tests::DEVICE;
 
     axes![Width = 2048, Wide = 6912, Count = 2048, Rows = 256];

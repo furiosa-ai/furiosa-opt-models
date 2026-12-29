@@ -20,8 +20,8 @@ use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
+use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
-use crate::tensor::parallel::Chip;
 
 axes![
     Patch = 6912,

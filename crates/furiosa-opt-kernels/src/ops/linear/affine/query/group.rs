@@ -2,8 +2,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::linear::query::Tile;
 use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
+use crate::tensor::Chip;
 use crate::tensor::live;
-use crate::tensor::parallel::Chip;
 
 #[derive(Debug, Clone)]
 pub struct Tiles<const N: usize>;

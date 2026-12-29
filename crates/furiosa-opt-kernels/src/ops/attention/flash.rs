@@ -19,7 +19,7 @@ use crate::Error;
 use crate::Module;
 use crate::ops::SLICES;
 use crate::ops::attention::Attention;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 use crate::tensor::scalar;
 use core::marker::PhantomData;
 

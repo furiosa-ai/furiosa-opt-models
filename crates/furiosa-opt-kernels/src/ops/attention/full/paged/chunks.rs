@@ -1,9 +1,9 @@
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Attention};
 use crate::ops::index::gather::Gather;
+use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::{Blocks, Layer};
-use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 use crate::{Error, Module};
 pub(crate) use append::Causal;

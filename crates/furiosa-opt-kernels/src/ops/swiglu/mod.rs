@@ -221,9 +221,9 @@ pub(crate) mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::linear::Linear;
     use crate::ops::normalization;
+    use crate::tensor::Chip;
     use crate::tensor::Weight;
     use crate::tensor::live::Rows;
-    use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 
     struct Fixture;

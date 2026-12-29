@@ -3,9 +3,6 @@
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-/// One device chip.
-pub type Chip = m![1];
-
 /// Chip coordinates shared by the tensors of a composition.
 pub trait Parallelism {
     type Chip: M + Send;

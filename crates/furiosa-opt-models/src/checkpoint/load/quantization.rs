@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
+use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
-use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
     BlockScaled, ProjectionPart, fp8,
     nvfp4::{self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16},

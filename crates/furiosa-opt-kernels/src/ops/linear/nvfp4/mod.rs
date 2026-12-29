@@ -6,7 +6,7 @@ use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Partials, Reduced, Slices};
 use crate::{
     Module,
-    tensor::{parallel::Chip, scalar},
+    tensor::{Chip, scalar},
 };
 use furiosa_opt_std::prelude::*;
 

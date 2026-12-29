@@ -13,7 +13,7 @@ use super::{
     Ready, Register, Rows, Span, Sweep, Trip, Unit, Visibility, Weigh,
 };
 use crate::Module;
-use crate::tensor::parallel::Chip;
+use crate::tensor::Chip;
 
 axes![HalfSpan = 1024];
 

@@ -3,8 +3,8 @@
 
 use crate::tensor::memory::Transfer;
 use crate::tensor::{
+    Chip,
     mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices},
-    parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;
 

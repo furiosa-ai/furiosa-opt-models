@@ -4,7 +4,7 @@ use crate::Module;
 use crate::ops::index::table::Logical;
 use crate::tensor::cache::Block;
 use crate::tensor::live::Single;
-use crate::tensor::{live::Live, parallel::Chip};
+use crate::tensor::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
