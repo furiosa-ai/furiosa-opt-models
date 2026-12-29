@@ -373,3 +373,45 @@ fn replace(
     }
     replaced
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Tree, parse_quote};
+
+    /// A field is visited under its name, a flattened one under its parent's, and a marker not at
+    /// all; only an unbounded parameter that a field holds is a child.
+    #[test]
+    fn visits_the_fields_that_hold_weights() {
+        let input = parse_quote! {
+            struct Layer<Norm, Add, Shape, Width: AxisName, X: Memory> {
+                norm: Norm,
+                #[transfer(flatten)]
+                add: Add,
+                weight: X::Tensor<f32, Width>,
+                shape: PhantomData<Shape>,
+            }
+        };
+        let tree = Tree::parse(&input).unwrap();
+        let names: Vec<_> = tree
+            .children
+            .iter()
+            .map(|child| child.name.as_str())
+            .collect();
+        assert_eq!(names, ["norm", "", "weight"]);
+        assert_eq!(tree.owned, ["Norm", "Add"]);
+        assert!(tree.memory.is_some_and(|memory| memory == "X"));
+    }
+
+    #[test]
+    fn refuses_an_enum() {
+        assert!(
+            Tree::parse(&parse_quote!(
+                enum Either {
+                    Left,
+                    Right,
+                }
+            ))
+            .is_err()
+        );
+    }
+}
