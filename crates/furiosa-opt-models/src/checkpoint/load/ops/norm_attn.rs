@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::{Dtype, dtype};
+use crate::tensor::{Dtype, TensorView, dtype};
 
 impl<Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
     for RmsNorm<Width, EPSILON, Chips, Parameter>
@@ -111,7 +111,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (name, (dtype, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
-    Checkpoint::admit_bf16(dtype, &name)?;
+    TensorView::admit_bf16(dtype, &name)?;
     if shape != [rows, Hidden::SIZE] {
         return Err(Error::InvalidData {
             name,
@@ -125,7 +125,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     Ok(Arc::new(move || {
         let view = stored.view();
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
-        let table = match Checkpoint::bf16(&view, &name)? {
+        let table = match view.bf16(&name)? {
             Cow::Owned(mut table) => {
                 table.resize(total, 0);
                 table
@@ -347,11 +347,11 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
             "shape {shape:?}, expected {layout} QKV shape {expected:?}"
         )));
     }
-    Checkpoint::admit_bf16(dtype, &name)?;
+    TensorView::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
         let view = stored.view();
-        let data = Checkpoint::bf16(&view, &name)?;
+        let data = view.bf16(&name)?;
         let src: &[u8] = &data;
         let (count, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
         let fill = move |first: usize, image: &mut [u8]| {
@@ -508,7 +508,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }
     for (part, stored_dtype, _) in &parts {
         match held {
-            Dtype::Bf16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
+            Dtype::Bf16 => TensorView::admit_bf16(*stored_dtype, part)?,
             _ if *stored_dtype == held => {}
             _ => {
                 return Err(Error::InvalidData {
@@ -528,7 +528,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
             .iter()
             .zip(&stored)
             .map(|(view, (part, _))| match held {
-                Dtype::Bf16 => Checkpoint::bf16(view, part),
+                Dtype::Bf16 => view.bf16(part),
                 _ => Ok(Cow::Borrowed(view.data())),
             })
             .collect::<Result<Vec<_>, _>>()?;

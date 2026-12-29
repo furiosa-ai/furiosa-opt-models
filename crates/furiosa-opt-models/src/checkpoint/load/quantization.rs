@@ -28,7 +28,8 @@ use crate::checkpoint::quantization::{
     fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::{Children, Load, Loader};
+use crate::tensor::TensorView;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 
@@ -690,7 +691,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            if Checkpoint::splits::<Chips, m![Out, In]>() {
+            if TensorView::splits::<Chips, m![Out, In]>() {
                 return Err(Error::Unsupported {
                     name: l.name(),
                     reason: "grouped checkpoint load cannot split Out or In across chips".into(),
@@ -702,15 +703,7 @@ where
                 X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
             >(l, |l| {
                 l.compare()?;
-                let (name, (dtype, shape)) = l.header()?;
-                Checkpoint::admit::<bf16, m![Out, In], grouped::Layout<In, Out>>(
-                    dtype, shape, &name,
-                )?;
-                let stored = l.stored(&name);
-                Ok(Arc::new(move || {
-                    let view = stored.view();
-                    Checkpoint::value::<bf16, m![Out, In], grouped::Layout<In, Out>>(&view, &name)
-                }))
+                l.host::<bf16, m![Out, In], grouped::Layout<In, Out>>()
             })?;
             Ok(Self {
                 weight,
@@ -739,7 +732,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let tensor = load_host::<f32, m![{ C }, { E }], X::Tensor<f32, C, E>>(l, |l| {
-                let (name, (dtype, shape)) = l.header()?;
+                let (name, (_, shape)) = l.header()?;
                 let expected = [A::SIZE];
                 if shape != expected {
                     return Err(Error::InvalidData {
@@ -747,13 +740,10 @@ where
                         reason: format!("shape {shape:?}, the leaf holds {expected:?}"),
                     });
                 }
-                Checkpoint::admit::<f32, m![A], m![{ C }, { E }]>(dtype, shape, &name)?;
-                let stored = l.stored(&name);
-                Ok(Arc::new(move || {
-                    let view = stored.view();
-                    let host = Checkpoint::value::<f32, m![A], m![{ C }, { E }]>(&view, &name)?;
-                    Ok(round_host(host))
-                }))
+                Ok(mapped(
+                    l.host::<f32, m![A], m![{ C }, { E }]>()?,
+                    round_host,
+                ))
             })?;
             Ok(Self::new(tensor))
         })
@@ -782,38 +772,17 @@ where
                 X::Tensor<bf16, C, m![Out, In]>,
             >(l, |l| {
                 l.compare()?;
-                let (name, (dtype, shape)) = l.header()?;
-                if const { WI::SIZE == In::SIZE } {
+                let name = l.name();
+                let layout = if const { WI::SIZE == In::SIZE } {
                     type ByOutput<WO, Out, WI> =
                         m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-                    Checkpoint::admit::<bf16, m![WO, WI], ByOutput<WO, Out, WI>>(
-                        dtype, shape, &name,
-                    )?;
+                    ByOutput::<WO, Out, WI>::to_value()
                 } else {
                     type ByInput<WI, In, WO> = m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-                    Checkpoint::admit::<bf16, m![WO, WI], ByInput<WI, In, WO>>(
-                        dtype, shape, &name,
-                    )?;
-                }
-                let stored = l.stored(&name);
-                Ok(Arc::new(move || {
-                    let view = stored.view();
-                    let bytes = if const { WI::SIZE == In::SIZE } {
-                        type ByOutput<WO, Out, WI> =
-                            m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-                        Checkpoint::value::<bf16, m![WO, WI], ByOutput<WO, Out, WI>>(&view, &name)?
-                            .into_buffer()
-                    } else {
-                        type ByInput<WI, In, WO> =
-                            m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-                        Checkpoint::value::<bf16, m![WO, WI], ByInput<WI, In, WO>>(&view, &name)?
-                            .into_buffer()
-                    };
-                    HostTensor::try_from(bytes).map_err(|error| Error::InvalidData {
-                        name: name.clone(),
-                        reason: error.to_string(),
-                    })
-                }))
+                    ByInput::<WI, In, WO>::to_value()
+                };
+                let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
+                Ok(Arc::new(move || TensorView::typed(image()?, &name)))
             })?;
             Ok(Self {
                 tensor,
@@ -827,7 +796,7 @@ where
 mod tests {
     use super::*;
     use crate::checkpoint::transfer::{HostLeaf, download, load, stage};
-    use crate::checkpoint::{Quantization, Storage, View, load_at};
+    use crate::checkpoint::{Checkpoint, Quantization, Storage, View, load_at};
     use crate::tensor::{Dtype, host};
     use furiosa_opt_kernels::tensor::memory::Dram;
     use std::collections::BTreeMap;

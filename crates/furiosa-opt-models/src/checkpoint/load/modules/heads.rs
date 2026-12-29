@@ -31,7 +31,7 @@ fn vocab_table<V: AxisName, H: AxisName>(
     loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, V::SIZE)?;
-    Checkpoint::admit_bf16(dtype, &name)?;
+    TensorView::admit_bf16(dtype, &name)?;
     if shape != [rows, H::SIZE] {
         return Err(Error::InvalidData {
             name,
@@ -42,7 +42,7 @@ fn vocab_table<V: AxisName, H: AxisName>(
     Ok(Arc::new(move || {
         let view = stored.view();
         let total = V::SIZE * H::SIZE * size_of::<bf16>();
-        let table = match Checkpoint::bf16(&view, &name)? {
+        let table = match view.bf16(&name)? {
             Cow::Owned(mut table) => {
                 table.resize(total, 0);
                 table

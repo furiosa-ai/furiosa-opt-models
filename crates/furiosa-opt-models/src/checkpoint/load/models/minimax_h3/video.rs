@@ -31,7 +31,7 @@ use crate::checkpoint::load::quantization::round_f32;
 use crate::checkpoint::load::{
     HostReader, RawReader, Target, host_vec, load_pair, load_triple, mapped, replicated, split,
 };
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::{Children, Load, Loader};
 use crate::tensor::{Dtype, TensorView};
 
 const CHANNELS: usize = 24;
@@ -283,7 +283,7 @@ fn qkv_weights(
                     false => Err(format!("stored as {dtype}, the leaf holds BF16")),
                 }
             },
-            move |view| Checkpoint::packed(split_rows(view, part)),
+            move |view| TensorView::packed(split_rows(view, part)),
         )
     };
     Ok((part(0)?, part(1)?, part(2)?))

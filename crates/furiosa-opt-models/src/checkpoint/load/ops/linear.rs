@@ -34,8 +34,8 @@ use crate::checkpoint::load::{
 };
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::Dtype;
+use crate::checkpoint::{Children, Load, Loader};
+use crate::tensor::{Dtype, TensorView};
 
 impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
@@ -265,9 +265,9 @@ fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
         let view = stored.view();
-        let weight = Checkpoint::bf16(&view, &name)?;
+        let weight = view.bf16(&name)?;
         let rows = shares::<W, L, Chips, u8>(&weight, In::SIZE * size_of::<bf16>());
-        Checkpoint::packed(rows).map_err(|reason| Error::InvalidData {
+        TensorView::packed(rows).map_err(|reason| Error::InvalidData {
             name: name.clone(),
             reason,
         })
@@ -346,7 +346,7 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
         },
         |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
             true => Err("block scales must be finite and nonnegative".into()),
-            false => Checkpoint::packed(view.data().to_vec()),
+            false => TensorView::packed(view.data().to_vec()),
         },
     )
 }

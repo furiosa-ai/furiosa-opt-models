@@ -338,6 +338,10 @@ pub(crate) struct View<'a> {
 }
 
 impl Checkpoint {
+    pub(crate) fn floats(view: &TensorView<'_>) -> Option<Vec<f32>> {
+        view.floats()
+    }
+
     /// This checkpoint as a load reads it, its weights as stored.
     pub(crate) fn view(&self) -> View<'_> {
         View {

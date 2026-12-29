@@ -451,7 +451,7 @@ pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(
                 "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
             )),
         },
-        |view| Checkpoint::packed(view.data().repeat(C::SIZE)),
+        |view| TensorView::packed(view.data().repeat(C::SIZE)),
     )
 }
 
