@@ -102,9 +102,12 @@ class Seq:
 
 
 @dataclass(frozen=True, slots=True)
-class Batch:
-    input: Input
+class Metadata:
     sequences: list[Seq]
+
+    def to_device(self, device: object) -> Metadata:
+        assert device is DEVICE
+        return self
 
 
 @dataclass(slots=True)
@@ -144,15 +147,21 @@ class Model:
     def spec(self) -> Model:
         return self
 
-    def forward(self, device: object, caches: list[Cache], batch: Batch) -> Tensor:
+    def metadata(self, sequences: list[Seq], caches: list[Cache]) -> Metadata:
+        assert len(caches) == len(self.cache)
+        return Metadata(list(sequences))
+
+    def forward(
+        self, device: object, input: Input, metadata: Metadata, caches: list[Cache]
+    ) -> Tensor:
         assert device is DEVICE
-        tokens = batch.input.tokens.buffer.tolist()
+        tokens = input.tokens.buffer.tolist()
         assert all(0 <= token < VOCABULARY for token in tokens)
-        assert sum(seq.len for seq in batch.sequences) == len(tokens) <= self.rows
-        prompts = sum(seq.len > 1 for seq in batch.sequences)
+        assert sum(seq.len for seq in metadata.sequences) == len(tokens) <= self.rows
+        prompts = sum(seq.len > 1 for seq in metadata.sequences)
         assert self.prompt_slots is None or prompts <= self.prompt_slots, prompts
         written: set[tuple[int, int]] = set()
-        for seq in batch.sequences:
+        for seq in metadata.sequences:
             for at, (blocks, cache) in enumerate(zip(seq.blocks, caches, strict=True)):
                 assert all(0 <= block < cache.count for block in blocks), blocks
                 size = cache.spec.block_size
@@ -160,10 +169,10 @@ class Model:
                     cell = (at, blocks[position // size] * size + position % size)
                     assert cell not in written, "two appended positions share a cache slot"
                     written.add(cell)
-        self.calls.append(list(batch.sequences))
+        self.calls.append(list(metadata.sequences))
         drafts: list[int] = []
         start = 0
-        for seq in batch.sequences:
+        for seq in metadata.sequences:
             assert isinstance(seq.keep, engine.decoder.Keep.Range)
             rows = range(seq.keep.start, seq.keep.stop)
             drafts.extend((tokens[start + row] + 1) % VOCABULARY for row in rows)
@@ -177,7 +186,6 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     fake = SimpleNamespace(
         Tensor=Tensor,
         decoder=SimpleNamespace(
-            Batch=Batch,
             Sequence=Seq,
             Input=Input,
             Cache=Cache,

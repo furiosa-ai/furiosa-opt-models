@@ -76,18 +76,22 @@ class PreparedStep:
     video_mask: list[bool]
     audio_mask: list[bool]
 
-    def to_device(self, device: engine.Device) -> engine.diffusion.Input:
-        """Upload unpacked operands to `device` as a model-agnostic `diffusion.Input`."""
-        latent = engine.diffusion.Latent.audio_video(
-            self.video.to_device(device),
-            self.audio.to_device(device),
-            self.position.to_device(device),
-        )
+    def prompt(self) -> tuple[bytes, bytes]:
+        """The bytes of what the denoising steps of one request share."""
+        return bytes(memoryview(self.condition)), bytes(memoryview(self.position))
+
+    def input(self, device: engine.Device) -> engine.diffusion.Input:
+        """The request's prompt, its condition uploaded to `device`."""
         return engine.diffusion.Input(
-            time=self.time.to_device(device),
-            condition=self.condition.to_device(device),
-            latent=latent,
+            condition=self.condition.to_device(device), position=self.position
         )
+
+    def to_device(self, device: engine.Device) -> engine.diffusion.Step:
+        """Upload this step's time and unpacked latents to `device`."""
+        latent = engine.diffusion.Latent.audio_video(
+            self.video.to_device(device), self.audio.to_device(device)
+        )
+        return engine.diffusion.Step(time=self.time.to_device(device), latent=latent)
 
     def select(
         self, output: engine.diffusion.Output, device: engine.Device
@@ -103,6 +107,29 @@ class PreparedStep:
         audio_mask = torch.tensor(self.audio_mask, dtype=torch.bool).unsqueeze(1)
         out_audio = torch.where(audio_mask, audio, torch.zeros_like(audio))
         return out_video, out_audio
+
+
+class Conditioning:
+    """The metadata of the latest request on the device, which its denoising steps share."""
+
+    def __init__(self) -> None:
+        self._prompt: tuple[bytes, bytes] | None = None
+        self._metadata: engine.diffusion.Metadata[engine.device.Dram] | None = None
+
+    def of(
+        self,
+        step: PreparedStep,
+        denoiser: engine.diffusion.Denoiser[engine.device.Dram],
+        device: engine.Device,
+    ) -> engine.diffusion.Metadata[engine.device.Dram]:
+        """The metadata of the request of `step`, placed on `device` at its first step."""
+        prompt = step.prompt()
+        if self._metadata is None or prompt != self._prompt:
+            # The pipeline reserves device memory for one request's metadata.
+            self._metadata = None
+            self._metadata = denoiser.metadata(step.input(device)).to_device(device)
+            self._prompt = prompt
+        return self._metadata
 
 
 def normalize_metadata(metadata: Metadata) -> NormalizedMetadata:

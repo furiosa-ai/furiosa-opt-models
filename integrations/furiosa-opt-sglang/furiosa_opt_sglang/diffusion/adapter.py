@@ -10,7 +10,7 @@ from typing_extensions import override
 
 import furiosa_opt_models as engine
 
-from .inputs import FRAMES, transformer_inputs
+from .inputs import FRAMES, Conditioning, transformer_inputs
 
 
 class _EngineModule(nn.Module):
@@ -105,6 +105,7 @@ class _TransformerModule(_EngineModule):
     def __init__(self, component: object, device: engine.Device) -> None:
         super().__init__(component, device)
         self._resolved_attention_backend = None
+        self._conditioning = Conditioning()
 
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
@@ -165,7 +166,8 @@ class _TransformerModule(_EngineModule):
         call = {name: value for name, value in kwargs.items() if name in supported}
         step = transformer_inputs(**call)
         component = cast("engine.diffusion.Denoiser", self.component)
-        output = component.forward(self.engine_device, step.to_device(self.engine_device))
+        metadata = self._conditioning.of(step, component, self.engine_device)
+        output = component.forward(self.engine_device, step.to_device(self.engine_device), metadata)
         return step.select(output, self.engine_device)
 
     def _resolve_attention_backend_once(self) -> None:
