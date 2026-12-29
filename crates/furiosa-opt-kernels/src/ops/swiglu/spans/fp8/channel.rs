@@ -62,7 +62,7 @@ impl<const B: usize> AxisName for Inputs<B> {
 impl<H: AxisName, I: AxisName> Module<Begin<usize>> for GateUpWeights<H, I> {
     type Output = GateUp<H, I>;
     fn forward(&self, device: &mut Device, Begin(panel): Begin<usize>) -> Self::Output {
-        stage_gate_up(device, &self.0, panel)
+        stage_gate_up(device, &self.codes, panel)
     }
 }
 
@@ -82,7 +82,7 @@ impl<'a, H: AxisName, I: AxisName, R: AxisName, C: AxisName>
 impl<H: AxisName, I: AxisName> Module<Begin<()>> for GateUpWeights<H, I> {
     type Output = GateUp<H, I>;
     fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
-        stage_gate_up(device, &self.0, 0)
+        stage_gate_up(device, &self.codes, 0)
     }
 }
 

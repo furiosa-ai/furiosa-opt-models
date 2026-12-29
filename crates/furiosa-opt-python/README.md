@@ -6,4 +6,4 @@ Python bindings and wheel packaging for `furiosa-opt-models`, providing the `fur
 
 - [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/)
 - [Python usage](https://developer.furiosa.ai/furiosa-opt-models/serving/python/)
-- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#2-host-serving)
+- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#furiosa-opt-python)

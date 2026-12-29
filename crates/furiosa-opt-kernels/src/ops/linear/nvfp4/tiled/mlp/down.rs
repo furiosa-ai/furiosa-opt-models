@@ -480,7 +480,7 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
         };
         let (send, own) = (half(device, &[1, 0]), half(device, &[0, 1]));
         let exchanged = send.view().cluster_swap().to_dm(&mut device.tdma);
-        let values = super::sum_scaled(device, &self.weights.contract, &own, &exchanged);
+        let values = super::sum_scaled(device, &self.weights.extra.0, &own, &exchanged);
         let mut output: Owned<O, R> = DmTensor::new();
         // SAFETY: cluster c now owns row half c, with all feature halves summed.
         let values = unsafe {

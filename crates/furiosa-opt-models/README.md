@@ -7,6 +7,6 @@ Frameworks call it through the `furiosa_opt_models` Python package, which the si
 
 - [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/): each framework plugin installs the `furiosa_opt_models` Python package as a dependency.
 - [Python usage](https://developer.furiosa.ai/furiosa-opt-models/serving/python/)
-- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#2-host-serving): the boundaries and guarantees of host serving.
+- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#furiosa-opt-models): the boundaries and guarantees of host serving.
 
 To add a model, follow [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/).

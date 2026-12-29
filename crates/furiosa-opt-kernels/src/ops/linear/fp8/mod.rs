@@ -393,7 +393,11 @@ mod tests {
     #[device(chip = 1)]
     fn channel_rows<I: AxisName, O: AxisName>(
         device: &mut Device,
-        affine: &ChannelScaled<I, O>,
+        affine: &Scaled<
+            HbmTensor<f8e4m3, Chip, m![O, I]>,
+            HbmTensor<f32, Chip, m![O, 1 # 8]>,
+            { Quantization::Fp8Channel },
+        >,
         live: &Value,
         input: &HbmTensor<bf16, Chip, RowMajor<I, Sixteen>>,
     ) -> HbmTensor<bf16, Chip, RowMajor<O, Sixteen>> {

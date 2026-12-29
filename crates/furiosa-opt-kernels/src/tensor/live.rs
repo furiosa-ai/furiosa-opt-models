@@ -271,13 +271,11 @@ pub(crate) mod tests {
     use super::*;
     use crate::ops::lanes::{Eight, Sixteen};
 
-    type SixtyFour = Rows<64>;
-
     /// Whole blocks refuse nonaligned and oversized host counts instead of rounding them.
     #[test]
     fn whole_blocks_keep_their_bounds_and_units() {
         for rows in [0, 8, 16, 56, 64] {
-            let live = Live::<(), SixtyFour, Eight>::try_blocks(rows).unwrap();
+            let live = Live::<(), Rows<64>, Eight>::try_blocks(rows).unwrap();
             assert_eq!(live.rows(), rows);
             assert_eq!(live.blocks(), rows / 8);
             assert_eq!((live.interval().start(), live.interval().rows()), (0, rows));
@@ -286,7 +284,7 @@ pub(crate) mod tests {
             assert_eq!(rows.into_value(), "rows");
         }
         for rows in [1, 7, 9, 63, 65, usize::MAX] {
-            assert!(Live::<(), SixtyFour, Eight>::try_blocks(rows).is_none());
+            assert!(Live::<(), Rows<64>, Eight>::try_blocks(rows).is_none());
         }
     }
 
@@ -306,16 +304,16 @@ pub(crate) mod tests {
     #[test]
     fn restricts_live_rows() {
         for live in [0, 1, 7, 8, 9, 63, 64] {
-            for start in 0..=SixtyFour::SIZE {
+            for start in 0..=Rows::<64>::SIZE {
                 for rows in [0, 1, 7, 8, 9, 64] {
-                    let restricted = Live::<(), SixtyFour>::over(live)
+                    let restricted = Live::<(), Rows<64>>::over(live)
                         .with('x')
                         .subrange(start, rows);
                     let mut covered = Vec::new();
                     restricted.cover::<Eight, _>(
                         &mut covered,
                         (
-                            |out| out.extend(0..SixtyFour::SIZE),
+                            |out| out.extend(0..Rows::<64>::SIZE),
                             |out, at| out.extend(at * Eight::SIZE..(at + 1) * Eight::SIZE),
                             |out, at| out.push(at),
                         ),

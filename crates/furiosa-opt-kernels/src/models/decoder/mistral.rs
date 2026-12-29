@@ -1,13 +1,12 @@
 //! Mistral's dense decoder of separate query, key and value projections, sized by its [`CONFIG`];
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::{self, Config, Envelope, ProjectedHeads};
+use crate::models::decoder::{self, Config, ProjectedHeads};
 use crate::modules::attention;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
-use crate::ops::lanes::Single;
 use crate::ops::linear::fp8;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
@@ -17,19 +16,17 @@ use crate::ops::{attention::geometry, normalization::RmsNorm};
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, `N` layers, norm `EPSILON` and score `SCALE` as FP32
-/// bits, and call rows `R`.
+/// Mistral's decoder: cache scalar `D`, `N` layers, norm `EPSILON` and score `SCALE` as FP32 bits.
 pub type MistralForCausalLM<
     D = bf16,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
-    R = Single,
 > = language::Decoder<
     Embedding<Vocabulary, Hidden>,
     [PreNorm<
         attention::Cached<
-            Qkv<D, R>,
+            Qkv<D>,
             Rotary<Head, Head, D>,
             Scatter,
             (),
@@ -41,7 +38,7 @@ pub type MistralForCausalLM<
         Add,
     >; N],
     Norm<Hidden, EPSILON>,
-    <R as Envelope>::Head<Hidden, Vocabulary, Vocabulary>,
+    decoder::Logits<Hidden, Vocabulary>,
 >;
 
 /// Token embedding and decoder layers followed by final RMS normalization.
@@ -50,15 +47,11 @@ pub type Body<
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
-    R = Single,
-> = MistralForCausalLM<D, N, EPSILON, SCALE, R>::Body;
+> = MistralForCausalLM<D, N, EPSILON, SCALE>::Body;
 // --8<-- [end:composition]
 
-type Qkv<D, R> = attention::Projection<
-    ProjectedHeads<
-        Scaled<Hidden, QueryWidth>,
-        <R as Envelope>::Queries<Queries, Heads, Groups, Head>,
-    >,
+type Qkv<D> = attention::Projection<
+    ProjectedHeads<Scaled<Hidden, QueryWidth>, m![Queries, Head]>,
     KvHeadsOf<bf16>,
     KvHeadsOf<D>,
 >;

@@ -245,37 +245,6 @@ impl<const C: Config, Model: fmt::Debug, Score: fmt::Debug> fmt::Debug
     }
 }
 
-/// The rows one call runs, one or an envelope whose live rows the call counts; it selects the views
-/// a composition's leaves take them in and the vocabulary head that reads them.
-pub trait Envelope: AxisName {
-    /// `Queries` query heads of `Head` coordinates, `Groups` of them for each of `Heads` key/value
-    /// heads, as one projection's features are read.
-    type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName>: M;
-
-    /// The vocabulary head of `Hidden` features: over the checkpoint's
-    /// `Vocabulary`, or the `Compiled` rows that pad it.
-    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName>;
-}
-
-/// One row reads its query heads in projection order, and its head scores the checkpoint's tokens.
-impl Envelope for Single {
-    type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
-        m![Queries, Head];
-
-    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName> =
-        Logits<Hidden, Vocabulary>;
-}
-
-/// Several rows hold each key/value head's query heads together, as their attention reads them;
-/// their head projects onto the compiled vocabulary and selects among the checkpoint's tokens.
-impl<const N: usize> Envelope for live::Rows<N> {
-    type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
-        m![Heads, Groups, Head];
-
-    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName> =
-        Greedy<Hidden, Compiled>;
-}
-
 /// Each row's scores of the `Vocabulary` tokens.
 pub type Logits<Hidden, Vocabulary> =
     linear::Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;

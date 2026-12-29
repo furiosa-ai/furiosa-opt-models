@@ -208,7 +208,7 @@ fn sum_into<C: M, S: M, Time: M, Feature: M, Prefix: M, Input: M, E: M>(
 #[cfg(test)]
 mod tests {
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quantization::Scaled;
+    use crate::tensor::quantization::{Scaled, TensorScale};
     use core::marker::PhantomData;
 
     use crate::{

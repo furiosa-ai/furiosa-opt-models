@@ -443,7 +443,11 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-            Weights::new(codes, scales)
+            Scaled {
+                codes,
+                scales,
+                extra: (),
+            }
         }
         let weights = (
             upload::<Q>(&mut device, 0).await,

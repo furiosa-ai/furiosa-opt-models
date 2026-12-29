@@ -76,7 +76,7 @@ impl<
 >
     Module<(
         &Query<Queries, Head, Chip>,
-        &Blocks<Heads, Head, D, Chip>,
+        &Blocks<Heads, Head, Block, D, Chip>,
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 where
@@ -90,7 +90,7 @@ where
         device: &mut Device,
         (query, cache, read): (
             &Query<Queries, Head, Chip>,
-            &Blocks<Heads, Head, D, Chip>,
+            &Blocks<Heads, Head, Block, D, Chip>,
             &Read<Windows, Chip>,
         ),
     ) -> Self::Output {
