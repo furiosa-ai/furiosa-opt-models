@@ -1,8 +1,7 @@
-//! FLUX.1, by published size: paired text and image streams, then one joint stream, over a
-//! [`Size`], as `Transformer2DModel<Size<"schnell">, bf16, Parallel<1>, X>`.
+//! FLUX.1: paired text and image streams, then one joint stream.
 //!
-//! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
-//!   `"dev"` embeds learned guidance, `"schnell"` does not.
+//! - Checkpoints share the transformer and differ in its [`Guidance`]: a guidance-distilled one
+//!   embeds the guidance scale, a timestep-distilled one has none.
 use crate::Module;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::{attention, diffusion, feedforward};
@@ -326,30 +325,6 @@ const SINGLE_LAYERS: usize = 38;
 
 /// Features of a head the stream, row and column coordinates rotate: `axes_dims_rope`.
 const AXES: [usize; 3] = [16, 56, 56];
-
-/// A published FLUX.1 size, by the hub's variant name.
-pub struct Size<const N: &'static str>;
-
-/// What a FLUX.1 size fixes beyond the transformer every size shares.
-pub trait Geometry {
-    /// The learned-guidance embedding of `guidance_embeds`.
-    type Guidance: Guidance;
-
-    /// The hub spelling of the size, as `"schnell"`.
-    const SIZE: &'static str;
-}
-
-impl Geometry for Size<"dev"> {
-    type Guidance = TimeEmbedding;
-
-    const SIZE: &'static str = "dev";
-}
-
-impl Geometry for Size<"schnell"> {
-    type Guidance = ();
-
-    const SIZE: &'static str = "schnell";
-}
 
 /// Encodes each conditioning branch independently using the shared encoder.
 #[derive(Clone, DeviceSend)]

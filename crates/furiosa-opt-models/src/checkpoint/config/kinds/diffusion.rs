@@ -3,7 +3,7 @@
 
 pub(crate) mod autoencoder {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Geometry, Size};
+    use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Sample, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -14,7 +14,7 @@ pub(crate) mod autoencoder {
     const LAYERS: usize = 2;
     const GROUPS: usize = 32;
 
-    /// What a KL autoencoder's config declares that its size fixes, and the features the encoder
+    /// What a KL autoencoder's config declares that the model fixes, and the features the encoder
     /// and decoder do not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -36,23 +36,17 @@ pub(crate) mod autoencoder {
         use_post_quant_conv: Option<bool>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl<const N: usize> Family for Sample<Height<N>, Width<N>> {
         type Hf = Config;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, Diffusers' defaults standing
+        /// A config is of the model when it declares the model's values, Diffusers' defaults standing
         /// for the keys it omits, and none of the features the encoder and decoder do not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
             let fixed = [
-                (
-                    "sample_size",
-                    config.sample_size,
-                    <Self as Geometry>::Height::SIZE,
-                ),
+                ("sample_size", config.sample_size, N),
                 ("in_channels", config.in_channels, PIXELS),
                 ("out_channels", config.out_channels, PIXELS),
                 ("latent_channels", config.latent_channels, LATENTS),
@@ -64,12 +58,12 @@ pub(crate) mod autoencoder {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             if config.block_out_channels != LEVELS {
                 return Err(invalid(format!(
-                    "block_out_channels: {:?}, the size {N} holds {LEVELS:?}",
+                    "block_out_channels: {:?}, the model holds {LEVELS:?}",
                     config.block_out_channels
                 )));
             }
@@ -82,7 +76,7 @@ pub(crate) mod autoencoder {
                 .find(|(_, declared, _)| *declared == Some(false))
             {
                 return Err(invalid(format!(
-                    "{key}: false, the size {N} holds the {projection} projection"
+                    "{key}: false, the model holds the {projection} projection"
                 )));
             }
             let plain = |types: &[String], block: &str| {
@@ -108,7 +102,7 @@ pub(crate) mod autoencoder {
             ];
             match served.into_iter().find(|(served, _)| !served) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
@@ -116,7 +110,7 @@ pub(crate) mod autoencoder {
 
 pub(crate) mod dit {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::dit::{Classes, Heads, Size, Width};
+    use furiosa_opt_kernels::models::diffusion::dit::{Classes, Heads, Model, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -130,8 +124,8 @@ pub(crate) mod dit {
     const PATCH_SIZE: usize = 2;
     const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
-    /// What a class-conditioned image transformer's config declares that the size fixes, and the
-    /// features the size does not serve.
+    /// What a class-conditioned image transformer's config declares that the model fixes, and the
+    /// features the model does not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
         num_attention_heads: usize,
@@ -163,12 +157,13 @@ pub(crate) mod dit {
         num_vector_embeds: Option<usize>,
     }
 
-    /// A config is of the XL-2-256 size when it declares the size's values, Diffusers' defaults
-    /// standing for the keys it omits, and none of the features the size does not serve.
-    impl TryFrom<Config> for Size<"XL-2-256"> {
-        type Error = io::Error;
+    impl Family for Model {
+        type Hf = Config;
+        type Checked = ();
 
-        fn try_from(config: Config) -> io::Result<Self> {
+        /// A config is of the model when it declares the model's values, Diffusers' defaults
+        /// standing for the keys it omits, and none of the features the model does not serve.
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
             let fixed = [
@@ -202,20 +197,20 @@ pub(crate) mod dit {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size XL-2-256 holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             // Diffusers scales the positions of a sample of 64 rows or fewer by one.
             let scale = config.interpolation_scale.unwrap_or(1.0);
             if scale != 1.0 {
                 return Err(invalid(format!(
-                    "interpolation_scale: {scale}, the size XL-2-256 holds 1"
+                    "interpolation_scale: {scale}, the model holds 1"
                 )));
             }
             let epsilon = config.norm_eps.unwrap_or(1e-5);
             if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "norm_eps: {epsilon}, another than the size's"
+                    "norm_eps: {epsilon}, another than the model's"
                 )));
             }
             let served = [
@@ -258,23 +253,15 @@ pub(crate) mod dit {
             ];
             match served.into_iter().find(|(served, _)| !served) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
-        }
-    }
-
-    impl Family for Size<"XL-2-256"> {
-        type Hf = Config;
-
-        fn narrow(hf: Self::Hf) -> io::Result<Self> {
-            Self::try_from(hf)
         }
     }
 }
 
 pub(crate) mod flux {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::flux::{Geometry, Guidance, Size, Width};
+    use furiosa_opt_kernels::models::diffusion::flux::{Guidance, Model, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -289,7 +276,7 @@ pub(crate) mod flux {
     const SINGLE_LAYERS: usize = 38;
     const AXES: [usize; 3] = [16, 56, 56];
 
-    /// What a FLUX.1 transformer's config declares that its size fixes, and the features FLUX.1
+    /// What a FLUX.1 transformer's config declares that the model fixes, and the features FLUX.1
     /// does not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -310,15 +297,13 @@ pub(crate) mod flux {
         quantization_config: Option<serde_json::Value>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl<I: AxisName, T: AxisName, G: Guidance> Family for Model<I, T, G> {
         type Hf = Config;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, Diffusers' defaults standing
+        /// A config is of the model when it declares the model's values, Diffusers' defaults standing
         /// for the keys it omits, and none of the features FLUX.1 does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let fixed = [
                 ("patch_size", config.patch_size, 1),
@@ -352,19 +337,19 @@ pub(crate) mod flux {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             let axes = config.axes_dims_rope.unwrap_or_else(|| AXES.into());
             if axes != AXES {
                 return Err(invalid(format!(
-                    "axes_dims_rope: {axes:?}, the size {N} rotates {AXES:?}"
+                    "axes_dims_rope: {axes:?}, the model rotates {AXES:?}"
                 )));
             }
-            let guidance = <<Self as Geometry>::Guidance as Guidance>::PRESENT;
+            let guidance = G::PRESENT;
             if config.guidance_embeds != guidance {
                 return Err(invalid(format!(
-                    "guidance_embeds: {}, the size {N} embeds guidance: {guidance}",
+                    "guidance_embeds: {}, the model embeds guidance: {guidance}",
                     config.guidance_embeds
                 )));
             }
@@ -373,7 +358,7 @@ pub(crate) mod flux {
                     io::ErrorKind::Unsupported,
                     "quantization_config: FLUX.1 computes on BF16 weights",
                 )),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }

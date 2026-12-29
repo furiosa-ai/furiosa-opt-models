@@ -30,23 +30,26 @@ mod quant;
 pub(crate) mod scaling;
 
 /// Checkpoints that one composition serves, told apart only by their configuration.
-pub(crate) trait Family: Sized {
+pub(crate) trait Family {
     /// The checkpoint configuration's schema, which `narrow` narrows to this family.
     type Hf: de::DeserializeOwned;
 
+    /// What a configuration of this family is once checked.
+    type Checked;
+
     /// Narrow a deserialized configuration schema to this family, refusing values the compiled
     /// composition cannot hold.
-    fn narrow(hf: Self::Hf) -> io::Result<Self>;
+    fn narrow(hf: Self::Hf) -> io::Result<Self::Checked>;
 
     /// Parse a checkpoint configuration, refusing values the compiled composition cannot hold.
-    fn parse(document: &Value) -> io::Result<Self> {
+    fn parse(document: &Value) -> io::Result<Self::Checked> {
         Self::narrow(parse::<Self::Hf>(document)?)
     }
 }
 
-/// Whether the size `S` holds `config`; public for the config tests of the sizes no registry entry
-/// reaches.
-#[allow(private_bounds, reason = "a test names a size, not its family")]
+/// Whether the model `S` holds `config`; public for the config tests of the models no registry
+/// entry reaches.
+#[allow(private_bounds, reason = "a test names a model, not its family")]
 pub fn accepts<S: Family>(config: &Value) -> io::Result<()> {
     S::parse(config).map(drop)
 }

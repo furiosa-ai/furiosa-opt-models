@@ -1,8 +1,9 @@
-//! The published config of FLUX.1's transformer, checked against its sizes.
+//! The published config of FLUX.1's transformer, checked against the model.
 
 use std::io::ErrorKind;
 
-use furiosa_opt_kernels::models::diffusion::flux;
+use furiosa_opt_kernels::models::diffusion::flux::{Model, TimeEmbedding};
+use furiosa_opt_kernels::tensor::live::Single;
 
 use super::{Published, accepts};
 
@@ -13,22 +14,21 @@ const FLUX_1_SCHNELL: Published = Published::new(
 )
 .folder("transformer");
 
-/// The schnell size reads its published config; the dev size refuses it, as schnell embeds no
-/// guidance.
+/// The model without guidance reads the published config; the one that embeds it refuses it.
 #[test]
-fn sizes_read_their_published_config() {
+fn reads_its_published_config() {
     let config = FLUX_1_SCHNELL.config();
-    accepts::<flux::Size<"schnell">>(&config).unwrap();
-    let error = accepts::<flux::Size<"dev">>(&config).unwrap_err();
+    accepts::<Model<Single, Single, ()>>(&config).unwrap();
+    let error = accepts::<Model<Single, Single, TimeEmbedding>>(&config).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
-    let reason = "guidance_embeds: false, the size dev embeds guidance: true";
+    let reason = "guidance_embeds: false, the model embeds guidance: true";
     assert_eq!(error.to_string(), reason);
 }
 
-/// A value the size does not hold is invalid data and a feature it does not serve is unsupported,
+/// A value the model does not hold is invalid data and a feature it does not serve is unsupported,
 /// each refused with its reason, which names the key it is read at.
 #[test]
-fn size_refuses_what_it_does_not_hold() {
+fn refuses_what_it_does_not_hold() {
     use serde_json::json;
     let published = FLUX_1_SCHNELL.config();
     let cases = [
@@ -36,67 +36,67 @@ fn size_refuses_what_it_does_not_hold() {
             "patch_size",
             json!(2),
             ErrorKind::InvalidData,
-            "patch_size: 2, the size schnell holds 1",
+            "patch_size: 2, the model holds 1",
         ),
         (
             "in_channels",
             json!(16),
             ErrorKind::InvalidData,
-            "in_channels: 16, the size schnell holds 64",
+            "in_channels: 16, the model holds 64",
         ),
         (
             "out_channels",
             json!(16),
             ErrorKind::InvalidData,
-            "out_channels: 16, the size schnell holds 64",
+            "out_channels: 16, the model holds 64",
         ),
         (
             "num_layers",
             json!(8),
             ErrorKind::InvalidData,
-            "num_layers: 8, the size schnell holds 19",
+            "num_layers: 8, the model holds 19",
         ),
         (
             "num_single_layers",
             json!(20),
             ErrorKind::InvalidData,
-            "num_single_layers: 20, the size schnell holds 38",
+            "num_single_layers: 20, the model holds 38",
         ),
         (
             "attention_head_dim",
             json!(64),
             ErrorKind::InvalidData,
-            "attention_head_dim: 64, the size schnell holds 128",
+            "attention_head_dim: 64, the model holds 128",
         ),
         (
             "num_attention_heads",
             json!(48),
             ErrorKind::InvalidData,
-            "num_attention_heads: 48, the size schnell holds 24",
+            "num_attention_heads: 48, the model holds 24",
         ),
         (
             "joint_attention_dim",
             json!(2048),
             ErrorKind::InvalidData,
-            "joint_attention_dim: 2048, the size schnell holds 4096",
+            "joint_attention_dim: 2048, the model holds 4096",
         ),
         (
             "pooled_projection_dim",
             json!(1024),
             ErrorKind::InvalidData,
-            "pooled_projection_dim: 1024, the size schnell holds 768",
+            "pooled_projection_dim: 1024, the model holds 768",
         ),
         (
             "axes_dims_rope",
             json!([32, 48, 48]),
             ErrorKind::InvalidData,
-            "axes_dims_rope: [32, 48, 48], the size schnell rotates [16, 56, 56]",
+            "axes_dims_rope: [32, 48, 48], the model rotates [16, 56, 56]",
         ),
         (
             "guidance_embeds",
             json!(true),
             ErrorKind::InvalidData,
-            "guidance_embeds: true, the size schnell embeds guidance: false",
+            "guidance_embeds: true, the model embeds guidance: false",
         ),
         (
             "quantization_config",
@@ -108,7 +108,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = accepts::<flux::Size<"schnell">>(&config).unwrap_err();
+        let error = accepts::<Model<Single, Single, ()>>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

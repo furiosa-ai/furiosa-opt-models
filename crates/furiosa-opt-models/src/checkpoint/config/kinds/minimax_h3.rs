@@ -157,6 +157,7 @@ impl TryFrom<PipelineHf> for Config {
 
 impl Family for Config {
     type Hf = PipelineHf;
+    type Checked = Self;
 
     fn narrow(hf: Self::Hf) -> io::Result<Self> {
         Self::try_from(hf)
@@ -245,6 +246,7 @@ impl TryFrom<TransformerHf> for Transformer {
 
 impl Family for Transformer {
     type Hf = TransformerHf;
+    type Checked = Self;
 
     fn narrow(hf: Self::Hf) -> io::Result<Self> {
         Self::try_from(hf)
@@ -355,6 +357,7 @@ impl TryFrom<TextHf> for TextEncoder {
 
 impl Family for TextEncoder {
     type Hf = TextHf;
+    type Checked = Self;
 
     fn narrow(hf: Self::Hf) -> io::Result<Self> {
         Self::try_from(hf)
@@ -402,6 +405,7 @@ impl TryFrom<VideoHf> for Video {
 
 impl Family for Video {
     type Hf = VideoHf;
+    type Checked = Self;
 
     fn narrow(hf: Self::Hf) -> io::Result<Self> {
         Self::try_from(hf)
@@ -474,6 +478,7 @@ impl TryFrom<AudioHf> for Audio {
 
 impl Family for Audio {
     type Hf = AudioHf;
+    type Checked = Self;
 
     fn narrow(hf: Self::Hf) -> io::Result<Self> {
         Self::try_from(hf)
@@ -784,7 +789,7 @@ fn object<'a>(source: View<'a>, name: &str) -> Result<&'a Value, Error> {
     Ok(document)
 }
 
-fn family<T: Family>(source: View<'_>, name: &str) -> Result<T, Error> {
+fn family<T: Family<Checked = T>>(source: View<'_>, name: &str) -> Result<T, Error> {
     T::parse(object(source, name)?).map_err(|error| located(name, error))
 }
 

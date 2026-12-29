@@ -79,6 +79,7 @@ pub(crate) mod gemma4_unified {
 
     impl Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -392,6 +393,7 @@ pub(crate) mod llava {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when its root, its text half and its image half each declare the
         /// size's values; a nested key is named by its dotted path.
@@ -812,6 +814,7 @@ pub(crate) mod mllama {
 
     impl Family for Size<"11B"> {
         type Hf = Config;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -867,6 +870,7 @@ pub(crate) mod qwen3_vl {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when its text model declares the size's values and at most its
         /// compiled vocabulary rows, and none of the features the text model does not serve.

@@ -159,6 +159,7 @@ pub(crate) mod t5 {
         Self: Geometry,
     {
         type Hf = Hf;
+        type Checked = Self;
 
         /// A config of the size's values and tying: a tied head scales the decoder's rows unless
         /// `scale_decoder_outputs`, or else `tie_word_embeddings`, is false.
@@ -208,6 +209,7 @@ pub(crate) mod mt5 {
         Self: Geometry,
     {
         type Hf = Hf;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values.
         fn narrow(hf: Hf) -> io::Result<Self> {
@@ -273,6 +275,7 @@ pub(crate) mod whisper {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, a head tied to the token
         /// table and none of the features Whisper does not serve.

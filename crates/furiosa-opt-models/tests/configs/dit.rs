@@ -1,4 +1,4 @@
-//! The published config of DiT's transformer, checked against its size.
+//! The published config of DiT's transformer, checked against the model.
 
 use std::io::ErrorKind;
 
@@ -13,16 +13,16 @@ const DIT_XL_2_256: Published = Published::new(
 )
 .folder("transformer");
 
-/// The XL-2-256 size reads its published config.
+/// The model reads its published config.
 #[test]
-fn size_reads_its_published_config() {
-    accepts::<dit::Size<"XL-2-256">>(&DIT_XL_2_256.config()).unwrap();
+fn reads_its_published_config() {
+    accepts::<dit::Model>(&DIT_XL_2_256.config()).unwrap();
 }
 
-/// A value the size does not hold is invalid data and a feature it does not serve is unsupported,
+/// A value the model does not hold is invalid data and a feature it does not serve is unsupported,
 /// each refused with its reason, which names the key it is read at.
 #[test]
-fn size_refuses_what_it_does_not_hold() {
+fn refuses_what_it_does_not_hold() {
     use serde_json::json;
     let published = DIT_XL_2_256.config();
     let cases = [
@@ -30,61 +30,61 @@ fn size_refuses_what_it_does_not_hold() {
             "num_attention_heads",
             json!(12),
             ErrorKind::InvalidData,
-            "num_attention_heads: 12, the size XL-2-256 holds 16",
+            "num_attention_heads: 12, the model holds 16",
         ),
         (
             "attention_head_dim",
             json!(64),
             ErrorKind::InvalidData,
-            "attention_head_dim: 64, the size XL-2-256 holds 72",
+            "attention_head_dim: 64, the model holds 72",
         ),
         (
             "num_layers",
             json!(24),
             ErrorKind::InvalidData,
-            "num_layers: 24, the size XL-2-256 holds 28",
+            "num_layers: 24, the model holds 28",
         ),
         (
             "in_channels",
             json!(3),
             ErrorKind::InvalidData,
-            "in_channels: 3, the size XL-2-256 holds 4",
+            "in_channels: 3, the model holds 4",
         ),
         (
             "out_channels",
             json!(4),
             ErrorKind::InvalidData,
-            "out_channels: 4, the size XL-2-256 holds 8",
+            "out_channels: 4, the model holds 8",
         ),
         (
             "sample_size",
             json!(64),
             ErrorKind::InvalidData,
-            "sample_size: 64, the size XL-2-256 holds 32",
+            "sample_size: 64, the model holds 32",
         ),
         (
             "patch_size",
             json!(4),
             ErrorKind::InvalidData,
-            "patch_size: 4, the size XL-2-256 holds 2",
+            "patch_size: 4, the model holds 2",
         ),
         (
             "num_embeds_ada_norm",
             json!(100),
             ErrorKind::InvalidData,
-            "num_embeds_ada_norm: 100, the size XL-2-256 holds 1000",
+            "num_embeds_ada_norm: 100, the model holds 1000",
         ),
         (
             "norm_eps",
             json!(1e-6),
             ErrorKind::InvalidData,
-            "norm_eps: 0.000001, another than the size's",
+            "norm_eps: 0.000001, another than the model's",
         ),
         (
             "interpolation_scale",
             json!(2.0),
             ErrorKind::InvalidData,
-            "interpolation_scale: 2, the size XL-2-256 holds 1",
+            "interpolation_scale: 2, the model holds 1",
         ),
         (
             "norm_type",
@@ -144,7 +144,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = accepts::<dit::Size<"XL-2-256">>(&config).unwrap_err();
+        let error = accepts::<dit::Model>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

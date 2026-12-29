@@ -54,6 +54,7 @@ pub(crate) mod bert {
 
     impl Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -178,6 +179,7 @@ pub(crate) mod bge_m3 {
 
     impl Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -256,6 +258,7 @@ pub(crate) mod clip {
 
     impl Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -428,6 +431,7 @@ pub(crate) mod vision {
 
     impl config::Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -604,6 +608,7 @@ pub(crate) mod contrastive {
 
     impl Family for Config {
         type Hf = Hf;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)

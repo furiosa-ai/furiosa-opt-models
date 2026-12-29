@@ -36,6 +36,7 @@ pub(crate) mod qwen3 {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, a spectrum the rotary op holds and none of the features Qwen3 does not
@@ -184,6 +185,7 @@ pub(crate) mod qwen3 {
 
         impl Family for Config {
             type Hf = decoder::Config<Spectrum>;
+            type Checked = Self;
 
             fn narrow(hf: Self::Hf) -> io::Result<Self> {
                 Self::try_from(&hf)
@@ -228,6 +230,7 @@ pub(crate) mod llama {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, and none of the features the size does not serve. A longer declared
@@ -319,6 +322,7 @@ pub(crate) mod llama {
 
         impl Family for Size<"8B"> {
             type Hf = Config;
+            type Checked = Self;
 
             fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
@@ -383,6 +387,7 @@ pub(crate) mod llama {
 
         impl Family for Size<"8B"> {
             type Hf = Config;
+            type Checked = Self;
 
             fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
@@ -656,6 +661,7 @@ pub(crate) mod mistral {
     > Family for Config<G, F, N, EPSILON, SCALE, Q, T, R>
     {
         type Hf = Hf<G, N>;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -705,6 +711,7 @@ pub(crate) mod mixtral {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows and context, and none of the features Mixtral does not serve.
@@ -839,6 +846,7 @@ pub(crate) mod olmoe {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows and context, and none of the features OLMoE does not serve.
@@ -986,6 +994,7 @@ pub(crate) mod qwen3_moe {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows and context, and none of the features Qwen3 MoE does not serve.
@@ -1173,6 +1182,7 @@ pub(crate) mod deepseek_v2 {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows and context, its compiled rotation, and none of the features
@@ -1585,6 +1595,7 @@ pub(crate) mod gemma4 {
 
     impl<G: Shape, P: Required, const S: usize, const F: usize> Family for Config<G, P, S, F> {
         type Hf = Hf<G>;
+        type Checked = Self;
 
         fn narrow(hf: Self::Hf) -> io::Result<Self> {
             Self::try_from(hf)
@@ -1651,6 +1662,7 @@ pub(crate) mod bamba {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values and layer order, at most its
         /// compiled vocabulary rows and context, and none of the features Bamba does not serve.
@@ -1831,6 +1843,7 @@ pub(crate) mod mamba {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, and none of the features Mamba does not serve.
@@ -1975,6 +1988,7 @@ pub(crate) mod mamba2 {
         Self: Geometry,
     {
         type Hf = Config;
+        type Checked = Self;
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, and none of the features Mamba2 does not serve.

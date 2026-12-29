@@ -1,13 +1,13 @@
-//! Spatial KL autoencoders compose encoding, a diagonal posterior, and decoding; the KL
-//! autoencoder by published size is `KL<Size<"256">, f32, Parallel<1>, X>`.
+//! Spatial KL autoencoders compose encoding, a diagonal posterior, and decoding.
 //!
-//! - A size is the sample size it compiles; its [`Geometry`] holds the sample's extent. Every size
-//!   has the one encoder and decoder of RGB pixels and four latent channels.
+//! - The weights hold for a [`Sample`] of any extent; the defaults are the encoder and decoder of
+//!   RGB pixels and four latent channels.
 
 use crate::Module;
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
 use crate::ops::attention;
+use crate::ops::image::Image;
 use crate::ops::{
     convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample},
     linear::Coefficients,
@@ -35,6 +35,9 @@ pub enum Model<
     /// Neither 1×1 latent projection is present.
     Unprojected(Unprojected<I, O, L, Channels0, Channels1, Channels2, G, ENCODER, DECODER>),
 }
+
+/// An image the autoencoder encodes, or decodes to.
+pub type Sample<Height, Width> = Image<Channels<PIXELS>, Height, Width>;
 
 /// Autoencoder with `quant_conv` and `post_quant_conv` around the latent posterior.
 pub type Projected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, const D: usize> =
@@ -192,41 +195,6 @@ const LAYERS: usize = 2;
 
 /// Groups of every group norm: `norm_num_groups`.
 const GROUPS: usize = 32;
-
-/// A published KL autoencoder size, by the sample size it compiles.
-pub struct Size<const N: &'static str>;
-
-/// What a KL autoencoder size fixes beyond the encoder and decoder every size shares.
-pub trait Geometry {
-    /// Rows of a sample: `sample_size`.
-    type Height: AxisName;
-    /// Columns of a sample: `sample_size`.
-    type Width: AxisName;
-
-    /// The size's spelling, as `"256"`.
-    const SIZE: &'static str;
-}
-
-impl Geometry for Size<"256"> {
-    type Height = Height<256>;
-    type Width = Width<256>;
-
-    const SIZE: &'static str = "256";
-}
-
-impl Geometry for Size<"512"> {
-    type Height = Height<512>;
-    type Width = Width<512>;
-
-    const SIZE: &'static str = "512";
-}
-
-impl Geometry for Size<"1024"> {
-    type Height = Height<1024>;
-    type Width = Width<1024>;
-
-    const SIZE: &'static str = "1024";
-}
 
 /// Encoder body followed by a 1×1 moment projection.
 #[derive(Clone, DeviceSend)]

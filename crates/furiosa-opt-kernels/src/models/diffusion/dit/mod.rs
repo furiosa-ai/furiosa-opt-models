@@ -1,7 +1,4 @@
-//! DiT, by its published size: class-conditioned latent prediction assembled into one device entry,
-//! over a [`Size`], as `Transformer2DModel<Size<"XL-2-256">, f32, Parallel<1>, X>`.
-//!
-//! - The size fixes every value its compiled transformer holds.
+//! DiT: class-conditioned latent prediction assembled into one device entry.
 use crate::Module;
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
@@ -202,6 +199,3 @@ const SAMPLE_SIZE: usize = 32;
 
 /// Rows and columns of a patch: `patch_size`.
 const PATCH_SIZE: usize = 2;
-
-/// A published DiT size, by the hub's model name without its family.
-pub struct Size<const N: &'static str>;
