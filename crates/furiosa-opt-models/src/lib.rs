@@ -22,7 +22,7 @@
 //! - [`copy`] moves bytes between tensors of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
-//! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and plans them, then
+//! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and packs them, then
 //!   launches on the views the decoder keeps of the cache.
 //! - Every load, transfer and call fails with [`Error`], or with a runtime error that `?` converts
 //!   to it, so one `?` chains them.

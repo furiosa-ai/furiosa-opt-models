@@ -1,7 +1,7 @@
 //! Live execution of the checkpoint-named joint attention tree.
 //!
 //! The family connects existing numerical operations without changing their arithmetic or
-//! weight ownership. Request preparation bounds text capacity and derives all consumer plans
+//! weight ownership. Request preparation bounds text capacity and derives all consumer layouts
 //! together; the context binds those readers to the matching positions and visibility.
 
 use super::embeddings::Chips;
@@ -105,7 +105,7 @@ where
         );
         // SAFETY: inverse of the query view above; every row's head pairs remain consecutive.
         let attended: Split<R, A> = unsafe { attended.into_value().reshape() };
-        let input = context.call.prefix_plan().with(&attended);
+        let input = context.call.prefix_work().with(&attended);
         ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output).forward(device, &input)
     }
 }

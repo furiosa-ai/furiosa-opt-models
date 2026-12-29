@@ -4,8 +4,8 @@
 //! - Row `i` of a request is position `p = past + i`; it writes position `p % B` of the block
 //!   `table[p / B]` of its paged cache and attends to `p + 1` positions, where `B` is the cache's
 //!   `block_size`.
-//! - `Batch::new` refuses operands that do not fit their sequences; `Plan::new` plans the call, and
-//!   refuses one its decoder does not serve as unsupported.
+//! - `Batch::new` refuses operands that do not fit their sequences; `Packed::new` packs the call,
+//!   and refuses one its decoder does not serve as unsupported.
 //! - A call takes one `Cache` for each `cache::Spec` its spec lists, and each request a
 //!   `cache::Table` for each; it borrows the views its decoder keeps of them. Only a decoder that
 //!   keeps an embedding table on the host reads token IDs there.
@@ -14,8 +14,8 @@
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
 //!   onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
-//!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
-//! - A `Root` of the decoder family is a decoder of one launch a call: the host plans the rows'
+//!   and `Packed::new` deduplicates shared adapters into the call's adapter slots.
+//! - A `Root` of the decoder family is a decoder of one launch a call: the host packs the rows'
 //!   positions, cache slots, attention work and selected rows, and the launch writes the selected
 //!   rows' outputs in kept order.
 
@@ -29,7 +29,7 @@ pub use cache::Cache;
 pub use kinds::{CausalLM, Classifier, Decoder};
 
 use adapters::{Binding, SLOTS};
-pub(crate) use batch::Plan;
+pub(crate) use batch::Packed;
 
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Quantization, Transfer, View};
@@ -367,9 +367,9 @@ where
         Box::pin(async move {
             let decoder = weights.check()?;
             let limits = limits::<D::Size>(D::ADAPTERS, tiling);
-            let plan = Plan::new(batch, &limits, caches)?;
+            let packed = Packed::new(batch, &limits, caches)?;
             let &[cache] = caches else {
-                unreachable!("a planned call holds the one cache its limits list");
+                unreachable!("a packed call holds the one cache its limits list");
             };
             let mut blocks = cache.lend(|layers| {
                 let layers: Vec<_> = (layers.iter())
@@ -377,7 +377,7 @@ where
                     .collect();
                 CacheBlocks::<KvHeads, Head>::from_buffers(layers).map_err(Error::from)
             })?;
-            let rows = decoder.call(device, &mut blocks, plan, tiling).await?;
+            let rows = decoder.call(device, &mut blocks, packed, tiling).await?;
             rows.into_tensor::<Chip>()
         })
     }
@@ -796,13 +796,13 @@ pub(crate) trait Root: Send + Sync {
     /// Adapters a call runs at most.
     const ADAPTERS: usize = <Self::Adapting as Adapting<Self::Size>>::ADAPTERS;
 
-    /// Launches the call `batch` plans on the cache `blocks`, its rows' attention tiled as `tiling`
+    /// Launches the call `batch` packs on the cache `blocks`, its rows' attention tiled as `tiling`
     /// says, returning the kept rows once the device accepted it.
     fn call(
         &self,
         device: &mut Device,
         blocks: &mut CacheBlocks<KvHeads, Head>,
-        batch: Plan<'_, Tree<Self>>,
+        batch: Packed<'_, Tree<Self>>,
         tiling: Tiling,
     ) -> impl Future<Output = Result<Rows<Self::Scalar, Self::Row>, Error>> + Send;
 }
@@ -837,7 +837,7 @@ macro_rules! launches {
             &self,
             device: &mut Device,
             blocks: &mut CacheBlocks<KvHeads, Head>,
-            batch: Plan<'_, Tree<Self>>,
+            batch: Packed<'_, Tree<Self>>,
             tiling: Tiling,
         ) -> impl Future<Output = Result<Rows<Self::Scalar, Self::Row>, Error>> + Send {
             run(self, device, blocks, batch, tiling)
@@ -1064,13 +1064,13 @@ impl<R: AxisName, W: AxisName> AxisName for Tables<R, W> {
     const SIZE: usize = R::SIZE * W::SIZE * BlockIndex::SIZE;
 }
 
-/// Plans the call's rows on the host, then launches `root` once over one view of every layer's
+/// Packs the call's rows on the host, then launches `root` once over one view of every layer's
 /// blocks; a call that runs adapters passes each layer's projections their terms and selections.
 fn run<R>(
     root: &R,
     device: &mut Device,
     layers: &mut CacheBlocks<KvHeads, Head>,
-    batch: Plan<'_, Tree<R>>,
+    batch: Packed<'_, Tree<R>>,
     tiling: Tiling,
 ) -> impl Future<Output = Result<Rows<R::Scalar, R::Row>, Error>> + Send
 where
@@ -1227,11 +1227,11 @@ mod tests {
         rank: RANK,
     });
 
-    /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
+    /// A launch of Qwen3-4B admits and packs a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
     /// its last position, under a fixed tiling as many as the launch admits.
     #[test]
-    fn launches_plan_the_compiled_context() -> Result<(), Error> {
+    fn launches_pack_the_compiled_context() -> Result<(), Error> {
         type S = qwen3::Size<"4B">;
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         // A sequence of `rows` rows ending at position `end`: its history reads block 0, and its
@@ -1272,8 +1272,8 @@ mod tests {
                 Dtype::I32,
             )?);
             let batch = Batch::new(input, Position::Sequential, sequences)?;
-            let planned = Plan::<Infallible>::new(&batch, &limits, &[&cache])?;
-            planned.operands::<
+            let packed = Packed::<Infallible>::new(&batch, &limits, &[&cache])?;
+            packed.operands::<
                 decoder::Capacity<S>,
                 <S as Decode>::Reach,
                 <S as Decode>::Sequences,
@@ -1524,7 +1524,7 @@ mod tests {
             &self,
             _: &mut Device,
             _: &mut CacheBlocks<KvHeads, Head>,
-            _: Plan<'_, Infallible>,
+            _: Packed<'_, Infallible>,
             _: Tiling,
         ) -> Result<Rows<i32, m![1]>, Error> {
             unreachable!("no call is launched")
@@ -1660,10 +1660,10 @@ mod tests {
         Ok(())
     }
 
-    /// Flat batch planning deduplicates shared adapters into unique slots and refuses more than
+    /// Packing a flat batch deduplicates shared adapters into unique slots and refuses more than
     /// `SLOTS` distinct adapters before any launch.
     #[tokio::test]
-    async fn plans_batch_and_deduplicates_adapters() -> Result<(), Error> {
+    async fn packs_batch_and_deduplicates_adapters() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let limits = Limits {
             window: 64,
@@ -1701,9 +1701,9 @@ mod tests {
                 seq(3, 2, Some(a1.clone())),
             ],
         )?;
-        let planned = Plan::<u32>::new(&shared, &limits, &[&cache])?;
-        assert_eq!(planned.adapters().unwrap().held(), [&1u32, &2u32]);
-        assert_eq!(planned.kept(), [2, 0, 5]);
+        let packed = Packed::<u32>::new(&shared, &limits, &[&cache])?;
+        assert_eq!(packed.adapters().unwrap().held(), [&1u32, &2u32]);
+        assert_eq!(packed.kept(), [2, 0, 5]);
 
         let too_many = Batch::new(
             Input::Ids(hbm_ids),
@@ -1714,14 +1714,14 @@ mod tests {
                 seq(2, 2, Some(a3)),
             ],
         )?;
-        let error = Plan::<u32>::new(&too_many, &limits, &[&cache])
+        let error = Packed::<u32>::new(&too_many, &limits, &[&cache])
             .err()
             .expect("more than SLOTS distinct adapters must fail");
         assert!(matches!(error, Error::InvalidInput(_)), "{error}");
         Ok(())
     }
 
-    /// Planning refuses well-formed batches whose input, mask or cache table the decoder does not
+    /// Packing refuses well-formed batches whose input, mask or cache table the decoder does not
     /// serve, before any launch.
     #[test]
     fn refuses_unserved_batches() -> Result<(), Error> {
@@ -1778,7 +1778,7 @@ mod tests {
             ),
         ] {
             let batch = Batch::new(input, Position::Sequential, vec![sequence])?;
-            let refused = Plan::<()>::new(&batch, &limits, &[&cache]).err();
+            let refused = Packed::<()>::new(&batch, &limits, &[&cache]).err();
             assert!(
                 matches!(&refused, Some(Error::Unsupported { reason: found, .. }) if found == reason),
                 "{reason}: {refused:?}"

@@ -4,7 +4,7 @@ use crate::Module;
 use crate::modules::parallel::Exchanged;
 use crate::ops::collective::{Exchange, Pieces};
 use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixPlan};
+use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live};
 use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -47,7 +47,7 @@ impl<
     L,
     O,
     const N: usize,
-> Module<&'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>>
+> Module<&'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>>
     for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
 where
     Parallel<N>: Parallelism,
@@ -58,7 +58,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
+        input: &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
         Exchange::<Parallel<N>>::default()
@@ -87,7 +87,7 @@ impl<
     const N: usize,
 >
     Module<(
-        &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
+        &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
         E,
         State,
     )> for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
@@ -104,7 +104,7 @@ where
         &self,
         device: &mut Device,
         (input, env, state): (
-            &'p PrefixPlan<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
+            &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
             E,
             State,
         ),

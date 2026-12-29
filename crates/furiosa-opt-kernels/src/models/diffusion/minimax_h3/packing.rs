@@ -21,7 +21,7 @@ pub(super) const TABLE_ROWS: [usize; 3] = [1, 5, 0];
 
 /// Checked runtime work within one capacity; valid text is counted before any padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Plan {
+pub struct Packing {
     capacity: Capacity,
     text_tokens: usize,
     work: Work,
@@ -29,7 +29,7 @@ pub struct Plan {
     key_count: usize,
 }
 
-impl Plan {
+impl Packing {
     pub fn capacity(&self) -> Capacity {
         self.capacity
     }
@@ -55,7 +55,7 @@ impl Plan {
 
     /// Runtime modulation work for one local residual allocation. Refuse an envelope from a
     /// different compiled capacity before it can change the gather stride or allocation tail.
-    pub fn span_plan<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
+    pub fn span_layout<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
         self.capacity.check_rows::<R>()?;
         self.spans()
     }
@@ -64,7 +64,7 @@ impl Plan {
         SpanPlan::try_packed([self.work.text, AUDIO_ROWS, VIDEO_ROWS], self.work.computed)
     }
 
-    /// Projection/FFN work for the same local allocation and interval as [`Self::span_plan`].
+    /// Projection/FFN work for the same local allocation and interval as [`Self::span_layout`].
     /// Derive both from this request before upload; neither text length nor allocation capacity
     /// is a projection block count. No rounding occurs at this boundary.
     pub fn block_prefix<R: AxisName>(&self) -> Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>, Error> {
@@ -77,7 +77,7 @@ impl Plan {
     /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
     /// Sources must initialize each padded modality span, including text padding after its valid
     /// tokens. Join clears the final work guard; The heads extract the same media spans for the heads.
-    pub(super) fn row_plan<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+    pub(super) fn row_layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         &self,
     ) -> Result<RowPlan<R, T, A, V>, Error> {
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
@@ -126,7 +126,10 @@ impl Plan {
     }
 
     pub fn part(&self, index: usize) -> Option<Part<'_>> {
-        (index < PARTS).then_some(Part { plan: self, index })
+        (index < PARTS).then_some(Part {
+            packing: self,
+            index,
+        })
     }
 
     /// The token at a local row, or none for modality padding, guard rows, or invalid coordinates.
@@ -240,7 +243,7 @@ impl Capacity {
     }
 
     /// Reject empty or over-capacity requests before deriving any row addresses.
-    pub fn plan(&self, text_tokens: usize) -> Result<Plan, Error> {
+    pub fn pack(&self, text_tokens: usize) -> Result<Packing, Error> {
         if text_tokens == 0 || text_tokens > self.max_text {
             return Err(Error::invalid(format!(
                 "text_tokens: {text_tokens} is outside 1..={}",
@@ -248,7 +251,7 @@ impl Capacity {
             )));
         }
         let work = Work::new(text_tokens)?;
-        Ok(Plan {
+        Ok(Packing {
             capacity: *self,
             text_tokens,
             work,
@@ -337,10 +340,10 @@ pub enum Modality {
     Video,
 }
 
-/// One part's layout, derived from its request plan rather than a second inventory of its rows.
+/// One part's layout, derived from its request packing rather than a second inventory of its rows.
 #[derive(Clone, Copy, Debug)]
 pub struct Part<'a> {
-    plan: &'a Plan,
+    packing: &'a Packing,
     index: usize,
 }
 
@@ -350,7 +353,7 @@ impl Part<'_> {
     }
 
     pub fn span(&self, modality: Modality) -> Span {
-        let coordinates = self.plan.coordinates(modality);
+        let coordinates = self.packing.coordinates(modality);
         Span {
             start: coordinates.local_start,
             rows: coordinates.stride,
@@ -382,7 +385,7 @@ impl Span {
 
 /// One valid token's source position and compact query address.
 /// `upstream_row` indexes supplied positions in text/audio/video order. Packed key addresses
-/// come from [`Plan::key_runs`]. No rotary coordinates or coefficients are synthesized here.
+/// come from [`Packing::key_runs`]. No rotary coordinates or coefficients are synthesized here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     modality_row: usize,
@@ -409,7 +412,7 @@ impl Token {
         self.upstream_row
     }
 
-    /// Destination row once compact projection stores have established the planned work order.
+    /// Destination row once compact projection stores have established the packed work order.
     pub fn query_row(&self) -> usize {
         self.query_row
     }
@@ -439,7 +442,7 @@ pub const GATHER_HEAD: usize = ROW_BLOCK;
 pub const GATHER_BODY: usize = 1024;
 /// Compiled maximum-text profile: one short first tile, then ten body tiles.
 pub const DEFAULT_GATHER_TILES: usize = 11;
-/// Per-part allocation shared by the default planner, gather and engine row axis.
+/// Per-part allocation shared by the default packing, gather and engine row axis.
 pub const DEFAULT_GATHER_ROWS: usize = GATHER_HEAD + (DEFAULT_GATHER_TILES - 1) * GATHER_BODY;
 pub const KEY_SPAN: usize = 2048;
 pub const AUDIO_TOKENS: usize = 414;
@@ -470,7 +473,7 @@ pub(super) mod tests {
     use crate::tensor::axis;
     use std::collections::BTreeSet;
 
-    /// A fixture describes the supported layout independently of the packing plan.
+    /// A fixture describes the supported layout independently of the packing.
     pub(in super::super) struct RequestRows {
         text_tokens: usize,
         text_rows: usize,
@@ -518,7 +521,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn key_plan<S: AxisName>(model: Plan) -> PackPlan<axis::Rows<41984>, S, 12> {
+    pub(super) fn key_layout<S: AxisName>(model: Packing) -> PackPlan<axis::Rows<41984>, S, 12> {
         assert_eq!(model.capacity().query_capacity(), 41984);
         assert_eq!(model.capacity().key_rows(), S::SIZE * KEY_SPAN);
         let pack = PackPlan::try_from_runs(
@@ -535,23 +538,23 @@ pub(super) mod tests {
     #[test]
     fn matches_the_77_token_row_order_and_distinguishes_storage_from_work() {
         let capacity = Capacity::default();
-        let plan = capacity.plan(77).unwrap();
+        let packing = capacity.pack(77).unwrap();
         assert_eq!(
             (capacity.query_capacity(), capacity.key_rows()),
             (41984, 40960)
         );
         assert_eq!(
             (
-                plan.text_rows(),
-                plan.packed_rows(),
-                plan.work_rows(),
-                plan.query_rows(),
-                plan.key_count()
+                packing.text_rows(),
+                packing.packed_rows(),
+                packing.work_rows(),
+                packing.query_rows(),
+                packing.key_count()
             ),
             (32, 9472, 9472, 37888, 37787)
         );
         assert_eq!(
-            [0, 1, 2, 3].map(|part| plan
+            [0, 1, 2, 3].map(|part| packing
                 .part(part)
                 .unwrap()
                 .span(Modality::Text)
@@ -560,7 +563,7 @@ pub(super) mod tests {
             [32, 32, 13, 0]
         );
         assert_eq!(
-            [0, 1, 2, 3].map(|part| plan
+            [0, 1, 2, 3].map(|part| packing
                 .part(part)
                 .unwrap()
                 .span(Modality::Audio)
@@ -569,7 +572,7 @@ pub(super) mod tests {
             [112, 112, 112, 78]
         );
         assert_eq!(
-            [0, 1, 2, 3].map(|part| plan
+            [0, 1, 2, 3].map(|part| packing
                 .part(part)
                 .unwrap()
                 .span(Modality::Video)
@@ -584,7 +587,7 @@ pub(super) mod tests {
             (Modality::Video, 0, 0, 144, 491, 144),
             (Modality::Video, 37295, 3, 9455, 37786, 37871),
         ] {
-            let token = plan.locate(modality, row).unwrap();
+            let token = packing.locate(modality, row).unwrap();
             assert_eq!(
                 (
                     token.part(),
@@ -612,20 +615,20 @@ pub(super) mod tests {
             (1153, 304, 9744, 9984, 39936, 38863),
             (2048, 512, 9952, 9984, 39936, 39758),
         ] {
-            let plan = capacity.plan(tokens).unwrap();
+            let packing = capacity.pack(tokens).unwrap();
             assert_eq!(
                 (
-                    plan.text_rows(),
-                    plan.packed_rows(),
-                    plan.work_rows(),
-                    plan.query_rows(),
-                    plan.key_count()
+                    packing.text_rows(),
+                    packing.packed_rows(),
+                    packing.work_rows(),
+                    packing.query_rows(),
+                    packing.key_count()
                 ),
                 (text, packed, work, queries, keys)
             );
         }
         let extents: BTreeSet<_> = (1..=2048)
-            .map(|tokens| capacity.plan(tokens).unwrap().work_rows())
+            .map(|tokens| capacity.pack(tokens).unwrap().work_rows())
             .collect();
         assert_eq!(extents, BTreeSet::from([9472, 9728, 9984]));
     }
@@ -634,14 +637,14 @@ pub(super) mod tests {
     fn all_valid_tokens_have_unique_source_and_query_addresses() {
         let capacity = Capacity::default();
         for text in [1, 64, 65, 77, 128, 129, 2048] {
-            let plan = capacity.plan(text).unwrap();
+            let packing = capacity.pack(text).unwrap();
             let (mut source, mut queries) = (BTreeSet::new(), BTreeSet::new());
             for part in 0..4 {
-                for row in 0..plan.work_rows() {
-                    if let Some(token) = plan.token(part, row) {
+                for row in 0..packing.work_rows() {
+                    if let Some(token) = packing.token(part, row) {
                         assert!(source.insert(token.upstream_row()));
                         assert!(queries.insert(token.query_row()));
-                        assert!(token.query_row() < plan.query_rows());
+                        assert!(token.query_row() < packing.query_rows());
                     }
                 }
             }
@@ -652,25 +655,25 @@ pub(super) mod tests {
 
     #[test]
     fn guard_padding_and_capacity_tail_never_acquire_semantic_positions() {
-        let plan = Capacity::default().plan(129).unwrap();
-        assert!(plan.token(3, 0).is_none()); // This part has no text tokens.
-        assert!(plan.token(3, 48 + 78).is_none()); // Last-part audio padding.
+        let packing = Capacity::default().pack(129).unwrap();
+        assert!(packing.token(3, 0).is_none()); // This part has no text tokens.
+        assert!(packing.token(3, 48 + 78).is_none()); // Last-part audio padding.
         for row in 9472..10496 {
-            assert!(plan.token(3, row).is_none());
+            assert!(packing.token(3, row).is_none());
         }
-        assert!(plan.part(4).is_none());
-        assert!(plan.token(usize::MAX, usize::MAX).is_none());
-        assert!(plan.locate(Modality::Text, 129).is_none());
-        assert!(plan.locate(Modality::Audio, 414).is_none());
-        assert!(plan.locate(Modality::Video, 37296).is_none());
+        assert!(packing.part(4).is_none());
+        assert!(packing.token(usize::MAX, usize::MAX).is_none());
+        assert!(packing.locate(Modality::Text, 129).is_none());
+        assert!(packing.locate(Modality::Audio, 414).is_none());
+        assert!(packing.locate(Modality::Video, 37296).is_none());
     }
 
     #[test]
     fn modulation_spans_preserve_packing_boundaries_and_refuse_a_different_allocation() {
         for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 2048] {
-            let plan = Capacity::default().plan(tokens).unwrap();
-            let spans = plan.span_plan::<axis::Rows<10496>>().unwrap();
-            let part = plan.part(0).unwrap();
+            let packing = Capacity::default().pack(tokens).unwrap();
+            let spans = packing.span_layout::<axis::Rows<10496>>().unwrap();
+            let part = packing.part(0).unwrap();
             let mut first = 0;
             for (modality, rows) in [Modality::Text, Modality::Audio, Modality::Video]
                 .into_iter()
@@ -679,26 +682,26 @@ pub(super) mod tests {
                 assert_eq!(first..first + rows, part.span(modality).rows());
                 first += rows;
             }
-            assert_eq!(spans.packed_rows(), plan.packed_rows());
-            assert_eq!(spans.work_rows(), plan.work_rows());
+            assert_eq!(spans.packed_rows(), packing.packed_rows());
+            assert_eq!(spans.work_rows(), packing.work_rows());
             assert_eq!(
                 spans.guards().start()..spans.work_rows(),
-                plan.packed_rows()..plan.work_rows()
+                packing.packed_rows()..packing.work_rows()
             );
-            assert_eq!(spans.allocation_tail(), plan.work_rows()..10496);
+            assert_eq!(spans.allocation_tail(), packing.work_rows()..10496);
             for error in [
-                plan.span_plan::<axis::Rows<9984>>().unwrap_err(),
-                plan.span_plan::<axis::Rows<11520>>().unwrap_err(),
+                packing.span_layout::<axis::Rows<9984>>().unwrap_err(),
+                packing.span_layout::<axis::Rows<11520>>().unwrap_err(),
             ] {
                 assert!(matches!(error, Error::Invalid(_)));
                 assert!(error.to_string().contains("compiled allocation"));
             }
         }
-        let plan = Capacity::with_gather_rows(513, 11520)
+        let packing = Capacity::with_gather_rows(513, 11520)
             .unwrap()
-            .plan(513)
+            .pack(513)
             .unwrap();
-        let spans = plan.span_plan::<axis::Rows<11520>>().unwrap();
+        let spans = packing.span_layout::<axis::Rows<11520>>().unwrap();
         assert_eq!(spans.span_rows(), [144, 112, 9328]);
         assert_eq!(spans.allocation_tail(), 9728..11520);
     }
@@ -706,34 +709,34 @@ pub(super) mod tests {
     #[test]
     fn projection_blocks_and_modulation_use_the_same_checked_request_work() {
         for tokens in 1..=DEFAULT_MAX_TEXT {
-            let plan = Capacity::default().plan(tokens).unwrap();
-            let prefix = plan.block_prefix::<axis::Rows<10496>>().unwrap();
-            let spans = plan.span_plan::<axis::Rows<10496>>().unwrap();
+            let packing = Capacity::default().pack(tokens).unwrap();
+            let prefix = packing.block_prefix::<axis::Rows<10496>>().unwrap();
+            let spans = packing.span_layout::<axis::Rows<10496>>().unwrap();
             assert_eq!(prefix.rows(), spans.work_rows());
-            assert_eq!(prefix.blocks() * ROW_BLOCK, plan.work_rows());
+            assert_eq!(prefix.blocks() * ROW_BLOCK, packing.work_rows());
             assert_eq!(prefix.interval().start(), 0);
         }
-        let plan = Capacity::default().plan(129).unwrap();
+        let packing = Capacity::default().pack(129).unwrap();
         for result in [
-            plan.block_prefix::<axis::Rows<9984>>().map(|_| ()),
-            plan.block_prefix::<axis::Rows<11520>>().map(|_| ()),
+            packing.block_prefix::<axis::Rows<9984>>().map(|_| ()),
+            packing.block_prefix::<axis::Rows<11520>>().map(|_| ()),
         ] {
             assert!(matches!(result, Err(Error::Invalid(_))));
         }
-        let plan = Capacity::with_gather_rows(513, 11520)
+        let packing = Capacity::with_gather_rows(513, 11520)
             .unwrap()
-            .plan(513)
+            .pack(513)
             .unwrap();
         assert_eq!(
-            plan.block_prefix::<axis::Rows<11520>>().unwrap().rows(),
+            packing.block_prefix::<axis::Rows<11520>>().unwrap().rows(),
             9728
         );
     }
 
     #[test]
     fn valid_keys_fill_checked_transfers_without_modality_padding() {
-        fn check<S: AxisName>(model: Plan) {
-            let pack = key_plan::<S>(model);
+        fn check<S: AxisName>(model: Packing) {
+            let pack = key_layout::<S>(model);
             let expected: Vec<_> = RequestRows::new(model.text_tokens())
                 .keys()
                 .map(|(_, _, query)| query)
@@ -752,9 +755,9 @@ pub(super) mod tests {
             assert_eq!(end, model.key_count());
         }
         for text in [1, 64, 77, 128, 129, 1153, 1202, 2048] {
-            check::<axis::Rows<20>>(Capacity::default().plan(text).unwrap());
+            check::<axis::Rows<20>>(Capacity::default().pack(text).unwrap());
         }
-        let model = Capacity::new(1202).unwrap().plan(1202).unwrap();
+        let model = Capacity::new(1202).unwrap().pack(1202).unwrap();
         assert_eq!(model.key_count(), model.capacity().key_rows());
         check::<axis::Rows<19>>(model);
     }
@@ -762,15 +765,15 @@ pub(super) mod tests {
     #[test]
     fn capacity_is_configurable_and_allocation_geometry_is_checked() {
         let capacity = Capacity::new(513).unwrap();
-        assert_eq!(capacity.plan(513).unwrap().text_rows(), 144);
-        assert!(capacity.plan(514).is_err());
+        assert_eq!(capacity.pack(513).unwrap().text_rows(), 144);
+        assert!(capacity.pack(514).is_err());
         let larger = Capacity::with_gather_rows(513, 11520).unwrap();
         assert_eq!(
-            larger.plan(513).unwrap().key_count(),
-            capacity.plan(513).unwrap().key_count()
+            larger.pack(513).unwrap().key_count(),
+            capacity.pack(513).unwrap().key_count()
         );
         let beyond_default = Capacity::new(4096).unwrap();
-        assert_eq!(beyond_default.plan(4096).unwrap().query_rows(), 41984);
+        assert_eq!(beyond_default.pack(4096).unwrap().query_rows(), 41984);
         assert_eq!(beyond_default.key_rows(), 43008);
         for rows in [0, 9472, 9952, 9984, 10495] {
             assert!(matches!(
@@ -784,7 +787,7 @@ pub(super) mod tests {
     fn refuses_invalid_lengths_and_row_arithmetic_overflow() {
         assert!(matches!(Capacity::new(0), Err(Error::Invalid(_))));
         for tokens in [0, 2049, usize::MAX] {
-            let error = Capacity::default().plan(tokens).unwrap_err();
+            let error = Capacity::default().pack(tokens).unwrap_err();
             assert!(matches!(error, Error::Invalid(_)), "{error:?}");
             assert!(error.to_string().contains("text_tokens"));
         }
@@ -802,7 +805,7 @@ pub(super) mod tests {
 mod device_tests {
     use super::{
         Capacity,
-        tests::{RequestRows, key_plan},
+        tests::{RequestRows, key_layout},
     };
     use crate::ops::attention::full::pack::tests::run;
     use crate::ops::index::packed::{
@@ -813,15 +816,15 @@ mod device_tests {
     use furiosa_opt_std::prelude::*;
 
     async fn run_keys<S: AxisName>(device: &mut Device, texts: &[usize], maximum: usize) {
-        let plans = texts.iter().map(|&text| {
-            let model = Capacity::new(maximum).unwrap().plan(text).unwrap();
+        let packs = texts.iter().map(|&text| {
+            let model = Capacity::new(maximum).unwrap().pack(text).unwrap();
             let sources = RequestRows::new(model.text_tokens())
                 .keys()
                 .map(|(_, _, query)| query)
                 .collect();
-            (key_plan::<S>(model), sources)
+            (key_layout::<S>(model), sources)
         });
-        run::<axis::Rows<41984>, S, axis::Rows<1792>>(device, plans).await;
+        run::<axis::Rows<41984>, S, axis::Rows<1792>>(device, packs).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -848,12 +851,12 @@ mod device_tests {
                     copies: [(0..text, 0), (0..112, text), (0..9328, text + 112)],
                     work,
                 };
-                let plan = Capacity::default()
-                    .plan(tokens)
+                let rows = Capacity::default()
+                    .pack(tokens)
                     .unwrap()
-                    .row_plan()
+                    .row_layout()
                     .unwrap();
-                (expected, plan)
+                (expected, rows)
             })
             .chain([(
                 Case {

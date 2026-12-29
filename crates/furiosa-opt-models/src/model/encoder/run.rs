@@ -1,4 +1,4 @@
-use super::plan::{PackedLaunch, launches, validate_positions};
+use super::pack::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, Load, Transfer, View};
@@ -522,7 +522,7 @@ fn keep_rows<Text: M>(
     assert_eq!(
         launch.items.len(),
         rows.len(),
-        "launch output count must match planned items"
+        "launch output count must match packed items"
     );
     let row_bytes = Rows::<bf16, Text>::bytes();
     let mut sources = Vec::new();
@@ -574,7 +574,7 @@ fn output_tensors<Text: M>(slots: Vec<OutputSlot>, counts: &[usize]) -> Result<V
 
 #[cfg(test)]
 mod tests {
-    use super::super::plan::launches;
+    use super::super::pack::launches;
     use super::{
         EncoderState, Image, TypedEncoder, encoder_model, keep_rows, output_buffers, output_tensors,
     };

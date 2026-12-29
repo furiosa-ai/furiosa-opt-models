@@ -276,7 +276,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     }
 }
 
-/// Recover video and audio from the corresponding slots in the H3 packing plan.
+/// Recover video and audio from the corresponding slots in the H3 packing.
 struct SplitMedia;
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Module<(&Hidden<R>, &RowPlan<R, T, A, V>)>

@@ -55,7 +55,7 @@ impl<S: Geometry + Decode + 'static> AxisName for Waves<S> {
     const SIZE: usize = tiles::<S>();
 }
 
-/// A launch's attention work: what the host plans and stages for its rows.
+/// A launch's attention work: what the host packs and stages for its rows.
 pub type Work<S> = paged::Work<
     <S as Decode>::Sequences,
     KvHeads,

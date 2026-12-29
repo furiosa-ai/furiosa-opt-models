@@ -2,7 +2,7 @@
 
 use super::{ChipMap, Exchange, O, Pieces, Rows};
 use crate::tensor::{
-    live::{ExtentRange, Live, Next, PrefixPlan},
+    live::{ExtentRange, FixedPrefix, Live, Next},
     parallel::{Parallel, Part, Shard},
 };
 use furiosa_opt_std::prelude::*;
@@ -23,7 +23,7 @@ impl<const N: usize> Exchange<Parallel<N>> {
     >(
         &self,
         device: &mut Device,
-        input: &PrefixPlan<&Split<D, N, C, W>, C, ExtentRange<First, Last, Step>, B>,
+        input: &FixedPrefix<&Split<D, N, C, W>, C, ExtentRange<First, Last, Step>, B>,
         output: &mut Rows<D, N, C, W>,
     ) {
         let prefix = input.prefix();
@@ -108,7 +108,7 @@ mod tests {
     use super::super::tests::{Chips, Input, Narrow, Output, Width, assert_output, buffers};
     use crate::ops::collective::Exchange;
     use crate::tensor::axis::Rows;
-    use crate::tensor::live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan};
+    use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs};
     use crate::tensor::parallel::Parallel;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -121,7 +121,7 @@ mod tests {
         use crate::ops::attention::{Attention, Flash, Strategy};
         use crate::ops::collective::{Exchange, Pieces};
         use crate::tensor::axis::Rows;
-        use crate::tensor::live::{BlockPrefix, ExtentRange, Live, PrefixInputs, PrefixPlan};
+        use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live, PrefixInputs};
         use crate::tensor::parallel::{Parallel, Part, Shard};
         use crate::tensor::scalar::F32;
         use crate::tests::DEVICE;
@@ -396,7 +396,7 @@ mod tests {
                 let mut output: Output = buffer.try_into().unwrap();
                 let (query, key, value, visible) = inputs(&mut device, work, keys).await;
                 let key_count = KeyCount::upload(&mut device, keys).await.unwrap();
-                let plan = PrefixPlan::<(), Capacity, Transfers, Rows<1>>::new(
+                let plan = FixedPrefix::<(), Capacity, Transfers, Rows<1>>::new(
                     BlockPrefix::try_over(work).unwrap(),
                 )
                 .unwrap();
@@ -462,7 +462,7 @@ mod tests {
             First::SIZE,
         ] {
             let (input, mut output) = buffers::<C, W>(&mut device, work).await;
-            let plan = PrefixPlan::<(), C, ExtentRange<First, Last, Step>, Rows<1>>::new(
+            let plan = FixedPrefix::<(), C, ExtentRange<First, Last, Step>, Rows<1>>::new(
                 BlockPrefix::try_over(work).unwrap(),
             )
             .unwrap();

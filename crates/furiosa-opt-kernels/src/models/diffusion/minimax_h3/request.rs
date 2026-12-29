@@ -1,8 +1,8 @@
 //! Bind the numerical consumers' work to one checked H3 request before uploading metadata.
 
 use super::packing::{
-    Capacity, DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Plan, ROW_BLOCK, TABLE_ROWS,
-    TEXT_STRIP,
+    Capacity, DEFAULT_MAX_TEXT, FIRST_TRANSFER, LAST_TRANSFER, PARTS, Packing, ROW_BLOCK,
+    TABLE_ROWS, TEXT_STRIP,
 };
 use super::{embeddings::Chips, positions::Positions};
 use crate::Error;
@@ -15,7 +15,7 @@ use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
 use crate::ops::rotary::Rotation;
 use crate::tensor::{
     axis::Rows,
-    live::{BlockPrefix, ExtentRange, PrefixInputs, PrefixPlan},
+    live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs},
 };
 use furiosa_opt_std::prelude::*;
 use std::{fmt, marker::PhantomData};
@@ -54,28 +54,26 @@ impl<R: AxisName, K: AxisName> Envelope<R, K> {
         })
     }
 
-    fn check(&self, plan: Plan) -> Result<(), Error> {
-        if plan.capacity() != self.capacity {
-            return Err(Error::invalid(
-                "packing plan differs from the pipeline capacity",
-            ));
+    fn check(&self, packing: Packing) -> Result<(), Error> {
+        if packing.capacity() != self.capacity {
+            return Err(Error::invalid("packing differs from the pipeline capacity"));
         }
         Ok(())
     }
 
     /// Check the largest request geometry before the engine places any weights.
-    pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> Result<Plan, Error> {
-        let plan = self.capacity.plan(self.capacity.max_text())?;
-        BlockPlan::<R, K>::from_checked(plan)?;
-        plan.row_plan::<R, T, A, V>()?;
-        Ok(plan)
+    pub fn check_maximum<T: AxisName, A: AxisName, V: AxisName>(&self) -> Result<Packing, Error> {
+        let packing = self.capacity.pack(self.capacity.max_text())?;
+        BlockSpans::<R, K>::from_checked(packing)?;
+        packing.row_layout::<R, T, A, V>()?;
+        Ok(packing)
     }
 }
 
-/// Host checks finish before the first transfer. Every numerical reader derives from `plan`;
+/// Host checks finish before the first transfer. Every numerical reader derives from `packing`;
 /// callers cannot mix another request's row transfers, modulation spans or packed-key order.
 pub struct Prepared<R, K, T, A, V> {
-    blocks: BlockPlan<R, K>,
+    blocks: BlockSpans<R, K>,
     rows: RowPlan<R, T, A, V>,
     positions: Positions,
 }
@@ -93,23 +91,23 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug
 }
 
 impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R, K, T, A, V> {
-    /// Return the one packing plan shared by all prepared numerical inputs.
-    pub fn plan(&self) -> Plan {
+    /// Return the one packing shared by all prepared numerical inputs.
+    pub fn packing(&self) -> Packing {
         self.blocks.packing()
     }
 
-    /// Check joint geometry and positions from the caller's validated packing plan before
+    /// Check joint geometry and positions from the caller's validated packing before
     /// allocating any device storage.
     pub fn new(
         envelope: &Envelope<R, K>,
-        plan: Plan,
+        packing: Packing,
         positions: &[[f64; 3]],
         theta: f32,
     ) -> Result<Self, Error> {
-        envelope.check(plan)?;
-        let blocks = BlockPlan::from_checked(plan)?;
-        let rows = plan.row_plan()?;
-        let positions = Positions::new(plan, positions, theta)?;
+        envelope.check(packing)?;
+        let blocks = BlockSpans::from_checked(packing)?;
+        let rows = packing.row_layout()?;
+        let positions = Positions::new(packing, positions, theta)?;
         Ok(Self {
             blocks,
             rows,
@@ -117,7 +115,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
         })
     }
 
-    pub fn blocks(&self) -> &BlockPlan<R, K> {
+    pub fn blocks(&self) -> &BlockSpans<R, K> {
         &self.blocks
     }
 
@@ -152,21 +150,21 @@ pub type VisibleSource<K> = HostTensor<bf16, m![K, { Symbol<flash::Span> }]>;
 
 /// Host preparation for a single compiled local-row and key-span allocation.
 ///
-/// Modulation, projection and K/V plans all derive from the same [`Plan`]. Construction checks
+/// Modulation, projection and K/V layouts all derive from the same [`Packing`]. Construction checks
 /// the compiled capacities and every transport field before the first upload. This describes
 /// addresses and initialized work; positions, visibility, hidden tensors and weights are separate.
-pub struct BlockPlan<R, K> {
-    plan: Plan,
+pub struct BlockSpans<R, K> {
+    packing: Packing,
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
-    prefix: WorkPlan<R>,
+    prefix: WorkPrefix<R>,
     keys: Keys<R, K>,
 }
 
-impl<R: AxisName, K: AxisName> fmt::Debug for BlockPlan<R, K> {
+impl<R: AxisName, K: AxisName> fmt::Debug for BlockSpans<R, K> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("BlockPlan")
-            .field("plan", &self.plan)
+            .debug_struct("BlockSpans")
+            .field("packing", &self.packing)
             .field("spans", &self.spans)
             .field("prefix", &self.prefix)
             .field("keys", &self.keys)
@@ -174,32 +172,34 @@ impl<R: AxisName, K: AxisName> fmt::Debug for BlockPlan<R, K> {
     }
 }
 
-impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
-    pub fn new(plan: Plan) -> Result<Self, Error> {
-        Envelope::<R, K>::new(plan.capacity())?;
-        Self::from_checked(plan)
+impl<R: AxisName, K: AxisName> BlockSpans<R, K> {
+    pub fn new(packing: Packing) -> Result<Self, Error> {
+        Envelope::<R, K>::new(packing.capacity())?;
+        Self::from_checked(packing)
     }
 
-    fn from_checked(plan: Plan) -> Result<Self, Error> {
-        let spans = plan.spans::<R>()?;
+    fn from_checked(packing: Packing) -> Result<Self, Error> {
+        let spans = packing.spans::<R>()?;
         let prefix = Prefix::try_over(spans.work_rows())
             .ok_or_else(|| Error::invalid("work must consist of whole projection blocks"))?;
-        let prefix = PrefixPlan::new(prefix)?;
+        let prefix = FixedPrefix::new(prefix)?;
         let keys = Keys::try_from_runs(
-            0..plan.query_rows(),
-            plan.key_runs().map(|run| (run.source(), run.destination())),
+            0..packing.query_rows(),
+            packing
+                .key_runs()
+                .map(|run| (run.source(), run.destination())),
         )?;
         spans.strip_counts()?;
         Ok(Self {
-            plan,
+            packing,
             spans,
             prefix,
             keys,
         })
     }
 
-    pub fn packing(&self) -> Plan {
-        self.plan
+    pub fn packing(&self) -> Packing {
+        self.packing
     }
 
     pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP, TABLE_ROWS> {
@@ -229,7 +229,7 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
 }
 
 /// Immutable numerical transport. A request's flight guard retains this complete owner rather
-/// than only aliases of individual readers; the entry decodes block and row plans once.
+/// than only aliases of individual readers; the entry decodes block and row layouts once.
 /// The engine binds the uploaded fields from a single [`Prepared`] request.
 #[derive(DeviceSend)]
 pub struct Inputs<R: AxisName, K: AxisName, T, A, V> {
@@ -270,7 +270,7 @@ impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
 }
 
 /// Immutable block metadata owned by request state. Fields are private: construction is only
-/// through [`BlockPlan::upload`], and consumers receive shared readers.
+/// through [`BlockSpans::upload`], and consumers receive shared readers.
 #[derive(DeviceSend)]
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
@@ -304,7 +304,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
 /// reference retains its request owner; this value does not own or initialize any hidden rows.
 pub struct BlockCall<'a, R, K> {
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
-    prefix: WorkPlan<R>,
+    prefix: WorkPrefix<R>,
     keys: Keys<R, K>,
     key_count: &'a flash::KeyCount<K, Chips>,
 }
@@ -329,7 +329,7 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
         self.prefix.prefix()
     }
 
-    pub(crate) fn prefix_plan(&self) -> &WorkPlan<R> {
+    pub(crate) fn prefix_work(&self) -> &WorkPrefix<R> {
         &self.prefix
     }
 
@@ -351,7 +351,7 @@ pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS>;
 /// These are not token buckets: every valid text length still supplies its own keys and spans.
 pub(crate) type Transfers = ExtentRange<Rows<FIRST_TRANSFER>, Rows<LAST_TRANSFER>, Rows<ROW_BLOCK>>;
 
-type WorkPlan<R> = PrefixPlan<(), R, Transfers, Rows<ROW_BLOCK>>;
+type WorkPrefix<R> = FixedPrefix<(), R, Transfers, Rows<ROW_BLOCK>>;
 
 /// At most one valid run per modality and part. Empty part spans contribute no run.
 pub const KEY_RUNS: usize = 3 * PARTS;
@@ -369,8 +369,8 @@ mod tests {
         use super::super::packing::tests::RequestRows;
 
         for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 1202, 2048] {
-            let source = Capacity::default().plan(tokens).unwrap();
-            let prepared = BlockPlan::<Local, Twenty>::new(source).unwrap();
+            let source = Capacity::default().pack(tokens).unwrap();
+            let prepared = BlockSpans::<Local, Twenty>::new(source).unwrap();
             let rows = RequestRows::new(tokens);
             assert_eq!(prepared.spans().work_rows(), rows.work);
             assert_eq!(prepared.prefix().rows(), rows.work);
@@ -389,17 +389,17 @@ mod tests {
 
     #[test]
     fn preparation_refuses_capacity_mismatches_before_any_device_is_opened() {
-        let source = Capacity::default().plan(77).unwrap();
+        let source = Capacity::default().pack(77).unwrap();
         assert!(matches!(
-            BlockPlan::<Rows<9984>, Twenty>::new(source),
+            BlockSpans::<Rows<9984>, Twenty>::new(source),
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
-            BlockPlan::<Local, Nineteen>::new(source),
+            BlockSpans::<Local, Nineteen>::new(source),
             Err(Error::Invalid(_))
         ));
-        let exact = Capacity::new(1202).unwrap().plan(1202).unwrap();
-        let prepared = BlockPlan::<Local, Nineteen>::new(exact).unwrap();
+        let exact = Capacity::new(1202).unwrap().pack(1202).unwrap();
+        let prepared = BlockSpans::<Local, Nineteen>::new(exact).unwrap();
         assert_eq!(prepared.keys().key_count(), 38912);
         assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38912);
     }
@@ -408,9 +408,9 @@ mod tests {
     fn joint_preparation_refuses_uncompiled_text_capacities() {
         let source = Capacity::new(DEFAULT_MAX_TEXT + 1)
             .unwrap()
-            .plan(1)
+            .pack(1)
             .unwrap();
-        let error = BlockPlan::<Local, Twenty>::new(source).err().unwrap();
+        let error = BlockSpans::<Local, Twenty>::new(source).err().unwrap();
         assert!(matches!(error, Error::Unsupported(_)));
         assert!(error.to_string().contains("maximum text capacity 2048"));
     }
@@ -419,7 +419,7 @@ mod tests {
 #[cfg(test)]
 mod device_tests {
     use super::super::packing::{Modality, tests::RequestRows};
-    use super::{BlockInputs, BlockPlan, Capacity, Chips, Rows};
+    use super::{BlockInputs, BlockSpans, Capacity, Chips, Rows};
     use crate::Module;
     use crate::ops::attention::{flash, full};
     use crate::ops::collective::Pieces;
@@ -506,8 +506,8 @@ mod device_tests {
             for &(modality, token, at) in &expected_keys {
                 assert!(rows[at].replace((modality, token)).is_none());
             }
-            let plan = Capacity::new(maximum).unwrap().plan(length).unwrap();
-            let prepared = BlockPlan::<Local, K>::new(plan).unwrap();
+            let packing = Capacity::new(maximum).unwrap().pack(length).unwrap();
+            let prepared = BlockSpans::<Local, K>::new(packing).unwrap();
             let inputs = prepared.upload(device).await.unwrap();
             let local: Input =
                 HostTensor::<bf16, m![{ Chips }, Local, Width]>::from_vec((0..4).flat_map(|_| {

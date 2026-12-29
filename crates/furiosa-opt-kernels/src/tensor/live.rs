@@ -149,13 +149,13 @@ impl<Current: AxisName, Step: AxisName> AxisName for Next<Current, Step> {
 
 /// Zero-based work whose row count belongs to `G`, in whole `B`-row blocks.
 /// Construct on the host before upload; device readers retain the same checked extent set.
-pub struct PrefixPlan<X, R, G, B> {
+pub struct FixedPrefix<X, R, G, B> {
     prefix: BlockPrefix<X, R, B>,
     extents: PhantomData<G>,
 }
 
 impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
-    PrefixPlan<(), R, ExtentRange<First, Last, Step>, B>
+    FixedPrefix<(), R, ExtentRange<First, Last, Step>, B>
 {
     /// Refuse work outside the fixed extent set before allocating device metadata.
     pub fn new(prefix: BlockPrefix<(), R, B>) -> Result<Self, crate::Error> {
@@ -172,22 +172,22 @@ impl<R: AxisName, First: AxisName, Last: AxisName, Step: AxisName, B: AxisName>
     }
 }
 
-impl<X, R: AxisName, G, B: AxisName> PrefixPlan<X, R, G, B> {
+impl<X, R: AxisName, G, B: AxisName> FixedPrefix<X, R, G, B> {
     /// Borrow the same bounded, aligned block prefix.
     pub fn prefix(&self) -> &BlockPrefix<X, R, B> {
         &self.prefix
     }
 
     /// Bind another value without changing the checked work or its extent set.
-    pub fn with<Y>(&self, value: Y) -> PrefixPlan<Y, R, G, B> {
-        PrefixPlan {
+    pub fn with<Y>(&self, value: Y) -> FixedPrefix<Y, R, G, B> {
+        FixedPrefix {
             prefix: self.prefix.with(value),
             extents: PhantomData,
         }
     }
 }
 
-impl<X: Clone, R, G, B> Clone for PrefixPlan<X, R, G, B> {
+impl<X: Clone, R, G, B> Clone for FixedPrefix<X, R, G, B> {
     fn clone(&self) -> Self {
         Self {
             prefix: self.prefix.clone(),
@@ -196,17 +196,17 @@ impl<X: Clone, R, G, B> Clone for PrefixPlan<X, R, G, B> {
     }
 }
 
-impl<X: Copy, R, G, B> Copy for PrefixPlan<X, R, G, B> {}
+impl<X: Copy, R, G, B> Copy for FixedPrefix<X, R, G, B> {}
 
-impl<X: fmt::Debug, R, G, B> fmt::Debug for PrefixPlan<X, R, G, B> {
+impl<X: fmt::Debug, R, G, B> fmt::Debug for FixedPrefix<X, R, G, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PrefixPlan")
+        f.debug_struct("FixedPrefix")
             .field("prefix", &self.prefix)
             .finish()
     }
 }
 
-/// Immutable uploaded metadata; only a checked [`PrefixPlan`] can construct it.
+/// Immutable uploaded metadata; only a checked [`FixedPrefix`] can construct it.
 #[derive(DeviceSend)]
 pub struct PrefixInputs<R, G, B, Chips: M> {
     count: Value<Chips>,
@@ -217,9 +217,9 @@ impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     /// Upload the checked block count once; its immutable owner must outlive every reader.
     pub async fn upload(
         device: &mut Device,
-        plan: &PrefixPlan<(), R, G, B>,
+        fixed: &FixedPrefix<(), R, G, B>,
     ) -> Result<Self, crate::Error> {
-        let count = HostTensor::<i32, m![1]>::from_vec([plan.prefix.blocks() as i32])
+        let count = HostTensor::<i32, m![1]>::from_vec([fixed.prefix.blocks() as i32])
             .to_hbm::<Chips, m![1]>(&mut device.pdma)
             .await?;
         Ok(PrefixInputs {
@@ -229,8 +229,8 @@ impl<R: AxisName, G, B: AxisName, Chips: M> PrefixInputs<R, G, B, Chips> {
     }
 
     /// Decode the privately owned count once, retaining the host-checked extent set.
-    pub fn read(&self) -> PrefixPlan<(), R, G, B> {
-        PrefixPlan {
+    pub fn read(&self) -> FixedPrefix<(), R, G, B> {
+        FixedPrefix {
             prefix: BlockPrefix::read(&self.count),
             extents: PhantomData,
         }
@@ -524,7 +524,7 @@ pub(crate) mod tests {
         type G = ExtentRange<Rows<256>, Rows<1280>, Rows<512>>;
         for rows in [0, 512, 1024] {
             let prefix = BlockPrefix::<(), C, Rows<256>>::try_over(rows).unwrap();
-            let error = PrefixPlan::<(), C, G, Rows<256>>::new(prefix)
+            let error = FixedPrefix::<(), C, G, Rows<256>>::new(prefix)
                 .err()
                 .unwrap();
             assert!(matches!(

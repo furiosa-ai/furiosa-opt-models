@@ -9,7 +9,7 @@ use crate::checkpoint::{View, download, overwrite, replace, upload};
 use crate::tensor::{Dtype, Tensor, device};
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, Plan};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, Packing};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser as model_denoiser, video as model_video,
@@ -88,7 +88,7 @@ impl<
             Arc::new(denoiser::State::new(
                 request,
                 condition::Text {
-                    plan: maximum,
+                    packing: maximum,
                     rows,
                 },
             )?)
@@ -148,22 +148,23 @@ impl<
         )
     }
 
-    /// Conditions one checked plan on device-resident BF16 prompt rows without re-uploading them.
+    /// Conditions one checked packing on device-resident BF16 prompt rows without uploading them
+    /// again.
     pub(super) async fn prepare(
         &self,
         device: &mut Device,
-        plan: Plan,
+        packing: Packing,
         positions: &[[f64; 3]],
         condition: &Tensor<device::Dram>,
     ) -> Result<Arc<denoiser::State<R, K, T, A, V>>, Error> {
         let prepared = request::Prepared::<R, K, T, A, V>::new(
             &self.envelope,
-            plan,
+            packing,
             positions,
             self.inputs.transformer().rope_theta(),
         )?;
         let bytes = Condition::SIZE * size_of::<bf16>();
-        let rows = (0..plan.text_tokens())
+        let rows = (0..packing.text_tokens())
             .map(|row| {
                 condition
                     .buffer()
@@ -174,7 +175,7 @@ impl<
         let request = block_on(request::Request::upload(prepared, device))?;
         let text = self
             .conditioner
-            .prepare(&self.denoiser_weights, device, plan, rows)
+            .prepare(&self.denoiser_weights, device, packing, rows)
             .await?;
         Ok(Arc::new(denoiser::State::new(request, text)?))
     }
