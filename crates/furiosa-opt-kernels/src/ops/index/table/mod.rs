@@ -812,7 +812,7 @@ mod tests {
         const LENGTHS: [usize; 8] = [40_960, 40_959, 40_449, 40_448, 513, 512, 1, 0];
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(checked.topology());
-        let bytes = 2048 * <Blocks>::BLOCK_STRIDE as usize;
+        let bytes = 2048 * <Blocks>::BLOCK_BYTES;
         let mut layer = Blocks::from_buffers([HbmBuffer::alloc(&device, bytes).unwrap()]).unwrap();
         let blocks = layer.tokens.len();
         assert!(blocks > Eight::SIZE * BlockIndex::SIZE + Eight::SIZE);
@@ -902,7 +902,7 @@ mod tests {
                     } else {
                         blocks - (row + 1) * BlockIndex::SIZE + entry % BlockIndex::SIZE
                     };
-                    i32::try_from(block * <Blocks>::BLOCK_STRIDE as usize).unwrap()
+                    i32::try_from(block * <Blocks>::BLOCK_BYTES).unwrap()
                 })
             }),
         )

@@ -1,7 +1,7 @@
 //! The KV cache layout: blocks of token rows, each token's key and value stored together, the
 //! bytes they span, and one layer's range of a cache that holds several.
 
-use super::parallel::Chip;
+use super::live::Rows;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;
@@ -9,28 +9,38 @@ use std::fmt;
 use std::{error::Error, ops::Range};
 
 axes![
-    Block = 16,   // token rows one cache block stores
     KeyValue = 2, // the key and the value each token stores
 ];
 
+/// The token rows one block stores in the caches the index tables address.
+pub type Block = Rows<16>;
+
 /// A runtime-sized cache of one layer or of several, each layer's blocks an equal range after the
-/// previous layer's, with each token's key and value stored together.
+/// previous layer's, with each token's key and value stored together, `Block` tokens a block.
 #[derive(DeviceSend)]
-pub struct Blocks<Heads: AxisName, Dimension: AxisName, D: Scalar = bf16, Chips: M = Chip> {
+pub struct Blocks<
+    Heads: AxisName,
+    Dimension: AxisName,
+    Block: AxisName = Rows<16>,
+    D: Scalar = bf16,
+    Chip: M = m![1],
+> {
     /// Interleaved key/value blocks in physical allocation order, layer by layer.
-    pub tokens: Slice<HbmTensor<D, Chips, m![Block, KeyValue, Heads, Dimension]>>,
+    pub tokens: Slice<HbmTensor<D, Chip, m![Block, KeyValue, Heads, Dimension]>>,
 }
 
-impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Dimension, D, Chips> {
-    /// Byte stride of one interleaved key/value token row.
-    pub const ROW_STRIDE: i32 =
-        (KeyValue::SIZE * Heads::SIZE * Dimension::SIZE * D::BITS / 8) as i32;
+impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
+    Blocks<Heads, Dimension, Block, D, Chip>
+{
+    /// Bytes of one block on each chip, what a table entry is scaled by.
+    pub const BLOCK_BYTES: usize =
+        HbmTensor::<D, Chip, m![Block, KeyValue, Heads, Dimension]>::size() / Chip::SIZE;
 
-    /// Byte stride of one block of rows, what a table entry is scaled by.
-    pub const BLOCK_STRIDE: i32 = Block::SIZE as i32 * Self::ROW_STRIDE;
+    /// Bytes of one token's interleaved key and value on each chip.
+    pub const ROW_BYTES: usize = Self::BLOCK_BYTES / Block::SIZE;
 
     /// Maximum block count whose byte offsets fit the device's signed index range.
-    pub const MAX_BLOCKS: usize = (i32::MAX as usize + 1) / Self::BLOCK_STRIDE as usize;
+    pub const CAPACITY: usize = (i32::MAX as usize + 1) / Self::BLOCK_BYTES;
 
     /// The layers' storages split into blocks, one layer's after another; refuse a partial or
     /// unaligned block, layers of unequal blocks, or more blocks a layer than signed byte offsets
@@ -43,7 +53,7 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
         if layers.iter().any(|layer| layer.len() != entries) {
             return Err(crate::Error::invalid("cache layers hold unequal blocks"));
         }
-        if entries > Self::MAX_BLOCKS {
+        if entries > Self::CAPACITY {
             return Err(crate::Error::invalid(
                 "cache blocks exceed signed byte offsets",
             ));
@@ -56,8 +66,8 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
     /// The blocks of one layer's storage, in order.
     fn split(
         buffer: Buffer,
-    ) -> Result<Vec<HbmTensor<D, Chips, m![Block, KeyValue, Heads, Dimension]>>, crate::Error> {
-        let bytes = Self::BLOCK_STRIDE as usize;
+    ) -> Result<Vec<HbmTensor<D, Chip, m![Block, KeyValue, Heads, Dimension]>>, crate::Error> {
+        let bytes = Self::BLOCK_BYTES;
         if !buffer.addr().is_multiple_of(8) || !buffer.size().is_multiple_of(bytes) {
             return Err(crate::Error::invalid(
                 "storage does not contain complete aligned blocks",
@@ -76,8 +86,8 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
     }
 }
 
-impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> fmt::Debug
-    for Blocks<Heads, Dimension, D, Chips>
+impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M> fmt::Debug
+    for Blocks<Heads, Dimension, Block, D, Chip>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Blocks")
@@ -94,11 +104,11 @@ pub struct Layer<B> {
     pub entry: usize,
 }
 
-impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M>
-    Layer<&mut Blocks<Heads, Dimension, D, Chips>>
+impl<Heads: AxisName, Dimension: AxisName, Block: AxisName, D: Scalar, Chip: M>
+    Layer<&mut Blocks<Heads, Dimension, Block, D, Chip>>
 {
     /// The same range, to read.
-    pub fn read(&self) -> Layer<&Blocks<Heads, Dimension, D, Chips>> {
+    pub fn read(&self) -> Layer<&Blocks<Heads, Dimension, Block, D, Chip>> {
         Layer {
             blocks: &*self.blocks,
             entry: self.entry,
@@ -115,7 +125,7 @@ impl<Heads: AxisName, Dimension: AxisName> Blocks<Heads, Dimension> {
         values: impl IntoIterator<Item = bf16>,
     ) -> Result<(), Box<dyn Error>> {
         let values: Vec<_> = values.into_iter().collect();
-        let width = Self::BLOCK_STRIDE as usize / size_of::<bf16>();
+        let width = Self::BLOCK_BYTES / size_of::<bf16>();
         assert_eq!(values.len(), blocks.len() * width);
         for (block, values) in blocks.zip(values.chunks_exact(width)) {
             HostTensor::<bf16, m![Block, KeyValue, Heads, Dimension]>::from_vec(
@@ -146,7 +156,7 @@ impl<Heads: AxisName, Dimension: AxisName> Blocks<Heads, Dimension> {
     }
 
     pub(crate) async fn from_rows(device: &mut Device, values: Vec<bf16>) -> Self {
-        let width = Self::BLOCK_STRIDE as usize / size_of::<bf16>();
+        let width = Self::BLOCK_BYTES / size_of::<bf16>();
         assert!(values.len().is_multiple_of(width));
         let mut blocks =
             Self::from_buffers([Buffer::alloc(device, values.len() * size_of::<bf16>()).unwrap()])

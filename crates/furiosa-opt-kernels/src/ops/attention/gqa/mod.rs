@@ -624,7 +624,7 @@ mod tests {
         let table = HostTensor::<i32, m![Count, Chunks, BlockIndex]>::from_vec(
             (0..Count::SIZE)
                 .flat_map(|row| {
-                    (0..entries).map(move |at| block(row, at) as i32 * <Blocks>::BLOCK_STRIDE)
+                    (0..entries).map(move |at| block(row, at) as i32 * <Blocks>::BLOCK_BYTES as i32)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -1011,7 +1011,7 @@ mod tests {
             rows.iter().flat_map(|&row| {
                 (0..Chunks::SIZE * Cache::SIZE / Block::SIZE).map(move |at| {
                     (((row % 8) * 1024 / Block::SIZE + at % (1024 / Block::SIZE)) as i32)
-                        * <Blocks>::BLOCK_STRIDE
+                        * <Blocks>::BLOCK_BYTES as i32
                 })
             }),
         )

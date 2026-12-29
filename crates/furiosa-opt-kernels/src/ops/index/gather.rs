@@ -2,8 +2,7 @@
 
 use crate::Module;
 use crate::ops::index::table::{self, Access, Offsets};
-use crate::tensor::cache::Blocks;
-use crate::tensor::cache::{Block, KeyValue, Layer};
+use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::{Live, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Transfer;
@@ -335,7 +334,7 @@ pub(crate) struct Read<
     I: M,
     Chips: M + 'static = Chip,
 > {
-    pub pool: Layer<&'a Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a Blocks<Heads, Head, Block, bf16, Chips>>,
     pub indices: &'a HbmTensor<i32, Chips, I>,
     pub output: PhantomData<(C, S, E)>,
 }
