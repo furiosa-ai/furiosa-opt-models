@@ -10,6 +10,7 @@ import pytest
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import draft as drafting
+from furiosa_opt_vllm.decoder.cache import budget
 from furiosa_opt_vllm.decoder.contracts import Placement, Section
 from furiosa_opt_vllm.decoder.draft import draft_device
 from furiosa_opt_vllm.decoder.drafter import Drafter
@@ -125,6 +126,20 @@ def test_caps_separate_cache_by_its_free_memory() -> None:
 def test_separate_cache_respects_headroom_larger_than_available_memory() -> None:
     """The draft cache gets no blocks when utilization reserve exceeds free memory."""
     assert drafter(shared_device=False, available=100).capacity(100, 16) == 0
+
+
+def test_budget_keeps_the_headroom_free() -> None:
+    """Memory past the utilization stays free, whatever else already holds device memory."""
+
+    def device(available: int) -> engine.Device:
+        return cast(
+            engine.Device, cast(object, SimpleNamespace(available=available, capacity=1000))
+        )
+
+    assert budget(device(900), 0.8) == 700
+    assert budget(device(100), 0.8) == 0
+    with pytest.raises(ValueError, match="memory utilization must be in 0..1"):
+        _ = budget(device(900), 1.5)
 
 
 def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.MonkeyPatch) -> None:

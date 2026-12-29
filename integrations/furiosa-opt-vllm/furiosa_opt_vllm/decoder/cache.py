@@ -84,10 +84,12 @@ def layer_spec(group: KVCacheGroupSpec, layer: str) -> KVCacheSpec:
 
 
 def budget(device: engine.Device, utilization: float) -> int:
-    """Bytes per chip of `device` that caches may take, once the headroom that `utilization` leaves
-    of its capacity is set aside."""
+    """Bytes a chip of `device` has left for caches while the share of its memory past `utilization`
+    stays free."""
+    if not 0.0 <= utilization <= 1.0:
+        raise ValueError(f"memory utilization must be in 0..1, not {utilization!r}")
     headroom = device.capacity - int(device.capacity * utilization)
-    return max(0, min(device.available, device.capacity) - headroom)
+    return max(0, device.available - headroom)
 
 
 def block_bytes(caches: Sequence[engine.decoder.cache.Spec]) -> int:
