@@ -128,9 +128,10 @@ impl<'a> From<&'a BTreeMap<String, Tensor<host::Dram>>> for HostTensors<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::checkpoint::Checkpoint;
-    use crate::tensor::Dtype;
-    use furiosa_opt_std::prelude::*;
+    use crate::tensor::{Dtype, Tensor};
+    use furiosa_opt_std::prelude::{AxisName, Device, HbmTensor, Topology, axes, m};
 
     axes![Width = 8];
     type Leaf = HbmTensor<f32, m![1], m![Width]>;

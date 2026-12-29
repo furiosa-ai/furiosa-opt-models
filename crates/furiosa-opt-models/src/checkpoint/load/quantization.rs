@@ -29,20 +29,25 @@ const GROUPED_OUTPUT_BLOCK: usize = 32;
 
 // Scaled in [output, input] order
 
-/// Unwraps an optional leading [`Depth`] axis from a channel-scaled matrix mapping.
 trait ChannelMatrix {
     type In: AxisName;
     type Out: AxisName;
+    type Matrix: M + 'static;
+    type Scales: M + 'static;
 }
 
 impl<In: AxisName, Out: AxisName> ChannelMatrix for m![Out, In] {
     type In = In;
     type Out = Out;
+    type Matrix = m![Out, In];
+    type Scales = m![Out, 1 # 8];
 }
 
 impl<const N: usize, In: AxisName, Out: AxisName> ChannelMatrix for m![{ Symbol<Depth<N>> }, { m![Out, In] }] {
     type In = In;
     type Out = Out;
+    type Matrix = m![Out, In];
+    type Scales = m![Out, 1 # 8];
 }
 
 impl<W, S> Load for Scaled<W, S, { Quantization::Fp8Channel }>
@@ -51,32 +56,21 @@ where
     W::Element: ChannelMatrix,
     S: Leaf<Scalar = f32, Chip = W::Chip>,
     (W, S): Target<(
-        HostReader<
-            f8e4m3,
-            m![{ W::Chip }, {
-                m![
-                    <W::Element as ChannelMatrix>::Out,
-                    <W::Element as ChannelMatrix>::In
-                ]
-            }],
-        >,
-        HostReader<
-            f32,
-            m![{ W::Chip }, {
-                m![<W::Element as ChannelMatrix>::Out, 1 # 8]
-            }],
-        >,
+        HostReader<f8e4m3, m![{ W::Chip }, { <W::Element as ChannelMatrix>::Matrix }]>,
+        HostReader<f32, m![{ W::Chip }, { <W::Element as ChannelMatrix>::Scales }]>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         type In<W> = <<W as Leaf>::Element as ChannelMatrix>::In;
         type Out<W> = <<W as Leaf>::Element as ChannelMatrix>::Out;
+        type Matrix<W> = <<W as Leaf>::Element as ChannelMatrix>::Matrix;
+        type Scales<W> = <<W as Leaf>::Element as ChannelMatrix>::Scales;
         loader.strict(|l| {
             let (codes, scales) = l.leaf(|l| {
                 let (codes, scales) = QuantizedSource::load::<In<W>, Out<W>>(l)?.readers();
                 Ok((
-                    codes.replicated::<W::Chip, m![{ W::Chip }, { m![Out<W>, In<W>] }]>(),
-                    widened(scales).replicated::<W::Chip, m![{ W::Chip }, { m![Out<W>, 1 # 8] }]>(),
+                    codes.replicated::<W::Chip, m![{ W::Chip }, { Matrix<W> }]>(),
+                    widened(scales).replicated::<W::Chip, m![{ W::Chip }, { Scales<W> }]>(),
                 ))
             })?;
             Ok(Self {
