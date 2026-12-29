@@ -5,10 +5,10 @@ use crate::modules::{attention, language, transformer};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod bert;
-pub mod bge_m3;
 pub mod clip;
 pub mod contrastive;
 pub mod vision;
+pub mod xlm_roberta;
 
 /// Passes projected queries and keys through unchanged when attention uses no position transform.
 #[derive(Clone, Copy, Default, DeviceSend)]

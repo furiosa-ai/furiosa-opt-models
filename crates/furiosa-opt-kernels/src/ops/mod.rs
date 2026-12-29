@@ -26,7 +26,6 @@ pub mod reduction;
 // Image and embedding functions.
 pub mod convolution;
 pub mod embedding;
-pub mod gaussian;
 pub mod image;
 
 /// A module's input taken up to its first boundary, where it returns its state; given back, the

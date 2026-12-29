@@ -3,7 +3,7 @@ use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
 use crate::tensor::scalar::Scalar;
 use crate::{
-    models::diffusion::autoencoder,
+    models::diffusion::autoencoder_kl,
     modules::diffusion::{self, ddim},
     ops::{
         convolution::Double,
@@ -74,13 +74,13 @@ where
 }
 
 /// Three-stage convolutional decoder with a projected four-channel latent.
-pub type Decoder = autoencoder::Decoder<
+pub type Decoder = autoencoder_kl::Decoder<
     Channels<3>,
     Channels<IN_CHANNELS>,
-    autoencoder::Channels<128>,
-    autoencoder::Channels<256>,
-    autoencoder::Channels<512>,
-    autoencoder::Channels<32>,
+    autoencoder_kl::Channels<128>,
+    autoencoder_kl::Channels<256>,
+    autoencoder_kl::Channels<512>,
+    autoencoder_kl::Channels<32>,
     2,
 >;
 

@@ -10,7 +10,6 @@ pub mod contrastive;
 pub mod convolution;
 pub mod diffusion;
 pub mod feedforward;
-pub mod gaussian;
 pub mod language;
 pub mod lora;
 pub mod multimodal;

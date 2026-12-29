@@ -8,7 +8,7 @@ use crate::ops::rotary::Axial;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use crate::{
-    models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
+    models::{diffusion::autoencoder_kl, encoder::clip, encoder_decoder::t5},
     modules::diffusion::{self, flow_match},
     ops::{
         convolution::Double,
@@ -207,7 +207,7 @@ pub type Update = flow_match::Update<SampleShape>;
 #[derive(DeviceSend)]
 pub struct Decode {
     pub unpatch:
-        Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>,
+        Unpatch<autoencoder_kl::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>,
     pub rescale: Rescale,
     pub decoder: Decoder,
     pub denormalize: Denormalize,
@@ -215,7 +215,7 @@ pub struct Decode {
 
 impl<I, U, R, D, O> Module<I> for Decode
 where
-    Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>:
+    Unpatch<autoencoder_kl::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>:
         Module<I, Output = U>,
     Rescale: for<'u> Module<&'u U, Output = R>,
     Decoder: for<'r> Module<&'r R, Output = D>,
@@ -232,14 +232,14 @@ where
 }
 
 /// Convolutional decoder of an unprojected sixteen-channel latent.
-pub type Decoder = autoencoder::UnprojectedDecoder<
-    autoencoder::DecoderBody<
-        autoencoder::Channels<3>,
-        autoencoder::Channels<16>,
-        autoencoder::Channels<128>,
-        autoencoder::Channels<256>,
-        autoencoder::Channels<512>,
-        autoencoder::Channels<32>,
+pub type Decoder = autoencoder_kl::UnprojectedDecoder<
+    autoencoder_kl::DecoderBody<
+        autoencoder_kl::Channels<3>,
+        autoencoder_kl::Channels<16>,
+        autoencoder_kl::Channels<128>,
+        autoencoder_kl::Channels<256>,
+        autoencoder_kl::Channels<512>,
+        autoencoder_kl::Channels<32>,
         2,
     >,
 >;
@@ -257,11 +257,11 @@ pub type SampleShape = m![{Symbol<Patches>}, {Symbol<Width<64>>}];
 pub type Sample = super::Sample<Patches>;
 
 /// Caller-supplied starting noise in channel, row, column order.
-pub type Noise = Image<autoencoder::Channels<16>, Height, Columns>;
+pub type Noise = Image<autoencoder_kl::Channels<16>, Height, Columns>;
 
 /// Decoded RGB image clipped to [0, 1].
 pub type Pixels = Image<
-    autoencoder::Channels<3>,
+    autoencoder_kl::Channels<3>,
     Double<Double<Double<Height>>>,
     Double<Double<Double<Columns>>>,
 >;
@@ -291,7 +291,7 @@ impl<const N: usize> AxisName for Tokens<N> {
 }
 
 /// Latent image row count before packing.
-pub type Height = autoencoder::Height<64>;
+pub type Height = autoencoder_kl::Height<64>;
 
 /// Latent image column count before packing.
-pub type Columns = autoencoder::Width<64>;
+pub type Columns = autoencoder_kl::Width<64>;

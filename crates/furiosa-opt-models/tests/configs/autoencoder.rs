@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 
-use furiosa_opt_kernels::models::diffusion::autoencoder;
+use furiosa_opt_kernels::models::diffusion::autoencoder_kl;
 
 use super::{Published, accepts};
 
@@ -15,14 +15,14 @@ const SD_VAE_FT_MSE: Published = Published::new(
 #[test]
 fn sizes_read_their_published_config() {
     let config = SD_VAE_FT_MSE.config();
-    accepts::<autoencoder::Size<"256">>(&config).unwrap();
+    accepts::<autoencoder_kl::Size<"256">>(&config).unwrap();
     for (error, size) in [
         (
-            accepts::<autoencoder::Size<"512">>(&config).unwrap_err(),
+            accepts::<autoencoder_kl::Size<"512">>(&config).unwrap_err(),
             512,
         ),
         (
-            accepts::<autoencoder::Size<"1024">>(&config).unwrap_err(),
+            accepts::<autoencoder_kl::Size<"1024">>(&config).unwrap_err(),
             1024,
         ),
     ] {
@@ -129,7 +129,7 @@ fn size_refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = accepts::<autoencoder::Size<"256">>(&config).unwrap_err();
+        let error = accepts::<autoencoder_kl::Size<"256">>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }
