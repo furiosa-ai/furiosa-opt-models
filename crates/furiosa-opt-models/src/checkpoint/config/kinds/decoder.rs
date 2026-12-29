@@ -71,25 +71,25 @@ pub(crate) mod qwen3 {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             let rows = <Self as Geometry>::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, another than the size's",
+                    "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
             if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
+                    "tie_word_embeddings: {}, the model ties: {}",
                     config.tie_word_embeddings,
                     Self::TIED_EMBEDDINGS
                 )));
@@ -267,25 +267,25 @@ pub(crate) mod llama {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             let rows = <Self as Geometry>::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, another than the size's",
+                    "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
             if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
+                    "tie_word_embeddings: {}, the model ties: {}",
                     config.tie_word_embeddings,
                     Self::TIED_EMBEDDINGS
                 )));

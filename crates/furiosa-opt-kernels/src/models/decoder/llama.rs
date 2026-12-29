@@ -32,8 +32,6 @@ type LlamaNorm<W, X> =
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size<"8B"> {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<4096>;
     type Intermediate = swiglu::Intermediate<14336>;
@@ -52,8 +50,6 @@ impl Geometry for Size<"8B"> {
 
 /// Mistral 7B, whose tree is Llama's: Llama 3 8B's geometry over a 32768-token vocabulary.
 impl Geometry for Size<"Mistral-7B"> {
-    const SIZE: &'static str = "Mistral-7B";
-    const MODEL_TYPE: &'static str = "mistral";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<4096>;
     type Intermediate = swiglu::Intermediate<14336>;

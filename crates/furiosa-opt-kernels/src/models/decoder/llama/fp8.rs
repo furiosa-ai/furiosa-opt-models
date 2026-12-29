@@ -25,8 +25,6 @@ pub const DEPTH: usize = 32;
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size<"8B"> {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
     type Queries = QWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;

@@ -84,8 +84,6 @@ type QwenNorm<W, X> =
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"0.6B"> {
-    const SIZE: &'static str = "0.6B";
-    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<2048>;
     type Hidden = geometry::Hidden<1024>;
     type Intermediate = swiglu::Intermediate<3072>;
@@ -103,8 +101,6 @@ impl Geometry for Size<"0.6B"> {
 }
 
 impl Geometry for Size<"1.7B"> {
-    const SIZE: &'static str = "1.7B";
-    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<2048>;
     type Hidden = geometry::Hidden<2048>;
     type Intermediate = swiglu::Intermediate<6144>;
@@ -122,8 +118,6 @@ impl Geometry for Size<"1.7B"> {
 }
 
 impl Geometry for Size<"4B"> {
-    const SIZE: &'static str = "4B";
-    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<2560>;
     type Intermediate = swiglu::Intermediate<9728>;
@@ -141,8 +135,6 @@ impl Geometry for Size<"4B"> {
 }
 
 impl Geometry for Size<"8B"> {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<4096>;
     type Intermediate = swiglu::Intermediate<12288>;

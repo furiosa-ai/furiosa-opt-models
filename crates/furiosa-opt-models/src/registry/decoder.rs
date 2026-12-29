@@ -10,7 +10,6 @@ use crate::checkpoint::config::{
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
-use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
@@ -19,10 +18,10 @@ pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
         llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
         llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
-    >(<llama::nvfp4::Size<"8B">>::SIZE, llama_nvfp4),
-    Implementation::of::<llama::fp8::ForCausalLM>(<llama::fp8::Size<"8B">>::SIZE, llama_fp8),
+    >("8B", llama_nvfp4),
+    Implementation::of::<llama::fp8::ForCausalLM>("8B", llama_fp8),
     Implementation::of::<Model<llama::Size<"8B">, form::Affine, Dram>>(
-        <llama::Size<"8B">>::SIZE,
+        "8B",
         root::<llama::Size<"8B">, form::Affine>,
     ),
 ];
@@ -30,76 +29,76 @@ pub(super) const LLAMA: &[Implementation] = &[
 pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<
     Model<llama::Size<"Mistral-7B">, form::Affine, Dram>,
 >(
-    <llama::Size<"Mistral-7B">>::SIZE,
+    "Mistral-7B",
     root::<llama::Size<"Mistral-7B">, form::Affine>,
 )];
 
 pub(super) const QWEN3: &[Implementation] = &[
     Implementation::of::<Model<qwen3::Size<"0.6B">, form::Affine, Dram>>(
-        <qwen3::Size<"0.6B">>::SIZE,
+        "0.6B",
         root::<qwen3::Size<"0.6B">, form::Affine>,
     ),
     Implementation::of::<Model<qwen3::Size<"1.7B">, form::Affine, Dram>>(
-        <qwen3::Size<"1.7B">>::SIZE,
+        "1.7B",
         root::<qwen3::Size<"1.7B">, form::Affine>,
     ),
     Implementation::of::<Model<qwen3::Size<"4B">, form::Affine, Dram>>(
-        <qwen3::Size<"4B">>::SIZE,
+        "4B",
         root::<qwen3::Size<"4B">, form::Affine>,
     ),
     Implementation::of::<Model<qwen3::Size<"8B">, form::Affine, Dram>>(
-        <qwen3::Size<"8B">>::SIZE,
+        "8B",
         root::<qwen3::Size<"8B">, form::Affine>,
     ),
-    Implementation::of::<qwen3::fp8::ForCausalLM>(<qwen3::Size<"8B">>::SIZE, qwen3_fp8),
+    Implementation::of::<qwen3::fp8::ForCausalLM>("8B", qwen3_fp8),
     Implementation::of::<Model<qwen3::Size<"0.6B">, form::ChannelScaled, Dram>>(
-        <qwen3::Size<"0.6B">>::SIZE,
+        "0.6B",
         root::<qwen3::Size<"0.6B">, form::ChannelScaled>,
     ),
     Implementation::of::<Model<qwen3::Size<"1.7B">, form::ChannelScaled, Dram>>(
-        <qwen3::Size<"1.7B">>::SIZE,
+        "1.7B",
         root::<qwen3::Size<"1.7B">, form::ChannelScaled>,
     ),
     Implementation::of::<Model<qwen3::Size<"4B">, form::ChannelScaled, Dram>>(
-        <qwen3::Size<"4B">>::SIZE,
+        "4B",
         root::<qwen3::Size<"4B">, form::ChannelScaled>,
     ),
 ];
 
 pub(super) const QWEN3_BASE: &[Implementation] = &[
     Implementation::of::<Base<qwen3::Size<"0.6B">, form::Affine, Dram>>(
-        <qwen3::Size<"0.6B">>::SIZE,
+        "0.6B",
         base::<qwen3::Size<"0.6B">, form::Affine>,
     ),
     Implementation::of::<Base<qwen3::Size<"1.7B">, form::Affine, Dram>>(
-        <qwen3::Size<"1.7B">>::SIZE,
+        "1.7B",
         base::<qwen3::Size<"1.7B">, form::Affine>,
     ),
     Implementation::of::<Base<qwen3::Size<"4B">, form::Affine, Dram>>(
-        <qwen3::Size<"4B">>::SIZE,
+        "4B",
         base::<qwen3::Size<"4B">, form::Affine>,
     ),
     Implementation::of::<Base<qwen3::Size<"8B">, form::Affine, Dram>>(
-        <qwen3::Size<"8B">>::SIZE,
+        "8B",
         base::<qwen3::Size<"8B">, form::Affine>,
     ),
 ];
 
 pub(super) const QWEN3_CLASSIFIER: &[Implementation] = &[
     Implementation::of::<Classifier<qwen3::Size<"0.6B">, form::Affine, Dram>>(
-        <qwen3::Size<"0.6B">>::SIZE,
+        "0.6B",
         root::<qwen3::Size<"0.6B">, form::Affine>,
     ),
     Implementation::of::<Classifier<qwen3::Size<"1.7B">, form::Affine, Dram>>(
-        <qwen3::Size<"1.7B">>::SIZE,
+        "1.7B",
         root::<qwen3::Size<"1.7B">, form::Affine>,
     ),
     Implementation::of::<Classifier<qwen3::Size<"4B">, form::Affine, Dram>>(
-        <qwen3::Size<"4B">>::SIZE,
+        "4B",
         root::<qwen3::Size<"4B">, form::Affine>,
     ),
     Implementation::of::<Classifier<qwen3::Size<"8B">, form::Affine, Dram>>(
-        <qwen3::Size<"8B">>::SIZE,
+        "8B",
         root::<qwen3::Size<"8B">, form::Affine>,
     ),
 ];
@@ -455,7 +454,7 @@ pub(super) mod tests {
             ),
             (
                 scope(wide, &[]),
-                "invalid config.json: hidden_size: 1000, the size 0.6B holds 1024".into(),
+                "invalid config.json: hidden_size: 1000, the model holds 1024".into(),
             ),
         ] {
             let refusal = match refused {

@@ -110,8 +110,6 @@ pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
 
 impl Geometry for Size<"8B"> {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
     type Queries = QWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;

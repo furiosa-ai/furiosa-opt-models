@@ -109,12 +109,6 @@ pub trait Geometry {
     /// A norm of `W` features of memory `X` with the size's `rms_norm_eps`.
     type Norm<W: AxisName, X: Memory>;
 
-    /// The hub spelling of the size, as `"0.6B"`.
-    const SIZE: &'static str;
-
-    /// The model type whose classes the size is of, as `"qwen3"`.
-    const MODEL_TYPE: &'static str;
-
     /// `num_hidden_layers`.
     const LAYERS: usize;
 
