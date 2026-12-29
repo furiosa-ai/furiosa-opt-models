@@ -23,6 +23,7 @@
 //!   memory, to it, and between tensors of one device without the host.
 //! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
 //!   config.
+//! - [`VisibleChips`] numbers the chips a process sees as a framework does.
 //! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and packs them, then
 //!   launches on the views the decoder keeps of the cache.
 //! - Every load, transfer and call fails with [`Error`], or with a runtime error that `?` converts
@@ -57,4 +58,6 @@ pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use models::diffusion::Diffusion;
 pub use models::encoder::{Audio, Vision};
 pub use models::{decoder, diffusion, encoder};
-pub use tensor::{Dtype, Memory, Tensor, ToDevice, ToHost, copy, device, host, to_device, to_host};
+pub use tensor::{
+    Dtype, Memory, Tensor, ToDevice, ToHost, VisibleChips, copy, device, host, to_device, to_host,
+};

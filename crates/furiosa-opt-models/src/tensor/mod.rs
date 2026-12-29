@@ -5,6 +5,7 @@
 //! - [`Tensor`] gives a runtime [`Dtype`] and shape to bytes of its memory, which its clones and
 //!   slices share; one on a device also names the [`Mapping`]s of its chips and elements.
 //! - [`Rows`] types the rows a device tensor stores.
+//! - [`VisibleChips`] are the chips a process opens devices on.
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy of one tensor between a host and a device is [`Prepared`] work: `.await` runs it,
 //!   `.submit()` only starts it, and [`Prepared::output`] writes it into an existing tensor. It moves
@@ -13,11 +14,13 @@
 //!   batch.
 
 mod dtype;
+mod placement;
 mod rows;
 mod transfer;
 
 pub use dtype::Dtype;
 pub(crate) use dtype::dtype;
+pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
 pub(crate) use transfer::copy_buffers;
 pub use transfer::{ToDevice, ToHost, copy, to_device, to_host};
