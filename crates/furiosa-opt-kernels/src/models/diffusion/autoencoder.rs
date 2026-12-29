@@ -5,7 +5,6 @@
 //!   has the one encoder and decoder of RGB pixels and four latent channels.
 
 use crate::Module;
-pub use crate::models::ScalarTensor;
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
 use crate::modules::{attention::Full, language};
@@ -18,6 +17,7 @@ use crate::ops::{
     normalization::GroupNorm,
     pointwise::{activation::Silu, add::Add},
 };
+pub use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

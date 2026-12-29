@@ -1,4 +1,4 @@
-//! An encoder stack that copies selected layer inputs out as features before its final norm.
+//! A layer stack that copies selected layer inputs out as features before its final norm.
 
 use crate::Module;
 use crate::ops::index::scatter::Store;
@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::{
 
 /// Applies the layers and the final norm, copying selected layer inputs out as features.
 #[derive(DeviceSend)]
-pub struct Encoder<Embedding, Layers, Norm> {
+pub struct TappedStack<Embedding, Layers, Norm> {
     pub embedding: Embedding,
     pub layers: Layers,
     pub norm: Norm,
@@ -20,7 +20,7 @@ impl<I, Embedding, Layer, Norm, D: MaterializableScalar, S: M, const COUNT: usiz
         I,
         &mut [HbmTensor<D, m![1], S>; COUNT],
         &mut HbmTensor<D, m![1], S>,
-    )> for Encoder<Embedding, [Layer; COUNT], Norm>
+    )> for TappedStack<Embedding, [Layer; COUNT], Norm>
 where
     Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
     Layer: for<'x> Module<&'x HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
@@ -55,7 +55,7 @@ impl<I, Embedding, Layer, Norm, D: MaterializableScalar, S: M, const COUNT: usiz
             &mut HbmTensor<D, m![1], S>,
         ),
         Ctx,
-    )> for Encoder<Embedding, [Layer; COUNT], Norm>
+    )> for TappedStack<Embedding, [Layer; COUNT], Norm>
 where
     Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
     Layer: Module<(HbmTensor<D, m![1], S>, Ctx), Output = HbmTensor<D, m![1], S>>,
@@ -96,7 +96,7 @@ impl<
     Module<(
         (I, (&[usize; COUNT], &mut [HbmTensor<D, m![1], S>; COUNT])),
         Ctx,
-    )> for Encoder<Embedding, [Layer; DEPTH], Norm>
+    )> for TappedStack<Embedding, [Layer; DEPTH], Norm>
 where
     Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
     Layer: Module<(HbmTensor<D, m![1], S>, Ctx), Output = HbmTensor<D, m![1], S>>,

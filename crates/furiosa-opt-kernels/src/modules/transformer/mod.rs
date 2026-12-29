@@ -1,12 +1,12 @@
 //! Transformer layers distinguished by norm placement around attention and feed-forward branches.
 
-pub use encoder::Encoder;
+pub use tapped::TappedStack;
 
 use super::residual::Residual;
 use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
-mod encoder;
+mod tapped;
 
 /// Adds each branch to the residual after normalizing that branch's input.
 #[derive(Clone, DeviceSend)]

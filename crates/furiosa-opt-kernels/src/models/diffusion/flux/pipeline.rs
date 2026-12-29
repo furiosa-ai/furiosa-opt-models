@@ -1,11 +1,11 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
 use super::{AXES, Head, Width};
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::models::diffusion::flux::FluxPipeline;
 use crate::ops::index::sequence::Sum;
 use crate::ops::index::table::Offset;
 use crate::ops::rotary::Axial;
+use crate::tensor::memory::ScalarTensor;
 use crate::{
     models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
     modules::diffusion::{self, flow_match},

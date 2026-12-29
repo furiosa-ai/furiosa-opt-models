@@ -344,7 +344,7 @@ pub type Gemma4ForCausalLM<
     Head,
     const SLIDING_LAYERS: usize,
     const FULL_LAYERS: usize,
-> = language::CausalLm<
+> = language::Decoder<
     Embedding,
     Layers<
         [ScaledLayer<

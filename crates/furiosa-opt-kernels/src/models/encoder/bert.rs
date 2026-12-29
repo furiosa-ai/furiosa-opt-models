@@ -2,7 +2,6 @@
 
 use super::Unpositioned;
 use crate::Module;
-pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::index::gather::Gather;
@@ -16,6 +15,7 @@ use crate::ops::{
         cast::Convert as Cast,
     },
 };
+pub use crate::tensor::memory::{Ids, ScalarTensor};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

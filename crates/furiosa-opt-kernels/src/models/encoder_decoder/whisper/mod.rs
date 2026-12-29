@@ -10,7 +10,6 @@
 use super::CrossDecoder;
 use crate::Module;
 use crate::models::encoder::Unpositioned;
-pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::attention::geometry;
@@ -24,6 +23,7 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::Gelu, add::Add, multiply::Scale},
 };
+pub use crate::tensor::memory::{Ids, ScalarTensor};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -270,14 +270,16 @@ pub type WhisperForConditionalGeneration<
     const ENCODER_DEPTH: usize,
     const DECODER_DEPTH: usize,
 > = multimodal::EncoderDecoder<
-    language::Encoder<
-        EncoderSpectrogram,
-        [transformer::PreNorm<
-            attention::Full<EncoderQkv, EncoderAttend, EncoderProject>,
-            EncoderMlp,
-            EncoderNorm,
-            EncoderAdd,
-        >; ENCODER_DEPTH],
+    language::Readout<
+        language::Backbone<
+            EncoderSpectrogram,
+            [transformer::PreNorm<
+                attention::Full<EncoderQkv, EncoderAttend, EncoderProject>,
+                EncoderMlp,
+                EncoderNorm,
+                EncoderAdd,
+            >; ENCODER_DEPTH],
+        >,
         EncoderHead,
     >,
     CrossDecoder<

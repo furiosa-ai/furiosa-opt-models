@@ -15,6 +15,12 @@ use furiosa_opt_std::prelude::{
     PaddingKind, Pair, Resize, Scalar, Symbol, m,
 };
 
+/// One FP32 value: a norm's epsilon, an attention scale or a learned gate.
+pub type ScalarTensor = HbmTensor<f32, m![1], m![1]>;
+
+/// One signed token, position or segment index per row of `Count`.
+pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
+
 /// Where every leaf of a tree lives.
 pub trait Memory {
     type Tensor<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static>;

@@ -3,7 +3,7 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Normalized, Stack, Stage};
+use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Stack, Stage};
 use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
 use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
 use furiosa_opt_kernels::ops::convolution::Convolution;
@@ -55,14 +55,6 @@ parameters! {
     [L; P: Parallelism] Exchanged<L, P>;
     In<Space> = Exchanged<L::In<Space>, P>;
     Exchanged::new { operation: L = "" }
-}
-
-parameters! {
-    Normalized<Norm, Activation, Conv> {
-        norm: Norm = "",
-        activation: Activation = "",
-        convolution: Conv = "",
-    }
 }
 
 parameters! {

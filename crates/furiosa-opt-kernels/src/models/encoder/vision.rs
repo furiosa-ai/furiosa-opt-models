@@ -1,6 +1,5 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
 use crate::ops;
@@ -19,6 +18,7 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
+use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -100,7 +100,7 @@ where
     }
 }
 
-type Body<E, L, N> = transformer::Encoder<E, L, N>;
+type Body<E, L, N> = transformer::TappedStack<E, L, N>;
 
 impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
     Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>

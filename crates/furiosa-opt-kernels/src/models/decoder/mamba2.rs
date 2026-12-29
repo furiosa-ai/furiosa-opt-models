@@ -6,9 +6,8 @@
 
 use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
-use crate::models::ScalarTensor;
+use crate::modules::recurrent::RmsNormGated;
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
-use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
 use crate::ops::attention::geometry;
 use crate::ops::normalization::RmsNorm;
@@ -21,6 +20,7 @@ use crate::ops::{
 };
 use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
+use crate::tensor::memory::ScalarTensor;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
@@ -35,7 +35,7 @@ pub type Model<
     const LAYERS: usize,
     const BIAS: usize = 0,
     const CONVOLUTION_BIAS: usize = 1,
-    Order = GateFirst,
+    const NORM_FIRST: bool = false,
     const LOWER: usize = { TIME_STEP_LIMIT[0].to_bits() as usize },
     const UPPER: usize = { TIME_STEP_LIMIT[1].to_bits() as usize },
 > = language::Readout<
@@ -50,7 +50,7 @@ pub type Model<
         LAYERS,
         BIAS,
         CONVOLUTION_BIAS,
-        Order,
+        NORM_FIRST,
         LOWER,
         UPPER,
     >,
@@ -92,7 +92,7 @@ pub type Decoder<
     const LAYERS: usize,
     const BIAS: usize = 0,
     const CONVOLUTION_BIAS: usize = 1,
-    Order = GateFirst,
+    const NORM_FIRST: bool = false,
     const LOWER: usize = { TIME_STEP_LIMIT[0].to_bits() as usize },
     const UPPER: usize = { TIME_STEP_LIMIT[1].to_bits() as usize },
 > = Body<
@@ -106,7 +106,7 @@ pub type Decoder<
         Heads,
         BIAS,
         CONVOLUTION_BIAS,
-        Order,
+        NORM_FIRST,
         LOWER,
         UPPER,
     >; LAYERS],
@@ -123,7 +123,7 @@ type Layer<
     Heads,
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
-    Order,
+    const NORM_FIRST: bool,
     const LOWER: usize,
     const UPPER: usize,
 > = residual::Residual<
@@ -139,7 +139,7 @@ type Layer<
             Heads,
             BIAS,
             CONVOLUTION_BIAS,
-            Order,
+            NORM_FIRST,
             LOWER,
             UPPER,
         >,
@@ -160,7 +160,7 @@ pub type Mixer<
     Heads,
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
-    Order,
+    const NORM_FIRST: bool,
     const LOWER: usize,
     const UPPER: usize,
 > = recurrent::Mamba2<
@@ -175,7 +175,7 @@ pub type Mixer<
             CONVOLUTION_BIAS],
     >,
     SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
-    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, ScalarTensor, Order>,
+    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, ScalarTensor, NORM_FIRST>,
     Linear<Intermediate, Width, BIAS>,
 >;
 

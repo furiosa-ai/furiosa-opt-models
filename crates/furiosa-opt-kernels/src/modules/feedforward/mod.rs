@@ -113,22 +113,3 @@ where
         self.add.forward(device, (&routed, &shared))
     }
 }
-
-/// Computes `x + feedforward(norm(x))`.
-#[derive(Clone, DeviceSend)]
-pub struct Layer<Norm, FeedForward, Add>(pub Norm, pub FeedForward, pub Add);
-
-impl<X, Y, Z, O, Norm, FeedForward, Add> Module<&X> for Layer<Norm, FeedForward, Add>
-where
-    Norm: for<'x> Module<&'x X, Output = Y>,
-    FeedForward: for<'y> Module<&'y Y, Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: &X) -> O {
-        let normalized = self.0.forward(&mut *device, input);
-        let branch = self.1.forward(&mut *device, &normalized);
-        self.2.forward(device, (input, &branch))
-    }
-}

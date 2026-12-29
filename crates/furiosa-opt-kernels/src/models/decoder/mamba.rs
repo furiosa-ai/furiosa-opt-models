@@ -5,8 +5,6 @@
 //! - Every size's head reads its embedding's table, and its residual rows stay in FP32.
 
 use crate::Module;
-pub use crate::models::Ids;
-use crate::models::ScalarTensor;
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, Projection};
 use crate::modules::{language, recurrent, residual};
@@ -20,7 +18,9 @@ use crate::ops::{
     recurrent::SelectiveScan,
 };
 use crate::tensor::Weight;
+pub use crate::tensor::memory::Ids;
 use crate::tensor::memory::Memory;
+use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

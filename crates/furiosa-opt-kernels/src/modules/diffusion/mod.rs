@@ -6,9 +6,9 @@ pub use modulation::{
     AdaptiveNorm, Gates, Modulated, Modulation, ScaleFirst, ShiftFirst, SplitGate, SplitGates,
     SplitModulation,
 };
-pub use pipeline::{Chunked, Pipeline};
+pub use pipeline::Pipeline;
 pub use stream::{DropExtra, Dual, Stream};
-pub use trajectory::{Context, Guider, Sampler, Values, ddim, flow_match};
+pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
 
 mod block;
 mod denoiser;

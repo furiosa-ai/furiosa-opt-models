@@ -1,7 +1,6 @@
 //! Tiled image encoding with intermediate features projected into language width.
 use super::*;
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::models::encoder::Unpositioned;
 use crate::modules::vision;
 use crate::modules::vision::Class;
@@ -20,6 +19,7 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
+use crate::tensor::memory::ScalarTensor;
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.
@@ -71,7 +71,7 @@ impl Module<&mut Input> for Model {
     }
 }
 
-type Local = transformer::Encoder<Embedding, [Layer; 32], FinalNorm>;
+type Local = transformer::TappedStack<Embedding, [Layer; 32], FinalNorm>;
 
 /// Final layer normalization consuming owned local vision feature rows.
 #[derive(DeviceSend)]

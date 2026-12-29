@@ -6,13 +6,13 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Projects the input into the body's layout, runs the body and restores the input's shape.
 #[derive(DeviceSend)]
-pub struct Projection<Project, Body, Restore> {
+pub struct Reshaped<Project, Body, Restore> {
     pub project: Project,
     pub body: Body,
     pub restore: Restore,
 }
 
-impl<X, Y, Z, S, O, Project, Body, Restore> Module<&X> for Projection<Project, Body, Restore>
+impl<X, Y, Z, S, O, Project, Body, Restore> Module<&X> for Reshaped<Project, Body, Restore>
 where
     Project: for<'x> Module<&'x X, Output = (Y, S)>,
     Body: Module<Y, Output = Z>,
@@ -29,7 +29,7 @@ where
 
 /// The body takes the projected rows; the state is its slot.
 impl<X, Y, Z, S, O, BodyState, Project, Body, Restore, Env> Module<(&X, Env, BodyState)>
-    for Projection<Project, Body, Restore>
+    for Reshaped<Project, Body, Restore>
 where
     Project: for<'x> Module<&'x X, Output = (Y, S)>,
     Body: Module<(Y, Env, BodyState), Output = Z>,

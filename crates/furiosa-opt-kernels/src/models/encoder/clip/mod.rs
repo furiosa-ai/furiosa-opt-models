@@ -1,7 +1,6 @@
 //! Text encoding with caller-owned visibility, intermediate features and a pooling readout.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::{attention, feedforward, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::{
@@ -11,6 +10,7 @@ use crate::ops::{
     pointwise::{activation::QuickGelu, add::Add},
 };
 use crate::tensor::axis::Single;
+pub use crate::tensor::memory::{Ids, ScalarTensor};
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
 use std::marker::PhantomData;
@@ -85,7 +85,7 @@ where
 }
 
 /// Embedding, encoder layers and final normalization with caller-owned feature captures.
-pub type Body<Embedding, Layers, Norm> = transformer::Encoder<Embedding, Layers, Norm>;
+pub type Body<Embedding, Layers, Norm> = transformer::TappedStack<Embedding, Layers, Norm>;
 
 /// The layers' attention reads the operands' bias in its context.
 impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>

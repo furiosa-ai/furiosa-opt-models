@@ -134,17 +134,9 @@ where
     }
 }
 
-/// A launch's context for one solver update: the sample, the prediction and the solver's timestep.
-#[derive(DeviceSend)]
-pub struct Context<S: M, T> {
-    pub sample: Values<S>,
-    pub prediction: Values<S>,
-    pub timestep: T,
-}
-
 /// Deterministic DDIM updates from an epsilon prediction and explicit timestep indices.
 pub mod ddim {
-    use super::{Context, Values};
+    use super::Values;
     use crate::Module;
     use furiosa_opt_std::prelude::*;
     use std::{borrow::Borrow, marker::PhantomData};
@@ -189,23 +181,11 @@ pub mod ddim {
             todo!("NPU DDIM step")
         }
     }
-
-    /// The sample, the prediction and the timestep a launch's context holds.
-    impl<S: M, Training: AxisName> Module<&mut Context<S, Timestep>> for Update<S, Training> {
-        type Output = Values<S>;
-
-        fn forward(&self, device: &mut Device, context: &mut Context<S, Timestep>) -> Values<S> {
-            self.forward(
-                device,
-                (&context.sample, &context.prediction, &context.timestep),
-            )
-        }
-    }
 }
 
 /// Deterministic Euler integration of a velocity field along an explicit sigma schedule.
 pub mod flow_match {
-    use super::{Context, Values};
+    use super::Values;
     use crate::Module;
     use furiosa_opt_std::prelude::*;
     use std::{borrow::Borrow, marker::PhantomData};
@@ -226,18 +206,6 @@ pub mod flow_match {
 
         fn forward(&self, _: &mut Device, _: (X, Y, T)) -> Self::Output {
             todo!("NPU Euler sample + (next_sigma - current_sigma) * velocity")
-        }
-    }
-
-    /// The sample, the prediction and the timestep a launch's context holds.
-    impl<S: M> Module<&mut Context<S, Timestep>> for Update<S> {
-        type Output = Values<S>;
-
-        fn forward(&self, device: &mut Device, context: &mut Context<S, Timestep>) -> Values<S> {
-            self.forward(
-                device,
-                (&context.sample, &context.prediction, &context.timestep),
-            )
         }
     }
 }

@@ -77,104 +77,6 @@ where
     }
 }
 
-/// Denoises chunks in turn, each conditioned on the history the earlier chunks committed.
-#[derive(DeviceSend)]
-pub struct Chunked<Condition, Prepare, Denoise, Commit> {
-    pub condition: Condition,
-    pub prepare: Prepare,
-    pub denoise: Denoise,
-    pub commit: Commit,
-}
-
-impl<H, C, N, J, K, E, X, Y, Condition, Prepare, Denoise, Commit, const COUNT: usize>
-    Module<([(C, N, J, K); COUNT], &mut H)> for Chunked<Condition, Prepare, Denoise, Commit>
-where
-    Condition: for<'h> Module<(&'h H, C), Output = E>,
-    Prepare: for<'e> Module<(N, &'e E), Output = X>,
-    Denoise: for<'e> Module<(X, (&'e E, J)), Output = Y>,
-    Commit: for<'h, 'y> Module<(&'h mut H, &'y Y, K), Output = ()>,
-{
-    type Output = [Y; COUNT];
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (chunks, history): ([(C, N, J, K); COUNT], &mut H),
-    ) -> Self::Output {
-        chunks.map(|(context, noise, steps, commit)| {
-            let encoded = self.condition.forward(&mut *device, (&*history, context));
-            let latent = self.prepare.forward(&mut *device, (noise, &encoded));
-            let output = self
-                .denoise
-                .forward(&mut *device, (latent, (&encoded, steps)));
-            self.commit
-                .forward(&mut *device, (&mut *history, &output, commit));
-            output
-        })
-    }
-}
-
-/// The state holds the committed history, then the condition's, the preparation's and the
-/// trajectory's slots, which every chunk takes again; each chunk's operands are the input's.
-impl<
-    H,
-    C,
-    N,
-    J,
-    K,
-    E,
-    X,
-    Y,
-    ConditionState,
-    PrepareState,
-    DenoiseState,
-    Condition,
-    Prepare,
-    Denoise,
-    Commit,
-    const COUNT: usize,
-    Env: Copy,
->
-    Module<(
-        [(C, N, J, K); COUNT],
-        Env,
-        &mut (H, ConditionState, PrepareState, DenoiseState),
-    )> for Chunked<Condition, Prepare, Denoise, Commit>
-where
-    Condition: for<'h, 's> Module<((&'h H, C), Env, &'s mut ConditionState), Output = E>,
-    Prepare: for<'e, 's> Module<((N, &'e E), Env, &'s mut PrepareState), Output = X>,
-    Denoise: for<'e, 's> Module<((X, (&'e E, J)), Env, &'s mut DenoiseState), Output = Y>,
-    Commit: for<'h, 'y> Module<(&'h mut H, &'y Y, K), Output = ()>,
-{
-    type Output = [Y; COUNT];
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (chunks, env, (history, condition, prepare, denoise)): (
-            [(C, N, J, K); COUNT],
-            Env,
-            &mut (H, ConditionState, PrepareState, DenoiseState),
-        ),
-    ) -> Self::Output {
-        chunks.map(|(context, noise, steps, commit)| {
-            let encoded = self
-                .condition
-                .forward(&mut *device, ((&*history, context), env, &mut *condition));
-            let latent = self
-                .prepare
-                .forward(&mut *device, ((noise, &encoded), env, &mut *prepare));
-            let output = self.denoise.forward(
-                &mut *device,
-                ((latent, (&encoded, steps)), env, &mut *denoise),
-            );
-            self.commit
-                .forward(&mut *device, (&mut *history, &output, commit));
-            output
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,46 +224,6 @@ mod tests {
         }
     }
 
-    struct Condition;
-
-    impl Module<(&i32, ())> for Condition {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (prefix, ()): (&i32, ())) -> i32 {
-            *prefix
-        }
-    }
-
-    struct Predict;
-
-    impl Module<(&i32, (&i32, ()))> for Predict {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (latent, (prefix, ())): (&i32, (&i32, ()))) -> i32 {
-            latent + prefix
-        }
-    }
-
-    struct Advance;
-
-    impl Module<(i32, i32, ())> for Advance {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (_, prediction, _): (i32, i32, ())) -> i32 {
-            prediction
-        }
-    }
-
-    struct Append;
-
-    impl Module<(&mut i32, &i32, ())> for Append {
-        type Output = ();
-
-        fn forward(&self, _: &mut Device, (prefix, output, _): (&mut i32, &i32, ())) {
-            *prefix += output;
-        }
-    }
-
     /// Guidance reads independent prefixes while solver and decoder histories evolve separately.
     #[test]
     fn preserves_independent_histories() {
@@ -415,25 +277,5 @@ mod tests {
             assert!((history.unwrap() - 21.7_f64).abs() <= 1e-9);
             assert!((last - 5.595_f64).abs() <= 1e-9);
         }
-    }
-
-    /// Prefix history receives completed chunks, never intermediate numerical predictions.
-    #[test]
-    fn commits_completed_chunks() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let model = Chunked {
-            condition: Condition,
-            prepare: Prepare,
-            denoise: Sampler {
-                predict: Predict,
-                update: Advance,
-            },
-            commit: Append,
-        };
-        let chunks = [1, 1].map(|noise| ((), noise, [((), ()), ((), ())], ()));
-        let mut history = 2;
-        let outputs = model.forward(device, (chunks, &mut history));
-        assert_eq!((history, outputs), (22, [5, 15]));
     }
 }

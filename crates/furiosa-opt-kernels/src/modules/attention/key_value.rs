@@ -16,7 +16,8 @@ use std::marker::PhantomData;
 /// Logical history operands, a copy on each chip of `Chips`; extents name segments, stored blocks
 /// and selected rows, not live rows.
 #[derive(DeviceSend)]
-pub struct History<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M = Chip> {
+pub struct HistoryTables<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M = Chip>
+{
     pub segments: HbmTensor<i32, Chips, m![Segments, Fields]>,
     pub blocks: HbmTensor<i32, Chips, m![Blocks]>,
     pub selected: HbmTensor<i32, Chips, m![Selected]>,
@@ -24,10 +25,10 @@ pub struct History<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chi
 }
 
 impl<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M> fmt::Debug
-    for History<Segments, Blocks, Selected, Chips>
+    for HistoryTables<Segments, Blocks, Selected, Chips>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("History")
+        f.debug_struct("HistoryTables")
             .field("segments", &self.segments)
             .field("blocks", &self.blocks)
             .field("selected", &self.selected)

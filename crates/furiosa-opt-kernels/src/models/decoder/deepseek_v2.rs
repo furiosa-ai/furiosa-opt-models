@@ -337,7 +337,7 @@ pub type AXK1ForCausalLM<
     Head,
     const DENSE_LAYERS: usize,
     const ROUTED_LAYERS: usize,
-> = language::CausalLm<
+> = language::Decoder<
     Embedding,
     Layers<
         [LatentLayer<Projection, Write, Attend, Project, Mlp, Norm, Add>; DENSE_LAYERS],

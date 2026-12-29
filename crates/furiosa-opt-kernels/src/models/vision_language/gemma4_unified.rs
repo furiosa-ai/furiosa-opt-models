@@ -14,8 +14,8 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::media::{self, Coordinate};
 use crate::Module;
+use crate::modules::multimodal::{self, Coordinate};
 use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
@@ -44,7 +44,7 @@ pub type Frames<R> = HbmTensor<bf16, Chip, m![R, Samples]>;
 pub type Rows<R> = HbmTensor<bf16, Chip, m![R, Text]>;
 
 /// The byte offset of each patch's row in the factorized position table for one coordinate:
-/// [`offset`](media::Vision::offset) of its x, or of its y.
+/// [`offset`](multimodal::Vision::offset) of its x, or of its y.
 pub type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
 
 /// The factorized position table as stored, `[positions, coordinates, features]`: a table of rows
@@ -253,11 +253,11 @@ where
 
 /// Launches of 512 or 2304 rows; a patch's operand is the byte offset of the [`Table`] row its
 /// coordinate reads.
-impl media::Encoder for Encoder<Hbm> {
+impl multimodal::Encoder for Encoder<Hbm> {
     type Text = Text;
 }
 
-impl media::Vision for Encoder<Hbm> {
+impl multimodal::Vision for Encoder<Hbm> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Patch = Patch;
@@ -270,7 +270,7 @@ impl media::Vision for Encoder<Hbm> {
     }
 }
 
-impl media::Audio for Encoder<Hbm> {
+impl multimodal::Audio for Encoder<Hbm> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Samples = Samples;

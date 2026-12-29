@@ -346,35 +346,19 @@ impl<Width: AxisName, Count: AxisName> Module<(&Rows<Width, Count, f32>, &Rows<W
     }
 }
 
-/// Which of gating and normalization a gated RMS norm applies first; a trait, as the order is a
-/// type parameter of the norm whose constant its kernel reads at compile time.
-pub trait Order {
-    /// Whether normalization precedes gating, as a checkpoint's `norm_before_gate` declares.
-    const NORM_FIRST: bool;
-}
-
-/// SiLU gating, then normalization.
-pub struct GateFirst;
-
-impl Order for GateFirst {
-    const NORM_FIRST: bool = false;
-}
-
-/// SiLU gating and weighted RMS normalization in `O`'s order, rounded once to BF16: HF's
-/// `MambaRMSNormGated`.
+/// SiLU gating and weighted RMS normalization, rounded once to BF16: HF's `MambaRMSNormGated`.
+/// `NORM_FIRST` is a checkpoint's `norm_before_gate`.
 #[derive(DeviceSend)]
-pub struct RmsNormGated<Weight, Epsilon, O> {
+pub struct RmsNormGated<Weight, Epsilon, const NORM_FIRST: bool> {
     /// Per-feature normalization multiplier.
     pub weight: Weight,
     /// FP32 scalar added to the mean square before taking its square root.
     pub epsilon: Epsilon,
-    /// The order of gating and normalization.
-    pub order: PhantomData<O>,
 }
 
-impl<Width: AxisName, Count: AxisName, O: Order>
+impl<Width: AxisName, Count: AxisName, const NORM_FIRST: bool>
     Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>)>
-    for RmsNormGated<HbmTensor<bf16, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, O>
+    for RmsNormGated<HbmTensor<bf16, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, NORM_FIRST>
 {
     type Output = Rows<Width, Count>;
 

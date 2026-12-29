@@ -5,12 +5,10 @@
 //! - [`Model`] runs a call's attention and recurrent state as its input.
 
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::models::decoder::Geometry;
 use crate::models::decoder::mamba::{self, Ids, Rows};
 use crate::models::decoder::mamba2;
 use crate::modules::attention;
-use crate::modules::recurrent::GateFirst;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::{
     self,
@@ -29,6 +27,7 @@ use crate::ops::{
 };
 use crate::tensor::Weight;
 use crate::tensor::memory::Memory;
+use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::BorrowMut, marker::PhantomData};
 
@@ -124,7 +123,7 @@ pub type Mixer = mamba2::Mixer<
     Heads,
     0,
     1,
-    GateFirst,
+    false,
     { mamba2::TIME_STEP_LIMIT[0].to_bits() as usize },
     { mamba2::TIME_STEP_LIMIT[1].to_bits() as usize },
 >;

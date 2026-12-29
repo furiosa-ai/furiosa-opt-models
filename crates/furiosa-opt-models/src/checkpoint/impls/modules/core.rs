@@ -58,10 +58,6 @@ parameters! {
 }
 
 parameters! {
-    residual::Sum<Parts, Merge> { 0: Parts = "", 1: Merge = "" }
-}
-
-parameters! {
     residual::Shortcut<Project, Add> { 0: Project = "", 1: Add = "" }
 }
 

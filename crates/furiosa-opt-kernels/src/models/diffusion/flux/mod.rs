@@ -4,7 +4,6 @@
 //! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
 //!   `"dev"` embeds learned guidance, `"schnell"` does not.
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
@@ -20,6 +19,7 @@ use crate::ops::{
     },
     rotary,
 };
+use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
 use std::marker::PhantomData;

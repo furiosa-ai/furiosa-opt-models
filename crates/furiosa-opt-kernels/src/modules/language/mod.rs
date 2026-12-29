@@ -79,12 +79,9 @@ where
     }
 }
 
-/// Embedding and context-bearing body followed by final normalization and a language head.
-pub type CausalLm<Embedding, Body, Norm, Head> =
-    Readout<Normalized<Backbone<Embedding, Body>, Norm>, Head>;
-
-/// A causal language readout over a collection with one context per layer.
-pub type Decoder<Embedding, Layers, Norm, Head> = CausalLm<Embedding, Layers, Norm, Head>;
+/// Embedding and context-bearing layers followed by final normalization and a language head.
+pub type Decoder<Embedding, Layers, Norm, Head> =
+    Readout<Normalized<Backbone<Embedding, Layers>, Norm>, Head>;
 
 /// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
 /// model's `forward` runs them in the order its checkpoint interleaves them.
@@ -93,6 +90,3 @@ pub struct HybridLayers<Attention, Recurrent> {
     pub attention: Attention,
     pub recurrent: Recurrent,
 }
-
-/// Embeds and runs layers before applying a head to their final hidden output.
-pub type Encoder<Embedding, Layers, Head> = Readout<Backbone<Embedding, Layers>, Head>;

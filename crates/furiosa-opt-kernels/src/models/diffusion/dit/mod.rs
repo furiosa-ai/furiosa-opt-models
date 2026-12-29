@@ -3,7 +3,6 @@
 //!
 //! - The size fixes every value its compiled transformer holds.
 use crate::Module;
-use crate::models::ScalarTensor;
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
@@ -18,6 +17,7 @@ use crate::ops::{
         gated,
     },
 };
+use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;

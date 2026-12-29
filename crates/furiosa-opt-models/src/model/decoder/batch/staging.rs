@@ -4,7 +4,7 @@
 use super::Packed;
 use crate::Error;
 use crate::tensor::{Rows, alias, copy_buffers};
-use furiosa_opt_kernels::models::decoder::{FIELDS, History};
+use furiosa_opt_kernels::models::decoder::{FIELDS, HistoryTables};
 use furiosa_opt_kernels::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, ops::Range};
@@ -16,7 +16,7 @@ pub(crate) struct Staged<R: AxisName, B: AxisName, Chips: M> {
         dead_code,
         reason = "every launch reads its history from the call's read arrays"
     )]
-    pub(crate) history: History<R, B, R, Chips>,
+    pub(crate) history: HistoryTables<R, B, R, Chips>,
     pub(crate) count: Value<Chips>,
     /// One I32 token ID for each of the `R` rows, which the call's entry reads; rows past the
     /// live ones hold token 0.
@@ -73,7 +73,7 @@ impl<A> Packed<'_, A> {
         let [segments, blocks, selected, extents, count] =
             <[_; 5]>::try_from(ranges.by_ref().take(5).collect::<Vec<_>>())
                 .unwrap_or_else(|_| unreachable!("the history stages five arrays"));
-        let history = History {
+        let history = HistoryTables {
             segments: alias(&buffer, segments)?,
             blocks: alias(&buffer, blocks)?,
             selected: alias(&buffer, selected)?,

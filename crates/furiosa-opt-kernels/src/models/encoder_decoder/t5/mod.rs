@@ -11,7 +11,6 @@
 use crate::Module;
 use crate::models::encoder::NormalizedEncoder;
 use crate::models::encoder::Unpositioned;
-pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
@@ -26,6 +25,7 @@ use crate::ops::{
     normalization::Rms,
     pointwise::{add::Add, multiply::Multiply},
 };
+pub use crate::tensor::memory::{Ids, ScalarTensor};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

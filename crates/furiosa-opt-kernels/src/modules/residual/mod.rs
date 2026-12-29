@@ -1,4 +1,4 @@
-//! Residual connections distinguished by normalization placement and summed branches.
+//! Residual connections distinguished by normalization placement.
 
 use crate::Module;
 use furiosa_opt_std::prelude::*;
@@ -98,50 +98,6 @@ where
     }
 }
 
-/// Lends the merge the outputs of its parts, such as a pair of modules over a pair of inputs.
-#[derive(Clone, DeviceSend)]
-pub struct Sum<Parts, Merge>(pub Parts, pub Merge);
-
-impl<X, Y, U, V, O, First, Second, Merge> Module<(X, Y)> for Sum<(First, Second), Merge>
-where
-    First: Module<X, Output = U>,
-    Second: Module<Y, Output = V>,
-    Merge: for<'y> Module<(&'y U, &'y V), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (first, second): (X, Y)) -> O {
-        let first = self.0.0.forward(&mut *device, first);
-        let second = self.0.1.forward(&mut *device, second);
-        self.1.forward(device, (&first, &second))
-    }
-}
-
-/// The state holds the parts' slots.
-impl<'s, X, Y, U, V, O, FirstState, SecondState, First, Second, Merge, Env: Copy>
-    Module<((X, Y), Env, &'s mut (FirstState, SecondState))> for Sum<(First, Second), Merge>
-where
-    First: Module<(X, Env, &'s mut FirstState), Output = U>,
-    Second: Module<(Y, Env, &'s mut SecondState), Output = V>,
-    Merge: for<'y> Module<(&'y U, &'y V), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((first, second), env, (first_state, second_state)): (
-            (X, Y),
-            Env,
-            &'s mut (FirstState, SecondState),
-        ),
-    ) -> O {
-        let first = self.0.0.forward(&mut *device, (first, env, first_state));
-        let second = self.0.1.forward(&mut *device, (second, env, second_state));
-        self.1.forward(device, (&first, &second))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,17 +127,6 @@ mod tests {
         }
     }
 
-    struct Difference<'t>(&'t RefCell<Vec<i32>>);
-
-    impl Module<(&i32, &i32)> for Difference<'_> {
-        type Output = i32;
-
-        fn forward(&self, _: &mut Device, (first, second): (&i32, &i32)) -> i32 {
-            self.0.borrow_mut().push(0);
-            first - second
-        }
-    }
-
     /// A pre-norm residual retains the original input and evaluates norm, branch, then sum.
     #[test]
     fn preserves_pre_norm_order() {
@@ -204,17 +149,5 @@ mod tests {
         let output = Scale(2, trace).forward(device, &summed);
         assert_eq!(output, 56);
         assert_eq!(*trace.borrow(), [3, 0, 2]);
-    }
-
-    /// A sum runs its parts before the merge, which reads their outputs in part order.
-    #[test]
-    fn merges_parts_in_order() {
-        let _lease = DEVICE.blocking_lock();
-        let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let trace = &RefCell::new(Vec::new());
-        let graph = Sum((Scale(2, trace), Scale(3, trace)), Difference(trace));
-        let output = graph.forward(device, (&7, &7));
-        assert_eq!(output, -7);
-        assert_eq!(*trace.borrow(), [2, 3, 0]);
     }
 }

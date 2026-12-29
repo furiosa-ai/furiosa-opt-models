@@ -9,7 +9,7 @@
 
 use crate::Module;
 #[doc(inline)]
-pub use crate::modules::attention::key_value::History;
+pub use crate::modules::attention::key_value::HistoryTables;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::{self, Greedy};
 #[doc(inline)]

@@ -8,36 +8,12 @@ use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Window};
 use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
 use crate::ops::convolution::{Convolution, DownBand};
 use crate::tensor::parallel::Chip;
-pub use attention::Projection;
+pub use attention::Reshaped;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 mod attention;
-
-/// Normalizes and activates hidden features before a convolution.
-#[derive(Clone, DeviceSend)]
-pub struct Normalized<Norm, Activation, Convolution> {
-    pub norm: Norm,
-    pub activation: Activation,
-    pub convolution: Convolution,
-}
-
-impl<I, Y, Z, O, Norm, Activation, Convolution> Module<I>
-    for Normalized<Norm, Activation, Convolution>
-where
-    Norm: Module<I, Output = Y>,
-    Activation: for<'y> Module<&'y Y, Output = Z>,
-    Convolution: for<'z> Module<&'z Z, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let hidden = self.norm.forward(&mut *device, input);
-        let hidden = self.activation.forward(&mut *device, &hidden);
-        self.convolution.forward(device, &hidden)
-    }
-}
 
 /// A residual block's branch: first layer, norm, activation, then second layer.
 #[derive(Clone, DeviceSend)]
@@ -68,7 +44,7 @@ where
 
 /// Attends to projected spatial features, restores their original shape and adds a residual.
 pub type Attention<Norm, Project, Body, Restore, Add> =
-    Residual<Norm, Projection<Project, Body, Restore>, Add>;
+    Residual<Norm, Reshaped<Project, Body, Restore>, Add>;
 
 /// A resolution stage may change both the tensor type and its spatial or temporal extent.
 #[derive(Clone, DeviceSend)]

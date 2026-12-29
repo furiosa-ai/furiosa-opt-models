@@ -2,7 +2,6 @@
 use super::encoder;
 use super::*;
 use crate::Module;
-pub use crate::models::{Ids, ScalarTensor};
 use crate::modules::attention;
 use crate::modules::{feedforward::glu::Glu, language, multimodal, residual, transformer};
 use crate::ops::attention::Attention;
@@ -25,6 +24,7 @@ use crate::ops::{
     },
     rotary,
 };
+pub use crate::tensor::memory::{Ids, ScalarTensor};
 use std::marker::PhantomData;
 
 /// The image encoder and the decoder whose cross-attention layers read its features.
