@@ -557,7 +557,7 @@ fn output_tensors<Text: M>(slots: Vec<OutputSlot>, counts: &[usize]) -> Result<V
 mod tests {
     use super::super::pack::launches;
     use super::{
-        EncoderState, Image, TypedEncoder, keep_rows, multimodal, output_buffers, output_tensors,
+        Image, State, TypedEncoder, keep_rows, multimodal, output_buffers, output_tensors,
     };
     use crate::Error;
     use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
@@ -588,20 +588,20 @@ mod tests {
         type In<X: Memory> = Single<<Weight as Transfer>::In<X>>;
 
         fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-            from: &'a Self::In<From>,
+            from: &'a Self::In<Old>,
             visitor: &mut V,
             path: &mut Path,
-        ) -> Result<Self::In<To>, Error> {
-            <Weight as Transfer>::map::<From, To, O>(&from.0, op, path).map(Single)
+        ) -> Result<Self::In<New>, Error> {
+            <Weight as Transfer>::map::<Old, New, V>(&from.0, visitor, path).map(Single)
         }
 
         fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-            target: &mut Self::In<Target>,
-            patch: &'a Self::In<Patch>,
+            target: &mut Self::In<Old>,
+            update: &'a Self::In<New>,
             visitor: &mut V,
             path: &mut Path,
         ) -> Result<(), Error> {
-            <Weight as Transfer>::patch::<Target, Patch, O>(&mut target.0, &patch.0, op, path)
+            <Weight as Transfer>::patch::<Old, New, V>(&mut target.0, &update.0, visitor, path)
         }
     }
 
@@ -620,7 +620,7 @@ mod tests {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let valid = checkpoint(Width::SIZE)?;
         let mut encoder = TypedEncoder::<Single, Image> {
-            state: State::Storage(valid.clone()),
+            state: State::Storage(valid.clone().into()),
             scope: "weight",
             input_width: Width::SIZE,
             embed: |_, _, _| unreachable!("no input is embedded"),

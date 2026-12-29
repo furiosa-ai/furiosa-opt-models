@@ -15,7 +15,6 @@ use std::sync::Arc;
 use furiosa_opt_kernels::tensor::memory::{self, Depth};
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, M, Mapping, MaterializableScalar};
 
-use crate::Error;
 use crate::checkpoint::Reader;
 
 /// The layers `element` stacks along [`Depth`] and the mapping of one, if it is a stack's.

@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_std::prelude::{
-    Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, m,
+    Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
 };
 use tokio::task;
 
