@@ -37,7 +37,7 @@ impl<const ROWS: usize, const BLOCK: usize, const LIVE: usize> AxisName
 }
 
 /// A span the device programs window.
-pub trait Window: AxisName {
+pub trait Window: AxisName + Sized {
     /// Rows a slice holds.
     const BLOCK: usize;
     /// Live samples of the span; the rows after them are padding.

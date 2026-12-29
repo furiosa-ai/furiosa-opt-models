@@ -116,8 +116,6 @@ impl<X: fmt::Debug, R, B> fmt::Debug for BlockPrefix<X, R, B> {
 /// included, in increments of `Step`. A caller supplies this type once for its envelope.
 pub struct ExtentRange<First, Last, Step>(PhantomData<(First, Last, Step)>);
 
-marker!([First, Last, Step] ExtentRange<First, Last, Step>);
-
 impl<First: AxisName, Last: AxisName, Step: AxisName> ExtentRange<First, Last, Step> {
     /// Whether every extent is a whole number of `B`-row blocks within capacity `R`.
     const fn fits<R: AxisName, B: AxisName>() -> bool {

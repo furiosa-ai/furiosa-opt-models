@@ -32,8 +32,6 @@ impl<const MAX: usize, const CAP: usize> AxisName for Limit<MAX, CAP> {
 /// Row tile bounded by N; a non-divisible capacity falls back to one lane group.
 pub struct Tile<R, const N: usize>(PhantomData<R>);
 
-marker!([R, const N: usize] Tile<R, N>);
-
 impl<R: AxisName, const N: usize> AxisName for Tile<R, N> {
     const NAME: Ident = Ident::new("Tile");
 
@@ -52,8 +50,6 @@ impl<R: AxisName, const N: usize> AxisName for Tile<R, N> {
 /// Row lanes in a vector packet: the greatest divisor of the row count within the hardware's
 /// eight lanes, so every group of rows fills the same lanes.
 pub struct Lanes<R>(PhantomData<R>);
-
-marker!([R] Lanes<R>);
 
 impl<R: AxisName> AxisName for Lanes<R> {
     const NAME: Ident = Ident::new("Lanes");

@@ -118,7 +118,6 @@ impl<Projection: fmt::Debug, View> fmt::Debug for BlockedHeadProjection<Projecti
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockedHeadProjection")
             .field("projection", &self.projection)
-            .field("reshape", &self.reshape)
             .finish()
     }
 }

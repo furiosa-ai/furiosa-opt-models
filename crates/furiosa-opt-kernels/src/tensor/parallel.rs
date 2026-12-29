@@ -47,8 +47,6 @@ impl Parallelism for Parallel<4> {
 /// One shard's equal share of a feature axis, retaining its axis name.
 pub struct Part<W, const N: usize>(PhantomData<W>);
 
-marker!([W, const N: usize] Part<W, N>);
-
 impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
     const NAME: Ident = W::NAME;
 

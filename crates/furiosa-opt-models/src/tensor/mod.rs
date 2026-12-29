@@ -11,7 +11,7 @@
 //! - [`Rows`] types the rows a device tensor stores.
 //! - A read of a stored tensor goes through a [`TensorView`] of its dtype, shape and bytes.
 //! - A copy between a host and a device is [`Prepared`] work: `.await` runs it, `.submit()` only
-//!   starts it, and [`PreparedExt::output`] writes it into an existing tensor.
+//!   starts it, and [`Prepared::output`] writes it into an existing tensor.
 //! - Every such copy moves the values of a [`Replicated`] tensor, which each chip holds.
 
 mod rows;
@@ -33,7 +33,7 @@ use furiosa_opt_std::prelude::{
     self, Chips, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut,
     HostTensor, Ident, M, Mapping, MaterializableScalar, Pair, Scalar, bf16, f8e4m3, m,
 };
-use furiosa_opt_std::runtime::{Prepared, Returned, Submitted, Work};
+use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
 use crate::Error;
 
@@ -744,7 +744,7 @@ impl Tensor<device::Dram> {
 }
 
 /// A copy of a host tensor to every chip of a device, as a [`Prepared`] holds it: into a new
-/// tensor, or into `output` once [`PreparedExt::output`] names it.
+/// tensor, or into `output` once [`Prepared::output`] names it.
 #[doc(hidden)]
 pub struct ToDevice<'a, Output = Returned> {
     source: Cow<'a, HostBuffer>,
@@ -805,7 +805,7 @@ impl Work for ToDevice<'_, &mut Tensor<device::Dram>> {
 }
 
 /// A copy of a device tensor's first chip to host memory, as a [`Prepared`] holds it: into a new
-/// tensor, or into `output` once [`PreparedExt::output`] names it.
+/// tensor, or into `output` once [`Prepared::output`] names it.
 #[doc(hidden)]
 pub struct ToHost<'a, Output = Returned> {
     source: &'a Tensor<device::Dram>,
@@ -863,55 +863,43 @@ impl Work for ToHost<'_, &mut Tensor<host::Dram>> {
     }
 }
 
-/// `output` of a [`Prepared`] tensor copy, beside the ones the runtime gives its own work.
-pub trait PreparedExt<'a> {
-    /// The memory the copy writes.
-    type Memory: Memory;
-    /// The copy into an existing tensor.
-    type Work: Work<Output = ()>;
+/// Fails if the target has another shape or dtype.
+impl<'a, 'h> IntoOutput<&'h mut Tensor<device::Dram>> for ToDevice<'a> {
+    type Write = ToDevice<'a, &'h mut Tensor<device::Dram>>;
 
-    /// Copies into `output` instead of a new tensor; the copy fails if `output` has another shape
-    /// or dtype, or shares its host memory with another owner.
-    fn output(self, output: &'a mut Tensor<Self::Memory>) -> Prepared<Self::Work>;
-}
-
-impl<'a> PreparedExt<'a> for Prepared<ToDevice<'a>> {
-    type Memory = device::Dram;
-    type Work = ToDevice<'a, &'a mut Tensor<device::Dram>>;
-
-    fn output(self, output: &'a mut Tensor<device::Dram>) -> Prepared<Self::Work> {
-        let ToDevice {
+    fn output(self, output: &'h mut Tensor<device::Dram>) -> Self::Write {
+        let Self {
             source,
             shape,
             dtype,
             device,
             output: Returned,
-        } = self.into_work();
-        Prepared::new(ToDevice {
+        } = self;
+        ToDevice {
             source,
             shape,
             dtype,
             device,
             output,
-        })
+        }
     }
 }
 
-impl<'a> PreparedExt<'a> for Prepared<ToHost<'a>> {
-    type Memory = host::Dram;
-    type Work = ToHost<'a, &'a mut Tensor<host::Dram>>;
+/// Fails if the target has another shape or dtype, or shares its host memory with another owner.
+impl<'a, 'h> IntoOutput<&'h mut Tensor<host::Dram>> for ToHost<'a> {
+    type Write = ToHost<'a, &'h mut Tensor<host::Dram>>;
 
-    fn output(self, output: &'a mut Tensor<host::Dram>) -> Prepared<Self::Work> {
-        let ToHost {
+    fn output(self, output: &'h mut Tensor<host::Dram>) -> Self::Write {
+        let Self {
             source,
             device,
             output: Returned,
-        } = self.into_work();
-        Prepared::new(ToHost {
+        } = self;
+        ToHost {
             source,
             device,
             output,
-        })
+        }
     }
 }
 
@@ -1151,7 +1139,7 @@ pub(crate) fn alias<D: Scalar, Chips: M, E: M>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dtype, PreparedExt, Tensor, copy, device, download, host};
+    use super::{Dtype, Tensor, copy, device, download, host};
     use crate::Error;
     use furiosa_opt_std::prelude::{self, Device, HbmBuffer, Ident, Mapping, Topology};
     use std::io;
