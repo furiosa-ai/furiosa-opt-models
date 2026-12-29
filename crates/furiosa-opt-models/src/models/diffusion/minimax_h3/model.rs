@@ -1,18 +1,13 @@
-//! Framework component calls sharing one H3 pipeline and pinned media staging.
-//!
-//! Tokenization, schedules, solver steps, TeaCache, and media packaging belong to the framework.
-//! What a request's denoising steps share is a [`Prompt`] on the host and a [`Request`] on the
-//! chips, whose prompt the first step refines. Component views retain an `Arc<Model>` and execute strictly
-//! `Tensor<device::Dram>` inputs and outputs.
+//! The text encoder streams some layers, so placement needs the whole pipeline's memory budget.
 
 use super::components::Components;
 use super::request::{Prompt, Request};
 use super::{
-    AudioRows, HostParameters, JointRows, VideoRows, audio, denoiser, layout, parameters, video,
+    AudioRows, HostParameters, Inputs, JointRows, VideoRows, audio, denoiser, layout, video,
 };
-use crate::checkpoint::Quantization;
+use crate::checkpoint::Checkpoint;
+use crate::models::SHARED;
 use crate::models::diffusion::{Input, Latent, Output, Step};
-use crate::models::{Tree, Update};
 use crate::registry::erased::HostTensors;
 use crate::tensor::{alias, dtype};
 use crate::{Dtype, Error, Memory, Tensor, device, host};
@@ -23,12 +18,20 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Framework component facade retaining the complete four-chip core.
-pub(crate) struct Model {
+pub(crate) enum Model {
+    Storage(Checkpoint),
+    Host(HostParameters),
+    Dram(Placed),
+}
+
+pub(crate) struct Placed {
     components: Components,
     state: Mutex<State>,
+    ownership: Arc<()>,
+    poisoned: bool,
 }
 
 impl Model {
@@ -39,17 +42,94 @@ impl Model {
 
     pub(crate) const DEPTH: usize = DEPTH;
 
-    /// Refuses a device placement before any host weight or device allocation is prepared.
-    pub(crate) fn check_placement(placement: &Placement) -> Result<(), Error> {
+    pub(crate) fn loaded(&self) -> Result<&Placed, Error> {
+        match self {
+            Self::Dram(placed) if placed.poisoned => {
+                Err(Error::Device(furiosa_opt_std::Error::Poisoned))
+            }
+            Self::Dram(placed) => Ok(placed),
+            Self::Storage(_) | Self::Host(_) => unreachable!("the pipeline is on a device"),
+        }
+    }
+
+    fn read(checkpoint: &Checkpoint) -> Result<HostParameters, Error> {
+        let source = checkpoint.view();
+        HostParameters::from_inputs(source, Inputs::read(source)?)
+    }
+
+    pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        let host = match (self, device) {
+            (Self::Storage(checkpoint), None) => Self::read(checkpoint)?,
+            (Self::Dram(_), Some(device)) => self.loaded()?.components.to_host(device)?,
+            _ => unreachable!("only a download needs a device"),
+        };
+        Ok(Self::Host(host))
+    }
+
+    pub(crate) fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        let placement = device.placement();
         if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
             return Err(Error::Unsupported {
                 name: "placement".into(),
                 reason: "H3 requires four chips with all eight PEs per chip".into(),
             });
         }
-        Ok(())
+        let host = match self {
+            Self::Storage(checkpoint) => Self::read(checkpoint)?,
+            Self::Host(host) => host.clone(),
+            Self::Dram(_) => unreachable!("the pipeline is already on a device"),
+        };
+        Ok(Self::Dram(Placed {
+            components: Components::place(host, device)?,
+            state: Mutex::new(State::new()),
+            ownership: Arc::default(),
+            poisoned: false,
+        }))
     }
 
+    pub(crate) fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        match (self, device) {
+            (Self::Host(host), None) => updates.read(|source| host.replace(source)).map(Self::Host),
+            (Self::Dram(_), Some(device)) => {
+                let placed = self.loaded()?;
+                let delta = updates.read(|source| placed.components.parse_delta(source))?;
+                Ok(Self::Dram(Placed {
+                    components: placed.components.replace(device, &delta)?,
+                    state: Mutex::new(State::new()),
+                    ownership: Arc::clone(&placed.ownership),
+                    poisoned: false,
+                }))
+            }
+            _ => unreachable!("only a device update needs a device"),
+        }
+    }
+
+    pub(crate) fn overwrite(
+        &mut self,
+        device: &mut Device,
+        updates: HostTensors<'_>,
+    ) -> Result<(), Error> {
+        let placed = self.loaded()?;
+        if Arc::strong_count(&placed.ownership) > 1 {
+            return Err(Error::InvalidInput(SHARED.into()));
+        }
+        let delta = updates.read(|source| placed.components.parse_delta(source))?;
+        let Self::Dram(placed) = self else {
+            unreachable!("the pipeline is on a device")
+        };
+        // A failed write or unwind can leave only some components updated.
+        placed.poisoned = true;
+        placed.components.overwrite(device, &delta)?;
+        placed.poisoned = false;
+        Ok(())
+    }
+}
+
+impl Placed {
     /// Checks `input` and packs its rows over the chips, on the host alone.
     pub(crate) fn pack(&self, input: &Input) -> Result<Prompt, Error> {
         let Input {
@@ -200,69 +280,6 @@ impl Model {
         let samples = components.audio.decode(device, latents).await?;
         let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE)?;
         Ok(host.to_device(device).await?)
-    }
-}
-
-impl From<Components> for Model {
-    fn from(components: Components) -> Self {
-        Self {
-            components,
-            state: Mutex::new(State::new()),
-        }
-    }
-}
-
-/// The caller has checked the device with [`Model::check_placement`].
-impl Tree for Model {
-    type Stored = HostParameters;
-    type Staged = HostParameters;
-
-    fn stage(stored: HostParameters) -> Result<HostParameters, Error> {
-        Ok(stored)
-    }
-
-    /// Uploads every component, releasing its host memory once uploaded, and primes its entries.
-    fn load(stored: HostParameters, device: &mut Device) -> Result<Self, Error> {
-        Components::place(stored, device).map(Self::from)
-    }
-
-    fn upload(staged: &HostParameters, device: &mut Device) -> Result<Self, Error> {
-        Self::load(staged.clone(), device)
-    }
-
-    fn download(&self, device: &mut Device) -> Result<HostParameters, Error> {
-        self.components.to_host(device)
-    }
-}
-
-/// A pipeline's documents name the prefix of each component, so an update has none of its own.
-impl Update for Model {
-    type Delta = parameters::Delta;
-
-    fn restage(
-        staged: &HostParameters,
-        updates: HostTensors<'_>,
-        _: &str,
-        _: Option<Quantization>,
-    ) -> Result<HostParameters, Error> {
-        updates.read(|source| staged.replace(source))
-    }
-
-    fn delta(
-        &self,
-        updates: HostTensors<'_>,
-        _: &str,
-        _: Option<Quantization>,
-    ) -> Result<parameters::Delta, Error> {
-        updates.read(|source| self.components.parse_delta(source))
-    }
-
-    fn replace(&self, delta: &parameters::Delta, device: &mut Device) -> Result<Self, Error> {
-        self.components.replace(device, delta).map(Self::from)
-    }
-
-    fn overwrite(&mut self, delta: &parameters::Delta, device: &mut Device) -> Result<(), Error> {
-        self.components.overwrite(device, delta)
     }
 }
 

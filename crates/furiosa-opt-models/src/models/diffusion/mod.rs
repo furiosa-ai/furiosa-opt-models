@@ -11,7 +11,7 @@
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Lifecycle, Model, Parameters};
+use crate::models::{Lifecycle, Model};
 use crate::registry::{self, erased::HostTensors};
 use crate::{Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
@@ -42,17 +42,7 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            parameters: Arc::new(Parameters::read_by(
-                checkpoint.clone(),
-                listed.scope,
-                |checkpoint, _, _| {
-                    let source = checkpoint.view();
-                    minimax_h3::HostParameters::from_inputs(
-                        source,
-                        minimax_h3::Inputs::read(source)?,
-                    )
-                },
-            )),
+            parameters: Arc::new(minimax_h3::Model::Storage(checkpoint.clone())),
         }))
     }
 }
@@ -363,11 +353,11 @@ enum Media {
 /// What a diffusion pipeline root holds, whose component views share its parameters.
 pub struct Pipeline {
     spec: Spec,
-    parameters: Arc<Parameters<minimax_h3::Model>>,
+    parameters: Arc<minimax_h3::Model>,
 }
 
 impl Pipeline {
-    fn with(&self, parameters: Parameters<minimax_h3::Model>) -> Self {
+    fn with(&self, parameters: minimax_h3::Model) -> Self {
         Self {
             spec: self.spec,
             parameters: Arc::new(parameters),
@@ -387,7 +377,6 @@ impl Lifecycle for Pipeline {
     }
 
     fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
-        minimax_h3::Model::check_placement(device.placement())?;
         Ok(self.with(self.parameters.to_device(device)?))
     }
 
@@ -409,13 +398,13 @@ impl Lifecycle for Pipeline {
 
 /// The pipeline's parameters in memory `X`, which a root and its component views share.
 struct Shared<X> {
-    parameters: Arc<Parameters<minimax_h3::Model>>,
+    parameters: Arc<minimax_h3::Model>,
     _memory: PhantomData<X>,
 }
 
 impl Shared<device::Dram> {
     /// The placed pipeline, refused once a failed overwrite may have torn it.
-    fn model(&self) -> Result<&minimax_h3::Model, Error> {
+    fn model(&self) -> Result<&minimax_h3::model::Placed, Error> {
         self.parameters.loaded()
     }
 }
