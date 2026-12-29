@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::linear::Groups;
 use crate::ops::linear::{Affine, Linear, Matrix};
-use crate::tensor::live::Live;
+use crate::tensor::live::{self, Live};
 use crate::tensor::mapping::RowGroups as Layout;
 
 /// A projection's tiling: the measured choices and the geometry they fix.

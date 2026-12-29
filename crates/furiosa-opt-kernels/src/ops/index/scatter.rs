@@ -9,7 +9,7 @@ use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::live::{BlockPrefix, Lanes, Live, Single, Tile};
+use crate::tensor::live::{self, BlockPrefix, Lanes, Live, Single, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -973,7 +973,7 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{Eight, Single, Sixteen, SixtyFour};
+    use crate::tensor::live::{self, Eight, Single, Sixteen, SixtyFour};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tensor::live::Live;
+use crate::tensor::live::{self, Live};
 use core::marker::PhantomData;
 
 /// A panel's contraction over the live waves, each wave's TRF fill one wave ahead.

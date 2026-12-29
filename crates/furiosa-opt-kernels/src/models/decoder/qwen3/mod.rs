@@ -34,7 +34,7 @@ use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
-use crate::tensor::live::Limit;
+use crate::tensor::live::{self, Limit};
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;

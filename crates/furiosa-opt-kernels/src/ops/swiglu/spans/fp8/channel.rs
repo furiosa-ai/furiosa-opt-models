@@ -622,7 +622,7 @@ fn project_panel<H: AxisName, I: AxisName, R: AxisName, const B: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::live::Live;
+    use crate::tensor::live::{self, Live};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

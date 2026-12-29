@@ -16,7 +16,7 @@ use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector;
-use crate::tensor::live::Lanes;
+use crate::tensor::live::{self, Lanes};
 use crate::tensor::parallel::Chip;
 use crate::tensor::{live::Live, mapping::RowGroups as Layout};
 

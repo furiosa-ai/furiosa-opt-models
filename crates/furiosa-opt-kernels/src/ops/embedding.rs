@@ -8,7 +8,7 @@ use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
 use crate::tensor::Weight;
-use crate::tensor::live::{Lanes, Live};
+use crate::tensor::live::{self, Lanes, Live};
 use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;

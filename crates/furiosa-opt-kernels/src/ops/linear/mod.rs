@@ -394,7 +394,7 @@ pub(crate) mod tests {
     use crate::ops::linear::{self};
     use crate::ops::normalization::RowMajor;
     use crate::ops::normalization::tests::{blocked, random as values};
-    use crate::tensor::live::{Eight, Live, Single, Sixteen};
+    use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{Module, ops::linear::Linear, tensor::Weight};

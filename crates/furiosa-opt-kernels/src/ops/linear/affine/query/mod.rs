@@ -69,7 +69,7 @@ mod tests {
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
     use crate::tensor::Weight;
-    use crate::tensor::live::{Fill, Live, Spill};
+    use crate::tensor::live::{self, Fill, Live, Spill};
     use crate::tensor::quantization::fp8::Cancelled;
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;

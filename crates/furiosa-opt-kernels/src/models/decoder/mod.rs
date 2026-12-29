@@ -32,7 +32,7 @@ use crate::ops::linear::{self, fp8};
 pub use crate::ops::pointwise::multiply::Temperature;
 use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
-use crate::tensor::live::Single;
+use crate::tensor::live::{self, Single};
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::parallel::Chip;

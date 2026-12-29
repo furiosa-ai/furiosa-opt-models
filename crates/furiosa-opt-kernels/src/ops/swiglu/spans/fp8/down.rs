@@ -1,7 +1,7 @@
 use super::*;
 use crate::ops::Begin;
 use crate::ops::normalization::span;
-use crate::tensor::live::Live;
+use crate::tensor::live::{self, Live};
 use core::marker::PhantomData;
 
 /// A down panel's row scales, fetched into the VRF of every feature block.

@@ -3,7 +3,7 @@ use crate::Module;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
 use crate::ops::vector;
-use crate::tensor::live::{Lanes, Live};
+use crate::tensor::live::{self, Lanes, Live};
 use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;

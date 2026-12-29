@@ -13,7 +13,7 @@ use crate::ops::linear;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::Spread;
 use crate::ops::rotary::{Rotary, Rotation};
-use crate::tensor::live::{Lanes, Live, Single};
+use crate::tensor::live::{self, Lanes, Live, Single};
 use crate::tensor::memory::Dram;
 use crate::tensor::parameter;
 use std::borrow::Borrow;

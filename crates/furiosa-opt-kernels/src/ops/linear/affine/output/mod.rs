@@ -33,7 +33,7 @@ mod tests {
     use crate::ops::attention::geometry::{Hidden, QueryGroups, QueryWidth};
     use crate::ops::normalization::Blocked as Rows;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{Spill, tests::count};
+    use crate::tensor::live::{self, Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

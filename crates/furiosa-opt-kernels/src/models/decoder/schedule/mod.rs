@@ -52,7 +52,7 @@ use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
 use crate::tensor::Weight;
 use crate::tensor::cache::{self, Blocks};
-use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::live::{self, Fill, Live, Spill};
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
