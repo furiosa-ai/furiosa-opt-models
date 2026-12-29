@@ -12,10 +12,10 @@ from typing_extensions import override
 from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder import contracts, options
+from furiosa_opt_vllm.decoder import config
 
 if TYPE_CHECKING:
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import VllmConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
@@ -85,12 +85,12 @@ class FuriosaPlatform(Platform):
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
-        _ = contracts.Section.parse(vllm_config)
-        if (offloading := contracts.offloading_transfer(vllm_config)) is not None:
+        _ = config.Section.parse(vllm_config)
+        if (offloading := config.offloading_transfer(vllm_config)) is not None:
             vllm_config.kv_transfer_config = offloading
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
-        contracts.refuse_unserved(vllm_config)
+        config.refuse_unserved(vllm_config)
         if vllm_config.speculative_config is not None:
             # Its proposers need the platform that vLLM is resolving as this module loads.
             from furiosa_opt_vllm.decoder.speculative import speculative
@@ -99,13 +99,15 @@ class FuriosaPlatform(Platform):
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
         if model_config:
-            recurrent_state(model_config, vllm_config.cache_config)
+            if model_config.hf_text_config.model_type in config.RECURRENT:
+                vllm_config.cache_config.mamba_cache_dtype = "float32"
+                vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
             if vllm_config.is_mm_encoder_only:
                 from furiosa_opt_vllm.encoder.admit import verify
 
                 verify(vllm_config)
             else:
-                options.verify(vllm_config)
+                config.verify(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 
@@ -178,22 +180,4 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        contracts.validate_request(processed_inputs, params)
-
-
-def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
-    """Refuse recurrent layouts the engine cannot read and pin its float32 state dtypes."""
-    if model.hf_text_config.model_type not in ("mamba", "mamba2", "bamba"):
-        return
-    if model.hf_text_config.model_type in ("mamba2", "bamba"):
-        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-
-        if is_conv_state_dim_first():
-            raise ValueError("recurrent models require the SD SSM conv state layout")
-    if any(
-        dtype not in ("auto", "float32")
-        for dtype in (cache.mamba_cache_dtype, cache.mamba_ssm_cache_dtype)
-    ):
-        raise ValueError("furiosa-opt-vllm requires float32 recurrent state")
-    cache.mamba_cache_dtype = "float32"
-    cache.mamba_ssm_cache_dtype = "float32"
+        config.validate_request(processed_inputs, params)

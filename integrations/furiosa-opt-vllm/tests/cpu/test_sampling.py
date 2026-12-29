@@ -21,7 +21,7 @@ from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from furiosa_opt_vllm.decoder.causal import Causal
-from furiosa_opt_vllm.decoder.contracts import greedy
+from furiosa_opt_vllm.decoder.config import greedy
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
 from furiosa_opt_vllm.decoder.state import State

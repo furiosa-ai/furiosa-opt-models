@@ -19,7 +19,7 @@ from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.contracts import greedy
+from furiosa_opt_vllm.decoder.config import greedy
 from furiosa_opt_vllm.decoder.runner import Runner
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Speculation

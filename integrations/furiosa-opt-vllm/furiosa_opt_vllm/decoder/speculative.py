@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import accumulate
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never
+from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
 
 import torch
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -22,9 +22,8 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder.contracts import CACHE_DTYPES, Section
+from furiosa_opt_vllm.decoder.config import CACHE_DTYPES, Section, shared
 from furiosa_opt_vllm.decoder.drafter import Drafter
-from furiosa_opt_vllm.decoder.options import shared
 from furiosa_opt_vllm.decoder.step import read
 
 if TYPE_CHECKING:
@@ -34,19 +33,8 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import LogprobsLists
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
-    from furiosa_opt_vllm.decoder.contracts import Placement
-    from furiosa_opt_vllm.decoder.options import Options
+    from furiosa_opt_vllm.decoder.config import Options, Placement
     from furiosa_opt_vllm.decoder.step import Token
-
-ROLLBACK: Final = (
-    "speculative decoding requires an attention-cache rollback path; recurrent-state rollback "
-    "is unsupported"
-)
-
-
-def recurrent(model: ModelConfig) -> bool:
-    """Whether `model` keeps recurrent state the speculative path cannot restore."""
-    return model.is_hybrid or model.hf_text_config.model_type in ("mamba", "mamba2", "bamba")
 
 
 class Method(StrEnum):
@@ -130,44 +118,16 @@ class Draft:
 
     @classmethod
     def parse(cls, config: VllmConfig, settings: SpeculativeConfig) -> Draft:
-        """The draft model of `config`'s speculative `settings`, whose load config and cache dtype
-        default to the target's; refuses a setting the drafter would not honor, naming its
-        option."""
-        # This proposer rewrites attention blocks after rejection; it does not manage recurrent
-        # state snapshots. Refuse before the engine reads the draft checkpoint.
-        drafter = settings.draft_model_config
-        if recurrent(drafter):
-            raise Refused("speculative_config.model", ROLLBACK)
-        if settings.draft_sample_method != "greedy":
-            raise Refused(
-                "speculative_config.draft_sample_method",
-                "speculative_config.draft_sample_method requires greedy drafting",
-            )
-        if settings.use_heterogeneous_vocab:
-            raise Refused(
-                "speculative_config.use_heterogeneous_vocab",
-                "takes no use_heterogeneous_vocab; a draft model needs the target vocabulary",
-            )
-        load = get_draft_load_config(config)
-        if load.load_format != "auto":
-            raise Refused(
-                "speculative_config.draft_load_config",
-                "speculative_config.draft_load_config requires load_format auto",
-            )
-        dtype = settings.kv_cache_dtype or config.cache_config.cache_dtype
-        if dtype not in CACHE_DTYPES:
-            raise Refused(
-                "speculative_config.kv_cache_dtype",
-                "names the engine a draft cache dtype only for auto, bfloat16, fp8 or fp8_e4m3",
-            )
-        if checkpoint.online_quantization(drafter, "speculative_config.") is not None:
-            raise Refused("speculative_config.quantization", "quantizes no draft model at load")
+        """The draft model of the admitted `config`'s speculative `settings`, whose load config and
+        cache dtype default to the target's; refuses parallel drafting without a mask token, and a
+        checkpoint the engine cannot load."""
+        drafter, load = settings.draft_model_config, get_draft_load_config(config)
         draft = cls(
             model=drafter,
             parallel=settings.draft_parallel_config,
             placement=Section.parse(config).draft_placement,
             download_dir=load.download_dir,
-            cache_dtype=CACHE_DTYPES[dtype],
+            cache_dtype=CACHE_DTYPES[settings.kv_cache_dtype or config.cache_config.cache_dtype],
             max_model_len=config.model_config.max_model_len,
             memory_utilization=config.cache_config.gpu_memory_utilization,
             mask=parallel_mask(drafter) if settings.parallel_drafting else None,
@@ -191,29 +151,13 @@ Speculative: TypeAlias = Literal[Method.NGRAM, Method.SUFFIX] | Draft
 
 
 def speculative(config: VllmConfig) -> Speculative | None:
-    """The speculative method `config` asks for, with the settings it drafts with, or `None`
-    without speculation; refuses a setting the plugin would not honor, naming its option."""
+    """The speculative method the admitted `config` asks for, with the settings it drafts with, or
+    `None` without speculation; refuses a method the plugin does not serve."""
     settings = config.speculative_config
     if settings is None:
         return None
-    method = Method.parse(settings.method)
-    if settings.rejection_sample_method != "standard":
-        raise Refused(
-            "speculative_config.rejection_sample_method",
-            "requires speculative_config.rejection_sample_method=standard",
-        )
-    if config.model_config and recurrent(config.model_config):
-        raise Refused("speculative_config", ROLLBACK)
-    match method:
-        case Method.NGRAM:
-            return method
-        case Method.SUFFIX:
-            # vLLM's suffix proposer drafts its configured count, which the schedule would shrink.
-            if settings.uses_dynamic_speculative_decoding():
-                raise Refused(
-                    "speculative_config.num_speculative_tokens_per_batch_size",
-                    "takes no num_speculative_tokens_per_batch_size for suffix decoding",
-                )
+    match method := Method.parse(settings.method):
+        case Method.NGRAM | Method.SUFFIX:
             return method
         case Method.MODEL:
             return Draft.parse(config, settings)

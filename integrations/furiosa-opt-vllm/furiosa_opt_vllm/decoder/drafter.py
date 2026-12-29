@@ -17,8 +17,8 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+    from furiosa_opt_vllm.decoder.config import Root
     from furiosa_opt_vllm.decoder.model import Tag
-    from furiosa_opt_vllm.decoder.options import Root
     from furiosa_opt_vllm.decoder.speculative import Draft
 
 

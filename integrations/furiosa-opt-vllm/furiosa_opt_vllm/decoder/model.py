@@ -14,13 +14,13 @@ from vllm.platforms import current_platform
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder import options
+from furiosa_opt_vllm.decoder.config import options, root
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from furiosa_opt_vllm.checkpoint import Location
-    from furiosa_opt_vllm.decoder.options import Options, Root
+    from furiosa_opt_vllm.decoder.config import Options, Root
 
 # The device memory vLLM's sleep mode releases, by the tag vLLM names it with.
 Tag: TypeAlias = Literal["weights", "kv_cache"]
@@ -49,9 +49,9 @@ class Decoder:
         with the options the platform checked at startup. Refuses a resolved `max_model_len` past
         the decoder's window."""
         settings = config.model_config
-        loads = options.options(config)
+        loads = options(config)
         location = checkpoint.locate(settings, config.load_config.download_dir)
-        model = options.root(location.open(), loads)
+        model = root(location.open(), loads)
         window = model.spec.window
         if settings.max_model_len > window:
             raise Refused("max_model_len", f"requires max_model_len at most {window}")

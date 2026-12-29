@@ -37,8 +37,7 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder import offload
-from furiosa_opt_vllm.decoder.contracts import Placement, Section
-from furiosa_opt_vllm.decoder.options import quantization
+from furiosa_opt_vllm.decoder.config import Placement, Section, quantization
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
