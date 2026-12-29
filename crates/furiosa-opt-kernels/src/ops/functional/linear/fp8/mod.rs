@@ -28,9 +28,9 @@ type Tile<I, O, const ROWS: usize, Chips> =
     DmTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![{ Elements<O, ROWS> }, I % (I / 2)]>;
 
 /// One FP32 weight scale per output channel: a block of one output row by every input, under no
-/// contract, held in memory `X`.
-pub(crate) type ChannelScaled<In, Out, X = Hbm> =
-    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>;
+/// contract, held in memory `Space`.
+pub(crate) type ChannelScaled<In, Out, Space = Hbm> =
+    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, Space>;
 
 /// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
 /// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.

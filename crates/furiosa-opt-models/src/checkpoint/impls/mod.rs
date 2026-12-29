@@ -400,16 +400,16 @@ impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
     }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<RawReader<f32>>
-    for Bf16Rounded<C, S, X, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, Space: Memory> Target<RawReader<f32>>
+    for Bf16Rounded<C, S, Space, E>
 where
-    X::Tensor<f32, C, E>: Target<RawReader<f32>>,
+    Space::Tensor<f32, C, E>: Target<RawReader<f32>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
     ) -> Result<Self, Error> {
-        load_raw::<f32, X::Tensor<f32, C, E>>(loader, |l| {
+        load_raw::<f32, Space::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
@@ -422,7 +422,7 @@ where
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, Error>,
     ) -> Result<Self, Error> {
-        load_raw_const::<f32, X::Tensor<f32, C, E>>(loader, |l| {
+        load_raw_const::<f32, Space::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
                 Ok(reader()?.into_iter().map(quant::round_f32).collect())
@@ -432,16 +432,16 @@ where
     }
 }
 
-impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
-    Target<HostReader<f32, L>> for Bf16Rounded<C, S, X, E>
+impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, Space: Memory>
+    Target<HostReader<f32, L>> for Bf16Rounded<C, S, Space, E>
 where
-    X::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
+    Space::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
 {
     fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
     ) -> Result<Self, Error> {
-        load_host::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
+        load_host::<f32, L, Space::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })
@@ -452,7 +452,7 @@ where
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<f32, L>, Error>,
     ) -> Result<Self, Error> {
-        load_host_const::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
+        load_host_const::<f32, L, Space::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || Ok(quant::round_host(reader()?))))
         })

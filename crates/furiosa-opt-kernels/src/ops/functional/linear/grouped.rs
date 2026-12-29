@@ -29,17 +29,19 @@ impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
         / crate::ops::functional::linear::tiling::RowConfig::new(In::SIZE, Out::SIZE, 256).parts;
 }
 
-/// BF16 coefficients packed by output block and K group, held in memory `X`.
+/// BF16 coefficients packed by output block and K group, held in memory `Space`.
 #[derive(DeviceSend)]
-pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], X: Memory = Hbm> {
-    pub weight: X::Tensor<bf16, Chips, Layout<In, Out>>,
+pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], Space: Memory = Hbm> {
+    pub weight: Space::Tensor<bf16, Chips, Layout<In, Out>>,
     pub shape: PhantomData<fn() -> (In, Out, Chips)>,
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out, Chips, X> {
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, Space: Memory>
+    Grouped<In, Out, Chips, Space>
+{
     /// Retain an already packed matrix without copying it.
     pub fn new(
-        weight: Weight<Layout<In, Out>, Chips, X::Tensor<bf16, Chips, Layout<In, Out>>>,
+        weight: Weight<Layout<In, Out>, Chips, Space::Tensor<bf16, Chips, Layout<In, Out>>>,
     ) -> Self {
         Self {
             weight: weight.into_tensor(),
@@ -48,9 +50,9 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Grouped<In, Out, Chips, X>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, Space: Memory> Grouped<In, Out, Chips, Space>
 where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     /// The packed coefficients of this projection.
     pub fn tensor(&self) -> &HbmTensor<bf16, Chips, Layout<In, Out>> {
@@ -58,13 +60,13 @@ where
     }
 }
 
-impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
+impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, Space: Memory>
     Module<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = ();
 
@@ -82,11 +84,11 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, Space: Memory>
     Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = HbmTensor<bf16, Chips, m![R, Out]>;
 
@@ -113,14 +115,14 @@ impl<
     R: AxisName,
     B: AxisName,
     Chips: M + 'static,
-    X: Memory,
+    Space: Memory,
 >
     Module<(
         &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
-    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+    )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = Live<(), R>;
 
@@ -150,11 +152,19 @@ where
 
 /// Allocate the usual row envelope and initialize only its checked work prefix. The owned result
 /// carries that interval; allocation rows outside it are not initialized or exposed as work.
-impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
-    Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
-    for Linear<In, Out, Chips, Grouped<In, Out, Chips, X>>
+impl<
+    'x,
+    'r,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    B: AxisName,
+    Chips: M + 'static,
+    Space: Memory,
+> Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
-    X::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
+    Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
     type Output = Live<HbmTensor<bf16, Chips, m![R, Out]>, R>;
 

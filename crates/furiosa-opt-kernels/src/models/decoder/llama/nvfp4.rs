@@ -69,11 +69,11 @@ pub type Norm<X = Hbm> = restored::Norm<Spec, EPSILON, X>;
 
 /// The served causal model: a native weight tree and validated, unused cache calibration.
 #[derive(DeviceSend)]
-pub struct ForCausalLM<X: Memory = Hbm> {
+pub struct ForCausalLM<Space: Memory = Hbm> {
     pub model: decoder::ForCausalLM<
         Size<"8B">,
-        decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-        qwen3::LmHead<Size<"8B">, X>,
+        decoder::Over<Size<"8B">, Body<Space>, form::Nvfp4BlockScaled<W4A16>, Space>,
+        qwen3::LmHead<Size<"8B">, Space>,
         form::Nvfp4BlockScaled<W4A16>,
     >,
     pub calibration: Calibration,

@@ -612,13 +612,13 @@ impl Describe for ClassifierSpec {
     }
 }
 
-/// The implementation that serves a checkpoint, its weights in memory `M`. Each public root wraps
+/// The implementation that serves a checkpoint, its weights in memory `Space`. Each public root wraps
 /// one whose calls return that root's [`Output`].
-struct Served<M, S> {
+struct Served<Space, S> {
     scope: &'static str,
     spec: S,
     backend: Box<dyn ErasedDecoder>,
-    _memory: PhantomData<M>,
+    _memory: PhantomData<Space>,
 }
 
 impl<S: Describe> Served<host::Storage, S> {
@@ -723,7 +723,7 @@ impl<S: Describe> Served<host::Storage, S> {
     }
 }
 
-impl<M, S: Describe> Served<M, S> {
+impl<Space, S: Describe> Served<Space, S> {
     fn with_backend<N>(&self, backend: Box<dyn ErasedDecoder>) -> Served<N, S> {
         Served {
             scope: self.scope,

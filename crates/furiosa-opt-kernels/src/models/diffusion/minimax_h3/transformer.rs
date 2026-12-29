@@ -81,60 +81,65 @@ where
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
-    RefinerStack<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], Norm<W, X, P>>;
+pub type Refiner<W = Width, A = Attended, F = Expanded, Space = Hbm, P = Placement> =
+    RefinerStack<[RefinerLayer<W, A, F, Space, P>; REFINER_DEPTH], Norm<W, Space, P>>;
 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
-    RefinerBlock<RefinerAttention<W, A, X, P>, RefinerFeedForward<W, F, X, P>, Norm<W, X, P>, Add>;
+pub type RefinerLayer<W = Width, A = Attended, F = Expanded, Space = Hbm, P = Placement> =
+    RefinerBlock<
+        RefinerAttention<W, A, Space, P>,
+        RefinerFeedForward<W, F, Space, P>,
+        Norm<W, Space, P>,
+        Add,
+    >;
 
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = attention::Full<
+pub type RefinerAttention<W = Width, A = Attended, Space = Hbm, P = Placement> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
             full::Projection<
-                Dense<W, full::Joint<A>, X, P>,
+                Dense<W, full::Joint<A>, Space, P>,
                 flash::Head,
                 Unrotated,
                 { full::QkvSource::Replicated },
             >,
-            HeadNorm<Unrotated, X, P>,
-            HeadNorm<Unrotated, X, P>,
+            HeadNorm<Unrotated, Space, P>,
+            HeadNorm<Unrotated, Space, P>,
         >,
     >,
     Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Dense<A, W, X, P>,
+    Dense<A, W, Space, P>,
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm, P = Placement> =
-    feedforward::Mlp<Dense<W, GateUp<F>, X, P>, SwiGlu, Dense<F, W, X, P>>;
+pub type RefinerFeedForward<W = Width, F = Expanded, Space = Hbm, P = Placement> =
+    feedforward::Mlp<Dense<W, GateUp<F>, Space, P>, SwiGlu, Dense<F, W, Space, P>>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
-pub type HeadNorm<R = Rotated, X = Hbm, P = Placement> = full::HeadNorm<
+pub type HeadNorm<R = Rotated, Space = Hbm, P = Placement> = full::HeadNorm<
     flash::Head,
     ChipsOf<P>,
-    <X as Memory>::Tensor<f32, ChipsOf<P>, m![{ Symbol<flash::Head> }]>,
-    <X as Memory>::Tensor<f32, ChipsOf<P>, m![1]>,
+    <Space as Memory>::Tensor<f32, ChipsOf<P>, m![{ Symbol<flash::Head> }]>,
+    <Space as Memory>::Tensor<f32, ChipsOf<P>, m![1]>,
     EPSILON,
     R,
 >;
 
-pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
+pub type Norm<W = Width, Space = Hbm, P = Placement> = RmsNorm<
     W,
     EPSILON,
     ChipsOf<P>,
-    Weight<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
+    Weight<m![W], ChipsOf<P>, <Space as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
 >;
 
-pub type Dense<I, O, X = Hbm, P = Placement> =
-    Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
+pub type Dense<I, O, Space = Hbm, P = Placement> =
+    Linear<I, O, ChipsOf<P>, <Space as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
 
 /// Score multiplier fixed by the 128-feature heads.
 pub const SCALE: usize = geometry::scale(flash::Head::SIZE);

@@ -19,9 +19,12 @@ use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-/// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
-pub type Input<C = Chip, X = Hbm> =
-    Folded<C, <X as Memory>::Tensor<bf16, C, Layout>, <X as Memory>::Tensor<f32, C, BiasLayout>>;
+/// The folded input convolution with both leaves in memory `Space`, replicated on chips `C`.
+pub type Input<C = Chip, Space = Hbm> = Folded<
+    C,
+    <Space as Memory>::Tensor<bf16, C, Layout>,
+    <Space as Memory>::Tensor<f32, C, BiasLayout>,
+>;
 
 /// A folded coefficient image and the unchanged first-convolution bias, owned or borrowed.
 ///

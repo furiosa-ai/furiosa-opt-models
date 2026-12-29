@@ -422,7 +422,7 @@ pub(super) mod tests {
     }
 
     impl<const LARGE: bool> Transfer for Fixture<LARGE> {
-        type In<X: Memory> = Self;
+        type In<Space: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
             _: &'a Self,

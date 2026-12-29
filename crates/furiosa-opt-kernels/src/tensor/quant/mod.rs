@@ -18,7 +18,7 @@ pub mod split;
 
 /// Codes of `E` in mapping `W` (default `[Out, In]`) with one `S` scale for each block of them
 /// in mapping `B`, restored to the values a linear multiplies under contract `C`, held in memory
-/// `X`.
+/// `Space`.
 #[derive(DeviceSend)]
 pub struct BlockScaled<
     In: AxisName,
@@ -28,13 +28,13 @@ pub struct BlockScaled<
     B: M + 'static,
     C,
     Chips: M + 'static = Chip,
-    X: Memory = Hbm,
+    Space: Memory = Hbm,
     W: M + 'static = m![Out, In],
 > {
     /// Codes in mapping `W`.
-    pub weight: X::Tensor<E, Chips, W>,
+    pub weight: Space::Tensor<E, Chips, W>,
     /// The scale of each block of codes.
-    pub weight_scale: X::Tensor<S, Chips, B>,
+    pub weight_scale: Space::Tensor<S, Chips, B>,
     /// The operands of the contract.
     pub contract: C,
     shape: PhantomData<fn() -> (In, Out, E, S, B, Chips, W)>,
@@ -48,14 +48,14 @@ impl<
     B: M + 'static,
     C,
     Chips: M + 'static,
-    X: Memory,
+    Space: Memory,
     W: M + 'static,
-> BlockScaled<In, Out, E, S, B, C, Chips, X, W>
+> BlockScaled<In, Out, E, S, B, C, Chips, Space, W>
 {
     /// Holds `weight` codes and their scales with the `contract` that restores them.
     pub const fn new(
-        weight: X::Tensor<E, Chips, W>,
-        weight_scale: X::Tensor<S, Chips, B>,
+        weight: Space::Tensor<E, Chips, W>,
+        weight_scale: Space::Tensor<S, Chips, B>,
         contract: C,
     ) -> Self {
         Self {
@@ -68,20 +68,21 @@ impl<
 
     pub fn codes(&self) -> &HbmTensor<E, Chips, W>
     where
-        X::Tensor<E, Chips, W>: Borrow<HbmTensor<E, Chips, W>>,
+        Space::Tensor<E, Chips, W>: Borrow<HbmTensor<E, Chips, W>>,
     {
         self.weight.borrow()
     }
 
     pub fn scales(&self) -> &HbmTensor<S, Chips, B>
     where
-        X::Tensor<S, Chips, B>: Borrow<HbmTensor<S, Chips, B>>,
+        Space::Tensor<S, Chips, B>: Borrow<HbmTensor<S, Chips, B>>,
     {
         self.weight_scale.borrow()
     }
 }
 
-impl<In, Out, E, S, B, C, Chips, X, W> fmt::Debug for BlockScaled<In, Out, E, S, B, C, Chips, X, W>
+impl<In, Out, E, S, B, C, Chips, Space, W> fmt::Debug
+    for BlockScaled<In, Out, E, S, B, C, Chips, Space, W>
 where
     In: AxisName,
     Out: AxisName,
@@ -90,10 +91,10 @@ where
     B: M + 'static,
     C: fmt::Debug,
     Chips: M + 'static,
-    X: Memory,
+    Space: Memory,
     W: M + 'static,
-    X::Tensor<E, Chips, W>: fmt::Debug,
-    X::Tensor<S, Chips, B>: fmt::Debug,
+    Space::Tensor<E, Chips, W>: fmt::Debug,
+    Space::Tensor<S, Chips, B>: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockScaled")

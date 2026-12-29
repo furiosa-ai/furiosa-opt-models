@@ -42,12 +42,12 @@ type Eighths<I> = Packets<
     m![Group % 16],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M + 'static, X: Memory>
+impl<I: AxisName, O: AxisName, Chips: M + 'static, Space: Memory>
     Module<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
 where
-    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -165,11 +165,11 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Chips: M + 'static, X: Memory> Module<&Vector<I, bf16, Chips>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
+impl<I: AxisName, O: AxisName, Chips: M + 'static, Space: Memory> Module<&Vector<I, bf16, Chips>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
 where
-    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -178,12 +178,12 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static, X: Memory>
+impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static, Space: Memory>
     Module<&HbmTensor<bf16, Chips, m![Heads, Head]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, X>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
 where
-    X::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    X::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
     type Output = Vector<O, bf16, Chips>;
 

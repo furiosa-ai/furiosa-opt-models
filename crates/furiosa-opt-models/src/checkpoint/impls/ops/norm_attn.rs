@@ -29,7 +29,7 @@ use crate::tensor::Dtype;
 parameters! {
     [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
     RmsNorm<Width, EPSILON, Chips, Parameter>;
-    In<X> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
+    In<Space> = RmsNorm<Width, EPSILON, Chips, Parameter::In<Space>>;
     RmsNorm::new { weight: Parameter }
 }
 
@@ -57,7 +57,7 @@ where
 
 leaves! {
     [T; Width: AxisName, const EPSILON: usize, Chips: M] UnitRmsNorm<Width, EPSILON, Chips, T>;
-    In<X> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
+    In<Space> = UnitRmsNorm<Width, EPSILON, Chips, T::In<Space>>;
     { 0: RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>> }
 }
 
@@ -87,7 +87,7 @@ where
 
 leaves! {
     [W, Epsilon; const EPSILON: usize] LayerNorm<W, Epsilon, EPSILON>;
-    In<X> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
+    In<Space> = LayerNorm<W::In<Space>, Epsilon::In<Space>, EPSILON>;
     LayerNorm::new {
         weight: W,
         bias: W,
@@ -97,7 +97,7 @@ leaves! {
 
 parameters! {
     [T; Width: AxisName, const EPSILON: usize, Chips: M] FinalNorm<Width, EPSILON, Chips, T>;
-    In<X> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
+    In<Space> = FinalNorm<Width, EPSILON, Chips, T::In<Space>>;
     { weight: Weight<m![Width], Chips, T> }
 }
 
@@ -165,7 +165,7 @@ where
 leaves! {
     [Parameter; Vocabulary: AxisName, Hidden: AxisName, Chips: M]
     Embedding<Vocabulary, Hidden, Chips, Parameter>;
-    In<X> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
+    In<Space> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<Space>>;
     Embedding::new { weight: Parameter }
 }
 
@@ -182,14 +182,14 @@ parameters! {
 
 leaves! {
     [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
-    In<X> = SplitHalf<Head, Frequency::In<X>>;
+    In<Space> = SplitHalf<Head, Frequency::In<Space>>;
     { frequency: Frequency; head: PhantomData }
 }
 
 parameters! {
     [Heads, Scale; const STRATEGY: Strategy, const FLASH: Flash]
     Attention<Heads, Scale, STRATEGY, FLASH>;
-    In<X> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
+    In<Space> = Attention<Heads::In<Space>, Scale::In<Space>, STRATEGY, FLASH>;
     { heads: Heads, scale: Scale }
 }
 
@@ -316,7 +316,7 @@ where
 leaves! {
     [Parameter, Epsilon; Head: AxisName, Chips: M, const EPSILON: usize, Rotated]
     HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>;
-    In<X> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
+    In<Space> = HeadNorm<Head, Chips, Parameter::In<Space>, Epsilon::In<Space>, EPSILON, Rotated>;
     { weight: Parameter, epsilon: Epsilon; head: PhantomData }
 }
 
@@ -426,7 +426,7 @@ where
 
 leaves! {
     [L; Head, Rotated, const SOURCE: QkvSource] Projection<L, Head, Rotated, SOURCE>;
-    In<X> = Projection<L::In<X>, Head, Rotated, SOURCE>;
+    In<Space> = Projection<L::In<Space>, Head, Rotated, SOURCE>;
     Projection::new { 0: L }
 }
 

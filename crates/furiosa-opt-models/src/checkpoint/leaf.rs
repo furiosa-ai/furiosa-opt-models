@@ -72,7 +72,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTensor<D, C, S> {
-    type In<X: Memory> = X::Tensor<D, C, S>;
+    type In<Space: Memory> = Space::Tensor<D, C, S>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -95,7 +95,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTe
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Transfer
     for StackedTensor<D, C, S, N>
 {
-    type In<X: Memory> = X::Layered<N, D, C, S>;
+    type In<Space: Memory> = Space::Layered<N, D, C, S>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,

@@ -29,8 +29,12 @@ axes![Vocabulary = 131072, MistralVocabulary = 32768];
 pub struct Size<const N: &'static str>;
 
 /// The norm of every Llama 3 size: `rms_norm_eps` 1e-5.
-type LlamaNorm<W, X> =
-    RmsNorm<W, { EPSILON }, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
+type LlamaNorm<W, Space> = RmsNorm<
+    W,
+    { EPSILON },
+    m![1],
+    Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
+>;
 
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
@@ -45,7 +49,7 @@ impl Geometry for Size<"8B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = LlamaNorm<W, Space>;
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
@@ -104,7 +108,7 @@ impl Geometry for Size<"Mistral-7B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = LlamaNorm<W, Space>;
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;

@@ -55,7 +55,7 @@ enum TensorMemory {
 }
 
 /// Bytes the values of `tensor` span, on each chip.
-fn nbytes<M: models::Memory>(tensor: &models::Tensor<M>) -> usize {
+fn nbytes<Space: models::Memory>(tensor: &models::Tensor<Space>) -> usize {
     (tensor.shape().iter()).fold(tensor.dtype().size(), |size, &axis| size * axis)
 }
 

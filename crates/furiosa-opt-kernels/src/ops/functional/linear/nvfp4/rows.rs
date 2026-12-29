@@ -113,10 +113,10 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>
 
 /// The live rows with each element replaced by its E2M1 code times its block's E4M3 scale, every
 /// row under its own block scales, as the single-row quantizer does.
-impl<I: AxisName, O: AxisName, R: AxisName, Y: Memory> Module<(Live<(), R>, Staged<I, O, R>)>
-    for W4A4<Y>
+impl<I: AxisName, O: AxisName, R: AxisName, Space: Memory> Module<(Live<(), R>, Staged<I, O, R>)>
+    for W4A4<Space>
 where
-    Held<Y>: Borrow<Scale>,
+    Held<Space>: Borrow<Scale>,
 {
     type Output = Staged<I, O, R>;
 
@@ -159,13 +159,12 @@ where
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, X: Memory, Y: Memory>
-    Module<(Live<(), R>, &Rows<R, I>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
+impl<I: AxisName, O: AxisName, R: AxisName, A, Space: Memory> Module<(Live<(), R>, &Rows<R, I>)>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Rows<R, O>;
@@ -182,13 +181,13 @@ where
 
 /// The live rows of a launch on chip through one projection, into the feature slices the next
 /// projection reads; the projected rows keep the launch's live rows.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, X: Memory, Y: Memory>
+impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, Space: Memory>
     Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -205,15 +204,15 @@ where
 
 /// The live rows of a launch read in place from any on-chip placement through one projection,
 /// into the feature slices the next projection reads.
-impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, X: Memory, Y: Memory>
+impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, Space: Memory>
     Module<(
         Live<PhantomData<R>, R>,
         DmTensorView<'v, bf16, Chip, C, S, E>,
-    )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
+    )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -232,12 +231,12 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, A, X: Memory, Y: Memory>
-    BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
+impl<I: AxisName, O: AxisName, A, Space: Memory>
+    BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
 {
     /// The live rows of `staged` in their output owners, each holding its part of every row: each
     /// weight tile restores once for all, and rows past them are unread padding.

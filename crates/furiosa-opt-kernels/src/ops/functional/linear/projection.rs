@@ -125,13 +125,13 @@ impl<
     S: MaterializableScalar,
     B: M + 'static,
     C,
-    X: Memory,
+    Space: Memory,
     Rows: AxisName,
     Chips: M,
     P: M,
     F: M,
 > Module<&'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>>
-    for BlockScaled<I, O, E, S, B, C, Chip, X>
+    for BlockScaled<I, O, E, S, B, C, Chip, Space>
 where
     Self: Matrix<In = I, Out = O>,
 {
@@ -154,8 +154,8 @@ impl<
     S: MaterializableScalar,
     B: M + 'static,
     C,
-    X: Memory,
-> Module<HbmTensorView<'_, bf16, Chip, m![I]>> for BlockScaled<I, O, E, S, B, C, Chip, X>
+    Space: Memory,
+> Module<HbmTensorView<'_, bf16, Chip, m![I]>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {
@@ -178,8 +178,8 @@ impl<
     S: MaterializableScalar,
     B: M + 'static,
     C,
-    X: Memory,
-> Module<&Vector<I, Chip>> for BlockScaled<I, O, E, S, B, C, Chip, X>
+    Space: Memory,
+> Module<&Vector<I, Chip>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {
@@ -198,10 +198,10 @@ impl<
     S: MaterializableScalar,
     B: M + 'static,
     C,
-    X: Memory,
+    Space: Memory,
     Heads: AxisName,
     Head: AxisName,
-> Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for BlockScaled<I, O, E, S, B, C, Chip, X>
+> Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {

@@ -14,9 +14,9 @@ use std::fmt;
 macro_rules! root {
     ($(#[$doc:meta])* $name:ident, $spec:ty, $output:expr, $rows:literal) => {
         $(#[$doc])*
-        pub struct $name<M = device::Dram>(Served<M, $spec>);
+        pub struct $name<Space = device::Dram>(Served<Space, $spec>);
 
-        impl<M> fmt::Debug for $name<M> {
+        impl<Space> fmt::Debug for $name<Space> {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter
                     .debug_struct(stringify!($name))
@@ -26,7 +26,7 @@ macro_rules! root {
             }
         }
 
-        impl<M> $name<M> {
+        impl<Space> $name<Space> {
             /// Capabilities and compiled limits of this model.
             pub fn spec(&self) -> &$spec {
                 &self.0.spec
@@ -71,17 +71,17 @@ macro_rules! root {
 
             /// Build a new host model from the tensors of `updates`, by their checkpoint names,
             /// sharing every other leaf zero-copy.
-            pub fn replace<M: HostMemory>(
+            pub fn replace<Space: HostMemory>(
                 &self,
-                updates: &BTreeMap<String, Tensor<M>>,
+                updates: &BTreeMap<String, Tensor<Space>>,
             ) -> Result<Self, Error> {
                 self.0.replace(View::from_tensors(updates)).map(Self)
             }
 
             /// Overwrite this host model atomically with the tensors of `updates`.
-            pub fn overwrite<M: HostMemory>(
+            pub fn overwrite<Space: HostMemory>(
                 &mut self,
-                updates: &BTreeMap<String, Tensor<M>>,
+                updates: &BTreeMap<String, Tensor<Space>>,
             ) -> Result<(), Error> {
                 self.0.overwrite(View::from_tensors(updates))
             }
@@ -95,10 +95,10 @@ macro_rules! root {
 
             /// Build a new device model from the tensors of `updates`, by their checkpoint names,
             /// aliasing every other leaf zero-copy.
-            pub fn replace<M: HostMemory>(
+            pub fn replace<Space: HostMemory>(
                 &self,
                 device: &mut Device,
-                updates: &BTreeMap<String, Tensor<M>>,
+                updates: &BTreeMap<String, Tensor<Space>>,
             ) -> Result<Self, Error> {
                 self.0
                     .replace(device, View::from_tensors(updates))
@@ -107,10 +107,10 @@ macro_rules! root {
 
             /// Overwrite this device model in place with the tensors of `updates`, refusing shared
             /// aliases.
-            pub fn overwrite<M: HostMemory>(
+            pub fn overwrite<Space: HostMemory>(
                 &mut self,
                 device: &mut Device,
-                updates: &BTreeMap<String, Tensor<M>>,
+                updates: &BTreeMap<String, Tensor<Space>>,
             ) -> Result<(), Error> {
                 self.0.overwrite(device, View::from_tensors(updates))
             }
@@ -134,17 +134,17 @@ macro_rules! root {
 }
 
 root! {
-    /// Base model root in memory `M`, whose calls return hidden values.
+    /// Base model root in memory `Space`, whose calls return hidden values.
     Decoder, Spec, Output::Hidden, "the hidden values"
 }
 
 root! {
-    /// Causal language model root in memory `M`, whose calls return greedy token IDs.
+    /// Causal language model root in memory `Space`, whose calls return greedy token IDs.
     CausalLM, Spec, Output::Tokens, "the token IDs"
 }
 
 root! {
-    /// Sequence classifier root in memory `M`, whose calls return scores.
+    /// Sequence classifier root in memory `Space`, whose calls return scores.
     Classifier, ClassifierSpec, Output::Scores, "the scores"
 }
 

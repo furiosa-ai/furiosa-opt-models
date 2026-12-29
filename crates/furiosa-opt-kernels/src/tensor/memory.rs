@@ -1,8 +1,8 @@
 //! Device storage backends for weight trees and layer-stacked HBM tensors.
 //!
-//! - A tree is generic over its memory `X: Memory`; its leaves are `X::Tensor<D, C, S>` (scalar
-//!   `D`, chip mapping `C`, element mapping `S`).
-//! - [`Hbm`] keeps every leaf in device memory; `&X` borrows the leaves of a tree in `X`;
+//! - A tree is generic over its memory `Space: Memory`; its leaves are
+//!   `Space::Tensor<D, Chips, Map>` (scalar `D`, chip mapping `Chips`, element mapping `Map`).
+//! - [`Hbm`] keeps every leaf in device memory; `&Space` borrows the leaves of a tree in `Space`;
 //!   [`Layered`] stacks `N` layers along [`Depth`] so `Hbm` leaves become [`StackedTensor`]s.
 
 use std::fmt;
@@ -17,9 +17,9 @@ use furiosa_opt_std::prelude::{
 
 /// Where every leaf of a tree lives.
 pub trait Memory {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static>;
-    type Layered<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static> =
-        [Self::Tensor<D, C, S>; N];
+    type Tensor<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static>;
+    type Layered<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        [Self::Tensor<D, Chips, Map>; N];
 }
 
 /// Device memory.
@@ -27,15 +27,17 @@ pub trait Memory {
 pub struct Hbm;
 
 impl Memory for Hbm {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = HbmTensor<D, C, S>;
-    type Layered<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static> =
-        StackedTensor<D, C, S, N>;
+    type Tensor<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        HbmTensor<D, Chips, Map>;
+    type Layered<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        StackedTensor<D, Chips, Map, N>;
 }
 
-impl<'a, X: Memory> Memory for &'a X {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = &'a X::Tensor<D, C, S>;
-    type Layered<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static> =
-        &'a X::Layered<N, D, C, S>;
+impl<'a, Space: Memory> Memory for &'a Space {
+    type Tensor<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        &'a Space::Tensor<D, Chips, Map>;
+    type Layered<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        &'a Space::Layered<N, D, Chips, Map>;
 }
 
 /// Outermost axis of a layer-major parameter tensor.
@@ -47,14 +49,19 @@ impl<const N: usize> AxisName for Depth<N> {
     const SIZE: usize = N;
 }
 
-/// One contiguous HBM backing holding `N` layers of `HbmTensor<D, C, S>`, layer after layer.
+/// One contiguous HBM backing holding `N` layers of `HbmTensor<D, Chips, Map>`, layer after layer.
 #[derive(DeviceSend)]
-pub struct StackedTensor<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> {
-    tensor: HbmTensor<D, C, m![{ Symbol<Depth<N>> }, { S }]>,
+pub struct StackedTensor<
+    D: MaterializableScalar,
+    Chips: M + 'static,
+    Map: M + 'static,
+    const N: usize,
+> {
+    tensor: HbmTensor<D, Chips, m![{ Symbol<Depth<N>> }, { Map }]>,
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fmt::Debug
-    for StackedTensor<D, C, S, N>
+impl<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static, const N: usize> fmt::Debug
+    for StackedTensor<D, Chips, Map, N>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -64,40 +71,40 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fm
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
-    StackedTensor<D, C, S, N>
+impl<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static, const N: usize>
+    StackedTensor<D, Chips, Map, N>
 {
     pub fn backing(&self) -> HbmBuffer {
         // SAFETY: parameters are read-only; the alias retains a handle to the full stacked backing.
         unsafe {
             self.tensor
                 .view()
-                .alias::<C, m![{ Symbol<Depth<N>> }, { S }]>()
+                .alias::<Chips, m![{ Symbol<Depth<N>> }, { Map }]>()
         }
         .into_buffer()
     }
 
     /// Every layer's tensor, in turn.
-    pub(crate) fn layers(&self) -> &HbmTensor<D, C, m![{ Symbol<Depth<N>> }, { S }]> {
+    pub(crate) fn layers(&self) -> &HbmTensor<D, Chips, m![{ Symbol<Depth<N>> }, { Map }]> {
         &self.tensor
     }
 
-    pub fn layer(&self, index: usize) -> HbmTensor<D, C, S> {
+    pub fn layer(&self, index: usize) -> HbmTensor<D, Chips, Map> {
         // SAFETY: parameters are read-only; the selected outer-axis tile retains one layer's order.
         unsafe {
             self.tensor
                 .view()
                 .tile::<m![{ Symbol<Depth<N>> }], 1, m![
                     { Symbol<Depth<N>> } = 1 # ({ Symbol<Depth<N>> }),
-                    { S }
+                    { Map }
                 ]>(index)
-                .alias::<C, S>()
+                .alias::<Chips, Map>()
         }
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> TryFrom<HbmBuffer>
-    for StackedTensor<D, C, S, N>
+impl<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static, const N: usize>
+    TryFrom<HbmBuffer> for StackedTensor<D, Chips, Map, N>
 {
     type Error = furiosa_opt_std::Error;
 
@@ -108,43 +115,44 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tr
     }
 }
 
-/// Layer-stacked memory: each leaf holds `N` layers contiguously in `X`.
+/// Layer-stacked memory: each leaf holds `N` layers contiguously in `Space`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Layered<const N: usize, X = Hbm>(PhantomData<fn() -> X>);
+pub struct Layered<const N: usize, Space = Hbm>(PhantomData<fn() -> Space>);
 
-impl<const N: usize, X> Default for Layered<N, X> {
+impl<const N: usize, Space> Default for Layered<N, Space> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<const N: usize, X: Memory> Memory for Layered<N, X> {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = X::Layered<N, D, C, S>;
+impl<const N: usize, Space: Memory> Memory for Layered<N, Space> {
+    type Tensor<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static> =
+        Space::Layered<N, D, Chips, Map>;
 }
 
 /// Device memory whose layered leaves slice directly to [`HbmTensor`]s (`Hbm` and `&Hbm`).
 pub(crate) trait StackedMemory: Memory {
-    fn slice<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        tensor: &Self::Layered<N, D, C, S>,
+    fn slice<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static>(
+        tensor: &Self::Layered<N, D, Chips, Map>,
         index: usize,
-    ) -> HbmTensor<D, C, S>;
+    ) -> HbmTensor<D, Chips, Map>;
 }
 
 impl StackedMemory for Hbm {
-    fn slice<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        tensor: &StackedTensor<D, C, S, N>,
+    fn slice<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static>(
+        tensor: &StackedTensor<D, Chips, Map, N>,
         index: usize,
-    ) -> HbmTensor<D, C, S> {
+    ) -> HbmTensor<D, Chips, Map> {
         tensor.layer(index)
     }
 }
 
-impl<X: StackedMemory> StackedMemory for &X {
-    fn slice<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        tensor: &&X::Layered<N, D, C, S>,
+impl<Space: StackedMemory> StackedMemory for &Space {
+    fn slice<const N: usize, D: MaterializableScalar, Chips: M + 'static, Map: M + 'static>(
+        tensor: &&Space::Layered<N, D, Chips, Map>,
         index: usize,
-    ) -> HbmTensor<D, C, S> {
-        X::slice(*tensor, index)
+    ) -> HbmTensor<D, Chips, Map> {
+        Space::slice(*tensor, index)
     }
 }
 

@@ -455,22 +455,22 @@ pub(crate) struct TensorMeta {
     pub(crate) shape: Vec<usize>,
 }
 
-/// A runtime-typed tensor in memory `M`: its values, its shape, and its dtype.
+/// A runtime-typed tensor in memory `Space`: its values, its shape, and its dtype.
 #[derive(Debug)]
-pub struct Tensor<M: Memory = device::Dram> {
-    buffer: M::Buffer,
+pub struct Tensor<Space: Memory = device::Dram> {
+    buffer: Space::Buffer,
     shape: Vec<usize>,
     dtype: Dtype,
 }
 
 /// Another owner of the same bytes.
-impl<M: Memory> Clone for Tensor<M> {
+impl<Space: Memory> Clone for Tensor<Space> {
     fn clone(&self) -> Self {
-        self.with(M::share(&self.buffer))
+        self.with(Space::share(&self.buffer))
     }
 }
 
-impl<M: Memory> Tensor<M> {
+impl<Space: Memory> Tensor<Space> {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
@@ -482,7 +482,7 @@ impl<M: Memory> Tensor<M> {
     /// The tensor `buffer` of `size` bytes holds, refused unless they are exactly `shape` of
     /// `dtype`.
     fn checked(
-        buffer: M::Buffer,
+        buffer: Space::Buffer,
         size: usize,
         shape: Vec<usize>,
         dtype: Dtype,
@@ -496,7 +496,7 @@ impl<M: Memory> Tensor<M> {
     }
 
     /// `buffer`, which holds the same number of bytes, under this tensor's shape and dtype.
-    fn with(&self, buffer: M::Buffer) -> Self {
+    fn with(&self, buffer: Space::Buffer) -> Self {
         Self {
             buffer,
             shape: self.shape.clone(),
@@ -505,12 +505,12 @@ impl<M: Memory> Tensor<M> {
     }
 }
 
-impl<M: HostMemory> Tensor<M> {
+impl<Space: HostMemory> Tensor<Space> {
     pub(crate) fn view(&self) -> TensorView<'_> {
         TensorView {
             dtype: self.dtype,
             shape: self.shape.clone(),
-            data: M::bytes(&self.buffer),
+            data: Space::bytes(&self.buffer),
         }
     }
 }

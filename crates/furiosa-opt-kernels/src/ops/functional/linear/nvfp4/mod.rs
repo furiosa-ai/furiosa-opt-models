@@ -34,9 +34,9 @@ impl<I: AxisName> Module<Half<I>> for W4A16 {
 }
 
 /// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-impl<I: AxisName, Y: Memory> Module<Half<I>> for W4A4<Y>
+impl<I: AxisName, Space: Memory> Module<Half<I>> for W4A4<Space>
 where
-    Held<Y>: Borrow<Scale>,
+    Held<Space>: Borrow<Scale>,
 {
     type Output = Half<I>;
 
@@ -78,12 +78,12 @@ type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
-impl<I: AxisName, O: AxisName, A, X: Memory, Y: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, X>
+impl<I: AxisName, O: AxisName, A, Space: Memory> Module<&Vector<I>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
     A: Module<Half<I>, Output = Half<I>>,
 {
     type Output = Vector<O>;

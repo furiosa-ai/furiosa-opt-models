@@ -135,7 +135,7 @@ where
 
 leaves! {
     [T, B; C: M] Folded<C, T, B>;
-    In<X> = Folded<C, T::In<X>, B::In<X>>;
+    In<Space> = Folded<C, T::In<Space>, B::In<Space>>;
     { weight: Coefficients<Lifted, C1024, K7, C, T>, bias: B }
 }
 
