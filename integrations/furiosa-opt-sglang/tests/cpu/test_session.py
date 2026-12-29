@@ -89,7 +89,7 @@ class Seq:
     len: int
     past: int
     cache: list[engine.decoder.cache.Table]
-    keep: range
+    keep: engine.decoder.Keep
 
     @property
     def blocks(self) -> tuple[tuple[int, ...], ...]:
@@ -119,7 +119,7 @@ class Cache:
 def cache_layout(block_sizes: tuple[int, ...]) -> list[engine.decoder.cache.Spec]:
     """A paged cache for each of the request block sizes."""
     return [
-        engine.decoder.cache.Spec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
+        engine.decoder.cache.Spec.Paged([layer], size, 64) for layer, size in enumerate(block_sizes)
     ]
 
 
@@ -164,7 +164,9 @@ class Model:
         drafts: list[int] = []
         start = 0
         for seq in batch.sequences:
-            drafts.extend((tokens[start + row] + 1) % VOCABULARY for row in seq.keep)
+            assert isinstance(seq.keep, engine.decoder.Keep.Range)
+            rows = range(seq.keep.start, seq.keep.stop)
+            drafts.extend((tokens[start + row] + 1) % VOCABULARY for row in rows)
             start += seq.len
         return Tensor(np.asarray(drafts, dtype=np.int32))
 

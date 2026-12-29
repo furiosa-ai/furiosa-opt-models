@@ -145,7 +145,7 @@ def load(model_config: ModelConfig, first: int) -> Decoder:
     window = model.spec.window
     if model_config.context_len > window:
         raise Refused("context_length", f"requires context_length at most {window}")
-    if isinstance(model, engine.Classifier) and model_config.is_generation:
+    if model.spec.num_labels is not None and model_config.is_generation:
         raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
     device = engine.Device(
         engine.Placement.visible(range(first, first + tensor), range(engine.Placement.PE_COUNT))

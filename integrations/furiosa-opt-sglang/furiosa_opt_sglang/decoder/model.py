@@ -100,7 +100,7 @@ class Decoder:
     @property
     def num_labels(self) -> int | None:
         """The labels a sequence classifier scores each kept row on, or None for another root."""
-        return self.model.spec.num_labels if isinstance(self.model, engine.Classifier) else None
+        return self.model.spec.num_labels
 
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number

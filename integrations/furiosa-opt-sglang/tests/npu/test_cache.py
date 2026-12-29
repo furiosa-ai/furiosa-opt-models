@@ -106,7 +106,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
             engine.decoder.Input.ids(tokens),
             [
                 engine.decoder.Sequence(
-                    len(ids), past, [engine.decoder.cache.Table.paged(blocks)], keep=keep
+                    len(ids), past, [engine.decoder.cache.Table.Paged(blocks)], keep=keep
                 )
             ],
         )
@@ -114,11 +114,12 @@ def follow_layout(checkpoint: str, revision: str) -> None:
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):
-            _ = call(blocks, start, ids[start : start + decoder.rows], engine.decoder.Keep.NONE)
+            rows = ids[start : start + decoder.rows]
+            _ = call(blocks, start, rows, engine.decoder.Keep.Nothing())
 
     def extend(blocks: list[int]) -> torch.Tensor:
         positions = enumerate(other[:8], start=len(prompt))
-        return torch.cat([call(blocks, p, [t], engine.decoder.Keep.LAST) for p, t in positions])
+        return torch.cat([call(blocks, p, [t], engine.decoder.Keep.Last()) for p, t in positions])
 
     def slots(blocks: list[int]) -> torch.Tensor:
         return torch.tensor([blocks[p // block] * block + p % block for p in range(len(prompt))])

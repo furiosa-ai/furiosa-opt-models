@@ -601,7 +601,7 @@ class Pooling(Runner):
 
     @override
     def check(self, decoder: Decoder) -> None:
-        scores = isinstance(decoder.model, engine.Classifier)
+        scores = decoder.model.spec.num_labels is not None
         if self.classifies and not scores:
             architectures = self.vllm_config.model_config.architectures
             raise ValueError(f"{architectures} has no score head to classify with")
@@ -616,9 +616,7 @@ class Pooling(Runner):
     def forward(self, scheduler: SchedulerOutput) -> ModelRunnerOutput:
         step, decoder = Step(self, scheduler), self.decoder
         # The columns of a call's rows: a classifier's labels, or every hidden value.
-        width = (
-            decoder.model.spec.num_labels if isinstance(decoder.model, engine.Classifier) else None
-        )
+        width = decoder.model.spec.num_labels
         features: dict[str, list[torch.Tensor]] = {req_id: [] for req_id in step.requests}
         for rows in step.calls():
             output = step.run(rows, [True] * len(rows.ids))

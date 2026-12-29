@@ -42,7 +42,7 @@ def decoder(
 
 def causal_model() -> SimpleNamespace:
     """Model metadata the compatibility check reads before the draft loads."""
-    cache = [engine.decoder.cache.Spec.paged([0], 16, 64)]
+    cache = [engine.decoder.cache.Spec.Paged([0], 16, 64)]
     return SimpleNamespace(spec=SimpleNamespace(chips=2, window=2048, cache=cache))
 
 
@@ -145,7 +145,7 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
 
 def released(block_bytes: int) -> Decoder:
     """A decoder whose weights the memory saver released, with the spec of its two-layer cache."""
-    cache = engine.decoder.cache.Spec.paged([0, 1], 16, block_bytes)
+    cache = engine.decoder.cache.Spec.Paged([0, 1], 16, block_bytes)
     return cast(Decoder, cast(object, SimpleNamespace(cache=cache, loaded=None)))
 
 

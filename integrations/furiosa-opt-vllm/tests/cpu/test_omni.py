@@ -278,7 +278,7 @@ def test_torch_shares_engine_memory(dtype: str) -> None:
     assert shared.dtype == values.dtype and torch.equal(shared, values)
     _ = shared.neg_()
     assert host.numpy().tolist() == [[-1, 2], [-3, -4]]
-    host.write(bytes(values.nbytes))
+    memoryview(host).cast("B")[:] = bytes(values.nbytes)
     assert not shared.any()
 
 

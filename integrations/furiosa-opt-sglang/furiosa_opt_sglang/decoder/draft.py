@@ -53,7 +53,7 @@ def paged_blocks(specs: Sequence[engine.decoder.cache.Spec], role: str) -> list[
 
 
 def validate_draft_decoder(
-    target: engine.decoder.Spec | engine.decoder.ClassifierSpec,
+    target: engine.decoder.Spec,
     draft: engine.decoder.Spec,
     context: int,
 ) -> None:
@@ -110,8 +110,8 @@ class _Plan:
 
     def sequence(self, run: _Run, kept: int) -> engine.decoder.Sequence:
         """`run` of this plan in a call that returns its last `kept` rows."""
-        tables = [engine.decoder.cache.Table.paged(table) for table in self.request.blocks]
-        keep = range(run.length - kept, run.length)
+        tables = [engine.decoder.cache.Table.Paged(table) for table in self.request.blocks]
+        keep = engine.decoder.Keep.Range(run.length - kept, run.length)
         return engine.decoder.Sequence(run.length, run.start, tables, keep=keep)
 
 

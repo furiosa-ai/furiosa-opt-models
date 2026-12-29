@@ -77,7 +77,7 @@ class Row:
     len: int
     past: int
     cache: list[engine.decoder.cache.Table]
-    keep: engine.decoder.Keep | range
+    keep: engine.decoder.Keep
 
     @property
     def blocks(self) -> list[tuple[int, ...]]:
@@ -98,7 +98,7 @@ class Batch:
 def layout(*block_sizes: int) -> list[engine.decoder.cache.Spec]:
     """A paged cache for each block size."""
     return [
-        engine.decoder.cache.Spec.paged([layer], size, 64) for layer, size in enumerate(block_sizes)
+        engine.decoder.cache.Spec.Paged([layer], size, 64) for layer, size in enumerate(block_sizes)
     ]
 
 
@@ -141,7 +141,12 @@ class Model:
         start = 0
         for row in batch.sequences:
             own = tokens[start : start + row.len]
-            kept = own[-1:] if row.keep == engine.decoder.Keep.LAST else [own[i] for i in row.keep]
+            match row.keep:
+                case engine.decoder.Keep.Range(start=first, stop=stop):
+                    kept = own[first:stop]
+                case keep:
+                    assert keep == engine.decoder.Keep.Last()
+                    kept = own[-1:]
             selected += [(token + 1) % VOCABULARY for token in kept]
             start += row.len
         return Tensor(np.asarray(selected, dtype=np.int32))

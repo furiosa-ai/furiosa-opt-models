@@ -297,8 +297,10 @@ class Step:
                 engine.decoder.Sequence(
                     count,
                     rows.positions[indices[0]],
-                    [engine.decoder.cache.Table.paged(table) for table in blocks],
-                    keep=range(count - sum(kept[index] for index in indices), count),
+                    [engine.decoder.cache.Table.Paged(table) for table in blocks],
+                    keep=engine.decoder.Keep.Range(
+                        count - sum(kept[index] for index in indices), count
+                    ),
                     adapter=adapters[slot] if slot is not None else None,
                 )
             )

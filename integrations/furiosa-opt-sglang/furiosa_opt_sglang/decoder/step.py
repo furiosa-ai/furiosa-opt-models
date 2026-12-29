@@ -214,14 +214,14 @@ def forward(
             end = past + len(offsets)
             blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
             if every:
-                keep = engine.decoder.Keep.ALL
+                keep = engine.decoder.Keep.All()
                 kept.extend((i, offset) for offset in offsets)
             elif offsets[-1] + 1 == len(inputs[i]):
-                keep = engine.decoder.Keep.LAST
+                keep = engine.decoder.Keep.Last()
                 kept.append((i, offsets[-1]))
             else:
-                keep = engine.decoder.Keep.NONE
-            table = engine.decoder.cache.Table.paged(integers(blocks))
+                keep = engine.decoder.Keep.Nothing()
+            table = engine.decoder.cache.Table.Paged(integers(blocks))
             sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):
