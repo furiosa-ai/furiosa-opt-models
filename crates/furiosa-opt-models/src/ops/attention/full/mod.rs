@@ -567,7 +567,7 @@ impl<K> Default for Keys<K> {
 }
 
 #[derive(Clone, Debug)]
-struct KeyRows<Spans>(PhantomData<Spans>);
+pub(crate) struct KeyRows<Spans>(PhantomData<Spans>);
 
 impl<Spans: AxisName> AxisName for KeyRows<Spans> {
     const NAME: Ident = Ident::new("Keys");
@@ -1236,7 +1236,7 @@ pub(crate) mod heads {
     /// A slice's rows of a norm tile.
     type Rows<C, W, Head> = m![{ B<C, W, Head> } % ({ L<C, W, Head> })];
     /// How `Q` rows of heads move through a norm's passes.
-    type Norm<Q, Head> = normalization::Lanes<
+    pub(crate) type Norm<Q, Head> = normalization::Lanes<
         m![{ Q }, Head / 8],
         m![Head % 8],
         m![{ Q }, Head / 8, Head % 8 / 4 % 2],
@@ -1658,7 +1658,7 @@ pub(crate) mod heads {
         use std::marker::PhantomData;
 
         use super::super::{Division, HeadNorm, UnitDivision};
-        use super::H;
+        pub(crate) use super::H;
         use crate::tensor::live::Live;
 
         /// The heads a slice holds of a row.
@@ -2154,9 +2154,42 @@ pub(crate) mod heads {
         }
 
         /// The head norm's operands.
-        struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
-            weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
-            epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+        pub(crate) struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
+            pub(crate) weight:
+                VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
+            pub(crate) epsilon:
+                VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+        }
+
+        impl<Width: AxisName, Head: AxisName, Chips: M> Normalize<Width, Head, Chips> {
+            pub(crate) fn new(
+                device: &mut Device,
+                weight: &HbmTensor<f32, Chips, m![Head]>,
+                epsilon: &HbmTensor<f32, Chips, m![1]>,
+            ) -> Self {
+                let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
+                    weight.to_dm(&mut device.tdma);
+                let weight = device
+                    .sub
+                    .begin(weight.view())
+                    .fetch::<m![Head / 8], m![Head % 8]>()
+                    .collect::<m![Head / 8], m![Head % 8]>()
+                    .to_vrf();
+                let epsilon: DmTensor<
+                    f32,
+                    Chips,
+                    Half<Width, Head>,
+                    Slices<Width, Head>,
+                    m![1 # 8],
+                > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+                let epsilon = device
+                    .sub
+                    .begin(epsilon.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                Self { weight, epsilon }
+            }
         }
 
         impl<Width: AxisName, Head: AxisName, Chips: M, Q: M> Pass<Width, Head, Chips, Q>
@@ -2219,31 +2252,11 @@ pub(crate) mod heads {
                     &HbmTensor<f32, Chips, m![Head]>,
                     &HbmTensor<f32, Chips, m![1]>,
                 ) = (self.weight.borrow(), self.epsilon.borrow());
-                let weight: DmTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]> =
-                    weight.to_dm(&mut device.tdma);
-                let weight = device
-                    .sub
-                    .begin(weight.view())
-                    .fetch::<m![Head / 8], m![Head % 8]>()
-                    .collect::<m![Head / 8], m![Head % 8]>()
-                    .to_vrf();
-                let epsilon: DmTensor<
-                    f32,
-                    Chips,
-                    Half<Width, Head>,
-                    Slices<Width, Head>,
-                    m![1 # 8],
-                > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
-                let epsilon = device
-                    .sub
-                    .begin(epsilon.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf();
+                let normalize = Normalize::new(device, weight, epsilon);
                 let mut output = HbmTensor::new();
                 Strips::<Count, Width, Head, _, Chips, Columns<Width, Head>>(
                     PhantomData,
-                    Normalize { weight, epsilon },
+                    normalize,
                 )
                 .forward(device, (input, &mut output));
                 output

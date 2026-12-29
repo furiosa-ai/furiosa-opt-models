@@ -29,6 +29,7 @@ use crate::tensor::mapping::BroadcastClusters as Cluster;
 pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
+pub(crate) mod joint;
 mod normalized_heads;
 
 // The rotation pairs each position with the one a half-head away: `Half` is the half a value is
