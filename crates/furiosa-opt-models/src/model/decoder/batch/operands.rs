@@ -1,4 +1,4 @@
-//! The operands a launch's attention front reads beside its token IDs and live count, planned on
+//! The operands a launch's attention front reads beside its token IDs and live count, packed on
 //! the host in the launch's units: each row's position and cache slot, its attention work and the
 //! rows it returns.
 //!
@@ -7,7 +7,7 @@
 //!   work item of its own, so a row's values do not depend on how its prompt splits across calls.
 //! - Slots and chunk tables are pool byte offsets, selected rows blocked hidden-row byte offsets.
 
-use super::Plan;
+use super::Packed;
 use crate::Error;
 use furiosa_opt_kernels::models::decoder::{FIELDS, Tiling};
 use furiosa_opt_kernels::ops::functional::attention::full::paged::{self, chunks};
@@ -29,10 +29,10 @@ pub(in super::super) struct Appended {
     pub(in super::super) blocks: Vec<u32>,
 }
 
-/// A launch's rows as the host plans them, at the capacities of `Capacity` rows, `Reach` written
-/// rows and the chunk plan's chunks, each over at most `W` windows of history.
+/// A launch's rows as the host packs them, at the capacities of `Capacity` rows, `Reach` written
+/// rows and the prompt chunks, each over at most `W` windows of history.
 #[derive(Debug)]
-struct Plans<W> {
+struct Tables<W> {
     /// Each row's position; a padding row keeps its index.
     positions: Vec<i32>,
     /// The pool byte offset each live row's keys and values are written to.
@@ -47,7 +47,7 @@ struct Plans<W> {
     selected: Vec<i32>,
 }
 
-impl<W: AxisName> Plans<W> {
+impl<W: AxisName> Tables<W> {
     /// The launch of `appended`, in call row order, returning the call rows `kept`, for the cache
     /// blocks of `KvHeads` heads of `Head` features, tiled as `tiling` says; refuses what the
     /// launch cannot hold.
@@ -73,7 +73,7 @@ impl<W: AxisName> Plans<W> {
             Blocks::<KvHeads, Head>::ROW_STRIDE as usize,
             Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
         );
-        let mut plans = Self {
+        let mut tables = Self {
             positions: (0..Capacity::SIZE).map(int).collect::<Result<_, Error>>()?,
             slots: vec![0; Reach::SIZE],
             decode: Vec::new(),
@@ -86,14 +86,14 @@ impl<W: AxisName> Plans<W> {
         for request in appended {
             for (row, position) in request.rows.clone().zip(request.cached..) {
                 let block = request.blocks[position / Block::SIZE] as usize;
-                plans.positions[row] = int(position)?;
-                plans.slots[row] = int((block * Block::SIZE + position % Block::SIZE) * slot)?;
+                tables.positions[row] = int(position)?;
+                tables.slots[row] = int((block * Block::SIZE + position % Block::SIZE) * slot)?;
             }
             if request.rows.len() == 1 || tiling == Tiling::Fixed {
                 let ids = (request.blocks.iter()).map(|&id| int(id as usize));
-                let start = plans.history.len();
+                let start = tables.history.len();
                 for (row, position) in request.rows.clone().zip(request.cached..) {
-                    plans.decode.push([
+                    tables.decode.push([
                         int(row)?,
                         1,
                         int(position)?,
@@ -101,15 +101,15 @@ impl<W: AxisName> Plans<W> {
                         int((position + 1).div_ceil(Block::SIZE))?,
                     ]);
                 }
-                plans
+                tables
                     .history
                     .extend(ids.collect::<Result<Vec<_>, Error>>()?);
-                let last = plans.history[plans.history.len() - 1];
+                let last = tables.history[tables.history.len() - 1];
                 let end = start + request.blocks.len().next_multiple_of(RUN);
-                plans.history.resize(end, last);
+                tables.history.resize(end, last);
                 continue;
             }
-            let chunks = &mut plans.chunks;
+            let chunks = &mut tables.chunks;
             let at = chunks.count;
             if at == Sequences::SIZE {
                 return Err(Error::Unsupported {
@@ -136,11 +136,11 @@ impl<W: AxisName> Plans<W> {
             }
             chunks.count += 1;
         }
-        Ok(plans)
+        Ok(tables)
     }
 }
 
-impl<A> Plan<'_, A> {
+impl<A> Packed<'_, A> {
     /// The arrays a launch's attention front reads, in the order its operands bind them: positions,
     /// write slots, the work items of `KvHeads` heads grouped `G` of `Head` features in `Waves`,
     /// the prompt chunks over at most `W` windows, the count of selected rows and the selected rows
@@ -160,28 +160,28 @@ impl<A> Plan<'_, A> {
         cache: usize,
         tiling: Tiling,
     ) -> Result<Vec<(Vec<i32>, usize)>, Error> {
-        let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
+        let tables = Tables::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
             &self.appended[cache],
             &self.kept,
             tiling,
         )?;
         let items = paged::Plan::new::<KvHeads, G, Head, Waves, Reach>(
-            &plans.decode,
-            &plans.history,
+            &tables.decode,
+            &tables.history,
             tiling,
         );
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
-        let mut selected = plans.selected.clone();
+        let mut selected = tables.selected.clone();
         selected.resize(Capacity::SIZE, 0);
-        let count = i32::try_from(plans.selected.len())
+        let count = i32::try_from(tables.selected.len())
             .map_err(|error| Error::InvalidInput(error.to_string()))?;
         let arrays: Vec<_> = [
-            (plans.positions, Capacity::SIZE),
-            (plans.slots, Reach::SIZE),
+            (tables.positions, Capacity::SIZE),
+            (tables.slots, Reach::SIZE),
         ]
         .into_iter()
         .chain(items)
-        .chain(plans.chunks.reads()?)
+        .chain(tables.chunks.reads()?)
         .chain([(vec![count], 1), (selected, Capacity::SIZE)])
         .collect();
         if arrays.iter().any(|(values, words)| values.len() > *words) {
@@ -210,13 +210,13 @@ mod tests {
     const BYTES: i32 = Blocks::<KvHeads, Head>::BLOCK_STRIDE;
     const ROW: i32 = ROW_BYTES as i32;
 
-    /// The plans of requests `(rows, cached, blocks)` in call row order, keeping `kept`, tiled
+    /// The tables of requests `(rows, cached, blocks)` in call row order, keeping `kept`, tiled
     /// as `tiling` says.
     fn tiled(
         requests: &[(Range<usize>, usize, &[u32])],
         kept: &[usize],
         tiling: Tiling,
-    ) -> Result<Plans<Windows>, Error> {
+    ) -> Result<Tables<Windows>, Error> {
         let appended: Vec<_> = (requests.iter())
             .map(|(rows, cached, blocks)| Appended {
                 rows: rows.clone(),
@@ -224,22 +224,22 @@ mod tests {
                 blocks: blocks.to_vec(),
             })
             .collect();
-        Plans::new::<Capacity, Reach, Sequences, KvHeads, Head>(&appended, kept, tiling)
+        Tables::new::<Capacity, Reach, Sequences, KvHeads, Head>(&appended, kept, tiling)
     }
 
-    /// The plans of requests `(rows, cached, blocks)` in call row order, keeping `kept`.
-    fn plan(
+    /// The tables of requests `(rows, cached, blocks)` in call row order, keeping `kept`.
+    fn pack(
         requests: &[(Range<usize>, usize, &[u32])],
         kept: &[usize],
-    ) -> Result<Plans<Windows>, Error> {
+    ) -> Result<Tables<Windows>, Error> {
         tiled(requests, kept, Tiling::Adaptive)
     }
 
     /// One-row requests attend as items from row 0, each writing its next slot; a prompt request
     /// is a chunk after them, with its history, first row and a table entry per block.
     #[test]
-    fn plans_items_then_chunks() -> Result<(), Error> {
-        let plans = plan(
+    fn packs_items_then_chunks() -> Result<(), Error> {
+        let tables = pack(
             &[
                 (0..1, 30, &[4, 5]),
                 (1..2, 5, &[9]),
@@ -247,21 +247,21 @@ mod tests {
             ],
             &[0, 1, 21],
         )?;
-        assert_eq!(plans.positions[..4], [30, 5, 40, 41]);
-        assert_eq!(plans.positions[22], 22);
+        assert_eq!(tables.positions[..4], [30, 5, 40, 41]);
+        assert_eq!(tables.positions[22], 22);
         assert_eq!(
-            plans.slots[..2],
+            tables.slots[..2],
             [(5 * 16 + 14) * SLOT, (9 * 16 + 5) * SLOT]
         );
-        assert_eq!(plans.slots[2], (3 * 16 + 8) * SLOT);
-        assert_eq!(plans.decode, [[0, 1, 30, 0, 2], [1, 1, 5, 16, 1]]);
+        assert_eq!(tables.slots[2], (3 * 16 + 8) * SLOT);
+        assert_eq!(tables.decode, [[0, 1, 30, 0, 2], [1, 1, 5, 16, 1]]);
         let padded = |ids: &[i32]| {
             let mut table = ids.to_vec();
             table.resize(RUN, ids[ids.len() - 1]);
             table
         };
-        assert_eq!(plans.history, [padded(&[4, 5]), padded(&[9])].concat());
-        let chunks = &plans.chunks;
+        assert_eq!(tables.history, [padded(&[4, 5]), padded(&[9])].concat());
+        let chunks = &tables.chunks;
         assert_eq!(chunks.count, 1);
         assert_eq!((chunks.q[0], chunks.h[0], chunks.start[0]), (20, 40, 2));
         assert_eq!(
@@ -273,42 +273,42 @@ mod tests {
                 .iter()
                 .all(|&h| h == 40)
         );
-        assert_eq!(plans.selected, [0, ROW, 21 * ROW]);
+        assert_eq!(tables.selected, [0, ROW, 21 * ROW]);
         Ok(())
     }
 
     /// Under a fixed tiling every row of every request is an item over its request's blocks, in
-    /// call row order, and no prompt chunk is planned.
+    /// call row order, and no prompt chunk is packed.
     #[test]
-    fn plans_every_row_an_item_under_a_fixed_tiling() -> Result<(), Error> {
+    fn packs_every_row_an_item_under_a_fixed_tiling() -> Result<(), Error> {
         let requests = [(0..1, 30, &[4, 5][..]), (1..4, 15, &[1, 2][..])];
-        let plans = tiled(&requests, &[0, 3], Tiling::Fixed)?;
+        let tables = tiled(&requests, &[0, 3], Tiling::Fixed)?;
         let rows = [
             [0, 1, 30, 0, 2],
             [1, 1, 15, 16, 1],
             [2, 1, 16, 16, 2],
             [3, 1, 17, 16, 2],
         ];
-        assert_eq!((plans.decode, plans.chunks.count), (rows.to_vec(), 0));
-        assert_eq!(plans.positions[..4], [30, 15, 16, 17]);
+        assert_eq!((tables.decode, tables.chunks.count), (rows.to_vec(), 0));
+        assert_eq!(tables.positions[..4], [30, 15, 16, 17]);
         Ok(())
     }
 
     /// The selected rows follow the kept order, not the call rows' order.
     #[test]
     fn selects_rows_in_kept_order() -> Result<(), Error> {
-        let plans = plan(&[(0..1, 3, &[7]), (1..4, 0, &[2])], &[3, 0])?;
-        assert_eq!(plans.selected, [3 * ROW, 0]);
+        let tables = pack(&[(0..1, 3, &[7]), (1..4, 0, &[2])], &[3, 0])?;
+        assert_eq!(tables.selected, [3 * ROW, 0]);
         Ok(())
     }
 
-    /// A call that keeps no row selects none and still plans its rows.
+    /// A call that keeps no row selects none and still packs its rows.
     #[test]
-    fn plans_an_empty_selection() -> Result<(), Error> {
-        let plans = plan(&[(0..3, 0, &[2])], &[])?;
-        assert!(plans.selected.is_empty());
+    fn packs_an_empty_selection() -> Result<(), Error> {
+        let tables = pack(&[(0..3, 0, &[2])], &[])?;
+        assert!(tables.selected.is_empty());
         assert_eq!(
-            (plans.chunks.count, plans.positions[..3].to_vec()),
+            (tables.chunks.count, tables.positions[..3].to_vec()),
             (1, vec![0, 1, 2])
         );
         Ok(())
@@ -317,7 +317,7 @@ mod tests {
     /// A call past the launch's rows or prompt chunks is refused with the bound's own message.
     #[test]
     fn refuses_what_a_launch_cannot_hold() {
-        let rows = plan(&[(0..65, 0, &[1, 2, 3, 4, 5])], &[]).unwrap_err();
+        let rows = pack(&[(0..65, 0, &[1, 2, 3, 4, 5])], &[]).unwrap_err();
         assert!(matches!(rows, Error::InvalidInput(_)));
         assert_eq!(rows.to_string(), "live rows exceed the compiled envelope");
         let three = [
@@ -325,7 +325,7 @@ mod tests {
             (2..4, 0, &[2][..]),
             (4..6, 0, &[3][..]),
         ];
-        let chunks = plan(&three, &[]).unwrap_err();
+        let chunks = pack(&three, &[]).unwrap_err();
         assert!(matches!(chunks, Error::Unsupported { .. }));
         assert_eq!(
             chunks.to_string(),

@@ -65,7 +65,7 @@ async fn check(
         .to_host::<m![{ Chip }, PackedCap, Width]>(&mut device.pdma)
         .await?
         .into_vec();
-    let all: Vec<_> = tokens(&x.plan).collect();
+    let all: Vec<_> = tokens(&x.packing).collect();
     let text = all.len() - AUDIO - VIDEO;
     let parity = [
         ("text", 0..text),

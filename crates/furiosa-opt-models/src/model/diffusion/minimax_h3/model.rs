@@ -16,7 +16,8 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent as AudioLatent, Patch},
     joint::{Chip, HIDDEN_SHAPE, HiddenHbm, HiddenLayout},
     packing::{
-        AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, Plan, VIDEO_TOKENS,
+        AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, Packing,
+        VIDEO_TOKENS,
     },
     video as video_kernel,
 };
@@ -59,7 +60,7 @@ impl fmt::Debug for StepContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("StepContext")
-            .field("plan", &self.state.request.plan)
+            .field("packing", &self.state.request.packing)
             .field("time", &self.time)
             .finish()
     }
@@ -143,12 +144,12 @@ impl Model {
         let core = self.core.check()?;
         let mut state = self.state.lock().await;
         let (request, sample) = Self::prepare_step(core, &mut state, device, input).await?;
-        let plan = request.request.plan;
+        let packing = request.request.packing;
         let rows = core
             .denoiser()
             .forward(core.denoiser_weights(), device, request, sample)
             .await?;
-        Self::finish_velocities(device, &mut state, plan, rows).await
+        Self::finish_velocities(device, &mut state, packing, rows).await
     }
 
     /// Runs the embedding stage over device tensors, returning joint hidden rows and step context.
@@ -213,7 +214,7 @@ impl Model {
         let core = self.core.check()?;
         let input = checked_hidden(hidden)?;
         let mut state = self.state.lock().await;
-        let plan = context.state.request.plan;
+        let packing = context.state.request.packing;
         let rows = core
             .denoiser()
             .head(
@@ -224,7 +225,7 @@ impl Model {
                 input,
             )
             .await?;
-        Self::finish_velocities(device, &mut state, plan, rows).await
+        Self::finish_velocities(device, &mut state, packing, rows).await
     }
 
     /// Encodes 1D I32 device token IDs `[tokens]` into `[tokens, Condition::SIZE]` BF16 on device.
@@ -330,14 +331,19 @@ impl Model {
             Some(current) => current,
             None => Memo {
                 request: core
-                    .prepare(device, step.plan, &step.positions, &input.condition)
+                    .prepare(device, step.packing, &step.positions, &input.condition)
                     .await?,
                 key: step.key,
             },
         };
         let memo = memo.insert(current);
-        video.split::<VideoRows>(step.plan, &step.video, Modality::Video, Patch::SIZE)?;
-        audio.split::<AudioRows>(step.plan, &step.audio, Modality::Audio, AudioLatent::SIZE)?;
+        video.split::<VideoRows>(step.packing, &step.video, Modality::Video, Patch::SIZE)?;
+        audio.split::<AudioRows>(
+            step.packing,
+            &step.audio,
+            Modality::Audio,
+            AudioLatent::SIZE,
+        )?;
         let sample = denoiser::Sample {
             times: upload_times(device, step.times)?,
             video: video.upload::<VideoRows, Patch>(device)?,
@@ -349,7 +355,7 @@ impl Model {
     async fn finish_velocities(
         device: &mut Device,
         state: &mut State,
-        plan: Plan,
+        packing: Packing,
         rows: Vec<HbmBuffer>,
     ) -> Result<Output, Error> {
         let [video_rows, audio_rows]: [HbmBuffer; 2] = rows.try_into().map_err(|_| {
@@ -365,10 +371,14 @@ impl Model {
             denoiser::Audio::<AudioRows>::try_from(audio_rows)
                 .map_err(Error::device("pipeline"))?,
         )?;
-        let video =
-            layout::gather::<VideoRows>(plan, state.video.values()?, Modality::Video, Patch::SIZE)?;
+        let video = layout::gather::<VideoRows>(
+            packing,
+            state.video.values()?,
+            Modality::Video,
+            Patch::SIZE,
+        )?;
         let audio = layout::gather::<AudioRows>(
-            plan,
+            packing,
             state.audio.values()?,
             Modality::Audio,
             AudioLatent::SIZE,
@@ -425,7 +435,7 @@ type Core = components::Components<
 type Request = denoiser::State<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
 
 struct Checked {
-    plan: Plan,
+    packing: Packing,
     times: [f32; 2],
     positions: Vec<[f64; 3]>,
     video: Vec<f32>,
@@ -434,7 +444,7 @@ struct Checked {
 }
 
 impl Checked {
-    fn validate_shapes(input: &Input) -> Result<(Plan, &Tensor, &Tensor, &Tensor), Error> {
+    fn validate_shapes(input: &Input) -> Result<(Packing, &Tensor, &Tensor, &Tensor), Error> {
         check_replicated(&input.time, "time")?;
         if input.time.dtype() != Dtype::F32 || input.time.shape() != [2] {
             return Err(invalid(format!(
@@ -445,7 +455,7 @@ impl Checked {
         }
         check_replicated(&input.condition, "condition")?;
         let tokens = rows(&input.condition, "condition", Dtype::Bf16, Condition::SIZE)?;
-        let plan = Capacity::default().plan(tokens)?;
+        let packing = Capacity::default().pack(tokens)?;
         let Latent::AudioVideo {
             video,
             audio,
@@ -476,19 +486,19 @@ impl Checked {
                 audio.shape()
             )));
         }
-        if rows(position, "position", Dtype::F64, 3)? != plan.key_count() {
+        if rows(position, "position", Dtype::F64, 3)? != packing.key_count() {
             return Err(invalid(format!(
                 "position must be F64 [{}, 3], not {} {:?}",
-                plan.key_count(),
+                packing.key_count(),
                 position.dtype(),
                 position.shape()
             )));
         }
-        Ok((plan, video, audio, position))
+        Ok((packing, video, audio, position))
     }
 
     async fn new(device: &mut Device, input: &Input) -> Result<Self, Error> {
-        let (plan, video, audio, position) = Self::validate_shapes(input)?;
+        let (packing, video, audio, position) = Self::validate_shapes(input)?;
         let time_host = input
             .time
             .to_host(device)
@@ -511,7 +521,7 @@ impl Checked {
             .await
             .map_err(Error::device("pipeline"))?;
         let raw_positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(pos_host.bytes()?);
-        let positions = layout::positions(plan, &raw_positions)?;
+        let positions = layout::positions(packing, &raw_positions)?;
         let video_host = video
             .to_host(device)
             .await
@@ -525,7 +535,7 @@ impl Checked {
             positions: raw_positions,
         };
         Ok(Self {
-            plan,
+            packing,
             times,
             positions,
             video: bytemuck::pod_collect_to_vec(video_host.bytes()?),
@@ -606,14 +616,14 @@ impl Staging {
 
     fn split<R: AxisName>(
         &mut self,
-        plan: Plan,
+        packing: Packing,
         source: &[f32],
         modality: Modality,
         width: usize,
     ) -> Result<(), Error> {
         let target = bytemuck::try_cast_slice_mut::<u8, f32>(&mut self.rows)
             .map_err(|error| Error::Internal(format!("pinned FP32 staging: {error:?}")))?;
-        layout::split_into::<R>(plan, source, modality, width, target)
+        layout::split_into::<R>(packing, source, modality, width, target)
     }
 
     fn upload<R: AxisName, W: AxisName>(

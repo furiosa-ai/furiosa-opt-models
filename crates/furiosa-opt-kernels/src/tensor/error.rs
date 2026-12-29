@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::TryReserveError, fmt};
 
-/// Why a layout, a launch plan or an upload was refused or failed.
+/// Why a layout, a launch or an upload was refused or failed.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {

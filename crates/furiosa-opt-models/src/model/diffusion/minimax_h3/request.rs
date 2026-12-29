@@ -2,7 +2,7 @@
 
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    Rotation, RowInputs, joint, packing::Plan,
+    Rotation, RowInputs, joint, packing::Packing,
 };
 use furiosa_opt_std::prelude::*;
 
@@ -10,7 +10,7 @@ pub(super) use furiosa_opt_kernels::models::diffusion::minimax_h3::request::{Inp
 
 /// Host geometry stays outside device arguments; numerical entries borrow only `inputs`.
 pub(super) struct Request<R: AxisName, K: AxisName, T, A, V> {
-    pub(super) plan: Plan,
+    pub(super) packing: Packing,
     pub(super) inputs: Inputs<R, K, T, A, V>,
     pub(super) joint: joint::Request,
 }
@@ -21,7 +21,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R,
         prepared: Prepared<R, K, T, A, V>,
         device: &mut Device,
     ) -> Result<Self, Error> {
-        let plan = prepared.plan();
+        let packing = prepared.packing();
         let blocks = prepared.blocks().upload(device).await?;
         let rows = RowInputs::upload(device, prepared.rows()).await?;
         let joint = prepared.upload_joint(device).await?;
@@ -40,7 +40,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Request<R,
             .map_err(Error::device("pipeline"))?;
         let inputs = Inputs::new(blocks, rows, Rotation { low, high }, visible);
         Ok(Self {
-            plan,
+            packing,
             inputs,
             joint,
         })

@@ -10,7 +10,7 @@ use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{Denoiser, launch as kernel},
     embeddings::{self, Chips, Condition as Encoded, Width},
-    packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
+    packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing},
     transformer,
 };
 use furiosa_opt_kernels::ops::functional::attention::flash;
@@ -30,7 +30,7 @@ type Hidden<const N: usize> = HbmTensor<bf16, Chips, m![{ Symbol<Span<N, N>> }, 
 
 /// Completed chip-local text remains bound to the geometry that selected its rows.
 pub(super) struct Text<T: AxisName> {
-    pub(super) plan: Plan,
+    pub(super) packing: Packing,
     pub(super) rows: HbmTensor<bf16, Chips, m![T, Width]>,
 }
 
@@ -51,7 +51,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     /// Validates text capacity and primes conditioning entries on `device`.
     pub(super) fn new(device: &mut Device) -> Result<Self, Error> {
         let capacity = Capacity::new(N)?;
-        if N > DEFAULT_MAX_TEXT || !N.is_multiple_of(64) || T::SIZE < capacity.plan(N)?.text_rows()
+        if N > DEFAULT_MAX_TEXT || !N.is_multiple_of(64) || T::SIZE < capacity.pack(N)?.text_rows()
         {
             return Err(invalid(
                 "compiled text conditioning shapes do not hold the configured capacity",
@@ -87,15 +87,15 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
 
     /// Launch projection, refiner layer 0, refiner layer 1 and final normalization in order.
     /// Read the first of four output replicas, zero non-token rows and distribute text to the
-    /// four parts once per request. The checked plan determines each part's valid text rows.
+    /// four parts once per request. The checked packing determines each part's valid text rows.
     pub(super) async fn prepare(
         &self,
         weights: &Denoiser<Hbm>,
         device: &mut Device,
-        plan: Plan,
+        packing: Packing,
         rows: Vec<HbmBuffer>,
     ) -> Result<Text<T>, Error> {
-        let metadata = Arc::new(block_on(Prepared::<N>::new(plan, rows)?.upload(device))?);
+        let metadata = Arc::new(block_on(Prepared::<N>::new(packing, rows)?.upload(device))?);
         for row in metadata.rows.iter() {
             row.ready()
                 .await
@@ -165,12 +165,12 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         // chip-local text parts, leaving every non-token row zero.
         let mut parts = vec![bf16::from_bits(0); PARTS * T::SIZE * Width::SIZE];
         for chip in 0..PARTS {
-            let span = plan
+            let span = packing
                 .part(chip)
-                .expect("checked four-part plan")
+                .expect("checked four-part packing")
                 .span(Modality::Text);
             for row in span.valid_rows() {
-                let token = plan
+                let token = packing
                     .token(chip, row)
                     .expect("valid text rows have semantic tokens");
                 let source = token.modality_row() * Width::SIZE;
@@ -185,14 +185,14 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 .into_future(),
         )
         .map_err(Error::device("text conditioner"))?;
-        Ok(Text { plan, rows })
+        Ok(Text { packing, rows })
     }
 
     /// Maximum conditioning storage, including independently allocated encoder rows. That
     /// source form also covers the framework's smaller single-upload row-view representation.
     /// Metadata copies initialize their own constants; no kernel reads the sizing rows.
     pub(super) fn workspace_bytes(&self, device: &mut Device) -> Result<usize, Error> {
-        let plan = Capacity::new(N)?.plan(N)?;
+        let packing = Capacity::new(N)?.pack(N)?;
         super::memory::measure(device, |device| {
             let rows = (0..N)
                 .map(|_| {
@@ -201,7 +201,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                         .map_err(Error::device("text conditioner"))
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let metadata = block_on(Prepared::<N>::new(plan, rows)?.upload(device))?;
+            let metadata = block_on(Prepared::<N>::new(packing, rows)?.upload(device))?;
             Workspace::allocate(device, Arc::new(metadata))
         })
     }
@@ -244,8 +244,8 @@ struct Prepared<const N: usize> {
 }
 
 impl<const N: usize> Prepared<N> {
-    fn new(plan: Plan, rows: Vec<HbmBuffer>) -> Result<Self, Error> {
-        if plan.capacity().max_text() != N || rows.len() != plan.text_tokens() {
+    fn new(packing: Packing, rows: Vec<HbmBuffer>) -> Result<Self, Error> {
+        if packing.capacity().max_text() != N || rows.len() != packing.text_tokens() {
             return Err(invalid(
                 "encoder rows or capacity differ from the conditioning request",
             ));
@@ -258,7 +258,7 @@ impl<const N: usize> Prepared<N> {
             .into();
         let offsets = (0..N)
             .map(|row| {
-                row.min(plan.text_tokens())
+                row.min(packing.text_tokens())
                     .checked_mul(Encoded::SIZE)
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| i32::try_from(v).ok())
@@ -268,7 +268,7 @@ impl<const N: usize> Prepared<N> {
         Ok(Self {
             rows,
             offsets,
-            tokens: plan.text_tokens(),
+            tokens: packing.text_tokens(),
         })
     }
 

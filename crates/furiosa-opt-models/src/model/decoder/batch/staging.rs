@@ -1,7 +1,7 @@
 //! A call's operands in device buffers of its own: its compact history, live row count and
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
-use super::Plan;
+use super::Packed;
 use crate::Error;
 use crate::tensor::{Rows, alias, copy_buffers};
 use furiosa_opt_kernels::models::decoder::{FIELDS, History};
@@ -31,7 +31,7 @@ impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
     }
 }
 
-impl<A> Plan<'_, A> {
+impl<A> Packed<'_, A> {
     /// Stages the call for at most `R` rows, a copy on every chip of `Chips`, and `reads` (values
     /// and capacities in words) in one transfer, with a view of each; the history is
     /// cache `cache`'s.
@@ -306,9 +306,9 @@ mod tests {
                     },
                 ],
             )?;
-            let plan = Plan::<()>::new(&batch, &limits, &[&cache])?;
+            let packed = Packed::<()>::new(&batch, &limits, &[&cache])?;
             let read = vec![5, 6, 7];
-            let (staged, views) = plan
+            let (staged, views) = packed
                 .stage::<Envelope, Tables, Chips>(&mut device, &[(read.clone(), 70)], 0)
                 .await?;
             let tokens = words(&mut device, &staged.tokens).await?;

@@ -1,7 +1,7 @@
-//! One call of a decoder: its requests validated and planned on the host, then its operands
+//! One call of a decoder: its requests validated and packed on the host, then its operands
 //! staged on the device.
 //!
-//! - `Batch::new` refuses operands that do not fit their sequences, and `Plan::new` a call its
+//! - `Batch::new` refuses operands that do not fit their sequences, and `Packed::new` a call its
 //!   decoder or cache does not serve. Neither reads a token ID: the IDs stay on the device, and the
 //!   framework keeps each one in the vocabulary.
 //! - The call's rows are the appended rows of its one-row requests, then of the others, each in
@@ -28,15 +28,15 @@ use std::{collections::HashSet, ops::Range};
 /// Rotary positions are F32 values, exact below this.
 const POSITIONS: usize = 1 << 24;
 
-/// The plan of one call: every request's appended rows, in request order, and the adapters `A`
+/// One packed call: every request's appended rows, in request order, and the adapters `A`
 /// they run with.
-pub(crate) struct Plan<'a, A> {
+pub(crate) struct Packed<'a, A> {
     /// Each cache's compact history, in spec order.
     compact: Vec<compact::Descriptor>,
     /// Each request's token IDs and the call rows they fill.
     tokens: Vec<(Rows<i32, m![1]>, Range<usize>)>,
     /// Each cache's appended rows of every request in call row order: what a launch's
-    /// attention front plans.
+    /// attention front reads.
     appended: Vec<Vec<operands::Appended>>,
     /// The call rows the call returns, in order.
     kept: Vec<usize>,
@@ -44,8 +44,8 @@ pub(crate) struct Plan<'a, A> {
     adapters: Option<Binding<'a, A>>,
 }
 
-impl<'a, A> Plan<'a, A> {
-    /// Plan `batch` on `caches`, one for each spec of `limits` in order, on the host alone; refuses
+impl<'a, A> Packed<'a, A> {
+    /// Pack `batch` on `caches`, one for each spec of `limits` in order, on the host alone; refuses
     /// a call the decoder does not serve or that breaks a limit.
     pub(crate) fn new(batch: &'a Batch, limits: &Limits, caches: &[&Cache]) -> Result<Self, Error>
     where
@@ -67,11 +67,11 @@ impl<'a, A> Plan<'a, A> {
         let blocks: Vec<usize> = (limits.cache.iter())
             .map(|spec| match spec {
                 Spec::Paged { block_size, .. } => Ok(*block_size),
-                Spec::Recurrent { .. } => Err(unsupported("a call plans paged caches")),
+                Spec::Recurrent { .. } => Err(unsupported("a call takes paged caches")),
             })
             .collect::<Result<_, Error>>()?;
         if blocks.is_empty() {
-            return Err(unsupported("a call plans paged caches"));
+            return Err(unsupported("a call takes paged caches"));
         }
         let ids = match batch.input() {
             Input::Ids(ids) => ids,
@@ -310,7 +310,7 @@ mod tests {
         }))
     }
 
-    /// `count` token IDs on the device; a plan reads none of them.
+    /// `count` token IDs on the device; packing reads none of them.
     fn ids(device: &Device, count: usize) -> Result<Tensor, Error> {
         Tensor::<device::Dram>::empty(device, vec![count], Dtype::I32)
     }
@@ -334,13 +334,13 @@ mod tests {
         Batch::new(input, Position::Sequential, sequences)
     }
 
-    /// A plan of unit-typed adapters.
-    fn plan<'a>(
+    /// A packed call of unit-typed adapters.
+    fn pack<'a>(
         batch: &'a Batch,
         limits: &Limits,
         caches: &[&Cache],
-    ) -> Result<Plan<'a, ()>, Error> {
-        Plan::new(batch, limits, caches)
+    ) -> Result<Packed<'a, ()>, Error> {
+        Packed::new(batch, limits, caches)
     }
 
     /// A request's blocks past those its positions use are not checked: a block ID outside the
@@ -351,14 +351,14 @@ mod tests {
         let limits = limits(4);
         let cache = Cache::new(&device, &limits.cache[0], 8)?;
         let call = batch(&device, vec![sequence(&[7, 5, 99], 3, 2)])?;
-        plan(&call, &limits, &[&cache])?;
+        pack(&call, &limits, &[&cache])?;
         Ok(())
     }
 
-    /// A call over a whole-history cache and a sliding-window cache plans each cache's history from
+    /// A call over a whole-history cache and a sliding-window cache packs each cache's history from
     /// its own table; a call must hold both caches, and a request a table for each.
     #[test]
-    fn plans_every_cache() -> Result<(), Error> {
+    fn packs_every_cache() -> Result<(), Error> {
         let device = device()?;
         let mut limits = limits(4);
         limits.cache.push(Spec::Paged {
@@ -373,7 +373,7 @@ mod tests {
         let caches = [&caches[0], &caches[1]];
         let mut seq = sequence(&[7, 5], 3, 2);
         let missing = batch(&device, vec![seq.clone()])?;
-        let error = plan(&missing, &limits, &caches).err();
+        let error = pack(&missing, &limits, &caches).err();
         assert!(matches!(error, Some(Error::InvalidInput(_))));
         seq.cache.push(Table::Paged(vec![1, 6]));
         let call = batch(&device, vec![seq])?;
@@ -384,13 +384,13 @@ mod tests {
                 "cache was allocated for another model",
             ),
         ] {
-            let error = plan(&call, &limits, caches).err().expect(message);
+            let error = pack(&call, &limits, caches).err().expect(message);
             assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
-        let planned = plan(&call, &limits, &caches)?;
+        let packed = pack(&call, &limits, &caches)?;
         axes![Segments = 1, Blocks = 64, Kept = 1];
         for (at, ids) in [(0, [7, 5]), (1, [1, 6])] {
-            let [_, blocks, _, _] = planned.compact[at].arrays::<Segments, Blocks, Kept>()?;
+            let [_, blocks, _, _] = packed.compact[at].arrays::<Segments, Blocks, Kept>()?;
             assert_eq!(blocks[..2], ids);
         }
         Ok(())
@@ -417,7 +417,7 @@ mod tests {
             ],
         )?;
         let kept = [0, 3, 4, 6, 7];
-        assert_eq!(plan(&call, &limits, &[&cache])?.kept(), kept);
+        assert_eq!(pack(&call, &limits, &[&cache])?.kept(), kept);
         Ok(())
     }
 
@@ -502,7 +502,7 @@ mod tests {
             ),
         ];
         for (call, limits, cache, message) in cases {
-            let error = plan(&call, limits, &[cache]).err().expect(message);
+            let error = pack(&call, limits, &[cache]).err().expect(message);
             assert!(
                 matches!(&error, Error::InvalidInput(reason) if reason == message),
                 "{message}: {error}"
@@ -513,7 +513,7 @@ mod tests {
             ..sequence(&[7], 0, 1)
         };
         let empty_call = batch(&device, vec![empty])?;
-        assert!(plan(&empty_call, &limits, &[&cache])?.kept().is_empty());
+        assert!(pack(&empty_call, &limits, &[&cache])?.kept().is_empty());
         Ok(())
     }
 
@@ -560,7 +560,7 @@ mod tests {
             (embedding_override, "embedding overrides are not served"),
         ];
         for (call, message) in cases {
-            let error = plan(&call, &limits, &[&cache]).err().expect(message);
+            let error = pack(&call, &limits, &[&cache]).err().expect(message);
             assert!(
                 matches!(&error, Error::Unsupported { reason, .. } if reason == message),
                 "{message}: {error}"
@@ -580,11 +580,11 @@ mod tests {
                 .map(|spec| Cache::new(&device, spec, 8))
                 .collect::<Result<Vec<_>, _>>()?;
             let caches: Vec<&Cache> = caches.iter().collect();
-            let error = plan(&plain_call, &layered, &caches).err().expect("a spec");
+            let error = pack(&plain_call, &layered, &caches).err().expect("a spec");
             assert!(matches!(error, Error::Unsupported { .. }), "{layered:?}");
             assert_eq!(
                 error.to_string(),
-                "batch: unsupported, a call plans paged caches",
+                "batch: unsupported, a call takes paged caches",
                 "{layered:?}"
             );
         }
@@ -617,18 +617,18 @@ mod tests {
                 with(2, a1.clone()),
             ],
         )?;
-        let planned = Plan::<u32>::new(&shared, &limits, &[&cache])?;
-        assert_eq!(planned.adapters().unwrap().held(), [&1u32, &2u32]);
+        let packed = Packed::<u32>::new(&shared, &limits, &[&cache])?;
+        assert_eq!(packed.adapters().unwrap().held(), [&1u32, &2u32]);
 
         let too_many = batch(&device, vec![with(0, a1.clone()), with(1, a2), with(2, a3)])?;
-        let error = Plan::<u32>::new(&too_many, &limits, &[&cache])
+        let error = Packed::<u32>::new(&too_many, &limits, &[&cache])
             .err()
             .expect("more adapters than compiled");
         assert!(matches!(error, Error::InvalidInput(_)));
         assert_eq!(error.to_string(), "call holds more adapters than compiled");
 
         let mismatched = batch(&device, vec![with(0, a1)])?;
-        let error = Plan::<()>::new(&mismatched, &limits, &[&cache])
+        let error = Packed::<()>::new(&mismatched, &limits, &[&cache])
             .err()
             .expect("adapter for another model");
         assert!(matches!(error, Error::InvalidInput(_)));

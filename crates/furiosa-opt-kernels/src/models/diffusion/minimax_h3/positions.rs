@@ -4,10 +4,10 @@
 //! position per valid token. This module does not generate positions or infer their units.
 //! Rotation rows follow compact query work, including identity padding, inside the allocation
 //! envelope. Visibility instead describes the video/audio/text key prefix: K/V placement must
-//! use the packed key order from [`Plan::key_runs`], not query or upstream position order.
+//! use the packed key order from [`Packing::key_runs`], not query or upstream position order.
 
 use super::host::filled;
-use super::packing::{self, Plan};
+use super::packing::{self, Packing};
 use crate::Error;
 use half::bf16;
 use std::mem::size_of;
@@ -27,19 +27,19 @@ const HALF: usize = HEAD / 2;
 ///
 /// Semantic tokens land at [`packing::Token::query_row`]. All modality padding, work guards,
 /// and unused allocation rows have finite identity coefficients. Identity does not grant
-/// visibility: only the first [`Plan::key_count`] packed keys are visible.
+/// visibility: only the first [`Packing::key_count`] packed keys are visible.
 #[derive(Debug)]
 pub struct Positions {
-    plan: Plan,
+    packing: Packing,
     low: Vec<bf16>,
     high: Vec<bf16>,
     visibility: Vec<bf16>,
 }
 
 impl Positions {
-    /// Prepare supplied positions for `plan`, preserving FP32 arithmetic before BF16 rounding.
+    /// Prepare supplied positions for `packing`, preserving FP32 arithmetic before BF16 rounding.
     ///
-    /// `upstream` must contain exactly `plan.key_count()` triples, excluding upstream sequence
+    /// `upstream` must contain exactly `packing.key_count()` triples, excluding upstream sequence
     /// padding. A padded framework input must first select its valid prefix. `theta` is the
     /// checked configuration's positive finite FP32 rotary base. Each coordinate narrows to
     /// FP32 before multiplication by `1 / theta.powf(j / 16)`; sine and cosine are evaluated
@@ -47,13 +47,13 @@ impl Positions {
     ///
     /// Shape arithmetic, all input coordinates, frequencies and resulting phases are checked
     /// before allocating output buffers. Allocation failure returns [`Error::OutOfMemory`].
-    pub fn new(plan: Plan, upstream: &[[f64; AXES]], theta: f32) -> Result<Self, Error> {
-        let rotation_len = elements(plan.capacity().query_capacity(), HEAD, "rotation")?;
-        let visibility_len = elements(plan.capacity().key_rows(), 1, "visibility")?;
-        if upstream.len() != plan.key_count() {
+    pub fn new(packing: Packing, upstream: &[[f64; AXES]], theta: f32) -> Result<Self, Error> {
+        let rotation_len = elements(packing.capacity().query_capacity(), HEAD, "rotation")?;
+        let visibility_len = elements(packing.capacity().key_rows(), 1, "visibility")?;
+        if upstream.len() != packing.key_count() {
             return Err(Error::invalid(format!(
                 "positions: expected {} valid upstream triples, found {}",
-                plan.key_count(),
+                packing.key_count(),
                 upstream.len()
             )));
         }
@@ -89,8 +89,8 @@ impl Positions {
             high[HALF..].fill(bf16::ONE);
         }
         for part in 0..packing::PARTS {
-            for local_row in 0..plan.packed_rows() {
-                let Some(token) = plan.token(part, local_row) else {
+            for local_row in 0..packing.packed_rows() {
+                let Some(token) = packing.token(part, local_row) else {
                     continue;
                 };
                 let position = upstream[token.upstream_row()];
@@ -107,23 +107,23 @@ impl Positions {
                 }
             }
         }
-        visibility[..plan.key_count()].fill(bf16::ONE);
+        visibility[..packing.key_count()].fill(bf16::ONE);
         Ok(Self {
-            plan,
+            packing,
             low,
             high,
             visibility,
         })
     }
 
-    pub fn plan(&self) -> &Plan {
-        &self.plan
+    pub fn packing(&self) -> &Packing {
+        &self.packing
     }
 
-    /// Allocation shape for each replicated rotation table; active work is `plan.query_rows()`.
+    /// Allocation shape for each replicated rotation table; active work is `packing.query_rows()`.
     #[cfg(test)]
     fn rotation_shape(&self) -> [usize; 2] {
-        [self.plan.capacity().query_capacity(), HEAD]
+        [self.packing.capacity().query_capacity(), HEAD]
     }
 
     pub(super) fn low(&self) -> &[bf16] {
@@ -135,16 +135,17 @@ impl Positions {
         &self.high
     }
 
-    /// Move the plan, `[low, high]` rotation images, and visibility image into host upload storage.
-    pub fn into_parts(self) -> (Plan, [Vec<bf16>; 2], Vec<bf16>) {
-        (self.plan, [self.low, self.high], self.visibility)
+    /// Move the packing, `[low, high]` rotation images, and visibility image into host upload
+    /// storage.
+    pub fn into_parts(self) -> (Packing, [Vec<bf16>; 2], Vec<bf16>) {
+        (self.packing, [self.low, self.high], self.visibility)
     }
 
     /// Row-major visibility image matching `ops::functional::attention::flash::Visible`. Attention's runtime
-    /// key limit is `plan.key_count()`, not this allocation's full span count or query work.
+    /// key limit is `packing.key_count()`, not this allocation's full span count or query work.
     #[cfg(test)]
     fn visibility_shape(&self) -> [usize; 2] {
-        [self.plan.capacity().key_spans(), packing::KEY_SPAN]
+        [self.packing.capacity().key_spans(), packing::KEY_SPAN]
     }
 
     #[cfg(test)]
@@ -173,15 +174,15 @@ mod tests {
     use super::*;
     use packing::Capacity;
 
-    fn input(plan: Plan) -> Vec<[f64; AXES]> {
-        vec![[0.0; AXES]; plan.key_count()]
+    fn input(packing: Packing) -> Vec<[f64; AXES]> {
+        vec![[0.0; AXES]; packing.key_count()]
     }
 
     #[test]
     fn matches_independent_trigonometry_and_preserves_unrotated_pairs() {
-        let plan = Capacity::new(128).unwrap().plan(2).unwrap();
-        let supplied = vec![[1.0, 2.0, 3.0]; plan.key_count()];
-        let positions = Positions::new(plan, &supplied, 65_536.0).unwrap();
+        let packing = Capacity::new(128).unwrap().pack(2).unwrap();
+        let supplied = vec![[1.0, 2.0, 3.0]; packing.key_count()];
+        let positions = Positions::new(packing, &supplied, 65_536.0).unwrap();
         // With theta = 2^16, frequency j is exactly 2^-j. Evaluate the known
         // coordinates in FP64 independently of the production FP32 frequency/trig path.
         for (axis, coordinate) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
@@ -206,14 +207,14 @@ mod tests {
 
     #[test]
     fn paired_tables_rotate_each_axis_in_the_expected_direction() {
-        let plan = Capacity::default().plan(1).unwrap();
-        let mut supplied = input(plan);
+        let packing = Capacity::default().pack(1).unwrap();
+        let mut supplied = input(packing);
         supplied[0] = [
             std::f64::consts::FRAC_PI_2,
             0.0,
             -std::f64::consts::FRAC_PI_2,
         ];
-        let positions = Positions::new(plan, &supplied, 1.0).unwrap();
+        let positions = Positions::new(packing, &supplied, 1.0).unwrap();
         for (pair, expected) in [(0, [-3.0, 2.0]), (16, [2.0, 3.0]), (32, [3.0, -2.0])] {
             let rotated = [pair, pair + 64].map(|lane| {
                 2.0 * positions.low()[lane].to_f32() + 3.0 * positions.high()[lane].to_f32()
@@ -227,15 +228,15 @@ mod tests {
     #[test]
     fn places_upstream_positions_at_independently_derived_compact_addresses() {
         for (text, t, g) in [(77, 32, 9472), (129, 48, 9728), (2048, 512, 9984)] {
-            let plan = Capacity::default().plan(text).unwrap();
+            let packing = Capacity::default().pack(text).unwrap();
             let supplied: Vec<_> = (0..text + 414 + 37296)
                 .map(|row| [row as f64 / 32.0, 0.0, 0.0])
                 .collect();
-            let positions = Positions::new(plan, &supplied, 1.0).unwrap();
+            let positions = Positions::new(packing, &supplied, 1.0).unwrap();
             assert_eq!(positions.rotation_shape(), [41984, 128]);
             assert_eq!(positions.low().len(), 41984 * 128);
             assert_eq!(positions.high().len(), positions.low().len());
-            assert_eq!(*positions.plan(), plan);
+            assert_eq!(*positions.packing(), packing);
             assert!(
                 positions.visibility()[..text + 414 + 37296]
                     .iter()
@@ -273,8 +274,8 @@ mod tests {
 
     #[test]
     fn padding_guards_and_allocation_tail_are_finite_identity_and_invisible() {
-        let plan = Capacity::default().plan(129).unwrap();
-        let positions = Positions::new(plan, &input(plan), 10_000.0).unwrap();
+        let packing = Capacity::default().pack(129).unwrap();
+        let positions = Positions::new(packing, &input(packing), 10_000.0).unwrap();
         let mut semantic = vec![false; 41984];
         for (count, start, stride) in [(129, 0, 48), (414, 48, 112), (37296, 160, 9328)] {
             for row in 0..count {
@@ -310,11 +311,11 @@ mod tests {
 
     #[test]
     fn narrows_coordinates_before_trigonometry_and_preserves_signed_zero() {
-        let plan = Capacity::default().plan(1).unwrap();
-        let mut supplied = input(plan);
+        let packing = Capacity::default().pack(1).unwrap();
+        let mut supplied = input(packing);
         // A value that narrows to exactly one in FP32 must produce the same bits as one.
         supplied[0] = [1.0 + f64::from(f32::EPSILON) / 4.0, -0.0, 0.0];
-        let positions = Positions::new(plan, &supplied, 1.0).unwrap();
+        let positions = Positions::new(packing, &supplied, 1.0).unwrap();
         assert_eq!(positions.low()[0], bf16::from_f32(1.0_f32.cos()));
         assert_eq!(positions.low()[80].to_bits(), 0x8000);
         assert_eq!(positions.high()[16].to_bits(), 0);
@@ -324,14 +325,14 @@ mod tests {
 
     #[test]
     fn rejects_missing_extra_and_non_finite_upstream_positions() {
-        let plan = Capacity::default().plan(1).unwrap();
-        let supplied = input(plan);
-        let error = Positions::new(plan, &supplied[..supplied.len() - 1], 1.0).unwrap_err();
+        let packing = Capacity::default().pack(1).unwrap();
+        let supplied = input(packing);
+        let error = Positions::new(packing, &supplied[..supplied.len() - 1], 1.0).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
         let mut extra = supplied.clone();
         extra.push([0.0; AXES]);
         assert!(
-            Positions::new(plan, &extra, 1.0)
+            Positions::new(packing, &extra, 1.0)
                 .unwrap_err()
                 .to_string()
                 .contains("triples")
@@ -340,7 +341,7 @@ mod tests {
             let mut bad = supplied.clone();
             let middle = bad.len() / 2;
             bad[middle][2] = coordinate;
-            let error = Positions::new(plan, &bad, 1.0).unwrap_err();
+            let error = Positions::new(packing, &bad, 1.0).unwrap_err();
             assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains("FP32 phases"));
         }
@@ -348,18 +349,18 @@ mod tests {
 
     #[test]
     fn rejects_bad_bases_and_finite_inputs_with_non_finite_fp32_phases() {
-        let plan = Capacity::default().plan(1).unwrap();
-        let mut supplied = input(plan);
+        let packing = Capacity::default().pack(1).unwrap();
+        let mut supplied = input(packing);
         for theta in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1)] {
             assert!(
-                Positions::new(plan, &supplied, theta)
+                Positions::new(packing, &supplied, theta)
                     .unwrap_err()
                     .to_string()
                     .contains("theta")
             );
         }
         supplied[0][0] = f64::from(f32::MAX);
-        let error = Positions::new(plan, &supplied, 0.25).unwrap_err();
+        let error = Positions::new(packing, &supplied, 0.25).unwrap_err();
         assert!(error.to_string().contains("FP32 phases"));
     }
 
@@ -368,7 +369,7 @@ mod tests {
         let gather =
             usize::MAX / (8 * packing::GATHER_BODY) * packing::GATHER_BODY + packing::GATHER_HEAD;
         let capacity = Capacity::with_gather_rows(1, gather).unwrap();
-        let error = Positions::new(capacity.plan(1).unwrap(), &[], 1.0).unwrap_err();
+        let error = Positions::new(capacity.pack(1).unwrap(), &[], 1.0).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
         assert!(
             error

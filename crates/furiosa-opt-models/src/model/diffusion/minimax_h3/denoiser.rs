@@ -70,7 +70,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
         request: request::Request<R, K, T, A, V>,
         text: condition::Text<T>,
     ) -> Result<Self, Error> {
-        if request.plan != text.plan {
+        if request.packing != text.packing {
             return Err(Error::InvalidInput(
                 "conditioned text geometry differs from the denoising request".into(),
             ));

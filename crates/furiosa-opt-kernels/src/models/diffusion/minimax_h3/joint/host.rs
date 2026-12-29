@@ -1,6 +1,6 @@
 //! Host images of a block's checkpoint tensors and of a request, in the block's device layouts.
 
-use super::super::packing::Plan;
+use super::super::packing::Packing;
 use super::mapping::{
     AdalnLayout, Chip, ChipAxis, DownLayout, Head, HeadNormLayout, JoinedCap, KeySpan, KeySpans,
     LocalCap, ModRows, NormLayout, Ones, OutLayout, QkvLayout, Row, RowTile, Time, TimeFeatures,
@@ -68,14 +68,14 @@ impl BlockWeights {
 }
 
 impl Request {
-    /// The request's metadata from its packing `plan` and `rotation`, 64 cosines then 64 sines a
+    /// The request's metadata from its `packing` and `rotation`, 64 cosines then 64 sines a
     /// joined row.
     pub async fn upload(
         device: &mut Device,
-        plan: &Plan,
+        packing: &Packing,
         rotation: &[bf16],
     ) -> Result<Self, Error> {
-        let (local_rows, text_rows) = (plan.work_rows(), plan.text_rows());
+        let (local_rows, text_rows) = (packing.work_rows(), packing.text_rows());
         let joined = CHIPS * local_rows;
         assert!(
             local_rows.is_multiple_of(RowTile::SIZE)
@@ -85,7 +85,7 @@ impl Request {
             "the blocks take whole row tiles, whole text groups, and one angle row a joined row"
         );
         let token = |chip, row| {
-            if plan.token(chip, row).is_some() {
+            if packing.token(chip, row).is_some() {
                 ONE
             } else {
                 ZERO

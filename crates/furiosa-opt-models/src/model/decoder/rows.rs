@@ -5,7 +5,7 @@
 //! - Each row brings its own cache slot and history: the blocks of the positions it attends.
 
 use super::batch::{Appended, place};
-use super::{Cache, Limits, Output, Plan, Root, Rows, Tiling, Tree, cache};
+use super::{Cache, Limits, Output, Packed, Root, Rows, Tiling, Tree, cache};
 use crate::tensor::{Tensor, alias, copy_buffers};
 use crate::{Error, model::forward};
 use furiosa_opt_kernels::Optimized;
@@ -257,19 +257,19 @@ trait Grouped<const S: usize, const F: usize>: Sync {
     }
 }
 
-/// Runs the call `batch` plans on `model` and returns its kept rows' tokens.
+/// Runs the call `batch` packs on `model` and returns its kept rows' tokens.
 async fn run<T: Grouped<S, F>, A, const S: usize, const F: usize>(
     model: &T,
     device: &mut Device,
     caches: &[&Cache],
-    batch: Plan<'_, A>,
+    batch: Packed<'_, A>,
 ) -> Result<Rows<i32, m![1]>, Error>
 where
     Own<T::Sliding>: Send,
     Own<T::Full>: Send,
 {
     let &[sliding, full] = caches else {
-        unreachable!("a planned call holds the two caches its limits list");
+        unreachable!("a packed call holds the two caches its limits list");
     };
     let mut sliding =
         sliding.lend(|buffers| -> Result<[Own<T::Sliding>; S], Error> { layers(buffers) })?;
@@ -387,7 +387,7 @@ impl Root for muse_glimmer::ForCausalLM {
         &self,
         device: &mut Device,
         caches: &[&Cache],
-        batch: Plan<'_, Tree<Self>>,
+        batch: Packed<'_, Tree<Self>>,
         _: Tiling,
     ) -> Result<Rows<i32, m![1]>, Error> {
         run::<Self, _, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>(
@@ -454,7 +454,7 @@ impl Root for large::ForCausalLM {
         &self,
         device: &mut Device,
         caches: &[&Cache],
-        batch: Plan<'_, Tree<Self>>,
+        batch: Packed<'_, Tree<Self>>,
         _: Tiling,
     ) -> Result<Rows<i32, m![1]>, Error> {
         run::<Self, _, { large::SLIDING }, { large::FULL }>(self, device, caches, batch).await

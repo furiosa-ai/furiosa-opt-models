@@ -6,7 +6,7 @@
 
 use super::batch::{Appended, place};
 use super::rows::{keep, selected, tokens, words};
-use super::{Cache, Limits, Output, Plan, Root, Rows, Tiling, Tree, cache};
+use super::{Cache, Limits, Output, Packed, Root, Rows, Tiling, Tree, cache};
 use crate::tensor::{Dtype, alias};
 use crate::{Error, model::forward};
 use furiosa_opt_kernels::Optimized;
@@ -220,12 +220,12 @@ impl Root for ForCausalLM {
         &self,
         device: &mut Device,
         caches: &[&Cache],
-        batch: Plan<'_, Tree<Self>>,
+        batch: Packed<'_, Tree<Self>>,
         tiling: Tiling,
     ) -> Result<Rows<i32, m![1]>, Error> {
         const WORD: usize = size_of::<i32>();
         let &[cache] = caches else {
-            unreachable!("a planned call holds the one cache its limits list");
+            unreachable!("a packed call holds the one cache its limits list");
         };
         let mut blocks = cache.lend(|layers| {
             let layers = (layers.iter())

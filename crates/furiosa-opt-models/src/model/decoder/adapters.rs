@@ -427,7 +427,7 @@ impl Adapter<device::Dram> {
     }
 }
 
-/// The adapters of a call that `Plan::new` checked, bound to the call: the adapter of each slot,
+/// The adapters of a call that `Packed::new` checked, bound to the call: the adapter of each slot,
 /// a slot the caller left empty holding the first adapter it holds, and each call row's slot.
 pub(crate) struct Binding<'a, A> {
     held: [&'a A; SLOTS],

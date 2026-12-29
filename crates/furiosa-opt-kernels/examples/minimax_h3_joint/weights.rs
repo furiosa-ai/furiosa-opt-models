@@ -9,7 +9,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::joint::{
     TimeStep, Width, host::BlockSource,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
-    Capacity, DEFAULT_GATHER_ROWS, Modality, Plan,
+    Capacity, DEFAULT_GATHER_ROWS, Modality, Packing,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::positions::Positions;
 use furiosa_opt_std::prelude::*;
@@ -109,15 +109,15 @@ fn read<const N: usize, T>(path: &Path, value: fn([u8; N]) -> T) -> std::io::Res
 }
 
 /// The tokens in upstream order: text, audio, then video.
-pub fn tokens(plan: &Plan) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub fn tokens(packing: &Packing) -> impl Iterator<Item = (usize, usize)> + '_ {
     [Modality::Text, Modality::Audio, Modality::Video]
         .into_iter()
-        .flat_map(move |modality| (0..).map_while(move |row| plan.locate(modality, row)))
+        .flat_map(move |modality| (0..).map_while(move |row| packing.locate(modality, row)))
         .map(|token| (token.part(), token.local_row()))
 }
 
 pub struct Inputs {
-    pub plan: Plan,
+    pub packing: Packing,
     pub request: Request,
     pub hidden: HiddenHbm,
     pub time: TimeHbm,
@@ -132,13 +132,13 @@ pub async fn upload_inputs(
 ) -> Result<Inputs, Box<dyn std::error::Error>> {
     let positions = read(&dir.join("positions.f64"), f64::from_le_bytes)?;
     let positions = positions.as_chunks::<3>().0;
-    let plan = Capacity::default().plan(positions.len() - AUDIO - VIDEO)?;
-    let (_, [rotation, _], _) = Positions::new(plan, positions, 10000.0)?.into_parts();
+    let packing = Capacity::default().pack(positions.len() - AUDIO - VIDEO)?;
+    let (_, [rotation, _], _) = Positions::new(packing, positions, 10000.0)?.into_parts();
     let rotation: Vec<bf16> = rotation
         .into_iter()
         .map(|value| bf16::from_bits(value.to_bits()))
         .collect();
-    let request = Request::upload(device, &plan, &rotation).await?;
+    let request = Request::upload(device, &packing, &rotation).await?;
 
     let time = read(&dir.join("time.f32"), f32::from_le_bytes)?;
     let rows = read(&dir.join(format!("hidden_{block}.bf16")), |bytes| {
@@ -147,9 +147,9 @@ pub async fn upload_inputs(
     let cap = DEFAULT_GATHER_ROWS;
     let mut hidden = vec![bf16::from_f32(f32::NAN); CHIPS * cap * WIDTH];
     for chip in hidden.chunks_exact_mut(cap * WIDTH) {
-        chip[..plan.work_rows() * WIDTH].fill(bf16::from_f32(3.0));
+        chip[..packing.work_rows() * WIDTH].fill(bf16::from_f32(3.0));
     }
-    for (row, (chip, local)) in rows.chunks_exact(WIDTH).zip(tokens(&plan)) {
+    for (row, (chip, local)) in rows.chunks_exact(WIDTH).zip(tokens(&packing)) {
         hidden[(chip * cap + local) * WIDTH..][..WIDTH].copy_from_slice(row);
     }
     let hidden: PackedHbm = HostTensor::<bf16, m![{ Chip }, PackedCap, Width]>::from_vec(hidden)
@@ -161,7 +161,7 @@ pub async fn upload_inputs(
             .await?;
     let (hidden, time) = launch(enter, (device, &request, &hidden, &time)).await?;
     Ok(Inputs {
-        plan,
+        packing,
         request,
         hidden,
         time,

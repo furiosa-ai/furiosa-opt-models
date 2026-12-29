@@ -18,9 +18,9 @@ Listed by how much each removes.
 
 | Tool | Example |
 | --- | --- |
-| Axis-typed shapes | `geometry::Hidden<const N: usize>` in [`ops/functional/attention/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/attention/mod.rs) |
+| Axis-typed shapes | `tensor::axis::Rows<const N: usize>` in [`tensor/axis.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/axis.rs) |
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
-| Phantom types | `Rows<D, Row>` in [`model/decoder/batch/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/batch/mod.rs) |
+| Phantom types | `Rows<D, Row>` in [`tensor/rows.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/tensor/rows.rs) |
 | Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
 | Checked constructors | `qwen3::Size<N>` from its `Config` in [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) |
 | Typestate | Call order as one type per state |

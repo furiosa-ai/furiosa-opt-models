@@ -387,7 +387,7 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
     use crate::checkpoint::{Checkpoint, LeafOp, Load, Loader, PatchOp, Path, Transfer, View};
-    use crate::model::decoder::{Cache, Limits, Output, Plan, Root};
+    use crate::model::decoder::{Cache, Limits, Output, Packed, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::decoder::{Tiling, form, qwen3};
@@ -456,14 +456,14 @@ pub(super) mod tests {
         const CHIPS: usize = 2;
 
         fn limits(_: Tiling) -> Limits {
-            unreachable!("a registry test plans no call")
+            unreachable!("a registry test packs no call")
         }
 
         async fn call(
             &self,
             _: &mut Device,
             _: &[&Cache],
-            _: Plan<'_, Infallible>,
+            _: Packed<'_, Infallible>,
             _: Tiling,
         ) -> Result<Rows<i32, m![1]>, Error> {
             unreachable!("a registry test calls no decoder")

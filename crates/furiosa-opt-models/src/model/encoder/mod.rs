@@ -11,7 +11,7 @@
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
 //! container.
 
-mod plan;
+mod pack;
 mod run;
 
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
