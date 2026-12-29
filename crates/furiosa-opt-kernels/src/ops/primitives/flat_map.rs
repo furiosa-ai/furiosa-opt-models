@@ -92,11 +92,11 @@ where
     }
 }
 
-/// Scatters `updates`, a row for every offset, into the table it returns. Two offsets that name one
+/// Scatters `updates`, a row for every offset, into the table in place. Two offsets that name one
 /// row leave either row's values.
 impl<'a, D, Chip, Rows, Width, Index, Cluster, Slice, Elem>
     Module<(
-        HbmTensor<D, Chip, m![{ Rows }, Width]>,
+        HbmTensorViewMut<'a, D, Chip, m![{ Rows }, Width]>,
         &'a HbmTensor<i32, Chip, Index>,
         DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
     )> for FlatMap<HbmTensor<D, Chip, m![{ Rows }, Width]>>
@@ -110,22 +110,20 @@ where
     Slice: M,
     Elem: M,
 {
-    type Output = HbmTensor<D, Chip, m![{ Rows }, Width]>;
+    type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (mut table, offsets, updates): (
-            HbmTensor<D, Chip, m![{ Rows }, Width]>,
+        (table, offsets, updates): (
+            HbmTensorViewMut<'a, D, Chip, m![{ Rows }, Width]>,
             &'a HbmTensor<i32, Chip, Index>,
             DmTensorView<'a, D, Chip, Cluster, Slice, Elem>,
         ),
     ) -> Self::Output {
         table
-            .view_mut()
             .scatter::<Rows, m![Width]>()
             .by_byte_offsets::<Index>(offsets.view())
             .from_dm_view(&mut device.tdma, updates);
-        table
     }
 }

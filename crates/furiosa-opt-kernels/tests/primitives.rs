@@ -422,19 +422,13 @@ async fn maps_zips_folds_and_scans_words() {
 }
 
 type Rows = Hbm<bf16, m![Chosen, Value]>;
-type Moved = (
-    Rows,
-    Rows,
-    Table<bf16>,
-    Table<bf16>,
-    (Table<bf16>, Table<bf16>),
-);
+type Moved = (Rows, Rows, Table<bf16>, (Table<bf16>, Table<bf16>));
 
 #[device(chip = 1)]
 fn moves(
     device: &mut Device,
     table: &Table<bf16>,
-    into: Table<bf16>,
+    into: &mut Table<bf16>,
     offsets: &Hbm<i32, m![Chosen]>,
     live: &Hbm<i32, m![1]>,
 ) -> Moved {
@@ -442,10 +436,10 @@ fn moves(
     let live = live.extent::<m![Chosen]>();
     let chosen = FlatMap::<Tile>::new().forward(device, (table, offsets));
     let few = FlatMap::<Tile>::new().forward(device, (table, offsets, Prefix::new(live)));
-    let into = FlatMap::<Table<bf16>>::new().forward(device, (into, offsets, chosen.view()));
+    FlatMap::<Table<bf16>>::new().forward(device, (into.view_mut(), offsets, chosen.view()));
 
     let whole = Contramap::<Whole<bf16>, Tdma>::new().forward(device, table);
-    let mut stored = Contramap::<Table<bf16>, Tdma>::new().forward(device, &into);
+    let mut stored = Contramap::<Table<bf16>, Tdma>::new().forward(device, &*into);
     Contramap::<Table<bf16>, Tdma>::new().forward(
         device,
         (
@@ -455,11 +449,10 @@ fn moves(
         ),
     );
     let [first, second] =
-        Contramap::<[Table<bf16>; 2], Tdma>::new().forward(device, [table, &into]);
+        Contramap::<[Table<bf16>; 2], Tdma>::new().forward(device, [table, &*into]);
     (
         chosen.to_hbm(&mut device.tdma),
         few.to_hbm(&mut device.tdma),
-        into,
         stored,
         (first, second),
     )
@@ -471,18 +464,18 @@ async fn moves_the_rows_that_indices_and_counts_name() {
     let mut device = open(moves.topology());
     let (table, before) = (values(64 * 128, 7), values(64 * 128, 13));
     let from = store(&mut device, table.clone()).await;
-    let into = store(&mut device, before.clone()).await;
+    let mut into = store(&mut device, before.clone()).await;
     let offsets = CHOSEN.map(|row| (row * 128 * size_of::<bf16>()) as i32);
     let offsets = store(&mut device, offsets.to_vec()).await;
     let live = store(&mut device, vec![LIVE as i32]).await;
-    let results = launch(moves, (&mut device, &from, into, &offsets, &live))
+    let results = launch(moves, (&mut device, &from, &mut into, &offsets, &live))
         .await
         .unwrap();
     let chosen = load(&mut device, results.0).await;
     let few = load(&mut device, results.1).await;
-    let scattered = load(&mut device, results.2).await;
-    let stored = load(&mut device, results.3).await;
-    let (first, second) = results.4;
+    let scattered = load(&mut device, into).await;
+    let stored = load(&mut device, results.2).await;
+    let (first, second) = results.3;
     let copies = [
         load(&mut device, first).await,
         load(&mut device, second).await,
