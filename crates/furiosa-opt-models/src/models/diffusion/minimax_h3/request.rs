@@ -16,11 +16,6 @@ use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
-pub(super) type Inputs = request::Inputs<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Prepared = request::Prepared<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-/// Refined text rows of each chip.
-pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
-
 /// One prompt packed on the host: the values its placement copies, and its encoded rows.
 pub(crate) struct Prompt {
     packing: Packing,
@@ -84,13 +79,6 @@ pub(crate) struct Request {
     text: OnceCell<Text>,
 }
 
-type Coefficients =
-    HbmTensor<bf16, Chips, m![{ Symbol<Pieces<JointRows, PARTS>> }, { Symbol<flash::Head> }]>;
-
-/// Counts a request uploads one by one: 4 of spans, 1 of blocks, 4 of keys with 3 for each run,
-/// and 10 of rows.
-const COUNTS: usize = 19 + 3 * KEY_RUNS;
-
 impl Request {
     pub(super) fn packing(&self) -> Packing {
         self.packing
@@ -138,6 +126,18 @@ impl Request {
     }
 }
 
+pub(super) type Inputs = request::Inputs<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+type Prepared = request::Prepared<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+/// Refined text rows of each chip.
+pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
+
+type Coefficients =
+    HbmTensor<bf16, Chips, m![{ Symbol<Pieces<JointRows, PARTS>> }, { Symbol<flash::Head> }]>;
+
+/// Counts a request uploads one by one: 4 of spans, 1 of blocks, 4 of keys with 3 for each run,
+/// and 10 of rows.
+const COUNTS: usize = 19 + 3 * KEY_RUNS;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +146,7 @@ mod tests {
 
     /// The bytes reserved for a request's metadata are those its placement takes.
     #[tokio::test]
-    async fn reserves_the_bytes_a_placement_takes() -> Result<(), Error> {
+    async fn reserves_placement_bytes() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
         let envelope = Envelope::<JointRows, KeySpans>::new(Capacity::default())?;
         let packing = envelope.check_maximum::<TextRows, AudioRows, VideoRows>()?;

@@ -471,7 +471,7 @@ mod tests {
 
     /// A config and options alone give the spec, or the refusal of an option the decoder lacks.
     #[test]
-    fn describes_a_decoder_from_its_config() {
+    fn reads_decoder_config() {
         let checkpoint = Checkpoint {
             configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
             ..Default::default()

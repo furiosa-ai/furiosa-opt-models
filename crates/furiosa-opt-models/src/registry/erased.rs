@@ -146,7 +146,7 @@ mod tests {
     /// An overwrite refused for its delta, or while a replaced model aliases the weights, leaves them
     /// readable and writable, from tensors of either host memory.
     #[test]
-    fn a_refused_overwrite_leaves_loaded_parameters() -> Result<(), Error> {
+    fn keeps_refused_parameters() -> Result<(), Error> {
         let tensors = |tensors: &[(&str, usize)]| {
             let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];

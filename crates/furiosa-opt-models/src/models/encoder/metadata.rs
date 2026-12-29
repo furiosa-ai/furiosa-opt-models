@@ -132,7 +132,7 @@ mod tests {
 
     /// Launches hold every row of every item once and in order, and none more than the largest.
     #[test]
-    fn covers_every_row_once_in_order() {
+    fn covers_every_row() {
         const LARGEST: usize = 2304;
         for counts in [
             &[256, 256, 2304][..],
@@ -157,7 +157,7 @@ mod tests {
 
     /// A position of the table is taken and the first one past it refused.
     #[test]
-    fn refuses_positions_past_the_table() {
+    fn refuses_distant_positions() {
         validate_positions([&[1119, 1119]], 1120).unwrap();
         for position in [[1120, 0], [0, 1120]] {
             assert!(matches!(

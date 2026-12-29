@@ -24,6 +24,82 @@ pub(crate) mod minimax_h3;
 
 pub use super::Options;
 
+/// Diffusion pipeline root in memory `X`.
+pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
+
+impl Diffusion<host::Storage> {
+    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
+    /// `options` without opening a device.
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
+        let source = checkpoint.view();
+        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
+        minimax_h3::Inputs::read(source)?;
+        Ok(Self::from_state(Pipeline {
+            spec: Spec {
+                architecture: listed.architecture,
+                size: listed.size,
+                chips: listed.chips,
+                max_num_seqs: 1,
+                boundary: None,
+            },
+            parameters: Arc::new(Parameters::read_by(
+                checkpoint.clone(),
+                listed.scope,
+                |checkpoint, _, _| {
+                    let source = checkpoint.view();
+                    minimax_h3::HostParameters::from_inputs(
+                        source,
+                        minimax_h3::Inputs::read(source)?,
+                    )
+                },
+            )),
+        }))
+    }
+}
+
+impl<X> Diffusion<X> {
+    /// Text encoder view retaining this pipeline.
+    pub fn text(&self) -> Text<X> {
+        Text(self.shared())
+    }
+
+    /// Named denoiser expert views retaining this pipeline.
+    pub fn experts(&self) -> BTreeMap<String, Denoiser<X>> {
+        let denoiser = Denoiser::new(self.shared());
+        BTreeMap::from([("default".to_owned(), denoiser)])
+    }
+
+    /// Video VAE decoder view retaining this pipeline.
+    pub fn video(&self) -> Vae<X> {
+        Vae {
+            shared: self.shared(),
+            media: Media::Video,
+        }
+    }
+
+    /// Optional audio VAE decoder view retaining this pipeline.
+    pub fn audio(&self) -> Option<Vae<X>> {
+        Some(Vae {
+            shared: self.shared(),
+            media: Media::Audio,
+        })
+    }
+
+    fn shared(&self) -> Shared<X> {
+        Shared {
+            parameters: Arc::clone(&self.state.parameters),
+            _memory: PhantomData,
+        }
+    }
+}
+
+impl Diffusion<device::Dram> {
+    /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+    pub fn metadata(&self, input: &Input) -> Result<Metadata<host::Dram>, Error> {
+        Metadata::pack(&self.shared(), input)
+    }
+}
+
 /// Capabilities, topology, concurrency, and optional noise-schedule boundary of a [`Diffusion`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +121,13 @@ pub struct Input {
     pub position: Tensor<host::Dram>,
 }
 
+/// Device operands of one denoising step.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub time: Tensor,
+    pub latent: Latent,
+}
+
 /// Noisy latents of one denoising step, in device memory.
 #[derive(Clone, Debug)]
 pub enum Latent {
@@ -60,13 +143,6 @@ pub enum Latent {
     AudioVideo { video: Tensor, audio: Tensor },
 }
 
-/// Device operands of one denoising step.
-#[derive(Clone, Debug)]
-pub struct Step {
-    pub time: Tensor,
-    pub latent: Latent,
-}
-
 /// Velocity outputs of one denoising step, in device memory.
 #[derive(Clone, Debug)]
 pub enum Output {
@@ -74,44 +150,6 @@ pub enum Output {
     Video(Tensor),
     /// Joint video and audio velocity tensors.
     AudioVideo { video: Tensor, audio: Tensor },
-}
-
-/// The pipeline's parameters in memory `X`, which a root and its component views share.
-struct Shared<X> {
-    parameters: Arc<Parameters<minimax_h3::Model>>,
-    _memory: PhantomData<X>,
-}
-
-impl<X> Clone for Shared<X> {
-    fn clone(&self) -> Self {
-        Self {
-            parameters: Arc::clone(&self.parameters),
-            _memory: PhantomData,
-        }
-    }
-}
-
-impl<X> fmt::Debug for Shared<X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Shared")
-            .field("memory", &self._memory)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Shared<device::Dram> {
-    /// The placed pipeline, refused once a failed overwrite may have torn it.
-    fn model(&self) -> Result<&minimax_h3::Model, Error> {
-        self.parameters.loaded()
-    }
-}
-
-/// The metadata of a request in the memory it is in.
-#[derive(Clone)]
-enum Conditioning {
-    Host(Arc<minimax_h3::Prompt>),
-    Dram(Arc<minimax_h3::Request>),
 }
 
 /// The metadata of one request in memory `X`, which its every denoising step reads: its packed
@@ -123,15 +161,6 @@ pub struct Metadata<X = device::Dram> {
     conditioning: Conditioning,
     pipeline: Shared<device::Dram>,
     _memory: PhantomData<X>,
-}
-
-impl<X> fmt::Debug for Metadata<X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Metadata")
-            .field("memory", &self._memory)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Metadata<host::Dram> {
@@ -174,126 +203,12 @@ impl Metadata<device::Dram> {
     }
 }
 
-/// Diffusion pipeline root in memory `X`.
-pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
-
-impl<X> Diffusion<X> {
-    /// Text encoder view retaining this pipeline.
-    pub fn text(&self) -> Text<X> {
-        Text(self.shared())
-    }
-
-    /// Named denoiser expert views retaining this pipeline.
-    pub fn experts(&self) -> BTreeMap<String, Denoiser<X>> {
-        let denoiser = Denoiser::new(self.shared());
-        BTreeMap::from([("default".to_owned(), denoiser)])
-    }
-
-    /// Video VAE decoder view retaining this pipeline.
-    pub fn video(&self) -> Vae<X> {
-        Vae {
-            shared: self.shared(),
-            media: Media::Video,
-        }
-    }
-
-    /// Optional audio VAE decoder view retaining this pipeline.
-    pub fn audio(&self) -> Option<Vae<X>> {
-        Some(Vae {
-            shared: self.shared(),
-            media: Media::Audio,
-        })
-    }
-
-    fn shared(&self) -> Shared<X> {
-        Shared {
-            parameters: Arc::clone(&self.state.parameters),
-            _memory: PhantomData,
-        }
-    }
-}
-
-impl Diffusion<host::Storage> {
-    /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
-    /// `options` without opening a device.
-    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let source = checkpoint.view();
-        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
-        minimax_h3::Inputs::read(source)?;
-        Ok(Self::from_state(Pipeline {
-            spec: Spec {
-                architecture: listed.architecture,
-                size: listed.size,
-                chips: listed.chips,
-                max_num_seqs: 1,
-                boundary: None,
-            },
-            parameters: Arc::new(Parameters::read_by(
-                checkpoint.clone(),
-                listed.scope,
-                |checkpoint, _, _| {
-                    let source = checkpoint.view();
-                    minimax_h3::HostParameters::from_inputs(
-                        source,
-                        minimax_h3::Inputs::read(source)?,
-                    )
-                },
-            )),
-        }))
-    }
-}
-
-impl Diffusion<device::Dram> {
-    /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
-    pub fn metadata(&self, input: &Input) -> Result<Metadata<host::Dram>, Error> {
-        Metadata::pack(&self.shared(), input)
-    }
-}
-
-/// What a diffusion pipeline root holds, whose component views share its parameters.
-pub struct Pipeline {
-    spec: Spec,
-    parameters: Arc<Parameters<minimax_h3::Model>>,
-}
-
-impl Pipeline {
-    fn with(&self, parameters: Parameters<minimax_h3::Model>) -> Self {
-        Self {
-            spec: self.spec,
-            parameters: Arc::new(parameters),
-        }
-    }
-}
-
-impl Lifecycle for Pipeline {
-    type Spec = Spec;
-
-    fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
-    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
-        Ok(self.with(self.parameters.to_host(device)?))
-    }
-
-    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
-        minimax_h3::Model::check_placement(device.placement())?;
-        Ok(self.with(self.parameters.to_device(device)?))
-    }
-
-    fn replace(
-        &self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<Self, Error> {
-        Ok(self.with(self.parameters.replace(device, updates)?))
-    }
-
-    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
-        let Some(parameters) = Arc::get_mut(&mut self.parameters) else {
-            return Err(Error::InvalidInput(super::SHARED.into()));
-        };
-        parameters.overwrite(device, updates)
+impl<X> fmt::Debug for Metadata<X> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Metadata")
+            .field("memory", &self._memory)
+            .finish_non_exhaustive()
     }
 }
 
@@ -422,12 +337,6 @@ impl Text<device::Dram> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Media {
-    Video,
-    Audio,
-}
-
 /// VAE decoder component view in memory `X`, retaining its pipeline.
 #[derive(Clone, Debug)]
 pub struct Vae<X = device::Dram> {
@@ -443,4 +352,95 @@ impl Vae<device::Dram> {
             Media::Audio => self.shared.model()?.decode_audio(device, latents).await,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Media {
+    Video,
+    Audio,
+}
+
+/// What a diffusion pipeline root holds, whose component views share its parameters.
+pub struct Pipeline {
+    spec: Spec,
+    parameters: Arc<Parameters<minimax_h3::Model>>,
+}
+
+impl Pipeline {
+    fn with(&self, parameters: Parameters<minimax_h3::Model>) -> Self {
+        Self {
+            spec: self.spec,
+            parameters: Arc::new(parameters),
+        }
+    }
+}
+
+impl Lifecycle for Pipeline {
+    type Spec = Spec;
+
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        Ok(self.with(self.parameters.to_host(device)?))
+    }
+
+    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        minimax_h3::Model::check_placement(device.placement())?;
+        Ok(self.with(self.parameters.to_device(device)?))
+    }
+
+    fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        Ok(self.with(self.parameters.replace(device, updates)?))
+    }
+
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
+        let Some(parameters) = Arc::get_mut(&mut self.parameters) else {
+            return Err(Error::InvalidInput(super::SHARED.into()));
+        };
+        parameters.overwrite(device, updates)
+    }
+}
+
+/// The pipeline's parameters in memory `X`, which a root and its component views share.
+struct Shared<X> {
+    parameters: Arc<Parameters<minimax_h3::Model>>,
+    _memory: PhantomData<X>,
+}
+
+impl Shared<device::Dram> {
+    /// The placed pipeline, refused once a failed overwrite may have torn it.
+    fn model(&self) -> Result<&minimax_h3::Model, Error> {
+        self.parameters.loaded()
+    }
+}
+
+impl<X> Clone for Shared<X> {
+    fn clone(&self) -> Self {
+        Self {
+            parameters: Arc::clone(&self.parameters),
+            _memory: PhantomData,
+        }
+    }
+}
+
+impl<X> fmt::Debug for Shared<X> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Shared")
+            .field("memory", &self._memory)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The metadata of a request in the memory it is in.
+#[derive(Clone)]
+enum Conditioning {
+    Host(Arc<minimax_h3::Prompt>),
+    Dram(Arc<minimax_h3::Request>),
 }

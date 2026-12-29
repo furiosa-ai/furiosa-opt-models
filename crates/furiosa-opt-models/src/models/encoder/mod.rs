@@ -33,9 +33,6 @@ use launch::Root;
 /// Vision encoder root, which embeds each [`Image`].
 pub type Vision<X = device::Dram> = Model<Encoding<Image>, X>;
 
-/// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<X = device::Dram> = Model<Encoding<Clip>, X>;
-
 impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
@@ -66,6 +63,9 @@ impl Vision<device::Dram> {
     }
 }
 
+/// Audio encoder root, which embeds each [`Clip`].
+pub type Audio<X = device::Dram> = Model<Encoding<Clip>, X>;
+
 impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
@@ -80,6 +80,62 @@ impl Audio<device::Dram> {
     pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
         self.state.root.forward(device, clips)
     }
+}
+
+/// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
+/// and each patch's (x, y) position in its frame.
+#[derive(Clone, Debug)]
+pub struct Image {
+    patches: Tensor,
+    positions: Vec<[i32; 2]>,
+}
+
+impl Image {
+    /// BF16 `patches`, `[count, width]`, one for each of `positions`; refuses a negative position,
+    /// as a processor's padding patches are not an image's.
+    pub fn new(patches: Tensor, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
+        let count = count(&patches)?;
+        if count != positions.len() {
+            return Err(Error::InvalidInput(format!(
+                "{count} patches do not match {} positions",
+                positions.len()
+            )));
+        }
+        if positions.iter().flatten().any(|&coordinate| coordinate < 0) {
+            return Err(Error::InvalidInput(
+                "a patch position is negative: pass the image's valid patches only".into(),
+            ));
+        }
+        Ok(Self { patches, positions })
+    }
+}
+
+/// Audio as a processor gives it: frames of samples in HBM, one row each.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    frames: Tensor,
+}
+
+impl Clip {
+    /// BF16 `frames`, `[count, width]`.
+    pub fn new(frames: Tensor) -> Result<Self, Error> {
+        count(&frames)?;
+        Ok(Self { frames })
+    }
+}
+
+/// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spec {
+    pub architecture: &'static str,
+    pub size: &'static str,
+    pub precision: Dtype,
+    pub chips: usize,
+    /// Values of an input row: a patch, or a frame of samples.
+    pub input: usize,
+    /// Values of an output row: the language model's width.
+    pub output: usize,
 }
 
 /// What a media encoder root holds.
@@ -127,48 +183,6 @@ impl<Input: Media> Lifecycle for Encoding<Input> {
     }
 }
 
-/// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
-/// and each patch's (x, y) position in its frame.
-#[derive(Clone, Debug)]
-pub struct Image {
-    patches: Tensor,
-    positions: Vec<[i32; 2]>,
-}
-
-impl Image {
-    /// BF16 `patches`, `[count, width]`, one for each of `positions`; refuses a negative position,
-    /// as a processor's padding patches are not an image's.
-    pub fn new(patches: Tensor, positions: Vec<[i32; 2]>) -> Result<Self, Error> {
-        let count = count(&patches)?;
-        if count != positions.len() {
-            return Err(Error::InvalidInput(format!(
-                "{count} patches do not match {} positions",
-                positions.len()
-            )));
-        }
-        if positions.iter().flatten().any(|&coordinate| coordinate < 0) {
-            return Err(Error::InvalidInput(
-                "a patch position is negative: pass the image's valid patches only".into(),
-            ));
-        }
-        Ok(Self { patches, positions })
-    }
-}
-
-/// Audio as a processor gives it: frames of samples in HBM, one row each.
-#[derive(Clone, Debug)]
-pub struct Clip {
-    frames: Tensor,
-}
-
-impl Clip {
-    /// BF16 `frames`, `[count, width]`.
-    pub fn new(frames: Tensor) -> Result<Self, Error> {
-        count(&frames)?;
-        Ok(Self { frames })
-    }
-}
-
 fn open<Input: Media>(
     candidates: &'static [Candidate<Options, Calls<Input>>],
     checkpoint: &Checkpoint,
@@ -187,20 +201,6 @@ fn open<Input: Media>(
         pack: listed.calls.pack,
         root: (listed.calls.open)(checkpoint.clone(), listed.scope),
     }))
-}
-
-/// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Spec {
-    pub architecture: &'static str,
-    pub size: &'static str,
-    pub precision: Dtype,
-    pub chips: usize,
-    /// Values of an input row: a patch, or a frame of samples.
-    pub input: usize,
-    /// Values of an output row: the language model's width.
-    pub output: usize,
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
@@ -235,7 +235,7 @@ mod tests {
 
     /// Each modality's widths come from the config alone.
     #[test]
-    fn reads_the_widths_of_each_modality() {
+    fn reads_modality_widths() {
         let checkpoint = Checkpoint {
             configs: [(
                 "config.json".into(),
