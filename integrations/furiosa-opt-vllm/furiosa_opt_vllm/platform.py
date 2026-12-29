@@ -46,7 +46,7 @@ class FuriosaPlatform(Platform):
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
         from vllm.model_executor.models import ModelRegistry
 
-        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.cache:Bamba")
+        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.recurrent:Bamba")
 
     @classmethod
     @override
