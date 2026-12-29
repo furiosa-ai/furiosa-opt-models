@@ -720,8 +720,8 @@ mod tests {
     /// Qwen3-0.6B's key and value heads.
     const KV_HEADS: usize = 8;
 
-    /// FNV-1a 64 digests of layer 0's codes and FP32 row scales from each framework's torch quantizer:
-    /// of the query, key and value rows joined head by head, then output, gate, up and down.
+    /// FNV-1a 64 digests of layer 0's codes and FP32 row scales, as each framework's torch quantizer
+    /// gives them: query, key and value rows joined head by head, then output, gate, up and down.
     const LAYER: [[(u64, u64); 5]; 2] = [
         [
             (9294998295025189955, 11282888862993146661),

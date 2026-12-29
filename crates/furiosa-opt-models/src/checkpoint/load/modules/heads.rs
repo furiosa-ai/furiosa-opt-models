@@ -492,7 +492,7 @@ impl<Query: Load, Key: Load, Value: Load, Output: Load, GateUp: Load, Down: Load
     }
 }
 
-// MoE TopK, Normalize, and Reduce
+// MoE TopK
 
 impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
 where
