@@ -40,10 +40,10 @@ from furiosa_opt_sglang.decoder.cache import (
 )
 from furiosa_opt_sglang.decoder.contracts import Ngram, Speculations, Standalone
 from furiosa_opt_sglang.decoder.drafter import Drafter
+from furiosa_opt_sglang.decoder.model import READ_UNSUPPORTED, Exporter, Module, Updater
 from furiosa_opt_sglang.decoder.options import load
 from furiosa_opt_sglang.decoder.speculative import Corpus
 from furiosa_opt_sglang.decoder.step import Inputs, Sampled, Token, forward
-from furiosa_opt_sglang.decoder.weights import READ_UNSUPPORTED, Exporter, Module, Updater
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.runner.canary_manager import CanaryManager

@@ -71,9 +71,9 @@ def register() -> None:
     from furiosa_opt_sglang.decoder import speculative
     from furiosa_opt_sglang.decoder.cache import BambaConfig, Mamba2Config, MambaConfig, assign
     from furiosa_opt_sglang.decoder.contracts import validate_request
+    from furiosa_opt_sglang.decoder.model import Controls, Saver
     from furiosa_opt_sglang.decoder.offload import Strategy
     from furiosa_opt_sglang.decoder.step import Sampled
-    from furiosa_opt_sglang.decoder.weights import Controls, Saver
     from furiosa_opt_sglang.encoder import admit, runner
     from furiosa_opt_sglang.worker import Worker
 

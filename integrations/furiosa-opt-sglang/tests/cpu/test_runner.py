@@ -1,6 +1,6 @@
 import inspect
 
-from furiosa_opt_sglang.decoder.weights import Module
+from furiosa_opt_sglang.decoder.model import Module
 
 
 def test_model_forward_is_inspectable() -> None:
