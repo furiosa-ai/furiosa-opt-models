@@ -15,7 +15,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::DEPTH,
     embeddings::{Chips, Condition, Latent as AudioLatent, Patch, Width},
     packing::{
-        AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, Packing,
+        AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, PARTS, Packing,
         VIDEO_TOKENS,
     },
 };
@@ -28,11 +28,6 @@ impl weights::HostWeights {
     /// Prime component entries and measure their allocations before sizing the encoder.
     /// The caller has checked `device` with [`Model::check_placement`].
     pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
-        let state = State {
-            memo: None,
-            video: Staging::new::<VideoRows, Patch>()?,
-            audio: Staging::new::<AudioRows, AudioLatent>()?,
-        };
         let core = Core::from_prepared(
             self,
             device,
@@ -43,7 +38,7 @@ impl weights::HostWeights {
         )?;
         Ok(Arc::new(Model {
             core: HbmWeights::new(core),
-            state: Mutex::new(state),
+            state: Mutex::new(State::new()),
         }))
     }
 }
@@ -107,18 +102,13 @@ impl Model {
         device: &mut Device,
         updates: View<'_>,
     ) -> Result<Arc<Self>, Error> {
-        let state = State {
-            memo: None,
-            video: Staging::new::<VideoRows, Patch>()?,
-            audio: Staging::new::<AudioRows, AudioLatent>()?,
-        };
         let core = self.core.replace(|core| {
             let delta = core.parse_delta(updates)?;
             core.replace(device, &delta)
         })?;
         Ok(Arc::new(Self {
             core,
-            state: Mutex::new(state),
+            state: Mutex::new(State::new()),
         }))
     }
 
@@ -275,7 +265,7 @@ impl Model {
         let latents = video::tiling::Latents::new(&host)?;
         let shape = video::tiling::OUTPUT_SHAPE;
         let frames = core.video().decode(device, &latents).await?;
-        let host = host_tensor(frames, &shape, Dtype::F32)?;
+        let host = host_tensor(frames, &shape)?;
         // A whole copy a chip does not fit beside the encoder, so split the channel frames.
         let mut output = Tensor::<device::Dram>::sharded(device, shape.to_vec(), 3, Dtype::F32)?;
         host.to_device(device)
@@ -299,7 +289,7 @@ impl Model {
             .map_err(Error::device("audio decoder"))?;
         let latents = audio::Latents::new(&host)?;
         let samples = core.audio().decode(device, latents).await?;
-        let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE, Dtype::F32)?;
+        let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE)?;
         host.to_device(device)
             .await
             .map_err(Error::device("audio decoder"))
@@ -369,20 +359,10 @@ impl Model {
             Modality::Audio,
             AudioLatent::SIZE,
         )?;
-        let video = upload_replicated(
-            device,
-            f32::to_buf(&video),
-            &[VIDEO_TOKENS, Patch::SIZE],
-            Dtype::F32,
-            "pipeline",
-        )?;
-        let audio = upload_replicated(
-            device,
-            f32::to_buf(&audio),
-            &[AUDIO_TOKENS, AudioLatent::SIZE],
-            Dtype::F32,
-            "pipeline",
-        )?;
+        let video = host_tensor(f32::to_buf(&video), &[VIDEO_TOKENS, Patch::SIZE])?;
+        let audio = host_tensor(f32::to_buf(&audio), &[AUDIO_TOKENS, AudioLatent::SIZE])?;
+        let video = video.to_device(device).await?;
+        let audio = audio.to_device(device).await?;
         Ok(Output::AudioVideo { video, audio })
     }
 }
@@ -391,6 +371,16 @@ struct State {
     memo: Option<Memo>,
     video: Staging,
     audio: Staging,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            memo: None,
+            video: Staging::new::<VideoRows, Patch>(),
+            audio: Staging::new::<AudioRows, AudioLatent>(),
+        }
+    }
 }
 
 struct Memo {
@@ -568,37 +558,19 @@ fn checked_hidden(hidden: &Tensor) -> Result<denoiser::Hidden<JointRows>, Error>
     alias(hidden.buffer(), ..).map_err(Error::from)
 }
 
-/// Uploads `bytes` to every chip of `device` without repeating the host buffer across chips.
-fn upload_replicated(
-    device: &mut Device,
-    bytes: Vec<u8>,
-    shape: &[usize],
-    dtype: Dtype,
-    path: &'static str,
-) -> Result<Tensor<device::Dram>, Error> {
-    let host = HostBuffer::from_vec(bytes);
-    let mut target = HbmBuffer::alloc(device, host.len()).map_err(Error::device(path))?;
-    for chip in 0..usize::from(device.topology().chips) {
-        let source = host.slice(..).map_err(Error::device(path))?;
-        let slice = target.slice_mut(chip, ..).map_err(Error::device(path))?;
-        block_on(device.pdma.to_hbm([(source, slice)]).into_future())
-            .map_err(Error::device(path))?;
-    }
-    Tensor::<device::Dram>::new(device, target, shape.to_vec(), dtype)
-}
-
 /// One modality's fixed, page-locked four-part input and output storage.
 struct Staging {
     rows: HostBuffer,
-    velocities: Option<HostBuffer>,
+    velocities: HostBuffer,
 }
 
 impl Staging {
-    fn new<R: AxisName, W: AxisName>() -> Result<Self, Error> {
-        Ok(Self {
-            rows: pinned::<R, W>()?,
-            velocities: Some(pinned::<R, W>()?),
-        })
+    fn new<R: AxisName, W: AxisName>() -> Self {
+        let bytes = PARTS * R::SIZE * W::SIZE * size_of::<f32>();
+        Self {
+            rows: HostBuffer::zero(bytes),
+            velocities: HostBuffer::zero(bytes),
+        }
     }
 
     fn split<R: AxisName>(
@@ -635,37 +607,22 @@ impl Staging {
         device: &mut Device,
         tensor: HbmTensor<f32, Chips, m![R, W]>,
     ) -> Result<(), Error> {
-        let mut host = match self.velocities.take() {
-            Some(host) => host,
-            None => pinned::<R, W>()?,
-        };
         let source = tensor.into_buffer();
-        block_on(
+        let read = block_on(
             source
                 .to_host(&mut device.pdma)
-                .output(&mut host)
+                .output(&mut self.velocities)
                 .into_future(),
-        )
-        .map_err(Error::device("pipeline"))?;
-        self.velocities = Some(host);
+        );
+        // A failed read leaves this memory unreadable, so the next step takes new memory.
+        read.inspect_err(|_| self.velocities = HostBuffer::zero(self.velocities.len()))?;
         Ok(())
     }
 
     fn values(&self) -> Result<&[f32], Error> {
-        let host = self
-            .velocities
-            .as_ref()
-            .expect("successful completed download");
-        bytemuck::try_cast_slice::<u8, f32>(host)
+        bytemuck::try_cast_slice::<u8, f32>(&self.velocities)
             .map_err(|error| Error::Internal(format!("pinned FP32 velocities: {error:?}")))
     }
-}
-
-fn pinned<R: AxisName, W: AxisName>() -> Result<HostBuffer, Error> {
-    HostTensor::<f32, m![{ Chips }, R, W]>::zero()
-        .pinned()
-        .map(HostTensor::into_buffer)
-        .map_err(Error::device("pipeline"))
 }
 
 fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times, Error> {
@@ -683,8 +640,8 @@ fn upload_times(device: &mut Device, times: [f32; 2]) -> Result<denoiser::Times,
     Ok(target)
 }
 
-fn host_tensor(bytes: Vec<u8>, shape: &[usize], dtype: Dtype) -> Result<Tensor<host::Dram>, Error> {
-    Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), dtype)
+fn host_tensor(bytes: Vec<u8>, shape: &[usize]) -> Result<Tensor<host::Dram>, Error> {
+    Tensor::<host::Dram>::new(HostBuffer::from_vec(bytes), shape.to_vec(), Dtype::F32)
 }
 
 fn invalid(message: impl Into<String>) -> Error {
