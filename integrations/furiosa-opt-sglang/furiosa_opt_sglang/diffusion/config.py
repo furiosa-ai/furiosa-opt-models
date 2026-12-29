@@ -22,11 +22,7 @@ if TYPE_CHECKING:
 
 
 class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
-    """Keep SGLang attention metadata off the transformer served by the engine."""
-
-    @override
-    def uses_subblock_attention(self, server_args: ServerArgs) -> bool:
-        return False
+    """SGLang's profile without an attention backend, as the engine runs the transformer's."""
 
     @override
     def resolve_transformer_attention_backend(self, server_args: ServerArgs) -> None:

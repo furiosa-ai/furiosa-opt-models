@@ -55,9 +55,6 @@ def register() -> None:
         LinearAttnModelSpec,
         register_linear_attn_model,
     )
-    from sglang.srt.managers.scheduler_components.weight_updater import (
-        SchedulerWeightUpdaterManager,
-    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import register_stack_strategy
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.server_args import (
@@ -77,8 +74,8 @@ def register() -> None:
     from furiosa_opt_sglang.encoder import admit, runner
     from furiosa_opt_sglang.worker import Worker
 
-    def unbound(*, device: str) -> None:
-        _ = device
+    def unbound(**_: object) -> None:
+        pass
 
     def watermark(check: Callable[[object], None], arguments: ServerArgs) -> None:
         # SGLang requires CUDA for its Triton selector; the plugin samples with its torch one.
@@ -135,7 +132,6 @@ def register() -> None:
     # SGLang's hierarchical cache builds the host tier of the engine's token pool by this strategy.
     register_stack_strategy(Strategy())
 
-    manager = f"{SchedulerWeightUpdaterManager.__module__}.{SchedulerWeightUpdaterManager.__name__}"
     for target, kind, function in (
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
@@ -191,7 +187,12 @@ def register() -> None:
             HookType.AROUND,
             saver,
         ),
-        (manager, HookType.REPLACE, Controls),
+        # The scheduler answers the weight updates that never reach a runner.
+        (
+            "sglang.srt.managers.scheduler_components.weight_updater.SchedulerWeightUpdaterManager",
+            HookType.REPLACE,
+            Controls,
+        ),
         # SGLang reads a draft's config without the draft's revision to resolve its algorithm.
         (
             "sglang.srt.arg_groups.speculative_hook.handle_speculative_decoding",

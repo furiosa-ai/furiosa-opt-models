@@ -15,6 +15,7 @@ WIDTH: Final = 1344
 HEIGHT: Final = 768
 FRAMES: Final = 124
 FPS: Final = 24
+SAMPLE_RATE: Final = 32_000
 # The token tags of the rows a video and an audio latent take.
 VIDEO: Final = 0
 AUDIO: Final = 2

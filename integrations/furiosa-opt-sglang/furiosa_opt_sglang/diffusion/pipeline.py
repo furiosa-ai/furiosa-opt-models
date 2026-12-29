@@ -18,7 +18,7 @@ from typing_extensions import override
 
 from .adapter import AudioDecoder, TextEncoder, Transformer, VideoDecoder
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
-from .inputs import CHIPS, FPS, FRAMES, HEIGHT, WIDTH
+from .inputs import CHIPS, FPS, FRAMES, HEIGHT, SAMPLE_RATE, WIDTH
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -62,9 +62,7 @@ class Admission(PipelineStage):
 class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     """Native SGLang request stages with compute and device lifetime in the engine."""
 
-    pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
-    _model_index: dict[str, Any] | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
         import furiosa_opt_models as engine
@@ -75,31 +73,27 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
 
     @override
     def _load_config(self) -> dict[str, Any]:
-        if self._model_index is None:
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-                maybe_download_model,
-                verify_model_config_and_directory,
-            )
+        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            maybe_download_model,
+            verify_model_config_and_directory,
+        )
 
-            # A modular repository also has an index; only the release marker selects a profile.
-            index = Path(self.model_path) / "model_index.json"
-            release = json.loads(index.read_text()).get("_minimax_h3") if index.is_file() else None
-            subfolder = None if isinstance(release, dict) else self.default_model_subfolder
-            # H3's video VAE weights live under source_path. The engine validates that
-            # weight tree; SGLang's flat component-weight glob is not this profile's layout.
-            model_root = maybe_download_model(
-                self.model_path,
-                allow_patterns=[f"{subfolder}/**"] if subfolder else None,
-                revision=self.server_args.revision,
-                force_diffusers_model=False,
-            )
-            self.model_path = str(Path(model_root) / subfolder) if subfolder else model_root
-            model_index = verify_model_config_and_directory(self.model_path)
-            self.release_metadata = release_metadata.MiniMaxH3ReleaseMetadata.from_model_index(
-                model_index
-            )
-            self._model_index = model_index.copy()
-        return self._model_index.copy()
+        # A modular repository also has an index; only the release marker selects a profile.
+        index = Path(self.model_path) / "model_index.json"
+        release = json.loads(index.read_text()).get("_minimax_h3") if index.is_file() else None
+        subfolder = None if isinstance(release, dict) else self.default_model_subfolder
+        # H3's video VAE weights live under source_path. The engine validates that weight tree;
+        # SGLang's flat component-weight glob is not this profile's layout.
+        root = maybe_download_model(
+            self.model_path,
+            allow_patterns=[f"{subfolder}/**"] if subfolder else None,
+            revision=self.server_args.revision,
+            force_diffusers_model=False,
+        )
+        self.model_path = str(Path(root) / subfolder) if subfolder else root
+        config = verify_model_config_and_directory(self.model_path)
+        self.release_metadata = release_metadata.MiniMaxH3ReleaseMetadata.from_model_index(config)
+        return config
 
     @override
     def load_modules(
@@ -107,18 +101,18 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     ) -> dict[str, Any]:
         import furiosa_opt_models as engine
 
-        self._load_config()
-        metadata = self.release_metadata
-        if metadata.partition != "fl2va":
+        _ = self._load_config()
+        if (partition := self.release_metadata.partition) != "fl2va":
             raise ValueError(
                 "Furiosa MiniMax H3 loads only the FL2VA partition; "
-                f"checkpoint declares {metadata.partition!r}"
+                f"checkpoint declares {partition!r}"
             )
         processor = configure_vaes(self, server_args)
+        config = server_args.pipeline_config
         if (
-            server_args.pipeline_config.output_audio_sample_rate != 32_000
-            or server_args.pipeline_config.output_audio_channels != 2
-            or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
+            config.output_audio_sample_rate != SAMPLE_RATE
+            or config.output_audio_channels != 2
+            or config.audio_vae_config.arch_config.sample_rate != SAMPLE_RATE
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
         stored = engine.Diffusion(engine.Checkpoint.open(self.model_path))
@@ -133,7 +127,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             "text_encoder": TextEncoder(owner.text(), device),
             "transformer": Transformer(owner.experts()["default"], device),
             "video_vae": VideoDecoder(owner.video(), device, processor=processor),
-            "audio_vae": AudioDecoder(audio, device, sample_rate=32_000),
+            "audio_vae": AudioDecoder(audio, device, sample_rate=SAMPLE_RATE),
         }
         return super().load_modules(server_args, modules)
 
