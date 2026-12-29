@@ -19,8 +19,8 @@ use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
-use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 use text::request::Prepared as HostPrompt;
+use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 pub(crate) use weights::{Delta, Weights};
 
 mod budget;

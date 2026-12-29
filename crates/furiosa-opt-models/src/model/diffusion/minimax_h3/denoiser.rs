@@ -8,9 +8,7 @@ use crate::Error;
 use crate::checkpoint::borrow;
 use crate::model::forward;
 use crate::tensor::alias;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{
-    self as model, DEPTH,
-};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{self as model, DEPTH};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{Launched, Submitted};
