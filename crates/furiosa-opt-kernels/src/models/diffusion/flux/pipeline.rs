@@ -20,7 +20,6 @@ use crate::{
         },
     },
 };
-use encode::rotary;
 use furiosa_opt_std::prelude::*;
 
 /// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching

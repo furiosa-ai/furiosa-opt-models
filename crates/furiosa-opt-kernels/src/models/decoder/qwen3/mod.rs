@@ -128,9 +128,9 @@ type Embed<S, X> = Embedding<
 
 /// A layer's query, key and value projections of `P` and the norm `H` of its query and key
 /// heads.
-type Heads<S, P, H, X> = NormalizedQkv<Qkv<S, P, X>, Leaf<H, X>, Leaf<H, X>>;
+type Heads<P, H, X> = NormalizedQkv<Qkv<P, X>, Leaf<H, X>, Leaf<H, X>>;
 
-type Qkv<S, P, X> = attention::Projection<
+type Qkv<P, X> = attention::Projection<
     Leaf<<P as Leaves>::Query, X>,
     Leaf<<P as Leaves>::Key, X>,
     Leaf<<P as Leaves>::Value, X>,
@@ -156,7 +156,7 @@ type Ffn<S, P, X> = swiglu::Mlp<
 /// key head, or is `()` where the family takes them as projected.
 pub type Layer<S, P, C, H, const E: usize, X> = PreNorm<
     attention::Cached<
-        Heads<S, P, H, X>,
+        Heads<P, H, X>,
         Rotary<HeadOf<S>, HeadOf<S>, C>,
         Scatter,
         Gather,
