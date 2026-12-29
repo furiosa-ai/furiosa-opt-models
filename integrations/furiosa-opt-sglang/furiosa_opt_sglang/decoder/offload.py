@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections import deque
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, cast, final
+from typing import TYPE_CHECKING, Final, NoReturn, final
 
 import torch
 from pydantic import ConfigDict, TypeAdapter
@@ -207,22 +207,17 @@ class Host(HostKVCache):
         if failure is not None:
             raise failure
 
-    @override
-    def get_data_page(self, index: int, flat: bool = True) -> torch.Tensor:
+    def unserved(self, *args: object, **kwargs: object) -> NoReturn:
         raise NotImplementedError("the engine's host pool serves no storage backend")
 
-    @override
-    def get_dummy_flat_data_page(self) -> torch.Tensor:
-        raise NotImplementedError("the engine's host pool serves no storage backend")
-
-    @override
-    def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        raise NotImplementedError("the engine's host pool serves no storage backend")
+    get_data_page = unserved
+    get_dummy_flat_data_page = unserved
+    set_from_flat_data_page = unserved
 
     @property
     def buffers(self) -> list[engine.Tensor[engine.host.Dram]]:
         """Each layer's pages, as `init_kv_buffer` allocated them."""
-        return cast("list[engine.Tensor[engine.host.Dram]]", self.kv_buffer)
+        return self.kv_buffer
 
 
 # The dtypes in which SGLang's pools name token slots.
