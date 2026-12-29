@@ -7,7 +7,6 @@
 use crate::Module;
 use crate::models::decoder::{self, Attention, Shape};
 use crate::modules::attention;
-use crate::modules::parallel::RowParallel;
 use crate::modules::{language, transformer};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
@@ -31,15 +30,11 @@ pub type Model<G = Dimensions, const S: usize = SLIDING, const F: usize = FULL> 
     Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First>,
     decoder::Position<<G as Shape>::First>,
     decoder::Attend<<G as Shape>::First, UNSCALED>,
-    RowParallel<
-        ChannelScaled<<<G as Shape>::First as Attention>::QueryWidth, <G as Shape>::Hidden>,
-    >,
+    ChannelScaled<<<G as Shape>::First as Attention>::QueryWidth, <G as Shape>::Hidden>,
     Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second>,
     decoder::Position<<G as Shape>::Second>,
     decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    RowParallel<
-        ChannelScaled<<<G as Shape>::Second as Attention>::QueryWidth, <G as Shape>::Hidden>,
-    >,
+    ChannelScaled<<<G as Shape>::Second as Attention>::QueryWidth, <G as Shape>::Hidden>,
     Scatter,
     (),
     decoder::FeedForward<

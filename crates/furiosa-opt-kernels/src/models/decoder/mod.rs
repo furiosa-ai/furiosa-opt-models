@@ -13,12 +13,10 @@ use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 #[doc(inline)]
 pub use crate::modules::lora::States;
-use crate::modules::parallel::RowParallel;
 use crate::ops;
 use crate::ops::attention::Strategy;
 #[doc(inline)]
 pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
-use crate::ops::collective::AllGather;
 #[doc(inline)]
 pub use crate::ops::index::table::{BlockIndex, FIELDS};
 use crate::ops::linear;
@@ -34,7 +32,6 @@ use crate::tensor::Chip;
 use crate::tensor::live::{self, Single};
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Transfer;
-use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 pub use projections::{BlockScaled, ChannelScaled, Dense, Leaves, Projections, Tiled, TokenScaled};
@@ -191,17 +188,16 @@ pub trait Envelope: AxisName {
     /// heads, as one projection's features are read.
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName>: M;
 
-    /// The vocabulary head of a decoder of geometry `G` on the chips of `P`.
-    type Head<G: Shape, P: Parallelism>;
+    /// The vocabulary head of a decoder of geometry `G`.
+    type Head<G: Shape>;
 }
 
-/// One row reads its query heads in projection order, and its head scores the checkpoint's tokens
-/// on every chip of the placement.
+/// One row reads its query heads in projection order, and its head scores the checkpoint's tokens.
 impl Envelope for Single {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Queries, Head];
 
-    type Head<G: Shape, P: Parallelism> = Logits<<G as Shape>::Hidden, <G as Shape>::Vocabulary, P>;
+    type Head<G: Shape> = Logits<<G as Shape>::Hidden, <G as Shape>::Vocabulary>;
 }
 
 /// Several rows hold each key/value head's query heads together, as their attention reads them;
@@ -210,61 +206,12 @@ impl<const N: usize> Envelope for live::Rows<N> {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Heads, Groups, Head];
 
-    type Head<G: Shape, P: Parallelism> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
+    type Head<G: Shape> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
 }
 
-/// Projects each chip's part of the vocabulary and gathers the parts on every chip of `P`.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct GatheredLogits<Projection, P = Parallel<1>> {
-    pub projection: Projection,
-    placement: PhantomData<P>,
-}
-
-impl<Projection, P> GatheredLogits<Projection, P> {
-    pub const fn new(projection: Projection) -> Self {
-        Self {
-            projection,
-            placement: PhantomData,
-        }
-    }
-}
-
-impl<Projection: Debug, P> Debug for GatheredLogits<Projection, P> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GatheredLogits")
-            .field("projection", &self.projection)
-            .finish()
-    }
-}
-
-impl<I, O, Projection, P> Module<I> for GatheredLogits<Projection, P>
-where
-    Projection: Module<I>,
-    AllGather<P>: Module<Projection::Output, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, input: I) -> O {
-        let partial = self.projection.forward(&mut *device, input);
-        AllGather::<P>::default().forward(device, partial)
-    }
-}
-
-/// Each row's scores of the `Vocabulary` tokens: each chip of `P` projects its part, and the parts
-/// gather on every chip.
-pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
-    linear::Affine<
-        HbmTensor<
-            bf16,
-            <P as Parallelism>::Chip,
-            m![{ Symbol<<P as Parallelism>::Local<Vocabulary>> }, Hidden],
-        >,
-        (),
-    >,
-    P,
->;
+/// Each row's scores of the `Vocabulary` tokens.
+pub type Logits<Hidden, Vocabulary> =
+    linear::Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
 
 /// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which
 /// multiplies them by the temperature of the row's position.
@@ -502,11 +449,11 @@ pub type NormalizedHeads<Projection, Count, Head, Norm> =
 pub type Position<A, D = bf16, Chips = Chip> =
     rotary::Rotary<<A as Attention>::Head, <A as Attention>::Rotated, D, Chips>;
 
-/// Grouped-query attention of group `A` over each chip's heads of placement `P`, its scores
-/// multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
-pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attention<
+/// Grouped-query attention of group `A`, its scores multiplied by `SCALE` (FP32 bits), over the
+/// windows of history a call pages.
+pub type Attend<A, const SCALE: usize> = ops::attention::Attention<
     PhantomData<(
-        <P as Parallelism>::Local<<A as Attention>::Heads>,
+        <A as Attention>::Heads,
         <A as Attention>::Groups,
         <A as Attention>::Head,
     )>,
@@ -515,6 +462,5 @@ pub type Attend<A, const SCALE: usize, P = Parallel<1>> = ops::attention::Attent
 >;
 
 /// The `Activation` of the gate projection times the up projection, both of leaf `GateUp`,
-/// projected back by `Down`, whose parts the chips of `P` sum.
-pub type FeedForward<GateUp, Activation, Down, P = Parallel<1>> =
-    Glu<GateUp, Activation, GateUp, Multiply, RowParallel<Down, P>>;
+/// projected back by `Down`.
+pub type FeedForward<GateUp, Activation, Down> = Glu<GateUp, Activation, GateUp, Multiply, Down>;

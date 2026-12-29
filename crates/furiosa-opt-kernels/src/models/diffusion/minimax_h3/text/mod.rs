@@ -78,8 +78,7 @@ pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
 pub type Mlp<P = Parallel<4>, X = Dram> = decoder::FeedForward<
     Affine<Hidden, Local<P, Intermediate>, Hidden, Intermediate, P, X>,
     Silu,
-    Affine<Local<P, Intermediate>, Hidden, Intermediate, Hidden, P, X>,
-    P,
+    RowParallel<Affine<Local<P, Intermediate>, Hidden, Intermediate, Hidden, P, X>, P>,
 >;
 
 /// A chip's `In` inputs projected to its `Out` outputs, their weight stored over the whole axes.

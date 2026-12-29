@@ -4,8 +4,8 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
-    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, ProjectedHeads,
-    Scaled, Shape, llama,
+    BaseModel, ForCausalLM, ForSequenceClassification, HeadNorm, ProjectedHeads, Scaled, Shape,
+    llama,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
@@ -62,12 +62,6 @@ impl<Body: Load, Rotary: Load, G: Shape, const LAYERS: usize, P, H> Load
 }
 
 impl<Inner: Load, Score: Load, G: Shape, P> Load for ForSequenceClassification<G, Inner, Score, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

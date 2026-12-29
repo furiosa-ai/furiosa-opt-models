@@ -4,7 +4,6 @@
 use crate::models::decoder::{self, Attention, Envelope, ProjectedHeads, Query, Shape};
 use crate::modules::attention;
 use crate::modules::language;
-use crate::modules::parallel::RowParallel;
 use crate::modules::transformer::PreNorm;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
@@ -14,15 +13,13 @@ use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, normalization::RmsNorm};
 use crate::tensor::live::Single;
-use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, placement `P`, axes `G`, `N` layers, norm `EPSILON` and
-/// score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
+/// Mistral's decoder: cache scalar `D`, axes `G`, `N` layers, norm `EPSILON` and score `SCALE` as
+/// FP32 bits, query pass `Q` and call rows `R`.
 pub type MistralForCausalLM<
     D = bf16,
-    P = Parallel<1>,
     G = Dimensions,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
@@ -30,79 +27,65 @@ pub type MistralForCausalLM<
     Q = (),
     R = Single,
 > = language::Decoder<
-    Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden, <P as Parallelism>::Chip>,
+    Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
     [PreNorm<
         attention::Cached<
-            Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, D, P, R>,
-            <Q as Query>::Position<
-                decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>,
-            >,
+            Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, D, R>,
+            <Q as Query>::Position<decoder::Position<<G as Shape>::First, D>>,
             Scatter,
             (),
-            decoder::Attend<<G as Shape>::First, SCALE, P>,
-            RowParallel<
-                Scaled<
-                    Local<P, <<G as Shape>::First as Attention>::QueryWidth>,
-                    <G as Shape>::Hidden,
-                    P,
-                >,
-                P,
-            >,
+            decoder::Attend<<G as Shape>::First, SCALE>,
+            Scaled<<<G as Shape>::First as Attention>::QueryWidth, <G as Shape>::Hidden>,
         >,
         decoder::FeedForward<
-            Scaled<<G as Shape>::Hidden, Local<P, <G as Shape>::Intermediate>, P>,
+            Scaled<<G as Shape>::Hidden, <G as Shape>::Intermediate>,
             Silu,
-            Scaled<Local<P, <G as Shape>::Intermediate>, <G as Shape>::Hidden, P>,
-            P,
+            Scaled<<G as Shape>::Intermediate, <G as Shape>::Hidden>,
         >,
-        Norm<<G as Shape>::Hidden, P, EPSILON>,
+        Norm<<G as Shape>::Hidden, EPSILON>,
         Add,
     >; N],
-    Norm<<G as Shape>::Hidden, P, EPSILON>,
-    <R as Envelope>::Head<G, P>,
+    Norm<<G as Shape>::Hidden, EPSILON>,
+    <R as Envelope>::Head<G>,
 >;
 
 /// Token embedding and decoder layers followed by final RMS normalization.
 pub type Body<
     D = bf16,
-    P = Parallel<1>,
     G = Dimensions,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
     Q = (),
     R = Single,
-> = MistralForCausalLM<D, P, G, N, EPSILON, SCALE, Q, R>::Body;
+> = MistralForCausalLM<D, G, N, EPSILON, SCALE, Q, R>::Body;
 // --8<-- [end:composition]
 
-type Qkv<Hidden, Queries, A, D, P, R> = attention::Projection<
+type Qkv<Hidden, Queries, A, D, R> = attention::Projection<
     ProjectedHeads<
-        Scaled<Hidden, Local<P, <A as Attention>::QueryWidth>, P>,
+        Scaled<Hidden, <A as Attention>::QueryWidth>,
         <R as Envelope>::Queries<
-            Local<P, Queries>,
-            Local<P, <A as Attention>::Heads>,
+            Queries,
+            <A as Attention>::Heads,
             <A as Attention>::Groups,
             <A as Attention>::Head,
         >,
     >,
-    KvHeadsOf<Hidden, A, bf16, P>,
-    KvHeadsOf<Hidden, A, D, P>,
+    KvHeadsOf<Hidden, A, bf16>,
+    KvHeadsOf<Hidden, A, D>,
 >;
 
-/// The key or value heads of a chip, of scalar `D`.
-type KvHeadsOf<Hidden, A, D, P> = ProjectedHeads<
-    Scaled<Hidden, Local<P, <A as Attention>::KvWidth>, P, D>,
-    decoder::HeadView<Local<P, <A as Attention>::Heads>, <A as Attention>::Head>,
+/// The key or value heads, of scalar `D`.
+type KvHeadsOf<Hidden, A, D> = ProjectedHeads<
+    Scaled<Hidden, <A as Attention>::KvWidth, D>,
+    decoder::HeadView<<A as Attention>::Heads, <A as Attention>::Head>,
 >;
 
-/// A static per-tensor FP8 projection of a chip's `In` inputs to its `Out` outputs of scalar `D`,
+/// A static per-tensor FP8 projection of `In` inputs to `Out` outputs of scalar `D`,
 /// as the served checkpoint stores it.
-type Scaled<In, Out, P, D = bf16> = fp8::TensorScaled<In, Out, D, <P as Parallelism>::Chip>;
+type Scaled<In, Out, D = bf16> = fp8::TensorScaled<In, Out, D>;
 
-type Local<P, W> = <P as Parallelism>::Local<W>;
-
-type Norm<Hidden, P = Parallel<1>, const EPSILON: usize = NORM_EPSILON> =
-    RmsNorm<Hidden, EPSILON, <P as Parallelism>::Chip>;
+type Norm<Hidden, const EPSILON: usize = NORM_EPSILON> = RmsNorm<Hidden, EPSILON>;
 
 /// Decoder layer count in checkpoint order.
 pub const LAYERS: usize = 40;
