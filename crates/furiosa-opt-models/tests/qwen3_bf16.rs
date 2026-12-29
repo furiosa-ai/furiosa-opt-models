@@ -569,7 +569,7 @@ macro_rules! scores {
                 .unwrap()
                 .to_device(&mut device)
                 .unwrap();
-            assert_eq!(model.spec().num_labels, 1);
+            assert_eq!(model.spec().num_labels, Some(1));
             let score = runtime().block_on(async {
                 let mut cache = Cache::new(&mut device, &model.spec().cache[0], CACHED).unwrap();
                 let mut last = [0; 4];
@@ -669,7 +669,7 @@ fn batch_invariant_rows_keep_their_bits() {
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
     runtime().block_on(async {
         let mut cache = Cache::new(&mut device, &model.spec().cache[0], 80).unwrap();
-        let call = async |device: &mut Device, batch: Batch| {
+        let mut call = async |device: &mut Device, batch: Batch| {
             let rows = model
                 .forward(device, &mut [&mut cache], &batch)
                 .await

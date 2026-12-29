@@ -182,6 +182,8 @@ macro_rules! transfers {
             }
 
             /// The model, refused unless it lies on a device.
+            // Calls run on a pipeline's components, never on the pipeline.
+            #[allow(dead_code)]
             fn placed(&self) -> PyResult<&RwLock<models::$root<models::device::Dram>>> {
                 self.0.placed(Self::KIND)
             }
