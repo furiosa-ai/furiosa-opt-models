@@ -188,7 +188,7 @@ impl<'m, 'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
         decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
-    )> for Decoder<&'m decoder::Model<S, TokenScaled>>
+    )> for Decoder<&'m decoder::Model<S, TokenScaled, { fp8::DEPTH }>>
 {
     type Output = ();
 
@@ -200,7 +200,7 @@ impl<'m, 'i, 'a, 's, 'b>
             decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
         ),
     ) {
-        const LAYERS: usize = <S as Geometry>::LAYERS;
+        const LAYERS: usize = fp8::DEPTH;
         let causal = self.0;
         let live = Live::<(), Capacity>::read(&input.count);
         let context = Module::forward(&causal.model.rotary_emb, device, (live, &mut input.cache));

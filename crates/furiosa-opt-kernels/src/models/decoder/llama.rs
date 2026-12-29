@@ -40,10 +40,8 @@ impl Geometry for Size<"8B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Windows = Chunks;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
 
-    const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
 }
 
@@ -57,10 +55,8 @@ impl Geometry for Size<"Mistral-7B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Windows = Chunks;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = LlamaNorm<W, X>;
 
-    const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
 }
 

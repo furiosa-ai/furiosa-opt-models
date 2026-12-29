@@ -31,10 +31,11 @@ pub(crate) mod qwen3 {
         quantization_config: Option<serde_json::Value>,
     }
 
-    /// The Qwen3 models of axes `S` whose head reads the embedding's table when `TIED`.
-    pub(crate) struct Served<S, const TIED: bool>(PhantomData<S>);
+    /// The Qwen3 models of `LAYERS` layers over axes `S`, whose head reads the embedding's table
+    /// when `TIED`.
+    pub(crate) struct Served<S, const LAYERS: usize, const TIED: bool>(PhantomData<S>);
 
-    impl<S: Geometry, const TIED: bool> Family for Served<S, TIED> {
+    impl<S: Geometry, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
         type Hf = Config;
         type Checked = ();
 
@@ -57,7 +58,7 @@ pub(crate) mod qwen3 {
                     config.intermediate_size,
                     <S as Geometry>::Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, S::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
@@ -118,7 +119,10 @@ pub(crate) mod qwen3 {
         use crate::checkpoint::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::{Geometry, Positions, qwen3::Size};
+        use furiosa_opt_kernels::models::decoder::{
+            Positions,
+            qwen3::{Size, fp8::DEPTH},
+        };
         use furiosa_opt_std::prelude::AxisName;
         use std::io;
 
@@ -152,11 +156,7 @@ pub(crate) mod qwen3 {
                 for (field, found, expected) in [
                     ("hidden_size", geometry.hidden_size.get(), 4096),
                     ("intermediate_size", geometry.intermediate_size, 12288),
-                    (
-                        "num_hidden_layers",
-                        geometry.num_hidden_layers.get(),
-                        <Size<"8B"> as Geometry>::LAYERS,
-                    ),
+                    ("num_hidden_layers", geometry.num_hidden_layers.get(), DEPTH),
                     (
                         "num_attention_heads",
                         geometry.num_attention_heads.get(),
@@ -224,10 +224,11 @@ pub(crate) mod llama {
         sliding_window: Option<usize>,
     }
 
-    /// The Llama models of axes `S` whose head reads the embedding's table when `TIED`.
-    pub(crate) struct Served<S, const TIED: bool>(PhantomData<S>);
+    /// The Llama models of `LAYERS` layers over axes `S`, whose head reads the embedding's table
+    /// when `TIED`.
+    pub(crate) struct Served<S, const LAYERS: usize, const TIED: bool>(PhantomData<S>);
 
-    impl<S: Geometry, const TIED: bool> Family for Served<S, TIED> {
+    impl<S: Geometry, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
         type Hf = Config;
         type Checked = ();
 
@@ -252,7 +253,7 @@ pub(crate) mod llama {
                     config.intermediate_size,
                     <S as Geometry>::Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, S::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",

@@ -49,7 +49,7 @@ pub struct ForCausalLM<M: Mode = Adaptive, Model = Causal<Dram>> {
 /// The causal model whose leaves lie in memory `X`.
 pub type Causal<X> = decoder::ForCausalLM<
     Size<"8B">,
-    decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, DEPTH, X>,
     qwen3::LmHead<Size<"8B">, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
@@ -118,9 +118,7 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Windows = <Original as Geometry>::Windows;
-    type Layers<L> = [L; DEPTH];
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
 }
 

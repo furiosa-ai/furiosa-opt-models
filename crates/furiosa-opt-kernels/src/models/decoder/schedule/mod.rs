@@ -778,7 +778,7 @@ impl<
     Module<(
         &'i mut decoder::Input<'a, Z>,
         decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
-    )> for Decoder<&'m decoder::Base<Z, P>>
+    )> for Decoder<&'m decoder::Base<Z, P, DEPTH>>
 where
     Z: Geometry<
             KvHeads = KvHeads,
@@ -791,7 +791,6 @@ where
                 Chip,
                 Weight<m![H], Chip, HbmTensor<bf16, Chip, m![{ Symbol<Depth<DEPTH>> }, H]>>,
             >,
-            Layers<()> = [(); DEPTH],
         > + qwen3::Front
         + 'static,
     H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
@@ -951,11 +950,11 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity>);
 
 /// A launch of a causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
-impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L, const TIED: bool>
+impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L, const N: usize, const TIED: bool>
     Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
-    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Dram>, P, TIED>
+    for ForCausalLM<Z, decoder::Over<Z, B, P, N>, LmHead<Z, Dram>, P, TIED>
 where
-    for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
+    for<'m> Decoder<&'m decoder::Over<Z, B, P, N>>:
         Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
 {
     type Output = ();
@@ -972,11 +971,11 @@ where
 }
 
 /// A launch of a base model: its loops, then the selected rows' hidden values.
-impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L>
+impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L, const N: usize>
     Module<(
         &'i mut decoder::Input<'a, Z>,
         decoder::State<'s, Z, L, decoder::Values<Z>>,
-    )> for decoder::Over<Z, B, P>
+    )> for decoder::Over<Z, B, P, N>
 where
     for<'m> Decoder<&'m Self>:
         Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
@@ -999,13 +998,13 @@ where
 
 /// A launch of a sequence classifier: its base model's loops, then the selected rows'
 /// scores.
-impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L>
+impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L, const N: usize>
     Module<(
         &'i mut decoder::Input<'a, Z>,
         decoder::State<'s, Z, L, decoder::Scores>,
-    )> for ForSequenceClassification<Z, decoder::Over<Z, B, P>, Classifier<Width<Z>>, P>
+    )> for ForSequenceClassification<Z, decoder::Over<Z, B, P, N>, Classifier<Width<Z>>, P>
 where
-    for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
+    for<'m> Decoder<&'m decoder::Over<Z, B, P, N>>:
         Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
 {
     type Output = ();
@@ -1031,7 +1030,7 @@ impl<'i, 'a, 's, L>
         decoder::State<'s, qwen3::Size<"8B">, L>,
     )> for fp8::ForCausalLM
 where
-    decoder::Model<qwen3::Size<"8B">, BlockScaled>: Module<
+    decoder::Model<qwen3::Size<"8B">, BlockScaled, { fp8::DEPTH }>: Module<
             (
                 &'i mut decoder::Input<'a, qwen3::Size<"8B">>,
                 decoder::State<'s, qwen3::Size<"8B">, L>,
@@ -1103,39 +1102,45 @@ mod tests {
     /// writes: the causal model's tokens, the base model's hidden values, the classifier's scores.
     #[test]
     fn every_root_runs_by_the_loop() {
-        fn runs<R, Z: Geometry, O>()
+        fn runs<R, Z: Geometry, O, const N: usize>()
         where
             for<'i, 'a, 's, 'b> R: Module<(
                 &'i mut decoder::Input<'a, Z>,
-                decoder::State<
-                    's,
-                    Z,
-                    decoder::Stack<'b, <Z as Geometry>::Layers<decoder::Layer>>,
-                    O,
-                >,
+                decoder::State<'s, Z, decoder::Stack<'b, [decoder::Layer; N]>, O>,
             )>,
         {
         }
         type Q<const N: &'static str> = qwen3::Size<N>;
-        runs::<decoder::Model<Q<"0.6B">, Affine, Dram, true>, Q<"0.6B">, decoder::Tokens>();
-        runs::<decoder::Base<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Values<Q<"0.6B">>>();
-        runs::<decoder::Classifier<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"1.7B">, Affine, Dram, true>, Q<"1.7B">, decoder::Tokens>();
-        runs::<decoder::Base<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Values<Q<"1.7B">>>();
-        runs::<decoder::Classifier<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"4B">, Affine, Dram, true>, Q<"4B">, decoder::Tokens>();
-        runs::<decoder::Base<Q<"4B">, Affine>, Q<"4B">, decoder::Values<Q<"4B">>>();
-        runs::<decoder::Classifier<Q<"4B">, Affine>, Q<"4B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"8B">, Affine>, Q<"8B">, decoder::Tokens>();
-        runs::<decoder::Base<Q<"8B">, Affine>, Q<"8B">, decoder::Values<Q<"8B">>>();
-        runs::<decoder::Classifier<Q<"8B">, Affine>, Q<"8B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"0.6B">, ChannelScaled, Dram, true>, Q<"0.6B">, decoder::Tokens>();
-        runs::<decoder::Model<Q<"1.7B">, ChannelScaled, Dram, true>, Q<"1.7B">, decoder::Tokens>();
-        runs::<decoder::Model<Q<"4B">, ChannelScaled, Dram, true>, Q<"4B">, decoder::Tokens>();
-        runs::<fp8::ForCausalLM, Q<"8B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"0.6B">, Affine, 28, Dram, true>, Q<"0.6B">, decoder::Tokens, 28>();
+        runs::<decoder::Base<Q<"0.6B">, Affine, 28>, Q<"0.6B">, decoder::Values<Q<"0.6B">>, 28>();
+        runs::<decoder::Classifier<Q<"0.6B">, Affine, 28>, Q<"0.6B">, decoder::Scores, 28>();
+        runs::<decoder::Model<Q<"1.7B">, Affine, 28, Dram, true>, Q<"1.7B">, decoder::Tokens, 28>();
+        runs::<decoder::Base<Q<"1.7B">, Affine, 28>, Q<"1.7B">, decoder::Values<Q<"1.7B">>, 28>();
+        runs::<decoder::Classifier<Q<"1.7B">, Affine, 28>, Q<"1.7B">, decoder::Scores, 28>();
+        runs::<decoder::Model<Q<"4B">, Affine, 36, Dram, true>, Q<"4B">, decoder::Tokens, 36>();
+        runs::<decoder::Base<Q<"4B">, Affine, 36>, Q<"4B">, decoder::Values<Q<"4B">>, 36>();
+        runs::<decoder::Classifier<Q<"4B">, Affine, 36>, Q<"4B">, decoder::Scores, 36>();
+        runs::<decoder::Model<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Tokens, 36>();
+        runs::<decoder::Base<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Values<Q<"8B">>, 36>();
+        runs::<decoder::Classifier<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Scores, 36>();
+        runs::<
+            decoder::Model<Q<"0.6B">, ChannelScaled, 28, Dram, true>,
+            Q<"0.6B">,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<
+            decoder::Model<Q<"1.7B">, ChannelScaled, 28, Dram, true>,
+            Q<"1.7B">,
+            decoder::Tokens,
+            28,
+        >();
+        runs::<decoder::Model<Q<"4B">, ChannelScaled, 36, Dram, true>, Q<"4B">, decoder::Tokens, 36>(
+        );
+        runs::<fp8::ForCausalLM, Q<"8B">, decoder::Tokens, { fp8::DEPTH }>();
         type Llama = llama::Size<"8B">;
-        runs::<decoder::Model<Llama, Affine>, Llama, decoder::Tokens>();
+        runs::<decoder::Model<Llama, Affine, 32>, Llama, decoder::Tokens, 32>();
         type Mistral = llama::Size<"Mistral-7B">;
-        runs::<decoder::Model<Mistral, Affine>, Mistral, decoder::Tokens>();
+        runs::<decoder::Model<Mistral, Affine, 32>, Mistral, decoder::Tokens, 32>();
     }
 }

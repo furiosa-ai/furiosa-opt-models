@@ -68,7 +68,7 @@ where
     D::In<Staged>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
-        limits::<D::Size>(D::ADAPTERS, self.tiling)
+        limits::<D::Size>(D::LAYERS, D::ADAPTERS, self.tiling)
     }
 
     fn output(&self) -> Output {
@@ -76,7 +76,7 @@ where
     }
 
     fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        <D::Adapting as Adapting<D::Size>>::adapter(checkpoint)
+        <D::Adapting as Adapting<D::Size, D::Slots<()>>>::adapter(checkpoint)
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedDecoder>, Error> {
@@ -171,7 +171,7 @@ where
         let tiling = self.tiling;
         Box::pin(async move {
             let decoder = weights.check()?;
-            let limits = limits::<D::Size>(D::ADAPTERS, tiling);
+            let limits = limits::<D::Size>(D::LAYERS, D::ADAPTERS, tiling);
             let packed = Packed::new(batch, &limits, caches)?;
             let &[cache] = caches else {
                 unreachable!("a packed call holds the one cache its limits list");
@@ -202,11 +202,13 @@ mod tests {
     /// A decoder of one weight, which no test calls.
     impl Root for Weight {
         type Size = qwen3::Size<"8B">;
+        type Slots<L> = [L; 1];
         type Scalar = i32;
         type Row = m![1];
         type Selected = m![1];
         type Adapting = Infallible;
         const OUTPUT: Output = Output::Tokens;
+        const LAYERS: usize = 1;
         const CHIPS: usize = 1;
 
         async fn call(

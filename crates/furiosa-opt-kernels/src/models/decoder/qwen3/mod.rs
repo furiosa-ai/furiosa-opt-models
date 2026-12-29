@@ -37,7 +37,6 @@ use crate::tensor::memory::{Depth, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use stack::Stack;
 
 pub mod fp8;
 
@@ -92,10 +91,8 @@ impl Geometry for Size<"0.6B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
-    const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
 }
 
@@ -108,10 +105,8 @@ impl Geometry for Size<"1.7B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
-    const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
 }
 
@@ -124,10 +119,8 @@ impl Geometry for Size<"4B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
-    const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
 }
 
@@ -142,10 +135,8 @@ impl Geometry for Size<"8B"> {
     // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
     // windows a row, and more windows take more tiles, a kernel change to measure.
     type Windows = Chunks;
-    type Layers<L> = [L; Self::LAYERS];
     type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
 
-    const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
 }
 
@@ -167,15 +158,6 @@ impl Tiled for geometry::Hidden<2560> {
 impl Tiled for geometry::Hidden<4096> {
     type Capacity = live::Rows<126>;
     type Last = live::Rows<4>;
-}
-
-/// What the one binding is generic over, private to Qwen3.
-mod stack {
-    /// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values
-    /// over `X`, at the layer count the size's layer array holds.
-    pub trait Stack<ModelSize, Projection, Element, X> {
-        type Body;
-    }
 }
 
 /// The query heads of a size `S`: `num_attention_heads`, its key and value heads' groups.
@@ -263,32 +245,12 @@ pub type Layer<S, P, C, X> = PreNorm<
     Add,
 >;
 
-/// The family's causal model of `N` layers over `ModelSize`'s axes and `Projection`'s weights:
-/// `Qwen3ForCausalLM`, or `LlamaForCausalLM` as Qwen2's.
-type Bound<ModelSize, Projection, Element, X, const N: usize> = language::Decoder<
-    Embed<ModelSize, X>,
-    Layer<ModelSize, Projection, Element, (Depth<N>, X)>,
-    Norm<ModelSize, Hidden<ModelSize>, X>,
-    LmHead<ModelSize, X>,
+/// The binding's body of `N` layers over `S`'s axes in `P` form, with `C` rotary values over memory
+/// `X`: the embedding, the layers and the final norm.
+pub type CatalogBody<S, P, C, const N: usize, X> = language::Normalized<
+    language::Backbone<Embed<S, X>, Layer<S, P, C, (Depth<N>, X)>>,
+    Norm<S, Hidden<S>, X>,
 >;
-
-impl<
-    ModelSize: Geometry + Front + 'static,
-    Projection: HeadMajorForm,
-    Element: Scalar,
-    X: Memory,
-    const N: usize,
-> Stack<ModelSize, Projection, Element, X> for [(); N]
-where
-    swiglu::Down<Intermediate<ModelSize>>: AxisName,
-{
-    type Body = Bound<ModelSize, Projection, Element, X, N>::Body;
-}
-
-/// The binding's body of `ModelSize` in `Projection` form, with `Element` rotary values over
-/// memory `X`: the embedding, the layers and the final norm.
-pub type CatalogBody<ModelSize, Projection, Element, X> =
-    <<ModelSize as Geometry>::Layers<()> as Stack<ModelSize, Projection, Element, X>>::Body;
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.

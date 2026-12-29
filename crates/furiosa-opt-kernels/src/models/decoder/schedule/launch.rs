@@ -104,18 +104,19 @@ type Position<S, X = Dram> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<H
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-pub type Over<S, B, P, X = Dram> = BaseModel<S, B, Position<S, X>, P>;
+pub type Over<S, B, P, const N: usize, X = Dram> = BaseModel<S, B, Position<S, X>, N, P>;
 
-/// The base model of size `S` in form `P`.
-pub type Base<S, P, X = Dram> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
+/// The base model of size `S` and `N` layers in form `P`.
+pub type Base<S, P, const N: usize, X = Dram> = Over<S, CatalogBody<S, P, bf16, N, X>, P, N, X>;
 
-/// The causal model of size `S` in form `P`: the base model and the greedy head.
-pub type Model<S, P, X = Dram, const TIED: bool = false> =
-    ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P, TIED>;
+/// The causal model of size `S` and `N` layers in form `P`: the base model and the greedy head.
+pub type Model<S, P, const N: usize, X = Dram, const TIED: bool = false> =
+    ForCausalLM<S, Base<S, P, N, X>, LmHead<S, X>, P, TIED>;
 
-/// The sequence classifier of size `S` in form `P`: the base model and its score head.
-pub type Classifier<S, P, X = Dram> =
-    ForSequenceClassification<S, Base<S, P, X>, language::Classifier<Hidden<S>, X>, P>;
+/// The sequence classifier of size `S` and `N` layers in form `P`: the base model and its score
+/// head.
+pub type Classifier<S, P, const N: usize, X = Dram> =
+    ForSequenceClassification<S, Base<S, P, N, X>, language::Classifier<Hidden<S>, X>, P>;
 
 /// The slots of an attention's front: its projections', then its norms'; none holds anything.
 type Front = (((), (), ()), (), ());
@@ -141,7 +142,7 @@ pub type State<'s, S, L, O = Tokens> = &'s mut (
 );
 
 /// A LoRA adapter of the size `S` over memory `X`: each layer's [`Terms`].
-pub type Adapter<S, X> = <S as Geometry>::Layers<Terms<S, X>>;
+pub type Adapter<S, const LAYERS: usize, X> = [Terms<S, X>; LAYERS];
 
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
 /// and of its feed-forward's packed gate/up and down projections.
@@ -199,15 +200,12 @@ pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
 );
 
 /// Layer `layer`'s adapters of `held`, a call's adapters, with their `selections`.
-pub fn adapted<'t, S: Geometry + 'static, const N: usize>(
-    held: [&'t Adapter<S, Dram>; N],
+pub fn adapted<'t, S: Geometry + 'static, const LAYERS: usize, const N: usize>(
+    held: [&'t Adapter<S, LAYERS, Dram>; N],
     layer: usize,
     (one, two): &'t Selections<N>,
-) -> Adapted<'t, S, N>
-where
-    <S as Geometry>::Layers<Terms<S, Dram>>: AsRef<[Terms<S, Dram>]>,
-{
-    let terms = held.map(|adapter| &adapter.as_ref()[layer]);
+) -> Adapted<'t, S, N> {
+    let terms = held.map(|adapter| &adapter[layer]);
     Projections {
         query: lora::Adapters {
             terms: terms.map(|t| &t.query),

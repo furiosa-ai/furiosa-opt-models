@@ -54,7 +54,9 @@ impl<G: Geometry, Inner: Load, Head: Load, P, const TIED: bool> Load
     }
 }
 
-impl<Body: Load, Rotary: Load, G: Geometry, P> Load for BaseModel<G, Body, Rotary, P> {
+impl<Body: Load, Rotary: Load, G: Geometry, const LAYERS: usize, P> Load
+    for BaseModel<G, Body, Rotary, LAYERS, P>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

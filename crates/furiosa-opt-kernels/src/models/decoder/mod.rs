@@ -103,14 +103,8 @@ pub trait Geometry {
     /// Features of every query head together: `num_attention_heads * head_dim`.
     type Queries: AxisName;
 
-    /// `num_hidden_layers` layers of `L`.
-    type Layers<L>;
-
     /// A norm of `W` features of memory `X` with the size's `rms_norm_eps`.
     type Norm<W: AxisName, X: Memory>;
-
-    /// `num_hidden_layers`.
-    const LAYERS: usize;
 
     /// `rms_norm_eps`, as the bits of the FP32 nearest to it.
     const EPSILON: usize;
@@ -151,10 +145,10 @@ impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt:
     }
 }
 
-/// The base model of size `G` whose projections hold form `P`: the body, and the constants that
-/// prepare each call's attention context.
+/// The base model of size `G` and `LAYERS` layers whose projections hold form `P`: the body, and
+/// the constants that prepare each call's attention context.
 #[derive(DeviceSend, Transfer)]
-pub struct BaseModel<G: Geometry, Body, Rotary, P = form::Affine> {
+pub struct BaseModel<G: Geometry, Body, Rotary, const LAYERS: usize, P = form::Affine> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
@@ -163,7 +157,7 @@ pub struct BaseModel<G: Geometry, Body, Rotary, P = form::Affine> {
     pub rotary_emb: Rotary,
 }
 
-impl<G: Geometry, Body, Rotary, P> BaseModel<G, Body, Rotary, P> {
+impl<G: Geometry, Body, Rotary, const LAYERS: usize, P> BaseModel<G, Body, Rotary, LAYERS, P> {
     pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
         Self {
             size: PhantomData,
@@ -174,8 +168,8 @@ impl<G: Geometry, Body, Rotary, P> BaseModel<G, Body, Rotary, P> {
     }
 }
 
-impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
-    for BaseModel<G, Body, Rotary, P>
+impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P> fmt::Debug
+    for BaseModel<G, Body, Rotary, LAYERS, P>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
