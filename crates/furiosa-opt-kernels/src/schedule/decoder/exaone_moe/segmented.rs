@@ -318,34 +318,55 @@ impl Model<Routed<Hidden>> {
                 &rows,
                 i % 4 != 3,
             );
-            let normalized = normalize_chunks::<R, N, Chunk, Skip>(
-                device,
-                &layer.post_attention_layernorm,
-                &skip,
-                |_| (),
-            );
-            let routed = if const { R::SIZE == 1024 } {
-                if const { Chunk::SIZE == 128 } {
-                    layer
-                        .mlp
-                        .routed
-                        .long_with_rounding::<R, true>(device, &normalized)
+            let (routed, shared) = if const { N == 4 && Skip::SIZE == 256 } {
+                // The shared gate and up contractions for even tiles run during
+                // the second gather. Routing still sees all rows in input order.
+                type Tile = crate::tensor::axis::Rows<128>;
+                let (local, ()) =
+                    normalize_prefill(device, &layer.post_attention_layernorm, &skip, |_| ());
+                let x: Rows<Skip> = local.to_hbm(&mut device.tdma);
+                let expert = &layer.mlp.shared_experts;
+                let (normalized, shared) =
+                    linear::rows::gated_bands::<Hidden, LocalShared, Tile, Chips, R, Skip>(
+                        device,
+                        expert.gate_proj.weight.tensor(),
+                        expert.up_proj.weight.tensor(),
+                        expert.down_proj.weight.tensor(),
+                        &x,
+                    );
+                let routed = layer.mlp.routed.long(device, &normalized.unwrap());
+                (routed, shared)
+            } else {
+                let normalized = normalize_chunks::<R, N, Chunk, Skip>(
+                    device,
+                    &layer.post_attention_layernorm,
+                    &skip,
+                    |_| (),
+                );
+                let routed = if const { R::SIZE == 1024 } {
+                    if const { Chunk::SIZE == 128 } {
+                        layer
+                            .mlp
+                            .routed
+                            .long_with_rounding::<R, true>(device, &normalized)
+                    } else {
+                        layer.mlp.routed.long(device, &normalized)
+                    }
                 } else {
-                    layer.mlp.routed.long(device, &normalized)
-                }
-            } else {
-                layer.mlp.routed.forward(device, &normalized)
-            };
-            let shared = if const { Chunk::SIZE == 128 } {
-                let mut out = Rows::<R>::new();
-                for j in 0..N {
-                    let x = read::<R, N, Chunk, Hidden>(&normalized, j);
-                    let y = layer.mlp.shared_experts.verify(device, &x);
-                    write::<R, N, Chunk, Hidden>(device, &mut out, j, &y);
-                }
-                out
-            } else {
-                layer.mlp.shared_experts.forward(device, &normalized)
+                    layer.mlp.routed.forward(device, &normalized)
+                };
+                let shared = if const { Chunk::SIZE == 128 } {
+                    let mut out = Rows::<R>::new();
+                    for j in 0..N {
+                        let x = read::<R, N, Chunk, Hidden>(&normalized, j);
+                        let y = layer.mlp.shared_experts.verify(device, &x);
+                        write::<R, N, Chunk, Hidden>(device, &mut out, j, &y);
+                    }
+                    out
+                } else {
+                    layer.mlp.shared_experts.forward(device, &normalized)
+                };
+                (routed, shared)
             };
             rows = if const { Skip::SIZE != R::SIZE } {
                 ReduceScatter::<R>(PhantomData).forward(device, (&skip, (&routed, &shared)))
@@ -408,6 +429,91 @@ mod tests {
     }
 
     type Host<R> = m![{ Chips }, R, Hidden];
+
+    type Full = crate::tensor::axis::Rows<1024>;
+    type Band = crate::tensor::axis::Rows<256>;
+    type Tile = crate::tensor::axis::Rows<128>;
+    type Gate = Rows<LocalShared>;
+    type Down = Rows<Hidden, LocalShared>;
+
+    #[device(chip = 4)]
+    fn shared_bands(
+        device: &mut Device,
+        local: Rows<Band>,
+        gate: &Gate,
+        up: &Gate,
+        down: &Down,
+    ) -> (Rows<Full>, Rows<Full>, Rows<Full>) {
+        let (full, shared) =
+            linear::rows::gated_bands::<Hidden, LocalShared, Tile, Chips, Full, Band>(
+                device, gate, up, down, &local,
+            );
+        let input: Rows<Full> = reassemble(device, local);
+        let reference = linear::rows::gated_down::<Hidden, LocalShared, Tile, Chips, Full>(
+            device, gate, up, down, &input,
+        );
+        (full.unwrap(), shared, reference)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_projection_preserves_routing_rows_and_local_results() {
+        let mut device = crate::tests::open(shared_bands.topology());
+        let values = |i: usize| {
+            let code = (i * 29 + (i / Hidden::SIZE) * 43) % 1031;
+            bf16::from_f32(code as f32 / 4096.0 - 0.125)
+        };
+        let local: Rows<Band> =
+            HostTensor::<bf16, Host<Band>>::from_vec((0..Full::SIZE * Hidden::SIZE).map(values))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let weights = 4 * LocalShared::SIZE * Hidden::SIZE;
+        let gate: Gate =
+            HostTensor::<bf16, Host<LocalShared>>::from_vec((0..weights).map(|i| values(i + 11)))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let up: Gate =
+            HostTensor::<bf16, Host<LocalShared>>::from_vec((0..weights).map(|i| values(i + 41)))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let down: Down = HostTensor::<bf16, m![{ Chips }, Hidden, LocalShared]>::from_vec(
+            (0..weights).map(|i| values(i + 131)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let (full, shared, reference) =
+            launch(shared_bands, (&mut device, local, &gate, &up, &down))
+                .await
+                .unwrap();
+        let rows = full
+            .to_host::<Host<Full>>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.to_bits(),
+                values(index % (Full::SIZE * Hidden::SIZE)).to_bits(),
+                "gathered element {index}"
+            );
+        }
+        let actual = shared
+            .to_host::<Host<Full>>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected = reference
+            .to_host::<Host<Full>>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (index, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "shared element {index}");
+        }
+    }
 
     #[device(chip = 4)]
     fn residuals<R: AxisName>(

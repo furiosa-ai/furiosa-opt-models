@@ -894,6 +894,17 @@ type PairedInput<I, O, R, Chips> = DmTensor<
     m![{ B<R> } % 32, I % ({ Ks<I, O, R> })],
 >;
 
+/// A 128-row input tile held once across the eight output groups.
+/// Load the four even tiles in this compact layout before the odd gather.
+/// Expand them only as their contractions start, while the transfer runs.
+type Compact<I, O, R, Chips> = DmTensor<
+    bf16,
+    Chips,
+    Cluster<R>,
+    m![{B<R>}%({Hr<R>})/8,I/({Ks<I,O,R>})],
+    m![{B<R>}%8,I%({Ks<I,O,R>})],
+>;
+
 fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
     rows: DmTensorView<'_, bf16, Chips, Cluster<R>, Slices<I, O, R>, E>,
@@ -908,6 +919,42 @@ fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
                     m![{ B<R> } % 32 / 8, I % 4],
                 >()
                 .to_trf()
+}
+
+fn compact<I: AxisName, O: AxisName, R: AxisName, Chips: M, Band: AxisName>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![Band, I]>,
+    block: usize,
+) -> Compact<I, O, R, Chips> {
+    const {
+        assert!(
+            Band::SIZE.is_multiple_of(128) && RowBlock::<R>::SIZE == 128 && Half::<R>::SIZE == 64
+        );
+        assert!(I::SIZE / Chunked::<I, O, R>::SIZE == 32);
+    }
+    // SAFETY: consecutive 128-row tiles partition the band in physical order.
+    unsafe { input.view().reshape::<Chips, m![Band/({B<R>}),{B<R>},I]>() }
+        .tile::<m![Band/({B<R>})], 1, m![Band/({B<R>})=1 # (Band/({B<R>})),{B<R>},I]>(block)
+        .to_dm(&mut device.tdma)
+}
+
+fn expand<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    rows: Compact<I, O, R, Chips>,
+) -> InDm<I, O, R, Chips, Lines<I, O, R>> {
+    device
+        .sub
+        .begin(rows.view())
+        .fetch::<m![{B<R>}%8,I%({Ks<I,O,R>})/32], m![I % 32]>()
+        .switch::<Slices<I, O, R>, m![{B<R>}%8,I%({Ks<I,O,R>})/32,{B<R>}%({Hr<R>})/8]>(
+            SwitchConfig::Broadcast1 {
+                slice1: 8,
+                slice0: 32,
+            },
+        )
+        .collect::<m![{B<R>}%8,I%({Ks<I,O,R>})/32,{B<R>}%({Hr<R>})/8,I%32/16], m![I % 16]>()
+        .commit_trim::<m![I % 16]>()
+        .commit()
 }
 
 /// Keep one staged tile of 128 rows for all three projections. Query and
@@ -1079,51 +1126,23 @@ pub(crate) fn qkv_bands<
             assert!(RowBlock::<R>::SIZE == 128 && Half::<R>::SIZE == 64);
             assert!(I::SIZE / Chunked::<I, O, R>::SIZE == 32);
         }
-        // Hold a single copy of each tile until the second gather is issued.
-        // Each output group holds eight rows per cluster at this point.
-        let load = |device: &mut Device, i: usize| {
-            // SAFETY: four consecutive 128-row tiles in chip order.
-            let rows: DmTensor<
-                bf16,
-                Chips,
-                Cluster<R>,
-                m![{B<R>}%({Hr<R>})/8,I/({Ks<I,O,R>})],
-                m![{B<R>}%8,I%({Ks<I,O,R>})],
-            > = unsafe { first.view().reshape::<Chips, m![Band/({B<R>}),{B<R>},I]>() }
-                .tile::<m![Band/({B<R>})], 1, m![Band/({B<R>})=1 # (Band/({B<R>})),{B<R>},I]>(i)
-                .to_dm(&mut device.tdma);
-            rows
+        let load = |device: &mut Device, i: usize| compact::<I, O, R, Chips, _>(device, first, i);
+        let project_even = |device: &mut Device, rows| {
+            let tile = expand::<I, O, R, Chips>(device, rows);
+            project(device, tile)
         };
-        let expand =
-            |device: &mut Device,
-             rows: DmTensor<
-                bf16,
-                Chips,
-                Cluster<R>,
-                m![{B<R>}%({Hr<R>})/8,I/({Ks<I,O,R>})],
-                m![{B<R>}%8,I%({Ks<I,O,R>})],
-            >| {
-                let tile: InDm<I, O, R, Chips, Lines<I, O, R>> = device
-                    .sub
-                    .begin(rows.view())
-                .fetch::<m![{B<R>}%8,I%({Ks<I,O,R>})/32],m![I%32]>()
-                .switch::<Slices<I,O,R>,m![{B<R>}%8,I%({Ks<I,O,R>})/32,{B<R>}%({Hr<R>})/8]>(
-                    SwitchConfig::Broadcast1 { slice1: 8, slice0: 32 })
-                .collect::<m![{B<R>}%8,I%({Ks<I,O,R>})/32,{B<R>}%({Hr<R>})/8,I%32/16],m![I%16]>()
-                .commit_trim::<m![I%16]>()
-                .commit();
-                project(device, tile)
-            };
         let even0 = load(device, 0);
         let even1 = load(device, 1);
         let even2 = load(device, 2);
         let even3 = load(device, 3);
         let input = second(device);
-        let even0 = expand(device, even0);
-        let even1 = expand(device, even1);
-        let even2 = expand(device, even2);
-        let even3 = expand(device, even3);
+        let even0 = project_even(device, even0);
+        let even1 = project_even(device, even1);
+        let even2 = project_even(device, even2);
+        let tile = expand::<I, O, R, Chips>(device, even3);
+        // Stage the first odd input while the final even tile projects.
         <_ as Source<I, O, R, Chips>>::to_dm(&input, device, 0, &mut staged);
+        let even3 = project(device, tile);
         store(device, 0, even0);
         store(device, 2, even1);
         store(device, 4, even2);
@@ -1166,6 +1185,30 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
     down_weight: &HbmTensor<bf16, Chips, m![I, O]>,
     input: &HbmTensor<bf16, Chips, m![Total, I]>,
 ) -> HbmTensor<bf16, Chips, m![Total, I]> {
+    gated_bands::<I, O, R, Chips, Total, Total>(device, gate_weight, up_weight, down_weight, input)
+        .1
+}
+
+/// Project the shared or dense expert. With a sharded input, return
+/// the gathered normalized rows for routing along with the projection.
+/// Replicated inputs need no gather and return `None` in the first slot.
+pub(crate) fn gated_bands<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Total: AxisName,
+    Band: AxisName,
+>(
+    device: &mut Device,
+    gate_weight: &HbmTensor<bf16, Chips, m![O, I]>,
+    up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
+    down_weight: &HbmTensor<bf16, Chips, m![I, O]>,
+    input: &HbmTensor<bf16, Chips, m![Band, I]>,
+) -> (
+    Option<HbmTensor<bf16, Chips, m![Total, I]>>,
+    HbmTensor<bf16, Chips, m![Total, I]>,
+) {
     const {
         assert!(Passes::<I, O, R>::SIZE == 1 && matches!(KeptOutputs::<I, O, R>::SIZE, 16 | 144));
         assert!(
@@ -1182,25 +1225,47 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
         m![Total / ({B<R>}), {B<R>} / 32, O / 64, {B<R>} % 32, O % 64],
     >::new();
     let mut staged = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
-    <_ as Source<I, O, R, Chips>>::to_dm(input, device, 0, &mut staged);
+
+    let mut normalized = HbmTensor::<bf16, Chips, m![Total, I]>::new();
+    let gather =
+        |device: &mut Device, y: &mut HbmTensor<bf16, Chips, m![Total, I]>, half: usize| {
+            if const { Band::SIZE != Total::SIZE } {
+                const {
+                    assert!(
+                        Chips::SIZE == 4
+                            && Band::SIZE == 256
+                            && Total::SIZE == 1024
+                            && O::SIZE == 512
+                            && R::SIZE == 128
+                    );
+                }
+                axes![TileParity = 2];
+                // SAFETY: two 128-row tiles per owner, with the owner axis outermost.
+                let local = unsafe { input.view().reshape::<Chips, m![TileParity, R, I]>() }
+                    .tile::<m![TileParity], 1, m![TileParity=1 # 2,R,I]>(half);
+                // SAFETY: the two transfers fill disjoint halves in original row order.
+                let dest = unsafe {
+                    y.view_mut()
+                        .reshape::<m![4], m![{ Chips }, TileParity, R, I]>()
+                }
+                .tile::<m![TileParity], 1, m![{Chips},TileParity=1 #{!} 2,R,I]>(half);
+                local.to_hbm_view(&mut device.tdma, dest);
+            }
+        };
+    if const { Band::SIZE == Total::SIZE } {
+        <_ as Source<I, O, R, Chips>>::to_dm(input, device, 0, &mut staged);
+    } else {
+        gather(device, &mut normalized, 0);
+    }
     let gate = gate_weight.tile::<Chunked<I, O, R>>(device, 0);
     let up = up_weight.tile::<Chunked<I, O, R>>(device, 0);
-    let mut down = Weight::<O, I, R, Chips>::new();
-    #[unroll]
-    for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
-        let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
-        if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
-            <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut next);
-        } else if const { packed_down::<O, Total>() } {
-            down = down_weight.tile::<Chunked<O, I, R>>(device, 0);
-        }
-        let register = fill::<I, O, R, Chips, _>(device, staged.view());
-        staged = next;
-
+    let project = |device: &mut Device,
+                   register: &Register<I, O, R, Chips>|
+     -> Result<bf16, I, O, R, Chips, Rows<I, O, R>> {
         let mut gate_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
         let mut up_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
-        <Silu as Offset<I, O, R, Chips>>::contract(device, (&gate, &()), &register, &mut gate_rows);
-        <() as Offset<I, O, R, Chips>>::contract(device, (&up, &()), &register, &mut up_rows);
+        <Silu as Offset<I, O, R, Chips>>::contract(device, (&gate, &()), register, &mut gate_rows);
+        <() as Offset<I, O, R, Chips>>::contract(device, (&up, &()), register, &mut up_rows);
         let up_values = device
             .sub
             .begin(up_rows.view())
@@ -1208,7 +1273,7 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
             .fetch_cast::<f32>()
             .collect::<m![{B<R>}%8,O%({Nr<I,O,R>})/8], m![O % 8]>()
             .to_vrf::<m![{B<R>}%8,O%({Nr<I,O,R>})/8,O%8]>();
-        let product: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = device
+        device
             .main
             .begin(gate_rows.view())
             .fetch::<m![{B<R>}%8,O%({Nr<I,O,R>})/16], m![O % 16]>()
@@ -1222,7 +1287,11 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
             .vector_final()
             .cast::<bf16, m![O%8 # 16]>()
             .commit_trim::<m![O % 8]>()
-            .commit();
+            .commit()
+    };
+    let mut store = |device: &mut Device,
+                     block: usize,
+                     product: Result<bf16, I, O, R, Chips, Rows<I, O, R>>| {
         if const { packed_down::<O, Total>() } {
             // Each down-projection slice consumes 64 features at a time.
             // Write 32 rows together to match the following paired read.
@@ -1241,8 +1310,69 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
         } else {
             <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &product, (block, 0));
         }
+    };
+    if const { Band::SIZE != Total::SIZE } {
+        // Each chip owns two consecutive tiles. Read only the first
+        // tile from each chip until the second gather is complete.
+        let e0 = compact::<I, O, R, Chips, _>(device, &normalized, 0);
+        let e1 = compact::<I, O, R, Chips, _>(device, &normalized, 2);
+        let e2 = compact::<I, O, R, Chips, _>(device, &normalized, 4);
+        let e3 = compact::<I, O, R, Chips, _>(device, &normalized, 6);
+        gather(device, &mut normalized, 1);
+        // Expand the next tile on the sub context while the current
+        // register is used for both main-context contractions.
+        let expand = |device: &mut Device, rows| expand::<I, O, R, Chips>(device, rows);
+        let stage = |device: &mut Device, rows: InDm<I, O, R, Chips, Lines<I, O, R>>| {
+            fill::<I, O, R, Chips, _>(device, rows.view())
+        };
+        let e0 = expand(device, e0);
+        let reg = stage(device, e0);
+        let e1 = expand(device, e1);
+        let e0 = project(device, &reg);
+        let reg = stage(device, e1);
+        let e2 = expand(device, e2);
+        let e1 = project(device, &reg);
+        let reg = stage(device, e2);
+        let e3 = expand(device, e3);
+        let e2 = project(device, &reg);
+        let reg = stage(device, e3);
+        let e3 = project(device, &reg);
+        <_ as Source<I, O, R, Chips>>::to_dm(&normalized, device, 1, &mut staged);
+        store(device, 0, e0);
+        store(device, 2, e1);
+        store(device, 4, e2);
+        store(device, 6, e3);
     }
-    if const { packed_down::<O, Total>() } {
+    let mut down = Weight::<O, I, R, Chips>::new();
+    // Replicated inputs visit all blocks. Split inputs still need the
+    // odd block from each chip, starting with the prefetched block 1.
+    #[unroll]
+    for i in 0..(if Band::SIZE == Total::SIZE {
+        Total::SIZE / RowBlock::<R>::SIZE
+    } else {
+        4
+    }) {
+        let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
+        let block = if const { Band::SIZE == Total::SIZE } {
+            i
+        } else {
+            2 * i + 1
+        };
+        if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
+            if const { Band::SIZE == Total::SIZE } {
+                <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut next);
+            } else {
+                <_ as Source<I, O, R, Chips>>::to_dm(&normalized, device, block + 2, &mut next);
+            }
+        } else if const { packed_down::<O, Total>() } {
+            down = down_weight.tile::<Chunked<O, I, R>>(device, 0);
+        }
+        let register = fill::<I, O, R, Chips, _>(device, staged.view());
+        let product = project(device, &register);
+        staged = next;
+        store(device, block, product);
+    }
+    let result = if const { packed_down::<O, Total>() } {
         paired_down::<O, I, R, Chips, Total>(device, &down, |device, block| {
             packed.view().tile::<
                 m![Total / ({B<R>})], 1,
@@ -1252,7 +1382,13 @@ pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
     } else {
         let down = down_weight.tile::<Chunked<O, I, R>>(device, 0);
         prefetched::<O, I, R, Chips, Total>(device, &down, &output)
-    }
+    };
+    let gathered = if const { Band::SIZE == Total::SIZE } {
+        None
+    } else {
+        Some(normalized)
+    };
+    (gathered, result)
 }
 
 /// Reuse a single slab of prefetched coefficients for every row block.

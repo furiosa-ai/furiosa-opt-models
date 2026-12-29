@@ -127,6 +127,8 @@ impl Model<Routed<Hidden>> {
             // Carry the early projection weights into the next layer.
             let layers = &self.layers.sparse;
             let stage = |d: &mut Device, i: usize| layers[i].stage_query::<R>(d);
+            // The valid KV prefix stays fixed for this entire decode step.
+            let live = input.active();
             let mut tiles = stage(device, 0);
             for i in 1..DEPTH {
                 let layer = &layers[i - 1];
@@ -137,7 +139,7 @@ impl Model<Routed<Hidden>> {
                     rows,
                     i % 4 != 3,
                     rest,
-                    Some(tiles),
+                    Some((tiles, live)),
                 );
                 // The final iteration has no consumer for these tiles.
                 // Its empty buffers are dropped before any read.
@@ -210,6 +212,16 @@ impl Model<Routed<Hidden>> {
     }
 }
 
+impl<R: AxisName, K: AxisName> Input<R, K> {
+    fn active(&self) -> Live<(), R> {
+        if const { R::SIZE == 1 } {
+            Live::all()
+        } else {
+            Live::read(&self.live)
+        }
+    }
+}
+
 impl<F> Layer<F> {
     // Four rows leave enough time under the final routed projection
     // for both Q and K. A single row fits Q, and sixteen fit three
@@ -255,7 +267,7 @@ impl<F> Layer<F> {
         rows: Rows<R>,
         sliding: bool,
         rest: usize,
-        tiles: Option<AttentionTiles>,
+        tiles: Option<(AttentionTiles, Live<(), R>)>,
     ) -> Rows<R> {
         let attended = self.self_attn.forward(
             device,
@@ -455,6 +467,7 @@ impl Attention {
             cache,
             sliding,
             (query.view(), key.view(), value.view()),
+            None,
         )
     }
 
@@ -472,6 +485,7 @@ impl Attention {
             impl Source<Chips = Chips>,
             impl Source<Chips = Chips>,
         ),
+        live: Option<Live<(), R>>,
     ) -> Queries<R> {
         const {
             assert!(Head::SIZE == 128 && Groups::SIZE == 8);
@@ -479,7 +493,7 @@ impl Attention {
             assert!(LocalQuery::SIZE == LocalKv::SIZE * Groups::SIZE);
         }
         if const { R::SIZE <= 16 || R::SIZE == 256 } {
-            return self.paired(device, input, cache, sliding, (q, k, v));
+            return self.paired(device, input, cache, sliding, (q, k, v), live);
         }
         let mut query: DmTensor<
             bf16,
@@ -560,7 +574,7 @@ impl Attention {
         cache: &mut Pool,
         residual: &Rows<R>,
         norm: &Norm<Hidden>,
-        staged: Option<AttentionTiles>,
+        staged: Option<(AttentionTiles, Live<(), R>)>,
         sliding: bool,
         rest: usize,
     ) -> Rows<R> {
@@ -570,7 +584,7 @@ impl Attention {
 
             let gain: InDm<Hidden, Chips> = norm.weight().tensor().to_dm(&mut device.tdma);
             let norm = RmsNorm::<Hidden, EPSILON, Chips, _>::new(gain);
-            let (weight, wk) = if let Some((mut weight, key)) = staged {
+            let (weight, wk, live) = if let Some(((mut weight, key), live)) = staged {
                 if const { R::SIZE > 4 } {
                     self.load_query::<1>(device, &mut weight, 3);
                 }
@@ -579,11 +593,12 @@ impl Attention {
                 } else {
                     load_weight(device, &self.k_proj)
                 };
-                (weight, key)
+                (weight, key, Some(live))
             } else {
                 (
                     load_weight(device, &self.q_proj),
                     load_weight(device, &self.k_proj),
+                    None,
                 )
             };
             let wv = load_weight(device, &self.v_proj);
@@ -612,6 +627,7 @@ impl Attention {
                     cache,
                     sliding,
                     (result.view(), key.view(), value.view()),
+                    live,
                 )
             } else {
                 let projected = (
@@ -619,7 +635,14 @@ impl Attention {
                     output::write::<Hidden, LocalKv, R, Chips, 128>(device, &key),
                     output::write::<Hidden, LocalKv, R, Chips, 128>(device, &value),
                 );
-                self.scatter(device, input, cache, sliding, projected)
+                self.scatter_from(
+                    device,
+                    input,
+                    cache,
+                    sliding,
+                    (projected.0.view(), projected.1.view(), projected.2.view()),
+                    live,
+                )
             }
         } else {
             type Tile = crate::tensor::axis::Rows<128>;

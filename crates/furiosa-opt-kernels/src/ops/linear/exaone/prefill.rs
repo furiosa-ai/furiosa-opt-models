@@ -214,7 +214,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
             unsafe { weights.reshape() };
         let copies: DmTensor<f32, Chips, m![2], m![R % 256], m![R/256,Eight,1#2]> =
             weights.to_dm(&mut device.tdma);
-        self.project_windows::<R, crate::tensor::axis::Rows<32>, crate::tensor::axis::Sixteen, false>(
+        self.project_windows::<R, WindowPairs, WindowStorage, false>(
             device, rows, hits, running, copies,
         )
     }
@@ -283,12 +283,12 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         let logits = super::router_input::wide::<Window, H>(device, &second, &gate);
         route(device, logits, 1);
         let (hits, running) = long_counts(device, &selected, ranks);
-        self.project_windows::<R, crate::tensor::axis::Rows<64>, crate::tensor::axis::Rows<32>, EARLY>(
+        self.project_windows::<R, LongPairs, LongStorage, EARLY>(
             device, rows, hits, running, copies,
         )
     }
 
-    fn project_windows<R: AxisName, Width: AxisName, Unit: AxisName, const EARLY: bool>(
+    fn project_windows<R: AxisName, PairSlots: AxisName, A: AxisName, const EARLY: bool>(
         &self,
         device: &mut Device,
         rows: &Tokens<R, H>,
@@ -296,11 +296,10 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         running: Running<R>,
         copies: DmTensor<f32, Chips, m![2], m![R % 256], m![R/256,Eight,1#2]>,
     ) -> Tokens<R, H> {
+        type Width = crate::tensor::axis::Rows<64>;
         const {
-            assert!(Width::SIZE == 2 * Unit::SIZE);
-            assert!(
-                (R::SIZE == 512 && Width::SIZE == 32) || (R::SIZE == 1024 && Width::SIZE == 64)
-            );
+            assert!(PairSlots::SIZE * 2 == A::SIZE);
+            assert!(matches!((R::SIZE, A::SIZE), (512, 256) | (1024, 416)));
         }
         let ranks = &self.router.order.ranks;
         let (offsets, (np, mut tp), (ns, ts)) = split::<R, H>(device, hits, running, ranks);
@@ -318,10 +317,10 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                     .alias()
             }
         };
-        let mut projected = Output::<H, Unit, LongStorage>::new();
+        let mut projected = Output::<H, Unit, A>::new();
         type Slots<H> = DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![Eight, H % 3072]>;
-        let (lookup, halves) = source_offsets::<R, H, Unit, EARLY>(device, ranks, &offsets);
-        let pair_offsets = if const { Width::SIZE == 64 && !EARLY } {
+        let (lookup, halves) = source_offsets::<R, H, A, EARLY>(device, ranks, &offsets);
+        let pair_offsets = if const { !EARLY } {
             halves
                 .as_ref()
                 .expect("wide gather requires half-major offsets")
@@ -329,7 +328,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
             &lookup
         };
         self.experts
-            .fill::<R, Width, LongPairs, Unit, super::octet::Prefill, _, LongStorage, _, EARLY>(
+            .fill::<R, Width, PairSlots, Unit, super::octet::Prefill, _, A, _, EARLY>(
                 device,
                 &np,
                 &tp,
@@ -340,7 +339,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                 |_| (),
             );
         self.experts
-            .fill::<R, Unit, LongStorage, Unit, super::octet::Prefill, _, LongStorage, _, EARLY>(
+            .fill::<R, Unit, A, Unit, super::octet::Prefill, _, A, _, EARLY>(
                 device,
                 &ns,
                 &ts,
@@ -353,7 +352,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         let mut result = Tokens::<R, H>::new();
         let get = |device: &mut Device, i: usize| -> Slots<H> {
             projected
-                .gather::<m![LongStorage / 2, LongStorage % 2, Unit], m![H]>()
+                .gather::<m![A / 2, A % 2, Unit], m![H]>()
                 .by_byte_offsets::<m![Half, Eight]>(&indices(i))
                 .to_dm(&mut device.tdma)
         };
@@ -397,8 +396,9 @@ type IdBlocks<R> = DmTensor<i32, Chips, Cluster, m![1#2,R%E #128], m![R / E, Eig
 
 // Scatter a whole aligned 256-byte record to avoid partial HBM writes.
 // Only the first word is needed for the subsequent indexed read.
-axes![Record = 64];
-type SourceOffsets<Unit> = HbmTensor<i32, Chips, m![LongStorage, Unit]>;
+axes![Record = 64, WindowPairs = 128, WindowStorage = 256];
+type Unit = crate::tensor::axis::Rows<32>;
+type SourceOffsets<A> = HbmTensor<i32, Chips, m![A, Unit]>;
 
 #[cfg(test)]
 mod tests {
@@ -616,17 +616,20 @@ mod tests {
     async fn check_split<R: AxisName>(device: &mut Device) {
         let ranks = replicated(device, &(0..128).rev().collect::<Vec<i32>>()).await;
         // Exercise step and padding limits, including split pairs at 1,024 rows.
-        let width = if R::SIZE == 1024 { 64 } else { 32 };
-        let max_pairs = match R::SIZE {
-            512 | 1024 => 192,
-            _ => 128,
+        let width = if R::SIZE >= 512 { 64 } else { 32 };
+        // Large steps start at the end of the allocation. Only the
+        // 512-row layout can use the entire allocation without lookahead.
+        let (last_step, max_pairs) = match R::SIZE {
+            512 => (7, 128),
+            1024 => (12, 192),
+            _ => (8, 128),
         };
         let half = width / 2;
         let blocks = |len: usize| (len + half - 1) / width;
 
         let cases = match R::SIZE {
             1024 => 18,
-            512 => 12,
+            512 => 14,
             _ => 10,
         };
         for seed in 0..cases {
@@ -651,6 +654,8 @@ mod tests {
                         14 => (slot - 128 - 102 * 32) % 75,
                         12 if slot < 128 * 33 => slot % 128,
                         12 => (slot - 128 * 33) % 62,
+                        13 if R::SIZE == 512 && slot < 128 => slot,
+                        13 if R::SIZE == 512 => (slot - 128) % 124,
                         13 if slot < 128 * 16 => slot % 128,
                         13 => (slot - 128 * 16) % 96,
                         10 if slot < 128 * 17 => slot % 128,
@@ -727,11 +732,16 @@ mod tests {
             let groups = total + tails;
             // Splitting the final partial packet of pairs saves one large
             // step when every extra group fits in a vacant slot.
-            let capacity = if R::SIZE == 1024 && total % 16 <= groups.next_multiple_of(16) - groups
-            {
+            let capacity = if R::SIZE >= 512 && total % 16 <= groups.next_multiple_of(16) - groups {
                 total / 16 * 16
             } else {
                 total.next_multiple_of(16)
+            };
+            // At 512 inputs, even a uniform assignment uses a large first step.
+            let capacity = if R::SIZE == 512 {
+                capacity.max(16)
+            } else {
+                capacity
             };
             let mut spare = capacity.saturating_sub(total);
             let mut limits = [0; 128];
@@ -756,10 +766,12 @@ mod tests {
                 large.len().div_ceil(16) + small.len().div_ceil(16),
                 groups.div_ceil(16)
             );
-            if R::SIZE == 1024 {
+            if R::SIZE >= 512 {
+                let weights = groups.div_ceil(16);
+                let units = (2 * total + tails).div_ceil(16);
                 assert_eq!(
                     2 * large.len().div_ceil(16) + small.len().div_ceil(16),
-                    (2 * total + tails).div_ceil(16)
+                    units.max(weights + 1)
                 );
             }
             assert!(large.len() <= max_pairs);
@@ -770,8 +782,10 @@ mod tests {
                 (1024, 14) => assert_eq!(counts, (177, 176, 28)),
                 (1024, 15) => assert_eq!(counts, (88, 80, 144)),
                 (1024, 16 | 17) => assert_eq!(counts, (127, 112, 96)),
-                (512, 10) => assert_eq!(counts, (188, 188, 0)),
-                (512, 11) => assert_eq!(counts, (177, 192, 7)),
+                (512, 10) => assert_eq!(counts, (60, 64, 64)),
+                (512, 11) => assert_eq!(counts, (71, 80, 48)),
+                (512, 12) => assert_eq!(counts, (0, 16, 112)),
+                (512, 13) => assert_eq!(counts, (124, 128, 0)),
                 (256, 5) => assert_eq!((large.len(), small.len()), (128, 0)),
                 (256, 9) => assert_eq!(counts, (97, 112, 34)),
                 _ => {}
@@ -787,7 +801,8 @@ mod tests {
                 assert!(
                     (2 * n[chip] + m[chip]) * 16
                         <= match R::SIZE {
-                            512 | 1024 => 400,
+                            512 => 256,
+                            1024 => 384,
                             _ => 288,
                         }
                 );
@@ -796,7 +811,7 @@ mod tests {
                     let packed = if x < limit {
                         let r = start[e] + x;
                         let step = width * 16;
-                        (max_pairs / 16 - r / step) * step + r % step
+                        (last_step - r / step) * step + r % step
                     } else {
                         tail[e] + x - limit
                     };
@@ -1232,7 +1247,7 @@ fn split<R: AxisName, H: AxisName>(
 ) -> (Offsets<R>, Work, Work) {
     // Round to half-width units. Two units form a large group.
     // A final odd unit can fill a free slot or run at half width.
-    let counts = if const { R::SIZE == 1024 } {
+    let counts = if const { R::SIZE >= 512 } {
         groups::<R, 5>(device, &prefix)
     } else {
         groups::<R, 4>(device, &prefix)
@@ -1260,7 +1275,7 @@ fn split<R: AxisName, H: AxisName>(
         .commit_trim::<m![1#2]>()
         .commit();
     let ((large_count, large_weights, first), (single_count, single_weights, starts), large) =
-        if const { R::SIZE == 1024 } {
+        if const { R::SIZE >= 512 } {
             balance::split::<64, 32>(device, &large, &singles, ranks)
         } else {
             balance::split::<32, 16>(device, &large, &singles, ranks)
@@ -1276,7 +1291,7 @@ fn split<R: AxisName, H: AxisName>(
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(
             FxpBinaryOp::MulInt,
-            const { if R::SIZE == 1024 { 64 } else { 32 } },
+            const { if R::SIZE >= 512 { 64 } else { 32 } },
         )
         .vector_final()
         .commit_trim::<m![1#2]>()
@@ -1298,7 +1313,7 @@ fn split<R: AxisName, H: AxisName>(
                 if R::SIZE == 1024 {
                     -13313
                 } else if R::SIZE == 512 {
-                    -6657
+                    -8193
                 } else {
                     -4609
                 }
@@ -1346,10 +1361,10 @@ fn split<R: AxisName, H: AxisName>(
     // multiple of 16 units, so at most floor((248+15+30)/16)*16 = 288.
     // Filling vacant paired slots leaves the padded pair region unchanged
     // and can only reduce the size of the single region.
-    // At 512 inputs there are at most (4096+128*15)/16 = 376 units.
-    // For p original pairs and t tails, the padded number of units is
-    // 16*(ceil(p/16)+ceil((p+t)/16)) after filling spare pair slots.
-    // This is at most floor((376+30)/16)*16 = 400.
+    // At 512 inputs there are at most (4096+128*31)/32 = 252 units.
+    // Padding takes this to at most 256. Forcing a first large step
+    // only happens with fewer than 16 pairs. In that case the at most
+    // 2*15 + 128 live units round to 160, plus 16 for that first step.
     // At 1,024 inputs there are at most (8192+128*31)/32 = 380
     // live units. fit_long() rounds this to a multiple of 16, at most 384.
     // If some pairs split, the short groups of each expert remain
@@ -1368,7 +1383,7 @@ fn split<R: AxisName, H: AxisName>(
         ]))
         .vector_logic(
             LogicBinaryOpI32::BitXor,
-            Branched::imm(YES, const { if R::SIZE == 1024 { -1024 } else { -512 } }),
+            Branched::imm(YES, const { if R::SIZE >= 512 { -1024 } else { -512 } }),
         )
         .vector_fxp(FxpBinaryOp::AddFxp, Branched::imm(NO, -1))
         .vector_fxp(FxpBinaryOp::MulInt, (H::SIZE * 2) as i32)
@@ -1541,14 +1556,14 @@ fn long_counts<R: AxisName>(
 /// Invert the route assignment. Instead of copying each activation to eight
 /// locations in sorted order, write its source address to those locations.
 /// Offsets for the final output gather still use the original row stride.
-fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName, const EARLY: bool>(
+fn source_offsets<R: AxisName, H: AxisName, A: AxisName, const EARLY: bool>(
     device: &mut Device,
     ranks: &HbmTensor<i32, Chips, m![E]>,
     offsets: &Offsets<R>,
-) -> (SourceOffsets<Unit>, Option<SourceOffsets<Unit>>) {
+) -> (SourceOffsets<A>, Option<SourceOffsets<A>>) {
     const {
         assert!(H::SIZE == 6144 && E::SIZE == 128);
-        assert!(matches!(R::SIZE, 512 | 1024) && LongStorage::SIZE * Unit::SIZE < 32768);
+        assert!(matches!(R::SIZE, 512 | 1024) && A::SIZE * Unit::SIZE < 32768);
     }
     type Index = m![E #256];
     type Packet = m![Record % 8];
@@ -1606,27 +1621,26 @@ fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName, const EARLY: bool>(
     // SAFETY: split the consecutive input rows into 128-row blocks.
     let positions: HbmTensor<i32, Chips, m![R / 128, E, Eight]> =
         unsafe { precise.to_hbm::<m![R, Eight]>(&mut device.tdma).reshape() };
-    type SeedSlice = m![LongStorage/2 #256];
+    type SeedSlice<A> = m![A/2 #256];
     // Initialize unused records to address zero for safe lookahead.
     // SAFETY: as above, keep all 128 words in each local copy.
-    let data: DmTensor<i32, Chips, Cluster, SeedSlice, m![Pad]> =
+    let data: DmTensor<i32, Chips, Cluster, SeedSlice<A>, m![Pad]> =
         unsafe { ranks.view().reshape::<Chips, m![Pad]>() }.to_dm(&mut device.tdma);
     let part = data.view().tile::<m![Pad], 64, m![Pad=64#Pad]>(0);
     // SAFETY: the active 64 words retain the original 128-word stride.
-    let zeros = unsafe { part.reshape::<Chips, Cluster, SeedSlice, m![Record #128]>() };
-    let seed: DmTensor<i32, Chips, Cluster, SeedSlice, m![LongStorage % 2, Unit, Record]> = device
+    let zeros = unsafe { part.reshape::<Chips, Cluster, SeedSlice<A>, m![Record #128]>() };
+    let seed: DmTensor<i32, Chips, Cluster, SeedSlice<A>, m![A % 2, Unit, Record]> = device
         .main
         .begin(zeros)
-        .fetch::<m![LongStorage % 2, Unit, Record / 8], Packet>()
-        .collect::<m![LongStorage % 2, Unit, Record / 8], Packet>()
+        .fetch::<m![A % 2, Unit, Record / 8], Packet>()
+        .collect::<m![A % 2, Unit, Record / 8], Packet>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::BitAnd, 0)
         .vector_final()
         .commit_trim::<Packet>()
         .commit();
-    let mut index: HbmTensor<i32, Chips, m![LongStorage, Unit, Record]> =
-        seed.to_hbm(&mut device.tdma);
+    let mut index: HbmTensor<i32, Chips, m![A, Unit, Record]> = seed.to_hbm(&mut device.tdma);
     let mut scatter = |device: &mut Device, i: usize| {
         let small = source.view().tile::<m![Pad], 64, m![Pad=64#Pad]>(0);
         // SAFETY: preserve the same packet width and stride as above.
@@ -1651,7 +1665,7 @@ fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName, const EARLY: bool>(
         // SAFETY: this view covers a single block of 128 input rows.
         index
             .view_mut()
-            .scatter::<m![LongStorage, Unit], m![Record]>()
+            .scatter::<m![A, Unit], m![Record]>()
             .by_byte_offsets::<m![E, Eight]>(unsafe { idx.reshape::<Chips, m![E, Eight]>() })
             .from_dm(&mut device.tdma, src);
     };
@@ -1666,37 +1680,26 @@ fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName, const EARLY: bool>(
         scatter(device, 6);
         scatter(device, 7);
     }
-    let all: DmTensor<
-        i32,
-        Chips,
-        Cluster,
-        m![LongStorage/2 #256],
-        m![LongStorage % 2, Unit, Record],
-    > = index.to_dm(&mut device.tdma);
+    let all: DmTensor<i32, Chips, Cluster, m![A/2 #256], m![A % 2, Unit, Record]> =
+        index.to_dm(&mut device.tdma);
     // Pack the first words in pairs to keep the final DMA contiguous.
-    let ids: DmTensor<i32, Chips, Cluster, m![LongStorage/2 #256], m![LongStorage % 2, Unit]> =
-        device
-            .main
-            .begin(
-                all.view()
-                    .tile::<m![Record], 1, m![LongStorage%2,Unit,Record=1#Record]>(0),
-            )
-            .fetch::<m![LongStorage % 2, Unit], m![1#2]>()
-            .collect::<m![LongStorage % 2, Unit], m![1#8]>()
-            .transpose::<m![LongStorage % 2, Unit / 2], m![Unit%2#8]>()
-            .commit_trim::<m![Unit % 2]>()
-            .commit();
-    let halves = if const { R::SIZE == 1024 && !EARLY } {
+    let ids: DmTensor<i32, Chips, Cluster, m![A/2 #256], m![A % 2, Unit]> = device
+        .main
+        .begin(
+            all.view()
+                .tile::<m![Record], 1, m![A%2,Unit,Record=1#Record]>(0),
+        )
+        .fetch::<m![A % 2, Unit], m![1#2]>()
+        .collect::<m![A % 2, Unit], m![1#8]>()
+        .transpose::<m![A % 2, Unit / 2], m![Unit%2#8]>()
+        .commit_trim::<m![Unit % 2]>()
+        .commit();
+    let halves = if const { !EARLY } {
         // The wide pass consumes each 64-row group in two reads. Move
         // the half-group bit ahead of the sixteen expert slots once here,
         // so each read can use its offsets directly. Keep the ordinary
         // order below for the 32-row tail and other projection schedules.
-        let paired = ids.to_hbm::<m![
-            LongStorage / 32,
-            LongStorage % 2,
-            LongStorage / 2 % 16,
-            Unit
-        ]>(&mut device.tdma);
+        let paired = ids.to_hbm::<m![A / 32, A % 2, A / 2 % 16, Unit]>(&mut device.tdma);
         // SAFETY: flatten the packet order for the shared table type.
         // The 64-row reader restores the packet axes before indexing.
         Some(unsafe { paired.reshape() })

@@ -11,9 +11,9 @@ use crate::tensor::quant::exaone::{Experts, Local as L, Projection};
 use furiosa_opt_std::prelude::*;
 
 // In 16-row units, active rows plus padding occupy at most 288
-// slots at 256 inputs and 400 at 512. The long allocation keeps an
-// extra 16 slots to fit 13 whole steps including the final lookahead.
-// At 1024 inputs use the same long allocation with 32-row units.
+// slots at 256 inputs. Both 512 and 1,024 inputs use 32-row units.
+// The 512-input allocation holds eight large steps. At 1,024 inputs
+// the early-rounding schedule needs room for a thirteenth lookahead.
 // See split() and fill() for the bounds.
 axes![
     Storage = 288,
@@ -198,8 +198,8 @@ type WideGate<Q, H> = (
 type WidePair<Q, H> = (WideGate<Q, H>, WideGate<Q, H>);
 // Only one layout is live between passes. Separate options keep both
 // static shapes visible to the device compiler across the runtime loop.
-// The 1,024-input tail uses WideSlices, so it can consume both
-// prefetched matrices. All other tails use GateSlices.
+// With late rounding, the 32-row tail uses WideSlices and consumes
+// both prefetched matrices. All other tails use GateSlices.
 pub(super) type TailGate<Q, H> = (Option<Gate<Q, H>>, Option<WidePair<Q, H>>);
 // The final activation slab is still pending at the wide prefill
 // loop boundary. Keep its rounded gate and FP32 up sums so that sub
@@ -921,12 +921,13 @@ impl<H: AxisName> Experts<H> {
         // Fetch the next gate and input rows during this step's
         // activation and down projection. A final lookahead is safe:
         // at 256 rows, at most floor(2048/17)=120 initial pairs
-        // occupy 8 of 9 steps. At 512 rows an expert with k pairs
-        // needs at least 32*k - 15 routes. At most (4096+128*15)/32
-        // = 188 initial pairs occupy 12 of 13 steps. At 1024 inputs
-        // k large groups require at least 64*k - 31 routes. At most
-        // (8192+128*31)/64 = 190 groups occupy 12 of 13 steps. Moving tails
-        // into vacant slots cannot increase these step counts.
+        // occupy 8 of 9 steps. With 64-row groups, k initial pairs
+        // require at least 64*k - 31 routes per expert. At 1,024 inputs
+        // (8192+128*31)/64 = 190 pairs fit in 12 of 13 steps. At 512
+        // inputs (4096+128*31)/64 = 126 pairs can fill all eight steps.
+        // The wide path only looks ahead in the 256-entry weight tables,
+        // never in the input indices. Promoting tails fills vacant slots
+        // or guarantees the first step when no pairs are available.
         // Split r pairs only if the padding of pairs + tails covers r.
         // Then tails + 2r <= round_up(tails + r, 16) <= 144 (nine steps).
         // With 64 prefill rows, each expert needs one route for its
@@ -1044,10 +1045,8 @@ impl<H: AxisName> Experts<H> {
                 assert!(Q::SIZE == 16);
             }
             let shared = project_shared(device);
-            // At 512 and 1,024 inputs, even the maximum number of short
-            // groups (128 and 144) cannot hold all 256 units of 16 or
-            // 32 rows. There is always a large step.
-            // The 32-row tail of the 1024-input pass can be empty.
+            // fit_long always schedules a large first step. The
+            // 32-row tail can be empty at either input width.
             let steps = count.extent::<m![N / Q]>();
             if const { R::SIZE == G::SIZE } {
                 if steps == 0 {
@@ -1133,7 +1132,7 @@ impl<H: AxisName> Experts<H> {
             }
             let mut result = DownOutput::new();
             let has_tail = R::SIZE == 64 && tail.extent::<m![A / Q]>() != 0;
-            let ((regular, wide), up) = self.finish_long::<Q, R, _, false, _>(
+            let (wide, up) = self.finish_long::<Q, R, _, false, _>(
                 device,
                 &codes,
                 &scales,
@@ -1152,31 +1151,35 @@ impl<H: AxisName> Experts<H> {
                                 &select::<Q, _>(&codes, steps),
                             );
                         }
-                        (None, Some((blocks, packed)))
-                    } else if const { R::SIZE > G::SIZE } {
-                        // A 512-input tail runs in the ordinary 16-row layout.
-                        (Some(self.prepare_group(d, &codes, &scales, steps)), None)
+                        Some((blocks, packed))
                     } else {
-                        (None, None)
+                        None
                     }
                 },
             );
             store::<Q, R, H, N, G, A>(device, position(steps - 1), result, output);
             if const { R::SIZE > G::SIZE } {
-                *carry = Some((regular, wide.map(|gate| (gate, up))));
+                *carry = Some((None, wide.map(|gate| (gate, up))));
             }
             return (shared, successor(device));
         }
-        let mut prepared = prepare(device, 0, first);
-        let shared = project_shared(device);
-        // At least one full step is guaranteed in decode. During its
-        // final full step, read the next query instead of another gate.
+        // Decode always has a full step. Prefill can assign every
+        // row to a large group and leave the final pass empty.
         let steps = if const { R::SIZE == 8 } {
             octets / 2
         } else {
             count.extent::<m![N / Q]>()
         };
-        let stop = if const { R::SIZE <= 8 } {
+        if const { R::SIZE == G::SIZE && !EARLY } {
+            if steps == 0 {
+                return (project_shared(device), successor(device));
+            }
+        }
+        let mut prepared = prepare(device, 0, first);
+        let shared = project_shared(device);
+        // The final pass has no next gate. In decode this leaves
+        // room for the query transfer of the following layer.
+        let stop = if const { R::SIZE <= 8 || (!EARLY && R::SIZE == G::SIZE) } {
             steps - 1
         } else {
             steps
@@ -1227,7 +1230,7 @@ impl<H: AxisName> Experts<H> {
                 prepared = next;
             }
         }
-        if const { R::SIZE <= 8 } {
+        if const { R::SIZE <= 8 || (!EARLY && R::SIZE == G::SIZE) } {
             let (gate, rows) = prepared;
             let mut result = DownOutput::<Q, Single, R, H>::new();
             let query = self.project_into::<_, _, _, _, EARLY, Single, _>(
@@ -1305,8 +1308,8 @@ fn append<Q: AxisName, N: AxisName>(
             .tile::<m![N / Q], 1, m![N/Q=1#{!}(N/Q),Q]>(step),
     );
 }
-/// The last large step prefetches the next gate and, at 1,024 inputs,
-/// up weights while its down projection runs.
+/// During its down projection, the last large step prefetches the next
+/// gate. The wide late-rounding path also prefetches the up weights.
 /// Put the offsets of the first single step in that otherwise unused slot.
 /// With no large groups this replaces the initial read instead. Single transfer
 /// tables are also valid when empty, using expert zero for padding.

@@ -265,12 +265,14 @@ fn tails(device: &mut Device, x: &Lane) -> Lane {
     })
 }
 
-// For a 1,024-token input, 64-row and 32-row packets both contain
+// For 512 or 1,024 inputs, 64-row and 32-row packets both contain
 // sixteen slots. With F pairs and T single tails, at least ceil((F+T)/16)
-// packets are needed, and the total number of 32-row units rounds up to
-// 16*ceil((2F+T)/16). Reach both bounds by using the difference of these
-// two ceilings as the number of large packets. Fill them with pairs first,
-// then tails. Any remaining pairs use two adjacent short slots apiece.
+// packets and ceil((2F+T)/16) packets' worth of 32-row slots are needed.
+// Their difference gives the number of large packets that attains both
+// bounds. At 512 inputs, reserve a first large packet even if the difference
+// is zero. This adds 16 units of row capacity but no extra weight packet.
+// Fill large packets with pairs first, then tails. Any remaining pairs
+// use two adjacent short slots apiece.
 fn fit_long(device: &mut Device, counts: &Lane, totals: &Lane) -> (Lane, Lane) {
     // Broadcast F in the high word and T in the low word.
     let track: Track = totals.to_dm(&mut device.tdma);
@@ -289,7 +291,8 @@ fn fit_long(device: &mut Device, counts: &Lane, totals: &Lane) -> (Lane, Lane) {
         .to_dm(&mut device.tdma);
     // SAFETY: each of the 128 expert slices receives the same scalar.
     let copies: Lane = unsafe { copies.reshape() };
-    // The large capacity is floor((F + ((F+T+15) mod 16))/16)*16.
+    // Before enforcing a nonempty first pass, the large capacity is
+    // floor((F + ((F+T+15) mod 16))/16)*16.
     let full = pairs(device, &copies);
     let full = lane(device, &full);
     let sum = transform(device, &copies, |x| {
@@ -299,7 +302,12 @@ fn fit_long(device: &mut Device, counts: &Lane, totals: &Lane) -> (Lane, Lane) {
     let spill = transform(device, &sum, |x| {
         x.vector_logic(LogicBinaryOpI32::BitAnd, 15)
     });
-    let padded = transform(device, &spill, |x| x.vector_fxp(FxpBinaryOp::AddFxp, &full));
+    // With 4,096 assignments, at least 64 slots are available to fill
+    // the first 16. At 1,024 inputs there are already at least 64 pairs.
+    let padded = transform(device, &spill, |x| {
+        x.vector_fxp(FxpBinaryOp::AddFxp, &full)
+            .vector_clip(ClipBinaryOpI32::Max, 16)
+    });
     let cap = transform(device, &padded, |x| {
         x.vector_logic(LogicBinaryOpI32::BitAnd, -16)
     });

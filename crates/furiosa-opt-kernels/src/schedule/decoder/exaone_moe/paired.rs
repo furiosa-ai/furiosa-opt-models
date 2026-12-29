@@ -27,6 +27,7 @@ impl Attention {
             impl Source<Chips = Chips>,
             impl Source<Chips = Chips>,
         ),
+        active: Option<Live<(), R>>,
     ) -> Queries<R> {
         let mut heads: PairedHeads<R> = DmTensor::new();
         type Q<R> = m![Dual,{Layout<R>::Lanes}#8,LocalQuery/1024,LocalQuery%1024/128];
@@ -104,10 +105,10 @@ impl Attention {
                 pair.view_mut()
                     .tile::<m![KeyValue], 1, m![R,KeyValue=1#{!}2,Head]>(0),
             );
-        let live = if const { R::SIZE == 1 } {
-            Live::<(), R>::all()
+        let live = if let Some(live) = active {
+            live
         } else {
-            Live::<(), R>::read(&input.live)
+            input.active()
         };
         scatter_rows(device, cache, &input.slots, &pair, live);
         let mut out = Queries::new();
