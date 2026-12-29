@@ -44,8 +44,8 @@ def stored(
 
 
 class Options(Served):
-    """The decoder options an encoder would ignore, at the values that describe it: one chip, its own
-    BF16 weights and no cache."""
+    """The decoder options an encoder would ignore, at the values that describe it: one chip, its
+    own BF16 weights and no cache."""
 
     tp_size: Literal[1] = Field(
         description="loads the encoder-only model on one chip, which requires tp_size=1"
