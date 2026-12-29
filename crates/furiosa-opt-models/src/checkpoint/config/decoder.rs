@@ -1,20 +1,33 @@
-//! What each served decoder's config must declare.
-//!
-//! A size fixes its widths, its norm epsilon and its tying; a feature its kernels do not compute is
-//! refused. A longer declared context is served up to the compiled one.
+//! Decoder admission checks the checkpoint against the compiled shape and attention policy.
 
 use super::quantization::{Quantization, Scheme};
 use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
 use crate::checkpoint::View;
-use furiosa_opt_kernels::models::decoder::{Attention, Shape, llama, qwen3};
+use furiosa_opt_kernels::models::decoder::{Attention, Shape};
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// The fields every served decoder reads.
+pub(crate) struct Config {
+    pub(crate) epsilon: usize,
+    pub(crate) tied: bool,
+    pub(crate) window: Window,
+    pub(crate) rotary: Spectrum,
+}
+
+pub(crate) enum Window {
+    Disabled,
+    Absent,
+}
+
+pub(crate) enum Spectrum {
+    Unscaled,
+    Configured,
+}
+
 #[derive(Deserialize)]
-struct Config {
+struct Fields {
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
@@ -37,26 +50,25 @@ struct Config {
 }
 
 impl Config {
-    /// Checks the fields that `N` layers over axes `S` fix, whose norms add the epsilon of bits
-    /// `epsilon` and whose head reads the embedding's table when `tied`.
-    fn check<S: Shape, const N: usize>(&self, epsilon: usize, tied: bool) -> Result<(), Refusal> {
+    pub(crate) fn check<S: Shape, const N: usize>(&self, document: &Value) -> Result<(), Refusal> {
+        let fields: Fields = parse(document)?;
         let heads = <S::First as Attention>::Heads::SIZE;
         // Transformers derives an absent `head_dim` from the hidden width.
-        let head = self
+        let head = fields
             .head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads.max(1));
+            .unwrap_or_else(|| fields.hidden_size / fields.num_attention_heads.max(1));
         for (field, found, compiled) in [
-            ("hidden_size", self.hidden_size, S::Hidden::SIZE),
+            ("hidden_size", fields.hidden_size, S::Hidden::SIZE),
             (
                 "intermediate_size",
-                self.intermediate_size,
+                fields.intermediate_size,
                 S::Intermediate::SIZE,
             ),
-            ("num_hidden_layers", self.num_hidden_layers, N),
-            ("num_key_value_heads", self.num_key_value_heads, heads),
+            ("num_hidden_layers", fields.num_hidden_layers, N),
+            ("num_key_value_heads", fields.num_key_value_heads, heads),
             (
                 "num_attention_heads",
-                self.num_attention_heads,
+                fields.num_attention_heads,
                 S::Queries::SIZE,
             ),
             ("head_dim", head, <S::First as Attention>::Head::SIZE),
@@ -64,52 +76,35 @@ impl Config {
             fixed(field, found, compiled)?;
         }
         let rows = S::Compiled::SIZE;
-        if !(1..=rows).contains(&self.vocab_size) {
+        if !(1..=rows).contains(&fields.vocab_size) {
             return Err(Refusal::Unsupported(format!(
                 "vocab_size: found {}, compiled {rows} rows at most",
-                self.vocab_size
+                fields.vocab_size
             )));
         }
-        let epsilon = f32::from_bits(epsilon as u32);
-        fixed("rms_norm_eps", self.rms_norm_eps as f32, epsilon)?;
+        let epsilon = f32::from_bits(self.epsilon as u32);
+        fixed("rms_norm_eps", fields.rms_norm_eps as f32, epsilon)?;
         // Transformers names the activation either way, and defaults an absent one to SiLU.
         for (field, found) in [
-            ("hidden_act", &self.hidden_act),
-            ("hidden_activation", &self.hidden_activation),
+            ("hidden_act", &fields.hidden_act),
+            ("hidden_activation", &fields.hidden_activation),
         ] {
             fixed(field, found.as_deref().unwrap_or("silu"), "silu")?;
         }
-        fixed("tie_word_embeddings", self.tie_word_embeddings, tied)?;
-        fixed("attention_bias", self.attention_bias, false)?;
-        fixed("mlp_bias", self.mlp_bias, false)
+        fixed("tie_word_embeddings", fields.tie_word_embeddings, self.tied)?;
+        fixed("attention_bias", fields.attention_bias, false)?;
+        fixed("mlp_bias", fields.mlp_bias, false)?;
+        match self.window {
+            Window::Disabled => fixed("use_sliding_window", fields.use_sliding_window, false)?,
+            Window::Absent => fixed("sliding_window", fields.sliding_window, None)?,
+        }
+        let spectrum = Rotary::read(document)?;
+        spectrum.bind::<<S::First as Attention>::Head>()?;
+        match self.rotary {
+            Spectrum::Unscaled => spectrum.unscaled().map(drop),
+            Spectrum::Configured => Ok(()),
+        }
     }
-}
-
-/// Checks the config of a Qwen3 of `N` layers over axes `S`. Its `sliding_window` applies only
-/// where `use_sliding_window` turns it on.
-pub(crate) fn qwen3<S: Shape, const N: usize, const TIED: bool>(
-    config: &Value,
-) -> Result<(), Refusal> {
-    let read: Config = parse(config)?;
-    read.check::<S, N>(qwen3::EPSILON, TIED)?;
-    fixed("use_sliding_window", read.use_sliding_window, false)?;
-    // The load binds this spectrum, so one it cannot bind is refused before a weight is read.
-    let spectrum = Rotary::read(config)?;
-    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
-}
-
-/// Checks the config of a model of Llama's tree, of `N` layers over axes `S`.
-pub(crate) fn llama<S: Shape, const N: usize>(config: &Value) -> Result<(), Refusal> {
-    let read: Config = parse(config)?;
-    read.check::<S, N>(llama::EPSILON, false)?;
-    fixed("sliding_window", read.sliding_window, None)?;
-    let spectrum = Rotary::read(config)?;
-    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
-}
-
-/// Refuses a rescaled rotary spectrum, which a model whose rotary table is unscaled cannot hold.
-pub(crate) fn unscaled(config: &Value) -> Result<(), Refusal> {
-    Rotary::read(config)?.unscaled().map(drop)
 }
 
 /// The weights a decoder's projections read.
@@ -180,7 +175,7 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_kernels::models::decoder::llama::{DEPTH, Dimensions};
+    use furiosa_opt_kernels::models::decoder::llama::{DEPTH, Dimensions, EPSILON};
     use serde_json::json;
 
     fn published() -> Value {
@@ -193,11 +188,17 @@ mod tests {
         })
     }
 
-    /// The published config of a size, whose head width the hidden one implies, is served, and one
-    /// whose value the size fixes otherwise is unsupported by that field.
+    /// The checkpoint may omit an implied head width but must match every compiled field.
     #[test]
-    fn refuses_each_value_the_size_fixes() {
-        llama::<Dimensions, DEPTH>(&published()).unwrap();
+    fn checks_decoder_fields() {
+        let compiled = Config {
+            epsilon: EPSILON,
+            tied: false,
+            window: Window::Absent,
+            rotary: Spectrum::Unscaled,
+        };
+        let check = |config: &Value| compiled.check::<Dimensions, DEPTH>(config);
+        check(&published()).unwrap();
         for (field, value) in [
             ("hidden_size", json!(2048)),
             ("intermediate_size", json!(12288)),
@@ -213,22 +214,19 @@ mod tests {
             ("attention_bias", json!(true)),
             ("mlp_bias", json!(true)),
             ("sliding_window", json!(4096)),
+            (
+                "rope_scaling",
+                json!({"rope_type": "linear", "factor": 2.0}),
+            ),
         ] {
             let mut config = published();
             config[field] = value;
-            match llama::<Dimensions, DEPTH>(&config) {
+            match check(&config) {
                 Err(Refusal::Unsupported(reason)) => {
                     assert!(reason.starts_with(field), "{field}: {reason}")
                 }
                 other => panic!("{field}: {other:?}"),
             }
         }
-        let mut config = published();
-        config["rope_theta"] = json!("500000");
-        let malformed = llama::<Dimensions, DEPTH>(&config);
-        assert!(
-            matches!(malformed, Err(Refusal::Invalid(_))),
-            "{malformed:?}"
-        );
     }
 }

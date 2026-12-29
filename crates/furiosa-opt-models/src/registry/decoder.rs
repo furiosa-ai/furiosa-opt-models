@@ -2,8 +2,7 @@
 
 use super::{Candidate, Check, PREFIX};
 use crate::Error;
-use crate::checkpoint::config::Refusal;
-use crate::checkpoint::config::decoder::{self as config, Projections};
+use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window};
 use crate::checkpoint::config::quantization::Scheme;
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
 use crate::models::decoder::{Args, Calls, Held, Kind, Options};
@@ -17,12 +16,26 @@ use furiosa_opt_std::prelude::*;
 type Qwen3_0_6B = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
 type Qwen3_1_7B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
 type Qwen3_4B = qwen3::Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
-/// The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
-/// windows a row, and more windows take more tiles, a kernel change to measure.
+// The shared context needs more windows than the call's 192 tiles can hold.
 type Qwen3_8B = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
 
-/// Every decoder. NVFP4 Llama 3.1 8B has a form whose projections tile by a call's rows, and one
-/// whose bits no other row of a call changes.
+const LLAMA: Config = Config {
+    epsilon: llama::EPSILON,
+    tied: false,
+    window: Window::Absent,
+    rotary: Spectrum::Configured,
+};
+const QWEN: Config = Config {
+    epsilon: qwen3::EPSILON,
+    tied: true,
+    window: Window::Disabled,
+    rotary: Spectrum::Configured,
+};
+const UNTIED: Config = Config {
+    tied: false,
+    ..QWEN
+};
+
 pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     quantized::<
         llama::tiled::ForCausalLM<llama::tiled::Adaptive>,
@@ -37,7 +50,13 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     quantized::<llama::TokenScaledForCausalLM, llama::Dimensions, { llama::DEPTH }>(
         "LlamaForCausalLM",
         "8B",
-        llama_channel_scaled,
+        |source, _| {
+            admit::<llama::Dimensions, { llama::DEPTH }>(
+                source,
+                LLAMA,
+                Projections::Stored(Scheme::ChannelToken),
+            )
+        },
     ),
     causal::<
         llama::LlamaForCausalLM<llama::Dimensions, Dense<llama::Dimensions>, { llama::DEPTH }>,
@@ -46,7 +65,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     >(
         "LlamaForCausalLM",
         "8B",
-        llama_dense::<llama::Dimensions, { llama::DEPTH }>,
+        dense::<llama::Dimensions, { llama::DEPTH }>,
     ),
     causal::<
         mistral::paged::MistralForCausalLM<
@@ -59,55 +78,51 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     >(
         "MistralForCausalLM",
         "Mistral-7B",
-        llama_dense::<mistral::paged::Dimensions, 32>,
+        dense::<mistral::paged::Dimensions, 32>,
     ),
     causal::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28, true>, Qwen3_0_6B, 28>(
         "Qwen3ForCausalLM",
         "0.6B",
-        qwen3_dense::<Qwen3_0_6B, 28, true>,
+        |source, _| admit::<Qwen3_0_6B, 28>(source, QWEN, Projections::Dense),
     ),
     causal::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28, true>, Qwen3_1_7B, 28>(
         "Qwen3ForCausalLM",
         "1.7B",
-        qwen3_dense::<Qwen3_1_7B, 28, true>,
+        |source, _| admit::<Qwen3_1_7B, 28>(source, QWEN, Projections::Dense),
     ),
     causal::<qwen3::Qwen3ForCausalLM<Qwen3_4B, Dense<Qwen3_4B>, 36, true>, Qwen3_4B, 36>(
         "Qwen3ForCausalLM",
         "4B",
-        qwen3_dense::<Qwen3_4B, 36, true>,
+        |source, _| admit::<Qwen3_4B, 36>(source, QWEN, Projections::Dense),
     ),
     causal::<qwen3::Qwen3ForCausalLM<Qwen3_8B, Dense<Qwen3_8B>, 36, false>, Qwen3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
-        qwen3_dense::<Qwen3_8B, 36, false>,
+        |source, _| admit::<Qwen3_8B, 36>(source, UNTIED, Projections::Dense),
     ),
     quantized::<qwen3::Qwen3ForCausalLM<Qwen3_8B, BlockScaled<Qwen3_8B>, 36, false>, Qwen3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
-        qwen3_block_scaled,
+        |source, _| admit::<Qwen3_8B, 36>(source, UNTIED, Projections::Stored(Scheme::Block)),
     ),
     quantized::<
         qwen3::Qwen3ForCausalLM<Qwen3_0_6B, ChannelScaled<Qwen3_0_6B>, 28, true>,
         Qwen3_0_6B,
         28,
-    >(
-        "Qwen3ForCausalLM",
-        "0.6B",
-        qwen3_quantized_at_load::<Qwen3_0_6B, 28, true>,
-    ),
+    >("Qwen3ForCausalLM", "0.6B", |source, _| {
+        admit::<Qwen3_0_6B, 28>(source, QWEN, Projections::AtLoad)
+    }),
     quantized::<
         qwen3::Qwen3ForCausalLM<Qwen3_1_7B, ChannelScaled<Qwen3_1_7B>, 28, true>,
         Qwen3_1_7B,
         28,
-    >(
-        "Qwen3ForCausalLM",
-        "1.7B",
-        qwen3_quantized_at_load::<Qwen3_1_7B, 28, true>,
-    ),
+    >("Qwen3ForCausalLM", "1.7B", |source, _| {
+        admit::<Qwen3_1_7B, 28>(source, QWEN, Projections::AtLoad)
+    }),
     quantized::<qwen3::Qwen3ForCausalLM<Qwen3_4B, ChannelScaled<Qwen3_4B>, 36, true>, Qwen3_4B, 36>(
         "Qwen3ForCausalLM",
         "4B",
-        qwen3_quantized_at_load::<Qwen3_4B, 36, true>,
+        |source, _| admit::<Qwen3_4B, 36>(source, QWEN, Projections::AtLoad),
     ),
     base::<qwen3::Qwen3Model<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>, Qwen3_0_6B, 28>(
         "Qwen3Model",
@@ -161,29 +176,25 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         qwen3::Qwen3ForSequenceClassification<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>,
         Qwen3_0_6B,
         28,
-    >(
-        "Qwen3ForSequenceClassification",
-        "0.6B",
-        qwen3_dense::<Qwen3_0_6B, 28, true>,
-    ),
+    >("Qwen3ForSequenceClassification", "0.6B", |source, _| {
+        admit::<Qwen3_0_6B, 28>(source, QWEN, Projections::Dense)
+    }),
     classifier::<
         qwen3::Qwen3ForSequenceClassification<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28>,
         Qwen3_1_7B,
         28,
-    >(
-        "Qwen3ForSequenceClassification",
-        "1.7B",
-        qwen3_dense::<Qwen3_1_7B, 28, true>,
-    ),
+    >("Qwen3ForSequenceClassification", "1.7B", |source, _| {
+        admit::<Qwen3_1_7B, 28>(source, QWEN, Projections::Dense)
+    }),
     classifier::<qwen3::Qwen3ForSequenceClassification<Qwen3_4B, Dense<Qwen3_4B>, 36>, Qwen3_4B, 36>(
         "Qwen3ForSequenceClassification",
         "4B",
-        qwen3_dense::<Qwen3_4B, 36, true>,
+        |source, _| admit::<Qwen3_4B, 36>(source, QWEN, Projections::Dense),
     ),
     classifier::<qwen3::Qwen3ForSequenceClassification<Qwen3_8B, Dense<Qwen3_8B>, 36>, Qwen3_8B, 36>(
         "Qwen3ForSequenceClassification",
         "8B",
-        qwen3_dense::<Qwen3_8B, 36, false>,
+        |source, _| admit::<Qwen3_8B, 36>(source, UNTIED, Projections::Dense),
     ),
 ];
 
@@ -333,46 +344,22 @@ where
     }
 }
 
-/// Refuses `source` unless its config passed `checked` and it holds `projections`.
-fn admitted(
+fn admit<S: Shape, const N: usize>(
     source: View<'_>,
-    checked: Result<(), Refusal>,
+    config: Config,
     projections: Projections,
 ) -> Result<(), Error> {
-    checked.map_err(|refusal| refusal.at(source.config_name()))?;
+    config
+        .check::<S, N>(source.config())
+        .map_err(|refusal| refusal.at(source.config_name()))?;
     projections.admits(source)
 }
 
-/// Checks a BF16 Qwen3.
-fn qwen3_dense<S: Shape, const N: usize, const TIED: bool>(
-    source: View<'_>,
-    _: &Options,
-) -> Result<(), Error> {
-    let checked = config::qwen3::<S, N, TIED>(source.config());
-    admitted(source, checked, Projections::Dense)
-}
-
-/// Checks a BF16 Qwen3 whose projections the load quantizes.
-fn qwen3_quantized_at_load<S: Shape, const N: usize, const TIED: bool>(
-    source: View<'_>,
-    _: &Options,
-) -> Result<(), Error> {
-    let checked = config::qwen3::<S, N, TIED>(source.config());
-    admitted(source, checked, Projections::AtLoad)
-}
-
-fn qwen3_block_scaled(source: View<'_>, _: &Options) -> Result<(), Error> {
-    let checked = config::qwen3::<Qwen3_8B, 36, false>(source.config());
-    admitted(source, checked, Projections::Stored(Scheme::Block))
-}
-
-/// Checks a Qwen3 base model, stored under `PREFIX` when `NESTED` and from the checkpoint's root
-/// otherwise, never both.
 fn qwen3_base<S: Shape, const N: usize, const TIED: bool, const NESTED: bool>(
     source: View<'_>,
-    options: &Options,
+    _: &Options,
 ) -> Result<(), Error> {
-    qwen3_dense::<S, N, TIED>(source, options)?;
+    admit::<S, N>(source, Config { tied: TIED, ..QWEN }, Projections::Dense)?;
     let invalid = |name: &str, reason: String| Error::InvalidData {
         name: name.into(),
         reason,
@@ -395,22 +382,20 @@ fn qwen3_base<S: Shape, const N: usize, const TIED: bool, const NESTED: bool>(
     }
 }
 
-/// Checks a BF16 model of Llama's tree, whose rotary table is unscaled.
-fn llama_dense<S: Shape, const N: usize>(source: View<'_>, _: &Options) -> Result<(), Error> {
-    let config = source.config();
-    let checked = config::llama::<S, N>(config).and_then(|()| config::unscaled(config));
-    admitted(source, checked, Projections::Dense)
+fn dense<S: Shape, const N: usize>(source: View<'_>, _: &Options) -> Result<(), Error> {
+    let config = Config {
+        rotary: Spectrum::Unscaled,
+        ..LLAMA
+    };
+    admit::<S, N>(source, config, Projections::Dense)
 }
 
-fn llama_channel_scaled(source: View<'_>, _: &Options) -> Result<(), Error> {
-    let checked = config::llama::<llama::Dimensions, { llama::DEPTH }>(source.config());
-    admitted(source, checked, Projections::Stored(Scheme::ChannelToken))
-}
-
-/// Checks an NVFP4 Llama for the form whose rows are `INVARIANT` to the ones beside them, or not.
 fn llama_nvfp4<const INVARIANT: bool>(source: View<'_>, options: &Options) -> Result<(), Error> {
-    let checked = config::llama::<llama::Dimensions, { llama::DEPTH }>(source.config());
-    admitted(source, checked, Projections::Stored(Scheme::Nvfp4))?;
+    admit::<llama::Dimensions, { llama::DEPTH }>(
+        source,
+        LLAMA,
+        Projections::Stored(Scheme::Nvfp4),
+    )?;
     if options.batch_invariant != INVARIANT {
         return Err(Error::Unsupported {
             name: "batch_invariant".into(),
