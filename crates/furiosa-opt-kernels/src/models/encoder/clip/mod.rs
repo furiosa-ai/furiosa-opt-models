@@ -1,12 +1,15 @@
-//! Text encoding with caller-owned visibility, intermediate features and a pooling readout.
+//! CLIP: text encoding with caller-owned visibility, intermediate features and a pooling readout,
+//! the image encoder, and their pairwise logits.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-use crate::modules::{attention, feedforward, language, transformer};
+use crate::modules::language::{self, FeatureHead, Readout};
+use crate::modules::{attention, feedforward, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::{
     embedding::Lookup,
+    index::table::Offset,
     linear::Coefficients,
-    normalization::LayerNorm,
+    normalization::{LayerNorm, Normalize},
     pointwise::{activation::QuickGelu, add::Add},
 };
 use crate::tensor::live::Single;
@@ -16,14 +19,6 @@ use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
 use std::marker::PhantomData;
-
-/// Pooled text features, with or without a learned output projection.
-pub enum Model<Body, Project> {
-    /// Selected hidden row without projection.
-    Encoder(Encoder<Body, Unprojected>),
-    /// Selected hidden row projected into the shared embedding space.
-    Projection(Encoder<Body, Project>),
-}
 
 /// Leaves pooled text features unprojected.
 #[derive(Clone, Copy, Default, DeviceSend)]
@@ -37,24 +32,11 @@ impl<Width: AxisName> Module<Rows<f32, Single, Width>> for Unprojected {
     }
 }
 
-/// Both pooling variants at one text checkpoint geometry.
-pub type Configured<
-    Vocabulary,
-    Positions,
-    Width,
-    Intermediate,
-    Heads,
-    Projection,
-    const LAYERS: usize,
-> = Model<
-    Text<Vocabulary, Positions, Width, Intermediate, Heads, LAYERS>,
-    Linear<Width, Projection, 0>,
->;
-
 /// Text encoder with caller-selected row pooling and an optional projection.
 pub type Encoder<Body, Project> = language::Pooler<Body, Pool<Project>>;
 
 pub mod pool;
+pub mod vision;
 
 /// Token and absolute-position embedding followed by normalized text encoder layers.
 pub type Text<
@@ -180,3 +162,125 @@ pub type CLIPTextModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, co
         NormalizedEncoder<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, DEPTH>,
         Pool,
     >;
+
+/// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.
+pub type Contrastive<Text, Image, Bias> = FeatureHead<Towers<Text, Image>, DotProduct<Bias>>;
+
+/// The parameter is a logarithm: scores are exp(log_scale) * text @ image.T + bias.
+#[derive(DeviceSend)]
+pub struct DotProduct<Bias> {
+    /// Logarithm of the multiplier applied to each dot product.
+    pub log_scale: Scalar<f32>,
+    /// The scalar added to each score, or `()` for none.
+    pub bias: Bias,
+}
+
+/// Independent text and image towers applied to each input in their batches.
+#[derive(Clone, DeviceSend)]
+pub struct Towers<Text, Image> {
+    pub text: Text,
+    pub image: Image,
+}
+
+impl<TInput, IInput, TOut, IOut, Text, Image, const T: usize, const I: usize>
+    Module<([TInput; T], [IInput; I])> for Towers<Text, Image>
+where
+    Text: Module<TInput, Output = TOut>,
+    Image: Module<IInput, Output = IOut>,
+{
+    type Output = ([TOut; T], [IOut; I]);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (texts, images): ([TInput; T], [IInput; I]),
+    ) -> Self::Output {
+        let texts = texts.map(|input| self.text.forward(&mut *device, input));
+        let images = images.map(|input| self.image.forward(&mut *device, input));
+        (texts, images)
+    }
+}
+
+impl<
+    's,
+    TInput,
+    IInput,
+    TOut,
+    IOut,
+    TState,
+    IState,
+    Text,
+    Image,
+    const T: usize,
+    const I: usize,
+    Env: Copy,
+>
+    Module<(
+        ([TInput; T], [IInput; I]),
+        Env,
+        &'s mut ([TState; T], [IState; I]),
+    )> for Towers<Text, Image>
+where
+    Text: Module<(TInput, Env, &'s mut TState), Output = TOut>,
+    Image: Module<(IInput, Env, &'s mut IState), Output = IOut>,
+{
+    type Output = ([TOut; T], [IOut; I]);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((texts, images), env, (text_states, image_states)): (
+            ([TInput; T], [IInput; I]),
+            Env,
+            &'s mut ([TState; T], [IState; I]),
+        ),
+    ) -> Self::Output {
+        let mut text_slots = text_states.iter_mut();
+        let texts = texts.map(|input| {
+            let slot = text_slots.next().expect("one slot for each text input");
+            self.text.forward(&mut *device, (input, env, slot))
+        });
+        let mut image_slots = image_states.iter_mut();
+        let images = images.map(|input| {
+            let slot = image_slots.next().expect("one slot for each image input");
+            self.image.forward(&mut *device, (input, env, slot))
+        });
+        (texts, images)
+    }
+}
+
+/// Source: vLLM `vllm/model_executor/models/clip.py`.
+pub type CLIPModel<
+    V,
+    P,
+    W,
+    I,
+    H,
+    C,
+    Y,
+    X,
+    K,
+    D,
+    J,
+    A,
+    O,
+    const TEXT_LAYERS: usize,
+    const IMAGE_LAYERS: usize,
+> = Contrastive<
+    ClipText<V, P, W, I, H, O, TEXT_LAYERS>,
+    ClipImage<C, Y, X, K, D, J, A, O, IMAGE_LAYERS>,
+    (),
+>;
+
+/// Pooled, projected CLIP text features normalized per input.
+pub type ClipText<V, P, W, I, H, O, const N: usize> =
+    Readout<Encoder<Text<V, P, W, I, H, N>, Linear<W, O, 0>>, Normalize>;
+
+/// CLIP class-token features projected and normalized per image.
+pub type ClipImage<C, H, W, P, D, I, A, O, const N: usize> = Readout<
+    Readout<vision::ClipBody<C, H, W, P, D, I, A, N>, vision::ProjectedHead<D, O>>,
+    Normalize,
+>;
+
+/// CLIP text operands and the byte offset of the caller-selected pooling row.
+pub type ClipInput<W, P, const N: usize> = (Operands<W, P, N>, Offset);

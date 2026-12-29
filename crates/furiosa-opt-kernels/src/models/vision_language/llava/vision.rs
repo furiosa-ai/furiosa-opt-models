@@ -2,7 +2,7 @@
 
 use super::language::Hidden;
 use crate::Module;
-use crate::models::encoder::vision;
+use crate::models::encoder::clip::vision;
 use crate::modules::{feedforward::Mlp, language::SelectRow};
 use crate::ops::{
     index::gather::Gather,

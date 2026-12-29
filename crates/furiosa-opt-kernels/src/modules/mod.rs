@@ -6,7 +6,6 @@
 
 pub mod attention;
 pub mod audio;
-pub mod contrastive;
 pub mod convolution;
 pub mod diffusion;
 pub mod feedforward;

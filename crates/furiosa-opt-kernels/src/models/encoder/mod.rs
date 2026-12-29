@@ -6,8 +6,7 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod bert;
 pub mod clip;
-pub mod contrastive;
-pub mod vision;
+pub mod siglip;
 pub mod xlm_roberta;
 
 /// Passes projected queries and keys through unchanged when attention uses no position transform.
