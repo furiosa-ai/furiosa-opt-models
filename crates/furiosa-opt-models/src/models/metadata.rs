@@ -83,7 +83,10 @@ impl<Layout> Metadata<Layout, host::Dram> {
 
     /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
     /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
-    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Layout>> {
+    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Layout>>
+    where
+        Layout: Send + Sync + 'static,
+    {
         Prepared::new(ToDevice {
             source: self,
             device,

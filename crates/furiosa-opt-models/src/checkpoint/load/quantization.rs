@@ -6,7 +6,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16R
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Chip;
-use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::tensor::memory::{Depth, Memory};
 use furiosa_opt_kernels::tensor::quantization::{
     Activations, BlockScales, Cancelled, InputScales, ProjectionPart, Quantization, ScalePoint,
     Scaled, Shape,
@@ -29,23 +29,54 @@ const GROUPED_OUTPUT_BLOCK: usize = 32;
 
 // Scaled in [output, input] order
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, S> Load
-    for Scaled<W, S, { Quantization::Fp8Channel }>
+/// Unwraps an optional leading [`Depth`] axis from a channel-scaled matrix mapping.
+trait ChannelMatrix {
+    type In: AxisName;
+    type Out: AxisName;
+}
+
+impl<In: AxisName, Out: AxisName> ChannelMatrix for m![Out, In] {
+    type In = In;
+    type Out = Out;
+}
+
+impl<const N: usize, In: AxisName, Out: AxisName> ChannelMatrix for m![{ Symbol<Depth<N>> }, { m![Out, In] }] {
+    type In = In;
+    type Out = Out;
+}
+
+impl<W, S> Load for Scaled<W, S, { Quantization::Fp8Channel }>
 where
-    W: Leaf<Scalar = f8e4m3, Chip = Chips, Element = m![Out, In]>,
-    S: Leaf<Scalar = f32, Chip = Chips, Element = m![Out, 1 # 8]>,
+    W: Leaf<Scalar = f8e4m3>,
+    W::Element: ChannelMatrix,
+    S: Leaf<Scalar = f32, Chip = W::Chip>,
     (W, S): Target<(
-        HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
-        HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+        HostReader<
+            f8e4m3,
+            m![{ W::Chip }, {
+                m![
+                    <W::Element as ChannelMatrix>::Out,
+                    <W::Element as ChannelMatrix>::In
+                ]
+            }],
+        >,
+        HostReader<
+            f32,
+            m![{ W::Chip }, {
+                m![<W::Element as ChannelMatrix>::Out, 1 # 8]
+            }],
+        >,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        type In<W> = <<W as Leaf>::Element as ChannelMatrix>::In;
+        type Out<W> = <<W as Leaf>::Element as ChannelMatrix>::Out;
         loader.strict(|l| {
             let (codes, scales) = l.leaf(|l| {
-                let (codes, scales) = QuantizedSource::load::<In, Out>(l)?.readers();
+                let (codes, scales) = QuantizedSource::load::<In<W>, Out<W>>(l)?.readers();
                 Ok((
-                    codes.replicated::<Chips, m![{ Chips }, { m![Out, In] }]>(),
-                    widened(scales).replicated::<Chips, m![{ Chips }, { m![Out, 1 # 8] }]>(),
+                    codes.replicated::<W::Chip, m![{ W::Chip }, { m![Out<W>, In<W>] }]>(),
+                    widened(scales).replicated::<W::Chip, m![{ W::Chip }, { m![Out<W>, 1 # 8] }]>(),
                 ))
             })?;
             Ok(Self {
