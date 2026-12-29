@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, TypedDict
 
 from furiosa_opt_sglang import Refused, refusing
-from furiosa_opt_sglang.decoder.contracts import CacheDtype
+from furiosa_opt_sglang.decoder.contracts import CacheDtype, sequence_classifier
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -43,12 +43,6 @@ class Options(TypedDict, total=False):
     kv_cache: str | None
     architecture: str
     batch_invariant: bool
-
-
-def sequence_classifier(model_config: ModelConfig) -> bool:
-    """Whether the checkpoint declares a sequence-classification architecture."""
-    architectures: list[str] = model_config.hf_config.architectures or []
-    return any(name.endswith("ForSequenceClassification") for name in architectures)
 
 
 def root(

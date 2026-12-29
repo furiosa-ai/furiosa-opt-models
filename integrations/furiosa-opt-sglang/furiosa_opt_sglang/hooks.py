@@ -69,8 +69,8 @@ def register() -> None:
     from transformers import AutoConfig
 
     from furiosa_opt_sglang.decoder import speculative
-    from furiosa_opt_sglang.decoder.admit import validate_request
     from furiosa_opt_sglang.decoder.cache import assign
+    from furiosa_opt_sglang.decoder.contracts import validate_request
     from furiosa_opt_sglang.decoder.offload import Strategy
     from furiosa_opt_sglang.decoder.recurrent import BambaConfig, Mamba2Config, MambaConfig
     from furiosa_opt_sglang.decoder.step import Sampled

@@ -22,8 +22,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.admit import verify_ids
 from furiosa_opt_sglang.decoder.cache import integers
+from furiosa_opt_sglang.decoder.contracts import verify_ids
 from furiosa_opt_sglang.decoder.model import RELEASED
 
 if TYPE_CHECKING:

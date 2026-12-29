@@ -14,7 +14,7 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.decoder.admit import validate_request
+from furiosa_opt_sglang.decoder.contracts import validate_request
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
 
