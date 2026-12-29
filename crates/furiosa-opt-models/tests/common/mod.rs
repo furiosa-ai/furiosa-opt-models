@@ -1,55 +1,40 @@
-//! What the engine's tests share: the published checkpoints they read and the size a load chooses.
+//! The published checkpoints the engine's tests read.
 //!
-//! - A published checkpoint is a folder of a Hugging Face hub repository at a pinned commit, its
-//!   config and its safetensors headers, fetched once into the hub's cache.
-//! - The cache is `$HF_HOME`, else `~/.cache/huggingface`, as the hub's own tools find it; a folder's
-//!   files sit under `assets/furiosa-opt-models/<org>--<name>/<revision>`, each safetensors file cut
-//!   to its header, so no tensor value is fetched or kept.
+//! - A published checkpoint is a Hugging Face hub repository at a pinned commit, its config and its
+//!   safetensors headers, fetched once into the hub's cache.
+//! - The cache is `$HF_HOME`, else `~/.cache/huggingface`, as the hub's own tools find it; a
+//!   repository's files sit under `assets/furiosa-opt-models/<org>--<name>/<revision>`, each
+//!   safetensors file cut to its header, so no tensor value is fetched or kept.
 //! - A later run reads the cache and opens no connection; a gated repository is read with the token
 //!   the hub's login stores in the cache.
 
-#![allow(
-    dead_code,
-    reason = "each test file compiles this module and calls what it reads"
-)]
-
 use std::io::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use furiosa_opt_models::{CausalLM, Checkpoint, Dtype, Error, Tensor, checkpoint, decoder, host};
+use furiosa_opt_models::{Checkpoint, Dtype, Tensor, checkpoint, host};
 use safetensors::tensor::Metadata;
 use serde_json::Value;
 
-/// The weights of a model folder stored whole, and the index of weights stored in shards, as
+/// The weights of a model stored whole, and the index of weights stored in shards, as
 /// Transformers names them.
 const WEIGHTS: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 
-/// A folder of a hub repository at a commit.
+/// A hub repository at a commit.
 #[derive(Debug)]
 pub struct Published {
     repo: &'static str,
     revision: &'static str,
-    folder: &'static str,
 }
 
 impl Published {
-    /// The root folder of `repo` at the commit `revision`.
+    /// `repo` at the commit `revision`.
     pub const fn new(repo: &'static str, revision: &'static str) -> Self {
-        Self {
-            repo,
-            revision,
-            folder: "",
-        }
+        Self { repo, revision }
     }
 
-    /// The folder `folder` of this repository, as a pipeline holds a component.
-    pub const fn folder(self, folder: &'static str) -> Self {
-        Self { folder, ..self }
-    }
-
-    /// The folder's checkpoint of its config alone, holding no tensor: what a choice of model reads.
+    /// The repository's checkpoint of its config alone, holding no tensor: what a choice of model reads.
     pub fn checkpoint(&self) -> Checkpoint {
         let path = self.cached("config.json", || self.get("config.json", None));
         Checkpoint {
@@ -58,12 +43,7 @@ impl Published {
         }
     }
 
-    /// The folder's config, as a checkpoint reads it.
-    pub fn config(&self) -> Value {
-        self.checkpoint().configs.remove("config.json").unwrap()
-    }
-
-    /// The folder's checkpoint with zeros for values: its config, and the name, dtype and shape of
+    /// The repository's checkpoint with zeros for values: its config, and the name, dtype and shape of
     /// every tensor of the files its index names, else of its `model.safetensors`, read from the
     /// headers. A choice of model reads no value, so the zeros' pages stay untouched.
     pub fn declared(&self) -> Checkpoint {
@@ -120,17 +100,16 @@ impl Published {
         home.unwrap_or_else(|| std::env::home_dir().unwrap().join(".cache/huggingface"))
     }
 
-    /// The folder's directory in the cache.
+    /// The repository's directory in the cache.
     fn directory(&self) -> PathBuf {
         let repo = self.repo.replace('/', "--");
         Self::home()
             .join("assets/furiosa-opt-models")
             .join(repo)
             .join(self.revision)
-            .join(self.folder)
     }
 
-    /// The cached `file` of the folder, stored from `fetch` when the cache lacks it.
+    /// The cached `file` of the repository, stored from `fetch` when the cache lacks it.
     fn cached(&self, file: &str, fetch: impl FnOnce() -> Option<Vec<u8>>) -> PathBuf {
         let path = self.directory().join(file);
         if !path.exists() {
@@ -140,7 +119,7 @@ impl Published {
         path
     }
 
-    /// `bytes` stored as the folder's `file`, whole or not at all, so a reader never sees a part.
+    /// `bytes` stored as the repository's `file`, whole or not at all, so a reader never sees a part.
     fn store(&self, file: &str, bytes: &[u8]) {
         let path = self.directory().join(file);
         let folder = path.parent().unwrap();
@@ -150,7 +129,7 @@ impl Published {
         written.persist(&path).unwrap();
     }
 
-    /// The safetensors header of the folder's `file`: its length, then the JSON it measures.
+    /// The safetensors header of the repository's `file`: its length, then the JSON it measures.
     fn header(&self, file: &str) -> Option<Vec<u8>> {
         let length = self.get(file, Some(0..8))?;
         let size = u64::from_le_bytes(length.as_slice().try_into().unwrap());
@@ -158,13 +137,11 @@ impl Published {
         Some([length, json].concat())
     }
 
-    /// The bytes `range` of the folder's `file` on the hub, or all of them; `None` when the
+    /// The bytes `range` of the repository's `file` on the hub, or all of them; `None` when the
     /// commit holds no such file.
     fn get(&self, file: &str, range: Option<Range<u64>>) -> Option<Vec<u8>> {
-        let path = Path::new(self.folder).join(file);
-        let path = path.to_str().unwrap();
         let url = format!(
-            "https://huggingface.co/{}/resolve/{}/{path}",
+            "https://huggingface.co/{}/resolve/{}/{file}",
             self.repo, self.revision
         );
         let config = ureq::Agent::config_builder()
@@ -195,12 +172,4 @@ impl Published {
             Err(error) => panic!("{url}: {error}"),
         }
     }
-}
-
-/// The size of the implementation a load of `checkpoint` chooses under `architecture`.
-pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, Error> {
-    let options = decoder::Options::new().architecture(architecture);
-    Ok(CausalLM::<host::Storage>::new(checkpoint, options)?
-        .spec()
-        .size)
 }
