@@ -157,7 +157,7 @@ where
 
 /// Project each row into packed recurrent features, with zero or one bias tensor.
 #[derive(DeviceSend)]
-pub struct Projection<Weight, Bias>(pub Affine<Weight, Bias>);
+pub struct InputProjection<Weight, Bias>(pub Affine<Weight, Bias>);
 
 /// Combined width of the input and gate projections, each Intermediate features wide.
 #[derive(Clone, Debug)]
@@ -202,10 +202,10 @@ pub struct Convolution<Weight, Bias> {
 
 /// Oldest-to-newest K-1 rows retained by a K-tap causal convolution.
 #[derive(Clone, Debug)]
-pub struct History<Kernel>(PhantomData<Kernel>);
+pub struct ConvolutionWindow<Kernel>(PhantomData<Kernel>);
 
-impl<Kernel: AxisName> AxisName for History<Kernel> {
-    const NAME: Ident = Ident::new("History");
+impl<Kernel: AxisName> AxisName for ConvolutionWindow<Kernel> {
+    const NAME: Ident = Ident::new("ConvolutionWindow");
     const SIZE: usize = Kernel::SIZE - 1;
 }
 

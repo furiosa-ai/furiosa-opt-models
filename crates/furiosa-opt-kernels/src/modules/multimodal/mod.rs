@@ -3,7 +3,7 @@
 
 pub use cross::EncoderDecoder;
 pub use embedding::{InputEmbedding, Replace};
-pub use media::{Audio, Coordinate, Encoder, Vision};
+pub use media::{Audio, Coordinate, RowEncoder, Vision};
 
 mod cross;
 mod embedding;

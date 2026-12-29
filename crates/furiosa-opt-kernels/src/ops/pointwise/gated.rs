@@ -1,20 +1,25 @@
 //! The gated residual: a branch, times a gate, added to the residual stream.
 
 use crate::Module;
-use crate::ops::image::{Rows, Vector};
+use crate::ops::image::Vector;
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::rows;
+use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 
 /// Add a residual multiplied by a broadcast scalar or per-channel gate.
 #[derive(Default, DeviceSend)]
 pub struct Add;
 
-impl<W: AxisName, R: AxisName> Module<(&Rows<W, R>, &Rows<W, R>, &Vector<W>)> for Add {
-    type Output = Rows<W, R>;
+impl<W: AxisName, R: AxisName> Module<(&Rows<f32, R, W>, &Rows<f32, R, W>, &Vector<W>)> for Add {
+    type Output = Rows<f32, R, W>;
 
-    fn forward(&self, _: &mut Device, _: (&Rows<W, R>, &Rows<W, R>, &Vector<W>)) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (&Rows<f32, R, W>, &Rows<f32, R, W>, &Vector<W>),
+    ) -> Self::Output {
         todo!("NPU residual addition with a broadcast per-channel gate")
     }
 }

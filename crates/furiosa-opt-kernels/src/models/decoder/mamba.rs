@@ -6,7 +6,7 @@
 
 use crate::Module;
 use crate::modules::recurrent::Gate;
-use crate::modules::recurrent::{Convolution, Projection};
+use crate::modules::recurrent::{Convolution, InputProjection};
 use crate::modules::{language, recurrent, residual};
 use crate::ops::attention::geometry;
 use crate::ops::normalization::RmsNorm;
@@ -224,7 +224,7 @@ pub type Mixer<
     const BIAS: usize,
     const CONVOLUTION_BIAS: usize,
 > = recurrent::Mamba<
-    Projection<
+    InputProjection<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
     >,

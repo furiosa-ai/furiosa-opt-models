@@ -251,7 +251,7 @@ where
 
 /// Launches of 512 or 2304 rows; a patch's operand is the byte offset of the [`Table`] row its
 /// coordinate reads.
-impl multimodal::Encoder for Encoder<Dram> {
+impl multimodal::RowEncoder for Encoder<Dram> {
     type Text = Text;
 }
 

@@ -7,7 +7,9 @@
 use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
 use crate::Module;
 use crate::modules::recurrent::RmsNormGated;
-use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
+use crate::modules::recurrent::{
+    Channels, Convolution, ConvolutionWindow, InputProjection, Projected,
+};
 use crate::modules::{language, recurrent, residual};
 use crate::ops::attention::geometry;
 use crate::ops::normalization::RmsNorm;
@@ -164,7 +166,7 @@ pub type Mixer<
     const LOWER: usize,
     const UPPER: usize,
 > = recurrent::Mamba2<
-    Projection<
+    InputProjection<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
@@ -186,7 +188,7 @@ pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurren
     HbmTensor<
         f32,
         m![1],
-        m![{ Symbol<History<Kernel>> }, { Symbol<Channels<Intermediate, Groups, Recurrence>> }],
+        m![{ Symbol<ConvolutionWindow<Kernel>> }, { Symbol<Channels<Intermediate, Groups, Recurrence>> }],
     >,
     HbmTensor<f32, m![1], m![Heads, Head, Recurrence]>,
 >;

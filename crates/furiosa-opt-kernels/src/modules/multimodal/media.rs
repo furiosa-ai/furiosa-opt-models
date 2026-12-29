@@ -30,13 +30,13 @@ impl Coordinate {
 /// Each capability computes one output row from each corresponding input row, in order, independent
 /// of every other row. The caller leaves unused rows in a compiled launch uninitialized and
 /// discards their outputs, so those rows must not affect valid outputs.
-pub trait Encoder {
+pub trait RowEncoder {
     /// A row of the model's output width.
     type Text: AxisName + Send + Sync;
 }
 
 /// A model capability that maps positioned image patches to output rows.
-pub trait Vision: Encoder {
+pub trait Vision: RowEncoder {
     /// The positive row count of the small vision launch variant.
     type SmallRows: AxisName + Send + Sync;
     /// The maximum row count of one large vision launch; no smaller than `SmallRows`.
@@ -53,7 +53,7 @@ pub trait Vision: Encoder {
 }
 
 /// A model capability that maps audio-frame samples to output rows.
-pub trait Audio: Encoder {
+pub trait Audio: RowEncoder {
     /// The positive row count of the small audio launch variant.
     type SmallRows: AxisName + Send + Sync;
     /// The maximum row count of one large audio launch; no smaller than `SmallRows`.
