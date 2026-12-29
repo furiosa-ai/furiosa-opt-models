@@ -236,7 +236,6 @@ impl Diffusion<host::Storage> {
                 reason: format!("the {architecture} pipeline runs on {chips} chips"),
             });
         }
-        implementation.check(source)?;
         minimax_h3::Inputs::read(source)?;
         Ok(Self {
             spec: Spec {
