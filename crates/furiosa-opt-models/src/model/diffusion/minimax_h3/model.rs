@@ -24,7 +24,7 @@ use furiosa_opt_std::prelude::*;
 use std::{fmt, sync::Arc};
 use tokio::sync::Mutex;
 
-impl weights::Prepared {
+impl weights::HostWeights {
     /// Prime component entries and measure their allocations before sizing the encoder.
     /// The caller has checked `device` with [`Model::check_placement`].
     pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
@@ -95,7 +95,7 @@ impl Model {
     }
 
     /// Downloads the weights of every component into host memory.
-    pub(crate) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
+    pub(crate) fn to_host(&self, device: &mut Device) -> Result<weights::HostWeights, Error> {
         self.core.check()?.to_host(device)
     }
 

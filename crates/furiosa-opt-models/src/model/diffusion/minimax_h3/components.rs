@@ -42,7 +42,7 @@ impl<
     /// Uploads prepared weights to `device`, primes entries, measures call workspaces, and sizes
     /// the text encoder prefix.
     pub(super) fn from_prepared(
-        prepared: weights::Prepared,
+        prepared: weights::HostWeights,
         device: &mut Device,
         limits: text::Limits,
     ) -> Result<Self, Error> {
@@ -54,7 +54,7 @@ impl<
         let capacity = Capacity::new(N)?;
         let envelope = Envelope::<R, K>::new(capacity)?;
         let maximum = envelope.check_maximum::<T, A, V>()?;
-        let weights::Prepared {
+        let weights::HostWeights {
             inputs,
             denoiser: host_denoiser,
             video: host_video,
@@ -222,8 +222,8 @@ impl<
     }
 
     /// Downloads every component's weights into the host form they were placed from.
-    pub(super) fn to_host(&self, device: &mut Device) -> Result<weights::Prepared, Error> {
-        Ok(weights::Prepared {
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<weights::HostWeights, Error> {
+        Ok(weights::HostWeights {
             inputs: self.inputs.clone(),
             denoiser: download::<model_denoiser::Denoiser>(&self.denoiser_weights, device)?,
             video: self.video.to_host(device)?,

@@ -16,4 +16,4 @@ pub(crate) mod video;
 mod weights;
 
 pub(crate) use model::Model;
-pub(crate) use weights::Prepared;
+pub(crate) use weights::HostWeights;

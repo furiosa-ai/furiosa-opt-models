@@ -65,7 +65,7 @@ impl Delta {
 }
 
 /// One strict traversal prepares all pipeline weights in host memory without opening a device.
-pub(crate) struct Prepared {
+pub(crate) struct HostWeights {
     pub(super) inputs: Inputs,
     pub(super) denoiser: Denoiser<Staged>,
     pub(super) video: video::Decoder<Chips, Staged>,
@@ -74,7 +74,7 @@ pub(crate) struct Prepared {
 }
 
 /// Shares every host leaf.
-impl Clone for Prepared {
+impl Clone for HostWeights {
     fn clone(&self) -> Self {
         Self {
             inputs: self.inputs.clone(),
@@ -86,7 +86,7 @@ impl Clone for Prepared {
     }
 }
 
-impl Prepared {
+impl HostWeights {
     pub(crate) fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
         let delta = Delta::from_inputs(updates, &self.inputs)?;
         Ok(Self {

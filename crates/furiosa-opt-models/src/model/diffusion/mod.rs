@@ -103,7 +103,7 @@ pub enum Output {
 #[derive(Clone, Debug)]
 pub struct Context(Arc<minimax_h3::model::StepContext>);
 
-type Weights = State<Arc<minimax_h3::Prepared>, Arc<minimax_h3::Model>>;
+type Weights = State<Arc<minimax_h3::HostWeights>, Arc<minimax_h3::Model>>;
 
 /// The pipeline in memory `X` that a root and its component views share.
 struct Shared<X> {
@@ -201,7 +201,7 @@ impl<X> Diffusion<X> {
     /// Place `prepared` on `device`, releasing each component's handle once it is uploaded.
     fn place(
         &self,
-        prepared: minimax_h3::Prepared,
+        prepared: minimax_h3::HostWeights,
         device: &mut Device,
     ) -> Result<Diffusion<device::Dram>, Error> {
         Ok(self.with(State::Dram(prepared.place(device)?)))
@@ -260,12 +260,12 @@ impl Diffusion<host::Storage> {
         self.place(self.prepare()?, device)
     }
 
-    fn prepare(&self) -> Result<minimax_h3::Prepared, Error> {
+    fn prepare(&self) -> Result<minimax_h3::HostWeights, Error> {
         let State::Storage(checkpoint) = &self.shared.state else {
             unreachable!("Storage holds a checkpoint")
         };
         let source = checkpoint.view();
-        minimax_h3::Prepared::from_inputs(source, minimax_h3::Inputs::read(source)?)
+        minimax_h3::HostWeights::from_inputs(source, minimax_h3::Inputs::read(source)?)
     }
 }
 
@@ -276,7 +276,7 @@ impl Diffusion<host::Dram> {
         let State::Host(prepared) = &self.shared.state else {
             unreachable!("host memory holds prepared weights")
         };
-        self.place(minimax_h3::Prepared::clone(prepared), device)
+        self.place(minimax_h3::HostWeights::clone(prepared), device)
     }
 
     /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
