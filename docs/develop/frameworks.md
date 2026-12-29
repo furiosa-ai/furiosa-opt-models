@@ -1,11 +1,11 @@
 # Integrating frameworks
 
 A plugin turns each scheduler step into `furiosa_opt_models` requests and returns the rows the framework needs from them.
-This page shows that mapping for vLLM and SGLang; [Using furiosa-opt-models from Python](../serving/python.md) introduces batches and the cache.
+This page shows that mapping for vLLM and SGLang; [Using furiosa-opt-models from Python](../serving/python.md) introduces calls and the cache.
 
-## Map a scheduled chunk to a batch
+## Map a scheduled chunk to a sequence
 
-Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` inside a flat `furiosa_opt_models.decoder.Batch`: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
+Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` of a call: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
 The framework assigns blocks, and the plugin translates its assignment into block IDs:
 
 === "vLLM"
@@ -21,7 +21,7 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
         [furiosa_opt_models.decoder.cache.Table.Paged(blocks)],
         keep=furiosa_opt_models.decoder.Keep.Last(),
     )
-    batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
+    metadata = model.metadata([sequence], caches).to_device(device)
     ```
 
 === "SGLang"
@@ -40,11 +40,12 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
         [furiosa_opt_models.decoder.cache.Table.Paged(blocks)],
         keep=furiosa_opt_models.decoder.Keep.Last(),
     )
-    batch = furiosa_opt_models.decoder.Batch(furiosa_opt_models.decoder.Input.ids(tokens), [sequence])
+    metadata = model.metadata([sequence], caches).to_device(device)
     ```
 
 A scheduler step can hold more rows than one call takes, so the plugin splits it into bounded calls in order.
-The plugin then calls `model.forward(device, caches, batch)`, so it keeps the `Device` beside the model and its caches: neither holds it.
+The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
+`metadata` runs on the host alone, so the plugin packs a step while the device still runs the one before ([Metadata](../design/architecture.md#metadata)).
 
 Drafting with another model is plugin code too: a draft session batches the draft model's calls over the target's block tables and reuses the prefixes it has cached, and the framework keeps scheduling, verification and acceptance.
 
@@ -77,7 +78,7 @@ The full step logic is in [`decoder/step.py` of vLLM](https://github.com/furiosa
 
 The [encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/encoder/mod.rs) returns one BF16 `[rows, spec.output]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: furiosa-opt-models leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for item-count, rank, and output-width guarantees.
 
-`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, and `forward(device, inputs)` embeds `encoder.Image` and `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/encoder/admit.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder/runner.py).
+`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, `metadata(inputs)` packs `encoder.Image` or `encoder.Clip` inputs, and `forward(device, metadata)` embeds them. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/encoder/admit.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder/runner.py).
 
 Both encoder-only loaders use one chip. SGLang rejects `tp_size != 1` during platform config resolution; vLLM rejects `tensor_parallel_size != 1` before checkpoint verification. Neither silently drops a requested multi-chip layout.
 
