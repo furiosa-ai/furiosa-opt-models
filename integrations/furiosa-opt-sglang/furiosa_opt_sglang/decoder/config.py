@@ -1,9 +1,9 @@
-"""The SGLang options and requests the plugin serves, each with the requirement a refusal names.
+"""The SGLang options and requests the plugin serves, and how a decoder loads with them.
 
-- A `Served` record holds the values the plugin serves of the fields it reads; parsing it refuses
-  any other value under its field's name.
-- `Speculations` parses SGLang's speculative options into those of the algorithm the plugin drafts
-  with; the platform and the runner, which run in different processes, both parse them.
+- A `Contract` table states which values of an option the plugin serves, and the requirement its
+  refusal names; `refuse` applies one to any object that holds the options.
+- `speculation` names the algorithm SGLang's speculative options select; the platform and the
+  runner, which run in different processes, both ask it.
 - `validate_request` serves token IDs or audio, decoded greedily or embedded on the device.
 - `root` picks the engine root whose calls return what SGLang reads, and `options` builds its
   keyword options from SGLang's checkpoint, which the platform checks at startup and the scheduler
@@ -16,7 +16,10 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from operator import not_
+from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -30,15 +33,7 @@ from typing import (
     assert_never,
 )
 
-from pydantic import (
-    AfterValidator,
-    BaseModel,
-    ConfigDict,
-    Field,
-    RootModel,
-    ValidationError,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
 from furiosa_opt_sglang import Refused, refusing
@@ -47,113 +42,338 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
     import furiosa_opt_models as engine
 
-CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
-DraftCacheDtype = Literal["auto", "bf16", "bfloat16", "fp8_e4m3"]
+
+@dataclass(frozen=True, slots=True)
+class Contract:
+    """An option the plugin serves only at the values `accepts` holds for, and what a refusal says
+    of it."""
+
+    option: str
+    accepts: Callable[[object], bool]
+    requirement: str
+
+    @classmethod
+    def equal(cls, option: str, value: object) -> Self:
+        """`option` served only at `value`."""
+        return cls(option, one_of(value), f"requires {option}={value}")
+
+    @classmethod
+    def off(cls, option: str, requirement: str | None = None) -> Self:
+        """A feature the plugin does not serve: any false, empty or missing value leaves it off."""
+        return cls(option, not_, requirement or f"does not support {option}")
+
+    @classmethod
+    def absent(cls, option: str, requirement: str | None = None) -> Self:
+        """An option refused whenever it is given, even empty."""
+        return cls(option, one_of(None), requirement or f"does not support {option}")
+
+
+def one_of(*served: object) -> Callable[[object], bool]:
+    """Whether a value is one of `served`."""
+    return lambda value: value in served
+
+
+def refuse(contracts: Iterable[Contract], source: object) -> None:
+    """Refuse the first option of `source` that breaks its contract."""
+    for contract in contracts:
+        if not contract.accepts(getattr(source, contract.option)):
+            raise Refused(contract.option, contract.requirement)
+
+
+# SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
+# `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
+CACHE_DTYPES: Final[Mapping[str, str | None]] = {
+    "auto": None,
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "fp8": "float8_e4m3fn",
+    "fp8_e4m3": "float8_e4m3fn",
+}
+
+# The operator's choice of the options the platform pins or the engine replaces; SGLang's own
+# defaults for them stand.
+REQUESTED: Final = (
+    Contract("dtype", one_of("auto", "bfloat16"), "requires bfloat16 weights"),
+    Contract("load_format", one_of("auto", "safetensors"), "loads safetensors checkpoints"),
+    Contract("device", one_of(None, "cpu"), "keeps framework tensors on the host; omit --device"),
+    *(
+        Contract(
+            option,
+            one_of(None, "torch_native"),
+            f"runs attention in the engine; omit --{option.replace('_', '-')}",
+        )
+        for option in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        )
+    ),
+)
+
+LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
+
+# The options SGLang derived from the operator's flags.
+SERVED: Final = (
+    # The platform spaces data-parallel replicas a tensor degree of chips apart.
+    *(
+        Contract.equal(option, 1)
+        for option in (
+            "ep_size",
+            "pp_size",
+            "nnodes",
+            "gpu_id_step",
+            "dcp_size",
+            "attn_cp_size",
+            "attn_dp_size",
+        )
+    ),
+    Contract.off("enable_lora", LORA),
+    Contract.off("lora_paths", LORA),
+    Contract.off(
+        "quantization_param_path",
+        "loads no external quantization parameter file; omit --quantization-param-path",
+    ),
+    Contract.off("enable_hisparse"),
+    Contract.off("enable_return_hidden_states"),
+    Contract.off("enable_return_routed_experts"),
+    Contract.off("enable_return_indexer_topk"),
+    Contract.off(
+        "enable_watermark",
+        "serves no watermarking, which samples from scores the engine does not return",
+    ),
+    Contract.off(
+        "enable_strict_thinking",
+        "serves no strict thinking, which masks scores the engine does not return",
+    ),
+    Contract.off("dllm_algorithm"),
+    Contract.off("enable_unified_memory"),
+    Contract.off("enable_lmcache"),
+    Contract.off("enable_flexkv"),
+    Contract.off("enable_unified_cache_external_linker"),
+    Contract.off("prefill_only_disable_kv_cache"),
+    # Of SGLang's EPD roles the engine runs only registered encoder-only media producers.
+    Contract.off("language_only"),
+    # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
+    # its own model, and its backend and directory options take effect only with it.
+    Contract.off("ple_offload_embedding"),
+    Contract.equal("disaggregation_mode", "null"),
+    Contract.equal("startup_weight_load_mode", "serial"),
+    Contract(
+        "kv_cache_dtype",
+        one_of(*CACHE_DTYPES),
+        "names the engine a cache dtype only for --kv-cache-dtype auto, bf16, bfloat16, fp8 or "
+        + "fp8_e4m3",
+    ),
+)
+
+# The hierarchical cache's options: a host tier of the engine cache's pages, which the engine
+# moves. SGLang resolves the memory fraction to none for an explicit size; its auto-sizing reads
+# only the device pools it builds itself.
+HOST_TIER: Final = (
+    Contract.off(
+        "hicache_storage_backend",
+        "keeps the hierarchical cache in host memory; omit --hicache-storage-backend",
+    ),
+    Contract(
+        "hicache_host_memory_mode",
+        one_of("cache"),
+        "keeps host pages as a cache tier; omit --hicache-host-memory-mode",
+    ),
+    Contract(
+        "hicache_io_backend",
+        one_of("kernel"),
+        "moves host pages through the engine; omit --hicache-io-backend",
+    ),
+    Contract(
+        "hicache_mem_layout",
+        one_of("page_first"),
+        "keeps host pages in the engine's layout; omit --hicache-mem-layout",
+    ),
+    Contract.absent(
+        "hicache_host_memory_fraction",
+        "sizes the hierarchical cache by --hicache-ratio or --hicache-size",
+    ),
+)
+HIERARCHICAL: Final = (
+    *HOST_TIER,
+    # The memory saver resumes into new storage, while the host tier copies the storage it was
+    # built over.
+    Contract.off(
+        "enable_memory_saver",
+        "releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
+    ),
+)
+
+# A model that keeps recurrent state.
+RECURRENT: Final = (
+    Contract.off(
+        "enable_hierarchical_cache", "keeps attention pages in host memory, not recurrent state"
+    ),
+    Contract.off("enable_int8_mamba_checkpoint"),
+    Contract.off("enable_linear_replayssm"),
+    Contract.off("enable_linear_replayssm_spec"),
+    Contract(
+        "mamba_radix_cache_strategy",
+        one_of("auto", "no_buffer"),
+        "requires mamba_radix_cache_strategy in ('auto', 'no_buffer')",
+    ),
+    Contract(
+        "mamba_ssm_dtype",
+        one_of(None, "float32"),
+        "requires mamba_ssm_dtype in (None, 'float32')",
+    ),
+)
+
+# One chain of drafts a request, which the target verifies within the step that proposed it.
+SPECULATION: Final = (
+    Contract("dp_size", one_of(1), "requires dp_size=1 with speculative decoding"),
+    # The speculative worker and a draft model hold device memory the memory saver does not release.
+    Contract.off(
+        "enable_memory_saver",
+        "releases no memory under speculative decoding yet; omit --enable-memory-saver",
+    ),
+    Contract.off("speculative_adaptive"),
+    Contract.off("speculative_ngram_external_corpus_path"),
+    Contract.off("speculative_ngram_external_sam_budget"),
+    Contract.off("speculative_adaptive_config", "does not use an adaptive speculative config"),
+    Contract.equal("speculative_accept_threshold_single", 1.0),
+    Contract.equal("speculative_accept_threshold_acc", 1.0),
+    *(
+        Contract(option, one_of(False), f"requires {option}=false")
+        for option in ("speculative_use_rejection_sampling", "speculative_use_block_verification")
+    ),
+    Contract.absent(
+        "speculative_token_map", "uses identical target and draft token IDs without a token map"
+    ),
+)
+
+# The algorithms the plugin drafts with, one candidate a position: a corpus of the requests' own
+# n-grams, and a draft model.
+Algorithm: TypeAlias = Literal["NGRAM", "STANDALONE"]
+ALGORITHMS: Final[Mapping[Algorithm, tuple[Contract, ...]]] = {
+    "NGRAM": (
+        Contract.equal("speculative_ngram_min_bfs_breadth", 1),
+        Contract.equal("speculative_ngram_max_bfs_breadth", 1),
+    ),
+    # `verify_draft` refuses a quantization other than the draft checkpoint's own.
+    "STANDALONE": (
+        Contract("speculative_eagle_topk", one_of(None, 1), "requires speculative_eagle_topk=1"),
+        Contract(
+            "speculative_draft_kv_cache_dtype",
+            one_of(None, "auto", "bf16", "bfloat16", "fp8_e4m3"),
+            "uses the target KV-cache dtype when unset; supports auto, bf16, bfloat16 or fp8_e4m3 "
+            + "for the draft",
+        ),
+        Contract(
+            "speculative_draft_load_format",
+            one_of(None, "auto", "safetensors"),
+            "loads auto or safetensors draft checkpoints",
+        ),
+        Contract.absent(
+            "speculative_draft_window_size", "uses the draft model's full attention window"
+        ),
+        Contract.absent("speculative_draft_sink_size", "does not add draft attention sink tokens"),
+    ),
+}
+
+# The operator's choice of SGLang's own attention or draft path under speculative decoding, which
+# the engine replaces. SGLang snapshots its defaults as raw input, so those count as unset.
+ATTENTION: Final = (
+    Contract(
+        "speculative_attention_mode",
+        one_of(None, "prefill"),
+        "uses the engine's draft and verification attention path",
+    ),
+    Contract.absent(
+        "speculative_draft_attention_backend", "uses the engine's draft attention implementation"
+    ),
+)
+DRAFT: Final = tuple(
+    Contract(option, one_of(*served), "uses the engine's draft model implementation")
+    for option, *served in (
+        ("speculative_moe_runner_backend", None),
+        ("speculative_moe_a2a_backend", None),
+        ("speculative_dsa_topk_backend", None, "sgl-kernel"),
+        ("speculative_enable_w4a4_mxfp4_megamoe", None),
+    )
+)
+
+# Every generation request reads its tokens from a decoder call, which returns no scores.
+GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
+EMBEDS: Final = "takes token IDs, not input embeddings"
+OVERRIDES: Final = "takes token IDs, without embedding overrides"
+
+GENERATION: Final = (
+    Contract(
+        "sampling_params",
+        lambda value: isinstance(value, dict),
+        "requires per-request sampling parameters",
+    ),
+    Contract.off("return_hidden_states"),
+    Contract.off("session_params"),
+    # SGLang dispatches on these fields' presence, so even an empty value counts.
+    Contract.absent("token_indices_to_pool"),
+    Contract.absent("input_embeds", EMBEDS),
+    Contract.absent("positional_embed_overrides", OVERRIDES),
+    Contract.off("image_data"),
+    Contract.off("video_data"),
+    Contract.off("return_logprob", GREEDY),
+    Contract.off("return_sampling_mask", GREEDY),
+    Contract.off("custom_logit_processor", GREEDY),
+)
+
+# Plain greedy decoding, the token a decoder call selects on the device.
+SAMPLING: Final = (
+    # SGLang turns a zero temperature into top_k 1.
+    Contract("top_k", one_of(1), f"requires temperature 0 or top_k 1: {GREEDY}"),
+    Contract("repetition_penalty", one_of(1), GREEDY),
+    Contract.off("frequency_penalty", GREEDY),
+    Contract.off("presence_penalty", GREEDY),
+    Contract.off("min_new_tokens", GREEDY),
+    # SGLang biases the scores of a request given any logit bias, even an empty one.
+    Contract.absent("logit_bias", GREEDY),
+    Contract.off("regex", GREEDY),
+    Contract.off("json_schema", GREEDY),
+    Contract.off("ebnf", GREEDY),
+    Contract.off("structural_tag", GREEDY),
+    Contract.off("beam_width", GREEDY),
+    Contract.off("watermark", GREEDY),
+)
+
+EMBEDDING: Final = (
+    # SGLang dispatches on these fields' presence, so even an empty value counts.
+    Contract.absent("token_indices_to_pool"),
+    Contract.absent("decision_layout"),
+    Contract.absent("input_embeds", EMBEDS),
+    Contract.absent("positional_embed_overrides", OVERRIDES),
+    Contract.absent("embed_overrides", OVERRIDES),
+    Contract.off("image_data"),
+    Contract.off("video_data"),
+    Contract.off("audio_data"),
+)
+
+
+def refuse_unserved(server_args: ServerArgs) -> None:
+    """Refuse the first server option the plugin serves for no model."""
+    # Resolution snapshots every option the operator passed before its first rule runs.
+    requested = SimpleNamespace(**server_args._raw_input)
+    refuse(REQUESTED, requested)
+    refuse(SERVED, server_args)
+    algorithm = server_args.speculative_algorithm
+    if algorithm is not None:
+        refuse(ATTENTION, requested)
+    if algorithm == "STANDALONE":
+        refuse(DRAFT, requested)
+
+
 # A chip or PE index, which no bool or float stands for.
 Index = Annotated[int, Field(strict=True, ge=0)]
-DRAFT_PLACEMENT_ENV = "FURIOSA_DRAFT_PLACEMENT"
-
-
-def unset(value: object) -> object:
-    """`value` when it leaves its feature off: false, empty or none."""
-    if value:
-        raise ValueError("set")
-    return value
-
-
-# A feature the plugin does not serve: any false, empty or missing value leaves it off.
-Unset = Annotated[object, AfterValidator(unset)]
-
-
-class Served(BaseModel):
-    """Values the plugin serves of the fields it reads; parsing a record refuses any other value,
-    naming the field and, when it has one, its description as the requirement."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, from_attributes=True)
-
-    @classmethod
-    def parse(cls, source: object) -> Self:
-        try:
-            return cls.model_validate(source)
-        except ValidationError as error:
-            raise cls.refused(str(error.errors()[0]["loc"][0])) from None
-
-    @classmethod
-    def refused(cls, field: str) -> Refused:
-        """The refusal of `field`'s value, naming its description as the requirement."""
-        requirement = cls.model_fields[field].description
-        return Refused(field, requirement or f"does not support {field}")
-
-
-class Hierarchical(Served):
-    """The hierarchical cache's options: a host tier of the engine cache's pages, which the engine
-    moves. The platform parses them to refuse, and the host-pool strategy to build the tier."""
-
-    # The host tier holds `hicache_size` GB when set, else `hicache_ratio` times the device pool.
-    hicache_ratio: float
-    hicache_size: int
-    hicache_write_policy: str
-    hicache_storage_backend: Unset = Field(
-        description="keeps the hierarchical cache in host memory; omit --hicache-storage-backend"
-    )
-    hicache_host_memory_mode: Literal["cache"] = Field(
-        description="keeps host pages as a cache tier; omit --hicache-host-memory-mode"
-    )
-    hicache_io_backend: Literal["kernel"] = Field(
-        description="moves host pages through the engine; omit --hicache-io-backend"
-    )
-    hicache_mem_layout: Literal["page_first"] = Field(
-        description="keeps host pages in the engine's layout; omit --hicache-mem-layout"
-    )
-    # SGLang resolves the fraction to none for an explicit size; its auto-sizing reads only the
-    # device pools it builds itself.
-    hicache_host_memory_fraction: None = Field(
-        description="sizes the hierarchical cache by --hicache-ratio or --hicache-size"
-    )
-    # The memory saver resumes into new storage, while the host tier copies the storage it was built
-    # over. SGLang's memory options, which the strategy parses, leave the option out.
-    enable_memory_saver: Unset = Field(
-        default=False,
-        description="releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
-    )
-
-
-class Speculation(Served):
-    """The speculative decoding options the plugin serves: one chain of drafts a request, which the
-    target verifies within the step that proposed it."""
-
-    dp_size: Literal[1] = Field(description="requires dp_size=1 with speculative decoding")
-    # The speculative worker and a draft model hold device memory the memory saver does not release.
-    enable_memory_saver: Unset = Field(
-        description="releases no memory under speculative decoding yet; omit --enable-memory-saver"
-    )
-    speculative_adaptive: Unset
-    speculative_ngram_external_corpus_path: Unset
-    speculative_ngram_external_sam_budget: Unset
-    speculative_adaptive_config: Unset = Field(
-        default=None, description="does not use an adaptive speculative config"
-    )
-    speculative_accept_threshold_single: Literal[1.0] = Field(
-        default=1.0,
-        description="requires speculative_accept_threshold_single=1.0",
-    )
-    speculative_accept_threshold_acc: Literal[1.0] = Field(
-        default=1.0,
-        description="requires speculative_accept_threshold_acc=1.0",
-    )
-    speculative_use_rejection_sampling: Literal[False] = Field(
-        default=False, description="requires speculative_use_rejection_sampling=false"
-    )
-    speculative_use_block_verification: Literal[False] = Field(
-        default=False, description="requires speculative_use_block_verification=false"
-    )
-    speculative_token_map: None = Field(
-        default=None, description="uses identical target and draft token IDs without a token map"
-    )
+DRAFT_PLACEMENT_ENV: Final = "FURIOSA_DRAFT_PLACEMENT"
 
 
 class DraftPlacement(BaseModel):
@@ -163,6 +383,18 @@ class DraftPlacement(BaseModel):
 
     chips: tuple[Index, ...]
     pes: tuple[Index, Index]
+
+    @classmethod
+    def requested(cls) -> Self | None:
+        """The placement the environment names, or none."""
+        if (value := os.environ.get(DRAFT_PLACEMENT_ENV)) is None:
+            return None
+        try:
+            return cls.model_validate_json(value)
+        except ValidationError as error:
+            raise Refused(
+                DRAFT_PLACEMENT_ENV, f"invalid placement: {error.errors()[0]['msg']}"
+            ) from None
 
     @model_validator(mode="after")
     def check(self) -> Self:
@@ -180,202 +412,22 @@ class DraftPlacement(BaseModel):
         return engine.Placement(list(self.chips), range(*self.pes))
 
 
-class Ngram(Speculation):
-    """NGRAM speculation's options: a corpus of the requests' own n-grams, searched one candidate a
-    position."""
-
-    speculative_algorithm: Literal["NGRAM"]
-    speculative_ngram_min_bfs_breadth: Literal[1] = Field(
-        description="requires speculative_ngram_min_bfs_breadth=1"
-    )
-    speculative_ngram_max_bfs_breadth: Literal[1] = Field(
-        description="requires speculative_ngram_max_bfs_breadth=1"
-    )
-    speculative_ngram_match_type: str
-    speculative_ngram_capacity: int
-    speculative_ngram_max_trie_depth: int
-    speculative_ngram_external_corpus_max_tokens: int
-
-
-class Standalone(Speculation):
-    """STANDALONE speculation's options: a draft model, which drafts one candidate a position."""
-
-    speculative_algorithm: Literal["STANDALONE"]
-    speculative_eagle_topk: Literal[1] | None = Field(
-        description="requires speculative_eagle_topk=1"
-    )
-    speculative_draft_model_path: str
-    speculative_draft_model_revision: str | None
-    speculative_draft_kv_cache_dtype: DraftCacheDtype | None = Field(
-        default=None,
-        description=(
-            "uses the target KV-cache dtype when unset; supports auto, bf16, bfloat16 "
-            "or fp8_e4m3 for the draft"
-        ),
-    )
-    speculative_draft_load_format: Literal["auto", "safetensors"] | None = Field(
-        default=None, description="loads auto or safetensors draft checkpoints"
-    )
-    # Startup refuses a method other than the draft checkpoint's own (`verify_draft`).
-    speculative_draft_model_quantization: str | None = None
-    speculative_draft_window_size: None = Field(
-        default=None, description="uses the draft model's full attention window"
-    )
-    speculative_draft_sink_size: None = Field(
-        default=None, description="does not add draft attention sink tokens"
-    )
-    draft_placement: DraftPlacement | None = None
-
-
-# The values that leave an option of SGLang's own draft or attention path off, and why each stays
-# off. SGLang 0.5.22 snapshots its defaults as raw input, so a default stands for an unset option.
-Replaced: TypeAlias = Mapping[str, tuple[tuple[str | None, ...], str]]
-ATTENTION: Final[Replaced] = {
-    "speculative_attention_mode": (
-        (None, "prefill"),
-        "uses the engine's draft and verification attention path",
-    ),
-    "speculative_draft_attention_backend": (
-        (None,),
-        "uses the engine's draft attention implementation",
-    ),
-}
-DRAFT: Final[Replaced] = {
-    option: (accepted, "uses the engine's draft model implementation")
-    for option, accepted in {
-        "speculative_moe_runner_backend": (None,),
-        "speculative_moe_a2a_backend": (None,),
-        "speculative_dsa_topk_backend": (None, "sgl-kernel"),
-        "speculative_enable_w4a4_mxfp4_megamoe": (None,),
-    }.items()
-}
-
-
-class Speculations(
-    RootModel[Annotated[Ngram | Standalone, Field(discriminator="speculative_algorithm")]]
-):
-    """The options of each speculative algorithm the plugin serves."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, from_attributes=True)
-
-    @classmethod
-    def parse(cls, source: object) -> Ngram | Standalone | None:
-        """`source`'s speculative decoding, as its algorithm's options, or none."""
-        algorithm = getattr(source, "speculative_algorithm", None)
-        raw = getattr(source, "_raw_input", None)
-        if algorithm is not None and isinstance(raw, dict):
-            controls = {**ATTENTION, **(DRAFT if algorithm == "STANDALONE" else {})}
-            for option, (accepted, requirement) in controls.items():
-                if raw.get(option) not in accepted:
-                    raise Refused(option, requirement)
-        placement = None
-        if (requested := os.environ.get(DRAFT_PLACEMENT_ENV)) is not None:
-            try:
-                placement = DraftPlacement.model_validate_json(requested)
-            except ValidationError as error:
-                raise Refused(
-                    DRAFT_PLACEMENT_ENV, f"invalid placement: {error.errors()[0]['msg']}"
-                ) from None
-        options = None
-        if algorithm is not None:
-            try:
-                options = cls.model_validate(source).root
-            except ValidationError as error:
-                raise cls.refusal(error) from None
-        if placement is None:
-            return options
-        if isinstance(options, Standalone):
-            return options.model_copy(update={"draft_placement": placement})
+def speculation(server_args: ServerArgs) -> Algorithm | None:
+    """The algorithm that drafts for `server_args`, or none, refusing options of it the plugin does
+    not serve and a draft placement without a draft model."""
+    placement = DraftPlacement.requested()
+    match server_args.speculative_algorithm:
+        case None:
+            algorithm = None
+        case "NGRAM" | "STANDALONE" as algorithm:
+            refuse(SPECULATION, server_args)
+            refuse(ALGORITHMS[algorithm], server_args)
+        case _:
+            supported = ", ".join(map(repr, ALGORITHMS))
+            raise Refused("speculative_algorithm", f"speculative_algorithm supports {supported}")
+    if placement is not None and algorithm != "STANDALONE":
         raise Refused(DRAFT_PLACEMENT_ENV, "requires speculative_algorithm=STANDALONE")
-
-    @staticmethod
-    def refusal(error: ValidationError) -> Refused:
-        """The refusal of the first option `error` names."""
-        match error.errors()[0]:
-            case {"type": "union_tag_invalid", "ctx": {"expected_tags": str() as tags}}:
-                return Refused("speculative_algorithm", f"speculative_algorithm supports {tags}")
-            case {"loc": (_, str() as field, *_)}:
-                return next(
-                    options.refused(field)
-                    for options in Speculation.__subclasses__()
-                    if field in options.model_fields
-                )
-            case _:
-                raise error
-
-
-class Recurrent(Served):
-    """The recurrent-state options of a model that keeps recurrent state."""
-
-    enable_hierarchical_cache: Unset = Field(
-        description="keeps attention pages in host memory, not recurrent state"
-    )
-    enable_int8_mamba_checkpoint: Unset
-    enable_linear_replayssm: Unset
-    enable_linear_replayssm_spec: Unset
-    mamba_radix_cache_strategy: Literal["auto", "no_buffer"] = Field(
-        description="requires mamba_radix_cache_strategy in ('auto', 'no_buffer')"
-    )
-    mamba_ssm_dtype: Literal["float32"] | None = Field(
-        description="requires mamba_ssm_dtype in (None, 'float32')"
-    )
-
-
-# Every generation request reads its tokens from a decoder call, which returns no scores.
-GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
-EMBEDS: Final = "takes token IDs, not input embeddings"
-OVERRIDES: Final = "takes token IDs, without embedding overrides"
-
-
-class Generation(Served):
-    """The fields of a generation request the plugin serves."""
-
-    sampling_params: dict[str, Any] = Field(description="requires per-request sampling parameters")
-    return_hidden_states: Unset
-    session_params: Unset
-    # SGLang dispatches on these fields' presence, so even an empty value counts.
-    token_indices_to_pool: None
-    input_embeds: None = Field(description=EMBEDS)
-    positional_embed_overrides: None = Field(description=OVERRIDES)
-    image_data: Unset
-    video_data: Unset
-    return_logprob: Unset = Field(description=GREEDY)
-    return_sampling_mask: Unset = Field(description=GREEDY)
-    custom_logit_processor: Unset = Field(description=GREEDY)
-
-
-class Greedy(Served):
-    """The sampling parameters the plugin serves: plain greedy decoding, the token a decoder call
-    selects on the device."""
-
-    # SGLang turns a zero temperature into top_k 1.
-    top_k: Literal[1] = Field(description=f"requires temperature 0 or top_k 1: {GREEDY}")
-    repetition_penalty: Literal[1] = Field(description=GREEDY)
-    frequency_penalty: Unset = Field(description=GREEDY)
-    presence_penalty: Unset = Field(description=GREEDY)
-    min_new_tokens: Unset = Field(description=GREEDY)
-    # SGLang biases the scores of a request given any logit bias, even an empty one.
-    logit_bias: None = Field(description=GREEDY)
-    regex: Unset = Field(description=GREEDY)
-    json_schema: Unset = Field(description=GREEDY)
-    ebnf: Unset = Field(description=GREEDY)
-    structural_tag: Unset = Field(description=GREEDY)
-    beam_width: Unset = Field(description=GREEDY)
-    watermark: Unset = Field(description=GREEDY)
-
-
-class Embedding(Served):
-    """The fields of an embedding request the plugin serves."""
-
-    # SGLang dispatches on these fields' presence, so even an empty value counts.
-    token_indices_to_pool: None
-    decision_layout: None
-    input_embeds: None = Field(description=EMBEDS)
-    positional_embed_overrides: None = Field(description=OVERRIDES)
-    embed_overrides: None = Field(description=OVERRIDES)
-    image_data: Unset
-    video_data: Unset
-    audio_data: Unset
+    return algorithm
 
 
 def sequence_classifier(model_config: ModelConfig) -> bool:
@@ -404,13 +456,13 @@ def validate_request(
     match obj:
         case GenerateReqInput():
             audio = obj.audio_data
-            generation = Generation.parse(obj)
+            refuse(GENERATION, obj)
             # SGLang's sampling parameters parse the request's untyped values over the server's
             # preferred ones, which it declares a string and parses from JSON, as tokenization does.
             preferred: dict[str, Any] = manager.preferred_sampling_params or {}
-            _ = Greedy.parse(SamplingParams(**(preferred | generation.sampling_params)))
+            refuse(SAMPLING, SamplingParams(**(preferred | obj.sampling_params)))
         case EmbeddingReqInput():
-            _ = Embedding.parse(obj)
+            refuse(EMBEDDING, obj)
             if sequence_classifier(config):
                 if obj.dimensions is not None:
                     raise ValueError("a score head does not support embedding dimensions")
@@ -427,17 +479,6 @@ def validate_request(
     # runs a step; audio requests carry SGLang's placeholder IDs instead.
     if input_ids and not audio:
         verify_ids(input_ids, config.vocab_size)
-
-
-# SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
-# `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
-CACHE_DTYPES: Final[Mapping[CacheDtype, str | None]] = {
-    "auto": None,
-    "bf16": "bfloat16",
-    "bfloat16": "bfloat16",
-    "fp8": "float8_e4m3fn",
-    "fp8_e4m3": "float8_e4m3fn",
-}
 
 
 class Options(TypedDict, total=False):
@@ -464,7 +505,7 @@ def root(
 def options(
     model_config: ModelConfig,
     tensor: int,
-    dtype: CacheDtype,
+    dtype: str,
     *,
     deterministic: bool,
     quantization: str | None,
@@ -533,21 +574,21 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
         )
 
 
-def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -> None:
+def verify_draft(server_args: ServerArgs, tensor: int) -> None:
     """Refuse a draft the engine does not load on `tensor` chips, or a quantization of it other than
     its checkpoint's own."""
     from sglang.srt.configs.model_config import ModelConfig
 
     # Without the operator's method, which SGLang would keep over the checkpoint's own.
     draft = ModelConfig(
-        options.speculative_draft_model_path,
-        trust_remote_code=trust_remote_code,
-        revision=options.speculative_draft_model_revision,
+        server_args.speculative_draft_model_path,
+        trust_remote_code=server_args.trust_remote_code,
+        revision=server_args.speculative_draft_model_revision,
         is_draft_model=True,
     )
     stored: str = draft.quantization or "BF16"
     # SGLang resolves `unquant` to none, and `modelopt` to a method of that family.
-    method = options.speculative_draft_model_quantization
+    method = server_args.speculative_draft_model_quantization
     if method not in (None, stored, stored.partition("_")[0]):
         raise Refused(
             "speculative_draft_model_quantization",

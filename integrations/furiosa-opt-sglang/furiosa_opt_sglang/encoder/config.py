@@ -3,14 +3,12 @@ open the encoders of one it can."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, Literal, TypeVar
-
-from pydantic import Field
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import refusing
 from furiosa_opt_sglang.checkpoint import configured
-from furiosa_opt_sglang.decoder.config import Served, Unset
+from furiosa_opt_sglang.decoder.config import Contract, one_of
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
@@ -43,22 +41,22 @@ def stored(
     return vision, audio
 
 
-class Options(Served):
-    """The decoder options an encoder would ignore, at the values that describe it: one chip, its
-    own BF16 weights and no cache."""
-
-    tp_size: Literal[1] = Field(
-        description="loads the encoder-only model on one chip, which requires tp_size=1"
-    )
-    kv_cache_dtype: Literal["auto"] = Field(description=UNCACHED)
-    enable_deterministic_inference: Unset = Field(description="applies to decoder attention only")
-    enable_hierarchical_cache: Unset = Field(description=UNCACHED)
-    speculative_algorithm: None = Field(
-        description="serves no speculative decoding in --encoder-only mode"
-    )
-    quantization: None = Field(
-        description="loads the encoder's own BF16 weights; omit --quantization"
-    )
+# The decoder options an encoder would ignore, at the values that describe it: one chip, its own
+# BF16 weights and no cache.
+ENCODER_ONLY: Final = (
+    Contract(
+        "tp_size",
+        one_of(1),
+        "loads the encoder-only model on one chip, which requires tp_size=1",
+    ),
+    Contract("kv_cache_dtype", one_of("auto"), UNCACHED),
+    Contract.off("enable_deterministic_inference", "applies to decoder attention only"),
+    Contract.off("enable_hierarchical_cache", UNCACHED),
+    Contract.absent(
+        "speculative_algorithm", "serves no speculative decoding in --encoder-only mode"
+    ),
+    Contract.absent("quantization", "loads the encoder's own BF16 weights; omit --quantization"),
+)
 
 
 def verify(model_config: ModelConfig) -> None:

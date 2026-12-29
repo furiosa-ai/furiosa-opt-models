@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from itertools import chain
 from pathlib import Path
 
 import pytest
@@ -12,15 +13,21 @@ from transformers import AutoConfig
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused
 from furiosa_opt_sglang.decoder.config import (
+    ALGORITHMS,
+    ATTENTION,
+    DRAFT,
     DRAFT_PLACEMENT_ENV,
+    HIERARCHICAL,
+    RECURRENT,
+    REQUESTED,
+    SERVED,
+    SPECULATION,
     DraftPlacement,
-    Hierarchical,
-    Recurrent,
-    Speculations,
-    Standalone,
+    refuse,
+    speculation,
 )
-from furiosa_opt_sglang.encoder.config import Options
-from furiosa_opt_sglang.platform import Platform, Requested, Resolved
+from furiosa_opt_sglang.encoder.config import ENCODER_ONLY
+from furiosa_opt_sglang.platform import Platform
 
 
 @pytest.mark.parametrize("shared", [True, False])
@@ -257,9 +264,9 @@ def test_refuses_tensor_parallel_encoder_only() -> None:
 
 def test_reads_only_options_sglang_declares() -> None:
     """Every option the platform reads is an SGLang server option, so none reads as missing."""
-    declared = set(ServerArgs.__annotations__)
-    for served in (Requested, Resolved, Recurrent, Hierarchical, Options):
-        assert set(served.model_fields) <= declared, served.__name__
+    tables = (REQUESTED, SERVED, ATTENTION, DRAFT, SPECULATION, *ALGORITHMS.values())
+    contracts = [*chain(*tables), *RECURRENT, *HIERARCHICAL, *ENCODER_ONLY]
+    assert {contract.option for contract in contracts} <= set(ServerArgs.__annotations__)
 
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
@@ -278,10 +285,8 @@ def test_reads_draft_placement_environment(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv(DRAFT_PLACEMENT_ENV, '{"chips":[2],"pes":[0,8]}')
     arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *STANDALONE])
 
-    options = Speculations.parse(arguments)
-
-    assert isinstance(options, Standalone)
-    assert options.draft_placement == DraftPlacement(chips=(2,), pes=(0, 8))
+    assert speculation(arguments) == "STANDALONE"
+    assert DraftPlacement.requested() == DraftPlacement(chips=(2,), pes=(0, 8))
 
 
 @pytest.mark.parametrize(
@@ -303,7 +308,7 @@ def test_refuses_invalid_draft_placement_environment(
     arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *STANDALONE])
 
     with pytest.raises(Refused) as error:
-        _ = Speculations.parse(arguments)
+        _ = speculation(arguments)
 
     assert error.value.option == DRAFT_PLACEMENT_ENV
     assert error.value.requirement.startswith("invalid placement:")
@@ -318,7 +323,7 @@ def test_requires_standalone_for_draft_placement(
     arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", *flags])
 
     with pytest.raises(Refused) as error:
-        _ = Speculations.parse(arguments)
+        _ = speculation(arguments)
 
     assert error.value.option == DRAFT_PLACEMENT_ENV
     assert error.value.requirement == "requires speculative_algorithm=STANDALONE"
@@ -400,7 +405,7 @@ def test_reports_host_memory_and_process_backend() -> None:
 
 
 # The hierarchical cache with the host pool the plugin builds, sized as SGLang's default.
-HIERARCHICAL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
+HOST_POOL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
 
 
 @pytest.mark.parametrize(
@@ -444,7 +449,7 @@ def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, require
             "Qwen/Qwen3-1.7B",
             "--revision",
             INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-            *HIERARCHICAL,
+            *HOST_POOL,
             *flags,
         ]
     )
@@ -483,11 +488,11 @@ def test_refuses_recurrent_offloading() -> None:
             "Qwen/Qwen3-1.7B",
             "--revision",
             INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-            *HIERARCHICAL,
+            *HOST_POOL,
         ]
     )
     with pytest.raises(Refused) as error:
-        Recurrent.parse(arguments)
+        refuse(RECURRENT, arguments)
     assert error.value.option == "enable_hierarchical_cache"
 
 

@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang import worker
-    from furiosa_opt_sglang.decoder.config import Ngram
     from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
 
@@ -173,7 +172,7 @@ class Worker(BaseSpecWorker):
 class Corpus:
     """An n-gram corpus that drafts the first chain of its draft tree."""
 
-    def __init__(self, options: Ngram, width: int) -> None:
+    def __init__(self, options: ServerArgs, width: int) -> None:
         self.width = width
         self.depth = options.speculative_ngram_max_trie_depth
         self.corpus = NgramCorpus(

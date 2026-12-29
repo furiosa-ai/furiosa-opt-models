@@ -33,7 +33,7 @@ from typing_extensions import override
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.cache import Cache
-from furiosa_opt_sglang.decoder.config import Hierarchical
+from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse
 
 if TYPE_CHECKING:
     from threading import Event
@@ -72,8 +72,10 @@ class Strategy(StackStrategy):
         assert storage_backend is None and not params.mtp_draft_device_pools
         # The scheduler's cache parameters carry its tensor-parallel group.
         assert params.tp_cache_group is not None
-        options = Hierarchical.parse(get_memory())
-        host = Host(kvcache, options.hicache_ratio, options.hicache_size, params.page_size)
+        memory = get_memory()
+        # SGLang resolves its memory options further after the platform admits them.
+        refuse(HOST_TIER, memory)
+        host = Host(kvcache, memory.hicache_ratio, memory.hicache_size, params.page_size)
         layers = kvcache.layer_num
         group = HostPoolGroup(
             [
@@ -96,13 +98,13 @@ class Strategy(StackStrategy):
             attn_cp_group=params.attn_cp_cache_group,
             attn_tp_group=params.attn_tp_cache_group,
             pp_group=params.pp_cache_group,
-            write_policy=options.hicache_write_policy,
-            io_backend=options.hicache_io_backend,
+            write_policy=memory.hicache_write_policy,
+            io_backend=memory.hicache_io_backend,
             prefetch_threshold=prefetch_threshold,
             model_name=model_name,
             transfer_layer_id_max=layers,
             enable_storage_metrics=enable_storage_metrics,
-            host_memory_mode=options.hicache_host_memory_mode,
+            host_memory_mode=memory.hicache_host_memory_mode,
         )
         return StackBuildResult(
             host_pool_group=group,

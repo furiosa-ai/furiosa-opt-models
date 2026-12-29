@@ -67,7 +67,7 @@ from furiosa_opt_sglang.decoder.cache import (
     Requests,
     budget,
 )
-from furiosa_opt_sglang.decoder.config import Ngram, Speculations, Standalone, options, root
+from furiosa_opt_sglang.decoder.config import options, root, speculation
 from furiosa_opt_sglang.decoder.inputs import Inputs, Sampled, Token, forward
 from furiosa_opt_sglang.decoder.speculative import Corpus
 from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
@@ -333,23 +333,24 @@ class Runner(ModelRunner):
             )
 
     def load_proposer(self, target: Decoder) -> Corpus | Drafter | None:
-        speculation = Speculations.parse(get_server_args())
+        server_args = get_server_args()
+        algorithm = speculation(server_args)
         # Verification selects each draft position's token on the device, which only a causal
         # language model's head does.
-        if speculation is not None and not isinstance(target.model, engine.CausalLM):
+        if algorithm is not None and not isinstance(target.model, engine.CausalLM):
             raise Refused(
                 "speculative_algorithm",
                 "speculative_algorithm requires a causal attention language model",
             )
-        match speculation:
+        match algorithm:
             case None:
                 return None
-            case Ngram():
-                return Corpus(speculation, get_spec().speculative_num_draft_tokens)
-            case Standalone():
-                return Drafter.load(speculation, target, self.model_config.context_len)
+            case "NGRAM":
+                return Corpus(server_args, get_spec().speculative_num_draft_tokens)
+            case "STANDALONE":
+                return Drafter.load(server_args, target, self.model_config.context_len)
             case _:
-                assert_never(speculation)
+                assert_never(algorithm)
 
     def allocate_pools(self, decoder: Decoder, drafter: Drafter | None) -> Cache:
         """Size SGLang's token and request pools for `decoder` beside `drafter`, whose cache is

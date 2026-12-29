@@ -18,7 +18,7 @@ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint, refusing
 from furiosa_opt_sglang.decoder.cache import RELEASED, budget
-from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
+from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV, DraftPlacement
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
@@ -30,7 +30,9 @@ from furiosa_opt_sglang.decoder.speculative.draft import (
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set
 
-    from furiosa_opt_sglang.decoder.config import Options, Standalone
+    from sglang.srt.server_args import ServerArgs
+
+    from furiosa_opt_sglang.decoder.config import Options
     from furiosa_opt_sglang.decoder.runner import Decoder, Root
     from furiosa_opt_sglang.decoder.speculative import Decoding
 
@@ -62,7 +64,7 @@ class Drafter:
     session: DraftSession = field(init=False)
 
     @classmethod
-    def load(cls, options: Standalone, target: Decoder, context: int) -> Drafter:
+    def load(cls, options: ServerArgs, target: Decoder, context: int) -> Drafter:
         """Load the draft `options` name beside `target`, whose requests grow to `context` tokens,
         after matching tokenizer IDs and cache shape."""
         # The runner imports this module for its proposers.
@@ -110,7 +112,7 @@ class Drafter:
             mask = resolve_mask_token(config, vocabulary)
             stored = engine.CausalLM(location.mapped(), **loads)
             validate_draft_decoder(target.model.spec, stored.spec, context)
-        requested = options.draft_placement
+        requested = DraftPlacement.requested()
         with refusing(DRAFT_PLACEMENT_ENV):
             placement = draft_placement(
                 target.device.placement, None if requested is None else requested.engine(), chips
