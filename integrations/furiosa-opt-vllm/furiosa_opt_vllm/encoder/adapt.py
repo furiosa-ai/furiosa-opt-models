@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast
 
 import torch
@@ -11,7 +10,7 @@ import torch
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 
 class Adapter(Protocol):
@@ -57,9 +56,7 @@ class Positioned:
         return engine.encoder.Clip(engine.Tensor.from_dlpack(rows).to_device(device))
 
 
-ADAPTERS: Final[Mapping[str, type[Adapter]]] = MappingProxyType(
-    {"Gemma4UnifiedForConditionalGeneration": Positioned}
-)
+ADAPTERS: Final[Mapping[str, type[Adapter]]] = {"Gemma4UnifiedForConditionalGeneration": Positioned}
 
 
 def adapter_for(architectures: Sequence[str]) -> Adapter:
@@ -74,4 +71,5 @@ def adapter_for(architectures: Sequence[str]) -> Adapter:
 
 def _tensors(feature: MultiModalFeatureSpec) -> Mapping[str, torch.Tensor]:
     """The processor's fields of a scheduled `feature`, which vLLM types as nested tensors."""
-    return cast("Mapping[str, torch.Tensor]", cast("MultiModalKwargsItem", feature.data).get_data())
+    assert feature.data is not None, "the step schedules no feature without data"
+    return cast("Mapping[str, torch.Tensor]", feature.data.get_data())

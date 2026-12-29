@@ -1,291 +1,156 @@
-"""The framework's H3 transformer metadata checked and turned into engine operands."""
+"""The framework's H3 transformer call, checked and turned into the engine's host operands."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import cast
+from typing import Any, Final
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion import inputs as h3_inputs
 from furiosa_opt_vllm.diffusion.inputs import transformer_inputs
 
+LAYOUT: Final = {"video_spans": [], "latent_grid": (37, 24, 42), "prefix_len": 2}
 
-def _prompt(fill: float) -> object:
-    return engine.Tensor([[fill] * 5120], dtype="bfloat16")
+
+def ints(*values: int) -> NDArray[np.int64]:
+    return np.array(values, dtype=np.int64)
+
+
+def rows(*values: int) -> dict[str, NDArray[np.int64]]:
+    return {"position_ids": ints(*values)}
+
+
+def packing(*bounds: int, longest: int, **fields: int) -> dict[str, object]:
+    return {"cu_seqlens_q": np.array(bounds, dtype=np.int32), "max_seqlen_q": longest, **fields}
 
 
 @pytest.fixture
-def transformer_kwargs() -> dict[str, object]:
-    def rows(values: list[int]) -> dict[str, np.ndarray]:
-        return {"position_ids": np.array(values, dtype=np.int64)}
-
+def call() -> dict[str, Any]:
+    """One request of a text, an audio and two video rows, then a row of padding."""
     return {
-        "x": np.arange(1, 385, dtype=np.float32).reshape(1, 4, 96),
-        "audio_x": -np.arange(1, 129, dtype=np.float32).reshape(1, 4, 32),
-        "img_position_ids": np.arange(12, dtype=np.float64).reshape(1, 3, 4).transpose(0, 2, 1),
-        "prompt_embeds": _prompt(1.0),
+        "x": np.arange(5 * 96, dtype=np.float32).reshape(1, 5, 96),
+        "audio_x": -np.arange(5 * 32, dtype=np.float32).reshape(1, 5, 32),
+        # A transposed view, as the framework's position tensors may be.
+        "img_position_ids": np.arange(15, dtype=np.float64).reshape(1, 3, 5).transpose(0, 2, 1),
+        "prompt_embeds": engine.Tensor([[1.0] * 5120], dtype="bfloat16"),
         "unique_timesteps": np.array([0.25, 0.75], dtype=np.float32),
-        "inverse_indices": np.array([1, 0, 0, 1], dtype=np.int64),
-        "token_tags": np.array([0, 2, 1, 0], dtype=np.int64),
-        "update_mask": np.array([False], dtype=np.bool_),
-        "img_pos_info": rows([0]),
-        "audio_pos_info": rows([1]),
-        "text_pos_info": rows([2]),
-        "img_pos_for_infer_output_info": rows([0]),
-        "packed_seq_params": {
-            "num_requests": 1,
-            "cu_seqlens_q": np.array([0, 3, 4], dtype=np.int32),
-            "max_seqlen_q": 3,
-        },
-        "refiner_packed_seq_params": {
-            "cu_seqlens_q": np.array([0, 1, 1], dtype=np.int32),
-            "max_seqlen_q": 1,
-        },
-        "video_token_layout": {"video_spans": [], "latent_grid": (37, 24, 42), "prefix_len": 0},
+        "inverse_indices": ints(0, 1, 0, 0, 0),
+        "token_tags": ints(1, 2, 0, 0, 1),
+        "update_mask": np.array([False, True]),
+        "text_pos_info": rows(0),
+        "audio_pos_info": rows(1),
+        "img_pos_info": rows(2, 3),
+        "img_pos_for_infer_output_info": rows(2, 3),
+        "packed_seq_params": packing(0, 4, 5, longest=4, num_requests=1),
+        "refiner_packed_seq_params": packing(0, 1, 1, longest=1),
+        "video_token_layout": LAYOUT,
     }
 
 
-def _engine_transformer_inputs() -> dict[str, object]:
-    return {
-        "x": np.zeros((1, 4, 96), dtype=np.float32),
-        "audio_x": np.zeros((1, 4, 32), dtype=np.float32),
-        "img_position_ids": np.zeros((1, 4, 3), dtype=np.float64),
-        "unique_timesteps": np.array([1.0, 2.0], dtype=np.float32),
-        "inverse_indices": np.array([0, 0, 1, 1], dtype=np.int64),
-        "update_mask": np.ones((1,), dtype=np.bool_),
-        "token_tags": np.array([1, 0, 2, 0], dtype=np.int64),
-        "prompt_embeds": _prompt(0.0),
-        "img_pos_info": {"position_ids": np.array([1], dtype=np.int64)},
-        "audio_pos_info": {"position_ids": np.array([2], dtype=np.int64)},
-        "text_pos_info": {"position_ids": np.array([0], dtype=np.int64)},
-        "img_pos_for_infer_output_info": {"position_ids": np.array([1], dtype=np.int64)},
-        "packed_seq_params": {
-            "num_requests": 1,
-            "cu_seqlens_q": np.array([0, 3, 4], dtype=np.int32),
-            "max_seqlen_q": 3,
-        },
-        "refiner_packed_seq_params": {
-            "cu_seqlens_q": np.array([0, 1, 1], dtype=np.int32),
-            "max_seqlen_q": 1,
-        },
-        "video_token_layout": {
-            "video_spans": [],
-            "latent_grid": (37, 24, 42),
-            "prefix_len": 1,
-        },
-    }
-
-
-def test_transformer_converts_omni_metadata_to_typed_operands(
-    transformer_kwargs: dict[str, object],
-) -> None:
-    import torch
-
-    inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs.time.numpy().tolist() == [0.75, 0.25]
-    assert inputs.video_indices == [0]
-    assert inputs.video_mask == [False]
-    assert inputs.audio_mask == [True]
-    assert inputs.condition.dtype == "bfloat16"
-    assert inputs.video.shape == [1, 96]
-    assert inputs.audio.shape == [1, 32]
-    assert inputs.position.shape == [3, 3]
+def test_unpacks_each_modality(call: dict[str, Any]) -> None:
+    """Each operand holds its modality's rows, positions in text, audio, video order, and the video
+    and audio timesteps."""
+    step = transformer_inputs(**call)
+    assert step.time.numpy().tolist() == [0.25, 0.75]
+    assert step.condition.dtype == "bfloat16"
+    np.testing.assert_array_equal(step.video.numpy(), call["x"][0, [2, 3]])
+    np.testing.assert_array_equal(step.audio.numpy(), call["audio_x"][0, [1]])
     np.testing.assert_array_equal(
-        inputs.video.numpy(), cast(np.ndarray, transformer_kwargs["x"])[0, [0]]
+        step.position.numpy(), [[0, 5, 10], [1, 6, 11], [2, 7, 12], [3, 8, 13]]
     )
-    np.testing.assert_array_equal(
-        inputs.audio.numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0, [1]]
-    )
-    assert inputs.position.numpy().tolist() == [
-        [2.0, 6.0, 10.0],
-        [1.0, 5.0, 9.0],
-        [0.0, 4.0, 8.0],
-    ]
-    transformer_kwargs["update_audio_mask"] = np.array([False], dtype=np.bool_)
-    assert transformer_inputs(**transformer_kwargs).audio_mask == [False]
-    transformer_kwargs["skip_mask_out_condition"] = True
-    overridden = transformer_inputs(**transformer_kwargs)
-    assert (overridden.video_mask, overridden.audio_mask) == ([True], [True])
-
-    class _Out:
-        def __init__(self, v: torch.Tensor, a: torch.Tensor) -> None:
-            self.video = _Dev(v)
-            self.audio = _Dev(a)
-
-    class _Dev:
-        def __init__(self, value: torch.Tensor) -> None:
-            self._value = value
-
-        def to_host(self, _device: object) -> engine.Tensor[engine.host.Dram]:
-            return engine.Tensor.from_dlpack(self._value)
-
-    nan_video = torch.full((1, 96), float("nan"), dtype=torch.float32)
-    audio_vel = torch.full((1, 32), 3.0, dtype=torch.float32)
-    out_video, out_audio = inputs.select(_Out(nan_video, audio_vel), object())
-    assert torch.equal(out_video, torch.zeros((1, 96)))
-    assert torch.equal(out_audio, audio_vel)
+    assert (step.selected.tolist(), step.video_mask.tolist()) == ([0, 1], [False, True])
+    assert step.audio_mask.tolist() == [True]
 
 
-def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
-    for change, message in [
-        ({"x": np.zeros((1, 4, 95), dtype=np.float32)}, "x and audio_x must be"),
-        ({"audio_x": np.zeros((1, 4, 31), dtype=np.float32)}, "x and audio_x must be"),
-        ({"inverse_indices": np.array([2, 0, 0, 1])}, "inverse_indices must select finite"),
-        ({"token_tags": np.array([2, 2, 1, 0])}, "requires video/audio tags"),
-        ({"update_mask": np.zeros(2, dtype=np.bool_)}, "update mask must cover selected rows"),
+def test_keeps_selection_order_and_repeats(call: dict[str, Any]) -> None:
+    """The framework reads the video rows it names, in its order, however often it names them."""
+    call |= {"img_pos_for_infer_output_info": rows(3, 2, 3), "update_mask": np.ones(3, np.bool_)}
+    assert transformer_inputs(**call).selected.tolist() == [1, 0, 1]
+
+
+def test_skips_masks_on_request(call: dict[str, Any]) -> None:
+    """`skip_mask_out_condition` updates every row, whatever the masks leave out."""
+    call["update_audio_mask"] = np.array([False])
+    assert transformer_inputs(**call).audio_mask.tolist() == [False]
+    step = transformer_inputs(**call, skip_mask_out_condition=True)
+    assert (step.video_mask.tolist(), step.audio_mask.tolist()) == ([True, True], [True])
+
+
+def test_takes_a_call_without_a_request_count(call: dict[str, Any]) -> None:
+    """The framework leaves out the count of a call that holds one request."""
+    call["packed_seq_params"] = packing(0, 4, 5, longest=4)
+    assert transformer_inputs(**call).position.shape == [4, 3]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"x": np.zeros((1, 5, 95), np.float32)}, "x and audio_x must be [1, S, 96]"),
+        ({"audio_x": np.zeros((1, 5, 31), np.float32)}, "x and audio_x must be [1, S, 96]"),
+        ({"x": np.zeros((1, 5, 96), np.float64)}, "x must be a host float32 tensor"),
+        ({"img_position_ids": np.zeros((1, 5, 2))}, "img_position_ids must be [1, S, 3] FP64"),
+        (
+            {"prompt_embeds": np.zeros((1, 5120), np.float32)},
+            "prompt_embeds must be a host bfloat16 tensor",
+        ),
         ({"rope_table": object()}, "prepared rope_table is unsupported"),
+        ({"audio_pos_info": rows()}, "video and audio row lists must be nonempty"),
+        ({"audio_pos_info": rows(-1)}, "audio_pos_info row indices must be nonnegative"),
+        ({"text_pos_info": rows(5)}, "modality position_ids must index the upstream sequence"),
+        (
+            {"packed_seq_params": packing(0, 4, 5, longest=4, num_requests=2)},
+            "transformer accepts one request per call",
+        ),
+        (
+            {"packed_seq_params": packing(0, 3, 5, longest=4)},
+            "packed bounds: actual [0, 3, 5], expected [0, 4, 5] for one request",
+        ),
+        (
+            {"text_pos_info": rows(0, 0, 0)},
+            "packed bounds: live rows 6 exceed upstream sequence 5",
+        ),
+        (
+            {"packed_seq_params": packing(0, 4, 5, longest=5)},
+            "packed max_seqlen_q must equal the live row count",
+        ),
+        (
+            {"refiner_packed_seq_params": packing(0, 1, 2, longest=1)},
+            "refiner bounds must describe the single prompt",
+        ),
+        ({"token_tags": ints(1, 2, 0)}, "inverse_indices and token_tags must cover S rows"),
+        ({"token_tags": ints(1, 0, 0, 0, 1)}, "requires video/audio tags 0/2"),
+        ({"inverse_indices": ints(0, 1, 0, 1, 0)}, "one timestep per media modality"),
+        ({"inverse_indices": ints(2, 1, 0, 0, 0)}, "must select finite unique_timesteps"),
+        (
+            {"unique_timesteps": np.array([0.25, np.inf], np.float32)},
+            "must select finite unique_timesteps",
+        ),
+        # A row past the sequence, and a sequence row of another modality.
+        ({"img_pos_for_infer_output_info": rows(5, 2)}, "must index valid video rows"),
+        ({"img_pos_for_infer_output_info": rows(0, 2)}, "must index valid video rows"),
+        (
+            {"update_mask": np.ones(3, np.bool_), "skip_mask_out_condition": True},
+            "update mask must cover selected rows",
+        ),
+        ({"update_audio_mask": np.ones(2, np.bool_)}, "update mask must cover selected rows"),
         (
             {"video_token_layout": {"video_spans": [{}, {}]}},
             "reference video spans are unsupported",
         ),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            _ = transformer_inputs(**(transformer_kwargs | change))
-
-
-def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
-    inputs = transformer_inputs(**_engine_transformer_inputs())
-    assert inputs.time.numpy().tolist() == [1.0, 2.0]
-    assert inputs.video_indices == [0]
-    assert inputs.video_mask == [True]
-    assert inputs.audio_mask == [True]
-
-    without_request_count = _engine_transformer_inputs()
-    packed = cast(dict[str, object], without_request_count["packed_seq_params"])
-    packed.pop("num_requests")
-    assert transformer_inputs(**without_request_count).position.shape == [3, 3]
-
-    class CorruptRequestCount:
-        @property
-        def num_requests(self) -> int:
-            raise TypeError("corrupt metadata")
-
-    corrupt = _engine_transformer_inputs()
-    corrupt["packed_seq_params"] = CorruptRequestCount()
-    with pytest.raises(TypeError, match="corrupt metadata"):
-        transformer_inputs(**corrupt)
-
-    invalid = _engine_transformer_inputs()
-    invalid["token_tags"] = np.array([1, 0, 0, 0], dtype=np.int64)
-    with pytest.raises(ValueError, match="video/audio tags 0/2"):
-        _ = transformer_inputs(**invalid)
-
-
-@pytest.mark.parametrize(
-    ("mutate", "message"),
-    [
-        (lambda params: params.update(num_requests=2), "one request per call"),
         (
-            lambda params: params.update(cu_seqlens_q=np.array([0, 3], dtype=np.int32)),
-            "packed bounds",
-        ),
-        (
-            lambda params: params.update(cu_seqlens_q=np.array([0, 2, 4], dtype=np.int32)),
-            "packed bounds",
-        ),
-        (lambda params: params.update(max_seqlen_q=4), "max_seqlen_q"),
-    ],
-)
-def test_engine_transformer_normalizer_checks_packed_request_metadata(
-    mutate: Callable[[dict[str, object]], None], message: str
-) -> None:
-    invalid = _engine_transformer_inputs()
-    packed = cast(dict[str, object], invalid["packed_seq_params"])
-    invalid["packed_seq_params"] = packed
-    mutate(packed)
-    with pytest.raises(ValueError, match=message):
-        transformer_inputs(**invalid)
-
-
-def test_engine_transformer_normalizer_checks_mask_cardinality_before_override() -> None:
-    invalid = _engine_transformer_inputs()
-    invalid["update_mask"] = np.ones((2,), dtype=np.bool_)
-    invalid["skip_mask_out_condition"] = True
-    with pytest.raises(ValueError, match="update mask must cover selected rows"):
-        transformer_inputs(**invalid)
-
-    invalid = _engine_transformer_inputs()
-    invalid["update_audio_mask"] = np.ones((2,), dtype=np.bool_)
-    with pytest.raises(ValueError, match="update mask must cover selected rows"):
-        transformer_inputs(**invalid)
-
-
-def _metadata(**changes: object) -> h3_inputs.Metadata:
-    metadata: dict[str, object] = {
-        "sequence": 4,
-        "text_rows": [0],
-        "audio_rows": [1],
-        "video_rows": [2, 3],
-        "selected_video": [2],
-        "bounds": [0, 4, 4],
-        "max_seqlen_q": 4,
-        "requests": 1,
-        "refiner_bounds": [0, 1, 1],
-        "refiner_max_seqlen_q": 1,
-        "unique_timesteps": [0.25, 0.75],
-        "inverse_indices": [0, 1, 0, 0],
-        "token_tags": [1, 2, 0, 0],
-        "video_update_mask": [True],
-        "audio_update_mask": None,
-        "skip_mask_out_condition": False,
-        "video_layout": None,
-        "has_rope_table": False,
-    }
-    return cast(h3_inputs.Metadata, cast(object, metadata | changes))
-
-
-@pytest.mark.parametrize(
-    ("changes", "reason"),
-    [
-        ({"requests": 2}, "transformer accepts one request per call"),
-        ({"audio_rows": []}, "video and audio row lists must be nonempty"),
-        (
-            {"bounds": [0, 3, 4]},
-            "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request",
-        ),
-        (
-            {"sequence": 2, "bounds": [0, 4, 2]},
-            "packed bounds: live rows 4 exceed upstream sequence 2",
-        ),
-        ({"max_seqlen_q": 3}, "packed max_seqlen_q must equal the live row count"),
-        ({"refiner_bounds": [0, 1, 2]}, "refiner bounds must describe the single prompt"),
-        ({"token_tags": [1, 2, 0]}, "inverse_indices and token_tags must cover S rows"),
-        (
-            {"unique_timesteps": [0.25, float("inf")]},
-            "inverse_indices must select finite unique_timesteps",
-        ),
-        ({"text_rows": [4]}, "modality position_ids must index the upstream sequence"),
-        # A row past the sequence, and a sequence row of another modality.
-        ({"selected_video": [4]}, "selected video output must index valid video rows"),
-        ({"selected_video": [0]}, "selected video output must index valid video rows"),
-        (
-            {"video_layout": ([37, 24, 42], 3, 0)},
+            {"video_token_layout": LAYOUT | {"prefix_len": 3}},
             "video layout must describe 1344x768, 124 frames with no reference spans",
         ),
     ],
 )
-def test_normalizer_states_each_refusal(changes: dict[str, object], reason: str) -> None:
+def test_refuses_a_call(call: dict[str, Any], change: dict[str, object], reason: str) -> None:
     with pytest.raises(ValueError) as refused:
-        _ = h3_inputs.normalize_metadata(_metadata(**changes))
-    assert str(refused.value) == reason
+        _ = transformer_inputs(**call | change)
+    assert reason in str(refused.value)
 
 
-def test_normalizer_refuses_missing_and_mistyped_fields() -> None:
-    missing = dict(_metadata())
-    del missing["bounds"]
-    with pytest.raises(ValueError, match="missing bounds"):
-        _ = h3_inputs.normalize_metadata(cast(h3_inputs.Metadata, cast(object, missing)))
+def test_refuses_a_mistyped_flag(call: dict[str, Any]) -> None:
     with pytest.raises(TypeError, match="skip_mask_out_condition must be a boolean"):
-        _ = h3_inputs.normalize_metadata(_metadata(skip_mask_out_condition=1))
-
-
-def test_normalizer_keeps_selection_order_and_repeats() -> None:
-    selected = [3, 2, 3]
-    normalized = h3_inputs.normalize_metadata(
-        _metadata(selected_video=selected, video_update_mask=[True] * 3)
-    )
-    assert normalized["selected_video"] == selected
-    assert normalized["video_mask"] == [True, True, True]
+        _ = transformer_inputs(**call, skip_mask_out_condition=1)

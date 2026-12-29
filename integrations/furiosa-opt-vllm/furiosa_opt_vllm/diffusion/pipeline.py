@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import final
+from typing import Final, final
 
 from torch import nn
 from typing_extensions import override
@@ -15,7 +15,10 @@ from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunn
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.diffusion.adapter import Component, compose, construct
-from furiosa_opt_vllm.diffusion.inputs import COMPONENTS, REVISION
+
+# The components the engine serves, by their `model_index.json` names, of the revision it reads.
+COMPONENTS: Final = ("transformer", "text_encoder", "video_vae", "audio_vae")
+REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
