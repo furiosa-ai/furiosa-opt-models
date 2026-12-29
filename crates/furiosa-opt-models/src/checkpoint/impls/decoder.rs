@@ -24,9 +24,11 @@ use crate::tensor::Source;
 
 // ForCausalLM
 
-impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Head, P> {
+impl<G: Geometry, Inner: Load, Head: Load, P, const TIED: bool> Load
+    for ForCausalLM<G, Inner, Head, P, TIED>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let targets: &[&str] = match G::TIED_EMBEDDINGS {
+        let targets: &[&str] = match TIED {
             true => &["model.embed_tokens"],
             false => &[],
         };
@@ -37,9 +39,9 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
                 let lm_head = children.ask({
                     let check = match l.is_optional() {
                         true => Ok(()),
-                        false => l.tying("tie_word_embeddings", G::TIED_EMBEDDINGS),
+                        false => l.tying("tie_word_embeddings", TIED),
                     };
-                    check.and_then(|()| match G::TIED_EMBEDDINGS {
+                    check.and_then(|()| match TIED {
                         true => l.tied("lm_head", "lm_head", "model.embed_tokens", Head::load),
                         false => l.field("lm_head", "lm_head", Head::load),
                     })

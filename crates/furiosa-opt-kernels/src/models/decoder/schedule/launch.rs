@@ -110,7 +110,8 @@ pub type Over<S, B, P, X = Dram> = BaseModel<S, B, Position<S, X>, P>;
 pub type Base<S, P, X = Dram> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
 
 /// The causal model of size `S` in form `P`: the base model and the greedy head.
-pub type Model<S, P, X = Dram> = ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P>;
+pub type Model<S, P, X = Dram, const TIED: bool = false> =
+    ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P, TIED>;
 
 /// The sequence classifier of size `S` in form `P`: the base model and its score head.
 pub type Classifier<S, P, X = Dram> =

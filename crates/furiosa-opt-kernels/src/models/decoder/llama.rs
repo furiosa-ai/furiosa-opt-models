@@ -45,7 +45,6 @@ impl Geometry for Size<"8B"> {
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
 }
 
 /// Mistral 7B, whose tree is Llama's: Llama 3 8B's geometry over a 32768-token vocabulary.
@@ -63,7 +62,6 @@ impl Geometry for Size<"Mistral-7B"> {
 
     const LAYERS: usize = 32;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
 }
 
 /// Llama projects each row's query, key and value heads and rotates them unnormalized.

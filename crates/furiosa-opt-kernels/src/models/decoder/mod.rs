@@ -114,15 +114,13 @@ pub trait Geometry {
 
     /// `rms_norm_eps`, as the bits of the FP32 nearest to it.
     const EPSILON: usize;
-
-    /// `tie_word_embeddings`: the head reads the embedding's table.
-    const TIED_EMBEDDINGS: bool;
 }
 
 /// A causal language model of size `G` whose projections hold form `P`: the base model, then the
 /// head that reads its rows.
+/// `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
-pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
+pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine, const TIED: bool = false> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
@@ -130,7 +128,7 @@ pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
     pub lm_head: Head,
 }
 
-impl<G: Geometry, Model, Head, P> ForCausalLM<G, Model, Head, P> {
+impl<G: Geometry, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, P, TIED> {
     pub const fn new(model: Model, lm_head: Head) -> Self {
         Self {
             size: PhantomData,
@@ -141,8 +139,8 @@ impl<G: Geometry, Model, Head, P> ForCausalLM<G, Model, Head, P> {
     }
 }
 
-impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
-    for ForCausalLM<G, Model, Head, P>
+impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::Debug
+    for ForCausalLM<G, Model, Head, P, TIED>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

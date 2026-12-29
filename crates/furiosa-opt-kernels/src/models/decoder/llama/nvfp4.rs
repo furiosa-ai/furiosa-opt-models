@@ -122,7 +122,6 @@ impl Geometry for Size<"8B"> {
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
 }
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.

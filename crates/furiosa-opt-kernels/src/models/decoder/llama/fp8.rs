@@ -37,7 +37,6 @@ impl Geometry for Size<"8B"> {
     type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
 }
 
 impl qwen3::Front for Size<"8B"> {

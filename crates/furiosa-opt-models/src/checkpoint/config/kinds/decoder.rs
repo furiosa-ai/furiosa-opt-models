@@ -2,10 +2,10 @@
 
 pub(crate) mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
-    use furiosa_opt_kernels::models::decoder::{Geometry, qwen3::Size};
+    use furiosa_opt_kernels::models::decoder::Geometry;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
-    use std::io;
+    use std::{io, marker::PhantomData};
 
     /// What a Qwen3 checkpoint's config declares that its size fixes, and the features Qwen3 does
     /// not serve.
@@ -31,40 +31,40 @@ pub(crate) mod qwen3 {
         quantization_config: Option<serde_json::Value>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    /// The Qwen3 models of axes `S` whose head reads the embedding's table when `TIED`.
+    pub(crate) struct Served<S, const TIED: bool>(PhantomData<S>);
+
+    impl<S: Geometry, const TIED: bool> Family for Served<S, TIED> {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, a spectrum the rotary op holds and none of the features Qwen3 does not
         /// serve. A longer declared context is served up to the compiled one, the window the
         /// paging constants hold.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
+            let heads = <S as Geometry>::KvHeads::SIZE;
             let fixed = [
                 (
                     "hidden_size",
                     config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
+                    <S as Geometry>::Hidden::SIZE,
                 ),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    <S as Geometry>::Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, S::LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    heads * <S as Geometry>::Groups::SIZE,
                 ),
-                ("head_dim", config.head_dim, <Self as Geometry>::Head::SIZE),
+                ("head_dim", config.head_dim, <S as Geometry>::Head::SIZE),
             ];
             if let Some((key, declared, held)) = fixed
                 .into_iter()
@@ -74,24 +74,23 @@ pub(crate) mod qwen3 {
                     "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = <S as Geometry>::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
                     "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != S::EPSILON {
                 return Err(invalid(format!(
                     "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings != TIED {
                 return Err(invalid(format!(
                     "tie_word_embeddings: {}, the model ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    config.tie_word_embeddings, TIED
                 )));
             }
             if config.quantization_config.is_some() {
@@ -103,13 +102,13 @@ pub(crate) mod qwen3 {
             // read.
             config
                 .rope
-                .bind::<<Self as Geometry>::Head, <Self as Geometry>::Head>()?;
+                .bind::<<S as Geometry>::Head, <S as Geometry>::Head>()?;
             match (config.use_sliding_window, config.attention_bias) {
                 (true, _) => Err(unsupported(
                     "use_sliding_window: Qwen3 attends the whole history",
                 )),
                 (_, true) => Err(unsupported("attention_bias: Qwen3 projects without biases")),
-                (false, false) => Ok(Size),
+                (false, false) => Ok(()),
             }
         }
     }
@@ -196,10 +195,10 @@ pub(crate) mod qwen3 {
 
 pub(crate) mod llama {
     use crate::checkpoint::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::{Geometry, llama::Size};
+    use furiosa_opt_kernels::models::decoder::Geometry;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
-    use std::io;
+    use std::{io, marker::PhantomData};
 
     /// What a Llama checkpoint's config declares that its size fixes, and the features the sizes do
     /// not serve.
@@ -225,20 +224,20 @@ pub(crate) mod llama {
         sliding_window: Option<usize>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    /// The Llama models of axes `S` whose head reads the embedding's table when `TIED`.
+    pub(crate) struct Served<S, const TIED: bool>(PhantomData<S>);
+
+    impl<S: Geometry, const TIED: bool> Family for Served<S, TIED> {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
         /// A config is of a size when it declares the size's values, at most its compiled
         /// vocabulary rows, and none of the features the size does not serve. A longer declared
         /// context is served up to the compiled one, the window the paging constants hold.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
+            let heads = <S as Geometry>::KvHeads::SIZE;
             // Transformers derives an absent `head_dim` from the hidden width.
             let head =
                 (config.head_dim).unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
@@ -246,21 +245,21 @@ pub(crate) mod llama {
                 (
                     "hidden_size",
                     config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
+                    <S as Geometry>::Hidden::SIZE,
                 ),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    <S as Geometry>::Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, S::LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    heads * <S as Geometry>::Groups::SIZE,
                 ),
-                ("head_dim", head, <Self as Geometry>::Head::SIZE),
+                ("head_dim", head, <S as Geometry>::Head::SIZE),
             ];
             if let Some((key, declared, held)) = fixed
                 .into_iter()
@@ -270,24 +269,23 @@ pub(crate) mod llama {
                     "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = <S as Geometry>::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
                     "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != S::EPSILON {
                 return Err(invalid(format!(
                     "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings != TIED {
                 return Err(invalid(format!(
                     "tie_word_embeddings: {}, the model ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    config.tie_word_embeddings, TIED
                 )));
             }
             match (
@@ -300,7 +298,7 @@ pub(crate) mod llama {
                 (_, Some(_)) => Err(unsupported(
                     "sliding_window: the size attends the whole history",
                 )),
-                (false, None) => Ok(Size),
+                (false, None) => Ok(()),
             }
         }
     }

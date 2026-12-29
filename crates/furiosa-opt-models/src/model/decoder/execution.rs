@@ -99,8 +99,8 @@ macro_rules! launches {
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
-impl<S: Geometry + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Dram>, P>
+impl<S: Geometry + 'static, B, P: Adapting<S>, const TIED: bool> Root
+    for ForCausalLM<S, decoder::Over<S, B, P>, LmHead<S, Dram>, P, TIED>
 where
     Self: DeviceSend + Send + Sync,
     Slots<S, decoder::Layer>: TryFrom<Vec<decoder::Layer>> + DeviceSend,

@@ -97,7 +97,6 @@ impl Geometry for Size<"0.6B"> {
 
     const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
 }
 
 impl Geometry for Size<"1.7B"> {
@@ -114,7 +113,6 @@ impl Geometry for Size<"1.7B"> {
 
     const LAYERS: usize = 28;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
 }
 
 impl Geometry for Size<"4B"> {
@@ -131,7 +129,6 @@ impl Geometry for Size<"4B"> {
 
     const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
 }
 
 impl Geometry for Size<"8B"> {
@@ -150,7 +147,6 @@ impl Geometry for Size<"8B"> {
 
     const LAYERS: usize = 36;
     const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
 }
 
 impl Tiled for geometry::Hidden<1024> {

@@ -951,9 +951,9 @@ type Loops<'a, Z> = (Rows<Z>, &'a Selected<Capacity>);
 
 /// A launch of a causal model: its base model's loops, then the selected rows' greedy
 /// tokens.
-impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L>
+impl<'i, 'a, 's, Z: Geometry + 'static, B, P: Form, L, const TIED: bool>
     Module<(&'i mut decoder::Input<'a, Z>, decoder::State<'s, Z, L>)>
-    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Dram>, P>
+    for ForCausalLM<Z, decoder::Over<Z, B, P>, LmHead<Z, Dram>, P, TIED>
 where
     for<'m> Decoder<&'m decoder::Over<Z, B, P>>:
         Module<(&'i mut decoder::Input<'a, Z>, decoder::Body<'s, Z, L>), Output = Loops<'a, Z>>,
@@ -1117,21 +1117,21 @@ mod tests {
         {
         }
         type Q<const N: &'static str> = qwen3::Size<N>;
-        runs::<decoder::Model<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"0.6B">, Affine, Dram, true>, Q<"0.6B">, decoder::Tokens>();
         runs::<decoder::Base<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Values<Q<"0.6B">>>();
         runs::<decoder::Classifier<Q<"0.6B">, Affine>, Q<"0.6B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"1.7B">, Affine, Dram, true>, Q<"1.7B">, decoder::Tokens>();
         runs::<decoder::Base<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Values<Q<"1.7B">>>();
         runs::<decoder::Classifier<Q<"1.7B">, Affine>, Q<"1.7B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"4B">, Affine>, Q<"4B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"4B">, Affine, Dram, true>, Q<"4B">, decoder::Tokens>();
         runs::<decoder::Base<Q<"4B">, Affine>, Q<"4B">, decoder::Values<Q<"4B">>>();
         runs::<decoder::Classifier<Q<"4B">, Affine>, Q<"4B">, decoder::Scores>();
         runs::<decoder::Model<Q<"8B">, Affine>, Q<"8B">, decoder::Tokens>();
         runs::<decoder::Base<Q<"8B">, Affine>, Q<"8B">, decoder::Values<Q<"8B">>>();
         runs::<decoder::Classifier<Q<"8B">, Affine>, Q<"8B">, decoder::Scores>();
-        runs::<decoder::Model<Q<"0.6B">, ChannelScaled>, Q<"0.6B">, decoder::Tokens>();
-        runs::<decoder::Model<Q<"1.7B">, ChannelScaled>, Q<"1.7B">, decoder::Tokens>();
-        runs::<decoder::Model<Q<"4B">, ChannelScaled>, Q<"4B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"0.6B">, ChannelScaled, Dram, true>, Q<"0.6B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"1.7B">, ChannelScaled, Dram, true>, Q<"1.7B">, decoder::Tokens>();
+        runs::<decoder::Model<Q<"4B">, ChannelScaled, Dram, true>, Q<"4B">, decoder::Tokens>();
         runs::<fp8::ForCausalLM, Q<"8B">, decoder::Tokens>();
         type Llama = llama::Size<"8B">;
         runs::<decoder::Model<Llama, Affine>, Llama, decoder::Tokens>();
