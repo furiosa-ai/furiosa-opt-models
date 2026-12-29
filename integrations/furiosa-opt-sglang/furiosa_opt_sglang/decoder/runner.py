@@ -42,26 +42,39 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
 )
 from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
+from sglang.srt.model_executor.model_runner_components.layer_setup import ModelLayerInfo
 from sglang.srt.model_executor.model_runner_components.weight_exporter import WeightExporter
 from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_schedule,
     get_server_args,
     get_spec,
 )
-from sglang.srt.utils.torch_memory_saver_adapter import _TorchMemorySaverAdapterNoop
+from sglang.srt.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+    _TorchMemorySaverAdapterNoop,
+)
 from typing_extensions import override
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
-from furiosa_opt_sglang.decoder import cache
 from furiosa_opt_sglang.decoder.admit import Ngram, Speculations, Standalone, options, root
+from furiosa_opt_sglang.decoder.cache import (
+    Allocator,
+    Attention,
+    Cache,
+    Pages,
+    budget,
+    integers,
+)
 from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative import Corpus, Draft, Speculative
 from furiosa_opt_sglang.decoder.step import (
@@ -70,7 +83,6 @@ from furiosa_opt_sglang.decoder.step import (
     Schedule,
     Token,
     forward,
-    integers,
 )
 
 if TYPE_CHECKING:
@@ -87,7 +99,6 @@ if TYPE_CHECKING:
         UpdateWeightsFromTensorReqInput,
     )
     from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -152,7 +163,7 @@ class Module(torch.nn.Module):
     """SGLang's model object: the decoder the worker runs scheduled batches on and the token pool
     that holds its cache storage, whose memory SGLang's memory saver releases and restores."""
 
-    def __init__(self, decoder: Decoder, pool: cache.Cache | None = None) -> None:
+    def __init__(self, decoder: Decoder, pool: Cache | None = None) -> None:
         super().__init__()
         self.decoder = decoder
         self.pool = pool
@@ -241,6 +252,28 @@ class Saver(_TorchMemorySaverAdapterNoop):
             module.resume(tag)
 
 
+@final
+class Requests(ReqToTokenPool):
+    """SGLang's request rows; releasing a row drops the token a greedy step left for its next step.
+
+    A released row's request runs no further step from that row, so its token has no reader."""
+
+    def __init__(self, size: int, context: int, selected: dict[int, Token]) -> None:
+        super().__init__(size, context, "cpu", enable_memory_saver=False)
+        self.selected = selected
+
+    @override
+    def free_rows(self, indices: list[int]) -> None:
+        for index in indices:
+            _ = self.selected.pop(index, None)
+        super().free_rows(indices)
+
+    @override
+    def clear(self) -> None:
+        self.selected.clear()
+        super().clear()
+
+
 class Runner(ModelRunner):
     model: Module
     req_to_token_pool: ReqToTokenPool | None
@@ -289,13 +322,73 @@ class Runner(ModelRunner):
                 case _:
                     assert_never(speculation)
             self.speculative = Speculative(decoder.cache.block_size, proposer, width)
-        self.model = Module(decoder, cache.initialize(self, decoder))
+        self.model = Module(decoder, self.allocate_pools(decoder))
         self.sampler = create_sampler()
         self.maybe_init_watermark_state()
         self.init_kv_index_translator()
         self.init_attention_backends()
         self.init_cuda_graphs()
         self.init_ngram_embedding_manager()
+
+    def allocate_pools(self, decoder: Decoder) -> Cache:
+        """Size SGLang's token and request pools for `decoder`, and lend them its storage."""
+        from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_extra_context_len
+
+        # SGLang's runtime namespace bags and model config erase their declared field types.
+        schedule, config = get_schedule(), self.model_config
+        limit = cast("int | None", schedule.max_total_tokens)
+        layers = cast("int", config.num_hidden_layers)
+        width = cast("int | None", config.head_dim)
+        block = decoder.cache.block_size
+        # Engine block IDs are request-table page starts divided by the page size.
+        if cast("int", schedule.page_size) != block:
+            raise ValueError(f"the compiled cache pages hold {block} tokens")
+        if width is None:
+            raise ValueError("the framework must resolve the attention head width")
+        pages = Pages.parse(decoder, config.get_num_kv_heads(1), width)
+        self.dtype = torch.bfloat16
+        self.sliding_window_size = None
+        self.is_hybrid_swa = False
+        self.weight_load_mem_usage = 0
+        self.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+        # This runner owns every checkpoint layer.
+        self.layer_info = ModelLayerInfo(
+            start_layer=0, end_layer=layers, num_effective_layers=layers
+        )
+        self.kv_cache_dtype = pages.dtype
+        self.kv_cache_dtype_str = "fp8_e4m3" if pages.dtype == torch.float8_e4m3fn else "auto"
+        fraction = self.mem_fraction_static
+        free = budget(decoder.device, fraction)
+        draft = self.speculative.draft if self.speculative is not None else None
+        count = decoder.blocks(free) if draft is None else draft.capacity(decoder, free, fraction)
+        # The token pool keeps one dummy block.
+        capacity = max(0, count - 1) * block
+        if limit is not None and not 0 < limit <= capacity:
+            raise ValueError(f"max_total_tokens must be in 1..{capacity}")
+        self.max_total_num_tokens = (limit or capacity) // block * block
+        requests = cast("int | None", schedule.max_running_requests)
+        self.max_running_requests = requests or decoder.rows
+        pool = Cache(decoder.device, pages, self.max_total_num_tokens)
+        if draft is not None:
+            assert pool.storage is not None, "a new token pool holds its storage"
+            # The draft caches each request in the blocks the target's table names.
+            draft.allocate(pool.storage.count)
+        self.token_to_kv_pool = pool
+        # SGLang reserves table entries past the context for a speculative step's draft slots.
+        self.req_to_token_pool = Requests(
+            self.max_running_requests,
+            config.context_len + get_req_to_token_extra_context_len(),
+            self.selected,
+        )
+        self.token_to_kv_pool_allocator = Allocator(
+            size=self.max_total_num_tokens,
+            page_size=block,
+            dtype=self.kv_cache_dtype,
+            device="cpu",
+            kvcache=pool,
+            need_sort=False,
+        )
+        return pool
 
     @override
     def init_weight_updater(self) -> None:
@@ -334,7 +427,7 @@ class Runner(ModelRunner):
         resolved = resolve_attention_backend_strs(model_runner=self)
         self.prefill_attention_backend_str = resolved.prefill
         self.decode_attention_backend_str = resolved.decode
-        self.attn_backend: AttentionBackend = cache.Attention()
+        self.attn_backend: AttentionBackend = Attention()
 
     @override
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True) -> None:

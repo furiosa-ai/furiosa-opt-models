@@ -29,8 +29,9 @@ def register() -> None:
 
     from furiosa_opt_sglang.decoder import speculative
     from furiosa_opt_sglang.decoder.admit import render, validate_request
-    from furiosa_opt_sglang.decoder.cache import BambaConfig, Config, Mamba2Config, assign
+    from furiosa_opt_sglang.decoder.cache import assign
     from furiosa_opt_sglang.decoder.offload import Strategy
+    from furiosa_opt_sglang.decoder.recurrent import BambaConfig, Mamba2Config, MambaConfig
     from furiosa_opt_sglang.decoder.runner import Controls, Saver
     from furiosa_opt_sglang.decoder.step import Sampled
     from furiosa_opt_sglang.encoder import admit, runner
@@ -74,7 +75,7 @@ def register() -> None:
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
     for config, architecture in (
-        (Config, "MambaForCausalLM"),
+        (MambaConfig, "MambaForCausalLM"),
         (Mamba2Config, "Mamba2ForCausalLM"),
         (BambaConfig, "BambaForCausalLM"),
     ):

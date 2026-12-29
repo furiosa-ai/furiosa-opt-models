@@ -10,11 +10,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby, islice
 from operator import itemgetter
-from typing import TYPE_CHECKING, TypeAlias, cast, final
+from typing import TYPE_CHECKING, TypeAlias, final
 
 import numpy as np
 import torch
@@ -23,6 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.admit import verify_ids
+from furiosa_opt_sglang.decoder.cache import integers
 from furiosa_opt_sglang.decoder.model import RELEASED
 
 if TYPE_CHECKING:
@@ -32,9 +33,6 @@ if TYPE_CHECKING:
 
     # One engine call's output rows, with the (request, row) pair each holds.
     Output: TypeAlias = tuple[list[tuple[int, int]], engine.Tensor[engine.device.Dram]]
-
-# PyTorch erases element types from tensor list conversion.
-integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 
 
 def upload(

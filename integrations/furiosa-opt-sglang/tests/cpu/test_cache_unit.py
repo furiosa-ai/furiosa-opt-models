@@ -88,9 +88,9 @@ def test_mamba_pool_copies_and_restores_slots() -> None:
     )
     from sglang.srt.sampling.sampling_params import SamplingParams
 
-    from furiosa_opt_sglang.decoder.cache import Config
+    from furiosa_opt_sglang.decoder.recurrent import MambaConfig
 
-    config = Config(hidden_size=8, num_hidden_layers=2)
+    config = MambaConfig(hidden_size=8, num_hidden_layers=2)
     pool = HybridReqToTokenPool(
         size=2,
         mamba_size=3,
