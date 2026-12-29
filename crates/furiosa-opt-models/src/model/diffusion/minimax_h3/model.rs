@@ -48,16 +48,18 @@ impl weights::HostWeights {
     }
 }
 
-/// Per-step conditioning and embedded timesteps shared across `Embedder`, `Layer`, and `Head`.
-pub(crate) struct StepContext {
+/// Per-step conditioning and embedded timesteps shared across a denoiser's embedding, block and
+/// head stages.
+#[derive(Clone)]
+pub struct Context {
     state: Arc<Request>,
     time: Arc<denoiser::TimeBuffer>,
 }
 
-impl fmt::Debug for StepContext {
+impl fmt::Debug for Context {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("StepContext")
+            .debug_struct("Context")
             .field("packing", &self.state.request.packing)
             .field("time", &self.time)
             .finish()
@@ -155,7 +157,7 @@ impl Model {
         &self,
         device: &mut Device,
         input: &Input,
-    ) -> Result<(Tensor, Arc<StepContext>), Error> {
+    ) -> Result<(Tensor, Context), Error> {
         let core = self.core.check()?;
         let mut state = self.state.lock().await;
         let (request, sample) = Self::prepare_step(core, &mut state, device, input).await?;
@@ -171,10 +173,10 @@ impl Model {
         let tensor = Tensor::from_hbm(hidden, vec![Chips::SIZE, JointRows::SIZE, Width::SIZE])?;
         Ok((
             tensor,
-            Arc::new(StepContext {
+            Context {
                 state: request,
                 time,
-            }),
+            },
         ))
     }
 
@@ -184,7 +186,7 @@ impl Model {
         device: &mut Device,
         index: usize,
         hidden: &Tensor,
-        context: &StepContext,
+        context: &Context,
     ) -> Result<Tensor, Error> {
         let core = self.core.check()?;
         let input = checked_hidden(hidden)?;
@@ -207,7 +209,7 @@ impl Model {
         &self,
         device: &mut Device,
         hidden: &Tensor,
-        context: &StepContext,
+        context: &Context,
     ) -> Result<Output, Error> {
         let core = self.core.check()?;
         let input = checked_hidden(hidden)?;

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 pub(crate) mod minimax_h3;
 
+pub use minimax_h3::model::Context;
+
 /// Choices for opening a [`Diffusion`] pipeline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -97,11 +99,6 @@ pub enum Output {
     /// Joint video and audio velocity tensors.
     AudioVideo { video: Tensor, audio: Tensor },
 }
-
-/// Per-step conditioning and embedded-timestep context shared across [`Embedder`], [`Layer`], and
-/// [`Head`].
-#[derive(Clone, Debug)]
-pub struct Context(Arc<minimax_h3::model::StepContext>);
 
 type Weights = State<Arc<minimax_h3::HostWeights>, Arc<minimax_h3::Model>>;
 
@@ -398,8 +395,7 @@ impl Embedder<device::Dram> {
         device: &mut Device,
         input: &Input,
     ) -> Result<(Tensor, Context), Error> {
-        let (hidden, context) = self.0.model().embed(device, input).await?;
-        Ok((hidden, Context(context)))
+        self.0.model().embed(device, input).await
     }
 }
 
@@ -420,7 +416,7 @@ impl Layer<device::Dram> {
     ) -> Result<Tensor, Error> {
         self.shared
             .model()
-            .block(device, self.index, hidden, &context.0)
+            .block(device, self.index, hidden, context)
             .await
     }
 }
@@ -437,7 +433,7 @@ impl Head<device::Dram> {
         hidden: &Tensor,
         context: &Context,
     ) -> Result<Output, Error> {
-        self.0.model().head(device, hidden, &context.0).await
+        self.0.model().head(device, hidden, context).await
     }
 }
 
