@@ -5,24 +5,30 @@ Each concept has one owner. For API details, see the [models reference](../refer
 
 ## Overview
 
-A serving call enters at the top and descends one layer at a time.
-Weights take the same path once, at load.
+Three layers, caller first, serve a checkpoint on RNGD.
+A serving call enters at the top and descends one layer at a time, and weights take the same path once, at load.
 
-| Layer | Components | Serving call | Weight load |
-| --- | --- | --- | --- |
-| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Schedules requests, packs device batches, samples outputs | Opens `Checkpoint`, chooses model root, allocates `Cache` |
-| Host serving | `furiosa-opt-models`, `furiosa-opt-python` | Plans batch & cache views, submits compiled device launches | Validates configs, stages & shards leaves (`Storage` → `Dram`) |
-| Device kernels | `furiosa-opt-kernels` | Runs compiled `Module<Args>` graphs on `device::Dram` | Defines typed weight trees (`Memory`, `StackedTensor`) |
-| Accelerator | RNGD (`furiosa-opt-std`) | Executes scheduled vISA kernels & PDMA transfers | Holds device HBM allocations |
+| Layer | Components | Responsibility | Serving call | Weight load | Public surface |
+| --- | --- | --- | --- | --- | --- |
+| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Schedules requests, builds a `Batch`, samples outputs | Opens a `Checkpoint`, chooses an entry point, allocates each `Cache` | Framework plugin interfaces |
+| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache storage | Validates and packs inputs for kernel signatures, binds caches, submits launches | Validates configs, stages and shards leaves (`host::Storage` → `device::Dram`) | Checkpoints, typed tensors, models, caches, batches, adapters, and their 1:1 Python bindings |
+| Device kernels | `furiosa-opt-kernels` | Numerical ops, reusable modules, sized model trees, schedules | Runs compiled `Module<Args>` graphs on RNGD | Defines typed weight trees over `Memory` | `Module<Args>` (the only public device trait), `Memory` |
 
+Each row owns only what it names.
 Dependencies point down only. No layer calls up, and each layer below works without the layers above it.
 A Rust caller can drive host serving directly, and a device kernel runs with no checkpoint at all.
 
 ## Terms
 
+### Model tree and entry points
+
+A model is a tree of modules: each node names its children, and the leaves hold the weights.
+Each `model_kind` is a top-level entry point into that tree, a public struct such as `CausalLM` that a caller opens on a checkpoint and calls. This page calls it the model's *root*.
+A multi-component model also exposes views of its submodules, such as the `Vae` of a `Diffusion`, which share the root's backing storage zero-copy.
+
 ### Memory states
 
-The type parameter of a tensor or model root names the memory it lives in, and the same weights move through three states.
+The type parameter of a tensor or root names the memory it lives in, and the same weights move through three states.
 Rust and Python use the same names; Python writes `host::Storage` as `host.Storage`.
 
 | Memory | What it holds | Operations |
@@ -38,21 +44,10 @@ Each term varies independently of the others.
 
 | Term | Meaning | Examples | Owner |
 | --- | --- | --- | --- |
-| `model_kind` | Execution contract, one per public struct | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
+| `model_kind` | Execution contract, one top-level entry point each | `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, `Diffusion` | `furiosa-opt-models`, `furiosa-opt-python` |
 | `model_type` | Upstream model lineage (`config.json:"model_type"`) | `qwen3`, `llama`, `deepseek_v4`, `gemma4`, `wan` | `furiosa-opt-kernels` |
 | `architecture` | Upstream concrete class (`architectures` / `_class_name`) | `Qwen3ForCausalLM`, `ExaoneMoEForCausalLM`, `MiniMaxH3Pipeline` | `furiosa-opt-models` registry |
 | `task` | Serving or benchmark workload | `text`, `embedding`, `reranking`, `audio`, `video` | Frontends, docs, CI |
-
-## Boundaries
-
-The three layers, caller first.
-Each row owns what its responsibility column names and leaves the rest to the row below or beside it.
-
-| Layer | Components | Responsibility | Public surface | Leaves to others |
-| --- | --- | --- | --- | --- |
-| Framework integrations | `furiosa-opt-vllm`, `furiosa-opt-sglang` | Serving loop, scheduling, KV block allocation and eviction, tokenization, sampling, HTTP and OpenAI API | Framework plugin interfaces | Device kernels, checkpoint packing, HBM layout |
-| Host serving | `furiosa-opt-models` (Rust crate), `furiosa-opt-python` (PyO3 binding, `furiosa_opt_models` wheel) | Checkpoint loading, config validation, registry, memory lifecycle, KV cache, batch planning, model roots | Checkpoints, typed tensors, model roots, caches, batches, adapters, and their 1:1 Python bindings | Device vISA, request scheduling, cache block allocation, sampling, framework policy |
-| Device kernels | `furiosa-opt-kernels` | Numerical ops, reusable modules, sized model trees, schedules | `Module<Args>` (the only public device trait), `Memory` | Checkpoint I/O, host staging, registry, batching, serving |
 
 ## 1. Framework integrations
 
@@ -68,7 +63,7 @@ Each plugin registers the RNGD platform with its framework.
 
 - **Plugin interfaces:** the framework's own platform and model-runner hooks. Each plugin installs `furiosa_opt_models` as a dependency.
 - **Call path:** a framework request becomes a `Batch` of device tensors, and the plugin calls the host serving `forward` ([Execution contracts](#execution-contracts)).
-- **Model choice:** the plugin picks the root by what it needs of each row (tokens, hidden values or scores) and passes the checkpoint and its options, and the host chooses the model ([Registry and pre-weight sizing](#registry-and-pre-weight-sizing)).
+- **Model choice:** the plugin picks the entry point by what it needs of each row (tokens, hidden values or scores) and passes the checkpoint and its options, and the host chooses the model ([Registry and pre-weight sizing](#registry-and-pre-weight-sizing)).
 
 ### Invariants
 
@@ -85,7 +80,7 @@ The host runs one device launch at a time and moves weights across the three [me
 ### Responsibility
 
 Open a checkpoint, validate its config, choose a model, load its weights into device memory, and submit its calls.
-Batch planning and root wiring belong here too.
+A call packs its inputs into the kernel's signature, stages them on the device, and launches the model's compiled entry.
 
 ### Public surface and contracts
 
@@ -115,7 +110,7 @@ Batch planning and root wiring belong here too.
 
 #### Execution contracts
 
-- **Roots** describe their serving limits in `spec`, a classifier its label count too. Component views share backing storage zero-copy with their parent.
+- **Roots** describe their serving limits in `spec`, a classifier its label count too. A component view shares its root's backing storage zero-copy.
   Each root exposes an inherent `forward` that takes the device and self-contained call inputs and launches a compiled `#[device]` entry.
 - **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors and, per sequence, its cached positions, a `cache::Table` for each cache, and its LoRA adapter (`Adapter<M>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
@@ -162,7 +157,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 ### Public surface and contracts
 
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
-- **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers as a `StackedTensor`.
+- **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers in one tensor for each leaf.
 - **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and `Backbone`. `models/` holds only the implemented models: sized definitions that fix constants and compose modules. An upstream architecture without one is listed in the registry alone.
 - **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
 - **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
@@ -195,7 +190,7 @@ Compositions exist across model types, and a model runs once every layer below h
 | `ops/` | One kernel per operation | A leaf operation has no kernel |
 | `modules/`, `models/` | Compositions, sized instances | No sized instance |
 | Registry | Concrete implementations for each `architecture` | The `architecture` is refused |
-| `furiosa-opt-models` | Root `model_kind` wiring for each implementation | The root wiring is missing |
+| `furiosa-opt-models` | A `model_kind` entry point for each implementation | The entry point is missing |
 
 An operation without a kernel is a typed contract whose `forward` is `todo!()`.
 A model that uses it still compiles and loads, and its first launch fails with that operation's device panic.

@@ -27,7 +27,7 @@ A step split into several calls runs them one after another, so its time grows w
 
 The framework decides which requests run in each step; the plugin turns that step into furiosa-opt-models calls, and furiosa-opt-models runs them on the device.
 A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating frameworks](develop/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#boundaries) states what each part owns.
+[Integrating frameworks](develop/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#overview) states what each part owns.
 
 ## Calls are asynchronous
 
