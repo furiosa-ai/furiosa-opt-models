@@ -2,12 +2,13 @@
 
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
+use crate::ops::lanes::Single;
 use crate::ops::normalization::span::{self, Owned};
 use crate::ops::normalization::{
     Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
 };
 use crate::ops::pointwise::gated;
-use crate::tensor::live::{Live, Single};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
@@ -428,9 +429,9 @@ mod tests {
 
     use super::Add;
     use crate::Module;
+    use crate::ops::lanes::{Eight, Single};
     use crate::ops::pointwise::gated;
     use crate::tensor::Chip;
-    use crate::tensor::live::{Eight, Single};
     use crate::tests::DEVICE;
 
     axes![Pinned = 1024];

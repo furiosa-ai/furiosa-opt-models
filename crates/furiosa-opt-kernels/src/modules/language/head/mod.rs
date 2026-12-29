@@ -146,35 +146,6 @@ where
     }
 }
 
-/// Produces dense, token and sparse retrieval outputs, each with its own operand.
-#[derive(Clone, DeviceSend)]
-pub struct RetrievalHead<Dense, Tokens, Sparse> {
-    pub dense: Dense,
-    pub tokens: Tokens,
-    pub sparse: Sparse,
-}
-
-impl<'x, X, C, K, S, Y, Z, O, Dense, Tokens, Sparse> Module<(&X, &'x (C, K, S))>
-    for RetrievalHead<Dense, Tokens, Sparse>
-where
-    Dense: for<'b> Module<(&'b X, &'x C), Output = Y>,
-    Tokens: for<'b> Module<(&'b X, &'x K), Output = Z>,
-    Sparse: for<'b> Module<(&'b X, &'x S), Output = O>,
-{
-    type Output = (Y, Z, O);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (hidden, operands): (&X, &'x (C, K, S)),
-    ) -> Self::Output {
-        let dense = self.dense.forward(&mut *device, (hidden, &operands.0));
-        let tokens = self.tokens.forward(&mut *device, (hidden, &operands.1));
-        let sparse = self.sparse.forward(device, (hidden, &operands.2));
-        (dense, tokens, sparse)
-    }
-}
-
 /// Projects hidden features, applies an activation and normalization, then computes logits.
 #[derive(Clone, DeviceSend, Transfer)]
 #[transfer(flatten)]
@@ -350,7 +321,8 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden as Width;
-    use crate::tensor::live::{Eight, Rows};
+    use crate::ops::lanes::Eight;
+    use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

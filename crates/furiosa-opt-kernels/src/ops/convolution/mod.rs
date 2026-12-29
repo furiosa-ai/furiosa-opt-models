@@ -27,10 +27,10 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::image::{Grid, Image};
+use crate::ops::lanes::Single;
 use crate::ops::linear;
 use crate::tensor::Chip;
-use crate::tensor::Weight;
-use crate::tensor::live::Single;
+use crate::tensor::Parameter;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
@@ -61,7 +61,7 @@ pub type Coefficients<
     Tap,
     X = Chip,
     T = HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>,
-> = Weight<m![{ Symbol<Produced<Out>> }, Tap, In], X, T>;
+> = Parameter<m![{ Symbol<Produced<Out>> }, Tap, In], X, T>;
 
 /// An FP32 bias per output channel of dense coefficients over frames.
 pub type Bias<Out, X = Chip> = HbmTensor<f32, X, m![{ Symbol<Produced<Out>> }]>;
@@ -195,7 +195,7 @@ where
 /// Banded coefficients into one channel: lane `l` weighs row `q` of the window pair by tap `q - l`;
 /// held as `T`, the HBM tensor or a borrow of it.
 pub type Band<C, X = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> =
-    Weight<m![Lane, Term, Lag, C], X, T>;
+    Parameter<m![Lane, Term, Lag, C], X, T>;
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.

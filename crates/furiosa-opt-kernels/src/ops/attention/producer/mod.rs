@@ -1,7 +1,7 @@
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear;
 use crate::ops::normalization::{Lanes, RmsNorm, Root, Scale, Squares};
-use crate::tensor::Weight;
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::Parameter;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
@@ -153,7 +153,7 @@ fn normalize<
 >(
     device: &mut Device,
     input: &DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]>,
-    norm: &RmsNorm<Head, EPSILON, m![1], Weight<m![Head], m![1], T>>,
+    norm: &RmsNorm<Head, EPSILON, m![1], Parameter<m![Head], m![1], T>>,
 ) -> DmTensor<bf16, Chip, Chips, S, m![Rows, Head % ({ Part })]> {
     let mean: DmTensor<f32, Chip, Chips, Reduced, m![Rows, 1 # 8]> =
         Squares::<Norm<Head, Rows, Part>, Head, m![Rows], m![Head / ({ Part })], EPSILON>::of(

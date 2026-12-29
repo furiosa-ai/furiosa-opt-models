@@ -6,7 +6,7 @@ use crate::ops::normalization::{FeatureSlices, Offset, Part, Squares};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
 
-pub(crate) use residency::Selection;
+pub(crate) use residency::{Fill, Selection, Spill};
 
 pub(crate) mod kernel;
 mod residency;
@@ -159,68 +159,6 @@ impl<Width: AxisName, const EPSILON: usize>
     }
 }
 
-pub(crate) struct Tile<'i, 'o, Width: AxisName, Rows: M> {
-    pub(crate) input: DmTensorView<
-        'i,
-        bf16,
-        Chip,
-        super::Cluster,
-        super::FeatureSlices<Width>,
-        m![{ Rows }, { Offset<Width> }],
-    >,
-    pub(crate) output: DmTensorViewMut<
-        'o,
-        bf16,
-        Chip,
-        super::Cluster,
-        super::FeatureSlices<Width>,
-        m![{ Rows }, { Offset<Width> }],
-    >,
-}
-
-impl<'i, 'o, Width: AxisName, R: AxisName> Tile<'i, 'o, Width, m![Span % R]> {
-    /// Wave `index` of `R` rows of a span, normalized into `rows`.
-    pub(crate) fn of(
-        span: &'i super::Spread<Width, Span>,
-        index: usize,
-        rows: &'o mut super::Spread<Width, R>,
-    ) -> Self {
-        const { assert!(R::SIZE > 0 && Span::SIZE.is_multiple_of(R::SIZE)) };
-        // SAFETY: R divides Span; the view renames the same rows without moving coordinates.
-        let output = unsafe {
-            rows.view_mut()
-                .reshape::<
-                    Chip,
-                    super::Cluster,
-                    super::FeatureSlices<Width>,
-                    m![Span % R, { Offset<Width> }],
-                >()
-        };
-        Self {
-            input: span
-                .view()
-                .tile::<m![Span / R], 1, m![
-                    Span / R = 1 # (Span / R), Span % R, { Offset<Width> }
-                ]>(index)
-                .unpad::<m![Span % R, { Offset<Width> }]>(),
-            output,
-        }
-    }
-}
-
-impl<Width: AxisName, Rows: M, const EPSILON: usize, Parameter> Module<Tile<'_, '_, Width, Rows>>
-    for super::RmsNorm<Width, EPSILON, Chip, Parameter>
-where
-    Parameter: super::Learned<Width, Chip>,
-{
-    type Output = ();
-
-    fn forward(&self, context: &mut Device, input: Tile<'_, '_, Width, Rows>) {
-        self.normalized::<Rows, _>(context, input.input)
-            .commit_view(input.output);
-    }
-}
-
 /// A cluster's half of a span normalized into `output` in tiles of `CAPACITY` rows, then a last one
 /// of `LAST` rows; each tile's rows past the live ones keep stale values.
 fn tiles<Width: AxisName, const CAPACITY: usize, const LAST: usize>(
@@ -268,15 +206,28 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::pointwise::add::Add;
-    use crate::tensor::Weight;
-    use crate::tensor::live::{Fill, Spill, tests::count};
+    use crate::tensor::Parameter;
+    use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
-    axes![Width = 4096];
+    impl Tiled for Hidden<1024> {
+        type Capacity = Rows<126>;
+        type Last = Rows<4>;
+    }
 
-    impl Tiled for Width {
+    impl Tiled for Hidden<2048> {
+        type Capacity = Rows<126>;
+        type Last = Rows<4>;
+    }
+
+    impl Tiled for Hidden<2560> {
+        type Capacity = Rows<126>;
+        type Last = Rows<4>;
+    }
+
+    impl Tiled for Hidden<4096> {
         type Capacity = Rows<126>;
         type Last = Rows<4>;
     }
@@ -293,30 +244,6 @@ mod tests {
 
     type Stored<W> = HbmTensor<bf16, Chip, Blocked<W, Span>>;
 
-    #[test]
-    fn accepts_gain_in_dm_and_live_rows() {
-        fn accepts<N>()
-        where
-            N: for<'a> Module<
-                    &'a Live<Owned<Width, Span>, Span>,
-                    Output = Live<Owned<Width, Span>, Span>,
-                >,
-            Stage: for<'n> Module<&'n RmsNorm<Width, EPSILON, Chip>, Output = N>,
-        {
-        }
-        accepts::<RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>>();
-    }
-
-    #[test]
-    fn accepts_tile_views_and_gain_in_dm() {
-        fn accepts<N>()
-        where
-            N: for<'i, 'o> Module<Tile<'i, 'o, Width, m![128]>, Output = ()>,
-        {
-        }
-        accepts::<RmsNorm<Width, EPSILON, Chip, super::super::InDm<Width>>>();
-    }
-
     /// A span's live rows normalized, then added to themselves as a layer's residual adds them.
     #[device(chip = 1)]
     fn residual<W: AxisName>(
@@ -330,10 +257,10 @@ mod tests {
             for<'t> Module<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
     {
         let live = Live::<(), Span>::read(rows);
-        let tile = live.with(input.fill(&mut *device, live));
+        let tile = live.with(Fill.forward(&mut *device, (input, live)));
         let normalized = Module::forward(norm, &mut *device, &tile);
         let sum = Module::forward(&Add, &mut *device, (&normalized, &tile));
-        output.spill(&mut *device, sum.value(), live);
+        Spill.forward(&mut *device, (output, sum.value(), live));
     }
 
     /// `bf16(bf16(x * gain / sqrt(mean(x²) + epsilon)) + x)` of every row, FP32 statistics.
@@ -364,7 +291,7 @@ mod tests {
             .to_hbm::<Chip, Blocked<W, Span>>(&mut device.pdma)
             .await
             .unwrap();
-        let norm = RmsNorm::new(Weight::new(
+        let norm = RmsNorm::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec(gain)
                 .to_hbm::<Chip, m![W]>(&mut device.pdma)
                 .await

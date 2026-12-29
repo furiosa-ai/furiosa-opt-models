@@ -6,7 +6,7 @@ use crate::ops::normalization::span::kernel;
 use crate::ops::normalization::tiling::whole;
 use crate::ops::normalization::{self, Root, Scaled};
 use crate::tensor::Chip;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -18,7 +18,7 @@ pub(crate) type Scale<Head> = DmTensor<bf16, Chip, m![Replica / 256], m![Replica
 
 /// A head norm whose gain the checkpoint stores, and the same norm with the gain written.
 pub(crate) type Stored<Head, const EPSILON: usize> =
-    HeadNorm<Head, Chip, Weight<Replicated<Head>, Chip>, F32<EPSILON>>;
+    HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
 pub(crate) type Staged<Head, const EPSILON: usize> =
     HeadNorm<Head, Chip, Scale<Head>, F32<EPSILON>>;
 
@@ -310,7 +310,7 @@ mod tests {
         let gains = gains();
         let replicated: Vec<bf16> = (0..Replica::SIZE).flat_map(|_| gains.clone()).collect();
         let norm: Stored<Width, EPSILON> = HeadNorm {
-            weight: Weight::new(
+            weight: Parameter::new(
                 HostTensor::<bf16, Replicated<Width>>::from_vec(replicated)
                     .to_hbm(&mut device.pdma)
                     .await

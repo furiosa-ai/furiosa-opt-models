@@ -8,7 +8,7 @@ use crate::ops::normalization::{
     panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
 };
 use crate::ops::vector;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -166,8 +166,8 @@ where
     KNorm: for<'x> Module<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
 {
     type Output = (
-        BlockPrefix<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,
-        BlockPrefix<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
+        Live<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,
+        Live<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
     );
 
     fn forward(
@@ -204,7 +204,7 @@ where
 mod tests {
     use super::*;
     use crate::ops::normalization::UnitRmsNorm;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 
     axes![Panel = 128, Heads = 4, Head = 128, Width = 512];
@@ -255,7 +255,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
         let actual = launch(rotate, (&mut device, &input, &norm, &rotation))
             .await
             .unwrap()

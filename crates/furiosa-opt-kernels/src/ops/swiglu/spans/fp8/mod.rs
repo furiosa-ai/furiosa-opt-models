@@ -4,10 +4,10 @@
 use super::*;
 use crate::Module;
 use crate::ops::Begin;
+use crate::ops::lanes;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu::Mlp;
-use crate::tensor::mapping;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use activation::*;
 use contract::*;
@@ -61,7 +61,7 @@ type Activation<H, I, Rows, const B: usize = 64> =
 type Spread<I, Rows, E> =
     DmTensor<E, Chip, Cluster<I>, Slice<I, Rows>, m![Panels, Rows % (Rows / 8), I % 64]>;
 type Scale<H, I, Rows> = DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![Rows]>;
-type RowLanes<Rows> = mapping::RowGroups<Rows>::Lanes;
+type RowLanes<Rows> = lanes::RowGroups<Rows>::Lanes;
 type Operand<H, I, Rows, Fill, const W: usize> = TrfTensor<
     f8e4m3,
     Chip,

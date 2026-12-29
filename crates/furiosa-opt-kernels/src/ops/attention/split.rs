@@ -1,14 +1,13 @@
 use super::{Chip, HeadSlice, Heads, Single};
 use crate::Module;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear;
 use crate::ops::linear::kernel::Tiling;
 use crate::ops::normalization::Spread;
+use crate::tensor::live::Live;
+use crate::tensor::mapping::Reshape;
+use crate::tensor::memory::Memory;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{
-    live::Live,
-    mapping::{Reshape, RowGroups as Layout},
-    memory::Memory,
-};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -201,22 +200,16 @@ mod tests {
 
     use crate::ops::attention::geometry::{ProjectionWidth, QueryGroups};
     use crate::ops::attention::tests::{Head, KvHeads};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::tensor::Chip;
-    use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
+    use crate::tensor::live::Live;
 
     use super::Split;
     use crate::Module;
     use crate::ops::normalization::Spread;
-    use crate::ops::pointwise::multiply::QueryScale;
     use crate::tensor;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
-
-    type Envelope = live::Rows<8>;
-    type Factors = HbmTensor<f32, Chip, m![Envelope, 1 # 8]>;
-
-    axes![QueryWidth = 4096, KeyWidth = 1024];
-    type Four = QueryGroups<4>;
 
     #[device(chip = 1)]
     fn split_rows<Width: AxisName, Groups: AxisName, Rows: AxisName>(
@@ -301,103 +294,6 @@ mod tests {
                 .take(live * width)
                 .collect::<Vec<_>>();
             assert_eq!(actual[part][..live * width], expected[..], "part {part}");
-        }
-    }
-
-    /// Envelope rows' query and key projections as heads, the queries times each row's temperature.
-    #[device(chip = 1)]
-    fn scaled_heads(
-        device: &mut Device,
-        (query, key): (
-            &HbmTensor<bf16, Chip, m![Envelope, QueryWidth]>,
-            &HbmTensor<bf16, Chip, m![Envelope, KeyWidth]>,
-        ),
-        (live, factors): (&Value, &Factors),
-    ) -> (
-        HbmTensor<bf16, Chip, m![Envelope, KvHeads, Four, Head]>,
-        HbmTensor<bf16, Chip, m![Envelope, KvHeads, Head]>,
-    ) {
-        use crate::tensor::{live::Live, mapping::Reshape};
-        let tiles = Live::<(), Envelope>::read(live);
-        let query: Spread<QueryWidth, Envelope> = query.to_dm(&mut device.tdma);
-        let key: Spread<KeyWidth, Envelope> = key.to_dm(&mut device.tdma);
-        let query =
-            Reshape::<m![KvHeads, Four, Head]>::default().forward(&mut *device, tiles.with(query));
-        let key = Reshape::<m![KvHeads, Head]>::default().forward(&mut *device, tiles.with(key));
-        let (query, key) = QueryScale.forward(&mut *device, ((query, key), factors));
-        (
-            query.value().to_hbm(&mut device.tdma),
-            key.value().to_hbm(&mut device.tdma),
-        )
-    }
-
-    /// Each live row's projected features read as heads in projection order, and its queries times
-    /// its own position's temperature, rounded to BF16 once; the keys keep their values.
-    #[tokio::test(flavor = "current_thread")]
-    async fn scales_queries_per_row() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(scaled_heads.topology());
-        let values = |count: usize, seed: usize| {
-            (0..count)
-                .map(|at| bf16::from_f32(((at * 37 + seed) % 251) as f32 / 31.0 - 4.0))
-                .collect::<Vec<_>>()
-        };
-        let (queries, keys) = (values(8 * 4096, 3), values(8 * 1024, 7));
-        let temperatures = [
-            1.0, 1.0703125, 1.109375, 1.0, 1.1328125, 1.0703125, 1.0, 1.15625,
-        ];
-        let query = HostTensor::<bf16, m![Envelope, QueryWidth]>::from_vec(queries.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let key = HostTensor::<bf16, m![Envelope, KeyWidth]>::from_vec(keys.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let factors: Factors = HostTensor::<f32, m![Envelope, 1 # 8]>::from_vec(
-            temperatures.iter().flat_map(|&t: &f32| [t; 8]),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        for live in [8, 3] {
-            let count = tensor::live::tests::count(live)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let (scaled, viewed) = launch(
-                scaled_heads,
-                (&mut device, (&query, &key), (&count, &factors)),
-            )
-            .await
-            .unwrap();
-            let scaled = scaled
-                .to_host::<m![Envelope, KvHeads, Four, Head]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            let viewed = viewed
-                .to_host::<m![Envelope, KvHeads, Head]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            let bits = |values: &[bf16]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            for row in 0..live {
-                let expected: Vec<bf16> = queries[row * 4096..][..4096]
-                    .iter()
-                    .map(|q| bf16::from_f32(q.to_f32() * temperatures[row]))
-                    .collect();
-                assert_eq!(
-                    bits(&scaled[row * 4096..][..4096]),
-                    bits(&expected),
-                    "query row {row} of {live}"
-                );
-                assert_eq!(
-                    bits(&viewed[row * 1024..][..1024]),
-                    bits(&keys[row * 1024..][..1024]),
-                    "key row {row} of {live}"
-                );
-            }
         }
     }
 

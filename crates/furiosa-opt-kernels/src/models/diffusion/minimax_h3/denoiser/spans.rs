@@ -203,7 +203,7 @@ mod tests {
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
     use crate::tensor::Chip;
-    use crate::tensor::{Weight, live};
+    use crate::tensor::{Parameter, live};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -335,7 +335,7 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut norm = async |gain| {
-            AdaptiveRms::new(Weight::new(
+            AdaptiveRms::new(Parameter::new(
                 HostTensor::<bf16, m![W]>::from_vec(std::iter::repeat_n(
                     bf16::from_f32(gain),
                     W::SIZE,

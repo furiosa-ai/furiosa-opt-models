@@ -1,61 +1,28 @@
 //! Host-side FP8 and NVFP4 checkpoint conversion helpers for load-time quantization and packing.
 //!
-//! - [`Quantization`] names the online FP8 forms a load may ask for, and computes their E4M3 codes
-//!   and row scales from BF16 weights, fusing shared-input projections (`q/k/v`, `gate/up`) for
-//!   tensor scaling.
+//! - A load may ask for [`Quantization::Fp8Tensor`] or [`Quantization::Fp8Channel`] of a BF16
+//!   checkpoint: E4M3 codes and row scales computed here, a tensor's scale shared by the
+//!   projections of one input that serving frameworks fuse (`q/k/v`, `gate/up`).
 //! - [`read_quantized`] and [`precision`] give a load its source and projection dtype.
 //! - Native FP8 and NVFP4 helpers parse codes, channel scales, block-scale grids, and tensor
 //!   scales through [`Loader`].
 //! - Each helper checks headers and returns a [`Reader`], which converts the values and refuses
 //!   those that are not finite or positive when a transfer runs it.
 
-use std::fmt;
 use std::iter;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::quantization::fp8::{Blocks, GROUP};
+use furiosa_opt_kernels::tensor::quantization::Blocks;
+pub use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::*;
 
-use super::config::{self, quantization::Scheme};
+use super::config::quantization::QuantConfig;
 use super::{Checkpoint, Children, Loader, Reader, View};
 use crate::Error;
 use crate::tensor::{Dtype, TensorView};
 
-/// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
-/// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
-/// over 448, each value times its scale's reciprocal rounded to nearest even.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Quantization {
-    /// One scale per projection, shared by the projections of one input that vLLM fuses (a layer's
-    /// query, key and value; its gate and up): vLLM's `fp8_per_tensor`.
-    Fp8PerTensor,
-    /// One scale per output channel.
-    Fp8PerChannel,
-}
-
-impl fmt::Display for Quantization {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Fp8PerTensor => "fp8_per_tensor",
-            Self::Fp8PerChannel => "fp8_per_channel",
-        })
-    }
-}
-
-impl FromStr for Quantization {
-    type Err = Error;
-
-    fn from_str(name: &str) -> Result<Self, Error> {
-        [Self::Fp8PerTensor, Self::Fp8PerChannel]
-            .into_iter()
-            .find(|quantization| quantization.to_string() == name)
-            .ok_or_else(|| Error::InvalidData {
-                name: name.into(),
-                reason: "a quantization is fp8_per_tensor or fp8_per_channel".into(),
-            })
-    }
-}
+/// The outputs and inputs of a block that shares one FP8 scale.
+const GROUP: usize = 128;
 
 /// Projections that read one input and share a tensor scale when quantized online.
 const FUSED: [&[&str]; 2] = [&["q_proj", "k_proj", "v_proj"], &["gate_proj", "up_proj"]];
@@ -107,6 +74,23 @@ impl Finite {
         .collect()
     }
 
+    /// Each row's FP32 scale, as frameworks quantize online: a part's largest magnitude over 448, a
+    /// tensor's part also covering `fused`, the largest magnitude of the weights fused with it.
+    pub(crate) fn scales(&self, quantization: Quantization, fused: f32) -> Vec<f32> {
+        let rows = self.values.chunks_exact(self.inputs);
+        match quantization {
+            Quantization::Fp8Tensor => {
+                vec![self.largest().max(fused) / largest_code(); rows.len()]
+            }
+            Quantization::Fp8Channel => rows
+                .map(|row| Self::magnitude(row) / largest_code())
+                .collect(),
+            Quantization::Fp8Block { .. } | Quantization::Nvfp4 { .. } => {
+                unreachable!("a view refuses to quantize as {quantization}")
+            }
+        }
+    }
+
     fn magnitude(values: &[f32]) -> f32 {
         values
             .iter()
@@ -114,21 +98,7 @@ impl Finite {
     }
 }
 
-impl Quantization {
-    /// Each row's FP32 scale, as frameworks quantize online: a part's largest magnitude over 448, a
-    /// tensor's part also covering `fused`, the largest magnitude of the weights fused with it.
-    pub(crate) fn scales(self, weight: &Finite, fused: f32) -> Vec<f32> {
-        let rows = weight.values.chunks_exact(weight.inputs);
-        match self {
-            Self::Fp8PerTensor => vec![weight.largest().max(fused) / largest_code(); rows.len()],
-            Self::Fp8PerChannel => rows
-                .map(|row| Finite::magnitude(row) / largest_code())
-                .collect(),
-        }
-    }
-}
-
-/// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form `fp8::Scales`:
+/// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form `BlockScales`:
 /// each block row once per four output rows, each input half's blocks padded to an even count.
 pub(crate) fn fp8_block_layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
     let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
@@ -168,7 +138,7 @@ impl OnlineQuantizer {
             largest = largest.max(sibling()?);
         }
         let weight = (self.weight)()?;
-        let scales = self.quantization.scales(&weight, largest);
+        let scales = weight.scales(self.quantization, largest);
         Ok((weight, scales))
     }
 }
@@ -208,7 +178,7 @@ impl QuantizedSource {
     /// This source with the weights fused with the one `loader` is at.
     fn fused(self, loader: &mut Loader<'_>) -> Result<Self, Error> {
         Ok(match self {
-            Self::Online(online) if online.quantization == Quantization::Fp8PerTensor => {
+            Self::Online(online) if online.quantization == Quantization::Fp8Tensor => {
                 Self::Online(OnlineQuantizer {
                     fused: loader.source().fused(loader)?.into(),
                     ..online
@@ -513,18 +483,20 @@ pub(crate) fn read_quantized<R>(
     }
 }
 
-/// The dtype of `source`'s projection weights: that of the scheme its config declares, or E4M3 where
+/// The dtype of `source`'s projection weights: that of the quantization its config declares, or E4M3 where
 /// the load quantizes them, else BF16.
 pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
     let declared = source
         .declaration()?
-        .map(config::quantization::Quantization::read)
+        .map(QuantConfig::parse)
         .transpose()
         .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
     Ok(match (declared, source.quantization()) {
-        (Some(declared), _) => match declared.scheme {
-            Scheme::Nvfp4 => Dtype::U8,
-            Scheme::Block | Scheme::ChannelToken => Dtype::F8E4M3,
+        (Some(declared), _) => match declared.quantization {
+            Quantization::Nvfp4 { .. } => Dtype::U8,
+            Quantization::Fp8Tensor | Quantization::Fp8Channel | Quantization::Fp8Block { .. } => {
+                Dtype::F8E4M3
+            }
         },
         (None, Some(_)) => Dtype::F8E4M3,
         (None, None) => Dtype::Bf16,
@@ -574,7 +546,7 @@ mod tests {
         fused: f32,
     ) -> (Vec<f8e4m3>, Vec<f32>) {
         let weight = weight(rows);
-        let scales = quantization.scales(&weight, fused);
+        let scales = weight.scales(quantization, fused);
         (weight.codes(&scales), scales)
     }
 
@@ -586,14 +558,14 @@ mod tests {
     /// midpoint rounds as the reciprocal puts it: `0.3046875` under the scale of `1.625` is 88.
     #[test]
     fn quantizes_as_the_frameworks_quantizers() {
-        let (codes, scales) = quantize(Quantization::Fp8PerTensor, &WEIGHT, 0.0);
+        let (codes, scales) = quantize(Quantization::Fp8Tensor, &WEIGHT, 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), TENSOR.0.as_flattened());
         assert_eq!(bits(&scales), [TENSOR.1; 4]);
-        let (codes, scales) = quantize(Quantization::Fp8PerChannel, &WEIGHT, 0.0);
+        let (codes, scales) = quantize(Quantization::Fp8Channel, &WEIGHT, 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), CHANNEL.0.as_flattened());
         assert_eq!(bits(&scales), CHANNEL.1);
         let pair = Finite::new(vec![1.625, 0.3046875], 2).unwrap();
-        let codes = pair.codes(&Quantization::Fp8PerTensor.scales(&pair, 0.0));
+        let codes = pair.codes(&pair.scales(Quantization::Fp8Tensor, 0.0));
         assert_eq!(
             f8e4m3::to_buf(&codes),
             f8e4m3::to_buf(&[448.0, 88.0].map(f8e4m3::from_f32))
@@ -603,7 +575,7 @@ mod tests {
     /// A tensor scale covers the weights fused with it; a part of zeros keeps zero codes.
     #[test]
     fn shares_a_tensor_scale_with_fused_weights() {
-        let (codes, scales) = quantize(Quantization::Fp8PerTensor, &WEIGHT[..1], 448.0);
+        let (codes, scales) = quantize(Quantization::Fp8Tensor, &WEIGHT[..1], 448.0);
         assert_eq!(scales, [1.0]);
         let expected: Vec<f8e4m3> = WEIGHT[0]
             .iter()
@@ -611,8 +583,8 @@ mod tests {
             .collect();
         assert_eq!(f8e4m3::to_buf(&codes), f8e4m3::to_buf(&expected));
         let zeros = Finite::new(vec![0.0; 8], 4).unwrap();
-        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-            let scales = quantization.scales(&zeros, 0.0);
+        for quantization in [Quantization::Fp8Tensor, Quantization::Fp8Channel] {
+            let scales = zeros.scales(quantization, 0.0);
             let codes = zeros.codes(&scales);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
@@ -629,7 +601,7 @@ mod tests {
     /// Quantization names round-trip through Display and FromStr; unknown names are invalid.
     #[test]
     fn parses_quantization_names() {
-        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+        for quantization in [Quantization::Fp8Tensor, Quantization::Fp8Channel] {
             let parsed: Quantization = quantization.to_string().parse().unwrap();
             assert_eq!(parsed, quantization);
         }

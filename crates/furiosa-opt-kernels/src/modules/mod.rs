@@ -5,7 +5,6 @@
 #![deny(clippy::arbitrary_source_item_ordering)]
 
 pub mod attention;
-pub mod audio;
 pub mod convolution;
 pub mod diffusion;
 pub mod feedforward;

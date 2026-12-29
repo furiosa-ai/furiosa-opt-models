@@ -1,5 +1,5 @@
 use super::*;
-use crate::ops::vector::Quantization;
+use crate::ops::vector;
 
 /// Only the activation quantizer differs: Qwen's BF16 partition scales or native FP32 token
 /// scales agreed across input-half clusters. Weight staging and projection scheduling are shared.
@@ -40,7 +40,10 @@ pub trait Tokens {
     );
 }
 
-impl Tokens for crate::tensor::quantization::fp8::Block {
+/// The activation quantizer of an output projection quantized as `Q`.
+pub struct Format<const Q: Quantization>;
+
+impl Tokens for Format<{ Quantization::FP8_BLOCK }> {
     type Scale = bf16;
     type Packet = m![16];
     fn first<H: AxisName, Q: AxisName, R: AxisName>(
@@ -61,7 +64,7 @@ impl Tokens for crate::tensor::quantization::fp8::Block {
     }
 }
 
-impl Tokens for crate::tensor::quantization::fp8::Channel {
+impl Tokens for Format<{ Quantization::Fp8Channel }> {
     type Scale = f32;
     type Packet = m![8];
     fn pass<H: AxisName, Q: AxisName, R: AxisName>(
@@ -122,7 +125,7 @@ type Operands<'a, Hidden, QWidth, Capacity> = (
 );
 
 /// The quantization of the first wave of each chunk's quarter of the copied rows.
-type Tile<Hidden, QWidth, Capacity> = Quantization<
+type Tile<Hidden, QWidth, Capacity> = vector::Quantization<
     m![Capacity % 32, QWidth % 128 / 8],
     m![Capacity % 32, QWidth % 128 / 4],
     QWidth,
@@ -133,7 +136,7 @@ type Tile<Hidden, QWidth, Capacity> = Quantization<
 >;
 
 /// The quantization of each chunk's quarter of the copied rows.
-pub(super) type Quarter<Hidden, QWidth, Capacity> = Quantization<
+pub(super) type Quarter<Hidden, QWidth, Capacity> = vector::Quantization<
     m![Capacity % (Capacity / 4), QWidth % 128 / 8],
     m![Capacity % (Capacity / 4), QWidth % 128 / 4],
     QWidth,

@@ -15,7 +15,7 @@ use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::cache::Blocks;
+use crate::tensor::cache::{Block, Blocks};
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
 pub mod language;
@@ -71,7 +71,7 @@ pub type Projection = language::HeadProjection;
 
 /// Each layer's writable KV cache, and the rotary, write and paged-read inputs every layer reads.
 pub type States<'a> = (
-    &'a mut [Blocks<Heads, Head, bf16, m![1]>; LAYERS],
+    &'a mut [Blocks<Heads, Head, Block, bf16, m![1]>; LAYERS],
     attention::Context<Rotation<Head>, HbmTensor<i32, m![1], m![1]>, Read<Windows>>,
 );
 

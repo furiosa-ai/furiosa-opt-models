@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::ops::index::packed::Group;
     use crate::tensor::Chip;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -311,7 +311,7 @@ mod tests {
         cases: &[([usize; 3], usize)],
         owned_case: bool,
     ) {
-        let norm = AdaptiveRms::<W, EPSILON>::new(Weight::new(
+        let norm = AdaptiveRms::<W, EPSILON>::new(Parameter::new(
             HostTensor::<bf16, m![W]>::from_vec((0..W::SIZE).map(weight))
                 .to_hbm(&mut device.pdma)
                 .await

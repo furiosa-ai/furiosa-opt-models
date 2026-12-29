@@ -7,41 +7,35 @@ use crate::ops::pointwise::{
     add::{Add, Term},
     cast::convert,
 };
-use crate::tensor::live::{BlockPrefix, Rows};
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
 pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
-    BlockPrefix<Hidden<R, W, N>, R, B>,
+    Live<Hidden<R, W, N>, R, B>,
 );
 
-impl<R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Module<BlockPrefix<Hidden<R, W, N>, R, B>> for AllReduce<Parallel<N>>
+impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Module<Live<Hidden<R, W, N>, R, B>>
+    for AllReduce<Parallel<N>>
 {
     type Output = Partial<R, W, B, N>;
 
-    fn forward(&self, _: &mut Device, input: BlockPrefix<Hidden<R, W, N>, R, B>) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: Live<Hidden<R, W, N>, R, B>) -> Self::Output {
         Partial(input)
     }
 }
 
 /// Residual and partial operands must share the same prefix block count; `residual` supplies it.
 impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Module<(
-        &'x BlockPrefix<Hidden<R, W, N>, R, B>,
-        &'z Partial<R, W, B, N>,
-    )> for Add
+    Module<(&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>)> for Add
 {
-    type Output = BlockPrefix<Hidden<R, W, N>, R, B>;
+    type Output = Live<Hidden<R, W, N>, R, B>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (residual, partial): (
-            &'x BlockPrefix<Hidden<R, W, N>, R, B>,
-            &'z Partial<R, W, B, N>,
-        ),
+        (residual, partial): (&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>),
     ) -> Self::Output {
         let work = residual.with((residual.value(), partial.0.value()));
         residual.with(Module::forward(&PackedAdd, device, &work))
@@ -63,14 +57,14 @@ type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 struct PackedAdd;
 
 impl<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Module<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
+    Module<&Live<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
 {
     type Output = Hidden<R, W, N>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>,
+        input: &Live<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>,
     ) -> Self::Output {
         const { assert!(B::SIZE.is_multiple_of(Tile::SIZE)) };
         let &(residual, partial) = input.value();
@@ -168,7 +162,7 @@ mod tests {
         partial: &Operand,
         count: &Value<m![4]>,
     ) -> Operand {
-        let work = BlockPrefix::<(), Capacity, Tile>::read(count);
+        let work = Live::<(), Capacity, Tile>::read_blocks(count);
         PackedAdd.forward(device, &work.with((residual, partial)))
     }
 

@@ -4,8 +4,7 @@ use super::kernel::{Contraction, Rounded, Tiling};
 use super::{Affine, Matrix};
 use crate::ops::normalization::Spread;
 use crate::tensor::live::Live;
-use crate::tensor::memory::Memory;
-use crate::tensor::quantization::BlockScaled;
+use crate::tensor::quantization::{Quantization, Scaled};
 use crate::{Module, tensor::Chip};
 use furiosa_opt_std::prelude::*;
 
@@ -168,23 +167,22 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Module
     }
 }
 
-/// A block-scaled weight a contraction reads as BF16 tiles projects as the affine projection of
+/// A quantized weight a contraction reads as BF16 tiles projects as the affine projection of
 /// itself without a bias: the live rows of a launch.
 impl<
     'x,
     I: AxisName,
     O: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C,
-    Space: Memory,
+    Codes,
+    Scales,
+    const Q: Quantization,
+    Extra,
     Rows: AxisName,
     Chips: M,
     P: M,
     F: M,
 > Module<&'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>>
-    for BlockScaled<I, O, E, S, B, C, Chip, Space>
+    for Scaled<Codes, Scales, Q, Extra>
 where
     Self: Matrix<In = I, Out = O>,
 {
@@ -199,16 +197,9 @@ where
     }
 }
 
-/// One contiguous row through a block-scaled weight, as through its affine projection.
-impl<
-    I: AxisName,
-    O: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C,
-    Space: Memory,
-> Module<HbmTensorView<'_, bf16, Chip, m![I]>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
+/// One contiguous row through a quantized weight, as through its affine projection.
+impl<I: AxisName, O: AxisName, Codes, Scales, const Q: Quantization, Extra>
+    Module<HbmTensorView<'_, bf16, Chip, m![I]>> for Scaled<Codes, Scales, Q, Extra>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {
@@ -223,16 +214,9 @@ where
     }
 }
 
-/// A row in HBM through a block-scaled weight, as through its affine projection.
-impl<
-    I: AxisName,
-    O: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C,
-    Space: Memory,
-> Module<&Vector<I, Chip>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
+/// A row in HBM through a quantized weight, as through its affine projection.
+impl<I: AxisName, O: AxisName, Codes, Scales, const Q: Quantization, Extra> Module<&Vector<I, Chip>>
+    for Scaled<Codes, Scales, Q, Extra>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {
@@ -243,18 +227,17 @@ where
     }
 }
 
-/// A row read as its heads in order through a block-scaled weight.
+/// A row read as its heads in order through a quantized weight.
 impl<
     I: AxisName,
     O: AxisName,
-    E: MaterializableScalar,
-    S: MaterializableScalar,
-    B: M + 'static,
-    C,
-    Space: Memory,
+    Codes,
+    Scales,
+    const Q: Quantization,
+    Extra,
     Heads: AxisName,
     Head: AxisName,
-> Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for BlockScaled<I, O, E, S, B, C, Chip, Space>
+> Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for Scaled<Codes, Scales, Q, Extra>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {

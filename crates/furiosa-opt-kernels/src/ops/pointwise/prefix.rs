@@ -8,13 +8,13 @@
 use super::sum::{Sum, Total, Windowed};
 use super::{Float, Rows, Window};
 use crate::Module;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 type Shape<R, W> = m![R, W];
 /// Reduce only the initialized prefix, passing each original DM window to the child module.
 impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F>
-    Module<&BlockPrefix<&HbmTensor<D, Chips, Shape<R, W>>, R, B>> for Sum<F>
+    Module<&Live<&HbmTensor<D, Chips, Shape<R, W>>, R, B>> for Sum<F>
 where
     F: for<'t> Module<&'t Rows<D, Shape<B, W>, Chips>, Output = Rows<D, Shape<B, W>, Chips>>,
 {
@@ -23,7 +23,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<&HbmTensor<D, Chips, Shape<R, W>>, R, B>,
+        input: &Live<&HbmTensor<D, Chips, Shape<R, W>>, R, B>,
     ) -> Self::Output {
         sum::<D, R, W, B, Chips, _>(device, input, |device, tile| self.0.forward(device, tile))
     }
@@ -32,7 +32,7 @@ where
 /// Both operands share one checked prefix and the same row, feature and chip layout.
 impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F>
     Module<
-        &BlockPrefix<
+        &Live<
             (
                 &HbmTensor<D, Chips, Shape<R, W>>,
                 &HbmTensor<D, Chips, Shape<R, W>>,
@@ -52,7 +52,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<
+        input: &Live<
             (
                 &HbmTensor<D, Chips, Shape<R, W>>,
                 &HbmTensor<D, Chips, Shape<R, W>>,
@@ -76,7 +76,7 @@ fn sum<
     I: Windowed<Shape<R, W>, Shape<B, W>> + Copy,
 >(
     device: &mut Device,
-    input: &BlockPrefix<I, R, B>,
+    input: &Live<I, R, B>,
     mut formula: impl FnMut(&mut Device, &I::Tile) -> Rows<D, Shape<B, W>, Chips>,
 ) -> Total<Chips> {
     input
@@ -87,9 +87,7 @@ fn sum<
 }
 
 /// Bound work in whole numerical windows using the same checked block geometry for every op.
-pub(super) fn windows<R: AxisName, W: AxisName, B: AxisName, I>(
-    input: &BlockPrefix<I, R, B>,
-) -> usize {
+pub(super) fn windows<R: AxisName, W: AxisName, B: AxisName, I>(input: &Live<I, R, B>) -> usize {
     const {
         assert!(R::SIZE > 0 && W::SIZE > 0 && B::SIZE > 0);
         assert!(R::SIZE.is_multiple_of(B::SIZE));
@@ -114,7 +112,7 @@ mod tests {
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, rounding_terms,
     };
-    use crate::tensor::live::BlockPrefix;
+    use crate::tensor::live::Live;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -148,7 +146,7 @@ mod tests {
         (left, right): (&Input, &Input),
         blocks: &Value<Chips>,
     ) -> (Total<Chips>, Total<Chips>) {
-        let prefix = BlockPrefix::<(), Capacity, Block>::read(blocks);
+        let prefix = Live::<(), Capacity, Block>::read_blocks(blocks);
         let operands = prefix.with((left, right));
         let norm = prefix.with(right);
         let diff = distance.0.forward(&mut *device, &operands);
@@ -166,7 +164,7 @@ mod tests {
         let (left, right) = rounding_terms(elements);
         let distance = (Sum(AbsDiff(Subtract, Abs)), Sum(Abs));
         for rows in [0, 64, 128, 192, Capacity::SIZE] {
-            let prefix = BlockPrefix::<(), Capacity, Block>::try_over(rows).unwrap();
+            let prefix = Live::<(), Capacity, Block>::try_blocks(rows).unwrap();
             let active = prefix.rows() * ReferenceFeatures::SIZE;
             let expected: Vec<(f64, f64)> = (0..4)
                 .map(|chip| {

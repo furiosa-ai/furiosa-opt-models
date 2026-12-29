@@ -1,54 +1,15 @@
-//! Row grouping and explicit copies between device tensor mappings.
+//! Explicit copies between device tensor mappings.
 
 use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::live::{BlockPrefix, Lanes};
+use super::live::Live;
 use crate::Module;
 
 pub(crate) type BroadcastClusters = m![1 # 2];
 pub(crate) type BroadcastSlices = m![1 # 256];
-
-/// Packet-padded rows retain the logical lane count for short batches.
-pub type Packets<R> = m![R / ({ Symbol<Lanes<R>> }), R % ({ Symbol<Lanes<R>> }) # 8];
-
-/// Row groups and lane coordinates for projections sharing eight-lane vector packets.
-pub struct RowGroups<R>(PhantomData<R>);
-
-/// One cluster for one lane group, both clusters when the rows span several groups.
-pub struct Clusters<R>(PhantomData<R>);
-
-impl<R: AxisName> AxisName for Clusters<R> {
-    const NAME: Ident = Ident::new("Clusters");
-    const SIZE: usize = if Lanes::<R>::SIZE < R::SIZE { 2 } else { 1 };
-}
-
-impl<R: AxisName> RowGroups<R> {
-    pub type Groups = m![R / ({ Symbol<Lanes<R>> })];
-    pub type Lanes = m![R % ({ Symbol<Lanes<R>> })];
-    pub type Spatial = m![R / ({ Symbol<Lanes<R>> }) % ({ Symbol<Clusters<R>> })];
-    pub type Serial = m![R / ({ Symbol<Lanes<R>> }) / ({ Symbol<Clusters<R>> })];
-    pub type Selected = m![{ Self::Groups } = 1 # ({ Self::Groups })];
-    pub type SelectedMut = m![{ Self::Groups } = 1 #{!} ({ Self::Groups })];
-    pub type Elements<Inner: M> = m![{ Self::Selected }, { Self::Lanes }, { Inner }];
-    pub type GroupMut<Inner: M> = m![{ Self::SelectedMut }, { Self::Lanes }, { Inner }];
-
-    pub fn group<'a, D: Scalar, Chips: M, S: M, I: M>(
-        rows: DmTensorView<'a, D, m![1], Chips, S, m![R, { I }]>,
-        at: usize,
-    ) -> DmTensorView<'a, D, m![1], Chips, S, Self::Elements<I>> {
-        rows.tile::<Self::Groups, 1, Self::Elements<I>>(at)
-    }
-
-    pub fn selected_mut<'a, D: Scalar, Chips: M, S: M, I: M>(
-        rows: DmTensorViewMut<'a, D, m![1], Chips, S, m![{ Self::Groups }, { I }]>,
-        at: usize,
-    ) -> DmTensorViewMut<'a, D, m![1], Chips, S, m![{ Self::SelectedMut }, { I }]> {
-        rows.tile::<Self::Groups, 1, _>(at)
-    }
-}
 
 /// Generic DM copy into the mapping selected by the consumer; unlike embedding Reorder,
 /// the destination cluster, slice and element mappings are all caller-selected.
@@ -104,14 +65,14 @@ impl<D: Scalar, Chips: M, Input: M, Output: M> Module<HbmTensor<D, Chips, Input>
 }
 
 impl<D: Scalar, Chips: M, R: AxisName, T: AxisName, O: AxisName, Heads: AxisName, Head: AxisName>
-    Module<BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>> for Reshape<m![Heads, Head]>
+    Module<Live<HbmTensor<D, Chips, m![R, O]>, R, T>> for Reshape<m![Heads, Head]>
 {
-    type Output = BlockPrefix<HbmTensor<D, Chips, m![R, Heads, Head]>, R, T>;
+    type Output = Live<HbmTensor<D, Chips, m![R, Heads, Head]>, R, T>;
 
     fn forward(
         &self,
         _: &mut Device,
-        input: BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>,
+        input: Live<HbmTensor<D, Chips, m![R, O]>, R, T>,
     ) -> Self::Output {
         const { assert!(O::SIZE == Heads::SIZE * Head::SIZE) };
         let work = input.with(());

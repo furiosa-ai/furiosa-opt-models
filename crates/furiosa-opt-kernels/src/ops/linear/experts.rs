@@ -9,7 +9,7 @@ use crate::Module;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::Chip;
-use crate::tensor::live::SixtyFour;
+use crate::tensor::live;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
@@ -25,7 +25,7 @@ pub(crate) type Rows<R, K, Width, C = Chip> = HbmTensor<bf16, C, m![R, K, Width]
 type Slots<D, R, K, C> = HbmTensor<D, C, m![R, K, 1 # 2]>;
 
 /// The rows a projection writes at once beside its resident weight; a selected row takes the first.
-type Band = SixtyFour;
+type Band = live::Rows<64>;
 
 /// `output[r][k] = weights[indices[r][k] - first] @ input[r]`, or `@ input[r][k]`; -0 for an
 /// index outside `first..first + COUNT`.
@@ -232,8 +232,8 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::lanes::Eight;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::Eight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

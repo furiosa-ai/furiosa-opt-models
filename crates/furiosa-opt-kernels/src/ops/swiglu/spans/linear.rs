@@ -6,11 +6,11 @@ use crate::Module;
 use crate::ops::Begin;
 use crate::ops::linear::lora;
 use crate::ops::linear::{Affine, Linear, Matrix};
-use crate::ops::normalization::span::Owned;
+use crate::ops::normalization::span::{Fill, Owned};
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Chip;
-use crate::tensor::live::{Fill, Live};
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 /// A span's rows in HBM, row by row, as the SwiGLU over rows and the projections write them.
@@ -354,7 +354,7 @@ where
     Rows: AxisName,
     Capacity: AxisName,
     T: Matrix<In = Intermediate, Out = Hidden>,
-    Lines<Rows, Hidden>: Fill<Device, Live<(), Rows>, Rows = Owned<Hidden, Rows>>,
+    Fill: for<'p> Module<(&'p Lines<Rows, Hidden>, Live<(), Rows>), Output = Owned<Hidden, Rows>>,
 {
     type Output = Owned<Hidden, Rows>;
 
@@ -372,6 +372,9 @@ where
                 &mut projected,
             ),
         );
-        projected.fill(context, Live::all().subrange(0, product.rows()))
+        Fill.forward(
+            context,
+            (&projected, Live::all().subrange(0, product.rows())),
+        )
     }
 }

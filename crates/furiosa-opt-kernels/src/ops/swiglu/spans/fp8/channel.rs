@@ -4,11 +4,11 @@
 
 use super::*;
 use super::{channel_compute as compute, channel_down as down};
-use crate::ops::vector::{self, Quantization};
+use crate::ops::vector;
 use crate::tensor::live::Live;
-use crate::tensor::quantization::fp8::{Channel, ChannelScaled};
+use crate::tensor::quantization::{Quantization, Scaled, Shape};
 
-type InputQuantizer<H, R> = Quantization<
+type InputQuantizer<H, R> = vector::Quantization<
     m![R % (R / 2), H % 16 / 8],
     m![R % (R / 2), H % 16 / 4],
     H,
@@ -20,7 +20,7 @@ type InputQuantizer<H, R> = Quantization<
 
 type TokenScales<I, R> = DmTensor<f32, Chip, Cluster<I>, m![1 # 32, R / (R / 8)], m![R % (R / 8)]>;
 type ProductScales<I, R> = VrfTensor<f32, Chip, Cluster<I>, Slice<I, R>, m![R % (R / 8)]>;
-type ProductQuantizer<I, R> = Quantization<
+type ProductQuantizer<I, R> = vector::Quantization<
     m![R % (R / 8), {Out<I>} / 8],
     m![R % (R / 8), {Out<I>} / 4],
     I,
@@ -30,26 +30,24 @@ type ProductQuantizer<I, R> = Quantization<
     m![R % 4],
 >;
 
-pub type GateUpWeights<H, I, Space = Dram> = ChannelScaled<
-    m![H],
-    m![Term, I],
+pub type GateUpWeights<H, I, Space = Dram> = Scaled<
     <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<H, I>>,
     <Space as Memory>::Tensor<bf16, Chip, m![Term, I]>,
-    Channel,
+    { Quantization::Fp8Channel },
+    Shape<m![H], m![Term, I]>,
 >;
 pub type Stored<H, const B: usize, const N: usize> = m![
     Panels = {N}, {Cluster<Inputs<B>>}, H / (H / 8), {Blocks<Inputs<B>>},
     H % (H / 8), {Symbol<Inputs<B>>} % {B}
 ];
-pub type DownWeights<H, I, Space = Dram> = ChannelScaled<
-    m![I],
-    m![H],
+pub type DownWeights<H, I, Space = Dram> = Scaled<
     (
         <Space as Memory>::Tensor<f8e4m3, Chip, Stored<H, 64, 3>>,
         <Space as Memory>::Tensor<f8e4m3, Chip, Stored<H, 32, 1>>,
     ),
     <Space as Memory>::Tensor<bf16, Chip, m![H]>,
-    Channel,
+    { Quantization::Fp8Channel },
+    Shape<m![I], m![H]>,
 >;
 
 /// The packed inputs of one panel: 64 intermediate owners, each contributing B features.
@@ -233,12 +231,12 @@ pub(crate) fn gate_up<H: AxisName, I: AxisName, R: AxisName, C: AxisName, P>(
     normalized: Live<&Owned<H, R>, C>,
     before_final_slab: impl FnOnce(&mut Device) -> P,
 ) -> ((Projection<I, R>, Projection<I, R>), P) {
-    let gate = compute::channel_scales(device, &weights.1, 0);
-    let up = compute::channel_scales(device, &weights.1, 1);
+    let gate = compute::channel_scales(device, &weights.scales, 0);
+    let up = compute::channel_scales(device, &weights.scales, 1);
     let scales = input_scales(device, normalized.value(), normalized.rows());
     compute::forward(
         device,
-        &weights.0,
+        &weights.codes,
         first,
         normalized,
         true,
@@ -271,7 +269,7 @@ pub(crate) fn project_down<H: AxisName, I: AxisName, R: AxisName, C: AxisName, F
         stored_scales.to_dm(&mut device.tdma)
     };
     let channel: DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![H % 16]> =
-        weights.1.to_dm(&mut device.tdma);
+        weights.scales.to_dm(&mut device.tdma);
     let channel: down::ChannelScales<H, I> = device
         .sub
         .begin(channel.view())
@@ -403,12 +401,12 @@ fn stage_down<H: AxisName, I: AxisName, const B: usize>(
     output: &mut Down<H, Inputs<B>, B>,
 ) {
     if const { B == 64 } {
-        weights.0.0.view()
+        weights.codes.0.view()
             .tile::<m![Panels = 3], 1, m![Panels = 1 # 3, {Cluster<Inputs<64>>}, H / (H / 8), {Blocks<Inputs<64>>}, H % (H / 8), {Symbol<Inputs<64>>} % 64]>(panel)
             .to_dm_view(&mut device.tdma, output.view_mut());
     } else {
         weights
-            .0
+            .codes
             .1
             .view()
             .to_dm_view(&mut device.tdma, output.view_mut());
@@ -466,7 +464,7 @@ fn stage_panel<
         band.reshape::<Chip, Cluster<I>, Slice<I, R>,
             m![R % (R / 8), {Symbol<Inputs<B>>} % {B} # (I / 64)]>()
     };
-    type Quantizer<I, R, const B: usize> = Quantization<
+    type Quantizer<I, R, const B: usize> = vector::Quantization<
         m![R % (R / 8), {Symbol<Inputs<B>>} % {B} / 8],
         m![R % (R / 8), {Symbol<Inputs<B>>} % {B} / 4],
         Inputs<B>,
@@ -711,7 +709,11 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let weight: DownWeights<H, I> = ChannelScaled::new(codes, scales);
+        let weight: DownWeights<H, I> = Scaled {
+            codes,
+            scales,
+            extra: core::marker::PhantomData,
+        };
         let value = |input: usize| {
             if input == I::SIZE - 1 {
                 448.0
@@ -796,7 +798,7 @@ mod tests {
     ) -> Output {
         let row: DownScales<H, I, R> = tokens.to_dm(&mut device.tdma);
         let channel: DmTensor<bf16, Chip, Cluster<I>, m![H / 16], m![H % 16]> =
-            weight.1.to_dm(&mut device.tdma);
+            weight.scales.to_dm(&mut device.tdma);
         let channel: down::ChannelScales<H, I> = device
             .sub
             .begin(channel.view())
@@ -872,7 +874,11 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let weight: DownWeights<H, I> = ChannelScaled::new(codes, scales);
+        let weight: DownWeights<H, I> = Scaled {
+            codes,
+            scales,
+            extra: core::marker::PhantomData,
+        };
         for rows in [
             1, 8, 9, 16, 17, 24, 25, 32, 33, 129, 255, 256, 257, 497, 512,
         ] {

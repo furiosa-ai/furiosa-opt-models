@@ -261,13 +261,15 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
 mod tests {
     use super::*;
     use crate::ops::index::gather::{RowStorage, Rows};
-    use crate::tensor::live::SixtyFour;
+    use crate::tensor::live;
     use crate::tests::DEVICE;
     use crate::tests::forward;
     use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
     use std::any;
 
     axes![Width = 1024];
+
+    type Envelope = live::Rows<64>;
 
     /// A scalar of the head's features, which holds each fixture value exactly.
     trait Exact: MaterializableScalar + FetchCast<f32> {
@@ -349,19 +351,18 @@ mod tests {
                 upload(device, &padded).await
             },
         );
-        let output =
-            HbmBuffer::alloc(device, SixtyFour::SIZE * COLUMNS * size_of::<f32>()).unwrap();
-        let mut context = Context::<X, Width, SixtyFour> {
+        let output = HbmBuffer::alloc(device, Envelope::SIZE * COLUMNS * size_of::<f32>()).unwrap();
+        let mut context = Context::<X, Width, Envelope> {
             input: Rows::new(device, &source).await.unwrap(),
             output: output.alias(..).unwrap().try_into().unwrap(),
         };
         launch(forward, (&mut *device, &head, &mut context))
             .await
             .unwrap();
-        let scores: HbmTensor<f32, m![1], m![{ Symbol<SixtyFour> }, Columns]> =
+        let scores: HbmTensor<f32, m![1], m![{ Symbol<Envelope> }, Columns]> =
             output.try_into().unwrap();
         let scores = scores
-            .to_host::<m![{ Symbol<SixtyFour> }, Columns]>(&mut device.pdma)
+            .to_host::<m![{ Symbol<Envelope> }, Columns]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
@@ -402,7 +403,7 @@ mod tests {
     /// row up to a whole envelope.
     async fn forms<X: Exact>(device: &mut Device) {
         for labels in [1, 2, 3, 255, 256] {
-            let [features, weights, bias] = fixtures::<X>(SixtyFour::SIZE, labels);
+            let [features, weights, bias] = fixtures::<X>(Envelope::SIZE, labels);
             for live in [1, 5, 64] {
                 for bias in [&bias[..], &[]] {
                     let rows = &features[..live * Width::SIZE];

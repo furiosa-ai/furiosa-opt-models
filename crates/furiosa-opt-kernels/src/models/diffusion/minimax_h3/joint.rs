@@ -16,7 +16,7 @@ use crate::ops::collective::Pieces;
 use crate::ops::linear::Linear;
 use crate::ops::linear::grouped::{Grouped, Layout};
 use crate::ops::rotary::{Rotary, Rotation};
-use crate::tensor::live::{BlockPrefix, Live, Rows};
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::memory::Memory;
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
@@ -50,7 +50,7 @@ where
     X: Memory,
     X::Tensor<bf16, Chips, Layout<A, W>>: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
     Qkv: for<'x, 'v> Module<
-            &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
+            &'v Live<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,
         >,
 {
@@ -104,7 +104,7 @@ where
         );
         // SAFETY: inverse of the query view above; every row's head pairs remain consecutive.
         let attended: Split<R, A> = unsafe { attended.into_value().reshape() };
-        let input = context.call.prefix_work().with(&attended);
+        let input = context.call.prefix().with(&attended);
         ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output).forward(device, &input)
     }
 }

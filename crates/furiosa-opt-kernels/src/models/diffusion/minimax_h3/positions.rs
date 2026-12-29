@@ -186,6 +186,7 @@ mod tests {
         vec![[0.0; AXES]; packing.key_count()]
     }
 
+    /// Coefficients match FP64 trigonometry, and the pairs no axis turns hold the identity.
     #[test]
     fn matches_independent_trigonometry_and_preserves_unrotated_pairs() {
         let packing = Capacity::new(128).unwrap().pack(2).unwrap();
@@ -213,6 +214,7 @@ mod tests {
         }
     }
 
+    /// The two tables turn a pair by its axis's angle, counterclockwise.
     #[test]
     fn paired_tables_rotate_each_axis_in_the_expected_direction() {
         let packing = Capacity::default().pack(1).unwrap();
@@ -233,6 +235,7 @@ mod tests {
         }
     }
 
+    /// Each upstream position lands at its token's compact row, and only valid keys are visible.
     #[test]
     fn places_upstream_positions_at_independently_derived_compact_addresses() {
         for (text, t, g) in [(77, 32, 9472), (129, 48, 9728), (2048, 512, 9984)] {
@@ -280,6 +283,7 @@ mod tests {
         }
     }
 
+    /// Rows without a token hold the identity rotation, and their keys are invisible.
     #[test]
     fn padding_guards_and_allocation_tail_are_finite_identity_and_invisible() {
         let packing = Capacity::default().pack(129).unwrap();
@@ -317,6 +321,7 @@ mod tests {
         );
     }
 
+    /// Coordinates round to FP32 before the trigonometry, and zeros keep their sign.
     #[test]
     fn narrows_coordinates_before_trigonometry_and_preserves_signed_zero() {
         let packing = Capacity::default().pack(1).unwrap();
@@ -331,6 +336,7 @@ mod tests {
         assert_eq!(positions.high()[32].to_bits(), 0x8000);
     }
 
+    /// A wrong number of positions or a coordinate that is not finite in FP32 is refused.
     #[test]
     fn rejects_missing_extra_and_non_finite_upstream_positions() {
         let packing = Capacity::default().pack(1).unwrap();
@@ -355,6 +361,7 @@ mod tests {
         }
     }
 
+    /// A base that yields no finite frequencies, or a phase that overflows FP32, is refused.
     #[test]
     fn rejects_bad_bases_and_finite_inputs_with_non_finite_fp32_phases() {
         let packing = Capacity::default().pack(1).unwrap();
@@ -372,6 +379,7 @@ mod tests {
         assert!(error.to_string().contains("FP32 phases"));
     }
 
+    /// A table too large to address is refused before its positions are read.
     #[test]
     fn refuses_unrepresentable_buffers_before_examining_positions_or_allocating() {
         let gather =

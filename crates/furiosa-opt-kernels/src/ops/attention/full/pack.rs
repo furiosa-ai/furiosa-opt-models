@@ -428,6 +428,7 @@ pub(crate) mod tests {
     axes![ToyWidth = 256, Three = 3];
     const POISON: u16 = 0x7fc1;
 
+    /// Runs that leave gaps, overlap, leave the source or exceed the compiled extents are refused.
     #[test]
     fn host_plan_rejects_invalid_prefixes_ranges_counts_and_overflow() {
         type P = PackPlan<Rows<4096>, Three, 2>;
@@ -454,6 +455,7 @@ pub(crate) mod tests {
         assert!(PackPlan::<Rows<1>, Huge, 1>::try_from_runs(0..1, []).is_err());
     }
 
+    /// The uploaded counts hold the runs in rows, and zeros in the slots no run uses.
     #[test]
     fn transport_uses_rows_preserves_repeated_sources_and_zeroes_unused_slots() {
         let plan = PackPlan::<Rows<8192>, Three, 4>::try_from_runs(

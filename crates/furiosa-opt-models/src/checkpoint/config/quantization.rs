@@ -3,32 +3,22 @@
 //! Only the three schemes a served model stores are read; every other one is unsupported.
 
 use super::{Refusal, fixed, parse};
-use furiosa_opt_kernels::tensor::quantization::fp8::GROUP;
+use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-/// How a checkpoint quantizes its projections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scheme {
-    /// E4M3 weights with one scale per 128 x 128 block; the activations quantize at run time per
-    /// group of 128 inputs.
-    Block,
-    /// E4M3 weights with one scale per output channel and dynamic per-token input scales.
-    ChannelToken,
-    /// E2M1 weights with an E4M3 scale per 16 inputs under a static FP32 tensor scale, and BF16
-    /// inputs.
-    Nvfp4,
-}
-
-/// A checkpoint's declaration: its scheme, the modules it leaves unquantized as it names them, and
-/// whether it calibrates an E4M3 cache.
+/// A checkpoint's declaration: how its projections are quantized, the modules it leaves unquantized
+/// as it names them, and whether it calibrates an E4M3 cache.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Quantization {
-    pub(crate) scheme: Scheme,
+pub(crate) struct QuantConfig {
+    pub(crate) quantization: Quantization,
     pub(crate) excluded: Vec<String>,
     pub(crate) kv_cache: bool,
 }
+
+/// The inputs and outputs of a block that shares one FP8 scale.
+const BLOCK: usize = 128;
 
 /// The keys of every dialect; each reads its own.
 #[derive(Deserialize)]
@@ -100,9 +90,9 @@ impl Values {
     }
 }
 
-impl Quantization {
-    pub(crate) fn read(declaration: &Value) -> Result<Self, Refusal> {
-        let mut declared: Declared = parse(declaration)?;
+impl QuantConfig {
+    pub(crate) fn parse(document: &Value) -> Result<Self, Refusal> {
+        let mut declared: Declared = parse(document)?;
         match declared.quant_method.as_str() {
             "fp8" => declared.fp8(),
             "compressed-tensors" => declared.compressed_tensors(),
@@ -115,7 +105,7 @@ impl Quantization {
 }
 
 impl Declared {
-    fn fp8(&mut self) -> Result<Quantization, Refusal> {
+    fn fp8(&mut self) -> Result<QuantConfig, Refusal> {
         fixed(
             "activation_scheme",
             self.activation_scheme.as_deref(),
@@ -124,7 +114,7 @@ impl Declared {
         fixed(
             "weight_block_size",
             self.weight_block_size,
-            Some([GROUP; 2]),
+            Some([BLOCK; 2]),
         )?;
         fixed("dequantize", self.dequantize, false)?;
         fixed("kv_cache_scheme", self.kv_cache_scheme.take(), None)?;
@@ -132,14 +122,14 @@ impl Declared {
             self.ignored_layers.take(),
             self.modules_to_not_convert.take(),
         ];
-        Ok(Quantization {
-            scheme: Scheme::Block,
+        Ok(QuantConfig {
+            quantization: Quantization::FP8_BLOCK,
             excluded: excluded.into_iter().flatten().flatten().collect(),
             kv_cache: false,
         })
     }
 
-    fn compressed_tensors(&mut self) -> Result<Quantization, Refusal> {
+    fn compressed_tensors(&mut self) -> Result<QuantConfig, Refusal> {
         fixed(
             "quantization_status",
             self.quantization_status.as_deref(),
@@ -152,20 +142,20 @@ impl Declared {
             self.transform_config.take().unwrap_or_default(),
             Map::new(),
         )?;
-        let (scheme, weights, inputs) = match self.format.as_deref() {
+        let (quantization, weights, inputs) = match self.format.as_deref() {
             Some("float-quantized") => (
-                Scheme::Block,
+                Quantization::FP8_BLOCK,
                 Values {
-                    block_structure: Some([GROUP; 2]),
+                    block_structure: Some([BLOCK; 2]),
                     ..Values::floats(8, false, "block")
                 },
                 Values {
-                    group_size: Some(GROUP),
+                    group_size: Some(BLOCK),
                     ..Values::floats(8, true, "group")
                 },
             ),
             Some("naive-quantized") => (
-                Scheme::ChannelToken,
+                Quantization::Fp8Channel,
                 Values::floats(8, false, "channel"),
                 Values::floats(8, true, "token"),
             ),
@@ -176,14 +166,14 @@ impl Declared {
             }
         };
         self.groups(weights, Some(inputs))?;
-        Ok(Quantization {
-            scheme,
+        Ok(QuantConfig {
+            quantization,
             excluded: self.ignore.take().unwrap_or_default(),
             kv_cache: false,
         })
     }
 
-    fn modelopt(&mut self) -> Result<Quantization, Refusal> {
+    fn modelopt(&mut self) -> Result<QuantConfig, Refusal> {
         fixed(
             "quant_algo",
             self.quant_algo.as_deref(),
@@ -199,8 +189,8 @@ impl Declared {
         if let Some(found) = &declared {
             fixed("kv_cache_scheme", found.clone().implied(&cache), cache)?;
         }
-        Ok(Quantization {
-            scheme: Scheme::Nvfp4,
+        Ok(QuantConfig {
+            quantization: Quantization::nvfp4(Activations::Bf16, ScalePoint::Late),
             excluded: self.ignore.take().unwrap_or_default(),
             kv_cache: declared.is_some(),
         })
@@ -241,15 +231,15 @@ mod tests {
     use serde_json::json;
 
     /// The declarations of published checkpoints, by dialect.
-    fn published() -> [(Value, Quantization); 4] {
+    fn published() -> [(Value, QuantConfig); 4] {
         let group = |weights: Value, inputs: Value| {
             json!({"group_0": {
                 "targets": ["Linear"], "output_activations": null,
                 "weights": weights, "input_activations": inputs,
             }})
         };
-        let read = |scheme, excluded: &[&str], kv_cache| Quantization {
-            scheme,
+        let read = |quantization, excluded: &[&str], kv_cache| QuantConfig {
+            quantization,
             excluded: excluded.iter().map(|&name| name.to_owned()).collect(),
             kv_cache,
         };
@@ -259,7 +249,7 @@ mod tests {
                     "quant_method": "fp8", "activation_scheme": "dynamic",
                     "weight_block_size": [128, 128], "modules_to_not_convert": null,
                 }),
-                read(Scheme::Block, &[], false),
+                read(Quantization::FP8_BLOCK, &[], false),
             ),
             (
                 json!({
@@ -278,7 +268,7 @@ mod tests {
                         }),
                     ),
                 }),
-                read(Scheme::Block, &["lm_head"], false),
+                read(Quantization::FP8_BLOCK, &["lm_head"], false),
             ),
             (
                 json!({
@@ -295,7 +285,7 @@ mod tests {
                         }),
                     ),
                 }),
-                read(Scheme::ChannelToken, &["lm_head"], false),
+                read(Quantization::Fp8Channel, &["lm_head"], false),
             ),
             (
                 json!({
@@ -306,7 +296,11 @@ mod tests {
                     ),
                     "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"},
                 }),
-                read(Scheme::Nvfp4, &["lm_head"], true),
+                read(
+                    Quantization::nvfp4(Activations::Bf16, ScalePoint::Late),
+                    &["lm_head"],
+                    true,
+                ),
             ),
         ]
     }
@@ -315,7 +309,7 @@ mod tests {
     #[test]
     fn reads_each_published_scheme() {
         for (document, expected) in published() {
-            assert_eq!(Quantization::read(&document), Ok(expected), "{document}");
+            assert_eq!(QuantConfig::parse(&document), Ok(expected), "{document}");
         }
     }
 
@@ -393,7 +387,7 @@ mod tests {
         ] {
             let mut document = document.clone();
             *document.pointer_mut(path).unwrap() = value;
-            match Quantization::read(&document) {
+            match QuantConfig::parse(&document) {
                 Err(Refusal::Unsupported(reason)) => {
                     assert!(reason.starts_with(field), "{path}: {reason}")
                 }
@@ -403,7 +397,7 @@ mod tests {
         for (path, value) in [("/config_groups", json!({})), ("/quant_algo", json!(4))] {
             let mut document = nvfp4.clone();
             *document.pointer_mut(path).unwrap() = value;
-            let refusal = Quantization::read(&document);
+            let refusal = QuantConfig::parse(&document);
             assert!(matches!(refusal, Err(Refusal::Invalid(_))), "{refusal:?}");
         }
     }

@@ -19,7 +19,7 @@ use furiosa_opt_std::prelude::*;
 use super::{GateUp, Term, silu_dm};
 use crate::ops::vector;
 use crate::tensor::Chip;
-use crate::tensor::live::{BlockPrefix, Live, Rows};
+use crate::tensor::live::{Live, Rows};
 use crate::{Module, ops::pointwise::SwiGlu};
 
 /// The slices a row's features spread over: the slices of a cluster over its half of the rows.
@@ -185,7 +185,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
 /// tile geometry stays fixed, and the destination outside the returned interval is untouched.
 impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
     Module<(
-        &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+        &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
         &'y mut HbmTensor<bf16, Chips, m![R, I]>,
     )> for SwiGlu
 {
@@ -195,7 +195,7 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
         &self,
         device: &mut Device,
         (input, output): (
-            &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+            &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) -> Self::Output {
@@ -257,14 +257,13 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
 
 /// The owned result carries only the work initialized by the checked prefix.
 impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
-    Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>>
-    for SwiGlu
+    Module<&'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>> for SwiGlu
 {
     type Output = Live<HbmTensor<bf16, Chips, m![R, I]>, R>;
     fn forward(
         &self,
         device: &mut Device,
-        input: &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
+        input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
     ) -> Self::Output {
         let mut output = HbmTensor::new();
         Module::forward(self, device, (input, &mut output)).with(output)

@@ -3,8 +3,7 @@
 pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embeddings};
 pub use head::{
-    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, RetrievalHead, SelectRow,
-    Selected, SequenceHead,
+    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, SelectRow, Selected, SequenceHead,
 };
 
 use crate::Module;

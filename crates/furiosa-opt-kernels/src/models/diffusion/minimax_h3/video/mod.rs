@@ -17,14 +17,14 @@ use crate::ops::index::scatter::{RegisterShape, Registers, Run};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::quantization::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use input::{Hidden, Parts};
+use parameters::Bf16Rounded;
 pub use rotation::{Context, LayerContext};
 
 pub mod input;
@@ -184,8 +184,12 @@ pub type Mlp<C = Chips, X = Dram> = feedforward::Mlp<
 pub type Linear<In, Out, C = Chips, X = Dram> = parameters::Dense<In, Out, C, X>;
 
 /// RMS normalization into BF16, with a `1e-5` stabilizer.
-pub type Norm<C = Chips, X = Dram> =
-    RmsNorm<Hidden, EPSILON, C, Weight<m![Hidden], C, <X as Memory>::Tensor<bf16, C, m![Hidden]>>>;
+pub type Norm<C = Chips, X = Dram> = RmsNorm<
+    Hidden,
+    EPSILON,
+    C,
+    Parameter<m![Hidden], C, <X as Memory>::Tensor<bf16, C, m![Hidden]>>,
+>;
 
 /// BF16-rounded learned FP32 gate applied to the branch before the FP32 residual add.
 pub type Add<C = Chips, X = Dram> = parameters::Scale<C, X>;

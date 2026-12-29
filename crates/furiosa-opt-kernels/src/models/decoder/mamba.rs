@@ -15,7 +15,6 @@ use crate::ops::{
     pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
     recurrent::SelectiveScan,
 };
-pub use crate::tensor::memory::Ids;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

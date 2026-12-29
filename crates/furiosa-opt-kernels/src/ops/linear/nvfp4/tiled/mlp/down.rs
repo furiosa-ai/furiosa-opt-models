@@ -99,12 +99,12 @@ impl<I: AxisName, O: AxisName> Down<I, O> {
             // Land each stripe directly into its final half of the wide panel.
             let target = codes.view_mut().tile::<m![{Symbol<K>} / 32], 1,
                 m![{Symbol<K>} / 32 = 1 #{!} ({Symbol<K>} / 32), O % 512, I % 32]>(part);
-            self.weights.weight.view().tile::<m![I % 224 / 32], 1,
+            self.weights.codes.view().tile::<m![I % 224 / 32], 1,
                 m![I % 224 / 32 = 1 # 7,I / (I / 2),O / 512,I % (I / 2) / 224,O % 512,I % 32]>(stripe + part)
                 .to_dm_view(&mut device.tdma, target);
             let target = scales.view_mut().tile::<m![{Symbol<K>} / 32], 1,
                 m![{Symbol<K>} / 32 = 1 #{!} ({Symbol<K>} / 32), O % 512, I % 32 / 16]>(part);
-            self.weights.weight_scale.view().tile::<m![I % 224 / 32], 1,
+            self.weights.scales.view().tile::<m![I % 224 / 32], 1,
                 m![I % 224 / 32 = 1 # 7,I / (I / 2),O / 512,I % (I / 2) / 224,O % 512,I % 32 / 16]>(stripe + part)
                 .to_dm_view(&mut device.tdma, target);
         }

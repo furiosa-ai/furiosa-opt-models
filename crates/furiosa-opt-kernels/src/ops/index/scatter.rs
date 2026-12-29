@@ -4,14 +4,15 @@ use crate::Module;
 use crate::ops::attention;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::index::table::{self, Access, Length, Offsets};
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::{Lanes, Single, Tile};
 use crate::ops::normalization::Chunk;
 use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::tensor::Chip;
-use crate::tensor::cache::Blocks;
-use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::live::{self, BlockPrefix, Lanes, Live, Single, Tile};
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
+use crate::tensor::live;
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -215,7 +216,7 @@ impl<D: MaterializableScalar, Chips: M, E: M>
 /// Copy a checked initialized prefix into equal-capacity storage, leaving its suffix untouched.
 impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
     Module<(
-        &BlockPrefix<&HbmTensor<D, C, m![R, W]>, R, B>,
+        &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
         &mut HbmTensor<D, C, m![R, W]>,
     )> for Store
 {
@@ -225,7 +226,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
         &self,
         device: &mut Device,
         (input, output): (
-            &BlockPrefix<&HbmTensor<D, C, m![R, W]>, R, B>,
+            &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
             &mut HbmTensor<D, C, m![R, W]>,
         ),
     ) {
@@ -460,7 +461,7 @@ impl<
     Spread: M,
 >
     Module<(
-        &mut Blocks<Heads, Head, D, Chips>,
+        &mut Blocks<Heads, Head, Block, D, Chips>,
         &HbmTensor<i32, Chips, R>,
         &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
     )> for Scatter
@@ -471,7 +472,7 @@ impl<
         &self,
         device: &mut Device,
         (layer, slot, token): (
-            &mut Blocks<Heads, Head, D, Chips>,
+            &mut Blocks<Heads, Head, Block, D, Chips>,
             &HbmTensor<i32, Chips, R>,
             &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
         ),
@@ -486,7 +487,7 @@ impl<
 
 impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
     Module<(
-        &mut Blocks<Heads, Head, D, Chips>,
+        &mut Blocks<Heads, Head, Block, D, Chips>,
         &HbmTensor<i32, Chips, m![1]>,
         (
             &HbmTensor<D, Chips, m![Heads, Head]>,
@@ -500,7 +501,7 @@ impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
         &self,
         device: &mut Device,
         (layer, slot, (key, value)): (
-            &mut Blocks<Heads, Head, D, Chips>,
+            &mut Blocks<Heads, Head, Block, D, Chips>,
             &HbmTensor<i32, Chips, m![1]>,
             (
                 &HbmTensor<D, Chips, m![Heads, Head]>,
@@ -547,7 +548,7 @@ impl<
     Spread: M,
 >
     Module<(
-        &mut Blocks<Heads, Head, D, Chips>,
+        &mut Blocks<Heads, Head, Block, D, Chips>,
         Slots<'_, R, Chips>,
         &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
     )> for Scatter
@@ -558,7 +559,7 @@ impl<
         &self,
         device: &mut Device,
         (layer, (slot, rows), token): (
-            &mut Blocks<Heads, Head, D, Chips>,
+            &mut Blocks<Heads, Head, Block, D, Chips>,
             Slots<'_, R, Chips>,
             &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
         ),
@@ -629,7 +630,7 @@ impl<
 /// row's key and value move beside each other into the row's token, then only the live rows write.
 impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
     Module<(
-        &mut Blocks<Heads, Head, bf16, Chips>,
+        &mut Blocks<Heads, Head, Block, bf16, Chips>,
         Slots<'_, R, Chips>,
         (
             &attention::Heads<R, Heads, Single, Head>,
@@ -643,7 +644,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
         &self,
         device: &mut Device,
         (layer, slots, (key, value)): (
-            &mut Blocks<Heads, Head, bf16, Chips>,
+            &mut Blocks<Heads, Head, Block, bf16, Chips>,
             Slots<'_, R, Chips>,
             (
                 &attention::Heads<R, Heads, Single, Head>,
@@ -678,7 +679,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
 /// slot the write operand names for it, in the layer's blocks.
 impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
     Module<(
-        &mut Blocks<Heads, Head, bf16, Chips>,
+        &mut Blocks<Heads, Head, Block, bf16, Chips>,
         &HbmTensor<i32, Chips, m![R]>,
         (
             &Live<attention::Heads<R, Heads, Single, Head>, R>,
@@ -692,7 +693,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
         &self,
         device: &mut Device,
         (layer, slot, (key, value)): (
-            &mut Blocks<Heads, Head, bf16, Chips>,
+            &mut Blocks<Heads, Head, Block, bf16, Chips>,
             &HbmTensor<i32, Chips, m![R]>,
             (
                 &Live<attention::Heads<R, Heads, Single, Head>, R>,
@@ -776,7 +777,7 @@ pub(crate) struct Rows<
     ),
     pub slot: &'a HbmTensor<i32, Chips, m![Reach]>,
     pub rows: Live<(), R>,
-    pub pool: Layer<&'a mut Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a mut Blocks<Heads, Head, Block, bf16, Chips>>,
 }
 
 /// A store's `T` rows in DM, `P` a slice: each cluster copies and scatters its own four heads, so
@@ -973,8 +974,9 @@ mod tests {
     use crate::ops::attention::Heads;
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{self, Eight, Single, Sixteen, SixtyFour};
+    use crate::tensor::live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -1046,7 +1048,7 @@ mod tests {
         }
         stores_only_live_rows::<Sixteen>(&mut device, 9).await;
         for live in [63, 64] {
-            stores_only_live_rows::<SixtyFour>(&mut device, live).await;
+            stores_only_live_rows::<live::Rows<64>>(&mut device, live).await;
         }
     }
 
@@ -1109,7 +1111,7 @@ mod tests {
                 }
             })
             .collect();
-        let offset = |slot: usize| slot as i32 * <Blocks>::ROW_STRIDE;
+        let offset = |slot: usize| slot as i32 * <Blocks>::ROW_BYTES as i32;
         let canary = || vec![bf16::from_f32(3.0); TOKENS * width];
 
         let mut sequential = Blocks::from_rows(device, canary()).await;
@@ -1209,7 +1211,7 @@ mod tests {
         }
         writes_only_live_rows::<Sixteen>(&mut device, 9).await;
         for live in [63, 64] {
-            writes_only_live_rows::<SixtyFour>(&mut device, live).await;
+            writes_only_live_rows::<live::Rows<64>>(&mut device, live).await;
         }
     }
 
@@ -1257,7 +1259,7 @@ mod tests {
         let value = upload(&mut device, &values).await;
         let own = |row: usize| 2 * row + 1;
         let slots =
-            (0..Reach::SIZE).map(|row| i32::try_from(own(row)).unwrap() * Blocks::ROW_STRIDE);
+            (0..Reach::SIZE).map(|row| i32::try_from(own(row)).unwrap() * Blocks::ROW_BYTES as i32);
         let slot = HostTensor::<i32, m![Reach]>::from_vec(slots)
             .to_hbm(&mut device.pdma)
             .await

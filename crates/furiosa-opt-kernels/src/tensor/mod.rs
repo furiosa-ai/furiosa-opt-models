@@ -5,7 +5,7 @@
 
 use furiosa_opt_std::prelude::{Broadcast, m};
 
-pub use parameter::Weight;
+pub use parameter::Parameter;
 
 pub mod cache;
 pub mod live;

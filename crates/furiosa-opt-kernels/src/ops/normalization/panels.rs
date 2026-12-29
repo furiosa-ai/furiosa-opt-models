@@ -4,21 +4,21 @@ use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
 use crate::Module;
 use crate::ops::index::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::rotary::NormalizedHeads;
-use crate::tensor::{live::BlockPrefix, mapping::Reshape};
+use crate::tensor::{live::Live, mapping::Reshape};
 use furiosa_opt_std::prelude::*;
 
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
 pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
-    rows: BlockPrefix<X, R, T>,
+    rows: Live<X, R, T>,
     norm: Norm,
 }
 
 impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
-    pub(crate) fn new(rows: BlockPrefix<X, R, T>, norm: Norm) -> Self {
+    pub(crate) fn new(rows: Live<X, R, T>, norm: Norm) -> Self {
         Self { rows, norm }
     }
 
-    pub(crate) fn work(&self) -> BlockPrefix<(), R, T> {
+    pub(crate) fn work(&self) -> Live<(), R, T> {
         self.rows.with(())
     }
 
@@ -36,7 +36,7 @@ pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName
     HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
 );
 
-impl<O, Heads, Head, R, T, C> Module<BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>>
+impl<O, Heads, Head, R, T, C> Module<Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>>
     for Reshape<m![Heads, Head]>
 where
     O: AxisName,
@@ -46,12 +46,12 @@ where
     T: AxisName,
     C: M,
 {
-    type Output = BlockPrefix<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
+    type Output = Live<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
 
     fn forward(
         &self,
         _: &mut Device,
-        input: BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
+        input: Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
     ) -> Self::Output {
         const {
             assert!(O::SIZE == Heads::SIZE * Head::SIZE);
@@ -70,17 +70,13 @@ type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
 
 impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Module<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
+    Module<&Live<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
 where
     P: Learned<W, C>,
 {
-    type Output = BlockPrefix<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
+    type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &BlockPrefix<Rows<R, W, C>, R, T>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
         input.with(normalize(device, self, input.value(), &input.with(())))
     }
 }
@@ -90,7 +86,7 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
     norm: &impl for<'a> Module<&'a NormPanel<W, T, C>, Output = NormPanel<W, T, C>>,
     input: &Rows<R, W, C>,
-    work: &BlockPrefix<(), R, T>,
+    work: &Live<(), R, T>,
 ) -> FeaturePanels<W, Chunk<W>, R, T, C> {
     let mut output = FeaturePanels::new();
     for panel in 0..work.blocks() {
@@ -171,7 +167,7 @@ mod tests {
     use crate::ops::index::panels::FeatureBlock;
     use crate::ops::linear::rows::panels::blocked;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 
     axes![
@@ -199,7 +195,7 @@ mod tests {
         norm: &Norm,
     ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
         let input: Input = FeaturePanels::from_tensor(input);
-        let work = BlockPrefix::<(), Capacity, Panel>::try_over(Capacity::SIZE).unwrap();
+        let work = Live::<(), Capacity, Panel>::try_blocks(Capacity::SIZE).unwrap();
         let panels = blocked::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
         let heads = Module::forward(
             &Reshape::<m![Heads, Head]>::default(),
@@ -249,7 +245,7 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
         let output = launch(project_and_normalize, (&mut device, input, &weight, &norm))
             .await
             .unwrap()

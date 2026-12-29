@@ -64,13 +64,14 @@ mod tests {
     use crate::ops::attention::full::head;
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::linear::Affine;
+    use crate::ops::normalization::span::{Fill, Span, Spill};
     use crate::ops::normalization::tests::random;
-    use crate::ops::normalization::{Blocked, Scaled, span::Span};
+    use crate::ops::normalization::{Blocked, Scaled};
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
-    use crate::tensor::Weight;
-    use crate::tensor::live::{self, Fill, Live, Spill};
-    use crate::tensor::quantization::fp8::Cancelled;
+    use crate::tensor::Parameter;
+    use crate::tensor::live::{self, Live};
+    use crate::tensor::quantization::{self, Cancelled};
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -153,8 +154,8 @@ mod tests {
                 let mut rows = Normalized::new();
                 for span in 0..live.count::<Span>() {
                     let tile = live.tile::<Span>(span);
-                    let spanned = input.fill(&mut *device, tile);
-                    rows.spill(&mut *device, &spanned, (tile, live.rows()));
+                    let spanned = Fill.forward(&mut *device, (input, tile));
+                    Spill.forward(&mut *device, (&mut rows, &spanned, (tile, live.rows())));
                 }
                 let mut outputs = (QueryRows::new(), KeyRows::new(), KeyRows::new());
                 let mut project = |device: &mut Device, period: Live<PairOrTile<_, _>, All>| {
@@ -280,24 +281,27 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<QueryHeads>(device, &self.codes[0]).await,
-                        Cancelled,
-                    ),
+                    quantization::Scaled {
+                        codes: upload::<QueryHeads>(device, &self.codes[0]).await,
+                        scales: Cancelled,
+                        extra: PhantomData,
+                    },
                     (),
                 ),
                 key: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[1]).await,
-                        Cancelled,
-                    ),
+                    quantization::Scaled {
+                        codes: upload::<KvHeads>(device, &self.codes[1]).await,
+                        scales: Cancelled,
+                        extra: PhantomData,
+                    },
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[2]).await,
+                    quantization::Scaled {
+                        codes: upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
-                    ),
+                        extra: PhantomData,
+                    },
                     (),
                 ),
             }
@@ -560,8 +564,8 @@ mod tests {
             );
             let positioned = (normalized, &(rotations, at));
             let (query, key) = Rotary::<Head>::new().forward(&mut *device, positioned);
-            queries.spill(&mut *device, &query, at.start());
-            retained.spill(device, (&key, &projected.2), at.start());
+            Spill.forward(&mut *device, (&mut *queries, &query, at.start()));
+            Spill.forward(device, (&mut retained, (&key, &projected.2), at.start()));
         };
         type Pair = <TilePair as Group>::Period;
         let pairs = live.count::<Tile>() / 2;
@@ -651,7 +655,7 @@ mod tests {
                 .await
                 .unwrap();
             Norm {
-                weight: Weight::new(weight),
+                weight: Parameter::new(weight),
                 epsilon: F32,
                 head: PhantomData,
             }

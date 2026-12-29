@@ -5,23 +5,20 @@
 use super::activation::Copies;
 use super::*;
 use crate::ops::linear::query::group::TilePair;
-use crate::ops::vector::Quantization;
-use crate::tensor::quantization::fp8::{Channel, ChannelScaled};
+use crate::ops::vector;
 
-pub type Weights<Hidden, Heads, Head> = ChannelScaled<
-    m![Hidden],
-    m![Heads, Head],
+pub type Weights<Hidden, Heads, Head> = quantization::Scaled<
     Stored<Hidden, Heads, Head>,
     HeadScales<Heads, Head, bf16>,
-    Channel,
+    { Quantization::Fp8Channel },
+    Shape<m![Hidden], m![Heads, Head]>,
 >;
 
-pub type WeightsIn<Hidden, Heads, Head, Space = Dram> = ChannelScaled<
-    m![Hidden],
-    m![Heads, Head],
+pub type WeightsIn<Hidden, Heads, Head, Space = Dram> = quantization::Scaled<
     StoredIn<Hidden, Heads, Head, Space>,
     HeadScalesIn<Heads, Head, bf16, Space>,
-    Channel,
+    { Quantization::Fp8Channel },
+    Shape<m![Hidden], m![Heads, Head]>,
 >;
 
 pub(crate) struct Prepared<Hidden: AxisName, Heads: AxisName, Head: AxisName> {
@@ -35,7 +32,7 @@ type Slices<Hidden> = m![Owner % 4, Hidden / 64];
 type Operand<Hidden, G> =
     TrfTensor<f8e4m3, Chip, Cl, Slices<Hidden>, m![Tile % 8], m![G, Tile / 8, Hidden % 64]>;
 type Scales<G> = DmTensor<f32, Chip, m![2], m![4, Copies], m![G, Tile]>;
-type Quantizer<Hidden, G> = Quantization<
+type Quantizer<Hidden, G> = vector::Quantization<
     m![G, Tile, Hidden % 64 / 8],
     m![G, Tile, Hidden % 64 / 4],
     Hidden,
@@ -323,12 +320,12 @@ pub(crate) fn prepare_weight<
 ) -> Prepared<Hidden, Heads, Head> {
     let (mut weight, mut scale) = (DmTensor::new(), DmTensor::new());
     if const { SPLIT } {
-        source::Half::<_, _, _, 0>(&projection.0).forward(device, &mut weight);
+        source::Half::<_, _, _, 0>(&projection.codes).forward(device, &mut weight);
     } else {
-        source::Panel(&projection.0).forward(device, &mut weight);
+        source::Panel(&projection.codes).forward(device, &mut weight);
     }
     source::Scales {
-        stored: &projection.1,
+        stored: &projection.scales,
         hidden: PhantomData,
     }
     .forward(device, &mut scale);
@@ -340,7 +337,7 @@ pub(crate) fn finish_query<Hidden: AxisName, Heads: AxisName, Head: AxisName>(
     projection: &Weights<Hidden, Heads, Head>,
     query: &mut Prepared<Hidden, Heads, Head>,
 ) {
-    source::Half::<_, _, _, 1>(&projection.0).forward(device, &mut query.weight);
+    source::Half::<_, _, _, 1>(&projection.codes).forward(device, &mut query.weight);
 }
 
 #[cfg(test)]

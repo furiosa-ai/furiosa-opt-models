@@ -1,5 +1,12 @@
-//! Projections of packed rows whose FP32 offsets join their sums before one rounding, and the
-//! projections of FP32 rows or coefficients through their BF16 high and low parts.
+//! Projections whose FP32 sums or operands keep more than BF16 precision.
+//!
+//! - Projections of packed rows whose FP32 offsets join their sums before one rounding.
+//! - Projections of FP32 rows or coefficients as two BF16 parts: each value's rounding (the high
+//!   part) and the rounding of what remains (the low part). The sum over the high parts plus the
+//!   sum over the low parts, then the FP32 offset, recovers an FP32 product to within 2^-17 of
+//!   each term.
+//! - Coefficients stack their parts as output features ([`Stacked`]); rows put theirs side by side
+//!   as input features ([`Sides`]), against coefficients `[high | high]` and `[low | 0]`.
 
 use crate::Module;
 use crate::ops::index::packed::Rows;
@@ -8,12 +15,39 @@ use crate::ops::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
 use crate::ops::normalization::{Chunk, FeatureSlices};
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
-use crate::tensor::quantization::split::{Sides, Stacked};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// Two features per output feature: its BF16 high part, then its BF16 low part.
+pub struct Stacked<Out>(PhantomData<Out>);
+
+impl<Out: AxisName> AxisName for Stacked<Out> {
+    const NAME: Ident = Ident::new("Stacked");
+    const SIZE: usize = 2 * Out::SIZE;
+}
+
+/// Two features per input feature: its BF16 high part's, then its low part's.
+pub struct Sides<In>(PhantomData<In>);
+
+impl<In> Default for Sides<In> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<In> Sides<In> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<In: AxisName> AxisName for Sides<In> {
+    const NAME: Ident = Ident::new("Sides");
+    const SIZE: usize = 2 * In::SIZE;
+}
 
 /// BF16 rows projected by `weight` with a per-output FP32 `bias`, each FP32 sum plus its offset
 /// rounded once to BF16; both are held owned or borrowed.
@@ -32,7 +66,7 @@ pub struct Biased<
 }
 
 impl<In: AxisName, Out: AxisName, X: M> Biased<In, Out, X> {
-    pub fn new(weight: Weight<m![Out, In], X>, bias: HbmTensor<f32, X, m![Out]>) -> Self {
+    pub fn new(weight: Parameter<m![Out, In], X>, bias: HbmTensor<f32, X, m![Out]>) -> Self {
         Self {
             weight: Linear::new(weight),
             bias,
@@ -145,7 +179,7 @@ pub struct Precise<
 
 impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
     pub fn new(
-        parts: Weight<m![{ Symbol<Stacked<Out>> }, In], X>,
+        parts: Parameter<m![{ Symbol<Stacked<Out>> }, In], X>,
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
@@ -305,7 +339,7 @@ impl<In: AxisName, R: AxisName, S: M, E: M, X: M>
 
 impl<In: AxisName, Out: AxisName, X: M> Embedding<In, Out, X> {
     pub fn new(
-        parts: Weight<m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], X>,
+        parts: Parameter<m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], X>,
         bias: HbmTensor<f32, X, m![Out]>,
     ) -> Self {
         Self {
@@ -1013,7 +1047,7 @@ mod tests {
             .map(|o| (o % 97) as f32 * 0.25 - 12.0)
             .collect();
         let projection = Biased::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![Hidden, Encoded]>::from_vec(weight.clone())
                     .to_hbm(&mut device.pdma)
                     .await
@@ -1080,7 +1114,7 @@ mod tests {
             .map(|(w, h)| bf16::from_f32(w - h.to_f32()))
             .collect();
         let projection = Precise::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![{ Symbol<Stacked<Velocity>> }, Hidden]>::from_vec(
                     high.into_iter().chain(low).collect::<Vec<bf16>>(),
                 )
@@ -1161,7 +1195,7 @@ mod tests {
             stacked.extend(iter::repeat_n(zero, inputs));
         }
         let embedding = Embedding::new(
-            Weight::new(
+            Parameter::new(
                 HostTensor::<bf16, m![{ Symbol<Stacked<Hidden>> }, { Symbol<Sides<Patch>> }]>::from_vec(
                     stacked,
                 )
@@ -1240,7 +1274,7 @@ mod tests {
                     .await
                     .unwrap(),
                 Embedding::new(
-                    Weight::new(
+                    Parameter::new(
                         HostTensor::<
                             bf16,
                             m![{ Symbol<Stacked<Hidden>> }, { Symbol<Sides<Sinusoid>> }],
@@ -1255,7 +1289,7 @@ mod tests {
                         .unwrap(),
                 ),
                 Embedding::new(
-                    Weight::new(
+                    Parameter::new(
                         HostTensor::<
                             bf16,
                             m![{ Symbol<Stacked<Embedded>> }, { Symbol<Sides<Hidden>> }],

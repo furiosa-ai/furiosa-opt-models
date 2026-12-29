@@ -1,11 +1,11 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
 use crate::Module;
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::{Single, Tile};
 use crate::ops::linear;
 use crate::tensor::Chip;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::live::{Single, Tile};
-use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;

@@ -1,8 +1,7 @@
 //! A compiled decoder's geometry and cache support.
 //!
-//! - A model's axes are its [`Dimensions`], read by role through [`Shape`]; its [`Projections`] are
-//!   the leaves its layers project with.
-//! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
+//! - A model's sizes are its [`Config`], a const parameter its axes read. A layer's type names the
+//!   leaves it projects with, so a weight format is another layer type.
 //! - [`ForCausalLM`], [`ForSequenceClassification`] and [`BaseModel`] are the roots every size
 //!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
@@ -19,22 +18,20 @@ use crate::ops::attention::Strategy;
 pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
 #[doc(inline)]
 pub use crate::ops::index::table::{BlockIndex, FIELDS};
+use crate::ops::lanes::Single;
 use crate::ops::linear;
 #[doc(inline)]
 pub use crate::ops::linear::affine::{COLUMNS, Columns};
 #[doc(inline)]
 pub use crate::ops::linear::lora::{RANK, Rank};
-#[doc(inline)]
-pub use crate::ops::pointwise::multiply::Temperature;
-use crate::ops::pointwise::multiply::{Multiply, QueryScale};
-use crate::ops::rotary;
+use crate::ops::pointwise::multiply::Multiply;
+use crate::ops::swiglu;
 use crate::tensor::Chip;
-use crate::tensor::live::{self, Single};
+use crate::tensor::live;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-pub use projections::{BlockScaled, ChannelScaled, Dense, Leaves, Projections, Tiled, TokenScaled};
 #[doc(hidden)]
 pub use schedule::launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
@@ -42,7 +39,7 @@ pub use schedule::launch::{
 };
 pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 use std::fmt::{self, Debug};
-use std::marker::PhantomData;
+use std::marker::{ConstParamTy, PhantomData};
 
 pub mod bamba;
 pub mod deepseek_v2;
@@ -53,52 +50,132 @@ pub mod mamba2;
 pub mod mistral;
 pub mod mixtral;
 pub mod olmoe;
-pub(crate) mod projections;
 pub mod qwen3;
 pub mod qwen3_moe;
 pub(crate) mod schedule;
 
-axes![
-    KvHeads = 8,
-    Head = 128,
-    Chunks = 80,
-    PaddedVocabulary = 152064
-];
+axes![KvHeads = 8, Head = 128, Chunks = 80];
 
-/// `N` windows of 512 cached keys: the history a row attends at most, for a model compiled for
-/// another context than the shared [`Chunks`].
-#[derive(Clone, Debug)]
-pub struct Windows<const N: usize>;
-
-impl<const N: usize> AxisName for Windows<N> {
-    const NAME: Ident = Ident::new("Windows");
-    const SIZE: usize = N;
+/// The dimensions of a decoder; its other widths follow from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
+pub struct Config {
+    pub hidden: usize,
+    pub intermediate: usize,
+    /// The checkpoint's tokens.
+    pub vocabulary: usize,
+    /// The checkpoint's tokens, then the zero rows that let the head tile.
+    pub compiled_vocabulary: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// Query heads for each key/value head.
+    pub groups: usize,
+    /// The leading coordinates of each head that rotary positions turn.
+    pub rotated: usize,
+    /// The windows of 512 cached keys a row attends at most.
+    pub windows: usize,
+    pub layers: usize,
 }
 
-/// A causal language model of axes `G` of projections `P`: the base model, then the
-/// head that reads its rows. `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
+impl Config {
+    pub const fn query_heads(self) -> usize {
+        self.kv_heads * self.groups
+    }
+
+    /// Features of every query head together.
+    pub const fn query_width(self) -> usize {
+        self.query_heads() * self.head_dim
+    }
+
+    /// Features of every key head, or every value head, together.
+    pub const fn kv_width(self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+}
+
+/// Features of a row.
+#[derive(Clone, Debug)]
+pub struct Hidden<const C: Config>;
+
+impl<const C: Config> AxisName for Hidden<C> {
+    const NAME: Ident = Ident::new("Hidden");
+    const SIZE: usize = C.hidden;
+}
+
+/// Features of the feed-forward.
+#[derive(Clone, Debug)]
+pub struct Intermediate<const C: Config>;
+
+impl<const C: Config> AxisName for Intermediate<C> {
+    const NAME: Ident = Ident::new("Intermediate");
+    const SIZE: usize = C.intermediate;
+}
+
+impl<const C: Config> AxisName for swiglu::Down<Intermediate<C>> {
+    const NAME: Ident = Intermediate::<C>::NAME;
+    const SIZE: usize = C.intermediate;
+}
+
+/// Rows the vocabulary compiles as.
+#[derive(Clone, Debug)]
+pub struct Vocabulary<const C: Config>;
+
+impl<const C: Config> AxisName for Vocabulary<C> {
+    const NAME: Ident = Ident::new("Vocabulary");
+    const SIZE: usize = C.compiled_vocabulary;
+}
+
+/// Query heads of a row.
+#[derive(Clone, Debug)]
+pub struct QueryHeads<const C: Config>;
+
+impl<const C: Config> AxisName for QueryHeads<C> {
+    const NAME: Ident = Ident::new("QueryHeads");
+    const SIZE: usize = C.query_heads();
+}
+
+/// Query heads for each key/value head.
+#[derive(Clone, Debug)]
+pub struct Groups<const C: Config>;
+
+impl<const C: Config> AxisName for Groups<C> {
+    const NAME: Ident = Ident::new("Groups");
+    const SIZE: usize = C.groups;
+}
+
+/// Features of every query head together.
+#[derive(Clone, Debug)]
+pub struct QueryWidth<const C: Config>;
+
+impl<const C: Config> AxisName for QueryWidth<C> {
+    const NAME: Ident = Ident::new("QWidth");
+    const SIZE: usize = C.query_width();
+}
+
+/// Windows of cached keys a row attends at most.
+#[derive(Clone, Debug)]
+pub struct Windows<const C: Config>;
+
+impl<const C: Config> AxisName for Windows<C> {
+    const NAME: Ident = Ident::new("Windows");
+    const SIZE: usize = C.windows;
+}
+
+/// A causal language model of dimensions `C`: the base model, then the head that reads its rows.
+/// `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
-pub struct ForCausalLM<G: Shape, Model, Head, P = (), const TIED: bool = false> {
-    size: PhantomData<G>,
-    /// The body's projections, which its type names only in the memory of its leaves.
-    projections: PhantomData<P>,
+pub struct ForCausalLM<const C: Config, Model, Head, const TIED: bool = false> {
     pub model: Model,
     pub lm_head: Head,
 }
 
-impl<G: Shape, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, P, TIED> {
+impl<const C: Config, Model, Head, const TIED: bool> ForCausalLM<C, Model, Head, TIED> {
     pub const fn new(model: Model, lm_head: Head) -> Self {
-        Self {
-            size: PhantomData,
-            projections: PhantomData,
-            model,
-            lm_head,
-        }
+        Self { model, lm_head }
     }
 }
 
-impl<G: Shape, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::Debug
-    for ForCausalLM<G, Model, Head, P, TIED>
+impl<const C: Config, Model: fmt::Debug, Head: fmt::Debug, const TIED: bool> fmt::Debug
+    for ForCausalLM<C, Model, Head, TIED>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -109,34 +186,29 @@ impl<G: Shape, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::De
     }
 }
 
-/// The base model of axes `G` and `LAYERS` layers of projections `P` and whose query
-/// and key heads `H` norms: the body, and the constants that prepare each call's attention context.
+/// The base model of dimensions `C` and `LAYERS` layers `L`: the body, and the constants that prepare
+/// each call's attention context.
 #[derive(DeviceSend, Transfer)]
-pub struct BaseModel<G: Shape, Body, Rotary, const LAYERS: usize, P = (), H = ()> {
-    size: PhantomData<G>,
-    /// The body's projections, which its type names only in the memory of its leaves.
-    projections: PhantomData<P>,
-    /// The norm of the body's heads, which its type names only in the memory of its leaves.
-    head_norm: PhantomData<H>,
+pub struct BaseModel<const C: Config, Body, Rotary, const LAYERS: usize, L = ()> {
+    /// The body's layer, whose leaves the body holds stacked.
+    layer: PhantomData<L>,
     #[transfer(flatten)]
     pub body: Body,
     pub rotary_emb: Rotary,
 }
 
-impl<G: Shape, Body, Rotary, const LAYERS: usize, P, H> BaseModel<G, Body, Rotary, LAYERS, P, H> {
+impl<const C: Config, Body, Rotary, const LAYERS: usize, L> BaseModel<C, Body, Rotary, LAYERS, L> {
     pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
         Self {
-            size: PhantomData,
-            projections: PhantomData,
-            head_norm: PhantomData,
+            layer: PhantomData,
             body,
             rotary_emb,
         }
     }
 }
 
-impl<G: Shape, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P, H> fmt::Debug
-    for BaseModel<G, Body, Rotary, LAYERS, P, H>
+impl<const C: Config, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, L> fmt::Debug
+    for BaseModel<C, Body, Rotary, LAYERS, L>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -147,30 +219,21 @@ impl<G: Shape, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P, H> 
     }
 }
 
-/// A sequence classifier of axes `G` of projections `P`: the base model, then the
-/// scores of its last row.
+/// A sequence classifier of dimensions `C`: the base model, then the scores of its last row.
 #[derive(DeviceSend, Transfer)]
-pub struct ForSequenceClassification<G: Shape, Model, Score, P = ()> {
-    size: PhantomData<G>,
-    /// The body's projections, which its type names only in the memory of its leaves.
-    projections: PhantomData<P>,
+pub struct ForSequenceClassification<const C: Config, Model, Score> {
     pub model: Model,
     pub score: Score,
 }
 
-impl<G: Shape, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
+impl<const C: Config, Model, Score> ForSequenceClassification<C, Model, Score> {
     pub const fn new(model: Model, score: Score) -> Self {
-        Self {
-            size: PhantomData,
-            projections: PhantomData,
-            model,
-            score,
-        }
+        Self { model, score }
     }
 }
 
-impl<G: Shape, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
-    for ForSequenceClassification<G, Model, Score, P>
+impl<const C: Config, Model: fmt::Debug, Score: fmt::Debug> fmt::Debug
+    for ForSequenceClassification<C, Model, Score>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -188,8 +251,9 @@ pub trait Envelope: AxisName {
     /// heads, as one projection's features are read.
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName>: M;
 
-    /// The vocabulary head of a decoder of geometry `G`.
-    type Head<G: Shape>;
+    /// The vocabulary head of `Hidden` features: over the checkpoint's
+    /// `Vocabulary`, or the `Compiled` rows that pad it.
+    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName>;
 }
 
 /// One row reads its query heads in projection order, and its head scores the checkpoint's tokens.
@@ -197,7 +261,8 @@ impl Envelope for Single {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Queries, Head];
 
-    type Head<G: Shape> = Logits<<G as Shape>::Hidden, <G as Shape>::Vocabulary>;
+    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName> =
+        Logits<Hidden, Vocabulary>;
 }
 
 /// Several rows hold each key/value head's query heads together, as their attention reads them;
@@ -206,176 +271,13 @@ impl<const N: usize> Envelope for live::Rows<N> {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Heads, Groups, Head];
 
-    type Head<G: Shape> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
+    type Head<Hidden: AxisName, Vocabulary: AxisName, Compiled: AxisName> =
+        Greedy<Hidden, Compiled>;
 }
 
 /// Each row's scores of the `Vocabulary` tokens.
 pub type Logits<Hidden, Vocabulary> =
     linear::Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>;
-
-/// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which
-/// multiplies them by the temperature of the row's position.
-pub trait Query: 'static {
-    /// The position op of a group that positions its queries and keys with `Op`.
-    type Position<Op>;
-
-    /// What the op reads from the checkpoint: nothing, or the temperature of every position.
-    type Parameter: Copy + Send + Debug;
-
-    /// The parameter of a checkpoint that declares `temperature`; a temperature the op does not
-    /// read, or a missing one it does, is refused.
-    fn bind(temperature: Option<Temperature>) -> Result<Self::Parameter, crate::Error>;
-}
-
-impl Query for () {
-    type Position<Op> = Op;
-
-    type Parameter = ();
-
-    fn bind(temperature: Option<Temperature>) -> Result<(), crate::Error> {
-        match temperature {
-            None => Ok(()),
-            Some(temperature) => Err(crate::Error::Unsupported(format!(
-                "found query temperature {temperature:?}, compiled unscaled queries"
-            ))),
-        }
-    }
-}
-
-impl Query for QueryScale {
-    type Position<Op> = Scaled<Op>;
-
-    type Parameter = Temperature;
-
-    fn bind(temperature: Option<Temperature>) -> Result<Temperature, crate::Error> {
-        temperature.ok_or_else(|| {
-            crate::Error::Unsupported(
-                "found no query temperature, compiled queries that scale by one".into(),
-            )
-        })
-    }
-}
-
-/// Positions queries and keys with `Op`, then scales the queries by their rows' temperatures: the
-/// positions hold the rotation's operand, then the temperatures.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Scaled<Op>(pub Op);
-
-impl<'x, Q, K, R, T, Y, Z, Op> Module<((Q, K), &'x (R, T))> for Scaled<Op>
-where
-    Op: Module<((Q, K), &'x R), Output = Y>,
-    QueryScale: Module<(Y, &'x T), Output = Z>,
-{
-    type Output = Z;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (heads, (rotation, temperatures)): ((Q, K), &'x (R, T)),
-    ) -> Z {
-        let rotated = self.0.forward(&mut *device, (heads, rotation));
-        QueryScale.forward(device, (rotated, temperatures))
-    }
-}
-
-/// One attention group: `Heads` key/value heads of `Head`, `Groups` query heads each, both
-/// projection widths, each head's `Rotated` axis and the `Windows` of cache blocks a row reads.
-pub struct Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>(
-    PhantomData<(Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows)>,
-);
-
-/// A [`Group`]'s axes by role.
-pub trait Attention: 'static {
-    type Heads: AxisName;
-    type Head: AxisName;
-    type Groups: AxisName;
-    type QueryWidth: AxisName;
-    type KvWidth: AxisName;
-    /// The leading coordinates of each head that rotary positions turn.
-    type Rotated: AxisName;
-    type Windows: AxisName;
-
-    /// Whether the widths are the head products the attention kernels assume.
-    const CONSISTENT: bool = Self::Groups::SIZE * Self::Heads::SIZE * Self::Head::SIZE
-        == Self::QueryWidth::SIZE
-        && Self::Heads::SIZE * Self::Head::SIZE == Self::KvWidth::SIZE
-        && Self::Rotated::SIZE <= Self::Head::SIZE
-        && Self::Windows::SIZE > 0;
-}
-
-impl<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows> Attention
-    for Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>
-where
-    Heads: AxisName,
-    Head: AxisName,
-    Groups: AxisName,
-    QueryWidth: AxisName,
-    KvWidth: AxisName,
-    Rotated: AxisName,
-    Windows: AxisName,
-{
-    type Heads = Heads;
-    type Head = Head;
-    type Groups = Groups;
-    type QueryWidth = QueryWidth;
-    type KvWidth = KvWidth;
-    type Rotated = Rotated;
-    type Windows = Windows;
-}
-
-/// The axes of a decoder of one or two attention groups; one group is both `First` and `Second`.
-pub struct Dimensions<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second = First>(
-    PhantomData<(
-        Hidden,
-        Intermediate,
-        Vocabulary,
-        Compiled,
-        Queries,
-        First,
-        Second,
-    )>,
-);
-
-/// [`Dimensions`] by role.
-pub trait Shape: 'static {
-    type Hidden: AxisName;
-    type Intermediate: AxisName;
-    type Vocabulary: AxisName;
-    /// The checkpoint's tokens, then the zero rows that let the head tile.
-    type Compiled: AxisName;
-    type Queries: AxisName;
-    type First: Attention;
-    type Second: Attention;
-
-    /// Whether each group's widths are the products the attention kernels assume and each
-    /// group's key/value heads, times their query groups, are the decoder's query heads.
-    const CONSISTENT: bool = Self::First::CONSISTENT
-        && Self::Second::CONSISTENT
-        && <Self::First as Attention>::Heads::SIZE * <Self::First as Attention>::Groups::SIZE
-            == Self::Queries::SIZE
-        && <Self::Second as Attention>::Heads::SIZE * <Self::Second as Attention>::Groups::SIZE
-            == Self::Queries::SIZE;
-}
-
-impl<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second> Shape
-    for Dimensions<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second>
-where
-    Hidden: AxisName,
-    Intermediate: AxisName,
-    Vocabulary: AxisName,
-    Compiled: AxisName,
-    Queries: AxisName,
-    First: Attention,
-    Second: Attention,
-{
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type Compiled = Compiled;
-    type Queries = Queries;
-    type First = First;
-    type Second = Second;
-}
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend, Transfer)]
@@ -445,18 +347,10 @@ where
 pub type NormalizedHeads<Projection, Count, Head, Norm> =
     HeadNorm<ProjectedHeads<Projection, HeadView<Count, Head>>, Norm>;
 
-/// The op that positions group `A`'s queries and keys of scalar `D` on chips `Chips`.
-pub type Position<A, D = bf16, Chips = Chip> =
-    rotary::Rotary<<A as Attention>::Head, <A as Attention>::Rotated, D, Chips>;
-
-/// Grouped-query attention of group `A`, its scores multiplied by `SCALE` (FP32 bits), over the
-/// windows of history a call pages.
-pub type Attend<A, const SCALE: usize> = ops::attention::Attention<
-    PhantomData<(
-        <A as Attention>::Heads,
-        <A as Attention>::Groups,
-        <A as Attention>::Head,
-    )>,
+/// Grouped-query attention of `Heads` key/value heads of `Head`, `Groups` query heads each, its
+/// scores multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
+pub type Attend<Heads, Groups, Head, const SCALE: usize> = ops::attention::Attention<
+    PhantomData<(Heads, Groups, Head)>,
     F32<SCALE>,
     { Strategy::Windows },
 >;

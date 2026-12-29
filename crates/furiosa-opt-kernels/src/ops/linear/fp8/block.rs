@@ -1,19 +1,21 @@
 //! The FP8 block linear of one row: E4M3 codes whose activations quantize at run time in groups
-//! of 128 inputs, each block's sum scaled before the blocks add, as [`fp8`] states.
+//! of 128 inputs, each block's sum scaled before the blocks add.
 
 use super::super::kernel::Rounded;
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::ops::VRF;
-use crate::tensor::memory::Memory;
-use crate::tensor::quantization::{
-    BlockScaled,
-    fp8::{self, Blocks, GROUP, Group, Scales},
-};
+use crate::tensor::quantization::{BlockScales, Blocks, Quantization, Scaled};
 use crate::{Module, ops::pointwise::cast::Finite};
-use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+axes![
+    Group = 128, // the inputs of one quantization group, apart from the group they belong to
+];
+
+/// Inputs that share one activation scale, and each side of a weight block.
+const GROUP: usize = Group::SIZE;
 
 /// Multiplying by the reciprocal, not dividing, rounds each scale as the reference quantizer does.
 const RECIPROCAL: f32 = 1.0 / f8e4m3::LARGEST;
@@ -177,12 +179,12 @@ type Halves<I> = Activations<
     m![{ Half<I> }, Group / 4],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M + 'static, Space: Memory>
-    Module<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
-where
-    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16, Chips, m![I]>>
+    for Scaled<
+        HbmTensor<f8e4m3, Chips, m![O, I]>,
+        HbmTensor<f32, Chips, BlockScales<I, O>>,
+        { Quantization::FP8_BLOCK },
+    >
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -192,6 +194,7 @@ where
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
     ) -> Self::Output {
         const {
+            assert!(matches!(Quantization::FP8_BLOCK.group(), Some(GROUP)));
             assert!(
                 I::SIZE > 0
                     && O::SIZE > 0
@@ -226,7 +229,7 @@ where
                 .collect::<m![I % (I / 2) / 32], m![I % 32]>()
                 .to_trf();
         let weight_scale = unsafe {
-            self.scales().view().reshape::<Chips, m![
+            self.scales.view().reshape::<Chips, m![
                 O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }
             ]>()
         };
@@ -246,7 +249,7 @@ where
                 Cluster,
                 Slices<I, O>,
                 m![{ Elements<O> }, I % (I / 2)],
-            > = self.codes().view().tile::<
+            > = self.codes.view().tile::<
                 m![O % ({ Block<O> })],
                 4,
                 m![O / ({ Block<O> }), { Elements<O> } # ({ Block<O> }), I],
@@ -281,11 +284,12 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Chips: M + 'static, Space: Memory> Module<&Vector<I, bf16, Chips>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
-where
-    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<&Vector<I, bf16, Chips>>
+    for Scaled<
+        HbmTensor<f8e4m3, Chips, m![O, I]>,
+        HbmTensor<f32, Chips, BlockScales<I, O>>,
+        { Quantization::FP8_BLOCK },
+    >
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -294,12 +298,13 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static, Space: Memory>
+impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
     Module<&HbmTensor<bf16, Chips, m![Heads, Head]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, Space>
-where
-    Space::Tensor<f8e4m3, Chips, m![O, I]>: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
-    Space::Tensor<f32, Chips, Scales<I, O>>: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+    for Scaled<
+        HbmTensor<f8e4m3, Chips, m![O, I]>,
+        HbmTensor<f32, Chips, BlockScales<I, O>>,
+        { Quantization::FP8_BLOCK },
+    >
 {
     type Output = Vector<O, bf16, Chips>;
 
@@ -336,7 +341,11 @@ pub(super) mod tests {
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName>(
         device: &mut Device,
-        linear: &BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chip>,
+        linear: &Scaled<
+            HbmTensor<f8e4m3, Chip, m![O, I]>,
+            HbmTensor<f32, Chip, BlockScales<I, O>>,
+            { Quantization::FP8_BLOCK },
+        >,
         input: &Vector<I>,
     ) -> Vector<O> {
         linear.forward(device, input)
@@ -395,18 +404,21 @@ pub(super) mod tests {
         weight: &[f8e4m3],
         grid: &[f32],
     ) -> Vec<f32> {
-        let linear: BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chip> =
-            BlockScaled::new(
-                HostTensor::<f8e4m3, m![O, I]>::from_vec(weight.to_vec())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                HostTensor::<f32, Scales<I, O>>::from_vec(layout::<I, O>(grid))
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                fp8::Block,
-            );
+        let linear: Scaled<
+            HbmTensor<f8e4m3, Chip, m![O, I]>,
+            HbmTensor<f32, Chip, BlockScales<I, O>>,
+            { Quantization::FP8_BLOCK },
+        > = Scaled {
+            codes: HostTensor::<f8e4m3, m![O, I]>::from_vec(weight.to_vec())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            scales: HostTensor::<f32, BlockScales<I, O>>::from_vec(layout::<I, O>(grid))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            extra: (),
+        };
         let input = HostTensor::<bf16, m![I]>::from_vec(input.to_vec())
             .to_hbm(&mut device.pdma)
             .await

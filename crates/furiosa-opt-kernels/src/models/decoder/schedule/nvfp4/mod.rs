@@ -3,10 +3,7 @@
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::{
-    self, Head, KvHeads, Tiled,
-    llama::{tiled::*, *},
-};
+use crate::models::decoder::{self, Head, KvHeads, llama::*};
 use crate::modules::attention;
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
@@ -15,12 +12,12 @@ use crate::ops::embedding;
 use crate::ops::linear::nvfp4::tiled::{heads, mlp, qkv::QkvProjection};
 use crate::ops::normalization::{
     RmsNorm,
-    span::{self, Span, Stage},
+    span::{self, Fill, Span, Spill, Stage},
 };
 use crate::ops::pointwise::add::Add;
 use crate::tensor::Chip;
 use crate::tensor::cache;
-use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -28,44 +25,29 @@ mod prefetch;
 type Capacity = decoder::Capacity;
 type Reach = decoder::Reach;
 type Slots = super::launch::Slots;
-type Layer = super::SizedLayer<Tiled<Dimensions>, Dimensions, (), EPSILON>;
-type Norm = super::Norm<Dimensions, EPSILON>;
-type QueryHeads = super::QueryHeads<Dimensions>;
+type Layer = Tiled;
+type Norm = super::Norm<CONFIG, EPSILON>;
+type QueryHeads = decoder::QueryHeads<CONFIG>;
 type Qkv = attention::Projection<
     QkvProjection<Hidden, QWidth>,
     QkvProjection<Hidden, KvWidth>,
     QkvProjection<Hidden, KvWidth>,
 >;
 
-impl<'i, 'a, 's, 'b, M: Mode>
+impl<'i, 'a, 's, 'b, const BATCH_INVARIANT: bool>
     Module<(
-        &'i mut decoder::Input<'a, Dimensions>,
-        decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    )> for ForCausalLM<M>
+        &'i mut decoder::Input<'a, CONFIG>,
+        decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+    )> for ForCausalLM<BATCH_INVARIANT>
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Dimensions>,
-            decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, CONFIG>,
+            decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
-    ) {
-        if const { M::INVARIANT } {
-            self.run::<true>(device, state, input);
-        } else {
-            self.run::<false>(device, state, input);
-        }
-    }
-}
-
-impl<M: Mode> ForCausalLM<M> {
-    fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
-        &self,
-        device: &mut Device,
-        state: decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-        input: &'i mut decoder::Input<'a, Dimensions>,
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);
@@ -111,8 +93,8 @@ impl<M: Mode> ForCausalLM<M> {
         } = &first;
         for index in 0..spans {
             let tile = live.tile::<Span>(index);
-            let rows = tile.with(hidden.fill(&mut *device, tile));
-            let (gain, projection) = prefetch::Head::<INVARIANT> {
+            let rows = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
+            let (gain, projection) = prefetch::Head::<BATCH_INVARIANT> {
                 norm: first_norm,
                 qkv: &attention.qkv.projection.projection,
                 enabled: true,
@@ -129,7 +111,7 @@ impl<M: Mode> ForCausalLM<M> {
                 QueryHeads,
                 Reach,
                 Slots,
-                INVARIANT,
+                BATCH_INVARIANT,
             >(
                 device,
                 (
@@ -220,7 +202,7 @@ impl<M: Mode> ForCausalLM<M> {
                 );
                 let (output, entry) = attention
                     .output
-                    .prepared_window_with_next::<_, _, _, INVARIANT>(
+                    .prepared_window_with_next::<_, _, _, BATCH_INVARIANT>(
                         device,
                         Live::<(), Span>::all().subrange(0, tile.rows()),
                         &attended,
@@ -228,26 +210,27 @@ impl<M: Mode> ForCausalLM<M> {
                         &output_weight,
                         entry,
                     );
-                let residual = tile.with(hidden.fill(&mut *device, tile));
+                let residual = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
                 let residual = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 let normalized = Module::forward(&gain, &mut *device, &residual);
-                let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
-                    device,
-                    &mlp.gate_up.gate_proj,
-                    &mlp.gate_up.up_proj,
-                    &mlp.down,
-                    normalized.value(),
-                    tile.rows(),
-                    entry,
-                    prefetch::Head::<INVARIANT> {
-                        norm: next_norm,
-                        qkv: &next_attention.qkv.projection.projection,
-                        enabled: index + 1 < DEPTH,
-                        rows: tile.rows(),
-                    },
-                );
+                let (output, (gain, projection)) =
+                    mlp::forward_prepared::<_, _, _, _, BATCH_INVARIANT>(
+                        device,
+                        &mlp.gate_up.gate_proj,
+                        &mlp.gate_up.up_proj,
+                        &mlp.down,
+                        normalized.value(),
+                        tile.rows(),
+                        entry,
+                        prefetch::Head::<BATCH_INVARIANT> {
+                            norm: next_norm,
+                            qkv: &next_attention.qkv.projection.projection,
+                            enabled: index + 1 < DEPTH,
+                            rows: tile.rows(),
+                        },
+                    );
                 let output = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
-                hidden.spill(&mut *device, output.value(), tile);
+                Spill.forward(&mut *device, (&mut *hidden, output.value(), tile));
                 if index + 1 < DEPTH {
                     let rows = Module::forward(&gain, &mut *device, &output);
                     let qkv = &next_attention.qkv.projection.projection;
@@ -260,7 +243,7 @@ impl<M: Mode> ForCausalLM<M> {
                         QueryHeads,
                         Reach,
                         Slots,
-                        INVARIANT,
+                        BATCH_INVARIANT,
                     >(
                         device,
                         (&qkv.query, &qkv.key, &qkv.value),
@@ -287,9 +270,10 @@ mod tests {
     use super::*;
     use crate::ops::linear::nvfp4::tiled::panels::Panels;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::Weight;
-    use crate::tensor::quantization::BlockScaled;
+    use crate::tensor::Parameter;
+    use crate::tensor::quantization::Scaled;
     use crate::tensor::scalar::Value as Count;
+    use core::marker::PhantomData;
     use furiosa_opt_std::runtime::launch;
 
     type Mlp = crate::ops::swiglu::Mlp<
@@ -426,7 +410,11 @@ mod tests {
         )
         .await;
         let gate = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, mut scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
@@ -442,9 +430,13 @@ mod tests {
         )
         .await;
         // Distinct weight tensor factors detect swapped gate/up paths.
-        scales.output = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
+        scales = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
         let up = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, scales) = fixtures::weights_with::<Intermediate, Hidden, _, _>(
             &mut device,
@@ -460,7 +452,11 @@ mod tests {
                 up_proj: up,
             },
             mlp::Down {
-                weights: BlockScaled::new(weight, weight_scale, scales),
+                weights: Scaled {
+                    codes: weight,
+                    scales: weight_scale,
+                    extra: (scales, PhantomData),
+                },
             },
         );
         let expected = (0..512).map(reference).collect::<Vec<_>>();
@@ -470,7 +466,7 @@ mod tests {
                 key: projection(&mut device).await,
                 value: projection(&mut device).await,
             };
-            let norm = Norm::new(Weight::new(
+            let norm = Norm::new(Parameter::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],
@@ -526,7 +522,11 @@ mod tests {
         )
         .await;
         QkvProjection {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         }
     }
 }

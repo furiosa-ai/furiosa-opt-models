@@ -7,6 +7,7 @@ use std::sync::Arc;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::{
     Dense, FinalNorm, Gate, Readout, Scale,
 };
@@ -21,7 +22,6 @@ use furiosa_opt_kernels::modules::attention;
 use furiosa_opt_kernels::ops::linear::{Affine, PerHead};
 use furiosa_opt_kernels::ops::normalization::LayerNorm;
 use furiosa_opt_kernels::ops::rotary::Rotary;
-use furiosa_opt_kernels::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 

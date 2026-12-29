@@ -4,6 +4,7 @@ use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, transformer, vision};
 use crate::ops;
 use crate::ops::image::{Grid, Image};
+use crate::ops::lanes::Single;
 use crate::ops::{
     index::{
         gather::Gather,
@@ -14,7 +15,6 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::QuickGelu, add::Add},
 };
-use crate::tensor::live::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;

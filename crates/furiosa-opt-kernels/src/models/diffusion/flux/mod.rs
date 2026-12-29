@@ -1,12 +1,13 @@
 //! FLUX.1: paired text and image streams, then one joint stream.
 //!
-//! - Checkpoints share the transformer and differ in its [`Guidance`]: a guidance-distilled one
-//!   embeds the guidance scale, a timestep-distilled one has none.
+//! - Checkpoints share the transformer and differ in `GUIDED`: a guidance-distilled one, which
+//!   declares `guidance_embeds`, embeds the guidance scale; a timestep-distilled one has none.
 use crate::Module;
-use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
+use crate::modules::diffusion::AdaptiveNorm;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
 use crate::ops::image;
+use crate::ops::modulation::{ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::ops::{
     attention::full,
     index::sequence,
@@ -19,6 +20,7 @@ use crate::ops::{
 };
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
+use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -26,10 +28,10 @@ pub use super::dit::Width;
 
 pub mod pipeline;
 
-/// Latent velocity predictor with learned-guidance embedding `G`, or `()` without one.
-pub type FluxTransformer2DModel<I, T, G> = diffusion::Transformer<
+/// Latent velocity predictor, with a learned-guidance embedding when `GUIDED`.
+pub type FluxTransformer2DModel<I, T, const GUIDED: bool> = diffusion::Transformer<
     Embedding,
-    Conditioning<G>,
+    Conditioning<GUIDED>,
     Body<I, T>,
     diffusion::Head<
         Modulation<Width<6144>, SplitModulation<Width<3072>, ScaleFirst>>,
@@ -65,11 +67,11 @@ type Linear<I, O> = Coefficients<bf16, I, O, 1>;
 
 /// Adds time, optional learned guidance, and pooled text embeddings.
 #[derive(DeviceSend)]
-pub struct Conditioning<G> {
+pub struct Conditioning<const GUIDED: bool> {
     /// Sinusoidal time embedding and learned projection.
     pub time: TimeEmbedding,
     /// The learned-guidance embedding, with the time embedding's scalar input convention.
-    pub guidance: G,
+    pub guidance: Guidance<TimeEmbedding, GUIDED>,
     /// Pooled text projection into the conditioning width.
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
@@ -96,25 +98,31 @@ where
 
 type Mlp<I, O, A> = feedforward::Mlp<Linear<I, Width<3072>>, A, Linear<Width<3072>, O>>;
 
-/// A learned-guidance embedding added to the time embedding, or `()` for a checkpoint without one.
-pub trait Guidance: DeviceSend {
-    /// The guidance value the embedding reads, `()` when absent.
-    type Input: DeviceSend;
+/// What learned guidance adds to a model or its input: a `T` when `GUIDED`, nothing otherwise.
+pub struct Guidance<T, const GUIDED: bool>(Option<T>);
 
-    /// Whether a checkpoint with this embedding declares `guidance_embeds`.
-    const PRESENT: bool;
+impl<T> Guidance<T, true> {
+    pub const fn new(value: T) -> Self {
+        Self(Some(value))
+    }
 }
 
-impl Guidance for () {
-    type Input = ();
-
-    const PRESENT: bool = false;
+impl<T> Default for Guidance<T, false> {
+    fn default() -> Self {
+        Self(None)
+    }
 }
 
-impl Guidance for TimeEmbedding {
-    type Input = Scalar<f32>;
+impl<T: DeviceSend, const GUIDED: bool> DeviceSend for Guidance<T, GUIDED> {
+    fn prepare(&self, device: &<CurrentBackend as Runtime>::Device) -> Result<(), Error> {
+        self.0.iter().try_for_each(|value| value.prepare(device))
+    }
 
-    const PRESENT: bool = true;
+    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
+        self.0
+            .iter()
+            .try_for_each(|value| value.arguments(access, bind))
+    }
 }
 
 /// Dual-stream layers followed by joint-stream layers, retaining image rows only.
@@ -288,7 +296,7 @@ pub struct Encoded<T: AxisName> {
 
 /// Latent patches, text features, conditioning scalars, and joint rotary phases.
 #[derive(DeviceSend)]
-pub struct Context<I: AxisName, T: AxisName, G: Guidance> {
+pub struct Context<I: AxisName, T: AxisName, const GUIDED: bool> {
     /// Current packed latent patches.
     pub sample: Sample<I>,
     /// Token-level and pooled text features.
@@ -296,7 +304,7 @@ pub struct Context<I: AxisName, T: AxisName, G: Guidance> {
     /// Training timestep rather than an unscaled scheduler sigma.
     pub time: Scalar<f32>,
     /// The learned-guidance input, independent of classifier-free guidance.
-    pub guidance: G::Input,
+    pub guidance: Guidance<Scalar<f32>, GUIDED>,
     /// Position phases in text-then-image row order.
     pub phases: Phases<I, T>,
 }

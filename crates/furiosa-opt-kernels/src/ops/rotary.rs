@@ -16,12 +16,13 @@ use crate::ops::attention::full::heads::tiles;
 use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
+use crate::ops::lanes;
+use crate::ops::lanes::Lanes;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::vector;
 use crate::tensor::Chip;
-use crate::tensor::live::{self, Lanes};
-use crate::tensor::{live::Live, mapping::RowGroups as Layout};
+use crate::tensor::live::Live;
 
-use crate::ops::pointwise::multiply::QueryScale;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 pub(crate) use normalized_heads::NormalizedHeads;
 
@@ -594,7 +595,8 @@ mod tests {
         Heads,
         tests::{Head, KvHeads},
     };
-    use crate::tensor::live::{Live, Rows, Single};
+    use crate::ops::lanes::Single;
+    use crate::tensor::live::{Live, Rows};
     use crate::tests::DEVICE;
     use std::f32::consts::FRAC_PI_2;
     use std::iter;
@@ -1107,7 +1109,7 @@ mod tests {
         device: &mut Device,
         amplitude: f32,
     ) {
-        use crate::tensor::live::Eight;
+        use crate::ops::lanes::Eight;
         let coefficients = coefficients::<Rotated>(device, amplitude).await;
         let positions = [
             (0, 10_000.0),
@@ -1847,7 +1849,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
 /// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
 /// half and `[-sin | cos]` for the second.
 #[derive(DeviceSend)]
-pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = live::Single> {
+pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = lanes::Single> {
     pub low: CoefficientRows<Rows, Rotated, Chips>,
     pub high: CoefficientRows<Rows, Rotated, Chips>,
 }
@@ -2230,7 +2232,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
     crate::Module<(
         &HbmTensor<bf16, m![1], m![Q, Head]>,
         &HbmTensor<bf16, m![1], m![K, Head]>,
-        &Phases<live::Single, Head>,
+        &Phases<lanes::Single, Head>,
     )> for Adjacent<Head>
 {
     type Output = (
@@ -2244,7 +2246,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
         _: (
             &HbmTensor<bf16, m![1], m![Q, Head]>,
             &HbmTensor<bf16, m![1], m![K, Head]>,
-            &Phases<live::Single, Head>,
+            &Phases<lanes::Single, Head>,
         ),
     ) -> Self::Output {
         const { assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(2)) };
@@ -2896,70 +2898,5 @@ mod frequencies {
             let refusal = PairFrequencies::<Head>::new(&refused, amplitude).unwrap_err();
             assert_eq!(refusal.kind(), ErrorKind::Unsupported, "{refusal}");
         }
-    }
-}
-
-/// Each live row's queries times the FP32 temperature of its own position, rounded to BF16 once;
-/// the keys, and so the cache, keep their values.
-impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
-    crate::Module<(
-        (HeadRows<Rows, Slice, Query, Head>, K),
-        &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-    )> for QueryScale
-{
-    type Output = (HeadRows<Rows, Slice, Query, Head>, K);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key), factors): (
-            (HeadRows<Rows, Slice, Query, Head>, K),
-            &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-        ),
-    ) -> Self::Output {
-        type Grouped<Rows, Query, Head> = m![{ Groups<Rows> }, Query, Head];
-        let factors: DmTensor<f32, Chip, Cluster, Slice, m![{ Groups<Rows> }, 1 # 8]> =
-            factors.to_dm(&mut device.tdma);
-        // SAFETY: a head row's group and query coordinates only flatten into one element axis.
-        let rows = unsafe {
-            query
-                .value()
-                .view()
-                .reshape::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>()
-        };
-        let mut scaled: DmTensor<bf16, Chip, Cluster, Slice, Grouped<Rows, Query, Head>> =
-            DmTensor::new();
-        for group in 0..query.count::<Lanes<Rows>>() {
-            let factor: VrfTensor<f32, Chip, Cluster, Slice, m![1 # 8]> = device
-                .sub
-                .begin(factors.view().tile::<Groups<Rows>, 1, m![
-                    { Layout<Rows>::Selected }, 1 # 8
-                ]>(group))
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
-            device
-                .main
-                .begin(rows.clone().tile::<Groups<Rows>, 1, m![
-                    { Layout<Rows>::Selected }, Query, Head
-                ]>(group))
-                .fetch::<m![Query, Head / 8], m![Head % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Query, Head / 8], m![Head % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Query, Head / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor)
-                .vector_widen_concat::<m![Query, Head / 8], m![Head % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Head % 8 # 16]>()
-                .commit_trim::<m![Head % 8]>()
-                .commit_view(scaled.view_mut().tile::<Groups<Rows>, 1, m![
-                    { Layout<Rows>::SelectedMut }, Query, Head
-                ]>(group));
-        }
-        // SAFETY: the scaled rows keep the input's cells; only the element axes regroup.
-        let value = unsafe { scaled.reshape() };
-        (query.with(value), key)
     }
 }

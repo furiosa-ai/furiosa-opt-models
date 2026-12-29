@@ -7,12 +7,12 @@ use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
 use crate::ops;
+use crate::ops::lanes::Single;
 use crate::ops::{
     index::{gather::Gather, table::Offset},
     normalization::Normalize,
     pointwise::{activation::NewGelu, add::Add},
 };
-use crate::tensor::live::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;

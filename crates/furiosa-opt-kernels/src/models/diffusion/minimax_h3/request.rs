@@ -10,10 +10,11 @@ use crate::ops::attention::{
     flash,
     full::{PackInputs, PackPlan},
 };
-use crate::ops::collective::Pieces;
+use crate::ops::collective::{Extents, Pieces};
 use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
 use crate::ops::rotary::Rotation;
-use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs, Rows};
+use crate::tensor::live::{Live, Rows};
+use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{fmt, marker::PhantomData};
 
@@ -153,7 +154,7 @@ pub type VisibleSource<K> = HostTensor<bf16, m![K, { Symbol<flash::Span> }]>;
 pub struct BlockSpans<R, K> {
     packing: Packing,
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
-    prefix: WorkPrefix<R>,
+    prefix: Prefix<R>,
     keys: Keys<R, K>,
 }
 
@@ -177,9 +178,13 @@ impl<R: AxisName, K: AxisName> BlockSpans<R, K> {
 
     fn from_checked(packing: Packing) -> Result<Self, Error> {
         let spans = packing.spans::<R>()?;
-        let prefix = Prefix::try_over(spans.work_rows())
+        let prefix = Prefix::try_blocks(spans.work_rows())
             .ok_or_else(|| Error::invalid("work must consist of whole projection blocks"))?;
-        let prefix = FixedPrefix::new(prefix)?;
+        if !Transfers::contains(prefix.rows()) {
+            return Err(Error::invalid(
+                "work is not one of the exchange's fixed extents",
+            ));
+        }
         let keys = Keys::try_from_runs(
             0..packing.query_rows(),
             packing
@@ -204,7 +209,7 @@ impl<R: AxisName, K: AxisName> BlockSpans<R, K> {
     }
 
     pub fn prefix(&self) -> &Prefix<R> {
-        self.prefix.prefix()
+        &self.prefix
     }
 
     pub fn keys(&self) -> &Keys<R, K> {
@@ -216,7 +221,9 @@ impl<R: AxisName, K: AxisName> BlockSpans<R, K> {
     pub async fn upload(&self, device: &mut Device) -> Result<BlockInputs<R, K>, Error> {
         let spans = SpanInputs::upload(device, &self.spans).await?;
         let keys = PackInputs::upload(device, &self.keys).await?;
-        let blocks = PrefixInputs::upload(device, &self.prefix).await?;
+        let blocks = HostTensor::<i32, m![1]>::from_vec([self.prefix.blocks() as i32])
+            .to_hbm::<Chips, m![1]>(&mut device.pdma)
+            .await?;
         Ok(BlockInputs {
             spans,
             blocks,
@@ -271,7 +278,8 @@ impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
 #[derive(DeviceSend)]
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
-    blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
+    /// The checked work's blocks of [`ROW_BLOCK`] rows.
+    blocks: Value<Chips>,
     keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::MULTI_SPAN_MIN_KEYS }>,
 }
 
@@ -290,7 +298,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
     pub fn read(&self) -> BlockCall<'_, R, K> {
         BlockCall {
             spans: self.spans.read(),
-            prefix: self.blocks.read(),
+            prefix: Prefix::read_blocks(&self.blocks),
             keys: self.keys.read(),
             key_count: self.keys.flash_key_count(),
         }
@@ -301,7 +309,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
 /// reference retains its request owner; this value does not own or initialize any hidden rows.
 pub struct BlockCall<'a, R, K> {
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
-    prefix: WorkPrefix<R>,
+    prefix: Prefix<R>,
     keys: Keys<R, K>,
     key_count: &'a flash::KeyCount<K, Chips>,
 }
@@ -323,10 +331,6 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
     }
 
     pub fn prefix(&self) -> &Prefix<R> {
-        self.prefix.prefix()
-    }
-
-    pub(crate) fn prefix_work(&self) -> &WorkPrefix<R> {
         &self.prefix
     }
 
@@ -340,15 +344,13 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
 }
 
 /// A block's local initialized work, within the compiled gather allocation.
-pub type Prefix<R> = BlockPrefix<(), R, Rows<ROW_BLOCK>>;
+pub type Prefix<R> = Live<(), R, Rows<ROW_BLOCK>>;
 /// Valid semantic K/V transfers from the compact joined projection.
 pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS>;
 
 /// Whole-transfer work extents inside the Live envelope, derived from the modality geometry.
 /// These are not token buckets: every valid text length still supplies its own keys and spans.
-pub(crate) type Transfers = ExtentRange<Rows<FIRST_TRANSFER>, Rows<LAST_TRANSFER>, Rows<ROW_BLOCK>>;
-
-type WorkPrefix<R> = FixedPrefix<(), R, Transfers, Rows<ROW_BLOCK>>;
+pub(crate) type Transfers = Extents<Rows<FIRST_TRANSFER>, Rows<LAST_TRANSFER>, Rows<ROW_BLOCK>>;
 
 /// At most one valid run per modality and part. Empty part spans contribute no run.
 pub const KEY_RUNS: usize = 3 * PARTS;
@@ -361,6 +363,7 @@ mod tests {
     axes![Twenty = 20, Nineteen = 19];
     type Local = Rows<10496>;
 
+    /// Spans, prefix and keys of one request agree with the independently described row layout.
     #[test]
     fn prepared_consumers_match_the_supported_row_layout() {
         use super::super::packing::tests::RequestRows;
@@ -384,6 +387,7 @@ mod tests {
         }
     }
 
+    /// A packing whose capacity differs from the compiled rows or key spans is refused.
     #[test]
     fn preparation_refuses_capacity_mismatches_before_any_device_is_opened() {
         let source = Capacity::default().pack(77).unwrap();
@@ -401,6 +405,7 @@ mod tests {
         assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38912);
     }
 
+    /// A text capacity past the compiled maximum is refused as unsupported.
     #[test]
     fn joint_preparation_refuses_uncompiled_text_capacities() {
         let source = Capacity::new(DEFAULT_MAX_TEXT + 1)
@@ -424,7 +429,7 @@ mod device_tests {
     use crate::ops::normalization::AdaptiveRms;
     use crate::ops::pointwise::SwiGlu;
     use crate::ops::swiglu::{GateUp, Intermediate};
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tests::DEVICE;
     use flash::{Duo, Head, Span};
     use furiosa_opt_std::prelude::*;
@@ -611,7 +616,7 @@ mod device_tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(weight));
+        let norm = Norm::new(Parameter::new(weight));
         // Scale -1 makes the norm output exactly the shift. Select a different up
         // operand for each stream so an incorrect modulation table row is observable.
         let shift = HostTensor::<bf16, m![Group, Width]>::from_vec(

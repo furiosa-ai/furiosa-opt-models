@@ -162,8 +162,8 @@ impl Plan {
             );
             let table = usize::try_from(segments[row][TABLE]).expect("a table index");
             for round in 0..rounds {
-                entries[column * Round::SIZE + base + round] =
-                    ids[table + round * columns + place] * Blocks::<KvHeads, Head>::BLOCK_STRIDE;
+                entries[column * Round::SIZE + base + round] = ids[table + round * columns + place]
+                    * Blocks::<KvHeads, Head>::BLOCK_BYTES as i32;
             }
             if rounds > 0 {
                 lengths[column] = lengths[column].max(int(base + rounds));
@@ -260,11 +260,11 @@ mod tests {
 
     type Reach = Rows<1280>;
     const ROW_STRIDE: usize = <m![KvHeads, Groups, Head]>::SIZE * size_of::<bf16>();
-    const BLOCK_STRIDE: i32 = Blocks::<KvHeads, Head>::BLOCK_STRIDE;
+    const BLOCK_STRIDE: i32 = Blocks::<KvHeads, Head>::BLOCK_BYTES as i32;
     /// Block IDs a launch's decode rows hold at most.
     const TABLES: usize = 65536;
     /// Pool blocks the ID of a row's block cycles through, from 1, so ID 0 is no row's.
-    const POOL: usize = Blocks::<KvHeads, Head>::MAX_BLOCKS - 1;
+    const POOL: usize = Blocks::<KvHeads, Head>::CAPACITY - 1;
 
     /// Rows of `lengths` keys: every visible key of every row is admitted exactly once, by the
     /// lane that reads the row's query, from a block of the row (the block's ID names its row when

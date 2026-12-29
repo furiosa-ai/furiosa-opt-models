@@ -3,7 +3,7 @@
 use super::live::{Projection, Slab};
 use super::{B, Nr, Offset, Result, Rows, Sink, Source};
 use crate::ops::swiglu::product_dm;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Chips, ()> {
@@ -13,7 +13,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         device: &mut Device,
         up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
         rows: &X,
-        work: &BlockPrefix<(), X::Envelope, U>,
+        work: &Live<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         LE: M,
@@ -61,7 +61,7 @@ mod tests {
     use super::super::Passes;
     use super::*;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm, panels::normalize};
-    use crate::tensor::{Weight, scalar::Value};
+    use crate::tensor::{Parameter, scalar::Value};
     use furiosa_opt_std::runtime::launch;
 
     axes![Capacity = 512, Tile = 128, Width = 4096, Expansion = 5120];
@@ -85,7 +85,7 @@ mod tests {
             assert!(Passes::<Width, Expansion, Tile>::SIZE > 1);
             assert!(Passes::<Expansion, Width, Tile>::SIZE > 1);
         }
-        let work = BlockPrefix::<(), Capacity, Tile>::read(count);
+        let work = Live::<(), Capacity, Tile>::read_blocks(count);
         let normalized = normalize(device, norm, rows, &work);
         let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
         super::super::panels::linear_from(device, down, &product, &work)
@@ -138,7 +138,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = Norm::new(Weight::new(gain));
+        let norm = Norm::new(Parameter::new(gain));
 
         let checked_offsets = [0, 7, 63, 64, 127];
         let epsilon = f64::from(f32::from_bits(EPSILON as u32));

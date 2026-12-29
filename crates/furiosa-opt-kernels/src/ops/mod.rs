@@ -3,6 +3,11 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+pub use lanes::{Lanes, Tile};
+
+// Rows in vector packets.
+pub mod lanes;
+
 // Elementwise functions.
 pub mod pointwise;
 pub(crate) mod vector;
@@ -23,10 +28,14 @@ pub mod collective;
 pub mod index;
 pub mod reduction;
 
+/// The weighted sums of a mixture of experts.
+pub mod moe;
+
 // Image and embedding functions.
 pub mod convolution;
 pub mod embedding;
 pub mod image;
+pub mod modulation;
 
 /// A module's input taken up to its first boundary, where it returns its state; given back, the
 /// state runs the next step, and the state types refuse any other order at compile time.

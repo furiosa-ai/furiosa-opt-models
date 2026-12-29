@@ -4,8 +4,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
-    BaseModel, ForCausalLM, ForSequenceClassification, HeadNorm, ProjectedHeads, Scaled, Shape,
-    llama,
+    BaseModel, Config, ForCausalLM, ForSequenceClassification, HeadNorm, ProjectedHeads, llama,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
@@ -23,8 +22,8 @@ use crate::checkpoint::{Children, Load, Loader};
 
 // ForCausalLM
 
-impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
-    for ForCausalLM<G, Inner, Head, P, TIED>
+impl<const C: Config, Inner: Load, Head: Load, const TIED: bool> Load
+    for ForCausalLM<C, Inner, Head, TIED>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let targets: &[&str] = match TIED {
@@ -53,15 +52,17 @@ impl<G: Shape, Inner: Load, Head: Load, P, const TIED: bool> Load
     }
 }
 
-impl<Body: Load, Rotary: Load, G: Shape, const LAYERS: usize, P, H> Load
-    for BaseModel<G, Body, Rotary, LAYERS, P, H>
+impl<const C: Config, Body: Load, Rotary: Load, const LAYERS: usize, L> Load
+    for BaseModel<C, Body, Rotary, LAYERS, L>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
 }
 
-impl<Inner: Load, Score: Load, G: Shape, P> Load for ForSequenceClassification<G, Inner, Score, P> {
+impl<const C: Config, Inner: Load, Score: Load> Load
+    for ForSequenceClassification<C, Inner, Score>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
@@ -79,21 +80,15 @@ impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
     }
 }
 
-impl<Op: Load> Load for Scaled<Op> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
 impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
 }
 
-// llama::tiled::Calibration & ForCausalLM
+// llama::Calibration & ForCausalLM
 
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibration, Error> {
+fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
     for layer in 0..llama::DEPTH {
@@ -105,10 +100,10 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibra
             }
         }
     }
-    children.node(all_ok.then_some(llama::tiled::Calibration))
+    children.node(all_ok.then_some(llama::Calibration))
 }
 
-impl Load for llama::tiled::Calibration {
+impl Load for llama::Calibration {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| match l.is_optional() {
             true => l.optional(validate_calibration).map(|_| Self),
@@ -117,7 +112,7 @@ impl Load for llama::tiled::Calibration {
     }
 }
 
-impl<Mode: llama::tiled::Mode, Inner: Load> Load for llama::tiled::ForCausalLM<Mode, Inner> {
+impl<const BATCH_INVARIANT: bool, Inner: Load> Load for llama::ForCausalLM<BATCH_INVARIANT, Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

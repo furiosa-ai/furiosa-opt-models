@@ -1952,7 +1952,7 @@ mod tests {
         let physical = |logical: usize| (logical * 17 + 7) % blocks;
         let mut allocation = Blocks::<KvHeads, Head>::from_buffers([HbmBuffer::alloc(
             &mut *context,
-            blocks * Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+            blocks * Blocks::<KvHeads, Head>::BLOCK_BYTES,
         )
         .unwrap()])
         .unwrap();

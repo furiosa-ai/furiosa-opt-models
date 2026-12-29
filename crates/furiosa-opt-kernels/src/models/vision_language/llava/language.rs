@@ -7,6 +7,7 @@ use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::lanes::Single;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::multiply::Multiply;
@@ -14,7 +15,6 @@ use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, linear::Affine, normalization::RmsNorm};
 use crate::tensor::cache::Blocks;
-use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 

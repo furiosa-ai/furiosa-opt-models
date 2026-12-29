@@ -52,13 +52,13 @@ where
 /// Adds the branch output, scaled by the activated weight, to the input.
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]
-pub struct Scaled<Weight, Activation, Add> {
+pub struct Weighted<Weight, Activation, Add> {
     pub weight: Weight,
     pub activation: Activation,
     pub add: Add,
 }
 
-impl<X, Y, Weight, G, Activation, Add> Module<(&X, &Y)> for Scaled<Weight, Activation, Add>
+impl<X, Y, Weight, G, Activation, Add> Module<(&X, &Y)> for Weighted<Weight, Activation, Add>
 where
     Activation: for<'w> Module<&'w Weight, Output = G>,
     Add: for<'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), Output = X>,

@@ -17,11 +17,12 @@ use crate::ops::{
     linear::{self, Blocked, sharded::Sharded},
     normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
+    rotary::Rotary,
     swiglu,
 };
 use crate::tensor::memory::Transfer;
 use crate::tensor::{
-    Weight,
+    Parameter,
     mapping::Reshape,
     memory::{Dram, Memory},
     parallel::{Parallel, Parallelism},
@@ -43,7 +44,7 @@ pub type Embedding<P = Parallel<4>, X = Dram> = embedding::Embedding<
     Vocabulary,
     Hidden,
     Chips<P>,
-    Weight<
+    Parameter<
         m![Vocabulary, Hidden],
         Chips<P>,
         <X as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
@@ -68,7 +69,7 @@ pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
                 PerRow<Norm<Head, P, X>>,
             >,
         >,
-        decoder::Position<Group, bf16, Chips<P>>,
+        Rotary<Head, Head, bf16, Chips<P>>,
     >,
     Causal<Chips<P>, request::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
     RowParallel<Affine<Local<P, QueryWidth>, Hidden, QueryWidth, Hidden, P, X>, P>,
@@ -91,7 +92,7 @@ type Norm<W, P, X> = RmsNorm<
     W,
     EPSILON,
     Chips<P>,
-    Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
+    Parameter<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
 #[derive(Debug, DeviceSend, Transfer)]
@@ -147,8 +148,6 @@ type Heads<Width, Count, P, X> = decoder::ProjectedHeads<
     decoder::HeadView<Local<P, Count>, Head>,
 >;
 
-/// Full-head rotation and grouped-query attention geometry.
-pub type Group = decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::Chunks>;
 pub type Hidden = geometry::Hidden<5120>;
 pub type Intermediate = swiglu::Intermediate<25600>;
 pub type Groups = geometry::QueryGroups<8>;

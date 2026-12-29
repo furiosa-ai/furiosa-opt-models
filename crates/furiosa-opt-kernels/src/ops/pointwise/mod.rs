@@ -279,10 +279,12 @@ const fn window(elements: usize) -> usize {
 mod tests {
     use super::{activation::Silu, add::Add, multiply::Multiply};
     use crate::Module;
+    use crate::ops::lanes::Sixteen;
     use crate::ops::normalization::tests::random;
     use crate::ops::{index::scatter::Store, normalization::Spread};
     use crate::tensor;
-    use crate::tensor::live::{Live, Rows, Sixteen, tests::origins};
+    use crate::tensor::live::tests::origins;
+    use crate::tensor::live::{Live, Rows};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};

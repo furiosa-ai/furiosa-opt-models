@@ -2,11 +2,11 @@
 
 use crate::Module;
 use crate::ops::index::table::{self, Access, Offsets};
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::Tile;
 use crate::tensor::Chip;
-use crate::tensor::cache::Blocks;
-use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::live::{Live, Tile};
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
@@ -335,7 +335,7 @@ pub(crate) struct Read<
     I: M,
     Chips: M + 'static = Chip,
 > {
-    pub pool: Layer<&'a Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a Blocks<Heads, Head, Block, bf16, Chips>>,
     pub indices: &'a HbmTensor<i32, Chips, I>,
     pub output: PhantomData<(C, S, E)>,
 }
@@ -411,7 +411,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden;
-    use crate::tensor::live::{Eight, Single, Sixteen};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]

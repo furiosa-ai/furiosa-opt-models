@@ -1,9 +1,10 @@
-//! W4A16 tiled projections: packed weights, BF16 inputs and a late FP32 tensor scale.
-//! The panel layouts and transfer overlap follow internal PR #457 (d2186073c).
+//! Tiled NVFP4 projections: packed weights, BF16 inputs and a late FP32 tensor scale.
 
 use crate::tensor::Chip;
-use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::quantization::{BlockScaled, nvfp4};
+use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::quantization::{
+    Activations, Quantization, ScalePoint, Scaled, Shape, TensorScale,
+};
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod block;
@@ -15,23 +16,21 @@ pub mod panels;
 pub(crate) mod prefetch;
 pub mod qkv;
 
-/// The existing block-scaled form with each kernel's packed storage mapping.
+/// An NVFP4 weight in a kernel's packed storage: codes in mapping `W`, their group scales in `B`.
+/// Only the weight's tensor scale takes part in its arithmetic: loading validates the input
+/// calibration and drops it, and activations and cached keys and values stay BF16.
 /// Canonical checkpoint tensors are transposed by the host upload, never at runtime.
-pub type Weights<I, O, W, B, Space = Dram> =
-    BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<Space>, Chip, Space, W>;
-
-/// Only the weight tensor scale participates in W4A16 arithmetic. Input calibration is
-/// validated when loading and discarded; activations and cached keys/values remain BF16.
-#[derive(DeviceSend, Transfer)]
-pub struct Scales<Space: Memory = Dram> {
-    pub output: nvfp4::Held<Space>,
-}
+pub type Weights<I, O, W, B, Space = Dram> = Scaled<
+    <Space as Memory>::Tensor<f4e2m1, Chip, W>,
+    <Space as Memory>::Tensor<f8e4m3, Chip, B>,
+    { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+    (TensorScale<Space>, Shape<I, O>),
+>;
 
 #[cfg(test)]
 pub(crate) mod tests {
     // Scalar oracle and transfers shared by the child projection tests.
-    use crate::ops::linear::nvfp4::tiled::Scales;
-    use crate::tensor::quantization::nvfp4::Scale;
+    use crate::tensor::quantization::TensorScale;
     use crate::tensor::scalar::Value as Count;
     use furiosa_opt_std::prelude::*;
 
@@ -60,7 +59,7 @@ pub(crate) mod tests {
         tensor.to_host::<Shape>(pdma).await.unwrap().into_vec()
     }
 
-    async fn scalar(device: &mut Device, value: f32) -> Scale {
+    async fn scalar(device: &mut Device, value: f32) -> TensorScale {
         upload::<f32, m![1 # 8]>(&mut device.pdma, vec![value; 8]).await
     }
 
@@ -102,7 +101,7 @@ pub(crate) mod tests {
     ) -> (
         HbmTensor<f4e2m1, m![1], W>,
         HbmTensor<f8e4m3, m![1], B>,
-        Scales,
+        TensorScale,
     ) {
         weights_with::<I, O, W, B>(device, pack_weight, pack_scale, feature::<I>).await
     }
@@ -115,7 +114,7 @@ pub(crate) mod tests {
     ) -> (
         HbmTensor<f4e2m1, m![1], W>,
         HbmTensor<f8e4m3, m![1], B>,
-        Scales,
+        TensorScale,
     ) {
         let mut codes = vec![f4e2m1::from_bits(0); O::SIZE * I::SIZE];
         for output in 0..O::SIZE {
@@ -141,9 +140,7 @@ pub(crate) mod tests {
             )
             .await,
             // Only weight_scale_2=.5 applies; fractional inputs detect unwanted A4 quantization.
-            Scales {
-                output: scalar(device, 0.5).await,
-            },
+            scalar(device, 0.5).await,
         )
     }
 

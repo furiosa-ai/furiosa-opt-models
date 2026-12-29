@@ -13,7 +13,7 @@ use crate::ops::{
     rotary::Rotation,
 };
 use crate::tensor::{
-    live::{BlockPrefix, Live},
+    live::Live,
     mapping::Packet,
     memory::Dram,
     parallel::{Parallel, Parallelism},
@@ -68,7 +68,7 @@ impl Module<&Tokens> for text::Embedding<P, &Dram> {
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
-        let work = Work::read(&tokens.blocks).interval();
+        let work = Work::read_blocks(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
         for panel in 0..work.count::<KeyPanel>() {
             // SAFETY: token packets hold consecutive IDs, and the panel is packet aligned.
@@ -104,21 +104,11 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
             write: (),
             read: mask,
         };
-        let work = Work::read(&tokens.blocks);
+        let work = Work::read_blocks(&tokens.blocks);
         self.forward(device, (work.with(input), &context))
             .into_value()
     }
 }
-
-type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
-
-type PanelCount = Count<ChunkRows, KeyPanel>;
-type Panels = m![PanelCount];
-type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
-type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
-type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
 
 pub struct Prepared {
     image: Vec<u8>,
@@ -133,10 +123,6 @@ impl fmt::Debug for Prepared {
             .finish_non_exhaustive()
     }
 }
-
-const WORD: usize = size_of::<i32>();
-const IDS: usize = Packet::<i32>::SIZE * WORD;
-const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
 
 impl Prepared {
     /// The fixed allocation for prompt metadata, including padding for a full panel.
@@ -178,10 +164,24 @@ impl Prepared {
     }
 }
 
+const WORD: usize = size_of::<i32>();
+const IDS: usize = Packet::<i32>::SIZE * WORD;
+const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
+
+type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
+
+type PanelCount = Count<ChunkRows, KeyPanel>;
+type Panels = m![PanelCount];
+type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
+type Work = Live<(), ChunkRows, KeyPanel>;
+type P = Parallel<4>;
+type Chips = <P as Parallelism>::Chip;
+type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
     use text::Hidden as Width;
 
@@ -224,7 +224,7 @@ mod tests {
             .unwrap();
 
         let table = table.alias(..).unwrap().try_into().unwrap();
-        let embedding = text::Embedding::<P, &Dram>::new(Weight::new(&table));
+        let embedding = text::Embedding::<P, &Dram>::new(Parameter::new(&table));
         for count in [1, KeyPanel::SIZE, KeyPanel::SIZE + 1, ChunkRows::SIZE] {
             let ids: Vec<i32> = (0..count)
                 .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)
@@ -269,6 +269,7 @@ mod tests {
         }
     }
 
+    /// The image holds the panel count, then the tokens in order, then zeros.
     #[test]
     fn encodes_panel_count_and_preserves_token_order() {
         for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
@@ -290,6 +291,7 @@ mod tests {
         }
     }
 
+    /// Empty, out-of-vocabulary or oversized prompts and capacities out of range are refused.
     #[test]
     fn validates_formatted_tokens_before_device_allocation() {
         for tokens in [

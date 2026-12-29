@@ -4,14 +4,14 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::modules::feedforward::moe::Normalize;
-use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::lanes::Single;
+use crate::ops::moe::{Normalize, Reduce};
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;
@@ -22,7 +22,6 @@ use crate::ops::{
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
-use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;

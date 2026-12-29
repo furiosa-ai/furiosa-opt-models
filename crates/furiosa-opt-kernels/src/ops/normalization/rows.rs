@@ -3,7 +3,7 @@
 use super::Spread;
 use super::panels::DeferredHeadNorm;
 use crate::Module;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
@@ -27,10 +27,10 @@ where
     }
 }
 
-impl<X, R: AxisName, T: AxisName, Norm: Clone> Module<BlockPrefix<X, R, T>> for PerRow<Norm> {
+impl<X, R: AxisName, T: AxisName, Norm: Clone> Module<Live<X, R, T>> for PerRow<Norm> {
     type Output = DeferredHeadNorm<X, R, T, Norm>;
 
-    fn forward(&self, _: &mut Device, input: BlockPrefix<X, R, T>) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: Live<X, R, T>) -> Self::Output {
         DeferredHeadNorm::new(input, self.0.clone())
     }
 }

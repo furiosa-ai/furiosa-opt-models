@@ -5,6 +5,7 @@ use crate::Module;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::{attention, feedforward, transformer};
 use crate::ops::attention::Attention;
+use crate::ops::lanes::Single;
 use crate::ops::{
     embedding::Lookup,
     index::table::Offset,
@@ -12,7 +13,6 @@ use crate::ops::{
     normalization::{LayerNorm, Normalize},
     pointwise::{activation::QuickGelu, add::Add},
 };
-use crate::tensor::live::Single;
 pub use crate::tensor::memory::Ids;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;

@@ -5,11 +5,11 @@ use super::prefix::windows;
 use super::subtract::Subtract;
 use super::sum::Windowed;
 use crate::Module;
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 type Shape<R, W> = m![R, W];
-type Operands<'a, D, R, W, C, B> = BlockPrefix<
+type Operands<'a, D, R, W, C, B> = Live<
     (
         &'a HbmTensor<D, C, Shape<R, W>>,
         &'a HbmTensor<D, C, Shape<R, W>>,
@@ -58,7 +58,7 @@ mod tests {
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, rounding_terms,
     };
-    use crate::tensor::{live::BlockPrefix, scalar::Value};
+    use crate::tensor::{live::Live, scalar::Value};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     axes![Capacity = 256, Block = 64];
@@ -71,7 +71,7 @@ mod tests {
         blocks: &Value<Chips>,
         (sum, difference): (&mut Input, &mut Input),
     ) {
-        let prefix = BlockPrefix::<(), Capacity, Block>::read(blocks);
+        let prefix = Live::<(), Capacity, Block>::read_blocks(blocks);
         let operands = prefix.with((left, right));
         let added = Add.forward(&mut *device, &operands);
         let subtracted = Subtract.forward(&mut *device, &operands);
@@ -90,7 +90,7 @@ mod tests {
         let sentinel = bf16::from_f32(-9.0);
         for rows in [0, 64, 128, 192, Capacity::SIZE] {
             let active = rows * ReferenceFeatures::SIZE;
-            let prefix = BlockPrefix::<(), Capacity, Block>::try_over(rows).unwrap();
+            let prefix = Live::<(), Capacity, Block>::try_blocks(rows).unwrap();
             let mut source_left = left.clone();
             let mut source_right = right.clone();
             for chip in 0..4 {

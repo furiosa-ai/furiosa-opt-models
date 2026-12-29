@@ -6,7 +6,7 @@ use crate::tensor::memory::Transfer;
 use crate::{
     Module,
     tensor::{
-        live::{BlockPrefix, Live, Partitioned},
+        live::Live,
         parallel::{Parallel, Part},
     },
 };
@@ -148,28 +148,10 @@ where
     }
 }
 
-/// Gather only tiles intersecting each chip's live interval, retaining the capacity stride
-/// between the gathered parts. A partial tile may also transfer padding; only the returned
-/// intervals are live. Empty intervals transfer no rows.
-impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Live<&Rows<D, N, S, W>, S>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
-where
-    D: MaterializableScalar,
-    S: AxisName,
-    W: AxisName,
-    [Fresh<Tile<D, N, W, T>>; K]: Default,
-{
-    type Output = Partitioned<Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>;
-
-    fn forward(&self, device: &mut Device, input: &'x Live<&Rows<D, N, S, W>, S>) -> Self::Output {
-        let interval = input.with(());
-        Partitioned::new(self.tiles(device, input.value(), interval), interval)
-    }
-}
-
-/// Preserve the checked block-prefix contract while gathering its independently arriving tiles.
+/// Gathers only the tiles that hold live rows. The gathered parts keep their capacity stride, so
+/// each part holds these live rows inside its own `S` rows; a partial tile may also carry padding.
 impl<'x, D, S, W, B, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x BlockPrefix<&Rows<D, N, S, W>, S, B>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x Live<&Rows<D, N, S, W>, S, B>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,
@@ -177,12 +159,12 @@ where
     B: AxisName,
     [Fresh<Tile<D, N, W, T>>; K]: Default,
 {
-    type Output = BlockPrefix<Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>, S, B>;
+    type Output = Live<Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>, S, B>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x BlockPrefix<&Rows<D, N, S, W>, S, B>,
+        input: &'x Live<&Rows<D, N, S, W>, S, B>,
     ) -> Self::Output {
         input.with(self.tiles(device, input.value(), input.interval()))
     }

@@ -3,11 +3,10 @@
 use super::{InDm, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
-use crate::ops::normalization::span::{Selection, Span};
+use crate::ops::normalization::span::{Fill, Selection, Span};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
-use crate::ops::reduction;
 use crate::tensor::Chip;
-use crate::tensor::live::{Fill, Live, OnTile, Rows, Spill};
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -32,7 +31,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
             hidden,
             rows: &self.rows,
         };
-        let rows = selection.fill(&mut *context, tile);
+        let rows = Fill.forward(&mut *context, (&selection, tile));
         Store.forward(&mut *context, &rows)
     }
 
@@ -65,7 +64,8 @@ where
     I: Borrow<HbmTensor<i32, Chip, m![V]>>,
 {
     /// The tokens of the rows `selected` names among a launch's normalized rows `hidden`, a span
-    /// a trip, into `tokens`; called once the rows' last effect is issued.
+    /// a trip, into `tokens`; called once the rows' last effect is issued. Each tile is gathered
+    /// straight into the head's operand, so the rows must already hold the final norm.
     pub(crate) fn read<Capacity: AxisName>(
         &self,
         context: &mut Device,
@@ -74,35 +74,6 @@ where
         tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
     ) {
         self.read_with(context, hidden, selected, tokens, ());
-    }
-
-    /// Gather each selected tile directly into its head operand. The channel-scaled Llama
-    /// decoder has already applied final RMSNorm to its hidden rows.
-    pub(crate) fn read_gathered<Capacity: AxisName>(
-        &self,
-        device: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-    ) {
-        let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
-        for index in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(index);
-            let head = self.to_dm(device);
-            tile.tiles::<_, Rows<128>, Rows<64>, Rows<8>>(
-                device,
-                &mut Gathered {
-                    selection: &selection,
-                    head: &head,
-                    tokens: &mut *tokens,
-                    tile,
-                },
-            );
-        }
     }
 
     /// Gather only the requested rows, normalizing each 8/64/128-row head tile. Limiting
@@ -136,34 +107,21 @@ where
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
             let head = self.to_dm(&mut *context);
+            let read = Reader {
+                selection: &selection,
+                prepare: &prepare,
+                head: &head,
+                tile,
+            };
             tile.tiles::<_, Rows<128>, Rows<64>, Rows<8>>(
-                &mut *context,
-                &mut Tiles {
-                    selection: &selection,
-                    prepare: &prepare,
-                    head: &head,
-                    tokens: &mut *tokens,
-                    tile,
-                },
+                &mut (&mut *context, &mut *tokens),
+                (
+                    |(device, tokens), index| read.tile::<Rows<128>>(device, tokens, index),
+                    |(device, tokens), index| read.tile::<Rows<64>>(device, tokens, index),
+                    |(device, tokens), index| read.tile::<Rows<8>>(device, tokens, index),
+                ),
             );
         }
-    }
-}
-
-struct Gathered<'a, Width: AxisName, V: AxisName, Capacity: AxisName> {
-    selection: &'a Selection<'a, Width, Capacity>,
-    head: &'a InDm<'a, Width, V>,
-    tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
-    tile: Live<(), Capacity>,
-}
-
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName> OnTile<Device, R>
-    for Gathered<'_, Width, V, Capacity>
-{
-    fn run(&mut self, device: &mut Device, index: usize) {
-        let rows = self.selection.gather::<R>(device, self.tile, index);
-        let selected = self.head.forward(device, &rows);
-        self.tokens.spill(device, &selected, (self.tile, index));
     }
 }
 
@@ -182,39 +140,32 @@ impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, E
     }
 }
 
-/// One span's tiles of the selected rows: each gathered and read by the head, and its tokens
-/// stored where its rows sit among the launch's.
-struct Tiles<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
+/// Reads the tokens of one span of the selected rows, a tile at a time.
+struct Reader<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
     selection: &'a Selection<'a, Width, Capacity>,
     prepare: &'a P,
     head: &'a InDm<'a, Width, V>,
-    tokens: &'a mut HbmTensor<i32, Chip, m![Capacity]>,
     tile: Live<(), Capacity>,
 }
 
-impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
-    OnTile<Device, R> for Tiles<'_, Width, V, Capacity, P>
+impl<Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<Width>>
+    Reader<'_, Width, V, Capacity, P>
 {
-    fn run(&mut self, device: &mut Device, index: usize) {
+    /// Gathers tile `index` of `R` rows, reads it by the head, and stores its tokens where its
+    /// rows sit among the launch's selected ones.
+    fn tile<R: AxisName>(
+        &self,
+        device: &mut Device,
+        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
+        index: usize,
+    ) {
         let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
         let rows = self.prepare.apply(device, rows);
         let selected = self.head.forward(&mut *device, &rows);
-        self.tokens.spill(device, &selected, (self.tile, index));
-    }
-}
-
-/// Tile `index` of a span's tokens, stored where its rows sit among the launch's selected rows.
-impl<'a, Capacity: AxisName, R: AxisName>
-    Spill<Device, &'a reduction::Selected<R>, (Live<(), Capacity>, usize)>
-    for HbmTensor<i32, Chip, m![Capacity]>
-{
-    fn spill(
-        &mut self,
-        context: &mut Device,
-        tokens: &'a reduction::Selected<R>,
-        (tile, index): (Live<(), Capacity>, usize),
-    ) {
-        Store.forward(context, (tokens, (self, tile.start() / R::SIZE + index)));
+        Store.forward(
+            device,
+            (&selected, (tokens, self.tile.start() / R::SIZE + index)),
+        );
     }
 }
 
@@ -225,7 +176,7 @@ mod tests {
     use crate::ops::linear::Affine;
     use crate::ops::normalization::tests::blocked;
     use crate::ops::reduction::Argmax;
-    use crate::tensor::Weight;
+    use crate::tensor::Parameter;
     use crate::tests::DEVICE;
 
     axes![Hidden = 4096, Padded = 152064];
@@ -437,7 +388,7 @@ mod tests {
         let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax);
         let mut gain = vec![bf16::from_f32(1.0); Hidden::SIZE];
         gain[0] = bf16::from_f32(gains[0]);
-        let norm = RmsNorm::new(Weight::new(
+        let norm = RmsNorm::new(Parameter::new(
             HostTensor::<bf16, m![Hidden]>::from_vec(gain)
                 .to_hbm(&mut device.pdma)
                 .await

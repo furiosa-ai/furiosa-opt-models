@@ -1,16 +1,14 @@
 use super::{geometry, gqa};
 use crate::Module;
+use crate::ops::lanes;
+use crate::ops::lanes::Lanes;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
 use crate::ops::vector;
 use crate::tensor::Chip;
-use crate::tensor::live::{self, Lanes, Live};
-use crate::tensor::mapping::RowGroups as Layout;
-use crate::tensor::memory::Memory;
-use crate::tensor::quantization::{
-    BlockScaled,
-    nvfp4::{Held, Late, Scale, Scales},
-};
+use crate::tensor::live::Live;
+use crate::tensor::quantization::{GroupScales, Quantization, Scaled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -21,7 +19,7 @@ type QWidth = geometry::QueryWidth<4096>;
 axes![Term = 2];
 
 /// Rows one contraction pass holds: the switched input pads its row groups to two.
-type Tile<Rows> = live::Tile<Rows, 16>;
+type Tile<Rows> = lanes::Tile<Rows, 16>;
 
 type Cluster = m![QWidth / 2048];
 type ProjectionSlices = m![Hidden / 32, QWidth % 2048 / 1024];
@@ -282,13 +280,12 @@ impl<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    Space: Memory,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, Space>
-where
-    Space::Tensor<f8e4m3, Chip, m![Hidden, QWidth]>:
-        Borrow<HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>>,
-    Space::Tensor<f32, Chip, m![Hidden, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Hidden, 1 # 8]>>,
+    for Scaled<
+        HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>,
+        HbmTensor<f32, Chip, m![Hidden, 1 # 8]>,
+        { Quantization::Fp8Channel },
+    >
 {
     type Output = Live<Spread<Hidden, Rows>, Rows>;
 
@@ -312,25 +309,16 @@ impl<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    A,
-    Space: Memory,
+    const Q: Quantization,
+    Extra,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<
-        QWidth,
-        Hidden,
-        f4e2m1,
-        f8e4m3,
-        Scales<QWidth, Hidden>,
-        Late<A, Space>,
-        Chip,
-        Space,
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<QWidth, Hidden>>,
+        Q,
+        Extra,
     >
 where
-    Space::Tensor<f4e2m1, Chip, m![Hidden, QWidth]>:
-        Borrow<HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<QWidth, Hidden>>:
-        Borrow<HbmTensor<f8e4m3, Chip, Scales<QWidth, Hidden>>>,
-    Held<Space>: Borrow<Scale>,
     Self: Module<
             (
                 Live<PhantomData<Rows>, Rows>,
@@ -430,10 +418,10 @@ where
 mod tests {
     use super::*;
     use crate::ops::attention::tests::{Head, KvHeads};
+    use crate::ops::lanes::Sixteen;
     use crate::ops::linear::nvfp4::tests::projection;
     use crate::ops::normalization::{RowMajor, tests::random};
-    use crate::tensor::live::Sixteen;
-    use crate::tensor::quantization::nvfp4::W4A16;
+    use crate::tensor::quantization::{Activations, ScalePoint};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -553,8 +541,13 @@ mod tests {
             .map(|seed| f8e4m3::from_f32(2f32.powf(6.0 * seed.to_f32() + 2.0)))
             .collect();
         let weight_scale_2 = 0.00017293295240961015;
-        let output =
-            projection::<Q, H, _>(&mut device, &codes, &scales, W4A16, weight_scale_2).await;
+        let output = projection::<
+            Q,
+            H,
+            _,
+            { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+        >(&mut device, &codes, &scales, (), weight_scale_2)
+        .await;
         let input = HostTensor::<bf16, m![Sixteen, KvHeads, G, Head]>::from_vec(attended.clone())
             .to_hbm::<Chip, m![Sixteen, KvHeads, G, Head]>(&mut device.pdma)
             .await

@@ -507,7 +507,7 @@ mod tests {
             let history = items::history(row, length(row).max(1));
             let last = firsts[history] + items::keys(history).div_ceil(Block::SIZE) - 1;
             let used = length(row).div_ceil(Block::SIZE).max(1);
-            (last - at.min(used - 1)) as i32 * Blocks::<KvHeads, Head>::BLOCK_STRIDE
+            (last - at.min(used - 1)) as i32 * Blocks::<KvHeads, Head>::BLOCK_BYTES as i32
         };
         let table: Vec<i32> = (0..rows * windows * slots).map(block).collect();
         let counts: Vec<i32> = (0..windows * rows)

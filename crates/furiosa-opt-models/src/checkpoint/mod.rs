@@ -376,6 +376,15 @@ impl<'a> View<'a> {
                 reason: "the checkpoint is quantized already, so it loads its own weights".into(),
             });
         }
+        if !matches!(
+            quantization,
+            Quantization::Fp8Tensor | Quantization::Fp8Channel
+        ) {
+            return Err(Error::Unsupported {
+                name: "quantization".into(),
+                reason: format!("a load quantizes to FP8 by tensor or channel, not {quantization}"),
+            });
+        }
         Ok(Self {
             quantization: Some(quantization),
             ..self

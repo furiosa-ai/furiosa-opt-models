@@ -15,6 +15,7 @@ use crate::{
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
+pub use prefix::Extents;
 
 mod gather;
 pub mod packed;
@@ -50,10 +51,12 @@ impl<D: Scalar, R: AxisName, W: AxisName> Module<HbmTensor<D, m![1], m![R, W]>>
 }
 
 /// One chip's rows of a launch are already the sum.
-impl<X, R> Module<Live<X, R>> for AllReduce<Parallel<1>> {
-    type Output = Live<X, R>;
+impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>>
+    for AllReduce<Parallel<1>>
+{
+    type Output = Live<DmTensor<D, m![1], C, S, E>, R>;
 
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
         input
     }
 }

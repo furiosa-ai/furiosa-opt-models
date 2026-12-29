@@ -1,7 +1,7 @@
 use super::*;
 use crate::ops::linear::query::group::PairOrTile;
+use crate::ops::normalization::span::Spill;
 use crate::ops::rotary::group::{OutputHalf, Rotated};
-use crate::tensor::live::Spill;
 
 /// A launch's query rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
 type QueryRows<All, KvHeads, Groups, Head> = HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>;
@@ -9,9 +9,11 @@ type QueryRows<All, KvHeads, Groups, Head> = HbmTensor<bf16, Chip, m![All, KvHea
 /// A launch's key or value rows in HBM: `KvHeads` heads of `Head` features a row.
 type HeadRows<All, KvHeads, Head> = HbmTensor<bf16, Chip, m![All, KvHeads, Head]>;
 
+/// A launch's key rows, then its value rows, in HBM.
+type Retained<All, KvHeads, Head> = (HeadRows<All, KvHeads, Head>, HeadRows<All, KvHeads, Head>);
+
 /// The rotated queries of a group's tiles from row `start`.
 impl<
-    'r,
     G: Group,
     Heads: AxisName,
     Half: AxisName,
@@ -20,23 +22,29 @@ impl<
     Groups: AxisName,
     Head: AxisName,
 >
-    Spill<
-        Device,
-        &'r Rotated<Cluster<Heads>, QuerySlices<G, Heads>, QueryLocal<G, Heads>, Half>,
+    Module<(
+        &mut QueryRows<All, KvHeads, Groups, Head>,
+        &Rotated<Cluster<Heads>, QuerySlices<G, Heads>, QueryLocal<G, Heads>, Half>,
         usize,
-    > for QueryRows<All, KvHeads, Groups, Head>
+    )> for Spill
 {
-    fn spill(
-        &mut self,
+    type Output = ();
+
+    fn forward(
+        &self,
         context: &mut Device,
-        rows: &'r Rotated<Cluster<Heads>, QuerySlices<G, Heads>, QueryLocal<G, Heads>, Half>,
-        start: usize,
+        (place, rows, start): (
+            &mut QueryRows<All, KvHeads, Groups, Head>,
+            &Rotated<Cluster<Heads>, QuerySlices<G, Heads>, QueryLocal<G, Heads>, Half>,
+            usize,
+        ),
     ) {
         const { assert!(KvHeads::SIZE * Groups::SIZE == Heads::SIZE) };
         // SAFETY: the KV heads' query groups are the query heads, the head the output half and
         // feature coordinates, in HBM order.
         let query = unsafe {
-            self.view_mut()
+            place
+                .view_mut()
                 .reshape::<Chip, m![All, Heads, OutputHalf, Half]>()
         };
         // SAFETY: BF16 names the same reduced slices as the FP8 contraction.
@@ -49,40 +57,59 @@ impl<
 }
 
 /// The rotated queries of a period of a pair of tiles or of a single tile.
-impl<'r, P, S, All: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
-    Spill<Device, &'r PairOrTile<P, S>, usize> for QueryRows<All, KvHeads, Groups, Head>
+impl<'p, 'r, P, S, All: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>
+    Module<(
+        &'p mut QueryRows<All, KvHeads, Groups, Head>,
+        &'r PairOrTile<P, S>,
+        usize,
+    )> for Spill
 where
-    Self: Spill<Device, &'r P, usize> + Spill<Device, &'r S, usize>,
+    Self: Module<(&'p mut QueryRows<All, KvHeads, Groups, Head>, &'r P, usize), Output = ()>
+        + Module<(&'p mut QueryRows<All, KvHeads, Groups, Head>, &'r S, usize), Output = ()>,
 {
-    fn spill(&mut self, context: &mut Device, rows: &'r PairOrTile<P, S>, start: usize) {
+    type Output = ();
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        (place, rows, start): (
+            &'p mut QueryRows<All, KvHeads, Groups, Head>,
+            &'r PairOrTile<P, S>,
+            usize,
+        ),
+    ) {
         match rows {
-            PairOrTile::Pair(rows) => self.spill(context, rows, start),
-            PairOrTile::Tile(rows) => self.spill(context, rows, start),
+            PairOrTile::Pair(rows) => self.forward(context, (place, rows, start)),
+            PairOrTile::Tile(rows) => self.forward(context, (place, rows, start)),
         }
     }
 }
 
 /// The values, then the rotated keys, of a group's tiles from row `start`.
-impl<'r, G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisName>
-    Spill<
-        Device,
+impl<G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisName>
+    Module<(
+        &mut Retained<All, KvHeads, Head>,
         (
-            &'r Rotated<Cluster<KvHeads>, PairSlices<G, KvHeads>, PairLocal<KvHeads>, Half>,
-            &'r Pairs<G, KvHeads, Head>,
+            &Rotated<Cluster<KvHeads>, PairSlices<G, KvHeads>, PairLocal<KvHeads>, Half>,
+            &Pairs<G, KvHeads, Head>,
         ),
         usize,
-    > for (HeadRows<All, KvHeads, Head>, HeadRows<All, KvHeads, Head>)
+    )> for Spill
 {
-    fn spill(
-        &mut self,
+    type Output = ();
+
+    fn forward(
+        &self,
         context: &mut Device,
-        (keys, values): (
-            &'r Rotated<Cluster<KvHeads>, PairSlices<G, KvHeads>, PairLocal<KvHeads>, Half>,
-            &'r Pairs<G, KvHeads, Head>,
+        ((key, value), (keys, values), start): (
+            &mut Retained<All, KvHeads, Head>,
+            (
+                &Rotated<Cluster<KvHeads>, PairSlices<G, KvHeads>, PairLocal<KvHeads>, Half>,
+                &Pairs<G, KvHeads, Head>,
+            ),
+            usize,
         ),
-        start: usize,
     ) {
-        let (key, value) = self;
         // SAFETY: BF16 names the same reduced slices as the FP8 contraction.
         let values = unsafe {
             values.view().reshape::<Chip, Cluster<KvHeads>, Reduced<G, KvHeads, G::Copies>,
@@ -105,24 +132,46 @@ impl<'r, G: Group, Half: AxisName, All: AxisName, KvHeads: AxisName, Head: AxisN
 
 /// The values and rotated keys of a period of a pair of tiles or of a single tile; a period's
 /// keys and values share its geometry, so no other pairing occurs.
-impl<'r, KP, KS, VP, VS, All: AxisName, KvHeads: AxisName, Head: AxisName>
-    Spill<Device, (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>), usize>
-    for (HeadRows<All, KvHeads, Head>, HeadRows<All, KvHeads, Head>)
+impl<'p, 'r, KP, KS, VP, VS, All: AxisName, KvHeads: AxisName, Head: AxisName>
+    Module<(
+        &'p mut Retained<All, KvHeads, Head>,
+        (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>),
+        usize,
+    )> for Spill
 where
-    Self: Spill<Device, (&'r KP, &'r VP), usize> + Spill<Device, (&'r KS, &'r VS), usize>,
+    Self: Module<
+            (
+                &'p mut Retained<All, KvHeads, Head>,
+                (&'r KP, &'r VP),
+                usize,
+            ),
+            Output = (),
+        > + Module<
+            (
+                &'p mut Retained<All, KvHeads, Head>,
+                (&'r KS, &'r VS),
+                usize,
+            ),
+            Output = (),
+        >,
 {
-    fn spill(
-        &mut self,
+    type Output = ();
+
+    fn forward(
+        &self,
         context: &mut Device,
-        rows: (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>),
-        start: usize,
+        (place, rows, start): (
+            &'p mut Retained<All, KvHeads, Head>,
+            (&'r PairOrTile<KP, KS>, &'r PairOrTile<VP, VS>),
+            usize,
+        ),
     ) {
         match rows {
             (PairOrTile::Pair(keys), PairOrTile::Pair(values)) => {
-                self.spill(context, (keys, values), start)
+                self.forward(context, (place, (keys, values), start))
             }
             (PairOrTile::Tile(keys), PairOrTile::Tile(values)) => {
-                self.spill(context, (keys, values), start)
+                self.forward(context, (place, (keys, values), start))
             }
             _ => {}
         }

@@ -5,8 +5,8 @@
 use super::*;
 use crate::ops::linear::lora;
 use crate::ops::linear::{Matrix, fp8};
-use crate::tensor::Weight;
-use crate::tensor::live::Fill;
+use crate::ops::normalization::span::Fill;
+use crate::tensor::Parameter;
 use crate::tensor::memory::Dram;
 
 /// A launch's attended rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
@@ -16,7 +16,7 @@ type Attended<Reach, KvHeads, Groups, Head> =
 /// The output projection's channel-scaled weight: `Hidden` rows over `QWidth` inputs, the E4M3
 /// codes and the FP32 scale of each row in memory `Space`.
 pub type ChannelScaled<QWidth, Hidden, Space = Dram> =
-    Weight<m![Hidden, QWidth], Chip, fp8::ChannelScaled<QWidth, Hidden, Space>>;
+    Parameter<m![Hidden, QWidth], Chip, fp8::ChannelScaled<QWidth, Hidden, Space>>;
 
 impl<W> Affine<W, ()> {
     /// Span tile `tile` of the `attended` rows projected through HBM into the span's rows: the
@@ -43,7 +43,7 @@ impl<W> Affine<W, ()> {
         let live = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
         let mut lines = HbmTensor::<bf16, Chip, m![Span, Hidden]>::new();
         self.forward(&mut *device, (live, &attended, &mut lines));
-        lines.fill(device, Live::all().subrange(0, tile.rows()))
+        Fill.forward(device, (&lines, Live::all().subrange(0, tile.rows())))
     }
 }
 

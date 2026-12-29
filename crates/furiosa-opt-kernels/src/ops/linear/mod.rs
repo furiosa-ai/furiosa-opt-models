@@ -14,10 +14,11 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::lanes;
+use crate::ops::lanes::Lanes;
 use crate::ops::normalization::Spread;
-use crate::tensor::Weight;
-use crate::tensor::live::{Lanes, Live};
-use crate::tensor::mapping;
+use crate::tensor::Parameter;
+use crate::tensor::live::Live;
 
 pub mod affine;
 mod decode;
@@ -52,7 +53,7 @@ pub struct Linear<
 
 impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
     /// Retain the BF16 [Out, In] coefficients in their storage form without copying them.
-    pub fn new(weight: Weight<m![Out, In], Chips, T>) -> Self {
+    pub fn new(weight: Parameter<m![Out, In], Chips, T>) -> Self {
         Self {
             affine: Affine::new(weight.into_tensor(), ()),
             shape: PhantomData,
@@ -93,7 +94,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -120,7 +121,7 @@ where
         self.affine.forward(
             device,
             (live.with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -351,7 +352,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -377,7 +378,7 @@ where
             (
                 input.with(PhantomData::<Rows>),
                 input.value().view(),
-                |at| mapping::RowGroups::<Rows>::group(input.value().view(), at),
+                |at| lanes::RowGroups::<Rows>::group(input.value().view(), at),
             ),
         )
         .view()
@@ -392,14 +393,16 @@ pub(crate) mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use crate::ops::attention::geometry;
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::linear::kernel::Input;
     use crate::ops::linear::{self};
     use crate::ops::normalization::RowMajor;
     use crate::ops::normalization::tests::{blocked, random as values};
-    use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
+    use crate::tensor::live;
+    use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{Module, ops::linear::Linear, tensor::Weight};
+    use crate::{Module, ops::linear::Linear, tensor::Parameter};
     use core::marker::PhantomData;
 
     struct Fixture;
@@ -423,7 +426,7 @@ pub(crate) mod tests {
             let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
             let widened = |values: &[bf16]| values.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
             let (rows, coefficients) = (widened(&inputs), widened(&weight));
-            let linear: Linear<In, Out> = Linear::new(Weight::new(
+            let linear: Linear<In, Out> = Linear::new(Parameter::new(
                 HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                     .to_hbm(&mut device.pdma)
                     .await
@@ -924,7 +927,7 @@ pub(crate) mod tests {
                 })
             })
             .collect();
-        let linear: Linear<In, Out> = Linear::new(Weight::new(
+        let linear: Linear<In, Out> = Linear::new(Parameter::new(
             HostTensor::<bf16, m![Out, In]>::from_vec(weight)
                 .to_hbm(&mut device.pdma)
                 .await

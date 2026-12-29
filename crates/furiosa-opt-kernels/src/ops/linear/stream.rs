@@ -9,13 +9,13 @@
 
 use crate::Module;
 use crate::ops::index::gather;
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::Tile;
 use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::reduction::Candidates;
 use crate::tensor::Chip;
-use crate::tensor::live::Tile;
-use crate::tensor::mapping::RowGroups as Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

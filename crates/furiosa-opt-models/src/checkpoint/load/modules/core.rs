@@ -61,7 +61,9 @@ impl<Weight: Load, Activation: Load, Mask: Load, Add: Load> Load
     }
 }
 
-impl<Weight: Load, Activation: Load, Add: Load> Load for residual::Scaled<Weight, Activation, Add> {
+impl<Weight: Load, Activation: Load, Add: Load> Load
+    for residual::Weighted<Weight, Activation, Add>
+{
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

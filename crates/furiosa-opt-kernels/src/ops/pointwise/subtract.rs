@@ -66,7 +66,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
 pub(super) mod tests {
     use super::Subtract;
     use crate::Module;
-    use crate::tensor::live::{Eight, Single};
+    use crate::ops::lanes::{Eight, Single};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     // Preserve the original numerical test geometry: three windows of 224 slices x 512 elements.

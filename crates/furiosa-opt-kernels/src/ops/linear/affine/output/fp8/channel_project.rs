@@ -47,11 +47,13 @@ pub struct Landed<
 impl<
     Hidden: AxisName,
     QWidth: AxisName,
-    F: quantize::Tokens,
+    const F: Quantization,
     S: MaterializableScalar + FetchCast<f32>,
 > Module<Begin<Staged<Hidden, QWidth, S>>> for Stored<Hidden, QWidth, F, S>
+where
+    Format<F>: Tokens,
 {
-    type Output = Landed<Hidden, QWidth, Span, F::Scale, S>;
+    type Output = Landed<Hidden, QWidth, Span, <Format<F> as Tokens>::Scale, S>;
 
     fn forward(
         &self,
@@ -75,18 +77,20 @@ impl<H: AxisName, Q: AxisName> Module<&mut Landed<H, Q, Span, f32, bf16>>
     fn forward(&self, device: &mut Device, landed: &mut Landed<H, Q, Span, f32, bf16>) {
         let (weight, scales) = &mut landed.staged.weight;
         self.weight
-            .1
+            .scales
             .view()
             .to_dm_view(&mut device.tdma, scales.view_mut());
         self.weight
-            .0
+            .codes
             .view()
             .to_dm_view(&mut device.tdma, weight.view_mut());
     }
 }
 
-impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + FetchCast<f32>>
+impl<H: AxisName, Q: AxisName, const F: Quantization, S: MaterializableScalar + FetchCast<f32>>
     Stored<H, Q, F, S>
+where
+    Format<F>: Tokens,
 {
     /// Land O's input first. The residual can then land while the first projection pass runs.
     pub(crate) fn begin_span<
@@ -99,7 +103,7 @@ impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + Fe
     >(
         &self,
         context: &mut Device,
-        landed: &mut Landed<H, Q, Span, F::Scale, S>,
+        landed: &mut Landed<H, Q, Span, <Format<F> as Tokens>::Scale, S>,
         attended: &Attended<Reach, KvHeads, Groups, Head>,
         tile: Live<(), Capacity>,
         after_rows: impl FnOnce(&mut Device) -> T,
@@ -114,7 +118,7 @@ impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + Fe
         let mut scales = ReplicatedScales::new();
         let resident = Module::forward(&contract::Stage, &mut *context, weight);
         let waves = (rows + 31) / 32;
-        F::first(context, &in_dm, (&mut source, &mut scales), rows);
+        Format::<F>::first(context, &in_dm, (&mut source, &mut scales), rows);
         let (whole, tail) = (waves / 4, waves % 4);
         let first = (whole + 3) / 4;
         // One pass of eight rows when no whole block exists.
@@ -127,7 +131,7 @@ impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + Fe
                 ((&resident, &source), (&mut partial, 0)),
             );
         } else {
-            F::pass(context, &resident, &source, &mut partial, 0, rows);
+            Format::<F>::pass(context, &resident, &source, &mut partial, 0, rows);
         }
         landed.first = Some((
             in_dm,
@@ -152,15 +156,16 @@ impl<
     KvHeads,
     Groups,
     Head,
-    F: quantize::Tokens,
+    const F: Quantization,
     S: MaterializableScalar + FetchCast<f32>,
 >
     Module<(
-        &'l mut Landed<Hidden, QWidth, Span, F::Scale, S>,
+        &'l mut Landed<Hidden, QWidth, Span, <Format<F> as Tokens>::Scale, S>,
         &'a Attended<Reach, KvHeads, Groups, Head>,
         Live<(), Capacity>,
     )> for Stored<Hidden, QWidth, F, S>
 where
+    Format<F>: Tokens,
     Hidden: AxisName,
     QWidth: AxisName,
     Capacity: AxisName,
@@ -175,7 +180,7 @@ where
         &self,
         context: &mut Device,
         (landed, attended, tile): (
-            &'l mut Landed<Hidden, QWidth, Span, F::Scale, S>,
+            &'l mut Landed<Hidden, QWidth, Span, <Format<F> as Tokens>::Scale, S>,
             &'a Attended<Reach, KvHeads, Groups, Head>,
             Live<(), Capacity>,
         ),
@@ -194,7 +199,7 @@ where
                 let [waves, whole, tail, first, single] = counts;
                 let channels = &staged.weight.1;
                 if waves > 4 {
-                    F::rest(context, &in_dm, (&mut source, &mut scales), rows);
+                    Format::<F>::rest(context, &in_dm, (&mut source, &mut scales), rows);
                 }
                 for block in 0..3 * whole / 4 {
                     Module::forward(
@@ -204,7 +209,7 @@ where
                     );
                 }
                 for wave in 0..(tail + 3 + first) % 4 {
-                    F::pass(
+                    Format::<F>::pass(
                         context,
                         &resident,
                         &source,
@@ -213,8 +218,14 @@ where
                         rows,
                     );
                 }
-                landed.second = Some(exchange::<Hidden, QWidth, F::Scale, S, F::Packet>(
-                    context, &partial, &scales, channels, rows, waves,
+                landed.second = Some(exchange::<
+                    Hidden,
+                    QWidth,
+                    <Format<F> as Tokens>::Scale,
+                    S,
+                    <Format<F> as Tokens>::Packet,
+                >(
+                    context, &partial, &scales, channels, rows, waves
                 ));
             }
             return Poll::Pending;

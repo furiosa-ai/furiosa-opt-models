@@ -40,11 +40,11 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{
         Blocked,
-        span::{Owned, Span},
+        span::{Fill, Owned, Span, Spill},
     };
     use crate::ops::swiglu::{Down, GateUp, Intermediate, Mlp};
-    use crate::tensor::Weight;
-    use crate::tensor::live::{Fill, Live, Spill, tests::count};
+    use crate::tensor::Parameter;
+    use crate::tensor::live::{Live, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -72,10 +72,10 @@ mod tests {
         Mlp<H, I, F, D>: for<'x> Module<&'x Tile<H>, Output = Tile<H>>,
     {
         let live = Live::<(), Span>::read(rows);
-        let tile = live.with(input.fill(&mut *device, live));
+        let tile = live.with(Fill.forward(&mut *device, (input, live)));
         let output = mlp.forward(&mut *device, &tile);
         let mut stored = Rows::<H>::new();
-        stored.spill(&mut *device, output.value(), live);
+        Spill.forward(&mut *device, (&mut stored, output.value(), live));
         stored
     }
 
@@ -204,8 +204,8 @@ mod tests {
             .await
             .unwrap();
         Mlp::new(
-            Linear::new(Weight::new(gate_up)),
-            Linear::new(Weight::new(down)),
+            Linear::new(Parameter::new(gate_up)),
+            Linear::new(Parameter::new(down)),
         )
     }
 

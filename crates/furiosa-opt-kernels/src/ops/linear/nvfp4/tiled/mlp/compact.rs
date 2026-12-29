@@ -209,10 +209,10 @@ fn term<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
 /// separate stream because FP AddF and inter-slice Add share a hardware ALU.
 fn finish<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
     device: &mut Device,
-    scales: &super::super::Scales,
+    scale: &TensorScale,
     sums: &Partial<H, I, R, W>,
 ) -> tile::Output<I, R, W> {
-    let factor = block::scalar::<tile::Cluster, tile::Slices<H>>(device, &scales.output);
+    let factor = block::scalar::<tile::Cluster, tile::Slices<H>>(device, scale);
     device
         .main
         .begin(sums.view())

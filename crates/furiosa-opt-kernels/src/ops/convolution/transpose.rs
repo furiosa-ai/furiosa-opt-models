@@ -18,7 +18,7 @@ use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
 use crate::tensor::Chip;
-use crate::tensor::Weight;
+use crate::tensor::Parameter;
 
 axes![Three = 3, Quad = 4, Half = 2];
 
@@ -41,7 +41,7 @@ pub type Coefficients<
     const STRIDE: usize,
     X = Chip,
     T = HbmTensor<bf16, X, m![{ Symbol<Phased<Out, STRIDE>> }, Three, In]>,
-> = Weight<m![{ Symbol<Phased<Out, STRIDE>> }, Three, In], X, T>;
+> = Parameter<m![{ Symbol<Phased<Out, STRIDE>> }, Three, In], X, T>;
 
 /// An FP32 bias per output channel of dense coefficients, repeated for every phase.
 pub type Bias<Out, const STRIDE: usize, X = Chip> =

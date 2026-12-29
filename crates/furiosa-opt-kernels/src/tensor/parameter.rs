@@ -11,12 +11,12 @@ use furiosa_opt_std::prelude::*;
 /// of it in a borrowed tree, or the codes and scales of a quantized form.
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]
-pub struct Weight<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
+pub struct Parameter<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
     pub tensor: T,
     shape: PhantomData<fn() -> (S, Chips)>,
 }
 
-impl<S: M, Chips: M, T> Weight<S, Chips, T> {
+impl<S: M, Chips: M, T> Parameter<S, Chips, T> {
     /// Retain the tensor, owned or borrowed, without copying or adding layout constraints.
     pub const fn new(tensor: T) -> Self {
         Self {
@@ -44,9 +44,9 @@ impl<S: M, Chips: M, T> Weight<S, Chips, T> {
     }
 }
 
-impl<S: M, Chips: M, T: fmt::Debug> fmt::Debug for Weight<S, Chips, T> {
+impl<S: M, Chips: M, T: fmt::Debug> fmt::Debug for Parameter<S, Chips, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Weight")
+        f.debug_struct("Parameter")
             .field("tensor", &self.tensor)
             .finish()
     }
@@ -54,7 +54,7 @@ impl<S: M, Chips: M, T: fmt::Debug> fmt::Debug for Weight<S, Chips, T> {
 
 /// The parameter reads as the tensor it holds, as an op that takes any held form borrows it.
 impl<S: M, Chips: M, T: Borrow<HbmTensor<bf16, Chips, S>>> Borrow<HbmTensor<bf16, Chips, S>>
-    for Weight<S, Chips, T>
+    for Parameter<S, Chips, T>
 {
     fn borrow(&self) -> &HbmTensor<bf16, Chips, S> {
         self.tensor.borrow()
@@ -62,14 +62,14 @@ impl<S: M, Chips: M, T: Borrow<HbmTensor<bf16, Chips, S>>> Borrow<HbmTensor<bf16
 }
 
 /// Another handle to the same parameter, so a module's copy can outlive the borrow of the tree.
-impl<S: M, Chips: M> Clone for Weight<S, Chips> {
+impl<S: M, Chips: M> Clone for Parameter<S, Chips> {
     fn clone(&self) -> Self {
         // SAFETY: parameters are read-only; the alias names the same cells in the same order.
         Self::new(unsafe { self.tensor.view().alias() })
     }
 }
 
-impl<S: M, Chips: M, T> Clone for Weight<S, Chips, &T> {
+impl<S: M, Chips: M, T> Clone for Parameter<S, Chips, &T> {
     fn clone(&self) -> Self {
         Self::new(self.tensor)
     }

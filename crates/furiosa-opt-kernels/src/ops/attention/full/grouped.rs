@@ -5,7 +5,7 @@ use crate::Module;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::linear::grouped::{Grouped, Layout};
 use crate::ops::linear::{self, Linear};
-use crate::tensor::live::{BlockPrefix, Live, Partitioned};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
 use crate::tensor::parallel::Shard;
 use core::borrow::Borrow;
@@ -31,7 +31,7 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
-> Module<&'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
+> Module<&'x Live<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
     for Joined<
         Projection<
             Linear<
@@ -60,7 +60,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        tiles: &'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>,
+        tiles: &'x Live<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>,
     ) -> Self::Output {
         let (mut query, mut key, mut value) =
             (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
@@ -95,7 +95,7 @@ impl<
     const T: usize,
     const K: usize,
     const HEAD: usize,
-> Module<&'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>>
+> Module<&'x Live<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S>>
     for Projection<
         Linear<
             In,
@@ -110,20 +110,19 @@ where
     Space::Tensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>:
         Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
 {
-    type Output = Partitioned<
+    type Output = Live<
         (
             HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
             HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
             HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
         ),
         S,
-        N,
     >;
 
     fn forward(
         &self,
         device: &mut Device,
-        tiles: &'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>,
+        tiles: &'x Live<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S>,
     ) -> Self::Output {
         let (mut query, mut key, mut value) =
             (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());

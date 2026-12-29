@@ -4,8 +4,8 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use crate::ops::pointwise::cast::convert;
-use crate::tensor::memory::Dram;
-use crate::tensor::quantization::BlockScaled;
+use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::quantization::{Quantization, Scaled};
 use crate::{
     Module,
     tensor::{Chip, scalar},
@@ -27,10 +27,13 @@ type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I
 type Tile<I, O, const ROWS: usize, Chips> =
     DmTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![{ Elements<O, ROWS> }, I % (I / 2)]>;
 
-/// One FP32 weight scale per output channel: a block of one output row by every input, under no
-/// contract, held in memory `Space`.
-pub(crate) type ChannelScaled<In, Out, Space = Dram> =
-    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, Space>;
+/// Codes in [output, input] order under one FP32 weight scale per output channel, held in memory
+/// `Space`.
+pub(crate) type ChannelScaled<In, Out, Space = Dram> = Scaled<
+    <Space as Memory>::Tensor<f8e4m3, Chip, m![Out, In]>,
+    <Space as Memory>::Tensor<f32, Chip, m![Out, 1 # 8]>,
+    { Quantization::Fp8Channel },
+>;
 
 /// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
 /// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.
@@ -248,9 +251,10 @@ where
 mod tests {
     use super::*;
     use crate::ops::attention::geometry;
+    use crate::ops::lanes::Sixteen;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;
-    use crate::tensor::live::{Live, Sixteen};
+    use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use std::iter;
 
@@ -416,12 +420,12 @@ mod tests {
             .enumerate()
             .map(|(index, value)| bf16::from_f32(value.to_f32() * scales[index / I::SIZE]))
             .collect();
-        let affine = ChannelScaled::<I, O>::new(
-            HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
+        let affine = ChannelScaled::<I, O> {
+            codes: HostTensor::<f8e4m3, m![O, I]>::from_vec(coefficients)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            HostTensor::<f32, m![O, 1 # 8]>::from_vec(
+            scales: HostTensor::<f32, m![O, 1 # 8]>::from_vec(
                 scales
                     .iter()
                     .flat_map(|&scale| iter::once(scale).chain([0.0; 7])),
@@ -429,8 +433,8 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap(),
-            (),
-        );
+            extra: (),
+        };
         let input = HostTensor::<bf16, RowMajor<I, Sixteen>>::from_vec(inputs.clone())
             .to_hbm::<Chip, RowMajor<I, Sixteen>>(&mut device.pdma)
             .await

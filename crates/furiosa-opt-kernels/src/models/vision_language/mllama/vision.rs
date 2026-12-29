@@ -4,9 +4,10 @@ use crate::Module;
 use crate::models::encoder::Unpositioned;
 use crate::modules::vision::Class;
 use crate::modules::vision::Patch;
-use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};
-use crate::modules::{attention, feedforward, residual::Scaled, transformer};
-use crate::ops::image::Grid;
+use crate::modules::vision::{Captured, GatedPosition, PatchRows, Positions};
+use crate::modules::{attention, feedforward, residual::Weighted, transformer};
+use crate::ops::image::{Grid, Mask, Merge, Pad};
+use crate::ops::lanes::Single;
 use crate::ops::{
     index::sequence::Sum,
     linear::Affine,
@@ -17,7 +18,6 @@ use crate::ops::{
         gated,
     },
 };
-use crate::tensor::live::Single;
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 
@@ -104,7 +104,7 @@ type Mlp = feedforward::Mlp<
 
 type Global = transformer::PreNorm<Attention, Mlp, Norm, SumGate>;
 
-type SumGate = Scaled<Scalar<f32>, Tanh, gated::Add>;
+type SumGate = Weighted<Scalar<f32>, Tanh, gated::Add>;
 
 /// Tiled RGB inputs in tile, channel, row, column order.
 pub type Pixels = HbmTensor<bf16, m![1], m![Tiles, Channels, Height, Width]>;
@@ -122,10 +122,10 @@ pub type Patches = Grid<Height, Width, PatchHeight, PatchWidth>;
 pub type Tokens = Sum<Single, Patches>;
 
 /// Flattened tile/token rows with no alignment padding.
-pub type Source = Rows<Tiles, Tokens>;
+pub type Source = PatchRows<Tiles, Tokens>;
 
 /// Flattened tile/token rows including per-tile alignment padding.
-pub type Count = Rows<Tiles, Padded>;
+pub type Count = PatchRows<Tiles, Padded>;
 
 /// Padded local/global image features in flattened tile order.
 pub type Features = HbmTensor<bf16, m![1], m![Count, VisionWidth]>;

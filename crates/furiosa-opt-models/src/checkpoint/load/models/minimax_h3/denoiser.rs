@@ -1,6 +1,8 @@
 //! [`Load`] implementations for denoiser, embedding, transformer, and text projection wrappers.
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{
+    Model, PairedHead, TiedHeads, WithSpans,
+};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
     BlockedHeadProjection, DeferredQkv,
@@ -8,7 +10,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
 use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned,
 };
-use furiosa_opt_kernels::modules::diffusion::{Head, PairedHead};
+use furiosa_opt_kernels::modules::diffusion::Head;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};

@@ -3,18 +3,18 @@
 //! A size fixes its widths, its norm epsilon and its tying; a feature its kernels do not compute is
 //! refused. A longer declared context is served up to the compiled one.
 
-use super::quantization::{Quantization, Scheme};
+use super::quantization::QuantConfig;
 use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
 use crate::checkpoint::View;
-use furiosa_opt_kernels::models::decoder::{Attention, Shape, llama, qwen3};
-use furiosa_opt_std::prelude::AxisName;
+use furiosa_opt_kernels::models::decoder::{Config, Head, llama, qwen3};
+use furiosa_opt_kernels::tensor::quantization::Quantization;
 use serde::Deserialize;
 use serde_json::Value;
 
 /// The fields every served decoder reads.
 #[derive(Deserialize)]
-struct Config {
+struct Declared {
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
@@ -36,34 +36,29 @@ struct Config {
     sliding_window: Option<usize>,
 }
 
-impl Config {
-    /// Checks the fields that `N` layers over axes `S` fix, whose norms add the epsilon of bits
+impl Declared {
+    /// Checks the fields that dimensions `C` fix of a model whose norms add the epsilon of bits
     /// `epsilon` and whose head reads the embedding's table when `tied`.
-    fn check<S: Shape, const N: usize>(&self, epsilon: usize, tied: bool) -> Result<(), Refusal> {
-        let heads = <S::First as Attention>::Heads::SIZE;
+    fn check<const C: Config>(&self, epsilon: usize, tied: bool) -> Result<(), Refusal> {
         // Transformers derives an absent `head_dim` from the hidden width.
         let head = self
             .head_dim
             .unwrap_or(self.hidden_size / self.num_attention_heads.max(1));
         for (field, found, compiled) in [
-            ("hidden_size", self.hidden_size, S::Hidden::SIZE),
-            (
-                "intermediate_size",
-                self.intermediate_size,
-                S::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", self.num_hidden_layers, N),
-            ("num_key_value_heads", self.num_key_value_heads, heads),
+            ("hidden_size", self.hidden_size, C.hidden),
+            ("intermediate_size", self.intermediate_size, C.intermediate),
+            ("num_hidden_layers", self.num_hidden_layers, C.layers),
+            ("num_key_value_heads", self.num_key_value_heads, C.kv_heads),
             (
                 "num_attention_heads",
                 self.num_attention_heads,
-                S::Queries::SIZE,
+                C.query_heads(),
             ),
-            ("head_dim", head, <S::First as Attention>::Head::SIZE),
+            ("head_dim", head, C.head_dim),
         ] {
             fixed(field, found, compiled)?;
         }
-        let rows = S::Compiled::SIZE;
+        let rows = C.compiled_vocabulary;
         if !(1..=rows).contains(&self.vocab_size) {
             return Err(Refusal::Unsupported(format!(
                 "vocab_size: found {}, compiled {rows} rows at most",
@@ -85,26 +80,24 @@ impl Config {
     }
 }
 
-/// Checks the config of a Qwen3 of `N` layers over axes `S`. Its `sliding_window` applies only
+/// Checks the config of a Qwen3 of dimensions `C`. Its `sliding_window` applies only
 /// where `use_sliding_window` turns it on.
-pub(crate) fn qwen3<S: Shape, const N: usize, const TIED: bool>(
-    config: &Value,
-) -> Result<(), Refusal> {
-    let read: Config = parse(config)?;
-    read.check::<S, N>(qwen3::EPSILON, TIED)?;
+pub(crate) fn qwen3<const C: Config, const TIED: bool>(config: &Value) -> Result<(), Refusal> {
+    let read: Declared = parse(config)?;
+    read.check::<C>(qwen3::EPSILON, TIED)?;
     fixed("use_sliding_window", read.use_sliding_window, false)?;
     // The load binds this spectrum, so one it cannot bind is refused before a weight is read.
     let spectrum = Rotary::read(config)?;
-    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
+    spectrum.bind::<Head>().map(drop)
 }
 
-/// Checks the config of a model of Llama's tree, of `N` layers over axes `S`.
-pub(crate) fn llama<S: Shape, const N: usize>(config: &Value) -> Result<(), Refusal> {
-    let read: Config = parse(config)?;
-    read.check::<S, N>(llama::EPSILON, false)?;
+/// Checks the config of a model of Llama's tree, of dimensions `C`.
+pub(crate) fn llama<const C: Config>(config: &Value) -> Result<(), Refusal> {
+    let read: Declared = parse(config)?;
+    read.check::<C>(llama::EPSILON, false)?;
     fixed("sliding_window", read.sliding_window, None)?;
     let spectrum = Rotary::read(config)?;
-    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
+    spectrum.bind::<Head>().map(drop)
 }
 
 /// Refuses a rescaled rotary spectrum, which a model whose rotary table is unscaled cannot hold.
@@ -119,8 +112,8 @@ pub(crate) enum Projections {
     Dense,
     /// BF16 weights that the load quantizes.
     AtLoad,
-    /// Weights the checkpoint stores quantized by a scheme.
-    Stored(Scheme),
+    /// Weights the checkpoint stores quantized.
+    Stored(Quantization),
 }
 
 impl Projections {
@@ -129,7 +122,7 @@ impl Projections {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = source
             .declaration()?
-            .map(Quantization::read)
+            .map(QuantConfig::parse)
             .transpose()
             .map_err(|refusal| refusal.at(DECLARED))?;
         let unsupported = |name: &str, reason: String| {
@@ -138,8 +131,8 @@ impl Projections {
                 reason,
             })
         };
-        let scheme = declared.as_ref().map(|declared| declared.scheme);
-        match (self, scheme, source.quantization()) {
+        let stored = declared.as_ref().map(|declared| declared.quantization);
+        match (self, stored, source.quantization()) {
             (Self::Dense, None, None) | (Self::AtLoad, None, Some(_)) => return Ok(()),
             (Self::Stored(compiled), Some(found), None) if compiled == found => {}
             (_, Some(found), _) => {
@@ -164,11 +157,11 @@ impl Projections {
         let Some(declared) = declared else {
             return Ok(());
         };
-        // A block-scaled head is quantized too; the other schemes leave it in BF16.
-        let (excluded, kv_cache): (&[&str], _) = match declared.scheme {
-            Scheme::Block => (&[], false),
-            Scheme::ChannelToken => (&["lm_head"], false),
-            Scheme::Nvfp4 => (&["lm_head"], true),
+        // A block-scaled head is quantized too; the other forms leave it in BF16.
+        let (excluded, kv_cache): (&[&str], _) = match declared.quantization {
+            Quantization::Fp8Block { .. } => (&[], false),
+            Quantization::Fp8Tensor | Quantization::Fp8Channel => (&["lm_head"], false),
+            Quantization::Nvfp4 { .. } => (&["lm_head"], true),
         };
         let found: Vec<_> = declared.excluded.iter().map(String::as_str).collect();
         fixed("excluded modules", found.as_slice(), excluded)
@@ -180,7 +173,7 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_kernels::models::decoder::llama::{DEPTH, Dimensions};
+    use furiosa_opt_kernels::models::decoder::llama::CONFIG;
     use serde_json::json;
 
     fn published() -> Value {
@@ -197,7 +190,7 @@ mod tests {
     /// whose value the size fixes otherwise is unsupported by that field.
     #[test]
     fn refuses_each_value_the_size_fixes() {
-        llama::<Dimensions, DEPTH>(&published()).unwrap();
+        llama::<CONFIG>(&published()).unwrap();
         for (field, value) in [
             ("hidden_size", json!(2048)),
             ("intermediate_size", json!(12288)),
@@ -216,7 +209,7 @@ mod tests {
         ] {
             let mut config = published();
             config[field] = value;
-            match llama::<Dimensions, DEPTH>(&config) {
+            match llama::<CONFIG>(&config) {
                 Err(Refusal::Unsupported(reason)) => {
                     assert!(reason.starts_with(field), "{field}: {reason}")
                 }
@@ -225,7 +218,7 @@ mod tests {
         }
         let mut config = published();
         config["rope_theta"] = json!("500000");
-        let malformed = llama::<Dimensions, DEPTH>(&config);
+        let malformed = llama::<CONFIG>(&config);
         assert!(
             matches!(malformed, Err(Refusal::Invalid(_))),
             "{malformed:?}"
