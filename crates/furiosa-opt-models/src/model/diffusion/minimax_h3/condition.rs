@@ -149,13 +149,10 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             .ready()
             .await
             .map_err(Error::device("text conditioner"))?;
-        let refined = block_on(
-            refined
-                .to_host::<m![{Chips},{Symbol<Span<N,N>>},Width]>(&mut device.pdma)
-                .into_future(),
-        )
-        .map(HostTensor::into_vec)
-        .map_err(Error::device("text conditioner"))?;
+        let host = hidden.slice(0usize, ..)?.to_host(&mut device.pdma);
+        let host = block_on(host.into_future())?;
+        let refined =
+            HostTensor::<bf16, m![{ Symbol<Span<N, N>> }, Width]>::try_from(host)?.into_vec();
         // Every chip refines the same prompt. Copy valid tokens from the first replica into
         // chip-local text parts, leaving every non-token row zero.
         let mut parts = vec![bf16::from_bits(0); PARTS * T::SIZE * Width::SIZE];

@@ -6,6 +6,7 @@
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::{borrow, download, overwrite, replace};
+use crate::model::forward;
 use crate::tensor::{Delta, Dtype, Staged, Tensor, alias, host};
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
@@ -34,8 +35,7 @@ impl Decoder {
         device: &mut Device,
     ) -> Result<Self, Error> {
         Loadable::<(&mut Device, &&audio::Decoder<Chips, &Dram>, &audio::Input)>::load(
-            kernel::decode,
-            device,
+            forward, device,
         )
         .map_err(Error::device("audio decoder"))?;
         Ok(Self { model })
@@ -62,7 +62,7 @@ impl Decoder {
             let work = flight.held_mut();
             let mut waveform: audio::Output = alias(&work.waveform, ..)?;
             let accepted =
-                flight::submit_into(device, &model, kernel::decode, &work.input, &mut waveform)?;
+                flight::submit_into(device, &model, forward, &work.input, &mut waveform)?;
             (waveform.into_buffer(), accepted)
         };
         flight.accepted(waveform, accepted);
@@ -72,14 +72,12 @@ impl Decoder {
         let waveform =
             audio::Output::<Chips>::try_from(waveform).map_err(Error::device("audio decoder"))?;
         // Retain the waveform allocation until the download ends, including errors.
-        // Download all four replicas, then consume only the first replica below.
-        let samples = block_on(
-            waveform
-                .to_host::<m![{ Chips }, Stereo, { Symbol<audio::Samples> }]>(&mut device.pdma)
-                .into_future(),
-        )
-        .map(HostTensor::into_vec)
-        .map_err(Error::device("audio decoder"))?;
+        // Every chip decodes the same waveform, so the first replica is the whole result.
+        let waveform = waveform.into_buffer();
+        let host = waveform.slice(0usize, ..)?.to_host(&mut device.pdma);
+        let host = block_on(host.into_future())?;
+        let samples =
+            HostTensor::<f32, m![Stereo, { Symbol<audio::Samples> }]>::try_from(host)?.into_vec();
         let mut output = Vec::with_capacity(OUTPUT_SHAPE.into_iter().product());
         for channel in 0..Stereo::SIZE {
             let start = channel * audio::Samples::SIZE;
@@ -212,9 +210,4 @@ mod tests {
             ));
         }
     }
-}
-
-/// The shared entry under the audio decoder's stage name.
-mod kernel {
-    pub(super) use crate::model::forward as decode;
 }
