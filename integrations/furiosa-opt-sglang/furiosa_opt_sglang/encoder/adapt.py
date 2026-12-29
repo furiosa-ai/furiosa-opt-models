@@ -4,80 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Mapping, Sequence, Sized
+from contextlib import ExitStack
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Final, Literal
 
 import torch
+from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from concurrent.futures import Executor
+    from collections.abc import Mapping, Sequence
 
-    from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
-POSITION_COMPONENTS: Final = 2
-DEFAULT_VIDEO_FRAME_COUNT: Final = 32
+# A patch position's coordinates, both -1 where the row is padding.
+COORDINATES: Final = 2
+# The frames SGLang samples of a video whose processor names no count.
+FRAMES: Final = 32
 
 
-class PreprocessResult(Protocol):
-    """SGLang's fields shared by processor adapters and the encoder server."""
-
-    mm_inputs: Mapping[str, object]
-    grid_thw: Sized
-    token_counts: list[int]
-
-
-class EncoderPreprocessor(Protocol):
-    """The pinned SGLang preprocessor surface used by encoder adapters."""
-
-    model_type: str
-    video_processor: Callable[..., Mapping[str, object]] | None
-    preproc_executor: Executor | None
-
-    async def _process_image_items(
-        self, items: Sequence[object], model_preprocessor: object
-    ) -> Mapping[str, object]: ...
-
-    async def _process_audio_items(
-        self, items: Sequence[object], model_preprocessor: object
-    ) -> Mapping[str, object]: ...
-
-    async def _flatten_and_load_data_by_modality(
-        self, items: Sequence[object], modality: Modality
-    ) -> Sequence[object]: ...
-
-
-class Adapter(Protocol):
-    """A model's processor contract at the SGLang boundary."""
-
-    architectures: ClassVar[tuple[str, ...]]
-    model_types: ClassVar[tuple[str, ...]]
-
-    async def preprocess_encoder_items(
-        self, preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
-    ) -> PreprocessResult | None:
-        """The items' processor output as SGLang reads it, or None to leave them to SGLang."""
-        ...
-
-    def prepare_vision(
-        self,
-        item: MultimodalDataItem,
-        modality: Literal["image", "video"],
-        input_width: int,
-        device: engine.Device,
-    ) -> engine.encoder.Image: ...
-
-    def prepare_audio(
-        self, item: MultimodalDataItem, input_width: int, device: engine.Device
-    ) -> engine.encoder.Clip: ...
-
-
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class EncoderResult:
     """Fields SGLang's encoder server reads from an encoder preprocessing result."""
 
@@ -86,247 +34,187 @@ class EncoderResult:
     token_counts: list[int]
 
 
+@dataclass(frozen=True, slots=True)
+class Item:
+    """One media item's processor rows, padding included, and the fields SGLang keeps beside it."""
+
+    rows: torch.Tensor
+    fields: dict[str, torch.Tensor]
+    # The rows that are no padding, each of which embeds one token.
+    live: int
+    grid: torch.Tensor
+
+
 class Positioned:
     """A processor whose patch rows carry position IDs, -1 where a row is padding."""
 
     architectures = ("Gemma4UnifiedForConditionalGeneration",)
     model_types = ("gemma4_unified",)
 
-    async def preprocess_encoder_items(
+    async def preprocess(
         self, preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
     ) -> EncoderResult | None:
-        """Adapt position-based processor output to SGLang's grid-based EPD API."""
-        from sglang.srt.managers.schedule_batch import Modality as SGLangModality
+        """The items' processor output as SGLang reads it, or None to leave them to SGLang.
 
-        # Generic preprocessing assumes conventional grids and token formulas; keep per-item
-        # positions and live row counts while EPD still checks item/grid and output counts.
+        SGLang's own preprocessing assumes conventional grids and token formulas."""
         match modality:
-            case SGLangModality.IMAGE:
+            case Modality.IMAGE:
                 inputs = await preprocessor._process_image_items(items, None)
-                return _visual_result(
-                    inputs, modality, "pixel_values", ("items", "patches"), "image"
-                )
-            case SGLangModality.VIDEO:
+            case Modality.VIDEO:
                 inputs = await _process_videos(preprocessor, items)
-                return _visual_result(
-                    inputs,
-                    modality,
-                    "pixel_values_videos",
-                    ("videos", "frames", "patches"),
-                    "video",
-                )
-            case SGLangModality.AUDIO:
+            case Modality.AUDIO:
                 inputs = await preprocessor._process_audio_items(items, None)
-                return _audio_result(inputs, modality)
             case _:
                 return None
+        return split(inputs, modality)
 
     def prepare_vision(
         self,
         item: MultimodalDataItem,
         modality: Literal["image", "video"],
-        input_width: int,
+        width: int,
         device: engine.Device,
     ) -> engine.encoder.Image:
-        # EncoderPreprocessOutput preserves items normalized by _visual_result.
-        positions = getattr(item, f"{modality}_position_ids")
-        rows, xy = _vision_rows(item.feature, positions, input_width)
-        return engine.encoder.Image(_upload(rows, device), xy.tolist())
+        positions = getattr(item, f"{modality}_position_ids").reshape(-1, COORDINATES)
+        live = _live(positions)
+        rows = item.feature.reshape(-1, width)[live]
+        return engine.encoder.Image(_upload(rows, device), positions[live].tolist())
 
     def prepare_audio(
-        self, item: MultimodalDataItem, input_width: int, device: engine.Device
+        self, item: MultimodalDataItem, width: int, device: engine.Device
     ) -> engine.encoder.Clip:
-        # EncoderPreprocessOutput preserves feature/mask alignment checked by _audio_result.
-        rows = _audio_rows(item.feature, item.feature_attention_mask, input_width)
+        rows = item.feature.reshape(-1, width)[item.feature_attention_mask.flatten().bool()]
         return engine.encoder.Clip(_upload(rows, device))
 
 
-ADAPTERS: Final[tuple[type[Adapter], ...]] = (Positioned,)
-ARCHITECTURES: Final[Mapping[str, type[Adapter]]] = MappingProxyType(
-    {name: adapter for adapter in ADAPTERS for name in adapter.architectures}
-)
-MODEL_TYPES: Final[Mapping[str, type[Adapter]]] = MappingProxyType(
-    {name: adapter for adapter in ADAPTERS for name in adapter.model_types}
-)
+ADAPTERS: Final = (Positioned(),)
 
 
-def adapter_for(architectures: Sequence[str]) -> Adapter:
+def adapter_for(architectures: Sequence[str]) -> Positioned:
     """The processor adapter of one of the checkpoint's `architectures`."""
-    for architecture in architectures:
-        if (adapter := ARCHITECTURES.get(architecture)) is not None:
-            return adapter()
+    for adapter in ADAPTERS:
+        if not set(adapter.architectures).isdisjoint(architectures):
+            return adapter
     raise NotImplementedError(
         f"no SGLang encoder input adapter is registered for architectures {tuple(architectures)}"
     )
 
 
-def _visual_result(
-    inputs: Mapping[str, object],
-    modality: Modality,
-    feature_key: str,
-    axes: tuple[str, ...],
-    kind: Literal["image", "video"],
-) -> EncoderResult:
-    """One EPD item for each entry of the processor's first axis, its later `axes` flattened."""
-    position_key = f"{kind}_position_ids"
-    features = _processor_tensor(inputs, feature_key)
-    positions = _processor_tensor(inputs, position_key)
-    # EPD checks grid/token counts, but cannot verify processor rows align with position IDs.
-    if (
-        features.ndim != len(axes) + 1
-        or positions.ndim != len(axes) + 1
-        or positions.shape[-1] != POSITION_COMPONENTS
-        or features.shape[:-1] != positions.shape[:-1]
-    ):
+def split(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
+    """The positioned processor output `inputs` as one item for each entry of its first axis."""
+    match modality:
+        case Modality.IMAGE:
+            feature, grid = "pixel_values", "image_grid_thw"
+            items = _visual(inputs, feature, "image", ("items", "patches"))
+        case Modality.VIDEO:
+            feature, grid = "pixel_values_videos", "video_grid_thw"
+            items = _visual(inputs, feature, "video", ("videos", "frames", "patches"))
+        case Modality.AUDIO:
+            feature, grid = "input_features", "audio_feature_lens_raw"
+            items = _audio(inputs, feature)
+        case _:
+            raise ValueError(f"a positioned processor returns no {modality} items")
+    return _result(inputs, modality, feature, grid, items)
+
+
+def _visual(
+    inputs: Mapping[str, object], feature: str, kind: str, axes: tuple[str, ...]
+) -> list[Item]:
+    name = f"{kind}_position_ids"
+    features, positions = torch.as_tensor(inputs[feature]), torch.as_tensor(inputs[name])
+    # SGLang checks grid and token counts, but not that patch rows align with their positions.
+    if features.ndim != len(axes) + 1 or positions.shape != (*features.shape[:-1], COORDINATES):
         layout = ", ".join(axes)
         raise ValueError(
             f"positioned {kind} processor must return matching [{layout}, width] and "
-            f"[{layout}, {POSITION_COMPONENTS}] tensors; got "
+            f"[{layout}, {COORDINATES}] tensors; got "
             f"{tuple(features.shape)} and {tuple(positions.shape)}"
         )
-    # EPD slices rows by grid products, which this processor exposes only via position IDs.
+    # SGLang slices rows by grid products, which this processor exposes only by its axes.
     *frames, patches = features.shape[1:-1]
-    grid = torch.tensor([[*(frames or [1]), 1, patches]], dtype=torch.long)
-
-    def item(rows: torch.Tensor, xy: torch.Tensor) -> tuple[torch.Tensor, dict[str, object], int]:
-        xy = xy.reshape(-1, POSITION_COMPONENTS).contiguous()
-        live = int((~_padding_positions(xy)).sum())
-        return rows.reshape(-1, features.shape[-1]).contiguous(), {position_key: xy}, live
-
-    items = [item(rows, xy) for rows, xy in zip(features, positions, strict=True)]
-    return _result(inputs, modality, feature_key, f"{kind}_grid_thw", [(*i, grid) for i in items])
+    grid = torch.tensor([[*(frames or [1]), 1, patches]])
+    return [
+        Item(rows.flatten(end_dim=-2), {name: xy}, int(_live(xy).sum()), grid)
+        for rows, xy in zip(features, positions.flatten(1, -2), strict=True)
+    ]
 
 
-def _audio_result(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
-    features = _processor_tensor(inputs, "input_features")
-    masks = _processor_tensor(inputs, "feature_attention_mask")
-    # SGLang derives audio_feature_lens_raw from feature_attention_mask.sum(-1); use that same mask
-    # as the row-count source instead of rechecking the copied length metadata.
-    if features.ndim != 3 or masks.ndim != 2 or features.shape[:2] != masks.shape:
+def _audio(inputs: Mapping[str, object], feature: str) -> list[Item]:
+    name = "feature_attention_mask"
+    features, masks = torch.as_tensor(inputs[feature]), torch.as_tensor(inputs[name])
+    if features.ndim != 3 or features.shape[:2] != masks.shape:
         raise ValueError(
             "audio processor must return matching [clips, frames, width] "
             f"and [clips, frames] tensors; got {tuple(features.shape)} and {tuple(masks.shape)}"
         )
-    items = [
-        (rows.contiguous(), {"feature_attention_mask": mask}, count, torch.tensor([count]))
-        for rows, mask in zip(features, masks.to(torch.bool), strict=True)
-        for count in (int(mask.sum()),)
+    masks = masks.bool()
+    return [
+        Item(rows, {name: mask}, live, torch.tensor([live]))
+        for rows, mask, live in zip(features, masks, masks.sum(dim=-1).tolist(), strict=True)
     ]
-    return _result(inputs, modality, "input_features", "audio_feature_lens_raw", items)
 
 
 def _result(
     inputs: Mapping[str, object],
     modality: Modality,
-    feature_key: str,
-    grid_key: str,
-    items: Sequence[tuple[torch.Tensor, dict[str, object], int, torch.Tensor]],
+    feature: str,
+    grid: str,
+    items: list[Item],
 ) -> EncoderResult:
-    """SGLang's result over `items`: the rows, model-specific fields, live rows and grid of each."""
-    from sglang.srt.managers.schedule_batch import MultimodalDataItem
     from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 
-    rows, fields, counts, grids = zip(*items, strict=True) if items else ((), (), (), ())
-    # Let SGLang enforce its non-empty item contract before concatenating item tensors.
+    # SGLang refuses an empty item list here, before any item tensors join.
     output = EncoderPreprocessOutput(
         inputs,
         mm_items=[
             MultimodalDataItem(
-                modality=modality, feature=row, model_specific_data={**field, grid_key: grid}
+                modality=modality,
+                feature=item.rows,
+                model_specific_data=item.fields | {grid: item.grid},
             )
-            for row, field, grid in zip(rows, fields, grids, strict=True)
+            for item in items
         ],
     )
-    output[feature_key] = torch.cat(rows)
-    output[grid_key] = grid = torch.cat(grids)
-    return EncoderResult(mm_inputs=output, grid_thw=grid, token_counts=list(counts))
-
-
-def _processor_tensor(inputs: Mapping[str, object], key: str) -> torch.Tensor:
-    return torch.as_tensor(cast(torch.Tensor, inputs[key])).detach().cpu()
+    output[feature] = torch.cat([item.rows for item in items])
+    output[grid] = grids = torch.cat([item.grid for item in items])
+    return EncoderResult(output, grids, [item.live for item in items])
 
 
 async def _process_videos(
     preprocessor: EncoderPreprocessor, items: Sequence[object]
 ) -> Mapping[str, object]:
     """Use Gemma's SGLang frame sampling before its Hugging Face video processor."""
-    from sglang.srt.managers.schedule_batch import Modality as SGLangModality
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
-    video_processor = preprocessor.video_processor
-    if video_processor is None:
+    processor = preprocessor.video_processor
+    if processor is None:
         raise ValueError("No video processor available")
-
-    loaded = await preprocessor._flatten_and_load_data_by_modality(items, SGLangModality.VIDEO)
-    try:
+    loaded = await preprocessor._flatten_and_load_data_by_modality(items, Modality.VIDEO)
+    with ExitStack() as decoders:
+        for video in loaded:
+            if isinstance(video, VideoDecoderWrapper):
+                _ = decoders.callback(video.close)
         videos = [
-            _sample_video(video, video_processor)
-            if isinstance(video, VideoDecoderWrapper)
-            else video
+            _sample_video(video, processor) if isinstance(video, VideoDecoderWrapper) else video
             for video in loaded
         ]
-        result = await asyncio.get_running_loop().run_in_executor(
+        return await asyncio.get_running_loop().run_in_executor(
             preprocessor.preproc_executor,
-            functools.partial(video_processor, videos=videos, do_sample_frames=False),
+            functools.partial(processor, videos=videos, do_sample_frames=False),
         )
-    except BaseException as error:
-        if close_errors := _close_videos(loaded):
-            raise error from close_errors
-        raise
-    if close_errors := _close_videos(loaded):
-        raise close_errors
-    return result
-
-
-def _close_videos(videos: Sequence[object]) -> ExceptionGroup[Exception] | None:
-    """Close every loaded video, collecting failures so cleanup never masks earlier work."""
-    errors = []
-    for video in videos:
-        try:
-            close = getattr(video, "close", None)
-            if callable(close):
-                close()
-        except Exception as error:
-            errors.append(error)
-    if errors:
-        return ExceptionGroup("failed to close video decoders", errors)
-    return None
 
 
 def _sample_video(video: VideoDecoderWrapper, processor: object) -> torch.Tensor:
-    """Sample a SGLang video decoder as Gemma4SGLangProcessor does."""
-    total = len(video)
-    num_frames = getattr(processor, "num_frames", DEFAULT_VIDEO_FRAME_COUNT)
-    indices = (
-        list(range(total))
-        if total <= num_frames
-        else torch.arange(0, total, total / num_frames).int().tolist()
-    )
-    frames = video.get_frames_at(indices)
-    return torch.from_numpy(frames).permute(0, 3, 1, 2).contiguous()
+    """Sample a SGLang video decoder as its Gemma 4 processor does."""
+    total, count = len(video), getattr(processor, "num_frames", FRAMES)
+    step = max(1.0, total / count)
+    indices = torch.arange(0, total, step).int().tolist()
+    return torch.from_numpy(video.get_frames_at(indices)).permute(0, 3, 1, 2).contiguous()
 
 
 def _upload(rows: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
-    return engine.Tensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_device(device)
+    return engine.Tensor.from_dlpack(rows.to(torch.bfloat16)).to_device(device)
 
 
-def _vision_rows(
-    features: object, positions: object, width: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    rows = _rows(features, width)
-    xy = _rows(positions, POSITION_COMPONENTS)
-    padding = _padding_positions(xy)
-    return rows[~padding], xy[~padding]
-
-
-def _padding_positions(positions: torch.Tensor) -> torch.Tensor:
-    return (positions == -1).all(dim=-1)
-
-
-def _audio_rows(features: object, mask: object, width: int) -> torch.Tensor:
-    return _rows(features, width)[_rows(mask, 1).reshape(-1).to(torch.bool)]
-
-
-def _rows(value: object, width: int) -> torch.Tensor:
-    tensor = torch.as_tensor(value).detach().cpu()
-    return tensor.reshape(-1, width)
+def _live(positions: torch.Tensor) -> torch.Tensor:
+    return ~(positions == -1).all(dim=-1)

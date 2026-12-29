@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypeVar
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused
+from furiosa_opt_sglang import Refused, refusing
 from furiosa_opt_sglang.checkpoint import configured
 from furiosa_opt_sglang.encoder.adapt import adapter_for
 
@@ -81,12 +81,10 @@ def options(resolved: Resolved, tensor: int, *, speculative: bool) -> None:
 def verify(model_config: ModelConfig) -> None:
     """Refuse `model_config` unless an adapter reads its processor and the engine serves its
     encoders, from its config alone."""
-    try:
-        _ = adapter_for(getattr(model_config.hf_config, "architectures", None) or ())
+    with refusing("model_path"):
+        _ = adapter_for(model_config.hf_config.architectures or ())
         # The encoder reads no weight the language model's quantization covers.
         _ = stored(configured(model_config))
-    except (NotImplementedError, ValueError) as error:
-        raise Refused("model_path", str(error)) from None
 
 
 def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
@@ -98,7 +96,7 @@ def allow(original: Callable[..., object], server_args: ServerArgs) -> object:
         return original(server_args)
     model_config = model_config_of(server_args)
     try:
-        adapter = adapter_for(getattr(model_config.hf_config, "architectures", None) or ())
+        adapter = adapter_for(model_config.hf_config.architectures or ())
     except NotImplementedError:
         return original(server_args)
 

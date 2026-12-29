@@ -5,13 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import TYPE_CHECKING, Literal, final
 
 import torch
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import checkpoint
-from furiosa_opt_sglang.encoder.adapt import MODEL_TYPES, adapter_for
+from furiosa_opt_sglang.encoder.adapt import ADAPTERS, adapter_for
 from furiosa_opt_sglang.encoder.admit import stored
 
 if TYPE_CHECKING:
@@ -19,9 +20,10 @@ if TYPE_CHECKING:
 
     from sglang.srt.configs.device_config import DeviceConfig
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-    from furiosa_opt_sglang.encoder.adapt import Adapter, EncoderPreprocessor, PreprocessResult
+    from furiosa_opt_sglang.encoder.adapt import EncoderResult, Positioned
 
 
 @final
@@ -32,7 +34,7 @@ class Media:
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
-    adapter: Adapter
+    adapter: Positioned
     # SGLang reads only the dtype of a parameter; encoder weights live on the NPU.
     parameter: torch.Tensor = field(default_factory=lambda: torch.empty((), dtype=torch.bfloat16))
 
@@ -73,15 +75,13 @@ def host(
 ) -> torch.Tensor:
     # Vision and Audio encoders guarantee BF16 [rows, width] tensors.
     joined = engine.Tensor.empty([sum(part.shape[0] for part in rows), width], "bfloat16")
-    transfers: list[engine.Submitted] = []
-    offset = 0
-    for part in rows:
-        count = part.shape[0]
-        transfers.append(part.to_host(device, joined[offset : offset + count]))
-        offset += count
+    ends = accumulate(part.shape[0] for part in rows)
+    transfers = [
+        part.to_host(device, joined[end - part.shape[0] : end])
+        for part, end in zip(rows, ends, strict=True)
+    ]
     for transfer in transfers:
         transfer.wait()
-
     # PyTorch shares the host tensor's memory while SGLang consumes its rows.
     return torch.from_dlpack(joined)
 
@@ -100,7 +100,7 @@ def load(
         return original(
             model_config=model_config, load_config=load_config, device_config=device_config
         )
-    adapter = adapter_for(getattr(model_config.hf_config, "architectures", None) or ())
+    adapter = adapter_for(model_config.hf_config.architectures or ())
     vision, audio = stored(checkpoint.located(model_config).mapped())
     device = engine.Device(
         engine.Placement.visible([int(device_config.gpu_id)], range(engine.Placement.PE_COUNT))
@@ -114,14 +114,15 @@ def load(
 
 
 async def preprocess(
-    original: Callable[..., Awaitable[PreprocessResult]],
+    original: Callable[..., Awaitable[EncoderResult]],
     preprocessor: EncoderPreprocessor,
     items: Sequence[object],
     modality: Modality,
-) -> PreprocessResult:
+) -> EncoderResult:
     """Use registered adapter preprocessing before SGLang's generic path."""
-    if (adapter := MODEL_TYPES.get(preprocessor.model_type)) is not None:
-        result = await adapter().preprocess_encoder_items(preprocessor, items, modality)
-        if result is not None:
-            return result
+    for adapter in ADAPTERS:
+        if preprocessor.model_type in adapter.model_types:
+            result = await adapter.preprocess(preprocessor, items, modality)
+            if result is not None:
+                return result
     return await original(preprocessor, items, modality)
