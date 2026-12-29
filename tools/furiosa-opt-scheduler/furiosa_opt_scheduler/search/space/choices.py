@@ -13,9 +13,8 @@ from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
 from .fold import exchange
 from .legality import Limits, Placement
-from .operands import joins
+from .operands import joins, operand
 from .packets import orders, vector
-from .projection import operand
 from .resources import Candidate, Resources, Service
 
 __all__ = ["Choices"]
@@ -190,40 +189,18 @@ class Choices:
                 continue
             dpe = machine.chip.cluster.pe.tu.dpe
             for unit in (dpe.unit,) if op.kind == Kind.CONTRACT else work.ComputeUnit:
-                body: work.Item
-                prefix = before + turns
-                method = Method(unit.value)
                 match op.kind:
                     case Kind.CONTRACT:
-                        if len(inputs) != 2 or any(
-                            p.memory == Mem.VRF for p in (*inputs, *outputs)
-                        ):
-                            continue
-                        regs = [p for p in inputs if p.memory == Mem.TRF]
-                        if len(regs) > 1 or op.methods and method not in op.methods and not regs:
-                            continue
-                        fetch = None
-                        if regs and len(turns) == 1 and isinstance(turns[0], work.Switch):
-                            fetch = turns[0]
-                            if fetch.unit != unit:
-                                continue
-                            prefix = before
-                            method = Method(f"Switch<{unit.value}>")
-                        reg, other = inputs[::-1] if inputs[1].memory == Mem.TRF else inputs
-                        free = out.tensor.axes.keys() - other.tensor.axes.keys()
-                        rows = ports[reg.tensor.id].space.local_size(reg.tensor.axes, free)
-                        if (regs and op.strip) or any(
-                            a not in free or sizes[a] % n for a, n in op.strip.items()
-                        ):
-                            continue
-                        parts = prod(sizes[a] // n for a, n in op.strip.items())
-                        if rows % parts:
-                            continue
-                        dot = Contraction(machine.chip, op, inputs, outputs, slices, rows, parts)
-                        if not (issued := dot.issue(count, fetch, reg)):
-                            continue
-                        prefix += issued[:-1]
-                        body = issued[-1]
+                        dot = Contraction(
+                            machine.chip, op, tuple(ports[n] for n in op.inputs), outputs, slices
+                        )
+                        for label, issued in dot.forms(count, sizes, turns):
+                            yield (
+                                label,
+                                (*before, *issued, *after),
+                                {n: m for n, (m, _) in zip(op.inputs, edges, strict=True)},
+                            )
+                        continue
                     case (
                         Kind.POINTWISE
                         | Kind.REDUCE
@@ -232,11 +209,14 @@ class Choices:
                         | Kind.ROUTE
                         | Kind.TRANSPOSE
                     ):
-                        if any(p.memory == Mem.TRF for p in (*inputs, *outputs)):
+                        # A switched operand has no buffer, so the command that switches it uses it.
+                        if any(p.memory == Mem.TRF for p in (*inputs, *outputs)) or any(
+                            isinstance(t, work.Switch) and t.unit != unit for t in turns
+                        ):
                             continue
                         body = vector(op, ports, unit, count, slices)
                 yield (
-                    method,
-                    (*prefix, body, *after),
+                    Method(unit.value),
+                    (*before, *turns, body, *after),
                     {name: m for name, (m, _) in zip(op.inputs, edges, strict=True)},
                 )

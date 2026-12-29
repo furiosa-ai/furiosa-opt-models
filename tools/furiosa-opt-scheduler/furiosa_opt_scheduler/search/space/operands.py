@@ -11,7 +11,7 @@ from ...ir.plan import Kind, Op, Undecided
 from ...ir.work import MemorySpace
 from .legality import Limits, Placement
 
-__all__ = ["Digit", "Operands", "Shard", "joins"]
+__all__ = ["Digit", "Operands", "Shard", "joins", "operand"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,11 +116,63 @@ class Operands:
     def owners(self, axes: Collection[str]) -> int:
         """Counts slices that hold distinct parts of one reduction over `axes`."""
         count = end = 1
-        for d in sorted((d for s in self.shards for d in s.slice), key=lambda d: d.start):
-            if d.axis in axes and d.stop > end:
+        for d in self.digits(axes):
+            if d.stop > end:
                 count *= d.stop // max(d.start, end)
                 end = d.stop
         return count
+
+    def digits(self, axes: Collection[str]) -> list[Digit]:
+        found = (d for s in self.shards for d in s.slice if d.axis in axes)
+        return sorted(found, key=lambda d: d.start)
+
+    def yields(self, out: Shard, reduced: Collection[str], loaded: Collection[str]) -> bool:
+        """Whether a reduction leaves each slice with the results that it stores.
+
+        Slices that shared a reduction divide its result; other coordinates stay in place, and a
+        direct storage load supplies any coordinate of its axes.
+        """
+        for shard in self.shards:
+            cluster, slices = (
+                tuple(d for d in level if d.axis not in reduced)
+                for level in (shard.cluster, shard.slice)
+            )
+            if not Shard(cluster, slices, shard.clusters, shard.slices).covers(out):
+                return False
+        ring = self.digits(reduced)
+        for o in out.slice:
+            end = o.stop if o.axis in loaded else o.start
+            held = [d for s in self.shards for d in s.slice if d.within(o)]
+            for d in sorted((*held, *ring), key=lambda d: d.start):
+                if d.start <= end:
+                    end = max(end, d.stop)
+            if end < o.stop:
+                return False
+        sources = [d for s in self.shards for d in s.cluster]
+        return all(o.axis in loaded or any(map(o.matches, sources)) for o in out.cluster)
+
+
+def operand(op: Op[Undecided], src: Placement, dst: Placement, limits: Limits) -> Placement | None:
+    """Finds the layout in which `op` consumes `src`."""
+    name, axes = src.tensor.id, src.tensor.axes
+    same = axes == dst.tensor.axes and src.memory == dst.memory == MemorySpace.DM
+    space = op.ports.get(name, dst.space if same else src.space)
+    if name in op.port_partitions:
+        space = limits.partition(axes, op.port_partitions[name])
+        if not space:
+            return None
+    owners = dst.space.chip
+    replicas = (mp.Broadcast(size=1), mp.Broadcast(size=limits.machine.chips))
+    if op.local in src.space.chip.axes() and op.local in op.reduce_axes:
+        owners = src.space.chip
+    elif not owners.axes() <= axes.keys():
+        owners = replicas[0]
+    if src.space.chip in replicas and (not same or space == src.space):
+        owners = src.space.chip
+    explicit = name in op.ports or name in op.port_partitions
+    if explicit and space.chip != owners and not (space.chip in replicas and owners in replicas):
+        return None
+    return Placement(src.tensor, src.memory, space.model_copy(update={"chip": owners}))
 
 
 def joins(
@@ -130,18 +182,22 @@ def joins(
     limits: Limits,
 ) -> bool:
     """Whether every slice holds the operands it combines without another exchange."""
-    if op.kind == Kind.POINTWISE:
-        operands = Operands.of(inputs)
-        return operands.aligned and operands.covers(Operands.of(outputs))
-    if op.kind != Kind.REDUCE:
+    if op.kind not in (Kind.POINTWISE, Kind.CONTRACT, Kind.REDUCE):
         return True
-    out = outputs[0]
     # A recurrent seed joins the reduced value at its owner, not each unreduced element.
-    seeds = op.carry.keys() if op.monoid and op.monoid.op == "OnlineSoftmax" else ()
+    online = op.monoid is not None and op.monoid.op == "OnlineSoftmax"
+    seeds = op.carry.keys() if online and op.kind == Kind.REDUCE else ()
     operands = Operands.of(p for p in inputs if p.tensor.id not in seeds)
+    results = Operands.of(outputs)
+    if not operands.aligned:
+        return False
+    if op.kind == Kind.POINTWISE:
+        return operands.covers(results)
+    pe = limits.machine.chip.cluster.pe
+    loaded = {a for p in inputs if p.memory == MemorySpace.HBM for a in p.tensor.axes}
     return (
-        operands.aligned
-        and Operands.of(p for p in inputs if p.tensor.id in seeds).covers(Operands.of((out,)))
-        and operands.owners(op.reduce_axes) <= limits.machine.chip.cluster.pe.slices
-        and all(limits.reduces(p, out, op.reduce_axes, op.local) for p in inputs)
+        all(d.stop <= pe.slices for d in operands.digits(op.reduce_axes))
+        and Operands.of(p for p in inputs if p.tensor.id in seeds).covers(results)
+        and all(operands.yields(s, op.reduce_axes, loaded) for s in results.shards)
+        and all(limits.reduces(p, q, op.reduce_axes, op.local) for p in inputs for q in outputs)
     )

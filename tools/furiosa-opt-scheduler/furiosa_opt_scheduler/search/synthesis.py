@@ -21,6 +21,8 @@ from .space.tiles import Block, blocks
 from .space.topology import Region
 
 __all__ = ["synthesize", "Memo", "cuts"]
+# Later tiles of a fused region repeat the layout conflict that rejected this many.
+ATTEMPTS = 32
 Key = tuple[str, ...]
 Memo = dict[tuple[Key, str, tuple[int, ...], int], Block | int]
 
@@ -50,16 +52,19 @@ class Search:
 
         geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
         whole = len(region.plan.ops) == len(self.graph.expand()[1])
+        limit = ceiling if whole and not region.carries else None
         shortest: dict[str, int] = {}
+        misses = 0
         for estimate in geometry.estimates():
             if estimate.lower >= ceiling():
                 self.frontier.counts["bounded"] += 1
                 continue
             loop = estimate.loop
             count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
-            if loop.axis in shortest and count >= shortest[loop.axis]:
+            if not limit and count >= shortest.get(loop.axis, count + 1):
                 continue
-            for stage in region.stages(loop):
+            settled = tried = False
+            for stage in filter(geometry.fits, region.stages(loop)):
                 if region.carries and geometry.array_bound(stage) >= ceiling():
                     self.frontier.counts["bounded"] += 1
                     continue
@@ -70,16 +75,20 @@ class Search:
                 for plan in Projection(stage, self.limits, region.common, self.split).layouts():
                     if not geometry.fits(plan):
                         continue
-                    for block in blocks(plan, loop, self.limits, frontier):
+                    tried = True
+                    for block in blocks(plan, loop, self.limits, frontier, limit):
                         self.frontier.counts["replayed"] += 1
                         priced = True
                         if block.cost < ceiling():
                             best = block
-                    if priced and not carried and not whole:
-                        return best
                 if priced:
                     shortest[loop.axis] = count
-                    break
+                    settled |= not carried and not whole
+                    if region.carries:
+                        break
+            misses += tried and not whole and not shortest
+            if settled or misses == ATTEMPTS:
+                return best
         return best
 
     def enumerate_tiles(self, region: Region, budget: int) -> Block | None:

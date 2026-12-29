@@ -1,42 +1,20 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from math import ceil, gcd, prod
 
 from ...cost.atoms import divisors
 from ...cost.logical import Floor
-from ...ir import mapping as mp
 from ...ir.graph import Graph
-from ...ir.plan import Collective, Factors, Kind, Layout, Op, Partition, Plan, Tensor, Undecided
+from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
+from .alignment import Alignment, Site, Style
 from .fold import distribute_results
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
 from .ports import align
 
-__all__ = ["Projection", "project", "splits", "extents", "operand"]
-
-
-def operand(op: Op[Undecided], src: Placement, dst: Placement, limits: Limits) -> Placement | None:
-    name, axes = src.tensor.id, src.tensor.axes
-    same = axes == dst.tensor.axes and src.memory == dst.memory == Mem.DM
-    space = op.ports.get(name, dst.space if same else src.space)
-    if name in op.port_partitions:
-        space = limits.partition(axes, op.port_partitions[name])
-        if not space:
-            return None
-    owners = dst.space.chip
-    replicas = (mp.Broadcast(size=1), mp.Broadcast(size=limits.machine.chips))
-    if op.local in src.space.chip.axes() and op.local in op.reduce_axes:
-        owners = src.space.chip
-    elif not owners.axes() <= axes.keys():
-        owners = replicas[0]
-    if src.space.chip in replicas and (not same or space == src.space):
-        owners = src.space.chip
-    explicit = name in op.ports or name in op.port_partitions
-    if explicit and space.chip != owners and not (space.chip in replicas and owners in replicas):
-        return None
-    return Placement(src.tensor, src.memory, space.model_copy(update={"chip": owners}))
+__all__ = ["Projection", "project", "splits", "extents"]
 
 
 def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:
@@ -152,15 +130,12 @@ class Projection:
         )
         partition: dict[str, Partition] = {}
         reduced = {a for o in plan.ops for a in o.reduce_axes}
-        roles = {t.id: set[str]() for t in plan.tensors}
-        for op in reversed(plan.ops):
+        # Tensors of one shape meet in vector commands, so they share one division.
+        roles = {tuple(t.axes): set[str]() for t in plan.tensors}
+        for op in plan.ops:
             for name in op.inputs:
-                roles[name].update(op.reduce_axes)
-                if tensors[name].axes == tensors[op.outputs[0]].axes:
-                    roles[name].update(roles[op.outputs[0]])
-        dpe = chip.cluster.pe.tu.dpe
-        quantum = rows * dpe.fp8_cols // dpe.bf16_cols
-        local_roles = not recurrent and any(o.kind == Kind.CONTRACT for o in plan.ops)
+                roles[tuple(tensors[name].axes)].update(op.reduce_axes)
+        aligned = not recurrent and any(o.kind == Kind.CONTRACT for o in plan.ops)
         outer = [a for a in sizes if a in self.common and a != axis]
         stripe = next((a for a in outer if sizes[a] % slices == 0), None)
         fan = slices // rows
@@ -186,7 +161,9 @@ class Projection:
                 cluster = {"_": chip.clusters}
             lane: Factors = {}
             sl: Factors = {}
-            if recurrent and stripe and inner in shape and sizes[inner] % fan == 0:
+            if aligned:
+                pass
+            elif recurrent and stripe and inner in shape and sizes[inner] % fan == 0:
                 if stripe in shape:
                     sl = {stripe: rows, inner: fan}
                 else:
@@ -202,41 +179,87 @@ class Projection:
                 ):
                     count //= 2
                 left = count
-                local = roles[t.id] if local_roles else reduced
                 ring = chip.cluster.pe.slices
-                for a in sorted(shape, key=lambda a: (a in local, shape[a]), reverse=reverse):
+                for a in sorted(shape, key=lambda a: (a in reduced, shape[a]), reverse=reverse):
                     factor = gcd(left, shape[a])
-                    if a in roles[t.id]:
+                    if a in roles[tuple(t.axes)]:
                         factor = gcd(ring, factor)
                         ring //= factor
-                    elif local_roles and (a == axis or a in self.common) and len(shape) > 1:
-                        factor = gcd(factor, max(1, shape[a] // quantum))
                     if factor > 1:
                         sl[a] = factor
                         left //= factor
                 if count // left < chip.cluster.pe.slices:
                     sl = {}
-            part = Partition(chip=split, cluster=cluster, slice=sl, lane=lane)
-            partition[t.id] = part
-        ops = align(plan, partition, regs)
-        distribute_results(ops, partition, chip.cluster.pe.slices)
+                sl = dict(sorted(sl.items(), key=lambda i: i[0] in roles[tuple(t.axes)]))
+            partition[t.id] = Partition(chip=split, cluster=cluster, slice=sl, lane=lane)
+        if aligned:
+            if reverse:
+                return
+            plans = self.aligned(plan, sizes, partition)
+        else:
+            ops = align(plan, partition, regs)
+            distribute_results(ops, partition)
+            values = (
+                t.model_copy(update={"partitions": (partition[t.id],)}) if t.id in partition else t
+                for t in plan.tensors
+            )
+            plans = [plan.model_copy(update={"tensors": tuple(values), "ops": tuple(ops)})]
+        for plan in plans:
+            yield from self.stores(plan, partition.keys())
+
+    def aligned(
+        self, plan: Plan[Undecided], sizes: Factors, parts: dict[str, Partition]
+    ) -> list[Plan[Undecided]]:
+        """Divides rows over PEs or keeps one copy of the weights, with wide or narrow rings."""
+        cluster = self.limits.machine.chip.cluster
+        axes = {t.id: t.axes.keys() for t in plan.tensors}
+        pairs = (o.inputs for o in plan.ops if o.kind == Kind.CONTRACT)
+        rows = frozenset(set[str].intersection(*(set(axes[x] - axes[w]) for x, w in pairs)))
+        whole = {a: n * self.split.get(a, 1) for a, n in sizes.items()}
+        sites: dict[str, Site] = {}
+        values: list[Tensor[Undecided]] = []
+        for t in plan.tensors:
+            if t.id in parts and t.memory == Mem.HBM:
+                t = t.model_copy(update={"partitions": (parts[t.id],)})
+            elif t.id in parts:
+                if not (site := Site.of(t, whole, parts[t.id], self.limits)):
+                    return []
+                sites[t.id] = site
+            values.append(t)
+        plan = plan.model_copy(update={"tensors": tuple(values)})
+        plans: list[Plan[Undecided]] = []
+        for fan in (cluster.pes, 1) if rows else (1,):
+            for ring in (cluster.pe.slices >> i for i in range(cluster.pe.slices.bit_length())):
+                styles = (Style(fan, ring, wide) for wide in (True, False))
+                choices = (Alignment(plan, sites, self.limits, rows, s).assign() for s in styles)
+                size = len(plans)
+                for choice in filter(None, choices):
+                    if choice not in plans:
+                        plans.append(choice)
+                if len(plans) == size:
+                    break
+        return plans
+
+    def stores(self, plan: Plan[Undecided], local: Collection[str]) -> Iterator[Plan[Undecided]]:
+        """Keeps vector operands in data memory or in vector registers."""
         vectors = {Kind.POINTWISE, Kind.REDUCE, Kind.GATHER, Kind.ROUTE, Kind.SCATTER}
         flexible = {
             t.id
             for t in plan.tensors
             if t.memory is None
-            and all(o.kind in vectors for o in ops if t.id in (*o.inputs, *o.outputs))
+            and all(
+                o.kind in vectors and t.id not in o.ports
+                for o in plan.ops
+                if t.id in (*o.inputs, *o.outputs)
+            )
         }
         for memory in (Mem.DM, Mem.VRF) if flexible else (Mem.DM,):
             values = tuple(
-                t
-                if t.id not in partition
-                else t.model_copy(
-                    update={
-                        "memory": t.memory or (memory if t.id in flexible else Mem.DM),
-                        "partitions": (partition[t.id],),
-                    }
+                t.model_copy(
+                    update={"memory": t.memory or (memory if t.id in flexible else Mem.DM)}
                 )
+                if t.id in local
+                else t
                 for t in plan.tensors
             )
-            yield plan.model_copy(update={"tensors": values, "ops": tuple(ops)})
+            yield plan.model_copy(update={"tensors": values})

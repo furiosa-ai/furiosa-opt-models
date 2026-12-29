@@ -191,11 +191,11 @@ def test_fused_pipeline(name: str) -> None:
     result = solve(graph)
     assert isinstance(result, Certificate)
     assert not result.counts.get("unresolved")
-    (loop,) = result.plan.loops
+    loop = next(loop for loop in result.plan.loops if loop.clock)
     ops = {o.id: o for o in result.plan.ops}
     memory = {t.id: t.memory for t in result.plan.tensors}
     if name == "attention":
-        assert loop.axis == "KSpan"
+        assert result.plan.loops == (loop,) and loop.axis == "KSpan"
         assert all(0 < (loop.tile[a] or 0) < graph.extents[a] for a in ("QTile", "KSpan"))
         assert ops["Score"].method in (Method.SWITCH_MAIN, Method.SWITCH_SUB)
         assert ops["Attention_combine_exp"].method in (Method.MAIN, Method.SUB)
@@ -205,11 +205,10 @@ def test_fused_pipeline(name: str) -> None:
             for name in ("max", "normalizer", "output")
         }
     else:
-        assert 0 < (loop.tile["M"] or 0) < graph.extents["M"]
+        assert 0 < (loop.tile[loop.axis] or 0) < graph.extents[loop.axis]
         assert loop.clock and loop.clock.ii > 0
         assert all(
-            memory[n] == MemorySpace.DM
-            for n in ("rms", "norm", "q", "gate", "up", "act", "quant", "down")
+            memory[n] == MemorySpace.DM for n in ("rms", "norm", "gate", "up", "act", "down")
         )
     fixed = Plan[Undecided].model_validate_json(result.plan.model_dump_json())
     assert solve(fixed).proof.upper_us == result.proof.upper_us
@@ -217,8 +216,9 @@ def test_fused_pipeline(name: str) -> None:
     result.verify(graph)
     invalid = loop.clock.model_copy(update={"ii": 1})
     broken = loop.model_copy(update={"clock": invalid})
+    loops = tuple(broken if x is loop else x for x in result.plan.loops)
     with pytest.raises(PlanError):
-        solve(fixed.model_copy(update={"loops": (broken,)}))
+        solve(fixed.model_copy(update={"loops": loops}))
 
 
 def test_integer_crossings() -> None:

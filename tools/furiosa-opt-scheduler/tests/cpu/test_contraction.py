@@ -64,7 +64,7 @@ def test_stationary_rows(memory: MemorySpace, inputs: Sequence[str], parts: int)
         )
         for name, axes, space, part in [
             ("x", {"m": 1024, "k": 4096}, memory, Partition(slice={"m": 64}, lane={"m": 8})),
-            ("w", {"k": 4096, "n": 64}, MemorySpace.DM, Partition(slice={"n": 64})),
+            ("w", {"k": 4096, "n": 64}, MemorySpace.DM, Partition(slice={"_": 64})),
             ("y", {"m": 1024, "n": 64}, MemorySpace.DM, Partition(slice={"m": 64})),
         ]
     }

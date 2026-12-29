@@ -100,6 +100,15 @@ class Frontier:
             return
         machine = limits.machine
         sram = machine.chip.cluster.pe.sram
+        # Resident registers and one command's fill share the register file.
+        held: dict[str, int] = {}
+        for group in groups:
+            for p in (p for r in group for p in (*r.inputs, *r.outputs) if p.memory == Mem.TRF):
+                held[p.tensor.id] = min(p.per_slice, held.get(p.tensor.id, p.per_slice))
+        room = sram.trf - sum(held.values())
+        groups = [tuple(r for r in group if base.scratch(r) <= room) for group in groups]
+        if not all(groups):
+            return
         scratch = max(min(base.scratch(r) for r in group) for group in groups)
         capacity = Storage(
             limits.compiler.dm_limit(machine),

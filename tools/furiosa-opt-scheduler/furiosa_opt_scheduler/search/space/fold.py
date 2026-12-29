@@ -20,6 +20,7 @@ from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
 from .legality import Placement
 from .normalizer import pack
+from .ports import replicate
 
 __all__ = [
     "distribute",
@@ -31,7 +32,8 @@ __all__ = [
 ]
 
 
-def distribute_results(ops: list[Op[Undecided]], parts: dict[str, Partition], width: int) -> None:
+def distribute_results(ops: list[Op[Undecided]], parts: dict[str, Partition]) -> None:
+    """Leaves each reduced result on the slices that computed it."""
     consumers = {n: p for o in ops for n, p in o.port_partitions.items()}
     for op in ops:
         dst = op.outputs[0]
@@ -39,16 +41,13 @@ def distribute_results(ops: list[Op[Undecided]], parts: dict[str, Partition], wi
             continue
         if dst in consumers:
             parts[dst] = consumers[dst]
-        elif not parts[dst].slice:
-            kept: dict[str, int] = {}
-            for src in op.inputs:
-                if src in parts:
-                    for a, n in parts[src].slice.items():
-                        if a not in op.reduce_axes and a != "_":
-                            kept[a] = max(n, kept.get(a, 1))
-            copies = width // prod(kept.values())
-            if kept and copies:
-                parts[dst] = parts[dst].model_copy(update={"slice": kept | {"_": copies}})
+            continue
+        inputs = (parts[n].slice for n in op.inputs if n in parts)
+        slices = max(inputs, key=lambda s: len(s.keys() - {"_"}), default=dict[str, int]())
+        if prod(parts[dst].slice.values()) != prod(slices.values()):
+            kept = replicate(slices, slices.keys() - {"_", *op.reduce_axes})
+            if kept:
+                parts[dst] = parts[dst].model_copy(update={"slice": kept})
 
 
 def forms(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:

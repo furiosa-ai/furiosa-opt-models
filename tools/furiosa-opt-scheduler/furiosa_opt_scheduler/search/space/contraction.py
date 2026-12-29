@@ -1,11 +1,26 @@
+from collections.abc import Iterator
 from dataclasses import dataclass
+from math import ceil, prod
 
 from ...ir import work
-from ...ir.plan import Op, Undecided
+from ...ir.mapping import Scalar
+from ...ir.plan import Factors, Method, Op, Undecided
 from ...machine.chip import Chip, Drain
 from .legality import Placement
+from .operands import Operands
 
-__all__ = ["Contraction"]
+__all__ = ["Contraction", "steps"]
+
+
+def steps(chip: Chip, dtype: Scalar, depth: int) -> int:
+    """Column slots that one output spends to reduce `depth` elements.
+
+    Fetches fill whole packets, and only one vector of row results leaves per cycle.
+    """
+    lanes = chip.cluster.switch.packet_bytes * 8 // dtype.bits
+    dpe = chip.cluster.pe.tu.dpe
+    columns = dpe.fp8_cols if dtype.bits <= 8 else dpe.bf16_cols
+    return max(columns, ceil(depth / lanes) * lanes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,15 +30,53 @@ class Contraction:
     inputs: tuple[Placement, ...]
     outputs: tuple[Placement, ...]
     slices: int
-    rows: int
-    parts: int
 
-    def issue(self, count: int, fetch: work.Switch | None, reg: Placement) -> tuple[work.Item, ...]:
+    def forms(
+        self, count: int, sizes: Factors, turns: tuple[work.Item, ...]
+    ) -> Iterator[tuple[Method, tuple[work.Item, ...]]]:
+        """Keeps one operand in registers and fetches the other, through the switch if needed.
+
+        Without a switch, the second operand fills the registers only if the first cannot.
+        """
+        op, unit = self.op, self.chip.cluster.pe.tu.dpe.unit
+        if len(self.inputs) != 2 or any(
+            p.memory == work.MemorySpace.VRF for p in (*self.inputs, *self.outputs)
+        ):
+            return
+        filled = [p for p in self.inputs if p.memory == work.MemorySpace.TRF]
+        if len(filled) > 1 or op.methods and Method(unit.value) not in op.methods and not filled:
+            return
+        (turn,) = turns if len(turns) == 1 else (None,)
+        for reg in filled or self.inputs:
+            (other,) = (p for p in self.inputs if p is not reg)
+            fetch = None
+            if filled or reg is self.inputs[1]:
+                if isinstance(turn, work.Switch) and turn.origin == other.tensor.id:
+                    fetch = turn
+                if fetch and fetch.unit != unit or turns and not fetch and not filled:
+                    continue
+            free = self.outputs[0].tensor.axes.keys() - other.tensor.axes.keys()
+            rows = reg.space.local_size(reg.tensor.axes, set(free))
+            if (filled and op.strip) or any(
+                a not in free or sizes[a] % n for a, n in op.strip.items()
+            ):
+                continue
+            parts = prod(sizes[a] // n for a, n in op.strip.items())
+            if rows % parts:
+                continue
+            if issued := self.issue(count, fetch, reg, rows, parts):
+                method = Method.SWITCH_MAIN if fetch else Method(unit.value)
+                yield method, issued if fetch else (*turns, *issued)
+                if not turns:
+                    return
+
+    def issue(
+        self, count: int, fetch: work.Switch | None, reg: Placement, rows: int, parts: int
+    ) -> tuple[work.Item, ...]:
         pe = self.chip.cluster.pe
         out = self.outputs[0]
         dtype = self.inputs[0].tensor.dtype
         packet = pe.tu.ve.ways
-        rows = self.rows
         written = out.per_slice
         if len(self.outputs) > 1:
             if len(self.outputs) != 2 or not self.op.fused or reg is not self.inputs[1]:
@@ -37,28 +90,31 @@ class Contraction:
             written += packet * mass.per_slice
             count += count // rows * packet
             rows += packet
-        ring = max(p.owners(self.op.reduce_axes) for p in self.inputs)
+        ring = Operands.of(self.inputs).owners(self.op.reduce_axes)
         if ring > pe.slices:
             return ()
         wide = dtype.bits <= 8
+        first = self.inputs[0]
+        depth = first.space.local_size(first.tensor.axes, set(self.op.reduce_axes))
+        count = ceil(count * steps(self.chip, dtype, depth) / depth)
         turned = out.tensor.dtype.bits < 32 and ring > 1
-        columns = (packet // (2 if wide else 1)) if turned else 2
-        drain = Drain(ring, columns, max(1, rows // self.parts // packet), turned, wide)
+        drained = (packet // (2 if wide else 1)) if turned else 2
+        drain = Drain(ring, drained, max(1, rows // parts // packet), turned, wide)
         body = work.Dpe(
             self.op.id,
-            count // self.parts,
+            count // parts,
             dtype,
             pe.tu.dpe.unit,
             active_slices=self.slices,
             inter_slice=ring > 1,
             fetch=fetch,
             output=out.tensor.dtype,
-            commit_bytes=written // self.parts,
+            commit_bytes=written // parts,
             drain=drain,
-        ).mapped(self.chip, rows // self.parts)
+        ).mapped(self.chip, rows // parts)
         if reg.memory == work.MemorySpace.TRF:
             return (body,)
-        size, tail = divmod(reg.per_slice, self.parts)
+        size, tail = divmod(reg.per_slice, parts)
         if tail or size % 8 or size > pe.sram.trf:
             return ()
         fill = work.Sram(
@@ -69,4 +125,4 @@ class Contraction:
             slice_bytes=size,
             unit=work.ComputeUnit.SUB,
         )
-        return (fill, body) * self.parts
+        return (fill, body) * parts

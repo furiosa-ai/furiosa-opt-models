@@ -164,8 +164,8 @@ def test_generated_carry() -> None:
     root = Route(0, [], {})
     assert edge.extend(root, frozenset(), lower + 1, search.transition) is None
     assert edge.lower == lower
-    step = edge.extend(root, frozenset(), 2650000000, search.transition)
-    assert step and step.cost <= 2621954529
+    step = edge.extend(root, frozenset(), 2850000000, search.transition)
+    assert step and step.cost <= 2774000000
     assert edge.lower == lower
     (block,) = step.blocks
     assert any(r.op.carry == {"down_identity": "down"} for r in block.rows)

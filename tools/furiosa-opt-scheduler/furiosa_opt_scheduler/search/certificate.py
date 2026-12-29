@@ -125,6 +125,7 @@ class Certificate(StrictModel):
                                 "packets": None,
                                 "sequence": s.sequence,
                                 "routes": {},
+                                "ports": {n: p for n, p in o.ports.items() if n in s.ports},
                                 "port_partitions": {},
                             }
                         )

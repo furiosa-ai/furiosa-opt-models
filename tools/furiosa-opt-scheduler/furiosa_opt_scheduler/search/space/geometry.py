@@ -5,6 +5,7 @@ from math import ceil, prod
 from ...cost.logical import Floor, compulsory
 from ...ir.plan import Factors, Kind, Loop, Plan, Undecided
 from ...ir.work import MemorySpace as Mem
+from .legality import Placement
 from .topology import Region
 
 __all__ = ["Geometry"]
@@ -35,12 +36,18 @@ class Geometry:
         views = {op.outputs[0] for op in plan.ops if op.kind == Kind.VIEW}
         used = dict.fromkeys(Mem, 0)
         for t in plan.tensors:
-            if not t.memory or t.memory == Mem.HBM or t.id in views or not t.partitions:
+            if not t.memory or t.memory == Mem.HBM or t.id in views:
                 continue
-            (part,) = t.partitions
-            elements = prod(loop.tile.get(a) or n for a, n in t.axes.items())
-            copies = part.cluster.get("_", 1) * part.slice.get("_", 1)
-            used[t.memory] += t.dtype.byte_size(elements * copies // prod(part.chip.values()))
+            axes = {a: loop.tile.get(a) or n for a, n in t.axes.items()}
+            if t.space:
+                p = Placement(t.model_copy(update={"axes": axes}), t.memory, t.space)
+                used[t.memory] += p.per_slice * p.slices
+                continue
+            copies, chips = 1, plan.chips if self.shard in axes else 1
+            for part in t.partitions:
+                copies = part.cluster.get("_", 1) * part.slice.get("_", 1)
+                chips = prod(part.chip.values())
+            used[t.memory] += t.dtype.byte_size(prod(axes.values()) * copies // chips)
         return (
             self.region.limits.fits(used[Mem.DM])
             and used[Mem.TRF] <= chip.slices * sram.trf
