@@ -439,13 +439,13 @@ pub(crate) mod llama {
 }
 
 pub(crate) mod mistral {
-    use crate::checkpoint::config::decoder::{Required, Requirement};
+    use crate::checkpoint::config::decoder::Requirement;
     use crate::checkpoint::config::{
         self, Absent, Constant, Disabled, Family, Quantization, Scheme, Size, compiled, flattened,
         scaling,
     };
     use furiosa_opt_kernels::models::decoder::mistral::{LAYERS, NORM_EPSILON, SCORE_SCALE};
-    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, form, mistral};
+    use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, mistral};
     use furiosa_opt_kernels::ops::rotary::PairFrequencies;
     use furiosa_opt_kernels::tensor::live::Single;
     use furiosa_opt_kernels::tensor::parallel::Parallel;
@@ -460,7 +460,7 @@ pub(crate) mod mistral {
     /// that compiles the placements `T` and whose calls run the rows of `R`.
     pub(crate) struct Config<
         G: Shape = mistral::Dimensions,
-        F = form::TensorScaled,
+        const F: Requirement = { Requirement::Declared(Scheme::Tensor) },
         const N: usize = LAYERS,
         const EPSILON: usize = NORM_EPSILON,
         const SCALE: usize = SCORE_SCALE,
@@ -478,11 +478,19 @@ pub(crate) mod mistral {
         query: Q::Parameter,
         /// The quantized projections the checkpoint declares, which declared forms require.
         quantization: Option<Quantization>,
-        compiled: PhantomData<fn() -> (G, F, Q, T, R)>,
+        compiled: PhantomData<fn() -> (G, Q, T, R)>,
     }
 
-    impl<G: Shape, F, const N: usize, const EPSILON: usize, const SCALE: usize, Q: Query, T, R>
-        Config<G, F, N, EPSILON, SCALE, Q, T, R>
+    impl<
+        G: Shape,
+        const F: Requirement,
+        const N: usize,
+        const EPSILON: usize,
+        const SCALE: usize,
+        Q: Query,
+        T,
+        R,
+    > Config<G, F, N, EPSILON, SCALE, Q, T, R>
     {
         pub(crate) fn positions(&self) -> usize {
             self.positions
@@ -505,8 +513,16 @@ pub(crate) mod mistral {
         }
     }
 
-    impl<G: Shape, F, const N: usize, const EPSILON: usize, const SCALE: usize, Q: Query, T, R>
-        Clone for Config<G, F, N, EPSILON, SCALE, Q, T, R>
+    impl<
+        G: Shape,
+        const F: Requirement,
+        const N: usize,
+        const EPSILON: usize,
+        const SCALE: usize,
+        Q: Query,
+        T,
+        R,
+    > Clone for Config<G, F, N, EPSILON, SCALE, Q, T, R>
     {
         fn clone(&self) -> Self {
             Self {
@@ -549,7 +565,7 @@ pub(crate) mod mistral {
 
     impl<
         G: Shape,
-        F: Required,
+        const F: Requirement,
         const N: usize,
         const EPSILON: usize,
         const SCALE: usize,
@@ -613,7 +629,7 @@ pub(crate) mod mistral {
                 io::Error::new(kind, format!("{}: {reason}", scaling::TEMPERATURE))
             })?;
             let quantization = decoder.quantization_config;
-            match (F::REQUIREMENT, &quantization) {
+            match (F, &quantization) {
                 (
                     Requirement::Declared(
                         scheme @ (Scheme::Tensor | Scheme::Block | Scheme::ChannelToken),
@@ -651,7 +667,7 @@ pub(crate) mod mistral {
 
     impl<
         G: Shape,
-        F: Required,
+        const F: Requirement,
         const N: usize,
         const EPSILON: usize,
         const SCALE: usize,
@@ -1342,14 +1358,13 @@ pub(crate) mod deepseek_v2 {
 }
 
 pub(crate) mod gemma4 {
-    use crate::checkpoint::config::decoder::{Language, Required, Requirement, bind_spectrum};
+    use crate::checkpoint::config::decoder::{Language, Requirement, bind_spectrum};
     use crate::checkpoint::config::{
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
     };
-    use furiosa_opt_kernels::models::decoder::form::{ChannelScaled, Nvfp4};
     use furiosa_opt_kernels::models::decoder::gemma4::{FULL, PERIOD, SLIDING};
-    use furiosa_opt_kernels::models::decoder::{Attention, Projections, Shape, gemma4};
+    use furiosa_opt_kernels::models::decoder::{Attention, Shape, gemma4};
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_kernels::ops::rotary::PairFrequencies;
     use furiosa_opt_std::prelude::{AxisName, bf16};
@@ -1368,10 +1383,10 @@ pub(crate) mod gemma4 {
     type Bound<A> = PairFrequencies<<A as Attention>::Rotated>;
 
     /// Supported context lengths, rotary frequencies and head constants for the two compiled
-    /// attention groups of geometry `G` and projection forms `P`.
+    /// attention groups of geometry `G`, whose projections require `P`.
     pub(crate) struct Config<
         G: Shape = gemma4::Dimensions,
-        P = Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4>,
+        const P: Requirement = { Requirement::Undeclared },
         const S: usize = SLIDING,
         const F: usize = FULL,
     > {
@@ -1388,10 +1403,10 @@ pub(crate) mod gemma4 {
         pub(crate) softcap: f32,
         /// The NVFP4 projections the checkpoint declares, which NVFP4 forms require.
         pub(crate) quantization: Option<Quantization>,
-        compiled: PhantomData<fn() -> (G, P)>,
+        compiled: PhantomData<fn() -> G>,
     }
 
-    impl<G: Shape, P, const S: usize, const F: usize> Clone for Config<G, P, S, F> {
+    impl<G: Shape, const P: Requirement, const S: usize, const F: usize> Clone for Config<G, P, S, F> {
         fn clone(&self) -> Self {
             Self {
                 rotary: self.rotary.clone(),
@@ -1434,7 +1449,9 @@ pub(crate) mod gemma4 {
         quantization_config: Option<serde_json::Value>,
     }
 
-    impl<G: Shape, P: Required, const S: usize, const F: usize> TryFrom<Hf<G>> for Config<G, P, S, F> {
+    impl<G: Shape, const P: Requirement, const S: usize, const F: usize> TryFrom<Hf<G>>
+        for Config<G, P, S, F>
+    {
         type Error = io::Error;
 
         /// Refuses checkpoint geometry, layer order or rotary options outside the compiled
@@ -1532,7 +1549,7 @@ pub(crate) mod gemma4 {
                     .map_err(within(full))?,
                 );
             let unsupported = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message);
-            let quantization = match (P::REQUIREMENT, text.extra.quantization_config) {
+            let quantization = match (P, text.extra.quantization_config) {
                 (Requirement::Unquantized | Requirement::Undeclared, _) => None,
                 (Requirement::Declared(Scheme::Nvfp4), Some(declared)) => {
                     let declared: Quantization = config::parse(&declared)?;
@@ -1571,7 +1588,7 @@ pub(crate) mod gemma4 {
         }
     }
 
-    impl<G: Shape, P: Required, const S: usize, const F: usize> Family for Config<G, P, S, F> {
+    impl<G: Shape, const P: Requirement, const S: usize, const F: usize> Family for Config<G, P, S, F> {
         type Hf = Hf<G>;
         type Checked = Self;
 

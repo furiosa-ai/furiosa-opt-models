@@ -1,7 +1,7 @@
 //! A compiled decoder's geometry and cache support.
 //!
-//! - A model's axes are its [`Dimensions`], read by role through [`Shape`]; [`Projections`] holds
-//!   each projection's parameter [`Form`].
+//! - A model's axes are its [`Dimensions`], read by role through [`Shape`]; its [`Projections`] are
+//!   the leaves its layers project with.
 //! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
 //! - [`ForCausalLM`], [`ForSequenceClassification`] and [`BaseModel`] are the roots every size
 //!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
@@ -22,22 +22,23 @@ pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
 use crate::ops::collective::AllGather;
 #[doc(inline)]
 pub use crate::ops::index::table::{BlockIndex, FIELDS};
+use crate::ops::linear;
 #[doc(inline)]
 pub use crate::ops::linear::affine::{COLUMNS, Columns};
 #[doc(inline)]
 pub use crate::ops::linear::lora::{RANK, Rank};
-use crate::ops::linear::{self, fp8};
 #[doc(inline)]
 pub use crate::ops::pointwise::multiply::Temperature;
 use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
 use crate::tensor::live::{self, Single};
 use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
+pub use projections::{BlockScaled, ChannelScaled, Dense, Leaves, Projections, TokenScaled};
 #[doc(hidden)]
 pub use schedule::launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
@@ -56,6 +57,7 @@ pub mod mamba2;
 pub mod mistral;
 pub mod mixtral;
 pub mod olmoe;
+pub(crate) mod projections;
 pub mod qwen3;
 pub mod qwen3_moe;
 pub(crate) mod schedule;
@@ -77,13 +79,13 @@ impl<const N: usize> AxisName for Windows<N> {
     const SIZE: usize = N;
 }
 
-/// A causal language model of axes `G` whose projections hold form `P`: the base model, then the
+/// A causal language model of axes `G` of projections `P`: the base model, then the
 /// head that reads its rows. `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
-pub struct ForCausalLM<G: Shape, Model, Head, P = form::Affine, const TIED: bool = false> {
+pub struct ForCausalLM<G: Shape, Model, Head, P = (), const TIED: bool = false> {
     size: PhantomData<G>,
-    /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    form: PhantomData<P>,
+    /// The body's projections, which its type names only in the memory of its leaves.
+    projections: PhantomData<P>,
     pub model: Model,
     pub lm_head: Head,
 }
@@ -92,7 +94,7 @@ impl<G: Shape, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, P, 
     pub const fn new(model: Model, lm_head: Head) -> Self {
         Self {
             size: PhantomData,
-            form: PhantomData,
+            projections: PhantomData,
             model,
             lm_head,
         }
@@ -111,13 +113,13 @@ impl<G: Shape, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::De
     }
 }
 
-/// The base model of axes `G` and `LAYERS` layers whose projections hold form `P` and whose query
+/// The base model of axes `G` and `LAYERS` layers of projections `P` and whose query
 /// and key heads `H` norms: the body, and the constants that prepare each call's attention context.
 #[derive(DeviceSend, Transfer)]
-pub struct BaseModel<G: Shape, Body, Rotary, const LAYERS: usize, P = form::Affine, H = ()> {
+pub struct BaseModel<G: Shape, Body, Rotary, const LAYERS: usize, P = (), H = ()> {
     size: PhantomData<G>,
-    /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    form: PhantomData<P>,
+    /// The body's projections, which its type names only in the memory of its leaves.
+    projections: PhantomData<P>,
     /// The norm of the body's heads, which its type names only in the memory of its leaves.
     head_norm: PhantomData<H>,
     #[transfer(flatten)]
@@ -129,7 +131,7 @@ impl<G: Shape, Body, Rotary, const LAYERS: usize, P, H> BaseModel<G, Body, Rotar
     pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
         Self {
             size: PhantomData,
-            form: PhantomData,
+            projections: PhantomData,
             head_norm: PhantomData,
             body,
             rotary_emb,
@@ -149,13 +151,13 @@ impl<G: Shape, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P, H> 
     }
 }
 
-/// A sequence classifier of axes `G` whose projections hold form `P`: the base model, then the
+/// A sequence classifier of axes `G` of projections `P`: the base model, then the
 /// scores of its last row.
 #[derive(DeviceSend, Transfer)]
-pub struct ForSequenceClassification<G: Shape, Model, Score, P = form::Affine> {
+pub struct ForSequenceClassification<G: Shape, Model, Score, P = ()> {
     size: PhantomData<G>,
-    /// The form of the body's projections, by which a line's scope admits a checkpoint.
-    form: PhantomData<P>,
+    /// The body's projections, which its type names only in the memory of its leaves.
+    projections: PhantomData<P>,
     pub model: Model,
     pub score: Score,
 }
@@ -164,7 +166,7 @@ impl<G: Shape, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
     pub const fn new(model: Model, score: Score) -> Self {
         Self {
             size: PhantomData,
-            form: PhantomData,
+            projections: PhantomData,
             model,
             score,
         }
@@ -428,327 +430,6 @@ where
     type First = First;
     type Second = Second;
 }
-
-/// A projection's parameter form: the leaf that projects `In`-wide rows to `Out` features of
-/// scalar `D` on chips `Chips`, its weight's stored values held as `V` and its other leaves in
-/// memory `X`. A form without a scalar or chip choice ignores them.
-pub trait Form: 'static {
-    /// The scalar a weight stores its values in: BF16 values, or the codes its scales restore.
-    type Stored: MaterializableScalar;
-
-    type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V>;
-}
-
-/// A [`Form`] that also binds the six projections of a head-major decoder layer, each over the
-/// axes it projects and the memory `X` of its leaves.
-pub trait HeadMajorForm: Form {
-    /// The projection of `Hidden` rows to `Heads` query heads of `Head` features.
-    type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
-
-    /// The projection of `Hidden` rows to `Heads` key heads of `Head` features.
-    type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
-
-    /// The projection of `Hidden` rows to `Heads` value heads of `Head` features.
-    type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory>;
-
-    /// The projection of the attended `Queries` features back to `Hidden` rows.
-    type Output<Queries: AxisName, Hidden: AxisName, X: Memory>;
-
-    /// The packed gate and up projections of `Hidden` rows to `Intermediate` features each.
-    type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
-
-    /// The projection of `Intermediate` features back to `Hidden` rows.
-    type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory>;
-}
-
-/// The projection in form `F` whose weight a checkpoint stores as one `[Out, In]` tensor, every
-/// leaf in memory `X`.
-pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Dram> = <F as Form>::Of<
-    In,
-    Out,
-    D,
-    Chips,
-    X,
-    <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
->;
-
-/// The projection parameter forms a checkpoint can store.
-pub mod form {
-    use super::{Form, HeadMajorForm, Memory, PhantomData, Projection, fp8, linear};
-    use crate::ops::linear::{output, query};
-    use crate::ops::swiglu;
-    use crate::tensor;
-    use crate::tensor::parallel::Chip;
-    use crate::tensor::quantization::{
-        fp8::{Block, Cancelled, Scales},
-        nvfp4::{self, Early, Late, Summed, W4A4, W4A16},
-    };
-    use furiosa_opt_std::prelude::*;
-
-    /// BF16 weights.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Affine;
-
-    /// BF16 weights stored over the full input and output axes of a sharded projection.
-    pub struct ShardedAffine<WholeIn, WholeOut>(PhantomData<fn() -> (WholeIn, WholeOut)>);
-
-    impl<WholeIn: AxisName, WholeOut: AxisName> Form for ShardedAffine<WholeIn, WholeOut> {
-        type Stored = bf16;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<linear::sharded::Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
-    }
-
-    /// FP8 weights with one FP32 scale per output channel.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct ChannelScaled;
-
-    /// Native channel-scaled E4M3 weights and dynamically quantized complete-token activations.
-    /// Runtime token scales remain FP32; this is distinct from the undeclared W8A16 form above.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct TokenScaled;
-
-    /// FP8 weights and activations with static per-tensor scales.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct TensorScaled;
-
-    /// FP8 weights with one scale per 128 x 128 block, and activations that quantize per 128
-    /// inputs at run time.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct BlockScaled;
-
-    /// FP4 weights with per-16 FP8 block scales and one global scale.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Nvfp4;
-
-    /// [`Nvfp4`]'s weights under the experimental summed contract: a row's FP32 sum divides by the
-    /// global scale, so no coefficient rounds to BF16. Opt in by naming it in place of [`Nvfp4`];
-    /// it projects one row at a time so far, the live rows of a launch a todo.
-    #[doc(hidden)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Nvfp4Summed;
-
-    /// FP4 weights with per-16 FP8 block scales under a late FP32 tensor scale, whose inputs enter
-    /// in form `A`: quantized at run time as the weights are, or as the BF16 they are.
-    pub struct Nvfp4BlockScaled<A = W4A4>(PhantomData<A>);
-
-    impl Form for Affine {
-        type Stored = bf16;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<V, ()>;
-    }
-
-    impl HeadMajorForm for Affine {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<X::Tensor<bf16, Chip, m![Heads, Head, Hidden]>, ()>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Key<Hidden, Heads, Head, X>;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            linear::Affine<X::Tensor<bf16, Chip, m![Hidden, Queries]>, ()>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
-            Hidden,
-            swiglu::GateUp<Intermediate>,
-            Chip,
-            X::Tensor<bf16, Chip, m![{ Symbol<swiglu::GateUp<Intermediate>> }, Hidden]>,
-        >;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
-            Intermediate,
-            Hidden,
-            Chip,
-            X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
-        >;
-    }
-
-    impl Form for ChannelScaled {
-        type Stored = f8e4m3;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            fp8::ChannelScaled<In, Out, X>;
-    }
-
-    impl HeadMajorForm for ChannelScaled {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Key<Hidden, Heads, Head, X>;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::matrix::ChannelScaled<Queries, Hidden, X>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
-            Hidden,
-            swiglu::GateUp<Intermediate>,
-            Chip,
-            Projection<Self, Hidden, swiglu::GateUp<Intermediate>, bf16, Chip, X>,
-        >;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
-            Intermediate,
-            Hidden,
-            Chip,
-            Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
-        >;
-    }
-
-    impl Form for TokenScaled {
-        type Stored = f8e4m3;
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<
-                tensor::quantization::fp8::ChannelScaled<
-                    m![In],
-                    m![Out],
-                    V,
-                    X::Tensor<f32, Chips, m![Out]>,
-                    tensor::quantization::fp8::Channel,
-                >,
-                (),
-            >;
-    }
-
-    impl HeadMajorForm for TokenScaled {
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, X>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::channel::StoredIn<Hidden, Queries, X>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl Form for TensorScaled {
-        type Stored = f8e4m3;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
-    }
-
-    impl Form for BlockScaled {
-        type Stored = f8e4m3;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quantization::BlockScaled<
-                In,
-                Out,
-                f8e4m3,
-                f32,
-                Scales<In, Out>,
-                Block,
-                Chips,
-                X,
-            >;
-    }
-
-    impl HeadMajorForm for BlockScaled {
-        /// Each run of heads spread over the slices, the values' with their heads' scales (the head
-        /// norms cancel the queries' and keys'), in memory `X`.
-        type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()>;
-        type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            Self::Query<Hidden, Heads, Head, X>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            query::fp8::WeightsIn<
-                Hidden,
-                Heads,
-                Head,
-                query::fp8::HeadScalesIn<Heads, Head, f32, X>,
-                X,
-            >,
-            (),
-        >;
-        type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::StoredIn<Hidden, Queries, Block, f32, X>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
-    }
-
-    impl Form for Nvfp4 {
-        type Stored = f4e2m1;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<
-                tensor::quantization::BlockScaled<
-                    In,
-                    Out,
-                    f4e2m1,
-                    f8e4m3,
-                    nvfp4::Scales<In, Out>,
-                    Early<W4A16, X>,
-                    Chip,
-                    X,
-                >,
-                (),
-            >;
-    }
-
-    impl Form for Nvfp4Summed {
-        type Stored = f4e2m1;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quantization::BlockScaled<
-                In,
-                Out,
-                f4e2m1,
-                f8e4m3,
-                nvfp4::Scales<In, Out>,
-                Summed<W4A16, X>,
-                Chip,
-                X,
-            >;
-    }
-
-    impl Form for Nvfp4BlockScaled {
-        type Stored = f4e2m1;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quantization::BlockScaled<
-                In,
-                Out,
-                f4e2m1,
-                f8e4m3,
-                nvfp4::Scales<In, Out>,
-                Late<W4A4<X>, X>,
-                Chip,
-                X,
-            >;
-    }
-
-    impl Form for Nvfp4BlockScaled<W4A16> {
-        type Stored = f4e2m1;
-
-        type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quantization::BlockScaled<
-                In,
-                Out,
-                f4e2m1,
-                f8e4m3,
-                nvfp4::Scales<In, Out>,
-                Late<W4A16, X>,
-                Chip,
-                X,
-            >;
-    }
-}
-
-/// The parameter form of each projection a decoder layer holds; each role defaults to the one
-/// before it, so `Projections<F>` stores every projection in form `F`.
-pub struct Projections<
-    Query,
-    Key = Query,
-    Value = Key,
-    Output = Value,
-    Gate = Output,
-    Up = Gate,
-    Down = Up,
->(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
 
 /// Projects rows and views their contiguous features as `View`.
 #[derive(DeviceSend, Transfer)]

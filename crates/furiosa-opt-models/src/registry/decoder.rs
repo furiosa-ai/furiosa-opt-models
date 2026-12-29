@@ -3,16 +3,17 @@
 use super::{Entry, ErasedDecoder, Implementation, Matcher, PREFIX};
 use crate::Error;
 use crate::checkpoint::config::{
-    Family,
-    decoder::{Required, admits},
+    Family, Scheme,
+    decoder::Requirement::{self, Declared, Undeclared, Unquantized},
     kinds, refusal_load,
 };
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
-use furiosa_opt_kernels::models::decoder::{Chunks, Tiling, Windows, form, llama, mistral, qwen3};
+use furiosa_opt_kernels::models::decoder::{
+    ChannelScaled, Chunks, Dense, Tiling, Windows, llama, mistral, qwen3,
+};
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 
 type Qwen3_0_6B = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
 type Qwen3_1_7B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
@@ -27,86 +28,90 @@ pub(super) const LLAMA: &[Implementation] = &[
         llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
     >("8B", llama_nvfp4),
     Implementation::of::<llama::fp8::ForCausalLM>("8B", llama_fp8),
-    Implementation::of::<llama::LlamaForCausalLM<llama::Dimensions, form::Affine, 32>>(
+    Implementation::of::<llama::LlamaForCausalLM<llama::Dimensions, Dense<llama::Dimensions>, 32>>(
         "8B",
-        root::<kinds::decoder::llama::Served<llama::Dimensions, 32, false>, form::Affine>,
+        root::<kinds::decoder::llama::Served<llama::Dimensions, 32, false>, { Unquantized }>,
     ),
 ];
 
 pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<
-    mistral::paged::MistralForCausalLM<mistral::paged::Dimensions, form::Affine, 32>,
+    mistral::paged::MistralForCausalLM<
+        mistral::paged::Dimensions,
+        Dense<mistral::paged::Dimensions>,
+        32,
+    >,
 >(
     "Mistral-7B",
-    root::<kinds::decoder::llama::Served<mistral::paged::Dimensions, 32, false>, form::Affine>,
+    root::<kinds::decoder::llama::Served<mistral::paged::Dimensions, 32, false>, { Unquantized }>,
 )];
 
 pub(super) const QWEN3: &[Implementation] = &[
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, form::Affine, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28, true>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, form::Affine, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28, true>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, form::Affine, 36, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, Dense<Qwen3_4B>, 36, true>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_8B, form::Affine, 36, false>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_8B, Dense<Qwen3_8B>, 36, false>>(
         "8B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, { Unquantized }>,
     ),
     Implementation::of::<qwen3::fp8::ForCausalLM>("8B", qwen3_fp8),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, form::ChannelScaled, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, ChannelScaled<Qwen3_0_6B>, 28, true>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Undeclared }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, form::ChannelScaled, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, ChannelScaled<Qwen3_1_7B>, 28, true>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, { Undeclared }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, form::ChannelScaled, 36, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, ChannelScaled<Qwen3_4B>, 36, true>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, { Undeclared }>,
     ),
 ];
 
 pub(super) const QWEN3_BASE: &[Implementation] = &[
-    Implementation::of::<qwen3::Qwen3Model<Qwen3_0_6B, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>>(
         "0.6B",
-        base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<Qwen3_1_7B, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28>>(
         "1.7B",
-        base::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<Qwen3_4B, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_4B, Dense<Qwen3_4B>, 36>>(
         "4B",
-        base::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<Qwen3_8B, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_8B, Dense<Qwen3_8B>, 36>>(
         "8B",
-        base::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, { Unquantized }>,
     ),
 ];
 
 pub(super) const QWEN3_CLASSIFIER: &[Implementation] = &[
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_0_6B, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_1_7B, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_4B, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_4B, Dense<Qwen3_4B>, 36>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_8B, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_8B, Dense<Qwen3_8B>, 36>>(
         "8B",
-        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, { Unquantized }>,
     ),
 ];
 
@@ -207,15 +212,15 @@ impl Implementation {
 }
 
 /// Matches a decoder with a head, stored from the checkpoint's root.
-fn root<G: Family, P: Required>(source: View<'_>) -> Result<&'static str, Error> {
+fn root<G: Family, const P: Requirement>(source: View<'_>) -> Result<&'static str, Error> {
     check::<G>(source.config())?;
-    admits::<P>(source).map(|()| "")
+    P.admits(source).map(|()| "")
 }
 
 /// Matches a base model, stored from the checkpoint's root or under `PREFIX`, never both.
-fn base<G: Family, P: Required>(source: View<'_>) -> Result<&'static str, Error> {
+fn base<G: Family, const P: Requirement>(source: View<'_>) -> Result<&'static str, Error> {
     check::<G>(source.config())?;
-    admits::<P>(source)?;
+    P.admits(source)?;
     match (
         source.contains("embed_tokens.weight"),
         source.contains("model.embed_tokens.weight"),
@@ -234,11 +239,11 @@ fn qwen3_fp8(source: View<'_>) -> Result<&'static str, Error> {
 }
 
 fn llama_fp8(source: View<'_>) -> Result<&'static str, Error> {
-    root::<kinds::decoder::llama::fp8::Config, form::TokenScaled>(source)
+    root::<kinds::decoder::llama::fp8::Config, { Declared(Scheme::ChannelToken) }>(source)
 }
 
 fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
-    root::<kinds::decoder::llama::nvfp4::Config, form::Nvfp4BlockScaled<W4A16>>(source)
+    root::<kinds::decoder::llama::nvfp4::Config, { Declared(Scheme::Nvfp4Bf16) }>(source)
 }
 
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
@@ -247,13 +252,13 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{Implementation, Qwen3_0_6B, base, llama_nvfp4};
+    use super::{Implementation, Qwen3_0_6B, Unquantized, base, llama_nvfp4};
     use crate::checkpoint::config::kinds;
     use crate::checkpoint::{Checkpoint, Load, Loader, View};
     use crate::model::decoder::{Output, Packed, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
-    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
+    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, qwen3};
     use furiosa_opt_kernels::tensor::cache::Blocks;
     use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch, Transfer};
     use furiosa_opt_std::prelude::{Broadcast, Device, m};
@@ -441,7 +446,9 @@ pub(super) mod tests {
                 configs: [("config.json".into(), config)].into(),
                 tensors: tensors.collect(),
             };
-            base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>(source.view())
+            base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Unquantized }>(
+                source.view(),
+            )
         };
         let root = "embed_tokens.weight";
         let nested = "model.embed_tokens.weight";

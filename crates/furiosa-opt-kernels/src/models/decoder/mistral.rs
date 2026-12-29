@@ -159,6 +159,6 @@ pub mod paged {
         llama::Group,
     >;
 
-    /// The causal model of `N` layers over `S`'s axes in form `P`, whose tree is Llama's.
+    /// The causal model of `N` layers over `S`'s axes and projections `P`, whose tree is Llama's.
     pub type MistralForCausalLM<S, P, const N: usize> = llama::LlamaForCausalLM<S, P, N>;
 }

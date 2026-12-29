@@ -9,7 +9,7 @@ use super::{
 use furiosa_opt_kernels::tensor::quantization::fp8::GROUP;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, marker::ConstParamTy};
 
 /// The quantization a checkpoint's `quantization_config` declares: how its projections scale, the
 /// modules it leaves unquantized and whether its KV cache is quantized too.
@@ -25,7 +25,7 @@ pub(crate) struct Quantization {
 }
 
 /// How a checkpoint quantizes its projections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
 pub(crate) enum Scheme {
     /// E4M3 weights and input activations, each under one static scale.
     Tensor,

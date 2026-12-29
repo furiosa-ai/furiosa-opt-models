@@ -14,8 +14,8 @@ use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Shape;
 use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
-    self, BlockIndex, Columns, ForCausalLM, ForSequenceClassification, Head, KvHeads, Masks, RANK,
-    Rank, States, Tiling, form, llama,
+    self, BlockIndex, ChannelScaled, Columns, Dense, ForCausalLM, ForSequenceClassification, Head,
+    KvHeads, Masks, RANK, Rank, States, Tiling, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -101,7 +101,7 @@ macro_rules! launches {
     };
 }
 
-/// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
+/// The causal model writes the selected rows' tokens; its projections run its adapters.
 impl<S: Shape, B, P: Adapting<S, [(); N]>, H, const N: usize, const TIED: bool> Root
     for ForCausalLM<S, decoder::Over<S, B, P, H, N>, LmHead<S, Dram>, P, TIED>
 where
@@ -127,7 +127,7 @@ where
     launches!();
 }
 
-/// The base model writes the selected rows' hidden values; its projections' form runs its
+/// The base model writes the selected rows' hidden values; its projections run its
 /// adapters.
 impl<S: Shape, B, P: Adapting<S, [(); N]>, H, const N: usize> Root for decoder::Over<S, B, P, H, N>
 where
@@ -255,7 +255,7 @@ pub(crate) trait Adapting<S: Shape, Slots> {
 }
 
 /// Dense BF16 projections add each adapter's update of the rows it selects.
-impl<S: Shape, const N: usize> Adapting<S, [(); N]> for form::Affine
+impl<S: Shape, const N: usize> Adapting<S, [(); N]> for Dense<S>
 where
     decoder::Adapter<S, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<S, N, Dram>> + Send + Sync + 'static,
@@ -280,7 +280,7 @@ where
 }
 
 /// Channel-scaled projections add no update: their roots run no adapter.
-impl<S: Shape, Slots> Adapting<S, Slots> for form::ChannelScaled {
+impl<S: Shape, Slots> Adapting<S, Slots> for ChannelScaled<S> {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;

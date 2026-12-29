@@ -37,6 +37,6 @@ pub const DEPTH: usize = 32;
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
-/// Llama's causal model of `N` layers over `S`'s axes in form `P`: each row's query and key heads
-/// rotate as projected, unnormalized.
+/// Llama's causal model of `N` layers over `S`'s axes and projections `P`: each row's query and key
+/// heads rotate as projected, unnormalized.
 pub type LlamaForCausalLM<S, P, const N: usize> = decoder::Model<S, P, (), N, EPSILON>;

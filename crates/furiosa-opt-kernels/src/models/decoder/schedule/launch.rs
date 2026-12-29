@@ -1,4 +1,4 @@
-//! One launch of a decoder's step: the causal model it runs in form `P`, the input, operands and
+//! One launch of a decoder's step: the causal model it runs, the input, operands and
 //! state a launch passes it, and the context its rotary table prepares from them once.
 //!
 //! - The model's rotary table prepares a launch's [`Context`] from its [`Operands`] once (the
@@ -112,8 +112,8 @@ type Position<S, X = Dram> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<H
 /// rotation from.
 pub type Over<S, B, P, H, const N: usize, X = Dram> = BaseModel<S, B, Position<S, X>, N, P, H>;
 
-/// The base model of axes `S` and `N` layers in form `P`, its query and key heads normed by `H` and
-/// its rows by an RMS norm of epsilon `E`.
+/// The base model of axes `S` and `N` layers of projections `P`, its query and key heads normed by
+/// `H` and its rows by an RMS norm of epsilon `E`.
 pub type Base<S, P, H, const N: usize, const E: usize> =
     Over<S, CatalogBody<S, P, bf16, H, N, E, Dram>, P, H, N>;
 

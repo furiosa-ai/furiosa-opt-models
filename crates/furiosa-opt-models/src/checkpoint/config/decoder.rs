@@ -7,12 +7,10 @@ use super::{
 };
 use crate::Error;
 use crate::checkpoint::View;
-use furiosa_opt_kernels::models::decoder::{Projections, form};
 use furiosa_opt_kernels::ops::rotary::PairFrequencies;
-use furiosa_opt_kernels::tensor::quantization::nvfp4::{W4A4, W4A16};
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, de};
-use std::{collections::BTreeMap, io, num::NonZeroUsize};
+use std::{collections::BTreeMap, io, marker::ConstParamTy, num::NonZeroUsize};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Geometry {
@@ -240,38 +238,17 @@ impl<R> Config<R> {
 }
 
 /// What a checkpoint declares about the weights its projections store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
 pub(crate) enum Requirement {
     /// BF16 weights, which no quantization declares.
     Unquantized,
-    /// Quantized weights whose form reads its scales from their tensors alone.
+    /// Quantized weights whose projections read their scales from their tensors alone.
     Undeclared,
     /// Quantized weights that the checkpoint's `quantization_config` declares this way.
     Declared(Scheme),
 }
 
 impl Requirement {
-    /// What a checkpoint declares for projections of requirements `self` and `other`: a
-    /// declaration covers the projections that read none, and two different ones cannot hold.
-    pub(crate) const fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Declared(first), Self::Declared(second)) => {
-                assert!(
-                    first as isize == second as isize,
-                    "projections declare different quantizations"
-                );
-                self
-            }
-            (Self::Declared(_), _) | (Self::Undeclared, Self::Unquantized) => self,
-            (Self::Unquantized, _) | (Self::Undeclared, _) => other,
-        }
-    }
-
-    /// Whether the weights are quantized.
-    pub(crate) const fn quantized(self) -> bool {
-        !matches!(self, Self::Unquantized)
-    }
-
     /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it
     /// declares no quantization, quantized ones only if a load quantizes them, else the ones it
     /// declares.
@@ -319,75 +296,6 @@ impl Requirement {
             ),
         }
     }
-}
-
-/// The checkpoint quantization requirement of a projection form or a layer's projection forms.
-pub(crate) trait Required: 'static {
-    const REQUIREMENT: Requirement;
-}
-
-impl Required for form::Affine {
-    const REQUIREMENT: Requirement = Requirement::Unquantized;
-}
-
-impl<WholeIn: AxisName, WholeOut: AxisName> Required for form::ShardedAffine<WholeIn, WholeOut> {
-    const REQUIREMENT: Requirement = Requirement::Unquantized;
-}
-
-impl Required for form::ChannelScaled {
-    const REQUIREMENT: Requirement = Requirement::Undeclared;
-}
-
-impl Required for form::TokenScaled {
-    const REQUIREMENT: Requirement = Requirement::Declared(Scheme::ChannelToken);
-}
-
-impl Required for form::TensorScaled {
-    const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Tensor);
-}
-
-impl Required for form::BlockScaled {
-    const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Block);
-}
-
-impl Required for form::Nvfp4 {
-    const REQUIREMENT: Requirement = Requirement::Undeclared;
-}
-
-impl Required for form::Nvfp4Summed {
-    const REQUIREMENT: Requirement = Requirement::Undeclared;
-}
-
-impl Required for form::Nvfp4BlockScaled<W4A4> {
-    const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4);
-}
-
-impl Required for form::Nvfp4BlockScaled<W4A16> {
-    const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4Bf16);
-}
-
-impl<
-    Query: Required,
-    Key: Required,
-    Value: Required,
-    Output: Required,
-    Gate: Required,
-    Up: Required,
-    Down: Required,
-> Required for Projections<Query, Key, Value, Output, Gate, Up, Down>
-{
-    const REQUIREMENT: Requirement = Query::REQUIREMENT
-        .and(Key::REQUIREMENT)
-        .and(Value::REQUIREMENT)
-        .and(Output::REQUIREMENT)
-        .and(Gate::REQUIREMENT)
-        .and(Up::REQUIREMENT)
-        .and(Down::REQUIREMENT);
-}
-
-/// Admits `source` when its quantization declaration matches projection form `P`.
-pub(crate) fn admits<P: Required>(source: View<'_>) -> Result<(), Error> {
-    P::REQUIREMENT.admits(source)
 }
 
 /// Binds a checkpoint rotary spectrum to a group's rotated coordinates, refusing layers that
@@ -550,39 +458,6 @@ mod tests {
         }
     }
 
-    /// A layer requires the declaration its quantized projections read, which covers those that
-    /// read none, and no declaration where none reads one; NVFP4 inputs read each way have their
-    /// own.
-    const _: () = {
-        use form::{Affine, BlockScaled, ChannelScaled, Nvfp4, Nvfp4BlockScaled, Nvfp4Summed};
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Affine> as Required>::REQUIREMENT,
-            Requirement::Unquantized
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4> as Required>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        type Summed =
-            Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4Summed>;
-        assert!(matches!(
-            <Summed as Required>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled> as Required>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4)
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled<W4A16>> as Required>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4Bf16)
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine> as Required>::REQUIREMENT,
-            Requirement::Declared(Scheme::Block)
-        ));
-    };
-
     /// An absent or null `quantization_config` declares BF16 weights, which BF16 projections read
     /// as stored and quantized ones only quantized at load; a declared one admits only its own
     /// forms.
@@ -650,8 +525,8 @@ mod tests {
         };
         let w4a4 = source("NVFP4", values.clone());
         let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
-        let quantized = <form::Nvfp4BlockScaled as Required>::REQUIREMENT;
-        let bf16 = <form::Nvfp4BlockScaled<W4A16> as Required>::REQUIREMENT;
+        let quantized = Requirement::Declared(Scheme::Nvfp4);
+        let bf16 = Requirement::Declared(Scheme::Nvfp4Bf16);
         assert!(quantized.admits(w4a4.view()).is_ok());
         assert!(bf16.admits(w4a16.view()).is_ok());
         for (requirement, source) in [(quantized, w4a16.view()), (bf16, w4a4.view())] {

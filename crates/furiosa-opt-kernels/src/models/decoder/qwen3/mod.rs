@@ -1,18 +1,16 @@
-//! Qwen3: the [`CatalogBody`] binding over a model's [`Dimensions`] and the [`HeadMajorForm`] of
-//! its projections, whose roots a launch runs.
+//! Qwen3: the [`CatalogBody`] binding over a model's [`Dimensions`] and its projections, whose
+//! roots a launch runs.
 //!
-//! - [`CatalogBody`] is the one body of [`Qwen3ForCausalLM`] every projection form instantiates: a
-//!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
-//!   E4M3 or block-scaled E4M3.
+//! - [`CatalogBody`] is the one body of [`Qwen3ForCausalLM`] every checkpoint format instantiates:
+//!   the format chooses only the six projections, [`decoder::Dense`], [`decoder::ChannelScaled`]
+//!   or [`decoder::BlockScaled`].
 //! - Its layers normalize each query and key head by [`HeadNorm`]; Llama's take them as projected.
 //! - Every model has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
 use std::marker::PhantomData;
 
-use crate::models::decoder::{
-    self, Attention, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Shape,
-};
+use crate::models::decoder::{self, Attention, Head, KvHeads, Leaves, PaddedVocabulary, Shape};
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer::PreNorm;
@@ -106,6 +104,8 @@ impl Tiled for geometry::Hidden<4096> {
 /// The query heads of a row of axes `S`.
 pub type QueryHeads<S> = <S as Shape>::Queries;
 
+/// The leaf `L` held in memory `X`.
+type Leaf<L, X> = <L as Transfer>::In<X>;
 type HeadOf<S> = <<S as Shape>::First as Attention>::Head;
 type KvHeadsOf<S> = <<S as Shape>::First as Attention>::Heads;
 
@@ -128,15 +128,14 @@ type Embed<S, X> = Embedding<
     >,
 >;
 
-/// A layer's query, key and value projections in form `P` and the norm `H` of its query and key
+/// A layer's query, key and value projections of `P` and the norm `H` of its query and key
 /// heads.
-type Heads<S, P, H, X> =
-    NormalizedQkv<Qkv<S, P, X>, <H as Transfer>::In<X>, <H as Transfer>::In<X>>;
+type Heads<S, P, H, X> = NormalizedQkv<Qkv<S, P, X>, Leaf<H, X>, Leaf<H, X>>;
 
 type Qkv<S, P, X> = attention::Projection<
-    <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>,
-    <P as HeadMajorForm>::Key<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
-    <P as HeadMajorForm>::Value<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X>,
+    Leaf<<P as Leaves>::Query, X>,
+    Leaf<<P as Leaves>::Key, X>,
+    Leaf<<P as Leaves>::Value, X>,
 >;
 
 type Attend<S> = full::Attention<
@@ -151,8 +150,8 @@ type Attend<S> = full::Attention<
 type Ffn<S, P, X> = swiglu::Mlp<
     Hidden<S>,
     Intermediate<S>,
-    <P as HeadMajorForm>::GateUp<Hidden<S>, Intermediate<S>, X>,
-    <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, X>,
+    Leaf<<P as Leaves>::GateUp, X>,
+    Leaf<<P as Leaves>::Down, X>,
 >;
 
 /// One layer of the binding, `model.layers.N`: a subtree that loads alone. `H` norms each query and
@@ -164,28 +163,29 @@ pub type Layer<S, P, C, H, const E: usize, X> = PreNorm<
         Scatter,
         Gather,
         Attend<S>,
-        <P as HeadMajorForm>::Output<<<S as Shape>::First as Attention>::QueryWidth, Hidden<S>, X>,
+        Leaf<<P as Leaves>::Output, X>,
     >,
     Ffn<S, P, X>,
     Norm<Hidden<S>, E, X>,
     Add,
 >;
 
-/// The binding's body of `N` layers over `S`'s axes in `P` form, with `C` rotary values over memory
-/// `X`: the embedding, the layers and the final norm.
+/// The binding's body of `N` layers over `S`'s axes and projections `P`, with `C` rotary values
+/// over memory `X`: the embedding, the layers and the final norm.
 pub type CatalogBody<S, P, C, H, const N: usize, const E: usize, X> = language::Normalized<
     language::Backbone<Embed<S, X>, Layer<S, P, C, H, E, (Depth<N>, X)>>,
     Norm<Hidden<S>, E, X>,
 >;
 
-/// Qwen3's causal model of `N` layers over `S`'s axes in form `P`, its head tied when `TIED`.
+/// Qwen3's causal model of `N` layers over `S`'s axes and projections `P`, its head tied when
+/// `TIED`.
 pub type Qwen3ForCausalLM<S, P, const N: usize, const TIED: bool> =
     decoder::Model<S, P, HeadNorm<S>, N, EPSILON, TIED>;
 
-/// Qwen3's base model of `N` layers over `S`'s axes in form `P`.
+/// Qwen3's base model of `N` layers over `S`'s axes and projections `P`.
 pub type Qwen3Model<S, P, const N: usize> = decoder::Base<S, P, HeadNorm<S>, N, EPSILON>;
 
-/// Qwen3's sequence classifier of `N` layers over `S`'s axes in form `P`.
+/// Qwen3's sequence classifier of `N` layers over `S`'s axes and projections `P`.
 pub type Qwen3ForSequenceClassification<S, P, const N: usize> =
     decoder::Classifier<S, P, HeadNorm<S>, N, EPSILON>;
 

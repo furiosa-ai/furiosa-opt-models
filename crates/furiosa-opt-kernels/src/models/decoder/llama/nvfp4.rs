@@ -4,7 +4,7 @@
 pub use super::{
     DEPTH, Dimensions, EPSILON, Groups, Hidden, Intermediate, KvWidth, QWidth, Vocabulary,
 };
-use crate::models::decoder::{self, Head, KvHeads, form, qwen3};
+use crate::models::decoder::{self, Head, KvHeads, qwen3};
 use crate::modules::attention::{self, Projection};
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
@@ -16,7 +16,6 @@ use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::A
 use crate::tensor::Weight;
 use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
-use crate::tensor::quantization::nvfp4::W4A16;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -52,9 +51,8 @@ pub struct ForCausalLM<M: Mode = Adaptive, Model = Causal<Dram>> {
 /// The causal model whose leaves lie in memory `X`.
 pub type Causal<X> = decoder::ForCausalLM<
     Dimensions,
-    decoder::Over<Dimensions, Body<X>, form::Nvfp4BlockScaled<W4A16>, (), DEPTH, X>,
+    decoder::Over<Dimensions, Body<X>, (), (), DEPTH, X>,
     qwen3::LmHead<Dimensions, X>,
-    form::Nvfp4BlockScaled<W4A16>,
 >;
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.

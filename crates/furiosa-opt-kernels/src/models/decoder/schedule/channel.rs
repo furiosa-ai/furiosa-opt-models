@@ -4,10 +4,9 @@
 use super::{Decoder, Tokenwise};
 use crate::Module;
 use crate::models::decoder;
-use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::llama::{self, fp8};
 use crate::models::decoder::qwen3::QueryHeads;
-use crate::models::decoder::{Head, KvHeads};
+use crate::models::decoder::{Head, KvHeads, TokenScaled};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;
@@ -35,7 +34,7 @@ type Width = super::Width<S>;
 type Queries = llama::QWidth;
 type Intermediate = llama::Intermediate;
 type Capacity = super::Capacity;
-type Layer = super::SizedLayer<TokenScaled, S, (), { llama::EPSILON }>;
+type Layer = super::SizedLayer<TokenScaled<S>, S, (), { llama::EPSILON }>;
 type Rows = super::Rows<S>;
 struct Stored {
     queries: super::QueryRows<S>,
@@ -188,7 +187,7 @@ impl<'m, 'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
         decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
-    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled, { llama::DEPTH }>>
+    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled<S>, { llama::DEPTH }>>
 {
     type Output = ();
 
