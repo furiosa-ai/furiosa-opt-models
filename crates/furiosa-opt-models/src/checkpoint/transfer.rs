@@ -787,6 +787,17 @@ mod tests {
         Ok(())
     }
 
+    /// An update of an optional part the loaded tree lacks is refused, not applied.
+    #[test]
+    fn refuses_an_update_of_an_absent_part() {
+        type Optional = Option<HbmTensor<bf16, One, Table>>;
+        assert!(matches!(
+            replace_host::<Optional>(&None, &Some(None)),
+            Err(Error::InvalidData { reason, .. })
+                if reason == "1 parts, the loaded tree holds 0"
+        ));
+    }
+
     /// An update of one layer of a stack reads that layer alone. A new stack holds the other layer's
     /// bytes too, and the old one its own until the update writes over it.
     #[test]
