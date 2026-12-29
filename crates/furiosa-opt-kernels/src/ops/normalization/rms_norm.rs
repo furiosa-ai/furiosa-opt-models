@@ -4,6 +4,7 @@ use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TilePa
 use crate::Module;
 use crate::tensor::Weight;
 use crate::tensor::live::{Live, Single};
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -15,7 +16,7 @@ pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 /// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
 /// EPSILON stores the FP32 bit pattern in a usize const parameter.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct RmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },
@@ -106,7 +107,7 @@ where
 
 /// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
 /// ones a load places, held as `T`, so it runs the learned norm's kernel.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct UnitRmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },

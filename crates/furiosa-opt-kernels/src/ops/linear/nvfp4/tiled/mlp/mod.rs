@@ -5,7 +5,7 @@ use super::{block, panels::Panels};
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
@@ -18,7 +18,7 @@ mod product;
 mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Mlp<H: AxisName, I: AxisName, Space: Memory = Dram> {
     pub gate_proj: Panels<H, I, Space>,
     pub up_proj: Panels<H, I, Space>,

@@ -6,7 +6,7 @@ use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::linear::grouped::{Grouped, Layout};
 use crate::ops::linear::{self, Linear};
 use crate::tensor::live::{BlockPrefix, Live, Partitioned};
-use crate::tensor::memory::Memory;
+use crate::tensor::memory::{Memory, Transfer};
 use crate::tensor::parallel::Shard;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -15,7 +15,7 @@ use furiosa_opt_std::prelude::*;
 /// The projection stores establish a contiguous work interval without a separate HBM copy.
 /// Input intervals must start at zero and contain whole contraction blocks; every input row
 /// within that work, including semantic padding, must be initialized.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Joined<P>(pub P);
 
 impl<

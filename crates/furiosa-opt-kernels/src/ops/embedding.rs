@@ -10,6 +10,7 @@ use crate::ops::pointwise::{Float, add::Add};
 use crate::tensor::Weight;
 use crate::tensor::live::{self, Lanes, Live};
 use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -34,7 +35,7 @@ const REST: usize = 8;
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
 
 /// Look up token features by a row byte offset or by token IDs.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Embedding<
     Vocabulary: AxisName,
     Hidden: AxisName,
@@ -444,7 +445,8 @@ impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M 
 
 /// A factorized position embedding: a table row for each position along each of two coordinates,
 /// stored as one tensor under the embedding's own name.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Factorized<Table> {
     pub table: Table,
 }

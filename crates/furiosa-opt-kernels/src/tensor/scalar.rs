@@ -1,6 +1,7 @@
 //! Broadcast scalar packets: one value repeated over a vector packet, and the main-engine passes
 //! that compute on it.
 
+use crate::tensor::memory::Transfer;
 use crate::tensor::{
     mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices},
     parallel::Chip,
@@ -14,7 +15,7 @@ pub type Scalar<D, Chip = m![1]> = HbmTensor<D, Chip, m![1]>;
 pub type Value<Chips = Chip> = HbmTensor<i32, Chips, m![1]>;
 
 /// An FP32 fixed when the kernel compiles, as its bits: a score multiplier or a norm epsilon.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct F32<const BITS: usize>;
 
 impl<const BITS: usize> From<F32<BITS>> for f32 {

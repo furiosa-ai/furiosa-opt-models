@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`] implementations for custom-load
-//! head, LoRA, and MoE routing modules.
+//! [`Load`] implementations for custom-load head, LoRA, and MoE routing modules.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -11,7 +10,6 @@ use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
 use furiosa_opt_kernels::ops::linear::lora::{GateUp, RANK, Term};
 use furiosa_opt_kernels::ops::reduction::Argmax;
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
@@ -19,12 +17,8 @@ use super::super::{
     HostReader, RawReader, Target, Values, host_vec, load_host, load_host_const, mapped, ready_vec,
 };
 use crate::Error;
-use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Delta, Lazy, Source, TensorView};
-
-// Valid classifier label counts are 1..=COLUMNS, so COLUMNS + 1 marks an untouched delta slice.
-const UNTOUCHED_LABELS: usize = COLUMNS + 1;
 
 const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 
@@ -96,12 +90,6 @@ where
                 .map(|((weight, bias), argmax)| Greedy::new(Affine::new(weight, bias), argmax))
         })
     }
-}
-
-leaves! {
-    [Head, Select; H: AxisName, V: AxisName] Greedy<H, V, Head, Select>;
-    In<X> = Greedy<H, V, Head::In<X>, Select::In<X>>;
-    Greedy::new { head: Head, argmax: Select }
 }
 
 // Classifier
@@ -324,16 +312,16 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .collect::<Result<Vec<_>, _>>()?;
                     (built, Some(labels))
                 }
-                None => (vec![None; UNTOUCHED_LABELS], None),
+                None => (Vec::new(), None),
             };
             let biases = match l.source().config().get("classifier_from_token") {
                 Some(_) => {
                     l.ignore("bias");
-                    vec![None; UNTOUCHED_LABELS]
+                    Vec::new()
                 }
                 None => l.field("bias", "bias", |l| {
                     let Some(rows) = classifier_bias(l, expected)? else {
-                        return Ok(vec![None; UNTOUCHED_LABELS]);
+                        return Ok(Vec::new());
                     };
                     rows.into_iter()
                         .enumerate()
@@ -349,102 +337,6 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                 })?,
             };
             Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
-        })
-    }
-}
-
-impl<H: AxisName> Transfer for Classifier<H, Dram> {
-    type In<X: Memory> = Classifier<H, X>;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let weight = from
-            .0
-            .weight
-            .iter()
-            .enumerate()
-            .map(|(label, row)| {
-                path.push(&label.to_string(), |p| {
-                    visitor.leaf::<f32, m![1], m![H]>(row, p)
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let bias = path.push("bias", |p| {
-            from.0
-                .bias
-                .iter()
-                .enumerate()
-                .map(|(label, row)| {
-                    p.push(&label.to_string(), |p| {
-                        visitor.leaf::<f32, m![1], m![4]>(row, p)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        Ok(Classifier(Affine::new(
-            Slice::from(weight),
-            Slice::from(bias),
-        )))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        let weight_len = update.0.weight.len();
-        if weight_len != UNTOUCHED_LABELS {
-            if weight_len != target.0.weight.len() {
-                return Err(Error::InvalidData {
-                    name: path.join(),
-                    reason: format!(
-                        "{weight_len} labels, the loaded head holds {}",
-                        target.0.weight.len()
-                    ),
-                });
-            }
-            for (label, (t, d)) in target
-                .0
-                .weight
-                .iter_mut()
-                .zip(update.0.weight.iter())
-                .enumerate()
-            {
-                path.push(&label.to_string(), |p| {
-                    visitor.leaf::<f32, m![1], m![H]>(t, d, p)
-                })?;
-            }
-        }
-        path.push("bias", |p| {
-            let bias_len = update.0.bias.len();
-            if bias_len == UNTOUCHED_LABELS {
-                return Ok(());
-            }
-            if bias_len != target.0.bias.len() {
-                return Err(Error::InvalidData {
-                    name: p.join(),
-                    reason: format!(
-                        "{bias_len} labels, the loaded bias holds {}",
-                        target.0.bias.len()
-                    ),
-                });
-            }
-            for (label, (t, d)) in target
-                .0
-                .bias
-                .iter_mut()
-                .zip(update.0.bias.iter())
-                .enumerate()
-            {
-                p.push(&label.to_string(), |p| {
-                    visitor.leaf::<f32, m![1], m![4]>(t, d, p)
-                })?;
-            }
-            Ok(())
         })
     }
 }
@@ -567,41 +459,6 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
-    type In<X: Memory> = Term<A::In<X>, B::In<X>>;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let lora_a = path.push("lora_a", |p| {
-            A::map::<Old, New, V>(&from.lora_a.weight, visitor, p)
-        })?;
-        let lora_b = path.push("lora_b", |p| {
-            B::map::<Old, New, V>(&from.lora_b.weight, visitor, p)
-        })?;
-        Ok(Term {
-            lora_a: Affine::new(lora_a, ()),
-            lora_b: Affine::new(lora_b, ()),
-        })
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("lora_a", |p| {
-            A::patch::<Old, New, V>(&mut target.lora_a.weight, &update.lora_a.weight, visitor, p)
-        })?;
-        path.push("lora_b", |p| {
-            B::patch::<Old, New, V>(&mut target.lora_b.weight, &update.lora_b.weight, visitor, p)
-        })
-    }
-}
-
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for GateUp<Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>>
 {
@@ -617,18 +474,21 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-leaves! {
-    GateUp<T> { 0 as "": T }
-}
-
-parameters! {
-    Layer<Query, Key, Value, Output, GateUp, Down> {
-        query: Query = "self_attn.q_proj",
-        key: Key = "self_attn.k_proj",
-        value: Value = "self_attn.v_proj",
-        output: Output = "self_attn.o_proj",
-        gate_up: GateUp = "mlp",
-        down: Down = "mlp.down_proj",
+impl<Query: Load, Key: Load, Value: Load, Output: Load, GateUp: Load, Down: Load> Load
+    for Layer<Query, Key, Value, Output, GateUp, Down>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[
+                ("query", "self_attn.q_proj"),
+                ("key", "self_attn.k_proj"),
+                ("value", "self_attn.v_proj"),
+                ("output", "self_attn.o_proj"),
+                ("gate_up", "mlp"),
+                ("down", "mlp.down_proj"),
+            ],
+            Self::build,
+        )
     }
 }
 
@@ -654,15 +514,16 @@ where
     }
 }
 
-leaves! {
-    [Ranks; Experts, Selected, C] TopK<Experts, Selected, C, Ranks>;
-    In<X> = TopK<Experts, Selected, C, Ranks::In<X>>;
-    TopK::new { ranks: Ranks }
+impl Load for Normalize {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Normalize => Self,
-    [P] Reduce<P> => Self::default(),
+impl<P> Load for Reduce<P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
@@ -51,7 +52,7 @@ impl<const N: usize, const PADDED: usize> AxisName for Down<Intermediate<N, PADD
 
 /// A packed gate/up projection and a down projection, in a weight form each: BF16 linears or
 /// block-scaled E4M3 ([`spans::fp8`]).
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Mlp<Hidden: AxisName, Intermediate: AxisName, GateUpProjection, DownProjection>
 where
     Down<Intermediate>: AxisName,

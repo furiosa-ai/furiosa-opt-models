@@ -6,7 +6,7 @@ use super::block;
 use super::prefetch::{Points, Stage};
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::normalization::span::Owned;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
@@ -23,7 +23,7 @@ pub type Stored<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64];
 pub type StoredScales<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64 / 16];
 
 /// Packed checkpoint tensors, reordered once on the host into contraction slices.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct QkvProjection<H: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>, Space>,
 }

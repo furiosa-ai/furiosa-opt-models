@@ -21,7 +21,7 @@ use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -78,7 +78,7 @@ pub type BlockAttention<W = Width, A = Attended, X = Dram, Tiles = GatherTiles> 
 /// The existing projection, gain loading, residency tree and three child state slots are reused.
 /// Both normalization children must preserve their input interval. Their tile-padding contracts
 /// still apply; this wrapper neither initializes nor exposes the allocation tail.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct LiveNormalizedQkv<M>(pub M);
 
 impl<X, Q, K, V, NQ, NK, P, QN, KN, R: AxisName> Module<&X>
@@ -126,17 +126,22 @@ pub type AdaptiveNorm<W = Width, X = Dram> =
     AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
 
 /// Refiner layer stack followed by its final normalization.
-#[derive(Debug, DeviceSend)]
-pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
+#[derive(Debug, DeviceSend, Transfer)]
+pub struct RefinerStack<Blocks, FinalNorm> {
+    pub blocks: Blocks,
+    pub final_norm: FinalNorm,
+}
 
 /// Pre-norm attention and feed-forward residuals with `norm1`/`attn`/`norm2`/`mlp` weights.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub norm1: Norm,
     pub attn: Attention,
+    #[transfer(flatten)]
     pub attention_add: Add,
     pub norm2: Norm,
     pub mlp: FeedForward,
+    #[transfer(flatten)]
     pub mlp_add: Add,
 }
 
@@ -162,7 +167,7 @@ where
 }
 
 /// Drops unused attention positions before delegating to the QKV projection.
-#[derive(Clone, Debug, DeviceSend)]
+#[derive(Clone, Debug, DeviceSend, Transfer)]
 pub struct Unpositioned<Qkv>(pub Qkv);
 
 impl<X, P, O, Qkv> Module<(X, P)> for Unpositioned<Qkv>

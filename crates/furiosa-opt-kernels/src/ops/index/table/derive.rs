@@ -5,14 +5,14 @@ use super::{CACHED, Fields, Grid, LEN, Logical, Pairs, Quad, START, Segment, TAB
 use crate::Module;
 use crate::tensor::cache::Block;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
 /// Packed-row coordinates bound at load time, independent of request packing, a copy on each chip
 /// of `Chips`, in memory `Space`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, Space: Memory = Dram> {
     /// Each row's index, a row a flit.
     pub iota: Space::Tensor<i32, Chips, m![Rows, 1 # 8]>,

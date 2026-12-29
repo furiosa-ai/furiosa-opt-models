@@ -7,6 +7,7 @@ pub use experts::Experts;
 pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
 
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -37,7 +38,8 @@ pub(crate) mod tiling;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Linear<
     In: AxisName,
     Out: AxisName,
@@ -226,7 +228,7 @@ where
 
 /// A biased projection whose output rows come out head-major, each head's `H` features in order,
 /// from its checkpoint's `weight` and `bias` held as `W` and `B`, owned or borrowed.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct PerHead<
     In: AxisName,
     Out: AxisName,

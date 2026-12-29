@@ -1,5 +1,6 @@
 //! SnakeBeta over the fixed-point copy of an up-sampled signal: `u + sin^2(alpha u) / beta`, with
 //! the sine argument reduced to one period exactly in fixed point.
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
@@ -14,7 +15,7 @@ use crate::tensor::parallel::Chip;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Snake<
     C: AxisName,
     X: M = Chip,

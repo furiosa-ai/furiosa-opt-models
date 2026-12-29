@@ -3,10 +3,11 @@
 
 use super::Modulated;
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Leaves the updated image stream unchanged when a dual-stream layer has no extra stage.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct DropExtra;
 
 impl<X, Extra> Module<(X, Extra)> for DropExtra {

@@ -2,10 +2,11 @@
 
 use super::{Float, Rows, Segment, Width, Window};
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise magnitude: clear each element's sign bit in FP32 and retain its element type.
-#[derive(Clone, Default, DeviceSend)]
+#[derive(Clone, Default, DeviceSend, Transfer)]
 pub struct Abs;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Abs {

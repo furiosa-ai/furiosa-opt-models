@@ -18,7 +18,7 @@ use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Weight;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::quantization::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
@@ -33,8 +33,9 @@ pub mod qkv;
 pub mod rotation;
 
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
+    #[transfer(flatten)]
     pub embedding: Embedding,
     pub layers: Layers,
     pub norm: Norm,
@@ -79,8 +80,9 @@ where
 }
 
 /// Folds the input projection, then overwrites learned registers and the zero class row.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct VideoEmbedding<Input, Registers> {
+    #[transfer(flatten)]
     pub input: Input,
     pub registers: Registers,
 }
@@ -99,7 +101,7 @@ where
 }
 
 /// Pre-norm attention and feed-forward residuals with learned branch scales.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
     pub norm1: Norm,
     pub attn: Attention,

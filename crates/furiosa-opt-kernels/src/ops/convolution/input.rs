@@ -5,6 +5,7 @@
 //!   padding rows, which carries the projection's bias exactly at the edges too.
 //! - Parameter loading decides whether an input normalization is folded into the coefficients;
 //!   this operation only prepares the lifted rows.
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Frames, Stereo, Window};
@@ -26,7 +27,7 @@ impl AxisName for Lifted {
 pub type Rows<S, X = Chip> = HbmTensor<f32, X, m![Stereo, { Symbol<S> }, Latent]>;
 
 /// `[z, 1, 1, 0, ...]` on every live row, zero on the padding rows.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Lift;
 
 impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {

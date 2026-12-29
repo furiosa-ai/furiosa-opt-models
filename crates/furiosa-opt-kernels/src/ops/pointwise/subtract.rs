@@ -3,10 +3,11 @@
 use super::sum::Windowed;
 use super::{Float, Registers, Rows, Segment, Width};
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// `left - right` in the operands' common layout and precision.
-#[derive(Clone, Default, DeviceSend)]
+#[derive(Clone, Default, DeviceSend, Transfer)]
 pub struct Subtract;
 
 /// Each difference is narrowed before it reaches HBM or another pointwise operation.

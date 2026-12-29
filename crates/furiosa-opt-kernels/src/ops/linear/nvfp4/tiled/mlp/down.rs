@@ -1,9 +1,10 @@
 use super::*;
 use crate::ops::linear::nvfp4::tiled::Weights;
+use crate::tensor::memory::Transfer;
 use std::collections::VecDeque;
 
 /// Each cluster owns half the intermediate features and accumulates full-width outputs.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Down<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }

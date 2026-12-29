@@ -6,6 +6,7 @@
 //! - Each 128-input block contracts on its own; its FP32 sum takes the block's activation scale,
 //!   then its weight scale, before the blocks add up.
 
+use crate::tensor::memory::Transfer;
 use core::fmt;
 use core::marker::PhantomData;
 
@@ -19,7 +20,7 @@ pub const GROUP: usize = Group::SIZE;
 
 /// Each 128-input block's FP32 sum takes its activation scale, then its weight scale, before the
 /// blocks add up.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct Block;
 
 /// One FP32 weight scale per four output rows and 128 inputs, in [output, input] order, with the
@@ -41,7 +42,7 @@ impl<In: AxisName> AxisName for Blocks<In> {
 /// and channel scales `S`. `Block` folds checkpoint block scales under each row's largest;
 /// `Channel` preserves native checkpoint codes and scales. A form without row scales (`S = ()`)
 /// holds each row's scale in its codes, exactly.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct ChannelScaled<In, Out, W, S = (), Format = Block>(
     pub W,
     pub S,
@@ -72,5 +73,5 @@ pub struct Channel;
 
 /// The row scales of a projection whose rows of one head share one row scale: none kept, as a
 /// head norm of the rows its codes give cancels each head's scale but in epsilon.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct Cancelled;

@@ -5,13 +5,15 @@ use crate::Module;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::linear::sharded::Sharded;
+use crate::tensor::memory::Transfer;
 use crate::tensor::{live::BlockPrefix, memory::Memory};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Store projected panel rows in contiguous feature blocks of width `Block`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Blocked<L, Block> {
     pub operation: L,
     pub block: PhantomData<fn() -> Block>,

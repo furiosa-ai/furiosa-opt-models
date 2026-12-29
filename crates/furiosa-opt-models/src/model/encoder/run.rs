@@ -562,11 +562,10 @@ mod tests {
         Image, State, TypedEncoder, keep_rows, multimodal, output_buffers, output_tensors,
     };
     use crate::Error;
-    use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
     use crate::checkpoint::{Checkpoint, Load, Loader};
     use crate::registry::ErasedEncoder;
     use crate::tensor::{Dtype, Rows, Tensor, host};
-    use furiosa_opt_kernels::tensor::memory::Memory;
+    use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch, Transfer};
     use furiosa_opt_kernels::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
 
@@ -592,18 +591,16 @@ mod tests {
         fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
             from: &'a Self::In<Old>,
             visitor: &mut V,
-            path: &mut Path,
-        ) -> Result<Self::In<New>, Error> {
-            <Weight as Transfer>::map::<Old, New, V>(&from.0, visitor, path).map(Single)
+        ) -> Result<Self::In<New>, V::Error> {
+            <Weight as Transfer>::map::<Old, New, V>(&from.0, visitor).map(Single)
         }
 
         fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
             target: &mut Self::In<Old>,
             update: &'a Self::In<New>,
             visitor: &mut V,
-            path: &mut Path,
-        ) -> Result<(), Error> {
-            <Weight as Transfer>::patch::<Old, New, V>(&mut target.0, &update.0, visitor, path)
+        ) -> Result<(), V::Error> {
+            <Weight as Transfer>::patch::<Old, New, V>(&mut target.0, &update.0, visitor)
         }
     }
 

@@ -1,10 +1,9 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! diffusion, tensor-parallel, and convolution modules.
+//! [`Load`] implementations for diffusion, tensor-parallel, and convolution modules.
 
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Stack, Stage};
-use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra, Head, PairedHead};
+use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra};
 use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
 use furiosa_opt_kernels::ops::convolution::Convolution;
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
@@ -16,64 +15,71 @@ use super::super::{RawReader, Target, load_raw_pair, mapped};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
-parameters! {
-    Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm> {
-        modulation: Modulation = "adaln_proj.linear",
-        attention: Attention = "attn",
-        feedforward: FeedForward = "mlp",
-        norm: Norm = "norm1",
-        feedforward_norm: FeedForwardNorm = "norm2",
-        gate: Gate = "",
+impl<
+    Modulation: Load,
+    Attention: Load,
+    FeedForward: Load,
+    Norm: Load,
+    Gate: Load,
+    FeedForwardNorm: Load,
+> Load for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[
+                ("modulation", "adaln_proj.linear"),
+                ("attention", "attn"),
+                ("feedforward", "mlp"),
+                ("norm", "norm1"),
+                ("feedforward_norm", "norm2"),
+            ],
+            Self::build,
+        )
     }
 }
 
-leaves! {
-    Head<Modulation, Norm, Projection> { modulation: Modulation, norm: Norm, projection: Projection }
-}
-
-leaves! {
-    PairedHead<Video, Audio> { video: Video, audio: Audio }
-}
-
-parameters! {
-    DropExtra => Self,
-}
-
-parameters! {
-    [L; P: Parallelism] RowParallel<L, P>;
-    In<X> = RowParallel<L::In<X>, P>;
-    RowParallel::new { operation: L = "" }
-}
-
-parameters! {
-    [L; P: Parallelism, Strategy] Gathered<L, P, Strategy>;
-    In<X> = Gathered<L::In<X>, P, Strategy>;
-    Gathered::new { operation: L = "" }
-}
-
-parameters! {
-    [L; P: Parallelism] Exchanged<L, P>;
-    In<X> = Exchanged<L::In<X>, P>;
-    Exchanged::new { operation: L = "" }
-}
-
-parameters! {
-    Branch<First, Norm, Activation, Second> {
-        first: First = "",
-        norm: Norm = "",
-        activation: Activation = "",
-        second: Second = "",
+impl Load for DropExtra {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    Stage<Layers, Resample> { layers: Layers = "", resample: Resample = "" }
+impl<L: Load, P: Parallelism> Load for RowParallel<L, P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [First, Layer; const REPEATS: usize] Stack<First, Layer, REPEATS>;
-    In<X> = Stack<First::In<X>, Layer::In<X>, REPEATS>;
-    { first: First = "", layers: [Layer; REPEATS] = "" }
+impl<L: Load, P: Parallelism, Strategy> Load for Gathered<L, P, Strategy> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<L: Load, P: Parallelism> Load for Exchanged<L, P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<First: Load, Norm: Load, Activation: Load, Second: Load> Load
+    for Branch<First, Norm, Activation, Second>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Layers: Load, Resample: Load> Load for Stage<Layers, Resample> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<First: Load, Layer: Load, const REPEATS: usize> Load for Stack<First, Layer, REPEATS> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // AntiAliased
@@ -169,15 +175,5 @@ where
                 },
             })
         })
-    }
-}
-
-leaves! {
-    [U, D, I, F; C: AxisName, Chips: M] AntiAliased<C, Chips, U, D, I, F>;
-    In<X> = AntiAliased<C, Chips, U::In<X>, D::In<X>, I::In<X>, F::In<X>>;
-    {
-        up: ConvolutionTranspose<U, (), 2>,
-        snake: Snake<C, Chips, I, F>,
-        down: Convolution<D, (), 2>,
     }
 }

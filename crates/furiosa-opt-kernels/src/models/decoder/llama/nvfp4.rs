@@ -17,7 +17,7 @@ use crate::ops::linear::nvfp4::tiled::{
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
 use crate::tensor::Weight;
-use crate::tensor::memory::{Depth, Dram, Memory};
+use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::quantization::{BlockScaled, nvfp4::W4A16};
 use crate::tensor::scalar::F32;
@@ -144,7 +144,7 @@ impl Decode for Size<"8B"> {
 }
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct Calibration;
 
 fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>(

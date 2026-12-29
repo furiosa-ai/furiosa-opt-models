@@ -19,6 +19,7 @@
 //!   Banded reduces the input channels into one output channel; depthwise filters each channel
 //!   alone with one filter, the channels passing through the packet.
 use crate::tensor::memory;
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -45,7 +46,7 @@ axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];
 
 /// torch's convolution `y[o, t] = b[o] + sum_k sum_c w[o, c, k] x[c, STRIDE t + DILATION k - pad]`,
 /// `W` in its strategy's mapping; returned padding rows hold what `P` reads.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize = 1, P = ()> {
     pub weight: W,
     pub bias: B,

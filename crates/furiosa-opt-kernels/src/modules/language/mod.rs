@@ -8,6 +8,7 @@ pub use head::{
 };
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use crate::tensor::{parallel::Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -54,8 +55,9 @@ impl<C, T> Copy for Call<'_, C, T> {}
 
 /// Normalizes the body's final hidden values before any readout; the norm is its checkpoint's
 /// `norm`.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Normalized<Body, Norm> {
+    #[transfer(flatten)]
     pub body: Body,
     pub norm: Norm,
 }
@@ -85,7 +87,7 @@ pub type Decoder<Embedding, Layers, Norm, Head> =
 
 /// The attention and recurrent layers of a hybrid decoder, each kind in checkpoint order; the
 /// model's `forward` runs them in the order its checkpoint interleaves them.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct HybridLayers<Attention, Recurrent> {
     pub attention: Attention,
     pub recurrent: Recurrent,

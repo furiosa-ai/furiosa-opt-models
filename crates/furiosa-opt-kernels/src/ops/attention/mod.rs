@@ -5,6 +5,7 @@ use crate::ops::linear;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Single, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -30,7 +31,7 @@ mod strategy;
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
 /// Bidirectional flash calls select their mass channels and maximum update with `FLASH`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Attention<
     Heads = usize,
     Scale = f64,

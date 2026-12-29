@@ -1,13 +1,14 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod glu;
 pub mod moe;
 
 /// Projects hidden values up, applies an activation and projects back down.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Mlp<Up, Activation, Down> {
     pub up: Up,
     pub activation: Activation,
@@ -30,7 +31,8 @@ where
 }
 
 /// Selects experts from the input and combines their outputs with routing probabilities.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Routed<Router, Experts, Weighting> {
     /// Produces expert indices and their routing probabilities.
     pub router: Router,
@@ -41,7 +43,8 @@ pub struct Routed<Router, Experts, Weighting> {
 }
 
 /// A gated MLP whose projections use caller-supplied expert indices.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct ExpertMlp<Gate, Activation, Up, Multiply, Down> {
     /// Indexed projection supplying the gate values.
     pub gate: Gate,
@@ -92,7 +95,8 @@ where
 
 /// Adds shared expert output to probability-weighted routed expert output; the shared experts read
 /// under the name their family gives them.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Moe<Routed, Shared, Add> {
     pub routed: Routed,
     pub shared: Shared,

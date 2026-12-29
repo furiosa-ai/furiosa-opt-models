@@ -7,12 +7,13 @@ use crate::Module;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector;
 use crate::tensor::live::{Live, Single};
+use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
 
 /// Multiply a single-chip tensor by an FP32 scalar; the kernel requires eight padded cells.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Scale {
@@ -24,7 +25,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// Elementwise product of tensors with identical chip and element mappings.
-#[derive(Default, DeviceSend)]
+#[derive(Default, DeviceSend, Transfer)]
 pub struct Multiply;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
@@ -43,7 +44,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTe
 
 /// Multiply the queries of a positioned query/key pair by the step's FP32 scalar; the keys,
 /// and so the cache, keep their values.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct QueryScale;
 
 impl<'s, D: Float, S: M + 'static, K, Chips: M + 'static>

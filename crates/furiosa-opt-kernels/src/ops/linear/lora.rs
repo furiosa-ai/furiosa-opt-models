@@ -14,6 +14,7 @@
 //! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
+use crate::tensor::memory::Transfer;
 use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -40,7 +41,7 @@ impl<const N: usize> AxisName for Rank<N> {
 
 /// One adapter's update of a projection, `lora_B (lora_A x)`: `A` holds `[Rank, In]` and `B`
 /// `[Out, Rank]`, the adapter's scale folded in.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Term<A, B> {
     pub lora_a: Affine<A, ()>,
     pub lora_b: Affine<B, ()>,
@@ -66,7 +67,7 @@ impl<T, S, const N: usize> Copy for Adapters<'_, T, S, N> {}
 /// The update of a feed-forward's projection computing its gate and up rows at once, packed as
 /// the gate's rows then the up's: its rank holds the gate's, then the up's, and each output row
 /// reads only its own part's.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct GateUp<T>(pub T);
 
 impl<T> GateUp<T> {

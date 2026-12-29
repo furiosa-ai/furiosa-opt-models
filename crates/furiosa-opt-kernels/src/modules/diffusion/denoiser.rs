@@ -2,6 +2,7 @@
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -163,7 +164,7 @@ where
 }
 
 /// Modulates the final norm from the condition and projects normalized hidden values to output.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Head<Modulation, Norm, Projection> {
     pub modulation: Modulation,
     pub norm: Norm,
@@ -187,7 +188,7 @@ where
 }
 
 /// Applies independent video and audio heads using the same condition.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct PairedHead<Video, Audio> {
     pub video: Video,
     pub audio: Audio,

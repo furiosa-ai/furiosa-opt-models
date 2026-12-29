@@ -7,7 +7,7 @@
 
 use super::{embeddings, transformer};
 use crate::modules::diffusion::PairedHead;
-use crate::tensor::memory::Dram;
+use crate::tensor::memory::{Dram, Transfer};
 use furiosa_opt_std::prelude::DeviceSend;
 
 pub use spans::WithSpans;
@@ -67,18 +67,20 @@ pub(super) type Readout<X> = PairedHead<
 >;
 
 /// Loads the paired head's common weights once while preserving its execution types.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct TiedHeads<T>(pub T);
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
 /// Callers borrow the children for separately launched embeddings, blocks and heads from this one
 /// weight tree.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
+    #[transfer(flatten)]
     pub embeddings: Embeddings,
     pub refiner: Refiner,
     pub blocks: Blocks,
+    #[transfer(flatten)]
     pub heads: Heads,
 }
 

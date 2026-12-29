@@ -3,6 +3,7 @@ use crate::Module;
 use crate::ops::linear;
 use crate::ops::linear::kernel::Tiling;
 use crate::ops::normalization::Spread;
+use crate::tensor::memory::Transfer;
 use crate::tensor::{
     live::Live,
     mapping::{Reshape, RowGroups as Layout},
@@ -13,12 +14,12 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 /// Unpacks head-major QKV rows from the feature slices a projection leaves them in.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Split<Width, KvHeads, Groups, Head>(pub PhantomData<(Width, KvHeads, Groups, Head)>);
 
 /// Query, key and value weights of scalar `D` joined in memory `Space` as `S`, each head's rows in that
 /// order.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Packed<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar = bf16>(
     pub Space::Tensor<D, m![1], S>,
     pub PhantomData<KvHeads>,

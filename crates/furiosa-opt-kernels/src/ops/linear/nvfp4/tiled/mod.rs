@@ -1,7 +1,7 @@
 //! W4A16 tiled projections: packed weights, BF16 inputs and a late FP32 tensor scale.
 //! The panel layouts and transfer overlap follow internal PR #457 (d2186073c).
 
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::quantization::{BlockScaled, nvfp4};
 use furiosa_opt_std::prelude::*;
@@ -23,7 +23,7 @@ pub type Weights<I, O, W, B, Space = Dram> =
 
 /// Only the weight tensor scale participates in W4A16 arithmetic. Input calibration is
 /// validated when loading and discarded; activations and cached keys/values remain BF16.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Scales<Space: Memory = Dram> {
     pub output: nvfp4::Held<Space>,
 }

@@ -4,6 +4,7 @@ use crate::Module;
 use crate::ops::index::gather;
 use crate::ops::normalization;
 use crate::ops::normalization::{Cluster, FeatureSlices};
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -11,7 +12,7 @@ pub mod output;
 pub mod query;
 
 /// Projection coefficients in the device form a projection computes with.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Affine<Matrix, Offset> {
     /// Projection weights in [output, input] order, or a quantized weight/scale tuple.
     pub weight: Matrix,

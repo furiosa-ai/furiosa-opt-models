@@ -7,7 +7,7 @@ use super::Linear;
 use crate::Module;
 use crate::tensor::Weight;
 use crate::tensor::live::{BlockPrefix, Live};
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
 const OUTPUT_BLOCK: usize = 32;
@@ -31,7 +31,7 @@ impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
 }
 
 /// BF16 coefficients packed by output block and K group, held in memory `Space`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], Space: Memory = Dram> {
     pub weight: Space::Tensor<bf16, Chips, Layout<In, Out>>,
     pub shape: PhantomData<fn() -> (In, Out, Chips)>,

@@ -514,9 +514,19 @@ dependencies = [
 name = "furiosa-opt-kernels"
 version = "0.1.0"
 dependencies = [
+ "furiosa-opt-kernels-macros",
  "furiosa-opt-std",
  "half",
  "tokio",
+]
+
+[[package]]
+name = "furiosa-opt-kernels-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

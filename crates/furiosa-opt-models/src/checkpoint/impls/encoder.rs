@@ -1,10 +1,8 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for media
-//! encoder root structs.
+//! [`Load`] implementations for media encoder root structs.
 
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
     Embedders, MultimodalEmbedder, VisionEmbedder,
 };
-use furiosa_opt_kernels::ops::embedding::Factorized;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
@@ -34,27 +32,16 @@ impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, A
     }
 }
 
-leaves! {
-    Embedders<Vision, Image, Audio> {
-        vision_embedder: Vision,
-        embed_vision: Image,
-        embed_audio: Audio,
+impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
+    for VisionEmbedder<Wide, Norm, Dense, Position>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    VisionEmbedder<Wide, Norm, Dense, Position> {
-        patch_ln1: Wide,
-        patch_dense: Dense,
-        patch_ln2: Norm,
-        pos_embedding: Factorized<Position>,
-        pos_norm: Norm,
-    }
-}
-
-parameters! {
-    MultimodalEmbedder<Norm, Projection> {
-        embedding_pre_projection_norm: Norm,
-        embedding_projection: Projection,
+impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }

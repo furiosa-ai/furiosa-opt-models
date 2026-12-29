@@ -1,11 +1,11 @@
 //! Packed gate/up weights: 1024-feature slabs staged for the MLP contraction kernels.
 use crate::ops::linear::nvfp4::tiled::Weights;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Panels<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }

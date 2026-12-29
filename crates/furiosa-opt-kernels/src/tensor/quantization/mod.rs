@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
 pub mod fp8;
@@ -18,7 +18,7 @@ pub mod split;
 /// Codes of `E` in mapping `W` (default `[Out, In]`) with one `S` scale for each block of them
 /// in mapping `B`, restored to the values a linear multiplies under contract `C`, held in memory
 /// `X`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct BlockScaled<
     In: AxisName,
     Out: AxisName,

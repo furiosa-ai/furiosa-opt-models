@@ -489,8 +489,7 @@ pub(super) fn selected<R: AxisName, K: AxisName>(
 mod tests {
     use super::*;
     use crate::checkpoint::Loader as CheckpointLoader;
-    use crate::checkpoint::transfer::{Map, Patch, Path};
-    use furiosa_opt_kernels::tensor::memory::Memory;
+    use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch};
 
     struct MockTree(u32);
 
@@ -506,8 +505,7 @@ mod tests {
         fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
             from: &'a Self,
             _: &mut V,
-            _: &mut Path,
-        ) -> Result<Self, Error> {
+        ) -> Result<Self, V::Error> {
             Ok(Self(from.0))
         }
 
@@ -515,8 +513,7 @@ mod tests {
             _: &mut Self,
             _: &'a Self,
             _: &mut V,
-            _: &mut Path,
-        ) -> Result<(), Error> {
+        ) -> Result<(), V::Error> {
             Ok(())
         }
     }

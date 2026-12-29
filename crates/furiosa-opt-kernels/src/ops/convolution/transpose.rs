@@ -7,6 +7,7 @@
 //! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
 //!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
 //!   signal's fixed-point copy, which SnakeBeta reads.
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -98,7 +99,7 @@ pub trait Upsampled<const STRIDE: usize>: Window {
 
 /// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
 /// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
     pub weight: W,
     pub bias: B,

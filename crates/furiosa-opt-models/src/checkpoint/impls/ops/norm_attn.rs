@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! normalization, embedding, rotary, and attention ops.
+//! [`Load`] implementations for normalization, embedding, rotary, and attention ops.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
@@ -15,9 +14,9 @@ use furiosa_opt_kernels::ops::linear::Linear;
 use furiosa_opt_kernels::ops::normalization::{
     AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
 };
-use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary, SplitHalf};
+use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary};
 use furiosa_opt_kernels::tensor::Weight;
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -27,11 +26,12 @@ use crate::Error;
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, dtype};
 
-parameters! {
-    [Parameter; Width: AxisName, const EPSILON: usize, Chips: M]
-    RmsNorm<Width, EPSILON, Chips, Parameter>;
-    In<X> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
-    RmsNorm::new { weight: Parameter }
+impl<Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // UnitRmsNorm
@@ -54,12 +54,6 @@ where
             .map(|ones| Self(RmsNorm::new(ones)))
         })
     }
-}
-
-leaves! {
-    [T; Width: AxisName, const EPSILON: usize, Chips: M] UnitRmsNorm<Width, EPSILON, Chips, T>;
-    In<X> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
-    { 0: RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>> }
 }
 
 // LayerNorm
@@ -86,30 +80,26 @@ where
     }
 }
 
-leaves! {
-    [W, Epsilon; const EPSILON: usize] LayerNorm<W, Epsilon, EPSILON>;
-    In<X> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
-    LayerNorm::new {
-        weight: W,
-        bias: W,
-        epsilon: Epsilon,
+impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
+    for AdaptiveRms<Width, EPSILON, Chips, T>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    [T; Width: AxisName, const EPSILON: usize, Chips: M] AdaptiveRms<Width, EPSILON, Chips, T>;
-    In<X> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
-    { weight: Weight<m![Width], Chips, T> }
+impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
+    for FinalNorm<Width, EPSILON, Chips, T>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [T; Width: AxisName, const EPSILON: usize, Chips: M] FinalNorm<Width, EPSILON, Chips, T>;
-    In<X> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
-    { weight: Weight<m![Width], Chips, T> }
-}
-
-parameters! {
-    PerRow<Norm> { 0: Norm = "" }
+impl<Norm: Load> Load for PerRow<Norm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // Embedding
@@ -169,50 +159,40 @@ where
     }
 }
 
-leaves! {
-    [Parameter; Vocabulary: AxisName, Hidden: AxisName, Chips: M]
-    Embedding<Vocabulary, Hidden, Chips, Parameter>;
-    In<X> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
-    Embedding::new { weight: Parameter }
+impl<Table: Load> Load for Factorized<Table> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Factorized<Table> { table: Table = "" }
-}
-
-parameters! {
-    [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M]
-    Rotary<Head, Rotated, D, Chips> => Self::new(),
+impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
+    for Rotary<Head, Rotated, D, Chips>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // SplitHalf (Transfer only; decoder.rs owns config-derived TableIn Load)
 
-leaves! {
-    [Frequency; Head: AxisName] SplitHalf<Head, Frequency>;
-    In<X> = SplitHalf<Head, Frequency::In<X>>;
-    { frequency: Frequency; head: PhantomData }
-}
-
-parameters! {
-    Component<T> { phase: T, sign: T }
-}
-
-parameters! {
-    [T; Rotated: AxisName, Chips: M] Coefficients<Rotated, Chips, T>;
-    In<X> = Coefficients<Rotated, Chips, T::In<X>>;
-    {
-        low: Component<T>,
-        high: Component<T>,
-        amplitude: T;
-        shape: PhantomData,
+impl<T: Load> Load for Component<T> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    [Heads, Scale; const STRATEGY: Strategy, const FLASH: Flash]
-    Attention<Heads, Scale, STRATEGY, FLASH>;
-    In<X> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
-    { heads: Heads, scale: Scale }
+impl<T: Load, Rotated: AxisName, Chips: M> Load for Coefficients<Rotated, Chips, T> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
+    for Attention<Heads, Scale, STRATEGY, FLASH>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // full::HeadNorm and replicated BF16 gain target
@@ -335,13 +315,6 @@ where
     }
 }
 
-leaves! {
-    [Parameter, Epsilon; Head: AxisName, Chips: M, const EPSILON: usize, Rotated]
-    HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>;
-    In<X> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
-    { weight: Parameter, epsilon: Epsilon; head: PhantomData }
-}
-
 // full::Projection
 
 /// How a checkpoint stores the query, key and value heads of a projection's chips.
@@ -458,27 +431,30 @@ where
     }
 }
 
-leaves! {
-    [L; Head, Rotated] Projection<L, Head, Rotated>;
-    In<X> = Projection<L::In<X>, Head, Rotated>;
-    Projection::new { 0: L }
+impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-leaves! {
-    FullJoined<P> { 0: P }
+impl<
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+> Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Head: AxisName, const EPSILON: usize] UnitDivision<Head, EPSILON> => Self(PhantomData),
-}
-
-parameters! {
-    [
-        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
-        const SCALE: usize,
-    ]
-    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> => Self::default(),
-    [Width, KvHeads, Groups, Head] Split<Width, KvHeads, Groups, Head> => Self::new(),
+impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
@@ -582,10 +558,4 @@ where
             load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
         })
     }
-}
-
-leaves! {
-    [; KvHeads: AxisName, S: M + 'static, D: MaterializableScalar] Packed<KvHeads, S, Dram, D>;
-    In<X> = Packed<KvHeads, S, X, D>;
-    { 0 as "": HbmTensor<D, m![1], S>; 1: PhantomData }
 }

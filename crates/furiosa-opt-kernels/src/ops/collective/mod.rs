@@ -2,6 +2,7 @@
 //! reduction tree, every chip's part gathered onto every chip, or each chip's columns exchanged
 //! for another chip's rows.
 
+use crate::tensor::memory::Transfer;
 use std::marker::PhantomData;
 
 use crate::ops::pointwise::add::Add;
@@ -20,7 +21,7 @@ pub mod packed;
 pub mod prefix;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct AllReduce<P>(PhantomData<P>);
 
 impl<P> Default for AllReduce<P> {

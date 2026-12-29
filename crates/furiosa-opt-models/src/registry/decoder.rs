@@ -242,14 +242,13 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::{Implementation, base, llama_nvfp4};
-    use crate::checkpoint::transfer::{Map, Patch, Path, Transfer};
     use crate::checkpoint::{Checkpoint, Load, Loader, View};
     use crate::model::decoder::{Output, Packed, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, form, qwen3};
     use furiosa_opt_kernels::tensor::cache::Blocks;
-    use furiosa_opt_kernels::tensor::memory::Memory;
+    use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch, Transfer};
     use furiosa_opt_std::prelude::{Broadcast, Device, m};
     use serde_json::{Value, json};
     use std::convert::Infallible;
@@ -285,8 +284,7 @@ pub(super) mod tests {
         fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
             _: &'a Self,
             _: &mut V,
-            _: &mut Path,
-        ) -> Result<Self, Error> {
+        ) -> Result<Self, V::Error> {
             Ok(Self)
         }
 
@@ -294,8 +292,7 @@ pub(super) mod tests {
             _: &mut Self,
             _: &'a Self,
             _: &mut V,
-            _: &mut Path,
-        ) -> Result<(), Error> {
+        ) -> Result<(), V::Error> {
             Ok(())
         }
     }

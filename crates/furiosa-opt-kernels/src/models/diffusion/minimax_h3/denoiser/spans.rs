@@ -4,6 +4,7 @@ use crate::Module;
 use crate::modules::diffusion::Adaptive;
 use crate::ops::index::packed::{Rows, SpanPlan};
 use crate::tensor::live::Live;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// An adaptive block with request-owned runtime modulation spans.
@@ -17,7 +18,7 @@ use furiosa_opt_std::prelude::*;
 /// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
 /// allocation or copy; the numerical leaves retain their ordinary output allocations and
 /// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct WithSpans<M>(pub M);
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;

@@ -1,12 +1,15 @@
 //! BigVGAN waveform decoders: residual snake units, upsampling stages and their chain to samples.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct BigVGAN<Normalization, Convolution, Stages, Waveform> {
+    #[transfer(flatten)]
     pub normalization: Normalization,
+    #[transfer(flatten)]
     pub convolution: Convolution,
     pub stages: Stages,
     pub waveform: Waveform,
@@ -33,7 +36,7 @@ where
 }
 
 /// Upsampling feeds three residual stacks of different kernel widths, whose outputs are averaged.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct BigVganStage<Upsample, Narrow, Medium, Wide, Average> {
     pub upsample: Upsample,
     pub narrow: Narrow,
@@ -64,7 +67,7 @@ where
 
 /// Three residual units of one kernel width at rising dilation, each closed by an undilated
 /// convolution: checkpoint `activations`, dilated `convs1` and undilated `convs2`, unit by unit.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
     pub first: AmpUnit<Activation, First, Undilated, Add>,
     pub second: AmpUnit<Activation, Second, Undilated, Add>,
@@ -89,7 +92,7 @@ where
 
 /// An activation and dilated convolution, then the next activation and an undilated convolution,
 /// added to the input.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct AmpUnit<Activation, Dilated, Undilated, Add> {
     pub activation: Activation,
     pub dilated: Dilated,

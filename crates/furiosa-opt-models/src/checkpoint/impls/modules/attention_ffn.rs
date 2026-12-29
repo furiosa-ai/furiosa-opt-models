@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer)
-//! implementations for attention and feed-forward module structs.
+//! [`Load`] implementations for attention and feed-forward module structs.
 
 use furiosa_opt_kernels::modules::attention::{
     Attention, Full, KeyValue, NormalizedQkv, Positioned, Projection, Unprojected,
@@ -14,37 +13,42 @@ use furiosa_opt_std::prelude::{AxisName, M};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
-parameters! {
-    Attention<Qkv, Cache, Attend, Project> {
-        qkv: Qkv = "",
-        cache: Cache = "",
-        attend: Attend = "",
-        output: Project = "o_proj",
+impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
+    for Attention<Qkv, Cache, Attend, Project>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(&[("output", "o_proj")], Self::build)
     }
 }
 
-parameters! {
-    Positioned<Proj, Position> { projection: Proj = "", positions: Position = "" }
-}
-
-parameters! {
-    NormalizedQkv<Proj, QueryNorm, KeyNorm> {
-        projection: Proj = "",
-        query_norm: QueryNorm = "q_norm",
-        key_norm: KeyNorm = "k_norm",
+impl<Proj: Load, Position: Load> Load for Positioned<Proj, Position> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    Projection<Query, Key, Value> {
-        query: Query = "q_proj",
-        key: Key = "k_proj",
-        value: Value = "v_proj",
+impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[("query_norm", "q_norm"), ("key_norm", "k_norm")],
+            Self::build,
+        )
     }
 }
 
-parameters! {
-    KeyValue<Write, Read> { write: Write = "", read: Read = "" }
+impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj")],
+            Self::build,
+        )
+    }
+}
+
+impl<Write: Load, Read: Load> Load for KeyValue<Write, Read> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 /// The checkpoint segments a projection type loads under where one module serves several families.
@@ -85,12 +89,10 @@ impl<Qkv: Load, Attend: Load, Project: Load + Segments> Load for Full<Qkv, Atten
     }
 }
 
-leaves! {
-    Full<Qkv, Attend, Project> { qkv: Qkv, attend: Attend, output: Project }
-}
-
-parameters! {
-    Unprojected<Qkv, Attend> { qkv: Qkv = "", attend: Attend = "" }
+impl<Qkv: Load, Attend: Load> Load for Unprojected<Qkv, Attend> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 impl<Up: Load, Activation: Load, Down: Load + Segments> Load for Mlp<Up, Activation, Down> {
@@ -112,42 +114,30 @@ impl<Up: Load, Activation: Load, Down: Load + Segments> Load for Mlp<Up, Activat
     }
 }
 
-leaves! {
-    Mlp<Up, Activation, Down> { up: Up, activation: Activation, down: Down }
-}
-
-parameters! {
-    Glu<Gate, Activation, Up, Multiply, Down> {
-        gate_proj: Gate,
-        activation: Activation = "",
-        up_proj: Up,
-        multiply: Multiply = "",
-        down_proj: Down,
+impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
+    for Glu<Gate, Activation, Up, Multiply, Down>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    Moe<R, Shared, Add> {
-        routed: R = "",
-        shared: Shared = "",
-        add: Add = "",
+impl<R: Load, Shared: Load, Add: Load> Load for Moe<R, Shared, Add> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    Routed<Router, Experts, Weighting> {
-        router: Router = "",
-        experts: Experts = "",
-        weight: Weighting = "",
+impl<Router: Load, Experts: Load, Weighting: Load> Load for Routed<Router, Experts, Weighting> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    ExpertMlp<Gate, Activation, Up, Multiply, Down> {
-        gate: Gate = "",
-        activation: Activation = "",
-        up: Up = "",
-        multiply: Multiply = "",
-        down: Down = "",
+impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
+    for ExpertMlp<Gate, Activation, Up, Multiply, Down>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }

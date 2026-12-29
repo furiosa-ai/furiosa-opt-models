@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! linear, split, modulation, tiled NVFP4, and SwiGLU ops.
+//! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU ops.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use furiosa_opt_kernels::ops::swiglu::{
     spans::{self, Term},
 };
 use furiosa_opt_kernels::tensor::Weight;
-use furiosa_opt_kernels::tensor::memory::{Depth, Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
     BlockScaled, ProjectionPart, fp8, nvfp4,
@@ -36,26 +35,30 @@ use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 use crate::tensor::{Dtype, Source};
 
-parameters! {
-    Affine<Matrix, Offset> { weight: Matrix, bias: Offset }
+impl<Matrix: Load, Offset: Load> Load for Affine<Matrix, Offset> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [T; In: AxisName, Out: AxisName, Chips: M] Linear<In, Out, Chips, T>;
-    In<X> = Linear<In, Out, Chips, T::In<X>>;
-    { affine: Affine<T, ()> = ""; shape: PhantomData }
+impl<T: Load, In: AxisName, Out: AxisName, Chips: M> Load for Linear<In, Out, Chips, T> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [W, B; In: AxisName, Out: AxisName, H: AxisName, Chips: M] PerHead<In, Out, H, Chips, W, B>;
-    In<X> = PerHead<In, Out, H, Chips, W::In<X>, B::In<X>>;
-    { 0: Affine<W, B> = ""; 1: PhantomData }
+impl<W: Load, B: Load, In: AxisName, Out: AxisName, H: AxisName, Chips: M> Load
+    for PerHead<In, Out, H, Chips, W, B>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [L; Block] Blocked<L, Block>;
-    In<X> = Blocked<L::In<X>, Block>;
-    { operation: L = ""; block: PhantomData }
+impl<L: Load, Block> Load for Blocked<L, Block> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // split
@@ -107,10 +110,12 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
     Ok((host_vec(coefficients), host_vec(bias)))
 }
 
-parameters! {
-    [Matrix, Offset; In: AxisName, Out: AxisName, Chips: M] Biased<In, Out, Chips, Matrix, Offset>;
-    In<X> = Biased<In, Out, Chips, Matrix::In<X>, Offset::In<X>>;
-    { weight: Matrix = "", bias: Offset; shape: PhantomData }
+impl<Matrix: Load, Offset: Load, In: AxisName, Out: AxisName, Chips: M> Load
+    for Biased<In, Out, Chips, Matrix, Offset>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // split::Precise
@@ -143,12 +148,6 @@ where
     }
 }
 
-leaves! {
-    [Matrix, Offset; In: AxisName, Out: AxisName, Chips: M] Precise<In, Out, Chips, Matrix, Offset>;
-    In<X> = Precise<In, Out, Chips, Matrix::In<X>, Offset::In<X>>;
-    { weight: Matrix, bias: Offset; shape: PhantomData }
-}
-
 // split::Embedding
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
@@ -169,12 +168,6 @@ where
     }
 }
 
-leaves! {
-    [Matrix, Offset; In: AxisName, Out: AxisName, Chips: M] Embedding<In, Out, Chips, Matrix, Offset>;
-    In<X> = Embedding<In, Out, Chips, Matrix::In<X>, Offset::In<X>>;
-    { weight: Matrix, bias: Offset; shape: PhantomData }
-}
-
 // split::ResidentEmbedding
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, Matrix, Offset> Load
@@ -193,13 +186,6 @@ where
             shape: PhantomData,
         })
     }
-}
-
-leaves! {
-    [Matrix, Offset; In: AxisName, Out: AxisName, Chips: M]
-    ResidentEmbedding<In, Out, Chips, Matrix, Offset>;
-    In<X> = ResidentEmbedding<In, Out, Chips, Matrix::In<X>, Offset::In<X>>;
-    { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
 // split::TimeEmbedding
@@ -232,18 +218,6 @@ where
                 shape: PhantomData,
             })
         })
-    }
-}
-
-leaves! {
-    [First, Second, Frequencies; Hidden: AxisName, Out: AxisName, Chips: M]
-    TimeEmbedding<Hidden, Out, Chips, First, Second, Frequencies>;
-    In<X> = TimeEmbedding<Hidden, Out, Chips, First::In<X>, Second::In<X>, Frequencies::In<X>>;
-    {
-        frequencies: Frequencies,
-        first: First,
-        second: Second;
-        shape: PhantomData,
     }
 }
 
@@ -350,13 +324,6 @@ where
     }
 }
 
-leaves! {
-    [T, B; In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M]
-    HeadModulation<In, W, TIMESTEP, Chips, T, B>;
-    In<X> = HeadModulation<In, W, TIMESTEP, Chips, T::In<X>, B::In<X>>;
-    { weight: T, bias: B; shape: PhantomData }
-}
-
 // modulation::Projection
 
 impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B> Load
@@ -382,13 +349,6 @@ where
             })
         })
     }
-}
-
-leaves! {
-    [T, B; In: AxisName, W: AxisName, Chips: M, L: AxisName]
-    modulation::Projection<In, W, Chips, L, T, B>;
-    In<X> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
-    { weight: T, bias: B; shape: PhantomData }
 }
 
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
@@ -424,18 +384,6 @@ where
             Ok(Self { output })
         })
     }
-}
-
-leaves! {
-    [] Scales<Dram>;
-    In<X> = Scales<X>;
-    { output: HbmTensor<f32, Chip, m![1 # 8]> }
-}
-
-leaves! {
-    [; const N: usize] Scales<(Depth<N>, Dram)>;
-    In<X> = Scales<(Depth<N>, X)>;
-    { output: HbmTensor<f32, Chip, m![{ Symbol<Depth<N>> }, { m![1 # 8] }]> }
 }
 
 // nvfp4::tiled::Weights
@@ -482,18 +430,6 @@ where
     }
 }
 
-leaves! {
-    [; H: AxisName, O: AxisName] QkvProjection<H, O, Dram>;
-    In<X> = QkvProjection<H, O, X>;
-    { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Dram> }
-}
-
-leaves! {
-    [; H: AxisName, O: AxisName, const N: usize] QkvProjection<H, O, (Depth<N>, Dram)>;
-    In<X> = QkvProjection<H, O, (Depth<N>, X)>;
-    { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, (Depth<N>, Dram)> }
-}
-
 // nvfp4::tiled::Panels
 
 impl<I: AxisName, O: AxisName, X: Memory> Load for Panels<I, O, X>
@@ -510,18 +446,6 @@ where
             .map(|weights| Self { weights })
         })
     }
-}
-
-leaves! {
-    [; I: AxisName, O: AxisName] Panels<I, O, Dram>;
-    In<X> = Panels<I, O, X>;
-    { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Dram> }
-}
-
-leaves! {
-    [; I: AxisName, O: AxisName, const N: usize] Panels<I, O, (Depth<N>, Dram)>;
-    In<X> = Panels<I, O, (Depth<N>, X)>;
-    { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, (Depth<N>, Dram)> }
 }
 
 // nvfp4::tiled::Output
@@ -542,18 +466,6 @@ where
     }
 }
 
-leaves! {
-    [; I: AxisName, O: AxisName] Output<I, O, Dram>;
-    In<X> = Output<I, O, X>;
-    { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Dram> }
-}
-
-leaves! {
-    [; I: AxisName, O: AxisName, const N: usize] Output<I, O, (Depth<N>, Dram)>;
-    In<X> = Output<I, O, (Depth<N>, X)>;
-    { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, (Depth<N>, Dram)> }
-}
-
 // nvfp4::tiled::mlp::Down
 
 impl<I: AxisName, O: AxisName, X: Memory> Load for mlp::Down<I, O, X>
@@ -569,22 +481,6 @@ where
             )
             .map(|weights| Self { weights })
         })
-    }
-}
-
-leaves! {
-    [; I: AxisName, O: AxisName] mlp::Down<I, O, Dram>;
-    In<X> = mlp::Down<I, O, X>;
-    { weights: Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Dram> }
-}
-
-leaves! {
-    [; I: AxisName, O: AxisName, const N: usize] mlp::Down<I, O, (Depth<N>, Dram)>;
-    In<X> = mlp::Down<I, O, (Depth<N>, X)>;
-    {
-        weights: Weights<
-            I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, (Depth<N>, Dram),
-        >,
     }
 }
 
@@ -609,26 +505,6 @@ where
                 down_proj,
             })
         })
-    }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName] mlp::Mlp<H, I, Dram>;
-    In<X> = mlp::Mlp<H, I, X>;
-    {
-        gate_proj: Panels<H, I, Dram>,
-        up_proj: Panels<H, I, Dram>,
-        down_proj: mlp::Down<I, H, Dram>,
-    }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName, const N: usize] mlp::Mlp<H, I, (Depth<N>, Dram)>;
-    In<X> = mlp::Mlp<H, I, (Depth<N>, X)>;
-    {
-        gate_proj: Panels<H, I, (Depth<N>, Dram)>,
-        up_proj: Panels<H, I, (Depth<N>, Dram)>,
-        down_proj: mlp::Down<I, H, (Depth<N>, Dram)>,
     }
 }
 
@@ -836,12 +712,6 @@ where
     }
 }
 
-leaves! {
-    [F, D; H: AxisName, I: AxisName] swiglu::Mlp<H, I, F, D> where [swiglu::Down<I>: AxisName];
-    In<X> = swiglu::Mlp<H, I, F::In<X>, D::In<X>>;
-    swiglu::Mlp::new { gate_up: F, down: D }
-}
-
 // swiglu::spans::fp8
 
 /// The values of `first`, then those of `second`.
@@ -905,36 +775,6 @@ where
                 Ok(spans::fp8::DownWeights(codes, scales))
             },
         )
-    }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName] spans::fp8::GateUpWeights<H, I, Dram>;
-    In<X> = spans::fp8::GateUpWeights<H, I, X>;
-    { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>, 1: HbmTensor<f32, Chip, m![Term, I]> }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName, const N: usize] spans::fp8::GateUpWeights<H, I, (Depth<N>, Dram)>;
-    In<X> = spans::fp8::GateUpWeights<H, I, (Depth<N>, X)>;
-    {
-        0: HbmTensor<f8e4m3, Chip, m![{ Symbol<Depth<N>> }, { spans::fp8::Blocked<H, I> }]>,
-        1: HbmTensor<f32, Chip, m![{ Symbol<Depth<N>> }, { m![Term, I] }]>,
-    }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName] spans::fp8::DownWeights<H, I, Dram>;
-    In<X> = spans::fp8::DownWeights<H, I, X>;
-    { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>, 1: HbmTensor<f32, Chip, m![H]> }
-}
-
-leaves! {
-    [; H: AxisName, I: AxisName, const N: usize] spans::fp8::DownWeights<H, I, (Depth<N>, Dram)>;
-    In<X> = spans::fp8::DownWeights<H, I, (Depth<N>, X)>;
-    {
-        0: HbmTensor<f8e4m3, Chip, m![{ Symbol<Depth<N>> }, { spans::fp8::Stored<H, I> }]>,
-        1: HbmTensor<f32, Chip, m![{ Symbol<Depth<N>> }, { m![H] }]>,
     }
 }
 

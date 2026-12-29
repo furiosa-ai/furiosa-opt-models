@@ -4,6 +4,7 @@
 use crate::Module;
 use crate::ops::pointwise::cast::Convert;
 use crate::tensor::mapping::Packet;
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
@@ -330,7 +331,7 @@ type CoefficientSlices<Rows, Rotated, Chips = Chip> =
 
 /// Produce each row's rotation from the frequency of each rotated coordinate and the row's token
 /// position; each constant is held as `T`: the HBM tensor, or a borrow of it in a borrowed tree.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Coefficients<Rotated: AxisName, Chips: M = Chip, T = Parameters<Rotated, Chips>> {
     /// The first input half's coefficients.
     pub low: Component<T>,
@@ -342,7 +343,7 @@ pub struct Coefficients<Rotated: AxisName, Chips: M = Chip, T = Parameters<Rotat
 }
 
 /// The constants of one half's coefficients: the sine of each angle times `sign` plus `phase`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Component<T> {
     /// Phase shifts in radians.
     pub phase: T,
@@ -1387,7 +1388,7 @@ type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
 
 /// Rotate the first Rotated/2 pairs across the two Head/2 halves by each row's rotation; `D` is
 /// the element type of the rotated key output.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Rotary<Head: AxisName, Rotated: AxisName = Head, D: Scalar = bf16, Chips: M = Chip>(
     pub PhantomData<(Head, Rotated, D, Chips)>,
 );
@@ -2253,7 +2254,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
 }
 
 /// Half-split rotary pairs with a load-time frequency spectrum.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct SplitHalf<Head: AxisName, Frequency = HbmTensor<f32, m![1], m![Head / 2]>> {
     pub frequency: Frequency,
     pub head: PhantomData<Head>,

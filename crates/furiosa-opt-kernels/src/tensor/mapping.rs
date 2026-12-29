@@ -1,5 +1,6 @@
 //! Row grouping and explicit copies between device tensor mappings.
 
+use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -76,7 +77,7 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 }
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Reshape<Output>(PhantomData<Output>);
 
 impl<Output> Default for Reshape<Output> {
@@ -144,7 +145,7 @@ impl<D: Scalar> AxisName for Packet<D> {
 
 /// Split each row's consecutive feature columns into two owned tensors.
 #[doc(hidden)]
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Split<Left, Right>(PhantomData<(Left, Right)>);
 
 impl<Left, Right> Default for Split<Left, Right> {

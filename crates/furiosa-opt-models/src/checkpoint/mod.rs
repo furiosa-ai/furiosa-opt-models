@@ -19,17 +19,14 @@ pub use store::{Checkpoint, configs, tensors};
 pub(crate) use loader::{Loader, Reader};
 pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use transfer::{
-    Transfer, borrow, clone_host, download, host_to_hbm, overwrite, overwrite_host, replace,
-    replace_host, to_hbm, to_host, upload,
+    borrow, clone_host, download, host_to_hbm, overwrite, overwrite_host, replace, replace_host,
+    to_hbm, to_host, upload,
 };
 pub(crate) use view::{Entries, View};
 
-use furiosa_opt_kernels::tensor::memory::Memory;
+pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
 
 use crate::Error;
-
-#[macro_use]
-mod macros;
 
 pub(crate) mod config;
 pub(crate) mod decode;
@@ -51,6 +48,8 @@ pub(crate) trait Load: Sized {
 #[derive(Default)]
 pub(crate) struct Children {
     missing: Vec<String>,
+    /// The error that ended the traversal of a tree its [`Loader`] builds.
+    failed: Option<Error>,
 }
 
 impl Children {
@@ -68,6 +67,9 @@ impl Children {
 
     /// Returns the assembled node or `Missing` containing every absent name recorded.
     pub(crate) fn node<T>(self, node: Option<T>) -> Result<T, Error> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
         node.ok_or_else(|| Error::missing(self.missing))
     }
 }

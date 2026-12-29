@@ -11,6 +11,7 @@ use crate::ops::collective::AllReduce;
 use crate::ops::linear::experts::{Indices, Rows};
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
@@ -41,7 +42,7 @@ const NEGATIVE: TagGuard =
 ///
 /// A key packs a logit's order-preserving bits above the expert's rank `Experts - 1 - expert`,
 /// so one integer maximum finds the largest logit and the lower of equal ones.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct TopK<Experts, Selected, C = Chip, Ranks = HbmTensor<i32, C, m![Experts]>> {
     /// `Experts - 1 - expert` for every expert, on every chip.
     pub ranks: Ranks,
@@ -262,7 +263,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
 }
 
 /// Divide each row's selected probabilities by their FP32 sum.
-#[derive(Default, DeviceSend)]
+#[derive(Default, DeviceSend, Transfer)]
 pub struct Normalize;
 
 impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normalize {
@@ -305,7 +306,7 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normaliz
 /// Sum each row's selected expert rows weighted by their FP32 probabilities, in FP32 in choice
 /// order, rounded once to BF16. The selections spread over the chips of `P`, each chip's rows -0 for
 /// the others' experts: the chips' rows add first, exactly, so every chip folds one chip's rows.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Reduce<P = Parallel<1>>(pub PhantomData<P>);
 
 impl<P> Default for Reduce<P> {

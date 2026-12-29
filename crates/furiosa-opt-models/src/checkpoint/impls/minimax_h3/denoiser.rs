@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! denoiser, embedding, transformer, and text projection wrappers.
+//! [`Load`] implementations for denoiser, embedding, transformer, and text projection wrappers.
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, TiedHeads, WithSpans};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
@@ -10,17 +9,13 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
     LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned,
 };
 use furiosa_opt_kernels::modules::diffusion::{Head, PairedHead};
-use furiosa_opt_kernels::tensor::mapping::Reshape;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
-parameters! {
-    Model<E, R, B, H> {
-        embeddings: E = "",
-        refiner: R = "token_refiner",
-        blocks: B,
-        heads: H = "",
+impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(&[("refiner", "token_refiner")], Self::build)
     }
 }
 
@@ -64,56 +59,68 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
     }
 }
 
-leaves! {
-    TiedHeads<T> { 0 as "": T }
-}
-
-parameters! {
-    WithSpans<M> { 0 as "": M = "" }
-}
-
-parameters! {
-    Embeddings<Text, Video, Audio, Time> {
-        text: Text = "condition_proj",
-        video: Video = "video_patch_proj",
-        audio: Audio = "audio_patch_proj",
-        time: Time = "time_embedder",
+impl<M: Load> Load for WithSpans<M> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    LiveNormalizedQkv<M> { 0 as "": M = "" }
-}
-
-parameters! {
-    RefinerStack<Blocks, FinalNorm> { 0: Blocks = "blocks", 1: FinalNorm = "final_norm" }
-}
-
-parameters! {
-    RefinerBlock<Attention, FeedForward, Norm, Add> {
-        norm1: Norm,
-        attn: Attention,
-        attention_add: Add = "",
-        norm2: Norm,
-        mlp: FeedForward,
-        mlp_add: Add = "",
+impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
+    for Embeddings<Text, Video, Audio, Time>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[
+                ("text", "condition_proj"),
+                ("video", "video_patch_proj"),
+                ("audio", "audio_patch_proj"),
+                ("time", "time_embedder"),
+            ],
+            Self::build,
+        )
     }
 }
 
-parameters! {
-    Unpositioned<Qkv> { 0 as "": Qkv = "" }
+impl<M: Load> Load for LiveNormalizedQkv<M> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Prefix<M> { 0 as "": M = "" }
+impl<Blocks: Load, FinalNorm: Load> Load for RefinerStack<Blocks, FinalNorm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Projection; View] BlockedHeadProjection<Projection, View>;
-    In<X> = BlockedHeadProjection<Projection::In<X>, View>;
-    { projection: Projection = ""; reshape: Reshape::new() }
+impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
+    for RefinerBlock<Attention, FeedForward, Norm, Add>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    DeferredQkv<Qkv> { 0 as "": Qkv = "" }
+impl<Qkv: Load> Load for Unpositioned<Qkv> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<M: Load> Load for Prefix<M> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Qkv: Load> Load for DeferredQkv<Qkv> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }

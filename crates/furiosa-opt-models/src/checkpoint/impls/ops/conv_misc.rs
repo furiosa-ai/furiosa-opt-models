@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! convolution, reduction, index, pointwise, mapping, and collective ops.
+//! [`Load`] implementations for convolution, reduction, index, pointwise, mapping, and collective
+//! ops.
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
@@ -33,7 +33,7 @@ use furiosa_opt_kernels::ops::pointwise::subtract::Subtract;
 use furiosa_opt_kernels::ops::pointwise::sum::Sum as PointwiseSum;
 use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
@@ -266,12 +266,6 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
     }
 }
 
-leaves! {
-    [W, B; const STRIDE: usize, const DILATION: usize, P] Convolution<W, B, STRIDE, DILATION, P>;
-    In<X> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
-    { weight: W, bias: B; pads: PhantomData }
-}
-
 // ConvolutionTranspose
 
 impl<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M + 'static, T, B, P> Load
@@ -289,12 +283,6 @@ where
             })
         })
     }
-}
-
-leaves! {
-    [W, B; const STRIDE: usize, P] ConvolutionTranspose<W, B, STRIDE, P>;
-    In<X> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
-    { weight: W, bias: B; pads: PhantomData }
 }
 
 // Snake
@@ -320,17 +308,6 @@ where
     }
 }
 
-leaves! {
-    [I, F; C: AxisName, Chips: M] Snake<C, Chips, I, F>;
-    In<X> = Snake<C, Chips, I::In<X>, F::In<X>>;
-    {
-        periods: I,
-        offset: I,
-        weight: F;
-        shape: PhantomData,
-    }
-}
-
 // Waveform
 
 impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, Chips, T> {
@@ -345,16 +322,22 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Wavef
     }
 }
 
-leaves! {
-    [T; C: AxisName, Chips: M] Waveform<C, Chips, T>;
-    In<X> = Waveform<C, Chips, T::In<X>>;
-    { band: T; shape: PhantomData }
+impl Load for Lift {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Lift => Self,
-    ResidualSum => Self,
-    [P] ResidualMean<P> => Self(PhantomData),
+impl Load for ResidualSum {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<P> Load for ResidualMean<P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // Argmax
@@ -378,14 +361,10 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
     }
 }
 
-leaves! {
-    [Indices; V: AxisName, Chips: M] Argmax<V, Chips, Indices>;
-    In<X> = Argmax<V, Chips, Indices::In<X>>;
-    { indices: Indices; vocabulary: PhantomData }
-}
-
-parameters! {
-    Scatter => Self,
+impl Load for Scatter {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // Registers
@@ -412,15 +391,10 @@ impl<
     }
 }
 
-leaves! {
-    [T; W: AxisName, const AT: usize, const N: usize, Chips: M, const SHAPE: RegisterShape]
-    Registers<W, AT, N, Chips, T, SHAPE>;
-    In<X> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
-    { rows: T; shape: PhantomData }
-}
-
-parameters! {
-    Gather => Self,
+impl Load for Gather {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // Derive
@@ -464,47 +438,148 @@ where
     }
 }
 
-leaves! {
-    [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Dram>;
-    In<X> = Derive<Rows, Chips, X>;
-    {
-        iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
-        grid: HbmTensor<i32, Chips, Grid<Rows>>,
-        pairs: HbmTensor<i32, Chips, Pairs<Rows>>,
+impl Load for Add {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
-parameters! {
-    Add => Self,
-    Relu => Self,
-    QuickGelu => Self,
-    Gelu => Self,
-    NewGelu => Self,
-    Silu => Self,
-    Sigmoid => Self,
-    Tanh => Self,
-    Multiply => Self,
-    QueryScale => Self,
-    GatedAdd => Self,
-    SwiGlu => Self,
-    [D] Convert<D> => Self(PhantomData),
-    Denormalize => Self,
-    Softplus => Self,
-    [Lower, Upper] Clamp<Lower, Upper> => Self(PhantomData),
-    Subtract => Self,
-    Abs => Self,
-    [Output] Reshape<Output> => Self::new(),
-    [Left, Right] Split<Left, Right> => Self::new(),
-    [P, Strategy] AllGather<P, Strategy> => Self::default(),
-    [P] AllReduce<P> => Self::default(),
+impl Load for Relu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Scale<Factor> { 0: Factor = "" }
+impl Load for QuickGelu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    PointwiseSum<F> { 0: F = "" }
+impl Load for Gelu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for NewGelu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Silu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Sigmoid {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Tanh {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Multiply {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for QueryScale {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for GatedAdd {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for SwiGlu {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<D> Load for Convert<D> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Denormalize {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Softplus {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Lower, Upper> Load for Clamp<Lower, Upper> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Subtract {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl Load for Abs {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Output> Load for Reshape<Output> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Left, Right> Load for Split<Left, Right> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<P, Strategy> Load for AllGather<P, Strategy> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<P> Load for AllReduce<P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<Factor: Load> Load for Scale<Factor> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
+}
+
+impl<F: Load> Load for PointwiseSum<F> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 #[cfg(test)]

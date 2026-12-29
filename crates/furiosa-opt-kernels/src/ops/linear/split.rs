@@ -9,6 +9,7 @@ use crate::ops::normalization::adaptive::{
 };
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::Weight;
+use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::split::{Sides, Stacked};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -16,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 
 /// BF16 rows projected by `weight` with a per-output FP32 `bias`, each FP32 sum plus its offset
 /// rounded once to BF16; both are held owned or borrowed.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Biased<
     In: AxisName,
     Out: AxisName,
@@ -24,6 +25,7 @@ pub struct Biased<
     Matrix = Linear<In, Out, X>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
+    #[transfer(flatten)]
     pub weight: Matrix,
     pub bias: Offset,
     pub shape: PhantomData<fn() -> (In, Out, X)>,
@@ -128,7 +130,7 @@ impl<Out, In> Stored<Out, In> {
 
 /// FP32 coefficients as stacked BF16 high and low parts, made from the checkpoint's FP32 `weight`,
 /// with FP32 offsets: one contraction makes the FP32 product within 2^-17 of each term.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Precise<
     In: AxisName,
     Out: AxisName,
@@ -244,7 +246,7 @@ where
 
 /// FP32 rows times FP32 coefficients plus offsets, rounded once, within 2^-17 of each term: rows as
 /// BF16 high and low parts, coefficients from FP32 `weight` as `[high | high]` and `[low | 0]`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Embedding<
     In: AxisName,
     Out: AxisName,
@@ -472,7 +474,7 @@ where
 /// FP32 rows projected with coefficient chunks retained in DM for the whole launch.
 /// Input and coefficient values split into BF16 high/low parts; the offset is added before
 /// the result rounds once to BF16, within 2^-17 of each term.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct ResidentEmbedding<
     In: AxisName,
     Out: AxisName,
@@ -810,7 +812,7 @@ impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for 
 
 /// The time embedding of `t` in `[0, 1]`: `[cos | sin](t f)`, `f_j = 10000^(-j / 128)`, then FP32
 /// projection, SiLU and FP32 projection, each within 2^-17 of each term; a load places `f`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct TimeEmbedding<
     Hidden: AxisName,
     Out: AxisName,

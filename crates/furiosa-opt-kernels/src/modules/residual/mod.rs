@@ -1,13 +1,14 @@
 //! Residual connections distinguished by normalization placement.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 pub use merge::{Gated, Scaled, Shortcut};
 
 mod merge;
 
 /// `x + branch(norm(x))`; state belongs to the branch, weights to the modules.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Residual<Norm, Branch, Add>(pub Norm, pub Branch, pub Add);
 
 impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
@@ -56,7 +57,7 @@ where
 }
 
 /// `x + branch(x)` without input normalization; state belongs to the branch.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Unnormed<Branch, Add>(pub Branch, pub Add);
 
 impl<X, Y, O, Branch, Add> Module<&X> for Unnormed<Branch, Add>

@@ -7,7 +7,7 @@ use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
 use crate::modules::attention;
 use crate::ops::linear::PerHead;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.
@@ -18,7 +18,7 @@ pub type Projection<C = Chips, X = Dram> = Fused<
 >;
 
 /// Conversion owns no alternate numerical path: the children are public `PerHead` leaves.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Fused<C: M, T, B> {
     pub projection: attention::Projection<Part<C, T, B>>,
 }

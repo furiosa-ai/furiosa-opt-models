@@ -4,12 +4,14 @@
 
 use crate::Module;
 use crate::ops::collective::{AllGather, AllReduce, Exchange, InTiles, Whole};
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// Sums chip-local partial products of the input columns into a replicated output.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct RowParallel<L, P: Parallelism = Parallel<1>> {
     pub operation: L,
     pub placement: PhantomData<P>,
@@ -39,7 +41,8 @@ where
 
 /// Gathers every chip's part of the input rows onto every chip, then computes chip-local output
 /// columns of all the rows.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Gathered<L, P: Parallelism, Strategy = Whole> {
     pub operation: L,
     pub placement: PhantomData<(P, Strategy)>,
@@ -86,7 +89,8 @@ where
 
 /// Exchanges each chip's columns of all the rows for all the columns of the chip's part of the
 /// rows, then computes the part's output rows.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Exchanged<L, P: Parallelism> {
     pub operation: L,
     pub placement: PhantomData<P>,

@@ -6,11 +6,11 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 
 /// A tensor whose FP32 storage holds BF16-rounded values, held in memory `X`.
 /// `S` is the logical element mapping, and `E` is the element mapping on each chip of `C`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Bf16Rounded<C: M + 'static, S: M + 'static, X: Memory = Dram, E: M + 'static = S>(
     pub X::Tensor<f32, C, E>,
     PhantomData<fn() -> (C, S, E)>,

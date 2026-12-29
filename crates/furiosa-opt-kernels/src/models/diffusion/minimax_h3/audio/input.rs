@@ -18,7 +18,7 @@ use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::Lifted;
 use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
 use crate::tensor::Weight;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
 /// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
@@ -32,7 +32,7 @@ pub type Input<C = Chip, X = Dram> =
 /// account for the other decoder weights. This leaf ignores no checkpoint prefixes.
 /// Projection weight/bias shapes are `[2048, 32, 1]`/`[2048]`; convolution magnitude,
 /// direction and bias shapes are `[1024, 1, 1]`, `[1024, 2048, 7]` and `[1024]`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<C1024, C>> {
     pub weight: Coefficients<Lifted, C1024, K7, C, T>,
     pub bias: B,

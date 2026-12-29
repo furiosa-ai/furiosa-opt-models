@@ -10,6 +10,7 @@ pub use positioned::Positioned;
 pub use stored::{Source, Stored};
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod cache;
@@ -71,7 +72,7 @@ pub struct Context<Positions, Write, Read> {
 
 /// Projects the same input independently into query, key and value rows; each reads under the
 /// name its family gives it.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Projection<Query, Key = Query, Value = Key> {
     pub query: Query,
     pub key: Key,
@@ -95,8 +96,9 @@ where
 }
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
+    #[transfer(flatten)]
     pub projection: Projection,
     pub query_norm: QueryNorm,
     pub key_norm: KeyNorm,
@@ -138,10 +140,13 @@ where
 }
 
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Attention<Qkv, Cache, Attend, Project> {
+    #[transfer(flatten)]
     pub qkv: Qkv,
+    #[transfer(flatten)]
     pub cache: Cache,
+    #[transfer(flatten)]
     pub attend: Attend,
     pub output: Project,
 }

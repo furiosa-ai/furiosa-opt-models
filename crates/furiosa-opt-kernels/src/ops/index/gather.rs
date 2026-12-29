@@ -6,6 +6,7 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::live::{Live, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
@@ -16,7 +17,7 @@ pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m!
 
 /// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
 /// byte offsets, one lane group of at most eight rows a transfer, and the rows of a paged history.
-#[derive(Default, DeviceSend)]
+#[derive(Default, DeviceSend, Transfer)]
 pub struct Gather;
 
 type Selected<Chips, W, R, D> =

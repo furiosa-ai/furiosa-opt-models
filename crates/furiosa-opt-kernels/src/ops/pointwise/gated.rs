@@ -5,11 +5,11 @@ use crate::ops::image::Vector;
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::rows;
-use crate::tensor::memory::Rows;
+use crate::tensor::memory::{Rows, Transfer};
 use furiosa_opt_std::prelude::*;
 
 /// Add a residual multiplied by a broadcast scalar or per-channel gate.
-#[derive(Default, DeviceSend)]
+#[derive(Default, DeviceSend, Transfer)]
 pub struct Add;
 
 impl<W: AxisName, R: AxisName> Module<(&Rows<f32, R, W>, &Rows<f32, R, W>, &Vector<W>)> for Add {

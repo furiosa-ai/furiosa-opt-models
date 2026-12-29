@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
+use furiosa_opt_kernels::tensor::memory::Build;
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
 use super::view::Stored;
-use super::{Checkpoint, Children, View};
+use super::{Checkpoint, Children, Load, View};
 use crate::Error;
 use crate::tensor::{Dtype, Source, TensorView};
 
@@ -26,6 +27,9 @@ pub(crate) struct Loader<'a> {
     read: Vec<String>,
     strict: Option<Strict>,
     optional: bool,
+    /// The tree being built: what its children read, and the names some load under.
+    children: Children,
+    renames: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Default)]
@@ -84,6 +88,8 @@ impl<'a> Loader<'a> {
             read: Vec::new(),
             strict: None,
             optional: false,
+            children: Children::default(),
+            renames: &[],
         }
     }
 
@@ -283,6 +289,29 @@ impl<'a> Loader<'a> {
         if let Some(strict) = &mut self.strict {
             strict.ignore.push(name);
         }
+    }
+
+    /// The tree `build` makes of its children, each loaded under its field's name.
+    pub(crate) fn tree<T>(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Result<T, Error> {
+        self.renamed(&[], build)
+    }
+
+    /// [`Self::tree`] whose checkpoint stores each field of `renames` under the name beside it.
+    pub(crate) fn renamed<T>(
+        &mut self,
+        renames: &'static [(&'static str, &'static str)],
+        build: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Result<T, Error> {
+        self.strict(|loader| {
+            let parent = mem::take(&mut loader.children);
+            let outer = mem::replace(&mut loader.renames, renames);
+            let tree = build(loader);
+            loader.renames = outer;
+            mem::replace(&mut loader.children, parent).node(tree)
+        })
     }
 
     /// Runs `visit` under strict unused-key accounting when outermost; nested calls just run it.
@@ -571,6 +600,21 @@ impl<'a> Loader<'a> {
             || name
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }
+}
+
+impl<T: Load> Build<T> for Loader<'_> {
+    fn child(&mut self, name: &'static str) -> Option<T> {
+        if self.children.failed.is_some() {
+            return None;
+        }
+        let rename = self.renames.iter().find(|(field, _)| *field == name);
+        let stored = rename.map_or(name, |(_, stored)| *stored);
+        let read = self.field(name, stored, T::load);
+        self.children.ask(read).unwrap_or_else(|error| {
+            self.children.failed = Some(error);
+            None
+        })
     }
 }
 

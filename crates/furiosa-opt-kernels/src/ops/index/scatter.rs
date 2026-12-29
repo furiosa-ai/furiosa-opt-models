@@ -11,6 +11,7 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::live::{self, BlockPrefix, Lanes, Live, Single, Tile};
 use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -331,7 +332,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 /// Write key and value rows to distinct physical byte offsets, bounded by the supplied count.
-#[derive(Default, DeviceSend)]
+#[derive(Default, DeviceSend, Transfer)]
 pub struct Scatter;
 
 /// The offsets and count are owned or borrowed, so a count every layer shares stays one operand.
@@ -908,7 +909,7 @@ pub enum RegisterShape {
 
 /// `N` learned rows written over rows `AT..AT + N` of a stream, after its `AT` tokens: the rows of
 /// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Registers<
     W: AxisName,
     const AT: usize,

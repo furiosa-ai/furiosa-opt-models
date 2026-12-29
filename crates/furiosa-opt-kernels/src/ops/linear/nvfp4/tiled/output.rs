@@ -7,12 +7,12 @@ use crate::Module;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Output<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }

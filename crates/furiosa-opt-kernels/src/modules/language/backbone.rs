@@ -1,11 +1,12 @@
 //! The language backbone: embed the input, then run the body over the embedded rows.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Embeds the input, then passes the hidden values to the body; the body is its checkpoint's
 /// `layers`, and the embedding names itself.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Backbone<Embedding, Body> {
     pub embedding: Embedding,
     pub body: Body,

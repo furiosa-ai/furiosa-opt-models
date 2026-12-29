@@ -1,5 +1,6 @@
 //! Retained parameter tensors.
 
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
@@ -8,7 +9,8 @@ use furiosa_opt_std::prelude::*;
 
 /// Retained parameter of shape `S` on chips `Chips`, held as `T`: its BF16 HBM tensor, a borrow
 /// of it in a borrowed tree, or the codes and scales of a quantized form.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Weight<S: M, Chips: M = m![1], T = HbmTensor<bf16, Chips, S>> {
     pub tensor: T,
     shape: PhantomData<fn() -> (S, Chips)>,

@@ -34,7 +34,7 @@ use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
 use crate::tensor::live::{self, Single};
 use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::{Depth, Dram, Memory};
+use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
@@ -126,7 +126,7 @@ pub trait Geometry {
 
 /// A causal language model of size `G` whose projections hold form `P`: the base model, then the
 /// head that reads its rows.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
@@ -160,11 +160,12 @@ impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P> fmt::Debug
 
 /// The base model of size `G` whose projections hold form `P`: the body, and the constants that
 /// prepare each call's attention context.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct BaseModel<G: Geometry, Body, Rotary, P = form::Affine> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
+    #[transfer(flatten)]
     pub body: Body,
     pub rotary_emb: Rotary,
 }
@@ -194,7 +195,7 @@ impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, P> fmt::Debug
 
 /// A sequence classifier of size `G` whose projections hold form `P`: the base model, then the
 /// scores of its last row.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
@@ -275,7 +276,8 @@ impl<const N: usize> Envelope for live::Rows<N> {
 }
 
 /// Projects each chip's part of the vocabulary and gathers the parts on every chip of `P`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct GatheredLogits<Projection, P = Parallel<1>> {
     pub projection: Projection,
     placement: PhantomData<P>,
@@ -371,7 +373,7 @@ impl Query for QueryScale {
 
 /// Positions queries and keys with `Op`, then scales the queries by their rows' temperatures: the
 /// positions hold the rotation's operand, then the temperatures.
-#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Scaled<Op>(pub Op);
 
 impl<'x, Q, K, R, T, Y, Z, Op> Module<((Q, K), &'x (R, T))> for Scaled<Op>
@@ -1054,7 +1056,8 @@ pub struct Projections<
 >(PhantomData<(Query, Key, Value, Output, Gate, Up, Down)>);
 
 /// Projects rows and views their contiguous features as `View`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct ProjectedHeads<Projection, View> {
     pub projection: Projection,
     view: PhantomData<View>,
@@ -1102,7 +1105,8 @@ pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Dram> = Pr
 pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct HeadNorm<Heads, Norm> {
     pub heads: Heads,
     pub norm: Norm,

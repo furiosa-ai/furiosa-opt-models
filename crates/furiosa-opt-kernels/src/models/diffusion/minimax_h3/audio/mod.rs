@@ -22,7 +22,7 @@ use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
 use crate::ops::convolution::residual::{Mean, Sum};
 use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
 use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 
 // The folded input's output axis must also name the first stage's input axis.
 pub use input::{C1024, K7};
@@ -39,7 +39,7 @@ pub mod input;
 pub type Decoder<C = Chips, X = Dram> = BigVGAN<Lift, input::Input<C, X>, Stages<C, X>, Head<C, X>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
     pub stage0: S0,
     pub stage1: S1,
@@ -189,7 +189,7 @@ pub type Activation<Channels, C = Chips, X = Dram> = AntiAliased<
 >;
 
 /// Post activation followed by the output waveform convolution.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct WaveformHead<Activation, Waveform> {
     pub activation_post: Activation,
     pub conv_post: Waveform,

@@ -12,7 +12,7 @@ use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
 use crate::tensor::live::Live;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -22,7 +22,7 @@ mod readout;
 
 /// Applies a head to borrowed body output and returns only the head output; the body and the head
 /// read under the names their family gives them.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Readout<Body, Head>(pub Body, pub Head);
 
 impl<Body, Head> Readout<Body, Head> {
@@ -55,7 +55,8 @@ where
 }
 
 /// Returns both body features and the head output computed from those features.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct FeatureHead<Body, Head> {
     pub body: Body,
     pub head: Head,
@@ -76,7 +77,8 @@ where
 }
 
 /// Runs a body, then passes its hidden output and the caller's pooling operand to a head.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Pooler<Body, Head> {
     pub body: Body,
     pub head: Head,
@@ -124,7 +126,8 @@ where
 }
 
 /// Pools hidden rows using the supplied operand, then computes sequence scores.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct SequenceHead<Pool, Score> {
     pub pool: Pool,
     pub score: Score,
@@ -173,7 +176,8 @@ where
 }
 
 /// Projects hidden features, applies an activation and normalization, then computes logits.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct MaskedHead<Projection, Activation, Norm, Head> {
     pub projection: Projection,
     pub activation: Activation,
@@ -219,7 +223,7 @@ where
 
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
 /// pass by pass, as candidates, so no row's logits are stored whole.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
     /// the lowest finite score for the padded rows.
@@ -300,7 +304,7 @@ where
 
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
 /// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Classifier<H: AxisName, X: Memory = Dram>(
     pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
 );

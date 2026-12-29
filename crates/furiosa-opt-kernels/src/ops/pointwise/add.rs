@@ -8,10 +8,11 @@ use crate::ops::normalization::{
 };
 use crate::ops::pointwise::gated;
 use crate::tensor::live::{Live, Single};
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise sum of two tensors in the same layout.
-#[derive(Clone, Default, DeviceSend)]
+#[derive(Clone, Default, DeviceSend, Transfer)]
 pub struct Add;
 
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized

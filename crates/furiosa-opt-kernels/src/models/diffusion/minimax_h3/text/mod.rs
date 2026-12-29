@@ -18,6 +18,7 @@ use crate::ops::{
     normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
 };
+use crate::tensor::memory::Transfer;
 use crate::tensor::{
     Weight,
     mapping::Reshape,
@@ -93,7 +94,7 @@ type Norm<W, P, X> = RmsNorm<
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
-#[derive(Debug, DeviceSend)]
+#[derive(Debug, DeviceSend, Transfer)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
 
 impl<X, O, Qkv> Module<&X> for DeferredQkv<Qkv>
@@ -108,9 +109,11 @@ where
 }
 
 /// Projects blocked hidden rows and reshapes the local width into attention heads.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct BlockedHeadProjection<Projection, View> {
     pub projection: Projection,
+    #[transfer(skip)]
     pub reshape: Reshape<View>,
 }
 

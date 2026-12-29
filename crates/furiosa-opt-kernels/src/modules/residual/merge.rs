@@ -2,10 +2,11 @@
 //! a scale.
 
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Adds the branch output to a projection of the input.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Shortcut<Project, Add>(pub Project, pub Add);
 
 impl<X, Y, Z, O, Project, Add> Module<(&X, &Y)> for Shortcut<Project, Add>
@@ -22,7 +23,8 @@ where
 }
 
 /// Adds the branch output, masked to the live rows and scaled by the activated gate, to the input.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Gated<Weight, Activation, Mask, Add> {
     pub gate: Weight,
     pub activation: Activation,
@@ -48,7 +50,8 @@ where
 }
 
 /// Adds the branch output, scaled by the activated weight, to the input.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Scaled<Weight, Activation, Add> {
     pub weight: Weight,
     pub activation: Activation,

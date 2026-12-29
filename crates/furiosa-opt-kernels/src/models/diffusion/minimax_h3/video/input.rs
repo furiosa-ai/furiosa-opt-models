@@ -14,7 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::ops::linear::{Affine, Unrounded};
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
 /// The folded input projection with both leaves in memory `X`, replicated on chips `C`.
@@ -28,7 +28,7 @@ pub type Input<C = Chip, X = Dram> =
 /// accounts for the rest of the decoder. This leaf ignores no checkpoint prefixes.
 /// Quantization weight/bias shapes are `[24, 24, 1, 1, 1]`/`[24]`; embedding
 /// weight/bias shapes are `[2048, 24]`/`[2048]`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = HbmTensor<f32, C, BiasLayout>> {
     pub weight: T,
     pub bias: B,

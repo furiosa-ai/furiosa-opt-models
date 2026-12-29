@@ -6,6 +6,7 @@ use crate::ops::index::packed::Timestep;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector;
 use crate::tensor::live::Live;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise activation selected by a model's configuration.
@@ -24,7 +25,7 @@ pub enum Activation {
 }
 
 /// max(x, 0) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend)]
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Relu;
 
 impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
@@ -36,7 +37,7 @@ impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Re
 }
 
 /// x * sigmoid(1.702 * x) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend)]
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct QuickGelu;
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for QuickGelu {
@@ -66,7 +67,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// Exact x * Phi(x) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend)]
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Gelu;
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Gelu {
@@ -122,7 +123,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// Tanh GELU approximation on a single-chip tensor, with coefficient 0.044715.
-#[derive(Default, Clone, Copy, DeviceSend)]
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct NewGelu;
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for NewGelu {
@@ -197,7 +198,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// x * sigmoid(x), preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct Silu;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
@@ -219,7 +220,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sil
 }
 
 /// 1 / (1 + exp(-x)), preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct Sigmoid;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
@@ -241,7 +242,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sig
 }
 
 /// Hyperbolic tangent on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend)]
+#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Tanh;
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Tanh {

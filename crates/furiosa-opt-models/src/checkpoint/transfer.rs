@@ -1,7 +1,6 @@
 //! Stage 2 of a load: moves weight trees between the memories they lie in.
 //!
-//! - [`Transfer`] visits the leaves of a tree with a [`Map`], which makes the tree in another memory,
-//!   or a [`Patch`], which updates it in place.
+//! - Each function takes a tree through [`Transfer`] with one visitor, a [`Map`] or a [`Patch`].
 //! - A leaf is its layers one after another, one unless it is a stack's. Each visitor moves the
 //!   layers of either kind alike, one at a time, and an update moves only the layers it holds.
 //! - `Lazy -> Dram` holds the host copies of one layer at a time, tied leaves share one backing
@@ -12,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
 use std::ops::Range;
 
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::{Dram, Map, Patch, Transfer, Visitor};
 use furiosa_opt_std::prelude::{
     Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
 };
@@ -22,82 +21,14 @@ use crate::Error;
 use crate::tensor::{Delta, Image, Lazy, Source, Staged, StagedTensor, depth};
 use crate::work::block_on;
 
-/// Visitor mapping leaves from memory `Old` to memory `New`.
-pub(crate) trait Map<'a, Old: Memory, New: Memory> {
-    fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
-        &mut self,
-        from: &'a Old::Tensor<D, Chip, Element>,
-        path: &Path,
-    ) -> Result<New::Tensor<D, Chip, Element>, Error>;
-}
-
-/// Visitor patching leaves in memory `Old` with those in memory `New` in place.
-pub(crate) trait Patch<'a, Old: Memory, New: Memory> {
-    fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
-        &mut self,
-        target: &mut Old::Tensor<D, Chip, Element>,
-        update: &'a New::Tensor<D, Chip, Element>,
-        path: &Path,
-    ) -> Result<(), Error>;
-}
-
-/// Structural leaf traversal on a canonical [`Dram`] weight tree type.
-pub(crate) trait Transfer {
-    type In<X: Memory>;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error>;
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error>;
-}
-
-/// A leaf, visited whole.
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Transfer
-    for HbmTensor<D, Chip, Element>
-{
-    type In<X: Memory> = X::Tensor<D, Chip, Element>;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        visitor.leaf::<D, Chip, Element>(from, path)
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        visitor.leaf::<D, Chip, Element>(target, update, path)
-    }
-}
-
-/// Dotted tree path tracked during Stage-2 transfers for device error diagnostics.
+/// The dotted path of a visitor's current node, by which an error names it.
 #[derive(Default)]
-pub(crate) struct Path {
+struct Path {
     segments: Vec<String>,
 }
 
 impl Path {
-    pub(crate) fn push<R>(&mut self, segment: &str, visit: impl FnOnce(&mut Self) -> R) -> R {
-        self.segments.push(segment.into());
-        let result = visit(self);
-        self.segments.pop();
-        result
-    }
-
-    pub(crate) fn join(&self) -> String {
+    fn join(&self) -> String {
         self.segments
             .iter()
             .filter(|segment| !segment.is_empty())
@@ -106,18 +37,56 @@ impl Path {
             .join(".")
     }
 
-    pub(crate) fn layer(&self, index: usize) -> String {
+    fn layer(&self, index: usize) -> String {
         let base = self.join();
         match base.is_empty() {
             true => index.to_string(),
             false => format!("{base}.{index}"),
         }
     }
+
+    fn mismatch(&self, target: usize, update: usize) -> Error {
+        Error::InvalidData {
+            name: self.join(),
+            reason: format!("{update} parts, the loaded tree holds {target}"),
+        }
+    }
+}
+
+/// A visitor of kind `V` on its way through a tree.
+struct Walk<V> {
+    path: Path,
+    visitor: V,
+}
+
+impl<V> Walk<V> {
+    fn new(visitor: V) -> Self {
+        Self {
+            path: Path::default(),
+            visitor,
+        }
+    }
+}
+
+impl<V> Visitor for Walk<V> {
+    type Error = Error;
+
+    fn enter(&mut self, name: &'static str) {
+        self.path.segments.push(name.into());
+    }
+
+    fn enter_element(&mut self, index: usize) {
+        self.path.segments.push(index.to_string());
+    }
+
+    fn leave(&mut self) {
+        self.path.segments.pop();
+    }
 }
 
 /// Stage 2: materializes `Lazy` leaves into shared `Staged` tensors.
 pub(crate) fn to_host<T: Transfer>(source: &T::In<Lazy>) -> Result<T::In<Staged>, Error> {
-    T::map::<Lazy, Staged, _>(source, &mut StorageToHost::default(), &mut Path::default())
+    T::map::<Lazy, Staged, _>(source, &mut Walk::new(StorageToHost::default()))
 }
 
 /// Stage 2: downloads `Dram` leaves to shared `Staged` tensors via PDMA.
@@ -125,7 +94,7 @@ pub(crate) fn download<T: Transfer>(
     source: &T::In<Dram>,
     device: &mut Device,
 ) -> Result<T::In<Staged>, Error> {
-    T::map::<Dram, Staged, _>(source, &mut HbmToHost::new(device), &mut Path::default())
+    T::map::<Dram, Staged, _>(source, &mut Walk::new(HbmToHost::new(device)))
 }
 
 /// Stage 2: streams `Lazy` leaves into `Dram`, holding the host copies of one leaf at a time.
@@ -133,7 +102,7 @@ pub(crate) fn to_hbm<T: Transfer>(
     source: &T::In<Lazy>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Lazy, Dram, _>(source, &mut StorageToHbm::new(device), &mut Path::default())
+    T::map::<Lazy, Dram, _>(source, &mut Walk::new(StorageToHbm::new(device)))
 }
 
 /// Stage 2: uploads already-packed `Staged` leaves into `Dram`, repeating a replicated leaf's image
@@ -142,24 +111,23 @@ pub(crate) fn upload<T: Transfer>(
     source: &T::In<Staged>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Staged, Dram, _>(source, &mut HostToHbm::new(device), &mut Path::default())
+    T::map::<Staged, Dram, _>(source, &mut Walk::new(HostToHbm::new(device)))
 }
 
 /// Stage 2: borrows every `Dram` leaf in `tree` as `T<&Dram>` with zero device work.
 pub(crate) fn borrow<'a, T: Transfer>(tree: &'a T::In<Dram>) -> T::In<&'a Dram> {
-    T::map::<Dram, &'a Dram, _>(tree, &mut Borrow, &mut Path::default())
+    T::map::<Dram, &'a Dram, _>(tree, &mut Walk::new(Borrow))
         .expect("borrowing leaves is infallible")
 }
 
 /// Stage 2: aliases every `Dram` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
 fn clone_hbm<T: Transfer>(tree: &T::In<Dram>) -> T::In<Dram> {
-    T::map::<Dram, Dram, _>(tree, &mut Share, &mut Path::default())
-        .expect("aliasing HBM leaves is infallible")
+    T::map::<Dram, Dram, _>(tree, &mut Walk::new(Share)).expect("aliasing HBM leaves is infallible")
 }
 
 /// Stage 2: shares every `Staged` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
 pub(crate) fn clone_host<T: Transfer>(tree: &T::In<Staged>) -> T::In<Staged> {
-    T::map::<Staged, Staged, _>(tree, &mut Share, &mut Path::default())
+    T::map::<Staged, Staged, _>(tree, &mut Walk::new(Share))
         .expect("cloning host leaves is infallible")
 }
 
@@ -171,12 +139,7 @@ pub(crate) fn replace<T: Transfer>(
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
     let mut out = clone_hbm::<T>(base);
-    T::patch::<Dram, Delta, _>(
-        &mut out,
-        delta,
-        &mut ReplaceHbm::new(device),
-        &mut Path::default(),
-    )?;
+    T::patch::<Dram, Delta, _>(&mut out, delta, &mut Walk::new(ReplaceHbm::new(device)))?;
     Ok(out)
 }
 
@@ -197,12 +160,7 @@ pub(crate) fn overwrite<T: Transfer>(
     delta: &T::In<Delta>,
     device: &mut Device,
 ) -> Result<(), Error> {
-    T::patch::<Dram, Delta, _>(
-        target,
-        delta,
-        &mut OverwriteHbm::new(device),
-        &mut Path::default(),
-    )
+    T::patch::<Dram, Delta, _>(target, delta, &mut Walk::new(OverwriteHbm::new(device)))
 }
 
 /// Stage 2: replaces `Some` leaves from `delta` in `target`'s `Staged` tree in place.
@@ -210,12 +168,7 @@ pub(crate) fn overwrite_host<T: Transfer>(
     target: &mut T::In<Staged>,
     delta: &T::In<Delta>,
 ) -> Result<(), Error> {
-    T::patch::<Staged, Delta, _>(
-        target,
-        delta,
-        &mut OverwriteHost::default(),
-        &mut Path::default(),
-    )
+    T::patch::<Staged, Delta, _>(target, delta, &mut Walk::new(OverwriteHost::default()))
 }
 
 /// The leaf at `path` as an error names it: `layer` of it when it holds several.
@@ -347,13 +300,13 @@ struct StorageToHost {
     ties: TieCache,
 }
 
-impl<'a> Map<'a, Lazy, Staged> for StorageToHost {
+impl<'a> Map<'a, Lazy, Staged> for Walk<StorageToHost> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a Source<D, Chip, Element>,
-        _: &Path,
     ) -> Result<StagedTensor<D, Chip, Element>, Error> {
-        self.ties
+        self.visitor
+            .ties
             .get(from.tie_group(), Clone::clone, || stage(from, None))
     }
 }
@@ -372,14 +325,13 @@ impl<'d> StorageToHbm<'d> {
     }
 }
 
-impl<'a> Map<'a, Lazy, Dram> for StorageToHbm<'_> {
+impl<'a> Map<'a, Lazy, Dram> for Walk<StorageToHbm<'_>> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a Source<D, Chip, Element>,
-        path: &Path,
     ) -> Result<HbmTensor<D, Chip, Element>, Error> {
-        self.ties.get(from.tie_group(), alias_hbm, || {
-            fill(from, None, self.device, path)
+        self.visitor.ties.get(from.tie_group(), alias_hbm, || {
+            fill(from, None, self.visitor.device, &self.path)
         })
     }
 }
@@ -398,26 +350,25 @@ impl<'d> HostToHbm<'d> {
     }
 }
 
-impl<'a> Map<'a, Staged, Dram> for HostToHbm<'_> {
+impl<'a> Map<'a, Staged, Dram> for Walk<HostToHbm<'_>> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a StagedTensor<D, Chip, Element>,
-        path: &Path,
     ) -> Result<HbmTensor<D, Chip, Element>, Error> {
-        self.ties.get(from.shared(), alias_hbm, || {
+        self.visitor.ties.get(from.shared(), alias_hbm, || {
             let layers = from.layers();
-            let mut buffer = HbmTensor::<D, Chip, Element>::alloc(self.device)
-                .map_err(refused(path.join()))?
+            let mut buffer = HbmTensor::<D, Chip, Element>::alloc(self.visitor.device)
+                .map_err(refused(self.path.join()))?
                 .into_buffer();
             for (at, image) in layers.iter().enumerate() {
                 let span = span(&buffer, at, layers.len());
                 image
                     .with_chips(Chip::SIZE, |image| {
-                        write_span(image, &mut buffer, span, self.device)
+                        write_span(image, &mut buffer, span, self.visitor.device)
                     })
-                    .map_err(refused(name(path, at, layers.len())))?;
+                    .map_err(refused(name(&self.path, at, layers.len())))?;
             }
-            HbmTensor::try_from(buffer).map_err(refused(path.join()))
+            HbmTensor::try_from(buffer).map_err(refused(self.path.join()))
         })
     }
 }
@@ -436,25 +387,24 @@ impl<'d> HbmToHost<'d> {
     }
 }
 
-impl<'a> Map<'a, Dram, Staged> for HbmToHost<'_> {
+impl<'a> Map<'a, Dram, Staged> for Walk<HbmToHost<'_>> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
-        path: &Path,
     ) -> Result<StagedTensor<D, Chip, Element>, Error> {
         let group = hbm_addr(from) as u64;
-        self.ties.get(Some(group), Clone::clone, || {
+        self.visitor.ties.get(Some(group), Clone::clone, || {
             let layers = depth::<Element>().unwrap_or(1);
             let buffer = alias_hbm(from).into_buffer();
             let images = (0..layers).map(|at| {
                 let read = buffer
                     .slice(.., span(&buffer, at, layers))
                     .and_then(|slice| {
-                        let read = slice.to_host(&mut self.device.pdma).into_future();
+                        let read = slice.to_host(&mut self.visitor.device.pdma).into_future();
                         block_on(task::unconstrained(read))
                     });
                 read.map(|image| Image::new(image, Chip::SIZE))
-                    .map_err(refused(name(path, at, layers)))
+                    .map_err(refused(name(&self.path, at, layers)))
             });
             images.collect::<Result<_, _>>().map(StagedTensor::new)
         })
@@ -463,11 +413,10 @@ impl<'a> Map<'a, Dram, Staged> for HbmToHost<'_> {
 
 struct Borrow;
 
-impl<'a> Map<'a, Dram, &'a Dram> for Borrow {
+impl<'a> Map<'a, Dram, &'a Dram> for Walk<Borrow> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
-        _: &Path,
     ) -> Result<&'a HbmTensor<D, Chip, Element>, Error> {
         Ok(from)
     }
@@ -475,21 +424,19 @@ impl<'a> Map<'a, Dram, &'a Dram> for Borrow {
 
 struct Share;
 
-impl<'a> Map<'a, Dram, Dram> for Share {
+impl<'a> Map<'a, Dram, Dram> for Walk<Share> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, Element>,
-        _: &Path,
     ) -> Result<HbmTensor<D, Chip, Element>, Error> {
         Ok(alias_hbm(from))
     }
 }
 
-impl<'a> Map<'a, Staged, Staged> for Share {
+impl<'a> Map<'a, Staged, Staged> for Walk<Share> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a StagedTensor<D, Chip, Element>,
-        _: &Path,
     ) -> Result<StagedTensor<D, Chip, Element>, Error> {
         Ok(from.clone())
     }
@@ -509,19 +456,22 @@ impl<'d> ReplaceHbm<'d> {
     }
 }
 
-impl<'a> Patch<'a, Dram, Delta> for ReplaceHbm<'_> {
+impl<'a> Patch<'a, Dram, Delta> for Walk<ReplaceHbm<'_>> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut HbmTensor<D, Chip, Element>,
         update: &'a Option<Source<D, Chip, Element>>,
-        path: &Path,
     ) -> Result<(), Error> {
         if let Some(source) = update {
-            *target = self.ties.get(source.tie_group(), alias_hbm, || {
-                fill(source, Some(&*target), self.device, path)
+            *target = self.visitor.ties.get(source.tie_group(), alias_hbm, || {
+                fill(source, Some(&*target), self.visitor.device, &self.path)
             })?;
         }
         Ok(())
+    }
+
+    fn mismatch(&mut self, target: usize, update: usize) -> Error {
+        self.path.mismatch(target, update)
     }
 }
 
@@ -539,12 +489,11 @@ impl<'d> OverwriteHbm<'d> {
     }
 }
 
-impl<'a> Patch<'a, Dram, Delta> for OverwriteHbm<'_> {
+impl<'a> Patch<'a, Dram, Delta> for Walk<OverwriteHbm<'_>> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut HbmTensor<D, Chip, Element>,
         update: &'a Option<Source<D, Chip, Element>>,
-        path: &Path,
     ) -> Result<(), Error> {
         let Some(source) = update else {
             return Ok(());
@@ -560,16 +509,20 @@ impl<'a> Patch<'a, Dram, Delta> for OverwriteHbm<'_> {
                 buffer.addr() + span.start,
                 TypeId::of::<(D, Chip, Element)>(),
             );
-            if !self.written.insert(key) {
+            if !self.visitor.written.insert(key) {
                 continue;
             }
-            write_span(&read()?, &mut buffer, span, self.device).map_err(refused(name(
-                path,
+            write_span(&read()?, &mut buffer, span, self.visitor.device).map_err(refused(name(
+                &self.path,
                 at,
                 layers.len(),
             )))?;
         }
         Ok(())
+    }
+
+    fn mismatch(&mut self, target: usize, update: usize) -> Error {
+        self.path.mismatch(target, update)
     }
 }
 
@@ -578,19 +531,25 @@ struct OverwriteHost {
     ties: TieCache,
 }
 
-impl<'a> Patch<'a, Staged, Delta> for OverwriteHost {
+impl<'a> Patch<'a, Staged, Delta> for Walk<OverwriteHost> {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut StagedTensor<D, Chip, Element>,
         update: &'a Option<Source<D, Chip, Element>>,
-        _: &Path,
     ) -> Result<(), Error> {
         if let Some(source) = update {
-            *target = self.ties.get(source.tie_group(), Clone::clone, || {
-                stage(source, Some(&*target))
-            })?;
+            *target = self
+                .visitor
+                .ties
+                .get(source.tie_group(), Clone::clone, || {
+                    stage(source, Some(&*target))
+                })?;
         }
         Ok(())
+    }
+
+    fn mismatch(&mut self, target: usize, update: usize) -> Error {
+        self.path.mismatch(target, update)
     }
 }
 
@@ -600,7 +559,7 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::{Children, Load, Loader, View, load, load_delta_at};
     use crate::tensor::{Dtype, Image, Source, StagedTensor, Tensor, host};
-    use furiosa_opt_kernels::tensor::memory::Depth;
+    use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};
     use furiosa_opt_kernels::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use std::collections::BTreeMap;
@@ -615,14 +574,11 @@ mod tests {
     type Rolled = m![{ Symbol<Depth<2>> }, { Padded }];
 
     /// A table, a stack of two layers, and a head tied to the table.
+    #[derive(Transfer)]
     struct Tree<T, L> {
         table: T,
         layers: L,
         head: T,
-    }
-
-    leaves! {
-        Tree<T, L> { table: T, layers: L, head: T }
     }
 
     impl<T: Load, L: Load> Load for Tree<T, L> {

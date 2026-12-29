@@ -3,6 +3,7 @@
 
 use crate::ops::SLICES;
 use crate::ops::normalization::Chunk;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -22,7 +23,7 @@ pub mod subtract;
 pub mod sum;
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct SwiGlu;
 
 /// Flattened logical element count, independent of the input's named axes.

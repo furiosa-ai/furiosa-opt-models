@@ -6,6 +6,7 @@ use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
 use crate::ops::index::panels::Count;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{BlockPrefix, Rows};
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -14,7 +15,7 @@ pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>
 
 /// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
 /// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Causal<
     Placement: M,
     Query: AxisName,

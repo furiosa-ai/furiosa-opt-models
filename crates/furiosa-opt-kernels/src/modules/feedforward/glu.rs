@@ -1,6 +1,7 @@
 //! The gated MLP: `down(activation(gate(x)) * up(x))`, three linears around an activation and a
 //! product.
 
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 
 use crate::Module;
@@ -14,11 +15,13 @@ use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Glu<Gate, Activation, Up, Multiply, Down> {
     pub gate_proj: Gate,
+    #[transfer(flatten)]
     pub activation: Activation,
     pub up_proj: Up,
+    #[transfer(flatten)]
     pub multiply: Multiply,
     pub down_proj: Down,
 }

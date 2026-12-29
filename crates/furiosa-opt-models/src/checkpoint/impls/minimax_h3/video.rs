@@ -1,7 +1,6 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! MiniMax H3 video decoder structs.
+//! [`Load`] implementations for MiniMax H3 video decoder structs.
 
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -38,30 +37,32 @@ use crate::tensor::{Dtype, TensorView};
 
 const CHANNELS: usize = 24;
 
-parameters! {
-    VideoDecoder<Embedding, Layers, Norm, Head> {
-        embedding: Embedding = "",
-        layers: Layers = "decoder.transformer_blocks",
-        norm: Norm = "decoder.norm_out",
-        head: Head = "decoder.proj_out",
+impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
+    for VideoDecoder<Embedding, Layers, Norm, Head>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[
+                ("layers", "decoder.transformer_blocks"),
+                ("norm", "decoder.norm_out"),
+                ("head", "decoder.proj_out"),
+            ],
+            Self::build,
+        )
     }
 }
 
-parameters! {
-    VideoEmbedding<Input, Registers> {
-        input: Input = "",
-        registers: Registers = "decoder.register_tokens",
+impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(&[("registers", "decoder.register_tokens")], Self::build)
     }
 }
 
-parameters! {
-    VideoLayer<Attention, FeedForward, Norm, Scale> {
-        norm1: Norm,
-        attn: Attention,
-        scale1: Scale,
-        norm2: Norm,
-        ff: FeedForward,
-        scale2: Scale,
+impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
+    for VideoLayer<Attention, FeedForward, Norm, Scale>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
 }
 
@@ -84,12 +85,6 @@ where
             })
         })
     }
-}
-
-leaves! {
-    [T, B; C: M] Folded<C, T, B>;
-    In<X> = Folded<C, T::In<X>, B::In<X>>;
-    { weight: T, bias: B; shape: PhantomData }
 }
 
 /// The split coefficients of the embedding `embed` applied after the convolution `quant`.
@@ -200,16 +195,6 @@ where
     }
 }
 
-leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static] Dense<In, Out, C, Dram>;
-    In<X> = Dense<In, Out, C, X>;
-    {
-        weight: HbmTensor<bf16, C, m![Out, In]>,
-        bias: Bf16Rounded<C, m![Out], Dram>;
-        shape: PhantomData,
-    }
-}
-
 // video::parameters::Readout
 
 impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Load for Readout<In, Out, C, X>
@@ -219,12 +204,6 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| l.field("0", "", Dense::load).map(Self))
     }
-}
-
-leaves! {
-    [; In: AxisName, Out: AxisName, C: M + 'static] Readout<In, Out, C, Dram>;
-    In<X> = Readout<In, Out, C, X>;
-    { 0: Dense<In, Out, C, Dram> }
 }
 
 // video::parameters::Scale
@@ -239,12 +218,6 @@ where
                 .map(|weight| Self { weight })
         })
     }
-}
-
-leaves! {
-    [; C: M + 'static] Scale<C, Dram>;
-    In<X> = Scale<C, X>;
-    { weight: Bf16Rounded<C, m![Hidden], Dram, Gate> }
 }
 
 // video::parameters::FinalNorm
@@ -264,12 +237,6 @@ where
             })
         })
     }
-}
-
-leaves! {
-    [T, E; C: M] FinalNorm<C, T, E>;
-    In<X> = FinalNorm<C, T::In<X>, E::In<X>>;
-    { norm: LayerNorm<T, E, EPSILON>; shape: PhantomData }
 }
 
 // video::qkv::Fused
@@ -307,12 +274,6 @@ where
 }
 
 type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
-
-leaves! {
-    [T, B; C: M] Fused<C, T, B>;
-    In<X> = Fused<C, T::In<X>, B::In<X>>;
-    { projection: attention::Projection<Part<C, T, B>> }
-}
 
 fn qkv_weights(
     loader: &mut Loader<'_>,

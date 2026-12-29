@@ -1,12 +1,13 @@
 //! The low-rank adapters a layer's projections run with, each projection's as `ops::linear::lora`
 //! adds them to its output.
 
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// What each of a layer's projections holds, its adapters in a call or its terms of one adapter: its
 /// query, key, value and output projections' and its feed-forward's packed gate/up and down
 /// projections'.
-#[derive(Clone, Copy, DeviceSend)]
+#[derive(Clone, Copy, DeviceSend, Transfer)]
 pub struct Layer<Q, K, V, O, G, D> {
     pub query: Q,
     pub key: K,

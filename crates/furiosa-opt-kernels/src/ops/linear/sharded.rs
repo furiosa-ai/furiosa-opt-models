@@ -5,12 +5,12 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 
 /// A chip-local numerical projection partitioned from a whole `[WholeOut, WholeIn]` matrix, held
 /// in memory `Space`.
 /// Exactly one axis may be partitioned, into one equal consecutive share per chip.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Sharded<
     In: AxisName,
     Out: AxisName,

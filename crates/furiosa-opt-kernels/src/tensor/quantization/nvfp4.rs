@@ -16,7 +16,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
 /// FP32 scalar in the first lane of an eight-element padded vector.
@@ -43,7 +43,7 @@ pub struct SummedScale;
 
 /// The contract of a weight's one FP32 tensor scale: inputs enter in form `A`, and `Mode` says
 /// where the scale applies.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct GlobalScale<A, Mode, X: Memory = Dram> {
     /// The form inputs enter the contraction in.
     pub input: A,
@@ -89,12 +89,12 @@ pub type Late<A, X = Dram> = GlobalScale<A, LateScale, X>;
 pub type Summed<A, X = Dram> = GlobalScale<A, SummedScale, X>;
 
 /// BF16 inputs, which enter the contraction as they are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct W4A16;
 
 /// Inputs quantized at run time as the weights are, under FP32 scalars derived from a
 /// checkpoint's input scale: its calibrated input maximum over 6 x 448.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct W4A4<X: Memory = Dram> {
     /// `1 / input_scale`: block scales are E4M3 in these units.
     pub global: Held<X>,

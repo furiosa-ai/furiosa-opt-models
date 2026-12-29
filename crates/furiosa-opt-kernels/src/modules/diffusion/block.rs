@@ -2,17 +2,19 @@
 
 use super::Modulated;
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Modulates pre-norm attention and feed-forward residuals from a shared condition; `norm` is the
 /// attention's, `feedforward_norm` the feed-forward's.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm = Norm> {
     pub modulation: Modulation,
     pub attention: Attention,
     pub feedforward: FeedForward,
     pub norm: Norm,
     pub feedforward_norm: FeedForwardNorm,
+    #[transfer(flatten)]
     pub gate: Gate,
 }
 

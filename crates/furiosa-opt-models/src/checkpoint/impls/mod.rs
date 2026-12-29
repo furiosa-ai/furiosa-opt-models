@@ -1,8 +1,7 @@
-//! Stage-1 [`Load`](crate::checkpoint::Load) and Stage-2 [`Transfer`](crate::checkpoint::Transfer)
-//! implementations for kernel trees.
+//! [`Load`](crate::checkpoint::Load) implementations for kernel trees.
 //!
-//! - `parameters!` declares a tree whose children load themselves; `leaves!` pairs with a custom
-//!   `Load`.
+//! - A tree whose children load themselves is [`Loader::tree`] of its derived `build`, or
+//!   [`Loader::renamed`] when the checkpoint names some of them otherwise.
 //! - A parser reads one layer of a leaf as [`Values`]. [`Target`] runs it for each layer the leaf
 //!   holds, in `Lazy` and in `Delta`, and lays the values out as the leaf's layer.
 
@@ -394,8 +393,10 @@ impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS>
     }
 }
 
-parameters! {
-    [const BITS: usize] F32<BITS> => Self,
+impl<const BITS: usize> Load for F32<BITS> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 impl<D1, C1, S1, V1, D2, C2, S2, V2> Target<(V1, V2)> for (Source<D1, C1, S1>, Source<D2, C2, S2>)

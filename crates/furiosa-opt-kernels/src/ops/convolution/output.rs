@@ -3,6 +3,7 @@
 //! Coefficients and inputs are BF16; products accumulate in FP32 before clipping to `[-1, 1]`.
 //! Each stereo channel retains its own contiguous span, including computed rows past the live
 //! samples. The caller supplies zeros in the input frame's padding rows.
+use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -15,7 +16,7 @@ use crate::tensor::parallel::Chip;
 pub use super::{Band, Lag, Lane, Term};
 
 /// Seven taps into one channel, without bias, followed by a clamp to `[-1, 1]`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Waveform<C: AxisName, X: M = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> {
     /// Lane `l` weighs row `q` of the window pair by tap `q - l`.
     pub band: T,

@@ -2,10 +2,11 @@
 
 use super::{Rows, Segment, Width, Window};
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Convert decoded image values from [-1, 1] into bounded [0, 1] samples.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Denormalize;
 
 impl<S: M + 'static> Module<&HbmTensor<f32, m![1], S>> for Denormalize {

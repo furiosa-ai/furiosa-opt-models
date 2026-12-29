@@ -1,64 +1,15 @@
-//! Structural [`Load`] and [`Transfer`] impls for weightless markers,
-//! fixed-size arrays, optional subtrees, and tuples up to arity 6.
+//! [`Load`] of the types that hold no weight of their own: markers, arrays and tuples.
 
-use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 
-use super::transfer::{Map, Patch, Path, Transfer};
+use furiosa_opt_kernels::tensor::memory::Build;
+
 use super::{Children, Load, Loader};
 use crate::Error;
-
-impl Load for () {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|_| Ok(()))
-    }
-}
-
-impl Transfer for () {
-    type In<X: Memory> = Self;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        _: &'a Self,
-        _: &mut V,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(())
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut V,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
 
 impl<T: ?Sized> Load for PhantomData<T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| Ok(PhantomData))
-    }
-}
-
-impl<T: ?Sized> Transfer for PhantomData<T> {
-    type In<X: Memory> = Self;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        _: &'a Self,
-        _: &mut V,
-        _: &mut Path,
-    ) -> Result<Self, Error> {
-        Ok(PhantomData)
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        _: &mut Self,
-        _: &'a Self,
-        _: &mut V,
-        _: &mut Path,
-    ) -> Result<(), Error> {
-        Ok(())
     }
 }
 
@@ -78,329 +29,25 @@ impl<T: Load, const N: usize> Load for [T; N] {
     }
 }
 
-impl<T: Transfer, const N: usize> Transfer for [T; N] {
-    type In<X: Memory> = [T::In<X>; N];
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let items = from
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                path.push(&index.to_string(), |p| {
-                    T::map::<Old, New, V>(item, visitor, p)
+/// Implements [`Load`] for tuples, whose elements load under the tuple's own name.
+macro_rules! tuples {
+    ($(($($T:ident $item:ident),*))+) => {$(
+        impl<$($T: Load),*> Load for ($($T,)*) {
+            fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+                loader.tree(|_loader| {
+                    $(let $item = Build::<$T>::child(_loader, "");)*
+                    Some(($($item?,)*))
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(items.try_into().ok().expect("one item per element"))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        target
-            .iter_mut()
-            .zip(update.iter())
-            .enumerate()
-            .try_for_each(|(index, (t, d))| {
-                path.push(&index.to_string(), |p| {
-                    T::patch::<Old, New, V>(t, d, visitor, p)
-                })
-            })
-    }
-}
-
-impl<T: Transfer> Transfer for Option<T> {
-    type In<X: Memory> = Option<T::In<X>>;
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        from.as_ref()
-            .map(|item| T::map::<Old, New, V>(item, visitor, path))
-            .transpose()
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        match (target, update) {
-            (Some(t), Some(d)) => T::patch::<Old, New, V>(t, d, visitor, path),
-            (None, None) => Ok(()),
-            _ => panic!("mismatched Option variants in Transfer::patch"),
+            }
         }
-    }
+    )+};
 }
 
-impl<A: Load, B: Load> Load for (A, B) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let a = children.ask(l.field("0", "", A::load))?;
-            let b = children.ask(l.field("1", "", B::load))?;
-            children.node(match (a, b) {
-                (Some(a), Some(b)) => Some((a, b)),
-                _ => None,
-            })
-        })
-    }
-}
-
-impl<A: Transfer, B: Transfer> Transfer for (A, B) {
-    type In<X: Memory> = (A::In<X>, B::In<X>);
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
-        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
-        Ok((a, b))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
-        })?;
-        path.push("1", |p| {
-            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
-        })
-    }
-}
-
-impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let a = children.ask(l.field("0", "", A::load))?;
-            let b = children.ask(l.field("1", "", B::load))?;
-            let c = children.ask(l.field("2", "", C::load))?;
-            children.node(match (a, b, c) {
-                (Some(a), Some(b), Some(c)) => Some((a, b, c)),
-                _ => None,
-            })
-        })
-    }
-}
-
-impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>);
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
-        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
-        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
-        Ok((a, b, c))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
-        })?;
-        path.push("1", |p| {
-            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
-        })?;
-        path.push("2", |p| {
-            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
-        })
-    }
-}
-
-impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let a = children.ask(l.field("0", "", A::load))?;
-            let b = children.ask(l.field("1", "", B::load))?;
-            let c = children.ask(l.field("2", "", C::load))?;
-            let d = children.ask(l.field("3", "", D::load))?;
-            children.node(match (a, b, c, d) {
-                (Some(a), Some(b), Some(c), Some(d)) => Some((a, b, c, d)),
-                _ => None,
-            })
-        })
-    }
-}
-
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, D) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>);
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
-        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
-        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
-        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
-        Ok((a, b, c, d))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
-        })?;
-        path.push("1", |p| {
-            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
-        })?;
-        path.push("2", |p| {
-            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
-        })?;
-        path.push("3", |p| {
-            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
-        })
-    }
-}
-
-impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let a = children.ask(l.field("0", "", A::load))?;
-            let b = children.ask(l.field("1", "", B::load))?;
-            let c = children.ask(l.field("2", "", C::load))?;
-            let d = children.ask(l.field("3", "", D::load))?;
-            let e = children.ask(l.field("4", "", E::load))?;
-            children.node(match (a, b, c, d, e) {
-                (Some(a), Some(b), Some(c), Some(d), Some(e)) => Some((a, b, c, d, e)),
-                _ => None,
-            })
-        })
-    }
-}
-
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer for (A, B, C, D, E) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>);
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
-        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
-        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
-        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
-        let e = path.push("4", |p| E::map::<Old, New, V>(&from.4, visitor, p))?;
-        Ok((a, b, c, d, e))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
-        })?;
-        path.push("1", |p| {
-            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
-        })?;
-        path.push("2", |p| {
-            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
-        })?;
-        path.push("3", |p| {
-            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
-        })?;
-        path.push("4", |p| {
-            E::patch::<Old, New, V>(&mut target.4, &update.4, visitor, p)
-        })
-    }
-}
-
-impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D, E, F) {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let a = children.ask(l.field("0", "", A::load))?;
-            let b = children.ask(l.field("1", "", B::load))?;
-            let c = children.ask(l.field("2", "", C::load))?;
-            let d = children.ask(l.field("3", "", D::load))?;
-            let e = children.ask(l.field("4", "", E::load))?;
-            let f = children.ask(l.field("5", "", F::load))?;
-            children.node(match (a, b, c, d, e, f) {
-                (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => Some((a, b, c, d, e, f)),
-                _ => None,
-            })
-        })
-    }
-}
-
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfer> Transfer
-    for (A, B, C, D, E, F)
-{
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>, F::In<X>);
-
-    fn map<'a, Old: Memory, New: Memory, V: Map<'a, Old, New>>(
-        from: &'a Self::In<Old>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<Self::In<New>, Error> {
-        let a = path.push("0", |p| A::map::<Old, New, V>(&from.0, visitor, p))?;
-        let b = path.push("1", |p| B::map::<Old, New, V>(&from.1, visitor, p))?;
-        let c = path.push("2", |p| C::map::<Old, New, V>(&from.2, visitor, p))?;
-        let d = path.push("3", |p| D::map::<Old, New, V>(&from.3, visitor, p))?;
-        let e = path.push("4", |p| E::map::<Old, New, V>(&from.4, visitor, p))?;
-        let f = path.push("5", |p| F::map::<Old, New, V>(&from.5, visitor, p))?;
-        Ok((a, b, c, d, e, f))
-    }
-
-    fn patch<'a, Old: Memory, New: Memory, V: Patch<'a, Old, New>>(
-        target: &mut Self::In<Old>,
-        update: &'a Self::In<New>,
-        visitor: &mut V,
-        path: &mut Path,
-    ) -> Result<(), Error> {
-        path.push("0", |p| {
-            A::patch::<Old, New, V>(&mut target.0, &update.0, visitor, p)
-        })?;
-        path.push("1", |p| {
-            B::patch::<Old, New, V>(&mut target.1, &update.1, visitor, p)
-        })?;
-        path.push("2", |p| {
-            C::patch::<Old, New, V>(&mut target.2, &update.2, visitor, p)
-        })?;
-        path.push("3", |p| {
-            D::patch::<Old, New, V>(&mut target.3, &update.3, visitor, p)
-        })?;
-        path.push("4", |p| {
-            E::patch::<Old, New, V>(&mut target.4, &update.4, visitor, p)
-        })?;
-        path.push("5", |p| {
-            F::patch::<Old, New, V>(&mut target.5, &update.5, visitor, p)
-        })
-    }
+tuples! {
+    ()
+    (A a, B b)
+    (A a, B b, C c)
+    (A a, B b, C c, D d)
+    (A a, B b, C c, D d, E e)
+    (A a, B b, C c, D d, E e, F f)
 }

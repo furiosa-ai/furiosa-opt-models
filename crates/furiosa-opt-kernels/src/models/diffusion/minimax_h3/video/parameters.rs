@@ -10,12 +10,12 @@ use crate::ops::linear::{self, Unrounded};
 use crate::ops::normalization::LayerNorm;
 use crate::ops::pointwise::gated;
 use crate::tensor::live::Single;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Dram> {
     pub weight: X::Tensor<bf16, C, m![Out, In]>,
     pub bias: Bf16Rounded<C, m![Out], X>,
@@ -57,7 +57,7 @@ where
 }
 
 /// The same converted affine parameters, evaluated by public `Unrounded` into FP32 rows.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Dram>(
     pub Dense<In, Out, C, X>,
 );
@@ -83,7 +83,7 @@ where
 }
 
 /// Learned per-feature scale, stored as the shared FP32 residual add's single-row gate.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Scale<C: M + 'static, X: Memory = Dram> {
     pub weight: Bf16Rounded<C, m![Hidden], X, Gate>,
 }
@@ -110,7 +110,7 @@ where
 }
 
 /// The final LayerNorm, with source BF16 rounding and a replicated generated epsilon.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct FinalNorm<C: M, T, E> {
     pub norm: LayerNorm<T, E, EPSILON>,
     pub shape: PhantomData<fn() -> C>,

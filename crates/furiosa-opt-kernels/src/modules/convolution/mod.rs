@@ -7,6 +7,7 @@ use crate::ops::convolution::activation::Snake;
 use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Window};
 use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
 use crate::ops::convolution::{Convolution, DownBand};
+use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 pub use attention::Reshaped;
 use core::borrow::Borrow;
@@ -16,7 +17,8 @@ use furiosa_opt_std::prelude::*;
 mod attention;
 
 /// A residual block's branch: first layer, norm, activation, then second layer.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Branch<First, Norm, Activation, Second> {
     pub first: First,
     pub norm: Norm,
@@ -47,7 +49,8 @@ pub type Attention<Norm, Project, Body, Restore, Add> =
     Residual<Norm, Reshaped<Project, Body, Restore>, Add>;
 
 /// A resolution stage may change both the tensor type and its spatial or temporal extent.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct Stage<Layers, Resample> {
     pub layers: Layers,
     pub resample: Resample,
@@ -67,8 +70,9 @@ where
 }
 
 /// Applies a channel-changing first layer, then `REPEATS` layers at the new width.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Stack<First, Layer, const REPEATS: usize> {
+    #[transfer(flatten)]
     pub first: First,
     pub layers: [Layer; REPEATS],
 }
@@ -110,7 +114,7 @@ where
 
 /// `down(snake(up(x)))` by two from checkpoint `upsample.filter`, `downsample.lowpass.filter` and
 /// `act`: `input` repeats its edge samples over its padding rows, the result's are zero.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct AntiAliased<
     C: AxisName,
     X: M = Chip,

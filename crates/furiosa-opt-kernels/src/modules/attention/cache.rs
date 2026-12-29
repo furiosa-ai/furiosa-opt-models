@@ -7,6 +7,7 @@
 //!   calls the phases in that order.
 
 use super::{Attention, Context, History, Paged, Positioned};
+use crate::tensor::memory::Transfer;
 
 use crate::Module;
 use crate::ops::attention::full::paged;
@@ -18,7 +19,8 @@ use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
 
 /// Writes this call's keys and values to the cache and returns the history attention reads.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct KeyValue<Write, Read> {
     pub write: Write,
     pub read: Read,

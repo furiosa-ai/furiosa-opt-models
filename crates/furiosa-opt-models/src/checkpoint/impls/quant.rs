@@ -1,5 +1,5 @@
-//! [`Load`] and [`Transfer`](crate::checkpoint::Transfer) implementations for [`Weight`],
-//! [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`], [`Bf16Rounded`], and [`Sharded`].
+//! [`Load`] implementations for [`Weight`], [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`],
+//! [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Weight;
-use furiosa_opt_kernels::tensor::memory::{Depth, Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
     BlockScaled, ProjectionPart, fp8,
@@ -33,43 +33,13 @@ use crate::tensor::Source;
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 const FP8_SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 
-parameters! {
-    [T; S: M, Chips: M] Weight<S, Chips, T>;
-    In<X> = Weight<S, Chips, T::In<X>>;
-    Weight::new { tensor: T = "" }
+impl<T: Load, S: M, Chips: M> Load for Weight<S, Chips, T> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // BlockScaled
-
-leaves! {
-    [
-        C;
-        In: AxisName, Out: AxisName, E: MaterializableScalar, S: MaterializableScalar,
-        B: M + 'static, Chips: M + 'static, W: M + 'static,
-    ]
-    BlockScaled<In, Out, E, S, B, C, Chips, Dram, W>;
-    In<X> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, X, W>;
-    BlockScaled::new {
-        weight: HbmTensor<E, Chips, W>,
-        weight_scale: HbmTensor<S, Chips, B>,
-        contract: C,
-    }
-}
-
-leaves! {
-    [
-        C;
-        In: AxisName, Out: AxisName, E: MaterializableScalar, S: MaterializableScalar,
-        B: M + 'static, Chips: M + 'static, W: M + 'static, const N: usize,
-    ]
-    BlockScaled<In, Out, E, S, B, C, Chips, (Depth<N>, Dram), W>;
-    In<X> = BlockScaled<In, Out, E, S, B, C::In<X>, Chips, (Depth<N>, X), W>;
-    BlockScaled::new {
-        weight: HbmTensor<E, Chips, m![{ Symbol<Depth<N>> }, { W }]>,
-        weight_scale: HbmTensor<S, Chips, m![{ Symbol<Depth<N>> }, { B }]>,
-        contract: C,
-    }
-}
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load
     for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, X>
@@ -326,15 +296,16 @@ where
     }
 }
 
-parameters! {
-    fp8::Block => Self,
-    fp8::Cancelled => Self,
+impl Load for fp8::Block {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-leaves! {
-    [W, S; In, Out, Format] fp8::ChannelScaled<In, Out, W, S, Format>;
-    In<X> = fp8::ChannelScaled<In, Out, W::In<X>, S::In<X>, Format>;
-    fp8::ChannelScaled::new { 0: W, 1: S }
+impl Load for fp8::Cancelled {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
@@ -545,16 +516,6 @@ impl Load for W4A16 {
     }
 }
 
-leaves! {
-    W4A16 => Self,
-}
-
-leaves! {
-    [] W4A4<Dram>;
-    In<X> = W4A4<X>;
-    { global: HbmTensor<f32, Chip, m![1 # 8]>, restore: HbmTensor<f32, Chip, m![1 # 8]> }
-}
-
 fn load_global_scale<A: Load, Mode, X: Memory>(
     loader: &mut Loader<'_>,
 ) -> Result<GlobalScale<A, Mode, X>, Error>
@@ -633,12 +594,6 @@ where
         let (scale, global, restore) = load_triple(loader, late_w4a4_reader)?;
         Ok(Self::new(W4A4 { global, restore }, scale))
     }
-}
-
-leaves! {
-    [A; Mode] GlobalScale<A, Mode, Dram>;
-    In<X> = GlobalScale<A::In<X>, Mode, X>;
-    GlobalScale::new { input: A, scale: HbmTensor<f32, Chip, m![1 # 8]> }
 }
 
 // grouped
@@ -830,12 +785,6 @@ where
     }
 }
 
-leaves! {
-    [; In: AxisName, Out: AxisName, Chips: M + 'static] Grouped<In, Out, Chips, Dram>;
-    In<X> = Grouped<In, Out, Chips, X>;
-    { weight: HbmTensor<bf16, Chips, grouped::Layout<In, Out>>; shape: PhantomData }
-}
-
 // rounded
 
 /// Projects an FP32 value onto BF16 precision while keeping the FP32 representation.
@@ -874,12 +823,6 @@ where
             Ok(Self::new(tensor))
         })
     }
-}
-
-leaves! {
-    [; C: M + 'static, S: M + 'static, E: M + 'static] Bf16Rounded<C, S, Dram, E>;
-    In<X> = Bf16Rounded<C, S, X, E>;
-    Bf16Rounded::new { 0: HbmTensor<f32, C, E> }
 }
 
 // sharded
@@ -943,13 +886,6 @@ where
             })
         })
     }
-}
-
-leaves! {
-    [; In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static]
-    Sharded<In, Out, WI, WO, C, Dram>;
-    In<X> = Sharded<In, Out, WI, WO, C, X>;
-    { tensor: HbmTensor<bf16, C, m![Out, In]>; shape: PhantomData }
 }
 
 #[cfg(test)]

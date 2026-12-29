@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! decoder root structs and config-derived rotary tables.
+//! [`Load`] implementations for decoder root structs and config-derived rotary tables.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
@@ -55,50 +54,54 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
     }
 }
 
-leaves! {
-    [Inner, Head; G: Geometry, P] ForCausalLM<G, Inner, Head, P>;
-    In<X> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
-    ForCausalLM::new { model: Inner, lm_head: Head }
+impl<Body: Load, Rotary: Load, G: Geometry, P> Load for BaseModel<G, Body, Rotary, P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Body, Rotary; G: Geometry, P] BaseModel<G, Body, Rotary, P>;
-    In<X> = BaseModel<G, Body::In<X>, Rotary::In<X>, P>;
-    BaseModel::new { body: Body = "", rotary_emb: Rotary }
+impl<Inner: Load, Score: Load, G: Geometry, P> Load
+    for ForSequenceClassification<G, Inner, Score, P>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Inner, Score; G: Geometry, P] ForSequenceClassification<G, Inner, Score, P>;
-    In<X> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
-    ForSequenceClassification::new { model: Inner, score: Score }
+impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Projection; P] GatheredLogits<Projection, P>;
-    In<X> = GatheredLogits<Projection::In<X>, P>;
-    GatheredLogits::new { projection: Projection = "" }
+impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    [Projection; View] ProjectedHeads<Projection, View>;
-    In<X> = ProjectedHeads<Projection::In<X>, View>;
-    ProjectedHeads::new { projection: Projection = "" }
+impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    HeadNorm<Heads, Norm> { heads: Heads = "", norm: Norm = "" }
+impl<Op: Load> Load for Scaled<Op> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    Scaled<Op> { 0: Op = "" }
+impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
-parameters! {
-    qwen3::fp8::ForCausalLM<Inner> { model: Inner = "" }
-}
-
-parameters! {
-    llama::fp8::ForCausalLM<Inner> { model: Inner = "" }
+impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
+    }
 }
 
 // llama::nvfp4::Calibration & ForCausalLM
@@ -134,10 +137,6 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-leaves! {
-    llama::nvfp4::Calibration => Self,
-}
-
 impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
 where
     Nvfp4Inner<X>: Load,
@@ -157,12 +156,6 @@ where
                 })
         })
     }
-}
-
-leaves! {
-    [; Mode: llama::nvfp4::Mode] llama::nvfp4::ForCausalLM<Mode, Dram>;
-    In<X> = llama::nvfp4::ForCausalLM<Mode, X>;
-    { model: Nvfp4Inner<Dram>, calibration: llama::nvfp4::Calibration; mode: PhantomData }
 }
 
 // Config-derived SplitHalf rotary table

@@ -3,6 +3,7 @@
 use crate::Module;
 use crate::modules::feedforward;
 use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 
 /// Project `&Live<T, R>` to borrowed checked-prefix operands for an MLP's leaves.
@@ -19,7 +20,7 @@ use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 /// boundary and preserve the interval through the composition.
 ///
 /// Loading and residency preserve the wrapped child's existing names and leaf identities.
-#[derive(Clone, Copy, Debug, DeviceSend)]
+#[derive(Clone, Copy, Debug, DeviceSend, Transfer)]
 pub struct Prefix<M>(pub M);
 
 impl<'i, 'p, T, Y, Z, O, R: AxisName, B: AxisName, Up, Activation, Down, E>

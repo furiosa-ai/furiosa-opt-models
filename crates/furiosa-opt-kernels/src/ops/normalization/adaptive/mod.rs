@@ -8,6 +8,7 @@ use crate::Module;
 use crate::ops::index::packed::{Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
 use crate::tensor::Weight;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -130,7 +131,7 @@ impl<Width: AxisName, const EPSILON: usize, X: M, T> Module<&Feature<bf16, Width
 
 /// `bf16(x * rsqrt(mean(x²) + eps) * (w * (1 + scale)) + shift)` with each span's table row, FP32
 /// inside, `EPSILON` epsilon's FP32 bits and the gain `w` the checkpoint's `weight`, held as `T`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct AdaptiveRms<
     Width: AxisName,
     const EPSILON: usize,
@@ -182,7 +183,7 @@ where
 
 /// One modality's final norm: RMS normalization rounded to BF16, then `bf16(n * (1 + scale) +
 /// shift)` of its timestep row, `EPSILON` epsilon's FP32 bits and the gain `weight` held as `T`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct FinalNorm<
     Width: AxisName,
     const EPSILON: usize,

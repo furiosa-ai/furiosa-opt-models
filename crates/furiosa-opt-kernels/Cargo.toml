@@ -11,6 +11,7 @@ readme = "README.md"
 [package.metadata.furiosa-opt]
 
 [dependencies]
+furiosa-opt-kernels-macros = { path = "macros" }
 furiosa-opt-std = { workspace = true }
 half = "2"
 

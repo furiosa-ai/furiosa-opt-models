@@ -20,7 +20,7 @@ use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
-use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 
 axes![
@@ -83,7 +83,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 /// `pos_norm(patch_ln2(patch_dense(patch_ln1(patch))) + pos[x, 0] + pos[y, 1])`, every sum rounded
 /// to BF16 as Transformers' BF16 forward rounds it; its input is the patches and their x and y
 /// offsets.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct VisionEmbedder<Wide, Norm, Dense, Position> {
     pub patch_ln1: Wide,
     pub patch_dense: Dense,
@@ -116,7 +116,7 @@ where
 /// `Gemma4UnifiedMultimodalEmbedder`: rows normalized by a unit-gain RMS norm, whose checkpoint
 /// stores no weight, and projected into the caller's rows of the text width; its input is the rows
 /// and that destination.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct MultimodalEmbedder<Norm, Projection> {
     pub embedding_pre_projection_norm: Norm,
     pub embedding_projection: Projection,
@@ -143,7 +143,7 @@ type Embedded<R> = HbmTensor<bf16, Chip, m![R, Embed]>;
 
 /// The embedders of the conditional checkpoint without its language model: what a load of the
 /// media encoder alone reads, under `model`.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
 pub struct Embedders<Vision, Image, Audio> {
     pub vision_embedder: Vision,
     pub embed_vision: Image,

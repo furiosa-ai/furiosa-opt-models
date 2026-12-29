@@ -4,18 +4,21 @@ pub use tapped::TappedStack;
 
 use super::residual::Residual;
 use crate::Module;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod tapped;
 
 /// Adds each branch to the residual after normalizing that branch's input.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct PreNorm<Attention, FeedForward, Norm, Add> {
     pub input_layernorm: Norm,
     pub self_attn: Attention,
+    #[transfer(flatten)]
     pub attention_add: Add,
     pub post_attention_layernorm: Norm,
     pub mlp: FeedForward,
+    #[transfer(flatten)]
     pub mlp_add: Add,
 }
 
@@ -109,7 +112,7 @@ where
 }
 
 /// Wraps a layer whose residual merges read the call's env (such as [`super::residual::Gated`]).
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct Gated<L>(pub L);
 
 impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Add, Ctx: Copy> Module<(X, Ctx)>
@@ -174,15 +177,17 @@ where
 }
 
 /// Normalizes before and after each branch, then adds the branch output to the residual.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
 pub struct SandwichNorm<Attention, FeedForward, Norm, Add> {
     pub input_layernorm: Norm,
     pub self_attn: Attention,
     pub post_attention_layernorm: Norm,
+    #[transfer(flatten)]
     pub attention_add: Add,
     pub pre_feedforward_layernorm: Norm,
     pub mlp: FeedForward,
     pub post_feedforward_layernorm: Norm,
+    #[transfer(flatten)]
     pub mlp_add: Add,
 }
 
@@ -287,7 +292,8 @@ where
 
 /// Normalizes each residual sum after attention and after feed-forward. Each child reads under the
 /// names its family gives it, as an encoder's checkpoint nests a sum's norm in its branch.
-#[derive(Clone, DeviceSend)]
+#[derive(Clone, DeviceSend, Transfer)]
+#[transfer(flatten)]
 pub struct PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
     pub attention: Attention,
     pub attention_add: Add,

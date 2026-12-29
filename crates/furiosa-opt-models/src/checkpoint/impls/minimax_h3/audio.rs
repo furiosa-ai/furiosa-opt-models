@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`] and Stage-2 [`Transfer`](crate::checkpoint::Transfer) implementations for
-//! MiniMax H3 audio decoder and BigVGAN structs.
+//! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
 use std::sync::Arc;
 
@@ -8,7 +7,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
 use furiosa_opt_kernels::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
-use furiosa_opt_kernels::ops::convolution::Coefficients;
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
@@ -96,20 +94,10 @@ where
     }
 }
 
-leaves! {
-    StageChain<S0, S1, S2, S3, S4, S5, S6> {
-        stage0: S0,
-        stage1: S1,
-        stage2: S2,
-        stage3: S3,
-        stage4: S4,
-        stage5: S5,
-        stage6: S6,
+impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Waveform> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(Self::build)
     }
-}
-
-parameters! {
-    WaveformHead<Activation, Waveform> { activation_post: Activation, conv_post: Waveform }
 }
 
 // Folded
@@ -131,12 +119,6 @@ where
             Ok(Self { weight, bias })
         })
     }
-}
-
-leaves! {
-    [T, B; C: M] Folded<C, T, B>;
-    In<X> = Folded<C, T::In<X>, B::In<X>>;
-    { weight: Coefficients<Lifted, C1024, K7, C, T>, bias: B }
 }
 
 fn folded_coefficients<C: M + 'static>(
@@ -206,22 +188,14 @@ impl Fold {
     }
 }
 
-parameters! {
-    BigVGAN<Normalization, Convolution, Stages, Waveform> {
-        normalization: Normalization = "",
-        convolution: Convolution = "",
-        stages: Stages = "decoder",
-        waveform: Waveform = "decoder",
-    }
-}
-
-leaves! {
-    BigVganStage<Upsample, Narrow, Medium, Wide, Average> {
-        upsample: Upsample,
-        narrow: Narrow,
-        medium: Medium,
-        wide: Wide,
-        average: Average,
+impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
+    for BigVGAN<Normalization, Convolution, Stages, Waveform>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.renamed(
+            &[("stages", "decoder"), ("waveform", "decoder")],
+            Self::build,
+        )
     }
 }
 
@@ -268,23 +242,5 @@ impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, 
                     third,
                 })
         })
-    }
-}
-
-leaves! {
-    AmpBlock<Activation, First, Second, Third, Undilated, Add> {
-        first: AmpUnit<Activation, First, Undilated, Add>,
-        second: AmpUnit<Activation, Second, Undilated, Add>,
-        third: AmpUnit<Activation, Third, Undilated, Add>,
-    }
-}
-
-leaves! {
-    AmpUnit<Activation, Dilated, Undilated, Add> {
-        activation: Activation,
-        dilated: Dilated,
-        next: Activation,
-        undilated: Undilated,
-        add: Add,
     }
 }
