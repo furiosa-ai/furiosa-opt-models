@@ -7,7 +7,6 @@
 
 use crate::Module;
 use crate::models::decoder::mixtral::TopKRouter;
-use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
@@ -16,6 +15,7 @@ use crate::ops::attention::geometry;
 use crate::ops::embedding;
 use crate::ops::index::table::ByteOffset;
 use crate::ops::lanes::Single;
+use crate::ops::moe::Reduce;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;

@@ -3,10 +3,11 @@
 //! - Checkpoints share the transformer and differ in its [`Guidance`]: a guidance-distilled one
 //!   embeds the guidance scale, a timestep-distilled one has none.
 use crate::Module;
-use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
+use crate::modules::diffusion::AdaptiveNorm;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
 use crate::ops::image;
+use crate::ops::modulation::{ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::ops::{
     attention::full,
     index::sequence,

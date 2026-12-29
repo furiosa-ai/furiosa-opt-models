@@ -105,9 +105,9 @@ pub type Features<D, T, R, W> = HbmTensor<D, m![1], m![T, R, W]>;
 
 /// Flattened tile and row coordinates.
 #[derive(Clone, Debug)]
-pub struct Rows<T, R>(PhantomData<(T, R)>);
+pub struct PatchRows<T, R>(PhantomData<(T, R)>);
 
-impl<T: AxisName, R: AxisName> AxisName for Rows<T, R> {
+impl<T: AxisName, R: AxisName> AxisName for PatchRows<T, R> {
     const NAME: Ident = Ident::new("ImageRows");
     const SIZE: usize = T::SIZE * R::SIZE;
 }
@@ -125,7 +125,7 @@ impl<W: AxisName, const N: usize> AxisName for Captured<W, N> {
 #[derive(DeviceSend)]
 pub struct Positions<D: Scalar, A: AxisName, T: AxisName, W: AxisName> {
     /// Aspect-ratio table with flattened tile and feature coordinates.
-    pub embedding: HbmTensor<D, m![1], m![A, {Symbol<Rows<T,W>>}]>,
+    pub embedding: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,W>>}]>,
     /// Scalar controlling the table contribution through tanh.
     pub gate: Gate,
 }
@@ -136,7 +136,7 @@ pub struct GatedPosition<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: Ax
     /// Shared row positions, broadcast over tiles.
     pub embedding: HbmTensor<D, m![1], m![R, W]>,
     /// Aspect-ratio-specific positions with flattened tile, row and feature coordinates.
-    pub tiles: HbmTensor<D, m![1], m![A, {Symbol<Rows<T,Rows<R,W>>>}]>,
+    pub tiles: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,PatchRows<R,W>>>}]>,
     /// Scalar blending the shared and aspect-ratio-specific positions through tanh.
     pub gate: Gate,
 }
@@ -147,19 +147,6 @@ pub struct Class<D: Scalar, W: AxisName> {
     /// Class features shared by all tiles.
     pub embedding: HbmTensor<D, m![1], m![W]>,
 }
-
-/// Zero-pad each tile's rows to Output, preserving the input rows.
-#[derive(DeviceSend)]
-pub struct Pad<Output>(pub PhantomData<Output>);
-
-/// Remove padded rows; columns are final features then feature-major, layer-minor captures.
-#[derive(DeviceSend)]
-pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
-
-/// Attention bias is zero for visible pairs and BF16 minimum when both endpoints are masked.
-/// Padded rows and rows of invalid tiles are masked.
-#[derive(DeviceSend)]
-pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
 
 /// Project nonoverlapping image patches into feature rows in row-major grid order.
 #[derive(DeviceSend)]
@@ -175,16 +162,4 @@ pub struct Patch<
     pub weight: HbmTensor<D, m![1], m![Width, Channels, Height, Columns]>,
     /// The additive bias per output feature, or `()` for none.
     pub bias: Bias,
-}
-
-/// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
-#[derive(DeviceSend)]
-pub struct SinCos<Width, PatchHeight, PatchWidth>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth)>,
-);
-
-impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, PatchWidth> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
 }

@@ -1,9 +1,10 @@
 //! DiT: class-conditioned latent prediction assembled into one device entry.
 use crate::Module;
-use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
-use crate::modules::vision::{Patch, SinCos};
+use crate::modules::diffusion::AdaptiveNorm;
+use crate::modules::vision::Patch;
 use crate::modules::{attention, diffusion, feedforward, language};
-use crate::ops::image::{Grid, Image, Unpatch};
+use crate::ops::image::{Grid, Image, SinCos, Unpatch};
+use crate::ops::modulation::{SplitGates, SplitModulation};
 use crate::ops::{
     self,
     embedding::Lookup,

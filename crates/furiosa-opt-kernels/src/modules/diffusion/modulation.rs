@@ -4,7 +4,6 @@
 use crate::Module;
 use crate::ops::image::Vector;
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// A gated residual: normalizes with the modulation, runs the branch and gates its output in.
 #[derive(DeviceSend)]
@@ -85,42 +84,6 @@ pub type Gates<Width> = (
 pub struct AdaptiveNorm {
     /// Stabilizer added to the normalization variance.
     pub epsilon: HbmTensor<f32, m![1], m![1]>,
-}
-
-/// Split attention shift/scale/gate followed by feed-forward shift/scale/gate.
-#[derive(DeviceSend)]
-pub struct SplitGates<Width>(pub PhantomData<Width>);
-
-impl<Width> Default for SplitGates<Width> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-/// A conditioning payload packs a modulation's shift, then its scale.
-pub struct ShiftFirst;
-
-/// A conditioning payload packs a modulation's scale, then its shift.
-pub struct ScaleFirst;
-
-/// Split conditioning packed in `Order` into `(shift, scale)`.
-#[derive(DeviceSend)]
-pub struct SplitModulation<Width, Order = ShiftFirst>(pub PhantomData<(Width, Order)>);
-
-impl<Width, Order> Default for SplitModulation<Width, Order> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-/// Split conditioning into normalization shift, scale and residual gate.
-#[derive(DeviceSend)]
-pub struct SplitGate<Width>(pub PhantomData<Width>);
-
-impl<Width> Default for SplitGate<Width> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use super::{
     joint, request, transformer,
 };
 use crate::Module;
-use crate::modules::{attention, diffusion::PairedHead, language::Pooler};
+use crate::modules::{attention, language::Pooler};
 use crate::ops::{
     attention::flash,
     index::{
@@ -76,6 +76,31 @@ pub(super) type Readout<X> = PairedHead<
         X,
     >,
 >;
+
+/// Applies independent video and audio heads using the same condition.
+#[derive(DeviceSend, Transfer)]
+pub struct PairedHead<Video, Audio> {
+    pub video: Video,
+    pub audio: Audio,
+}
+
+impl<X, Y, E, V, A, Video, Audio> Module<(&(X, Y), &E)> for PairedHead<Video, Audio>
+where
+    Video: for<'a, 'b> Module<(&'a X, &'b E), Output = V>,
+    Audio: for<'a, 'b> Module<(&'a Y, &'b E), Output = A>,
+{
+    type Output = (V, A);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((video, audio), condition): (&(X, Y), &E),
+    ) -> Self::Output {
+        let video = self.video.forward(&mut *device, (video, condition));
+        let audio = self.audio.forward(device, (audio, condition));
+        (video, audio)
+    }
+}
 
 /// Loads the paired head's common weights once while preserving its execution types.
 #[derive(Debug, DeviceSend, Transfer)]

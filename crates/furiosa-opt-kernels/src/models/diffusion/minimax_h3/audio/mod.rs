@@ -1,4 +1,4 @@
-//! H3's stereo audio decoder, composed from the public BigVGAN modules and convolution leaves.
+//! H3's stereo audio decoder, composed from its BigVGAN modules and convolution leaves.
 //!
 //! Load relative to the audio component's physical checkpoint prefix. The folded input reads
 //! `dec_in_proj.*` and `decoder.conv_pre.*`; stages and waveform read the named children of
@@ -14,7 +14,6 @@ use furiosa_opt_std::prelude::*;
 
 use super::embeddings::Chips;
 use crate::Module;
-use crate::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
 use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
 use crate::ops::convolution::input::Lift;
@@ -24,9 +23,11 @@ use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsamp
 use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 
+pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 // The folded input's output axis must also name the first stage's input axis.
 pub use input::{C1024, K7};
 
+mod bigvgan;
 pub mod input;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py

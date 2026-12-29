@@ -5,8 +5,10 @@ use std::sync::Arc;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
+    AmpBlock, AmpUnit, BigVGAN, BigVganStage,
+};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
-use furiosa_opt_kernels::modules::audio::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
