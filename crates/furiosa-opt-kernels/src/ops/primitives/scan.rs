@@ -74,13 +74,9 @@ impl<Chip: M, Cluster: M, Slice: M, Axis: AxisName, Lane: M>
     }
 }
 
-/// Of the values and of their `places`: every value's own index on `Axis`, by which the engine
-/// knows where a sum starts and ends.
 impl<'a, Chip, Cluster, Slice, Axis, Lane>
-    Module<(
-        DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>,
-        DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>,
-    )> for Scan<DmTensor<i32, Chip, Cluster, Slice, m![Axis, { Lane }]>, Cumsum<Axis>>
+    Module<DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>>
+    for Scan<DmTensor<i32, Chip, Cluster, Slice, m![Axis, { Lane }]>, Cumsum<Axis>>
 where
     Chip: M,
     Cluster: M,
@@ -93,22 +89,36 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (values, places): (
-            DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>,
-            DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>,
-        ),
+        values: DmTensorView<'a, i32, Chip, Cluster, Slice, m![Axis, { Lane }]>,
     ) -> Self::Output {
         use BitReq::{Ignore, One};
+        // The host leaves padding zero, so zero is the mark that reads no earlier sum.
+        const FIRST: i32 = 0;
+        const MIDDLE: i32 = 1;
+        const LAST: i32 = 2;
         const { assert!(Lane::SIZE == 8, "a running sum keeps eight lanes apart") };
+        const { assert!(Axis::SIZE > 1, "a running sum has two steps or more") };
+        // A step that reads a sum no step wrote stalls the engine, and padding slices run too:
+        // fills reach every slice, where marks loaded from a tensor leave the padding undefined.
+        let mut marks = Self::Output::new();
+        marks.view_mut().memset(MIDDLE, &mut device.sub);
+        marks
+            .view_mut()
+            .tile::<m![Axis], 1, m![Axis = 1 #{!} Axis, { Lane }]>(0)
+            .memset(FIRST, &mut device.sub);
+        marks
+            .view_mut()
+            .tile::<m![Axis], 1, m![Axis = 1 #{!} Axis, { Lane }]>(const { Axis::SIZE - 1 })
+            .memset(LAST, &mut device.sub);
         let ends: VrfTensor<i4, Chip, Cluster, Slice, m![Axis, { Lane }]> = device
             .main
-            .begin(places)
+            .begin(marks.view())
             .fetch::<m![Axis], Lane>()
             .collect::<m![Axis], Lane>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Equal(0),
-                Cmp::Equal(const { Axis::SIZE as i32 - 1 }),
+                Cmp::Equal(FIRST),
+                Cmp::Equal(LAST),
                 Cmp::False,
                 Cmp::False,
             ]))

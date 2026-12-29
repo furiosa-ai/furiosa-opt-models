@@ -317,7 +317,7 @@ fn words(
     left: &Table<i32>,
     right: &Table<i32>,
     masks: &Hbm<i32, m![Mask, Value]>,
-    (counts, places): (&Hbm<i32, m![Step, Lane]>, &Hbm<i32, m![Step, Lane]>),
+    counts: &Hbm<i32, m![Step, Lane]>,
 ) -> Words {
     let a = Contramap::<Whole<i32>, Tdma>::new().forward(device, left);
     let b = Contramap::<Whole<i32>, Tdma>::new().forward(device, right);
@@ -345,9 +345,7 @@ fn words(
         Fold::<{ Monoid::BitOr }, Dm<i32, m![Value]>, Each<Mask>>::on(Main, |x| x.and(0xffff))
             .forward(device, masks.view());
     let counts: Dm<i32, m![Step, Lane]> = counts.to_dm(&mut device.tdma);
-    let places: Dm<i32, m![Step, Lane]> = places.to_dm(&mut device.tdma);
-    let running =
-        Scan::<Dm<i32, m![Step, Lane]>>::cumsum().forward(device, (counts.view(), places.view()));
+    let running = Scan::<Dm<i32, m![Step, Lane]>>::cumsum().forward(device, counts.view());
     (
         packed.to_hbm(&mut device.tdma),
         less.to_hbm(&mut device.tdma),
@@ -369,15 +367,11 @@ async fn maps_zips_folds_and_scans_words() {
         .map(|at| 1 << ((at * 5 + at / 128) % 20))
         .collect();
     let counts = integers(16 * 8, 9);
-    let places = (0..16 * 8).map(|at| at / 8).collect();
     let a = store(&mut device, left.clone()).await;
     let b = store(&mut device, right.clone()).await;
     let masks = store(&mut device, bits.clone()).await;
-    let steps = (
-        &store(&mut device, counts.clone()).await,
-        &store(&mut device, places).await,
-    );
-    let results = launch(words, (&mut device, &a, &b, &masks, steps))
+    let steps = store(&mut device, counts.clone()).await;
+    let results = launch(words, (&mut device, &a, &b, &masks, &steps))
         .await
         .unwrap();
     let packed = load(&mut device, results.0).await;
