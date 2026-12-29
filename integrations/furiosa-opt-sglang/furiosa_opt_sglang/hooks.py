@@ -48,7 +48,6 @@ def render(
 def register() -> None:
     """Install the plugin before SGLang starts its workers."""
     from collections.abc import Callable
-    from typing import cast
 
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
@@ -74,8 +73,8 @@ def register() -> None:
     from furiosa_opt_sglang.decoder.cache import assign
     from furiosa_opt_sglang.decoder.offload import Strategy
     from furiosa_opt_sglang.decoder.recurrent import BambaConfig, Mamba2Config, MambaConfig
-    from furiosa_opt_sglang.decoder.runner import Controls, Saver
     from furiosa_opt_sglang.decoder.step import Sampled
+    from furiosa_opt_sglang.decoder.weights import Controls, Saver
     from furiosa_opt_sglang.encoder import admit, runner
     from furiosa_opt_sglang.worker import Worker
 
@@ -107,12 +106,7 @@ def register() -> None:
         return Saver() if enable else create(False)
 
     # SGLang stacks pooled tensors before HTTP serialization and exposes no response encoder hook.
-    ENCODERS_BY_TYPE[torch.Tensor] = cast(
-        "Callable[[torch.Tensor], list[float]]", torch.Tensor.tolist
-    )
-    # Transformers and SGLang leave their registries' entry parameters untyped.
-    configure = cast("Callable[..., None]", AutoConfig.register)
-    install = cast("Callable[..., None]", HookRegistry.register)
+    ENCODERS_BY_TYPE[torch.Tensor] = torch.Tensor.tolist
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
@@ -121,7 +115,7 @@ def register() -> None:
         (Mamba2Config, "Mamba2ForCausalLM"),
         (BambaConfig, "BambaForCausalLM"),
     ):
-        configure(config.model_type, config, exist_ok=True)
+        AutoConfig.register(config.model_type, config, exist_ok=True)
         register_linear_attn_model(
             LinearAttnModelSpec(
                 config_class=config,
@@ -212,4 +206,4 @@ def register() -> None:
             watermark,
         ),
     ):
-        install(target, function, kind)
+        HookRegistry.register(target, function, kind)

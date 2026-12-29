@@ -64,17 +64,16 @@ class Decoder:
             case [
                 engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
             ]:
-                pass
+                decoder = cls(model, None, None, options, checkpoint, device, vocabulary, cache)
+                return decoder.place(model, staged=staged)
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
-        released = cls(model, None, None, options, checkpoint, device, vocabulary, cache)
-        return released.placed(model, staged=staged)
 
-    def reopened(self) -> Root[engine.host.Storage]:
+    def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.checkpoint.mapped(), **self.options)
 
-    def placed(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
+    def place(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
         """This decoder awake with the weights of `source`, by way of host memory that keeps them
         if `staged`."""
         if not staged:
@@ -82,14 +81,14 @@ class Decoder:
         host = source.to_host()
         return replace(self, loaded=host.to_device(self.device), staged=host)
 
-    def released(self) -> Decoder:
+    def release(self) -> Decoder:
         """This decoder without weights on the device; its staged ones stay."""
         return replace(self, loaded=None)
 
-    def woken(self) -> Decoder:
+    def wake(self) -> Decoder:
         """This decoder awake with its staged weights, or its files' when it keeps none."""
         if self.staged is None:
-            return self.placed(self.reopened(), staged=False)
+            return self.place(self.reopen(), staged=False)
         return replace(self, loaded=self.staged.to_device(self.device))
 
     @property

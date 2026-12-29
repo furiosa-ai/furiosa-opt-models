@@ -3,14 +3,13 @@ allocates there, and the memory left to size it by."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self, cast, final
+from typing import TYPE_CHECKING, Self, final
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator, paged
-from sglang.srt.mem_cache.memory_pool import KVCache
+from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from typing_extensions import override
 
 import furiosa_opt_models as engine
@@ -20,9 +19,11 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
     from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.step import Token
 
-# PyTorch erases element types from tensor list conversion.
-integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
+
+def integers(values: torch.Tensor) -> list[int]:
+    return values.tolist()
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,8 +41,7 @@ class Pages:
     @classmethod
     def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
         """Refuse a row format whose blocks the engine sizes otherwise."""
-        # PyTorch exposes its named dtypes through an untyped module lookup.
-        dtype = cast("torch.dtype", getattr(torch, decoder.model.spec.kv_cache))
+        dtype: torch.dtype = getattr(torch, decoder.model.spec.kv_cache)
         spec = decoder.cache
         size = spec.block_size * 2 * heads * width * dtype.itemsize
         if size != spec.block_bytes:
@@ -133,8 +133,29 @@ class Cache(KVCache):
         # A verified chain's accepted rows already sit in the slots they commit to.
         if torch.equal(tgt_loc, src_loc):
             return
-        snapshot = self.get_cpu_copy(src_loc)
-        self.load_cpu_copy(snapshot, tgt_loc)
+        self.load_cpu_copy(self.get_cpu_copy(src_loc), tgt_loc)
+
+
+@final
+class Requests(ReqToTokenPool):
+    """SGLang's request rows; releasing a row drops the token a greedy step left for its next step.
+
+    A released row's request runs no further step from that row, so its token has no reader."""
+
+    def __init__(self, size: int, context: int, selected: dict[int, Token]) -> None:
+        super().__init__(size, context, "cpu", enable_memory_saver=False)
+        self.selected = selected
+
+    @override
+    def free_rows(self, indices: list[int]) -> None:
+        for index in indices:
+            _ = self.selected.pop(index, None)
+        super().free_rows(indices)
+
+    @override
+    def clear(self) -> None:
+        self.selected.clear()
+        super().clear()
 
 
 @final
@@ -159,9 +180,9 @@ class Allocator(PagedTokenToKVPoolAllocator):
         if needed > len(self.free_pages):
             return None
         output = torch.empty(extend_num_tokens, dtype=torch.int64, device="cpu")
-        # SGLang leaves its CPU reference index function unannotated.
-        extend = cast("Callable[..., None]", paged.alloc_extend_naive)
-        extend(prefix_lens, seq_lens, last_loc, self.free_pages, output, self.page_size, "cpu")
+        paged.alloc_extend_naive(
+            prefix_lens, seq_lens, last_loc, self.free_pages, output, self.page_size, "cpu"
+        )
         self.free_pages = self.free_pages[needed:]
         return output
 
@@ -187,9 +208,7 @@ def copy(
     shape = (2, pages.heads, pages.width)
     if indices.numel() == 0:
         return torch.empty((0, *shape), dtype=dtype)
-    # PyTorch's overloads leave the inverse-index form of unique untyped.
-    unique = cast("Callable[..., tuple[torch.Tensor, torch.Tensor]]", torch.unique)
-    blocks, inverse = unique(indices // page, sorted=True, return_inverse=True)
+    blocks, inverse = torch.unique(indices // page, return_inverse=True)
     if cache.storage is None:
         raise RuntimeError(RELEASED)
     storage = cache.storage.layers[layer]

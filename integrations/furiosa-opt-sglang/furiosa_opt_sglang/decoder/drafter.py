@@ -10,19 +10,19 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, checkpoint
+from furiosa_opt_sglang import Refused, checkpoint, refusing
 from furiosa_opt_sglang.decoder.cache import budget
 from furiosa_opt_sglang.decoder.contracts import DRAFT_PLACEMENT_ENV
 from furiosa_opt_sglang.decoder.draft import (
     DraftRequest,
     DraftSession,
-    draft_device,
+    draft_placement,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
@@ -30,9 +30,9 @@ from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
 from furiosa_opt_sglang.decoder.options import CACHE_DTYPES
 
 if TYPE_CHECKING:
-    from collections.abc import Set
+    from collections.abc import Sequence, Set
 
-    from furiosa_opt_sglang.decoder.contracts import CacheDtype, Standalone
+    from furiosa_opt_sglang.decoder.contracts import Standalone
     from furiosa_opt_sglang.decoder.model import Root
     from furiosa_opt_sglang.decoder.options import Options
     from furiosa_opt_sglang.decoder.speculative import Decoding
@@ -44,7 +44,7 @@ def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | N
     and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
     dflash = config.get("dflash_config")
     if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
-        token = cast("Mapping[str, object]", dflash)["mask_token_id"]
+        token = dflash["mask_token_id"]
     elif config.get("mask_token_id") is not None:
         token = config["mask_token_id"]
     else:
@@ -87,55 +87,38 @@ class Drafter:
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
-        directory = checkpoint.checkout(path, revision)
-        config: dict[str, object] = json.loads((Path(directory) / "config.json").read_bytes())
-        vocabulary = config.get("vocab_size")
-
-        def refused(reason: object) -> Refused:
-            return Refused("speculative_draft_model_path", str(reason))
-
-        if not isinstance(vocabulary, int):
-            raise refused("requires a draft config that names its vocab_size")
-        try:
-            validate_draft_vocabulary(target.vocabulary, vocabulary)
-            mask = resolve_mask_token(config, vocabulary)
-        except ValueError as error:
-            raise refused(error) from None
-        location = checkpoint.Location(directory, None)
-        try:
-            mapped = location.mapped()
-        except (NotImplementedError, ValueError) as error:
-            raise refused(f"could not map the draft checkpoint: {error}") from error
-        cache_dtype = options.speculative_draft_kv_cache_dtype or cast(
-            "CacheDtype", model.kv_cache_dtype
+        location = checkpoint.Location(checkpoint.checkout(path, revision), None)
+        config: dict[str, object] = json.loads(
+            (Path(location.directory) / "config.json").read_bytes()
         )
-        target_spec = target.model.spec
+        vocabulary = config.get("vocab_size")
+        chips = target.model.spec.chips
         loads: Options = {
-            "chips": target_spec.chips,
-            "kv_cache": CACHE_DTYPES[cache_dtype],
+            "chips": chips,
+            "kv_cache": CACHE_DTYPES[
+                options.speculative_draft_kv_cache_dtype or model.kv_cache_dtype
+            ],
             # As the target's load is under deterministic inference.
-            "batch_invariant": cast(
-                "bool", get_exec().deterministic.enable_deterministic_inference
-            ),
+            "batch_invariant": get_exec().deterministic.enable_deterministic_inference,
         }
         # The stored root is selected from the config alone, so a draft model whose cache cannot
         # follow the target's is refused before a device opens or a weight is read.
-        try:
-            stored = engine.CausalLM(mapped, **loads)
-            validate_draft_decoder(target_spec, stored.spec, context)
-        except (NotImplementedError, ValueError) as error:
-            raise refused(error) from None
+        with refusing("speculative_draft_model_path"):
+            if not isinstance(vocabulary, int):
+                raise ValueError("requires a draft config that names its vocab_size")
+            validate_draft_vocabulary(target.vocabulary, vocabulary)
+            mask = resolve_mask_token(config, vocabulary)
+            stored = engine.CausalLM(location.mapped(), **loads)
+            validate_draft_decoder(target.model.spec, stored.spec, context)
         requested = options.draft_placement
-        placement = None if requested is None else requested.engine()
-        try:
-            device = draft_device(target.device, placement, target_spec.chips)
-        except ValueError as error:
-            raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None
-        try:
-            decoder = Decoder.load(stored, location, device, vocabulary, options=loads)
-        except (NotImplementedError, ValueError) as error:
-            raise refused(error) from None
-        return cls(decoder, mask)
+        with refusing(DRAFT_PLACEMENT_ENV):
+            placement = draft_placement(
+                target.device.placement, None if requested is None else requested.engine(), chips
+            )
+        colocated = placement == target.device.placement
+        device = target.device if colocated else engine.Device(placement)
+        with refusing("speculative_draft_model_path"):
+            return cls(Decoder.load(stored, location, device, vocabulary, options=loads), mask)
 
     def capacity(self, target: Decoder, target_memory: int, utilization: float) -> int:
         """Target blocks that fit this draft cache under colocated or disjoint placement."""
@@ -158,25 +141,24 @@ class Drafter:
     def reload(self, source: Root[engine.host.Storage], *, staged: bool) -> None:
         """Replace the served weights by those of `source`, and forget the prefixes they cached. A
         failed load leaves none on the device, and the ones staged before in host memory."""
-        self.decoder = self.decoder.released()
+        self.decoder = self.decoder.release()
         self.reset()
-        self.decoder = self.decoder.placed(source, staged=staged)
+        self.decoder = self.decoder.place(source, staged=staged)
 
-    def propose(self, requests: tuple[Decoding, ...]) -> list[list[int]]:
+    def propose(self, requests: Sequence[Decoding]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        draft, session = self.decoder, self.session
-        if draft.loaded is None:
+        model, session = self.decoder.loaded, self.session
+        # A draft loads as a causal language model only, so any other root is a released one.
+        if not isinstance(model, engine.CausalLM):
             raise RuntimeError(RELEASED)
-        if session is None:
-            raise RuntimeError("the target's token pool must be sized before drafting")
-        session.retain(tuple(request.rid for request in requests))
+        assert session is not None, "the runner sizes the token pools before it drafts"
+        session.retain([request.rid for request in requests])
         return session.propose(
-            # A draft loads as a causal language model only.
-            cast("engine.CausalLM[engine.device.Dram]", draft.loaded),
-            tuple(
+            model,
+            [
                 DraftRequest(request.rid, request.tokens, (request.blocks,), request.drafts)
                 for request in requests
-            ),
+            ],
         )
 
     def forget(self, rids: Set[str]) -> None:
