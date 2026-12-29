@@ -12,17 +12,19 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never
 
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import cache
+from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.lora import Adapters
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
-from furiosa_opt_vllm.decoder.rejection import Speculation
-from furiosa_opt_vllm.decoder.sampling import choose
-from furiosa_opt_vllm.decoder.speculative import speculative
+from furiosa_opt_vllm.decoder.sampling import Sampling
+from furiosa_opt_vllm.decoder.speculative import Draft, Method, Speculation, speculative
 from furiosa_opt_vllm.decoder.state import State
 from furiosa_opt_vllm.decoder.step import Step
 
@@ -35,10 +37,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
     from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-    from furiosa_opt_vllm.decoder.drafter import Drafter
     from furiosa_opt_vllm.decoder.model import Tag
-    from furiosa_opt_vllm.decoder.sampling import Sampling
-    from furiosa_opt_vllm.decoder.speculative import Speculative
 
 
 class Runner:
@@ -46,8 +45,6 @@ class Runner:
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config: VllmConfig = vllm_config
-        # The speculative method the platform admitted before the runner starts.
-        self.speculative: Speculative | None = speculative(vllm_config)
         # What `load_model` loads: a draft model with the selection, LoRA adapters if enabled.
         self.model: Decoder | None = None
         self.selection: Sampling | Speculation | None = None
@@ -90,7 +87,16 @@ class Runner:
             positions = config.model_config.max_model_len
             self.adapters = Adapters(config.lora_config, decoder.model, decoder.device, positions)
         self.model = decoder
-        self.selection = choose(config, self.speculative, decoder)
+        match speculative(config):
+            case None:
+                self.selection = Sampling.parse(config)
+            case Method.NGRAM:
+                self.selection = Speculation.over(NgramProposer(config), config)
+            case Method.SUFFIX:
+                self.selection = Speculation.over(SuffixDecodingProposer(config), config)
+            case Draft() as draft:
+                drafter = Drafter.load(draft, decoder, config.model_config)
+                self.selection = Speculation.over(drafter, config)
 
     def check(self, decoder: Decoder) -> None:
         """Refuse a `decoder` whose calls do not return what this runner reads."""

@@ -22,9 +22,8 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from furiosa_opt_vllm.decoder.causal import Causal
 from furiosa_opt_vllm.decoder.contracts import greedy
-from furiosa_opt_vllm.decoder.rejection import Speculation, accepted
-from furiosa_opt_vllm.decoder.sampling import Sampling, choose
-from furiosa_opt_vllm.decoder.speculative import speculative
+from furiosa_opt_vllm.decoder.sampling import Sampling
+from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
 from furiosa_opt_vllm.decoder.state import State
 
 
@@ -168,7 +167,11 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
     ).create_engine_config()
     params = SamplingParams(temperature=1, seed=0 if variant == "plain" else 1)
     requests = [admitted("a", [1], params, generated=[0])]
-    selection = choose(config, speculative(config), None)
+    selection = (
+        Speculation.over(NgramProposer(config), config)
+        if variant == "rejection"
+        else Sampling.parse(config)
+    )
     logits = (
         torch.empty(8, dtype=torch.float64)
         .exponential_(generator=torch.Generator().manual_seed(0))

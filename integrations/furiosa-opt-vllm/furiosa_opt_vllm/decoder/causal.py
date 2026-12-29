@@ -20,11 +20,11 @@ from vllm.v1.structured_output.utils import apply_grammar_bitmask
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.contracts import greedy
-from furiosa_opt_vllm.decoder.rejection import Speculation
 from furiosa_opt_vllm.decoder.runner import Runner
 from furiosa_opt_vllm.decoder.sampling import Sampling
+from furiosa_opt_vllm.decoder.speculative import Speculation
 from furiosa_opt_vllm.decoder.state import resends
-from furiosa_opt_vllm.decoder.tokens import Token, read
+from furiosa_opt_vllm.decoder.step import Token, read
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

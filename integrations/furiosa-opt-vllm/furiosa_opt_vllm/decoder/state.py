@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
-    from furiosa_opt_vllm.decoder.tokens import Token
+    from furiosa_opt_vllm.decoder.step import Token
 
 
 @dataclass(frozen=True, slots=True)

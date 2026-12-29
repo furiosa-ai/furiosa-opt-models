@@ -13,7 +13,6 @@ from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physic
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder import contracts, options
-from furiosa_opt_vllm.decoder.speculative import speculative
 
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
@@ -45,7 +44,7 @@ class FuriosaPlatform(Platform):
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
         from vllm.model_executor.models import ModelRegistry
 
-        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.recurrent:Bamba")
+        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.cache:Bamba")
 
     @classmethod
     @override
@@ -77,6 +76,12 @@ class FuriosaPlatform(Platform):
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
+        # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive a
+        # fork: a forked engine core would crash in its first parallel region.
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Numba, which vLLM's ngram proposer imports, reads its thread count then and resizes that
+        # pool to it; its default of every CPU makes later sampling kernels wait for busy cores.
+        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
@@ -86,15 +91,13 @@ class FuriosaPlatform(Platform):
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
         contracts.refuse_unserved(vllm_config)
-        _ = speculative(vllm_config)
+        if vllm_config.speculative_config is not None:
+            # Its proposers need the platform that vLLM is resolving as this module loads.
+            from furiosa_opt_vllm.decoder.speculative import speculative
+
+            _ = speculative(vllm_config)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
-        # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
-        # fork: an engine core forked after the parent ran one crashes in its first parallel region.
-        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-        # vLLM's ngram proposer runs numba, whose OpenMP layer resizes that pool to numba's thread
-        # count, every CPU by default, on which each later sampling kernel waits for busy cores.
-        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
             recurrent_state(model_config, vllm_config.cache_config)
             if vllm_config.is_mm_encoder_only:
