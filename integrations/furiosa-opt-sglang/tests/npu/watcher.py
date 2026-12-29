@@ -64,7 +64,7 @@ class Recorder:
 
 
 def register() -> None:
-    from furiosa_opt_sglang.decoder import offload
+    from furiosa_opt_sglang.decoder.cache import offload
 
     log = Path(__file__).with_name("allocations.jsonl")
     # Host page -> the transfers of the copies into it since it was last allocated.

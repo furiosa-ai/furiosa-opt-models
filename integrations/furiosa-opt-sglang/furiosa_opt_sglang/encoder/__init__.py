@@ -1,1 +1,1 @@
-"""Media encoders served alone, as SGLang's encoder-only workers run them."""
+"""Media encoders served alone: their options, inputs and runner."""

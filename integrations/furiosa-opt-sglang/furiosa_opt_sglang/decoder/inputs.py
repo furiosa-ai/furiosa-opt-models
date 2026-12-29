@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby, islice
 from operator import itemgetter
-from typing import TYPE_CHECKING, TypeAlias, TypeVar, final
+from typing import TYPE_CHECKING, Self, TypeAlias, TypeVar, final
 
 import numpy as np
 import torch
@@ -22,9 +22,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.admit import verify_ids
-from furiosa_opt_sglang.decoder.cache import integers
-from furiosa_opt_sglang.decoder.model import RELEASED
+from furiosa_opt_sglang.decoder.cache import RELEASED
+from furiosa_opt_sglang.decoder.config import verify_ids
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -92,7 +91,13 @@ class Inputs:
     cached: tuple[int, ...]
 
     @classmethod
-    def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> Inputs:
+    def scheduled(cls, batch: ScheduleBatch) -> Self:
+        """The prompt tokens `batch` appends, or each decoding request's one token."""
+        lengths = batch.extend_lens if batch.forward_mode.is_extend() else [1] * len(batch.reqs)
+        return cls.parse(batch.input_ids.tolist(), lengths, batch.seq_lens.tolist())
+
+    @classmethod
+    def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> Self:
         """Split the flat `tokens` by each request's `lengths`, whose sequences then hold `totals`
         positions, refusing counts that do not partition them."""
         if (
@@ -111,54 +116,11 @@ class Inputs:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class Schedule:
-    """Copy scheduler framing and score selection before device execution."""
-
-    inputs: Inputs
-    extend: bool
-    logprob: bool
-    starts: tuple[int, ...]
-    top: tuple[int, ...]
-    ids: tuple[tuple[int, ...], ...]
-    targets: tuple[tuple[int, ...], ...]
-
-    @property
-    def lengths(self) -> tuple[int, ...]:
-        return tuple(len(tokens) for tokens in self.inputs.tokens)
-
-    @classmethod
-    def parse(cls, batch: ScheduleBatch) -> Schedule:
-        extend = batch.forward_mode.is_extend()
-        if not (extend or batch.forward_mode.is_decode()):
-            raise ValueError(f"unsupported forward mode {batch.forward_mode}")
-        lengths = batch.extend_lens if extend else [1] * len(batch.reqs)
-        inputs = Inputs.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
-        sources = batch.encoder_lens_cpu or [0] * len(lengths)
-        return cls(
-            inputs,
-            extend,
-            batch.return_logprob,
-            tuple(batch.extend_logprob_start_lens) if extend else (),
-            tuple(batch.top_logprobs_nums or [0] * len(lengths)),
-            tuple(tuple(ids or ()) for ids in (batch.token_ids_logprobs or [()] * len(lengths))),
-            tuple(
-                tuple(
-                    request.full_untruncated_fill_ids[position]
-                    if position < len(request.full_untruncated_fill_ids)
-                    else 0
-                    for position in range(cached + source + 1, cached + source + length + 1)
-                )
-                for request, cached, source, length in zip(
-                    batch.reqs, inputs.cached, sources, lengths, strict=True
-                )
-            ),
-        )
-
-
 @final
 class Sampled(GenerationBatchResult):
     """A greedy step whose tokens stay on `device` until SGLang processes the step."""
+
+    next_token_ids: torch.Tensor
 
     def __init__(self, calls: tuple[Output, ...], size: int, device: engine.Device) -> None:
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
@@ -197,10 +159,8 @@ def forward(
     values, sequence scores or a causal decoder's greedy token. A request in `feed` takes its one
     row's token on the device."""
     decoder, pool = runner.model.decoder, runner.req_to_token_pool
-    if pool is None or runner.model.pool is None:
-        raise RuntimeError("cache initialization must precede scheduled generation")
-    storage, loaded = runner.model.pool.storage, decoder.loaded
-    if storage is None or loaded is None:
+    storage, loaded = runner.model.pool.storage, decoder.active
+    if storage is None:
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
@@ -221,7 +181,7 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(integers(blocks))
+            table = engine.decoder.cache.Table.Paged(blocks.tolist())
             sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):

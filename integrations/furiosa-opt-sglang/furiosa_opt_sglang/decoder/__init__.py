@@ -1,1 +1,1 @@
-"""Decoders served by SGLang: the options they load with, their caches, steps and runner."""
+"""Decoders SGLang serves: their options, inputs, caches, proposers and runner."""
