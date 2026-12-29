@@ -31,8 +31,8 @@ from sglang.srt.runtime_context import get_memory
 from typing_extensions import override
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.admit import Hierarchical
 from furiosa_opt_sglang.decoder.cache import Cache
+from furiosa_opt_sglang.decoder.contracts import Hierarchical
 
 if TYPE_CHECKING:
     from threading import Event

@@ -12,15 +12,15 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
 from furiosa_opt_sglang.checkpoint import Location
 from furiosa_opt_sglang.decoder import drafter as drafting
-from furiosa_opt_sglang.decoder.admit import (
+from furiosa_opt_sglang.decoder.cache import budget
+from furiosa_opt_sglang.decoder.contracts import (
     DRAFT_PLACEMENT_ENV,
     DraftPlacement,
-    Options,
     Standalone,
 )
-from furiosa_opt_sglang.decoder.cache import budget
 from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.model import Decoder
+from furiosa_opt_sglang.decoder.options import Options
 
 
 def decoder(

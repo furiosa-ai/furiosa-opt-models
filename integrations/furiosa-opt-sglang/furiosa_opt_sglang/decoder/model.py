@@ -16,7 +16,7 @@ import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from furiosa_opt_sglang.checkpoint import Location
-    from furiosa_opt_sglang.decoder.admit import Options
+    from furiosa_opt_sglang.decoder.options import Options
 
     M = TypeVar("M")
     # The engine's decoder roots, which differ in what their calls return.

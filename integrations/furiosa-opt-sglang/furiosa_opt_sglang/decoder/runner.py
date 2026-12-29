@@ -66,7 +66,6 @@ from typing_extensions import override
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
-from furiosa_opt_sglang.decoder.admit import Ngram, Speculations, Standalone, options, root
 from furiosa_opt_sglang.decoder.cache import (
     Allocator,
     Attention,
@@ -75,8 +74,10 @@ from furiosa_opt_sglang.decoder.cache import (
     budget,
     integers,
 )
+from furiosa_opt_sglang.decoder.contracts import Ngram, Speculations, Standalone
 from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.model import Decoder
+from furiosa_opt_sglang.decoder.options import options, root
 from furiosa_opt_sglang.decoder.speculative import Corpus, Speculative
 from furiosa_opt_sglang.decoder.step import (
     Inputs,
@@ -105,7 +106,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
-    from furiosa_opt_sglang.decoder.admit import CacheDtype
+    from furiosa_opt_sglang.decoder.contracts import CacheDtype
 
 # The memory SGLang's memory saver releases, by the tag SGLang names it with.
 Tag: TypeAlias = Literal["weights", "kv_cache"]

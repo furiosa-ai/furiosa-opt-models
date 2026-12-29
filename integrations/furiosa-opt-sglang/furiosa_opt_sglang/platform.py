@@ -11,8 +11,8 @@ from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.decoder import admit as decoder
-from furiosa_opt_sglang.decoder.admit import (
+from furiosa_opt_sglang.decoder import options as decoder
+from furiosa_opt_sglang.decoder.contracts import (
     CacheDtype,
     Hierarchical,
     Recurrent,

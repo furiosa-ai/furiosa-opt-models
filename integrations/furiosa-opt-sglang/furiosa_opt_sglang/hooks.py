@@ -2,6 +2,48 @@
 inference takes, its response encoder, its host-pool strategy, and each SGLang function it replaces
 or precedes, beside the reason."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, assert_never
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.protocol import RerankContent
+
+
+def render(
+    chat_template: str,
+    *,
+    query: RerankContent,
+    document: RerankContent,
+    instruct: str | None,
+) -> str:
+    """Render a rerank query and document through the checkpoint's chat template.
+
+    The checkpoint templates read `query` and `document` roles and an optional system instruction,
+    unlike SGLang's generic renderer, so the plugin replaces it."""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def text(content: RerankContent) -> str:
+        match content:
+            case str():
+                return content
+            case list():
+                return "".join(part.text for part in content if part.type == "text")
+            case _:
+                assert_never(content)
+
+    messages = [
+        {"role": role, "content": text(content)}
+        for role, content in [("query", query), ("document", document)]
+    ]
+    if instruct:
+        messages.insert(0, {"role": "system", "content": instruct})
+    return (
+        ImmutableSandboxedEnvironment()
+        .from_string(chat_template)
+        .render(messages=messages, **({"instruct": instruct} if instruct else {}))
+    )
+
 
 def register() -> None:
     """Register extensions before SGLang starts its workers."""
@@ -28,7 +70,7 @@ def register() -> None:
     from transformers import AutoConfig
 
     from furiosa_opt_sglang.decoder import speculative
-    from furiosa_opt_sglang.decoder.admit import render, validate_request
+    from furiosa_opt_sglang.decoder.admit import validate_request
     from furiosa_opt_sglang.decoder.cache import assign
     from furiosa_opt_sglang.decoder.offload import Strategy
     from furiosa_opt_sglang.decoder.recurrent import BambaConfig, Mamba2Config, MambaConfig

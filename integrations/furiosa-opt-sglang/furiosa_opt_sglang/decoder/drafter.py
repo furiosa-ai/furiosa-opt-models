@@ -17,8 +17,8 @@ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
-from furiosa_opt_sglang.decoder.admit import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
 from furiosa_opt_sglang.decoder.cache import budget
+from furiosa_opt_sglang.decoder.contracts import DRAFT_PLACEMENT_ENV
 from furiosa_opt_sglang.decoder.draft import (
     DraftRequest,
     DraftSession,
@@ -27,12 +27,14 @@ from furiosa_opt_sglang.decoder.draft import (
     validate_draft_vocabulary,
 )
 from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
+from furiosa_opt_sglang.decoder.options import CACHE_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Set
 
-    from furiosa_opt_sglang.decoder.admit import CacheDtype, Options, Standalone
+    from furiosa_opt_sglang.decoder.contracts import CacheDtype, Standalone
     from furiosa_opt_sglang.decoder.model import Root
+    from furiosa_opt_sglang.decoder.options import Options
     from furiosa_opt_sglang.decoder.speculative import Decoding
 
 

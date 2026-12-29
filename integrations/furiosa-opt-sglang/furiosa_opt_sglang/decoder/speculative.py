@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang import worker
-    from furiosa_opt_sglang.decoder.admit import Ngram
+    from furiosa_opt_sglang.decoder.contracts import Ngram
 
 
 @dataclass(frozen=True, slots=True)
