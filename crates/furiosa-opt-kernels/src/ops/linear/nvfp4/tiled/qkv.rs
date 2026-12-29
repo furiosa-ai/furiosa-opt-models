@@ -127,14 +127,14 @@ pub(crate) fn stage<H: AxisName, O: AxisName>(
         Cluster<O>,
         m![O % (O / 2) / (O / 8), H / 64],
         m![O % (O / 8), H % 64],
-    > = projection.weights.weight.to_dm(&mut device.tdma);
+    > = projection.weights.codes.to_dm(&mut device.tdma);
     let scales: DmTensor<
         f8e4m3,
         Chip,
         Cluster<O>,
         m![O % (O / 2) / (O / 8), H / 64],
         m![O % (O / 8), H % 64 / 16],
-    > = projection.weights.weight_scale.to_dm(&mut device.tdma);
+    > = projection.weights.scales.to_dm(&mut device.tdma);
     // SAFETY: rename the same eight output owners, preserving physical order.
     unsafe { (codes.reshape(), scales.reshape()) }
 }
@@ -223,7 +223,7 @@ fn output_factor<H: AxisName, O: AxisName>(
     projection: &QkvProjection<H, O>,
 ) -> DmTensor<f32, Chip, Cl, Sl<H>, m![1 # 8]> {
     let landed: DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]> =
-        projection.weights.contract.output.to_dm(&mut device.tdma);
+        projection.weights.extra.0.to_dm(&mut device.tdma);
     let factor: DmTensor<f32, Chip, m![2], m![256], m![1 # 8]> = device
         .sub
         .begin(landed.view())
@@ -291,7 +291,7 @@ fn project_restored<H: AxisName, O: AxisName, R: AxisName, const W: usize>(
     input: &Operand<H, R, W>,
     groups: usize,
 ) -> Values<O, R, W> {
-    let factor = block::scalar::<Cl, Reduced<O, R, W>>(device, &projection.weights.contract.output);
+    let factor = block::scalar::<Cl, Reduced<O, R, W>>(device, &projection.weights.extra.0);
     let mut output = Values::new();
     let products = device
         .main
@@ -724,8 +724,9 @@ pub(crate) fn store_wave<O: AxisName, R: AxisName>(
 mod tests {
     use super::{self as qkv, QkvProjection};
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quantization::BlockScaled;
+    use crate::tensor::quantization::Scaled;
     use crate::tensor::scalar::Value as Count;
+    use core::marker::PhantomData;
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};
     axes![KvWidth = 1024];
@@ -767,7 +768,7 @@ mod tests {
         let qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let mut vn = projection::<KvWidth>(&mut device).await;
-        vn.weights.contract.output =
+        vn.weights.extra.0 =
             fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![-0.5; 8]).await;
         let input = input::<Hidden>(&mut device).await;
         let original = fixtures::read::<_, m![Rows, Hidden]>(&mut device.pdma, &input).await;
@@ -823,17 +824,16 @@ mod tests {
                 )
             })
             .collect();
-        qn.weights.weight = fixtures::upload::<f4e2m1, qkv::Stored<Hidden, OutputWidth>>(
+        qn.weights.codes = fixtures::upload::<f4e2m1, qkv::Stored<Hidden, OutputWidth>>(
             &mut device.pdma,
             <QkvProjection<Hidden, OutputWidth>>::reorder::<1, _>(&codes),
         )
         .await;
-        qn.weights.weight_scale =
-            fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
-                &mut device.pdma,
-                <QkvProjection<Hidden, OutputWidth>>::reorder::<16, _>(&scales),
-            )
-            .await;
+        qn.weights.scales = fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
+            &mut device.pdma,
+            <QkvProjection<Hidden, OutputWidth>>::reorder::<16, _>(&scales),
+        )
+        .await;
         // Distinct row values detect reuse of the first operand in a prefetched tail.
         for rows in [32, 33, 257] {
             let input = fixtures::upload::<bf16, m![Rows, Hidden]>(
@@ -874,17 +874,16 @@ mod tests {
         let mut qn = projection::<OutputWidth>(&mut device).await;
         let kn = projection::<KvWidth>(&mut device).await;
         let vn = projection::<KvWidth>(&mut device).await;
-        qn.weights.weight = fixtures::upload::<f4e2m1, qkv::Stored<Hidden, OutputWidth>>(
+        qn.weights.codes = fixtures::upload::<f4e2m1, qkv::Stored<Hidden, OutputWidth>>(
             &mut device.pdma,
             vec![f4e2m1::from_bits(2); Hidden::SIZE * OutputWidth::SIZE],
         )
         .await;
-        qn.weights.weight_scale =
-            fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
-                &mut device.pdma,
-                vec![f8e4m3::from_f32(0.125); Hidden::SIZE * OutputWidth::SIZE / 16],
-            )
-            .await;
+        qn.weights.scales = fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
+            &mut device.pdma,
+            vec![f8e4m3::from_f32(0.125); Hidden::SIZE * OutputWidth::SIZE / 16],
+        )
+        .await;
         let input = fixtures::upload::<bf16, m![Rows, Hidden]>(
             &mut device.pdma,
             vec![bf16::from_f32(6.0); Rows::SIZE * Hidden::SIZE],
@@ -894,7 +893,7 @@ mod tests {
         // a small normal factor also checks that a representable nonzero result survives.
         // The FP64 oracle uses the stored FP32 factor and permits final BF16 rounding.
         for factor in [1.3_f32, -0.7, 2.0_f32.powi(-120)] {
-            qn.weights.contract.output =
+            qn.weights.extra.0 =
                 fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![factor; 8]).await;
             let expected = 3072.0_f64 * factor as f64;
             let rounded = bf16::from_f32(expected as f32);
@@ -925,7 +924,11 @@ mod tests {
         )
         .await;
         QkvProjection {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         }
     }
 

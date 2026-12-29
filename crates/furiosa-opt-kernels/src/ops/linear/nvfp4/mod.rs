@@ -1,6 +1,5 @@
-//! The linear of the late NVFP4 contract of [`crate::tensor::quantization::nvfp4`]: a contiguous row
-//! through a [`BlockScaled`] projection, its inputs entering in the contract's input form. The
-//! experimental summed contract's row projects in [`summed`].
+//! One contiguous row through an NVFP4 projection whose tensor scale multiplies the reduced sum
+//! ([`ScalePoint::Late`]), its inputs in BF16 or quantized as the weights are.
 
 use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Partials, Reduced, Slices};
@@ -11,22 +10,18 @@ use crate::{
 use furiosa_opt_std::prelude::*;
 
 use super::quantize::{Group, Quantization};
-use crate::tensor::memory::Memory;
 use crate::tensor::quantization::{
-    BlockScaled,
-    nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16},
+    self, GroupScales, InputScales, ScalePoint, Scaled, TensorScale,
 };
-use core::borrow::Borrow;
 
 mod rows;
-mod summed;
 pub mod tiled;
 
 /// One contiguous feature vector.
 pub(crate) type Vector<W> = HbmTensor<bf16, Chip, m![W]>;
 
 /// BF16 inputs enter the contraction as they are.
-impl<I: AxisName> Module<Half<I>> for W4A16 {
+impl<I: AxisName> Module<Half<I>> for () {
     type Output = Half<I>;
 
     fn forward(&self, _: &mut Device, input: Half<I>) -> Half<I> {
@@ -35,19 +30,15 @@ impl<I: AxisName> Module<Half<I>> for W4A16 {
 }
 
 /// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-impl<I: AxisName, Space: Memory> Module<Half<I>> for W4A4<Space>
-where
-    Held<Space>: Borrow<Scale>,
-{
+impl<I: AxisName> Module<Half<I>> for InputScales {
     type Output = Half<I>;
 
     fn forward(&self, device: &mut Device, input: Half<I>) -> Half<I> {
         // SAFETY: relabels each slice's half row as its consecutive 16-input blocks.
         let input: Grouped<I, bf16> = unsafe { input.reshape() };
-        let (global, restore): (&Scale, &Scale) = (self.global.borrow(), self.restore.borrow());
-        let global: Packet<I> = global.to_dm(&mut device.tdma);
+        let global: Packet<I> = self.global.to_dm(&mut device.tdma);
         let global = scalar::register(device, &global);
-        let restore: Packet<I> = restore.to_dm(&mut device.tdma);
+        let restore: Packet<I> = self.restore.to_dm(&mut device.tdma);
         let restore = scalar::register(device, &restore);
         let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
         let quantized: Grouped<I, bf16> =
@@ -80,12 +71,14 @@ type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
-impl<I: AxisName, O: AxisName, A, Space: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
+impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization> Module<&Vector<I>>
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >
 where
-    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Space>: Borrow<Scale>,
     A: Module<Half<I>, Output = Half<I>>,
 {
     type Output = Vector<O>;
@@ -94,6 +87,14 @@ where
     /// two rows' block scales of each slice's input half must fit its 8 KiB of vector registers.
     fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
         const {
+            assert!(matches!(
+                Q,
+                quantization::Quantization::Nvfp4 {
+                    group: 16,
+                    scale: ScalePoint::Late,
+                    ..
+                }
+            ));
             assert!(
                 I::SIZE > 0
                     && O::SIZE > 0
@@ -106,8 +107,8 @@ where
         // rows a pass so a pass's block scales fit the vector registers.
         let read = |device: &mut Device, index: usize| -> Tile<I, O> {
             let coded = (
-                OneRow::<I, O>::to_dm(device, self.codes(), index),
-                OneRow::<I, O>::to_dm(device, self.scales(), index),
+                OneRow::<I, O>::to_dm(device, &self.codes, index),
+                OneRow::<I, O>::to_dm(device, &self.scales, index),
             );
             Self::restore::<_, _, _, _, m![{ Elements<O> } / 2], m![{ Elements<O> } % 2], _, _>(
                 device,
@@ -116,7 +117,7 @@ where
             )
         };
         let input: Half<I> = input.to_dm(&mut device.tdma);
-        let input = self.contract.input.forward(&mut *device, input);
+        let input = self.extra.1.forward(&mut *device, input);
         // SAFETY: names each copy of the input half after the output block its slices project.
         let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
             unsafe { input.reshape() };
@@ -126,9 +127,8 @@ where
             .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
             .collect::<m![I % (I / 2) / 16], m![I % 16]>()
             .to_trf();
-        let output: &Scale = self.contract.scale.borrow();
         let scale: DmTensor<f32, Chip, Cluster, Reduced<O>, m![1 # 8]> =
-            output.to_dm(&mut device.tdma);
+            self.extra.0.to_dm(&mut device.tdma);
         let scale = scalar::register(device, &scale);
         let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
             DmTensor::new();
@@ -161,7 +161,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::ops::pointwise::cast::Finite;
-    use crate::tensor::quantization::nvfp4::Scale;
+    use crate::tensor::quantization::{Activations, Quantization};
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 
@@ -170,7 +170,12 @@ pub(crate) mod tests {
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName>(
         device: &mut Device,
-        linear: &BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A4>>,
+        linear: &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+            (TensorScale, InputScales),
+        >,
         input: &Vector<I>,
     ) -> Vector<O> {
         linear.forward(device, input)
@@ -230,7 +235,7 @@ pub(crate) mod tests {
         })
     }
 
-    async fn scalar(device: &mut Device, value: f32) -> Scale {
+    async fn scalar(device: &mut Device, value: f32) -> TensorScale {
         HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(value).chain([0.0; 7]))
             .to_hbm(&mut device.pdma)
             .await
@@ -244,9 +249,14 @@ pub(crate) mod tests {
         scales: &[f8e4m3],
         input_scale: f32,
         weight_scale_2: f32,
-    ) -> BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A4>> {
+    ) -> Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+        (TensorScale, InputScales),
+    > {
         let global = 1.0 / input_scale;
-        let input = W4A4 {
+        let input = InputScales {
             global: scalar(device, global).await,
             restore: scalar(device, 1.0 / global).await,
         };
@@ -255,29 +265,39 @@ pub(crate) mod tests {
 
     /// The projection of `codes` under E4M3 block `scales` whose inputs enter in form `input`,
     /// its sums times `output`.
-    pub(crate) async fn projection<I: AxisName, O: AxisName, A>(
+    pub(crate) async fn projection<I: AxisName, O: AxisName, A, const Q: Quantization>(
         device: &mut Device,
         codes: &[f4e2m1],
         scales: &[f8e4m3],
         input: A,
         output: f32,
-    ) -> BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A>> {
-        BlockScaled::new(
-            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes.to_vec())
+    ) -> Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    > {
+        Scaled {
+            codes: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales.to_vec())
+            scales: HostTensor::<f8e4m3, GroupScales<I, O>>::from_vec(scales.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            Late::new(input, scalar(device, output).await),
-        )
+            extra: (scalar(device, output).await, input),
+        }
     }
 
     async fn run<I: AxisName, O: AxisName>(
         device: &mut Device,
-        linear: &BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A4>>,
+        linear: &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+            (TensorScale, InputScales),
+        >,
         input: &[bf16],
     ) -> Vec<bf16> {
         let input = HostTensor::<bf16, m![I]>::from_vec(input.to_vec())

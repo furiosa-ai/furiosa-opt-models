@@ -19,12 +19,12 @@ use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::quantization::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use input::{Hidden, Parts};
+use parameters::Bf16Rounded;
 pub use rotation::{Context, LayerContext};
 
 pub mod input;

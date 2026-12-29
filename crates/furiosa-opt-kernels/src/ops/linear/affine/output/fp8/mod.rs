@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::quantization::fp8::ChannelScaled;
+use crate::tensor::quantization::{Quantization, Scaled, Shape};
 pub(crate) use to_dm::ToDm;
 
-pub use quantize::Tokens;
+pub use quantize::{Format, Tokens};
 
 pub(crate) use channel_project::Landed;
 
@@ -72,37 +72,36 @@ type Channels<Hidden, QWidth, S = f32> =
 axes![Replicas = 16];
 
 pub type Blocked<Hidden, QWidth> = m![QWidth / 128, Hidden, QWidth % 128];
-pub type Stored<Hidden, QWidth, Format = crate::tensor::quantization::fp8::Block, S = f32> = Affine<
-    ChannelScaled<
-        m![QWidth],
-        m![Hidden],
-        HbmTensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
-        HbmTensor<S, Chip, m![Hidden]>,
-        Format,
-    >,
-    (),
->;
+pub type Stored<Hidden, QWidth, const Q: Quantization = { Quantization::FP8_BLOCK }, S = f32> =
+    Affine<
+        Scaled<
+            HbmTensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
+            HbmTensor<S, Chip, m![Hidden]>,
+            Q,
+            Shape<m![QWidth], m![Hidden]>,
+        >,
+        (),
+    >;
 pub type StoredIn<
     Hidden,
     QWidth,
-    Format = crate::tensor::quantization::fp8::Block,
+    const Q: Quantization = { Quantization::FP8_BLOCK },
     S = f32,
     Space = Dram,
 > = Affine<
-    ChannelScaled<
-        m![QWidth],
-        m![Hidden],
+    Scaled<
         <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
         <Space as Memory>::Tensor<S, Chip, m![Hidden]>,
-        Format,
+        Q,
+        Shape<m![QWidth], m![Hidden]>,
     >,
     (),
 >;
 pub(crate) type Staged<Hidden, QWidth, S = f32> =
     Affine<(Weight<Hidden, QWidth>, Channels<Hidden, QWidth, S>), ()>;
 
-impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
-    Stored<Hidden, QWidth, Format, S>
+impl<Hidden: AxisName, QWidth: AxisName, const Q: Quantization, S: MaterializableScalar>
+    Stored<Hidden, QWidth, Q, S>
 {
     pub(crate) fn empty() -> Staged<Hidden, QWidth, S> {
         Affine::new((Weight::new(), Channels::new()), ())
@@ -110,19 +109,19 @@ impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
 }
 
 /// The weight and its channel scales, written in the staged form the projection reads.
-impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
-    Module<&mut Staged<Hidden, QWidth, S>> for Stored<Hidden, QWidth, Format, S>
+impl<Hidden: AxisName, QWidth: AxisName, const Q: Quantization, S: MaterializableScalar>
+    Module<&mut Staged<Hidden, QWidth, S>> for Stored<Hidden, QWidth, Q, S>
 {
     type Output = ();
 
     fn forward(&self, context: &mut Device, staged: &mut Staged<Hidden, QWidth, S>) {
         let (weight, channels) = &mut staged.weight;
         self.weight
-            .0
+            .codes
             .view()
             .to_dm_view(&mut context.tdma, weight.view_mut());
         self.weight
-            .1
+            .scales
             .view()
             .to_dm_view(&mut context.tdma, channels.view_mut());
     }

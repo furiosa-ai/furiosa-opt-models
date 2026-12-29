@@ -7,6 +7,7 @@ use crate::ops::linear::query::group::Group;
 use crate::ops::normalization::Scaled;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::parallel::Chip;
+use crate::tensor::quantization::{self, Quantization, Shape};
 use crate::{Module, ops::linear::Affine};
 pub(crate) use activation::{Fill, Quantize, RowScales};
 use furiosa_opt_std::prelude::*;
@@ -49,19 +50,18 @@ pub type Stored<Hidden, Heads, Head> = HbmTensor<f8e4m3, Chip, Layout<Hidden, He
 pub type StoredIn<Hidden, Heads, Head, Space = Dram> =
     <Space as Memory>::Tensor<f8e4m3, Chip, Layout<Hidden, Heads, Head>>;
 /// A head projection's stored weight: its codes, with `S` the row scales it keeps, if any.
-pub type Weights<Hidden, Heads, Head, S = ()> = crate::tensor::quantization::fp8::ChannelScaled<
-    m![Hidden],
-    m![Heads, Head],
+pub type Weights<Hidden, Heads, Head, S = ()> = quantization::Scaled<
     Stored<Hidden, Heads, Head>,
     S,
+    { Quantization::FP8_BLOCK },
+    Shape<m![Hidden], m![Heads, Head]>,
 >;
-pub type WeightsIn<Hidden, Heads, Head, S = (), Space = Dram> =
-    crate::tensor::quantization::fp8::ChannelScaled<
-        m![Hidden],
-        m![Heads, Head],
-        StoredIn<Hidden, Heads, Head, Space>,
-        S,
-    >;
+pub type WeightsIn<Hidden, Heads, Head, S = (), Space = Dram> = quantization::Scaled<
+    StoredIn<Hidden, Heads, Head, Space>,
+    S,
+    { Quantization::FP8_BLOCK },
+    Shape<m![Hidden], m![Heads, Head]>,
+>;
 /// The value projection's row scales, its heads' scales.
 pub type HeadScales<Heads, Head, D = f32> = HbmTensor<D, Chip, m![Heads, Head]>;
 pub type HeadScalesIn<Heads, Head, D = f32, Space = Dram> =

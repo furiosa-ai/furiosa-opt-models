@@ -19,7 +19,9 @@ use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
-use crate::tensor::quantization::{BlockScaled, nvfp4};
+use crate::tensor::quantization::{
+    Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
+};
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
@@ -193,7 +195,12 @@ pub type Dimensions = decoder::Dimensions<
 
 /// An NVFP4 projection, as the served checkpoint stores its feed-forward.
 type Nvfp4<In, Out> = Affine<
-    BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, nvfp4::Early<nvfp4::W4A16>>,
+    Scaled<
+        HbmTensor<f4e2m1, Chip, m![Out, In]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
+        TensorScale,
+    >,
     (),
 >;
 

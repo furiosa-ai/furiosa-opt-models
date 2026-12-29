@@ -3,11 +3,10 @@
 
 use super::sharded::Sharded;
 use super::tiling;
-use crate::ops::vector::{self, Scaled};
+use crate::ops::vector;
 use crate::tensor::memory::Memory;
 use crate::tensor::quantization::{
-    BlockScaled,
-    nvfp4::{Early, Held, Scale, Scales, W4A16},
+    Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
 };
 use crate::tensor::{parallel::Chip, scalar};
 use core::borrow::Borrow;
@@ -75,11 +74,12 @@ where
 }
 
 /// E4M3 coefficients in [output, input] order with one FP32 scale per output row.
-impl<In: AxisName, Out: AxisName, Space: Memory> Matrix
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, Space>
-where
-    Space::Tensor<f8e4m3, Chip, m![Out, In]>: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
-    Space::Tensor<f32, Chip, m![Out, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
+impl<In: AxisName, Out: AxisName> Matrix
+    for Scaled<
+        HbmTensor<f8e4m3, Chip, m![Out, In]>,
+        HbmTensor<f32, Chip, m![Out, 1 # 8]>,
+        { Quantization::Fp8Channel },
+    >
 {
     type In = In;
     type Out = Out;
@@ -93,9 +93,9 @@ where
         type Selected<R> = m![{ R } = 1 # ({ R })];
         type SelectedMut<R> = m![{ R } = 1 #{!} ({ R })];
         let coded: DmTensor<f8e4m3, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> =
-            T::to_dm(device, self.codes(), at);
+            T::to_dm(device, &self.codes, at);
         let scales: DmTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Rows }, 1 # 8]> =
-            T::to_dm(device, self.scales(), at);
+            T::to_dm(device, &self.scales, at);
         let mut restored = DmTensor::new();
         for part in 0..<T::Restorations as M>::SIZE {
             let decoded: DmTensor<
@@ -152,13 +152,14 @@ where
     }
 }
 
-/// E2M1 coefficients whose E4M3 block scales and early tensor scale restore them for BF16 inputs.
-impl<In: AxisName, Out: AxisName, Space: Memory> Matrix
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Space>, Chip, Space>
-where
-    Space::Tensor<f4e2m1, Chip, m![Out, In]>: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<In, Out>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
-    Held<Space>: Borrow<Scale>,
+/// E2M1 coefficients whose E4M3 group scales and early tensor scale restore them for BF16 inputs.
+impl<In: AxisName, Out: AxisName> Matrix
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![Out, In]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
+        TensorScale,
+    >
 {
     type In = In;
     type Out = Out;
@@ -170,12 +171,11 @@ where
         at: usize,
     ) -> DmTensor<bf16, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
         let coded = (
-            T::to_dm(device, self.codes(), at),
-            T::to_dm(device, self.scales(), at),
+            T::to_dm(device, &self.codes, at),
+            T::to_dm(device, &self.scales, at),
         );
-        let global: &Scale = self.contract.scale.borrow();
         let global: DmTensor<f32, m![1], T::Cluster, T::Slices, m![1 # 8]> =
-            global.to_dm(&mut device.tdma);
+            self.extra.to_dm(&mut device.tdma);
         let global = scalar::register(device, &global);
         Self::restore::<
             _,
@@ -221,10 +221,15 @@ pub(super) type Coded<C, S, Rows, Inputs> = (
 /// A [`Coded`] tile's `Rows` rows decoded to FP32 four lanes wide, times their block scales, at
 /// stage `Stage`.
 type Placed<'l, I, C, S, Rows, Inputs, Stage> =
-    Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
+    vector::Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
 
-impl<In: AxisName, Out: AxisName, Contract, Space: Memory>
-    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, Space>
+impl<In: AxisName, Out: AxisName, const Q: Quantization, Extra>
+    Scaled<
+        HbmTensor<f4e2m1, Chip, m![Out, In]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
+        Q,
+        Extra,
+    >
 {
     /// A coded tile as BF16 code times block scale, through the tensor scale's `placement`: one
     /// pass over each of its `Parts`, `Part` rows whose block scales fit the vector registers.
@@ -291,7 +296,12 @@ mod tests {
     /// Live rows of a partial launch: one whole row group and part of the next.
     const LIVE: usize = 11;
 
-    type Coded<I, O> = BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Early<W4A16>>;
+    type Coded<I, O> = Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
+        TensorScale,
+    >;
 
     #[device(chip = 1)]
     fn early_rows<I: AxisName, O: AxisName>(
@@ -330,23 +340,20 @@ mod tests {
             .zip(scales.iter().flat_map(|&scale| iter::repeat_n(scale, 16)))
             .map(|(code, scale)| bf16::from_f32(code.to_f32() * scale.to_f32() / global))
             .collect();
-        let affine = Coded::<I, O>::new(
-            HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
+        let affine = Coded::<I, O> {
+            codes: HostTensor::<f4e2m1, m![O, I]>::from_vec(codes)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            HostTensor::<f8e4m3, Scales<I, O>>::from_vec(scales)
+            scales: HostTensor::<f8e4m3, GroupScales<I, O>>::from_vec(scales)
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            Early::new(
-                W4A16,
-                HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-            ),
-        );
+            extra: HostTensor::<f32, m![1 # 8]>::from_vec(iter::once(global).chain([0.0; 7]))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        };
         let live = count(LIVE).to_hbm(&mut device.pdma).await.unwrap();
         let inputs = random(Sixteen::SIZE * I::SIZE, 0x0b5e_ed11);
         let input = HostTensor::<bf16, RowMajor<I, Sixteen>>::from_vec(inputs.clone())

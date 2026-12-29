@@ -1,5 +1,5 @@
 //! Span MLP: paired gate/up sweeps, FP32 partials, and a blocked product/down handoff.
-//! W4A16 arithmetic retains per-16 weight block scales and FP32 sums.
+//! The arithmetic retains per-16 weight block scales and FP32 sums.
 
 use super::{block, panels::Panels};
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
@@ -7,6 +7,7 @@ use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
+use crate::tensor::quantization::TensorScale;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
 
@@ -153,7 +154,7 @@ pub(crate) fn forward_prepared<
 /// FP32 panel sums remain in DM; no BF16 rounding occurs between panels.
 fn sum_scaled<C: M, S: M, Time: M, Feature: M>(
     device: &mut Device,
-    scales: &super::Scales,
+    scale: &TensorScale,
     left: &DmTensor<f32, Chip, C, S, m![{ Time }, { Feature }]>,
     right: &DmTensor<f32, Chip, C, S, m![{ Time }, { Feature }]>,
 ) -> DmTensor<bf16, Chip, C, S, m![{ Time }, { Feature }]> {
@@ -161,7 +162,7 @@ fn sum_scaled<C: M, S: M, Time: M, Feature: M>(
         assert!(Feature::SIZE <= 256 && Feature::SIZE.is_multiple_of(8));
     }
     axes![Term = 2];
-    let factor = block::scalar::<C, S>(device, &scales.output);
+    let factor = block::scalar::<C, S>(device, scale);
     device
         .main
         .begin_interleaved::<Term, _, _, _, _, _>(left.view(), right.view())
@@ -207,7 +208,8 @@ fn sum_into<C: M, S: M, Time: M, Feature: M, Prefix: M, Input: M, E: M>(
 #[cfg(test)]
 mod tests {
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quantization::BlockScaled;
+    use crate::tensor::quantization::Scaled;
+    use core::marker::PhantomData;
 
     use crate::{
         ops::{
@@ -323,7 +325,7 @@ mod tests {
     ) -> (
         HbmTensor<f4e2m1, m![1], W>,
         HbmTensor<f8e4m3, m![1], B>,
-        crate::ops::linear::nvfp4::tiled::Scales,
+        TensorScale,
     ) {
         let patterns: [[f4e2m1; 64]; 16] = std::array::from_fn(|class| {
             std::array::from_fn(|feature| f4e2m1::from_bits(dense_code(projection, class, feature)))
@@ -344,13 +346,11 @@ mod tests {
         (
             fixtures::upload::<f4e2m1, W>(&mut device.pdma, reorder_weight(&codes)).await,
             fixtures::upload::<f8e4m3, B>(&mut device.pdma, reorder_scale(&scales)).await,
-            crate::ops::linear::nvfp4::tiled::Scales {
-                output: fixtures::upload::<f32, m![1 # 8]>(
-                    &mut device.pdma,
-                    vec![DENSE_FACTORS[projection]; 8],
-                )
-                .await,
-            },
+            fixtures::upload::<f32, m![1 # 8]>(
+                &mut device.pdma,
+                vec![DENSE_FACTORS[projection]; 8],
+            )
+            .await,
         )
     }
 
@@ -366,7 +366,11 @@ mod tests {
         )
         .await;
         let gate_proj = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
@@ -376,7 +380,11 @@ mod tests {
         )
         .await;
         let up_proj = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, scales) = dense_weights::<Intermediate, Hidden, _, _>(
             &mut device,
@@ -388,7 +396,11 @@ mod tests {
         let mlp = Mlp::new(
             mlp::GateUp { gate_proj, up_proj },
             mlp::Down {
-                weights: BlockScaled::new(weight, weight_scale, scales),
+                weights: Scaled {
+                    codes: weight,
+                    scales: weight_scale,
+                    extra: (scales, PhantomData),
+                },
             },
         );
         let expected: [[f32; 16]; 4] = std::array::from_fn(dense_reference);

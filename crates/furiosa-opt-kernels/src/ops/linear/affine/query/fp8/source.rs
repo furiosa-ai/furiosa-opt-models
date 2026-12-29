@@ -4,7 +4,7 @@ use crate::ops::Begin;
 use crate::ops::linear::Affine;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
-use crate::tensor::quantization::fp8::Cancelled;
+use crate::tensor::quantization::Cancelled;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -76,7 +76,7 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
 
     fn forward(&self, device: &mut Device, _: (Begin<Begin<()>>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
-        Half::<_, _, _, 0>(&self.weight.0).forward(device, &mut weight);
+        Half::<_, _, _, 0>(&self.weight.codes).forward(device, &mut weight);
         Begin(weight)
     }
 }
@@ -93,7 +93,7 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
         device: &mut Device,
         (Begin(mut weight), _): (Begin<Weight<Hidden, Heads, Head>>, Live<(), All>),
     ) -> Self::Output {
-        Half::<_, _, _, 1>(&self.weight.0).forward(device, &mut weight);
+        Half::<_, _, _, 1>(&self.weight.codes).forward(device, &mut weight);
         Affine::new(weight, ())
     }
 }
@@ -107,7 +107,7 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
 
     fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
-        Panel(&self.weight.0).forward(device, &mut weight);
+        Panel(&self.weight.codes).forward(device, &mut weight);
         Affine::new((weight, ()), ())
     }
 }
@@ -120,7 +120,7 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
     type Output = Affine<(Weight<Hidden, Heads, Head>, ValueScale<Hidden, Heads, Head>), ()>;
 
     fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
-        let (stored, scales) = (&self.weight.0, &self.weight.1);
+        let (stored, scales) = (&self.weight.codes, &self.weight.scales);
         let (mut weight, mut scale) = (DmTensor::new(), DmTensor::new());
         Panel(stored).forward(&mut *device, &mut weight);
         Scales {

@@ -288,8 +288,9 @@ mod tests {
     use crate::ops::linear::nvfp4::tiled::panels::Panels;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
     use crate::tensor::Parameter;
-    use crate::tensor::quantization::BlockScaled;
+    use crate::tensor::quantization::Scaled;
     use crate::tensor::scalar::Value as Count;
+    use core::marker::PhantomData;
     use furiosa_opt_std::runtime::launch;
 
     type Mlp = crate::ops::swiglu::Mlp<
@@ -426,7 +427,11 @@ mod tests {
         )
         .await;
         let gate = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, mut scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
@@ -442,9 +447,13 @@ mod tests {
         )
         .await;
         // Distinct weight tensor factors detect swapped gate/up paths.
-        scales.output = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
+        scales = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
         let up = Panels {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let (weight, weight_scale, scales) = fixtures::weights_with::<Intermediate, Hidden, _, _>(
             &mut device,
@@ -460,7 +469,11 @@ mod tests {
                 up_proj: up,
             },
             mlp::Down {
-                weights: BlockScaled::new(weight, weight_scale, scales),
+                weights: Scaled {
+                    codes: weight,
+                    scales: weight_scale,
+                    extra: (scales, PhantomData),
+                },
             },
         );
         let expected = (0..512).map(reference).collect::<Vec<_>>();
@@ -526,7 +539,11 @@ mod tests {
         )
         .await;
         QkvProjection {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         }
     }
 }

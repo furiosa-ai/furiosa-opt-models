@@ -49,11 +49,11 @@ impl<Hidden: AxisName, QWidth: AxisName> Module<&mut Landed<Hidden, QWidth, Span
     fn forward(&self, context: &mut Device, landed: &mut Landed<Hidden, QWidth, Span>) {
         let (weight, channels) = &mut landed.staged.weight;
         self.weight
-            .1
+            .scales
             .view()
             .to_dm_view(&mut context.tdma, channels.view_mut());
         self.weight
-            .0
+            .codes
             .view()
             .to_dm_view(&mut context.tdma, weight.view_mut());
     }

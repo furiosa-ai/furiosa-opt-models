@@ -9,11 +9,11 @@
 
 use super::Placement;
 use crate::modules::diffusion;
+use crate::ops::linear::split::{Sides, Stacked};
 use crate::ops::linear::{Linear, modulation, split};
 use crate::ops::normalization::adaptive;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Parallelism;
-use crate::tensor::quantization::split::{Sides, Stacked};
 use furiosa_opt_std::prelude::*;
 
 /// The transformer's input weights, with generic children so each tree can retain prepared host

@@ -151,8 +151,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
         // Request following operands before enqueueing the output transfer. Otherwise
         // that DMA waits for this contraction and holds the prefetch behind it.
         let next = next.at(device);
-        let factor =
-            block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
+        let factor = block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.extra.0);
         Self::handoff::<R, PASS>(device, &partial, &factor, output, at);
         next
     }
@@ -266,18 +265,18 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
 
     fn stage_into(&self, device: &mut Device, staged: &mut Staged<I, O>) {
         self.weights
-            .weight
+            .codes
             .view()
             .to_dm_view(&mut device.tdma, staged.0.view_mut());
         self.weights
-            .weight_scale
+            .scales
             .view()
             .to_dm_view(&mut device.tdma, staged.1.view_mut());
     }
 
     pub(crate) fn prepare(&self, device: &mut Device) -> Staged<I, O> {
-        let codes: Weight<I, O, f4e2m1> = self.weights.weight.to_dm(&mut device.tdma);
-        let scales: Scales<I, O> = self.weights.weight_scale.to_dm(&mut device.tdma);
+        let codes: Weight<I, O, f4e2m1> = self.weights.codes.to_dm(&mut device.tdma);
+        let scales: Scales<I, O> = self.weights.scales.to_dm(&mut device.tdma);
         (codes, scales)
     }
 
@@ -322,8 +321,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                 .fetch::<m![O % 8, O % 256 / 8, I % 128 / 16], m![I % 16]>()
                 .collect::<m![O % 8, O % 256 / 8, I % 128 / 16], m![I % 16]>()
                 .to_trf();
-            let factor =
-                block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.contract.output);
+            let factor = block::scalar::<Selected<I>, Reduced<O>>(device, &self.weights.extra.0);
             let groups = rows.div_ceil(32).min(R::SIZE / 32);
             if const { INVARIANT } {
                 let next = self.compact_pass::<R, All, 32, _>(
@@ -447,11 +445,12 @@ impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName>
 mod tests {
     use crate::ops::linear::nvfp4::tiled::output::Output as OutputProjection;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quantization::BlockScaled;
+    use crate::tensor::quantization::Scaled;
     use crate::{
         Module,
         tensor::{live::Live, scalar::Value as Count},
     };
+    use core::marker::PhantomData;
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -487,7 +486,11 @@ mod tests {
         )
         .await;
         let projection = OutputProjection {
-            weights: BlockScaled::new(weight, weight_scale, scales),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (scales, PhantomData),
+            },
         };
         let input = input::<Hidden>(&mut device).await;
         let original = fixtures::read::<_, m![Rows, Hidden]>(&mut device.pdma, &input).await;
@@ -537,14 +540,14 @@ mod tests {
         // Rounding cluster partials to BF16 before exchange would erase that residual.
         let factor = 0.1337_f32;
         let projection = OutputProjection {
-            weights: BlockScaled::new(
-                weight,
-                weight_scale,
-                crate::ops::linear::nvfp4::tiled::Scales {
-                    output: fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![factor; 8])
-                        .await,
-                },
-            ),
+            weights: Scaled {
+                codes: weight,
+                scales: weight_scale,
+                extra: (
+                    fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![factor; 8]).await,
+                    PhantomData,
+                ),
+            },
         };
         let mut cancellation = Vec::with_capacity(Rows::SIZE * Hidden::SIZE);
         for row in 0..Rows::SIZE {

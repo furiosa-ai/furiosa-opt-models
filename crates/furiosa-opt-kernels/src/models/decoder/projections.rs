@@ -6,7 +6,7 @@ use crate::ops::linear::{Affine, Linear, fp8, nvfp4::tiled, output, query};
 use crate::ops::swiglu::{self, spans};
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
-use crate::tensor::quantization::fp8::Cancelled;
+use crate::tensor::quantization::Cancelled;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

@@ -1,18 +1,18 @@
-//! [`Load`] implementations for [`Parameter`], [`BlockScaled`], `fp8`, `nvfp4`, [`Grouped`],
-//! [`Bf16Rounded`], and [`Sharded`].
+//! [`Load`] implementations for [`Parameter`], [`Scaled`], [`Grouped`], [`Bf16Rounded`], and
+//! [`Sharded`].
 
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
-    BlockScaled, ProjectionPart, fp8,
-    nvfp4::{self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16},
-    rounded::Bf16Rounded,
+    Activations, BlockScales, Cancelled, InputScales, ProjectionPart, Quantization, ScalePoint,
+    Scaled, Shape,
 };
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -27,7 +27,7 @@ use crate::checkpoint::quantization::{
     QuantizedSource, SCALE_SPELLINGS, fp8_block_layout, fp8_channels, fp8_channels_bf16,
     fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
-use crate::checkpoint::transfer::Source;
+use crate::checkpoint::transfer::Leaf;
 use crate::checkpoint::{Checkpoint, Children, Load, Loader};
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
@@ -38,31 +38,32 @@ impl<T: Load, S: M, Chips: M> Load for Parameter<S, Chips, T> {
     }
 }
 
-// BlockScaled
+// Scaled in [output, input] order
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, X>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, S> Load
+    for Scaled<W, S, { Quantization::Fp8Channel }>
 where
-    X::Tensor<f8e4m3, Chips, m![Out, In]>: Load,
-    X::Tensor<f32, Chips, m![Out, 1 # 8]>: Load,
-    (
-        X::Tensor<f8e4m3, Chips, m![Out, In]>,
-        X::Tensor<f32, Chips, m![Out, 1 # 8]>,
-    ): Target<(
+    W: Leaf<Scalar = f8e4m3, Chip = Chips, Element = m![Out, In]>,
+    S: Leaf<Scalar = f32, Chip = Chips, Element = m![Out, 1 # 8]>,
+    (W, S): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
         HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, weight_scale) = load_pair(l, |l| {
+            let (codes, scales) = load_pair(l, |l| {
                 let (codes, scales) = QuantizedSource::load::<In, Out>(l)?.readers();
                 Ok((
                     replicated::<Chips, _, m![{ Chips }, { m![Out, In] }]>(codes),
                     replicated::<Chips, _, m![{ Chips }, { m![Out, 1 # 8] }]>(widened(scales)),
                 ))
             })?;
-            Ok(Self::new(weight, weight_scale, ()))
+            Ok(Self {
+                codes,
+                scales,
+                extra: (),
+            })
         })
     }
 }
@@ -89,27 +90,18 @@ fn concatenated<D: 'static>(parts: Vec<RawReader<D>>) -> RawReader<D> {
     })
 }
 
-/// Joins `N` checkpoint projections in output-row order into one channel-scaled FP8 `BlockScaled`.
-pub(super) fn load_joined_block_scaled<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M + 'static,
-    X: Memory,
-    const N: usize,
->(
+/// Joins `N` checkpoint projections in output-row order into one channel-scaled FP8 weight.
+pub(super) fn load_joined<In: AxisName, Out: AxisName, Chips: M + 'static, W, S, const N: usize>(
     loader: &mut Loader<'_>,
     names: [&'static str; N],
-) -> Result<BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, X>, Error>
+) -> Result<Scaled<W, S, { Quantization::Fp8Channel }>, Error>
 where
-    (
-        X::Tensor<f8e4m3, Chips, m![Out, In]>,
-        X::Tensor<f32, Chips, m![Out, 1 # 8]>,
-    ): Target<(
+    (W, S): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
         HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
     )>,
 {
-    let (weight, weight_scale) = load_pair(loader, |l| {
+    let (codes, scales) = load_pair(loader, |l| {
         let mut children = Children::default();
         let parts = names
             .iter()
@@ -127,12 +119,16 @@ where
             ))),
         ))
     })?;
-    Ok(BlockScaled::new(weight, weight_scale, ()))
+    Ok(Scaled {
+        codes,
+        scales,
+        extra: (),
+    })
 }
 
 fn fp8_block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ C }, { fp8::Scales<In, Out> }]>, Error> {
+) -> Result<HostReader<f32, m![{ C }, { BlockScales<In, Out> }]>, Error> {
     let scope = loader.name();
     let names = SCALE_SPELLINGS.map(|spelling| match scope.as_str() {
         "" => spelling.to_string(),
@@ -143,105 +139,137 @@ fn fp8_block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
     Ok(replicated::<C, _, _>(scales))
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load
-    for BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, X>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, S> Load
+    for Scaled<W, S, { Quantization::FP8_BLOCK }>
 where
-    X::Tensor<f8e4m3, Chips, m![Out, In]>: Load,
-    X::Tensor<f32, Chips, fp8::Scales<In, Out>>:
-        Target<HostReader<f32, m![{ Chips }, { fp8::Scales<In, Out> }]>>,
+    W: Load + Leaf<Scalar = f8e4m3, Chip = Chips, Element = m![Out, In]>,
+    S: Target<HostReader<f32, m![{ Chips }, { BlockScales<In, Out> }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field(
-                "weight",
-                "weight",
-                <X::Tensor<f8e4m3, Chips, m![Out, In]> as Load>::load,
-            ))?;
-            let weight_scale = children.ask(l.field("weight_scale", "", |l| {
+            let codes = children.ask(l.field("codes", "weight", W::load))?;
+            let scales = children.ask(l.field("scales", "", |l| {
                 load_host(l, fp8_block_scales::<In, Out, Chips>)
             }))?;
-            let (weight, weight_scale) = children.node(weight.zip(weight_scale))?;
-            Ok(Self::new(weight, weight_scale, fp8::Block))
+            let (codes, scales) = children.node(codes.zip(scales))?;
+            Ok(Self {
+                codes,
+                scales,
+                extra: (),
+            })
         })
     }
 }
 
-fn load_nvfp4_block_scaled<In, Out, C, X: Memory>(
+/// An NVFP4 weight whose codes the checkpoint stores as `name` and whose tensor scales `extra`
+/// loads.
+fn load_nvfp4<In: AxisName, Out: AxisName, W, S: Load, const Q: Quantization, Extra>(
     loader: &mut Loader<'_>,
-    codes_name: &str,
-) -> Result<BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, C, Chip, X>, Error>
+    name: &str,
+    extra: impl FnOnce(&mut Loader<'_>) -> Result<Extra, Error>,
+) -> Result<Scaled<W, S, Q, Extra>, Error>
 where
-    In: AxisName,
-    Out: AxisName,
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
-    C: Load,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
 {
     loader.strict(|l| {
         let mut children = Children::default();
-        let weight = children.ask(l.field("weight", codes_name, |l| {
+        let codes = children.ask(l.field("codes", name, |l| {
             load_host(l, nvfp4_codes::<Chip, In, Out>)
         }))?;
-        let weight_scale = children.ask(l.field(
-            "weight_scale",
-            "weight_scale",
-            <X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>> as Load>::load,
-        ))?;
-        let contract = children.ask(l.field("contract", "", C::load))?;
-        let ((weight, weight_scale), contract) =
-            children.node(weight.zip(weight_scale).zip(contract))?;
-        Ok(BlockScaled::new(weight, weight_scale, contract))
+        let scales = children.ask(l.field("scales", "weight_scale", S::load))?;
+        let extra = children.ask(l.field("extra", "", extra))?;
+        let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
+        Ok(Scaled {
+            codes,
+            scales,
+            extra,
+        })
     })
 }
 
-impl<In: AxisName, Out: AxisName, A, X: Memory> Load
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Late<A, X>, Chip, X>
+/// The input calibration that a projection of BF16 inputs has no use for.
+fn ignore_inputs(loader: &mut Loader<'_>) {
+    loader.ignore("input_scale");
+    loader.ignore("input_global_scale");
+}
+
+/// A compressed-tensors projection, whose global scale divides each coefficient.
+impl<In: AxisName, Out: AxisName, W, S: Load, T: Load> Load
+    for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) }, T>
 where
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
-    Late<A, X>: Load,
+    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
+        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4_block_scaled(loader, "weight")
+        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight_packed", |l| {
+            ignore_inputs(l);
+            l.field("scale", "weight_global_scale", T::load)
+        })
     }
 }
 
-impl<In: AxisName, Out: AxisName, A, X: Memory> Load
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Early<A, X>, Chip, X>
+/// A ModelOpt projection of BF16 inputs, whose weight tensor scale multiplies the reduced sum.
+impl<In: AxisName, Out: AxisName, W, S: Load, T: Load> Load
+    for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) }, (T, ())>
 where
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
-    Early<A, X>: Load,
+    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
+        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4_block_scaled(loader, "weight_packed")
+        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight", |l| {
+            ignore_inputs(l);
+            Ok((l.field("scale", "weight_scale_2", T::load)?, ()))
+        })
     }
 }
 
-impl<In: AxisName, Out: AxisName, A, X: Memory> Load
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Summed<A, X>, Chip, X>
+/// The scale of the reduced sum, then those that quantize the inputs and restore them.
+fn late_scales(
+    loader: &mut Loader<'_>,
+) -> Result<
+    (
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+    ),
+    Error,
+> {
+    let [input, weight] = nvfp4_scales(loader, ["input_scale", "weight_scale_2"])?;
+    let global = 1.0 / input;
+    Ok((
+        ready_vec(nvfp4_factor::<Chip>(input * weight).into_vec()),
+        ready_vec(nvfp4_factor::<Chip>(global).into_vec()),
+        ready_vec(nvfp4_factor::<Chip>(1.0 / global).into_vec()),
+    ))
+}
+
+/// A ModelOpt projection whose inputs quantize too, by the checkpoint's calibrated input scale.
+impl<In: AxisName, Out: AxisName, W, S: Load, T> Load
+    for Scaled<
+        W,
+        S,
+        { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+        (T, InputScales<T>),
+    >
 where
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>: Load,
-    Summed<A, X>: Load,
+    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
+        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
+    (T, T, T): Target<(
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4_block_scaled(loader, "weight_packed")
+        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight", |l| {
+            let (output, global, restore) = load_triple(l, late_scales)?;
+            Ok((output, InputScales { global, restore }))
+        })
     }
 }
 
-impl Load for fp8::Block {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for fp8::Cancelled {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
+// Scaled in a device layout
 
 fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
@@ -302,232 +330,97 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
     ))
 }
 
-impl<In: M + 'static, Out: M + 'static, W> Load for fp8::ChannelScaled<In, Out, W, (), fp8::Block>
+impl<In: M + 'static, Out: M + 'static, W> Load
+    for Scaled<W, (), { Quantization::FP8_BLOCK }, Shape<In, Out>>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let codes = load_host(loader, exact_folded_reader::<In, Out>)?;
-        Ok(Self::new(codes, ()))
+        Ok(Self {
+            codes: load_host(loader, exact_folded_reader::<In, Out>)?,
+            scales: (),
+            extra: PhantomData,
+        })
     }
 }
 
 impl<In: M + 'static, Heads: AxisName, Head: AxisName, W> Load
-    for fp8::ChannelScaled<In, m![Heads, Head], W, fp8::Cancelled, fp8::Block>
+    for Scaled<W, Cancelled, { Quantization::FP8_BLOCK }, Shape<In, m![Heads, Head]>>
 where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let codes = load_host(loader, cancelled_folded_reader::<In, Heads, Head>)?;
-        Ok(Self::new(codes, fp8::Cancelled))
+        Ok(Self {
+            codes: load_host(loader, cancelled_folded_reader::<In, Heads, Head>)?,
+            scales: Cancelled,
+            extra: PhantomData,
+        })
     }
 }
 
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Source<f32, Chip, L>, fp8::Block>
+/// Block scales folded under each output row's largest, the one scale a row keeps.
+impl<In: M + 'static, Out: M + 'static, W, S: Leaf<Scalar = f32>> Load
+    for Scaled<W, S, { Quantization::FP8_BLOCK }, Shape<In, Out>>
 where
-    (W, Source<f32, Chip, L>): Target<(
+    (W, S): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
         HostReader<f32, m![{ Chip }, { Out }]>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Block>
-where
-    (W, Option<Source<f32, Chip, L>>): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<f32, m![{ Chip }, { Out }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-fn channel_f32_reader<In: M + 'static, Out: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<f32, m![{ Chip }, { Out }]>,
-    ),
-    Error,
-> {
-    let (codes, rows) = fp8_channels::<In, Out>(loader)?;
-    Ok((
-        replicated::<Chip, _, _>(codes),
-        replicated::<Chip, _, _>(rows),
-    ))
-}
-
-fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<bf16, m![{ Chip }, { Out }]>,
-    ),
-    Error,
-> {
-    let (codes, rows) = fp8_channels_bf16::<In, Out>(loader)?;
-    Ok((
-        replicated::<Chip, _, _>(codes),
-        replicated::<Chip, _, _>(rows),
-    ))
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Source<f32, Chip, L>, fp8::Channel>
-where
-    (W, Source<f32, Chip, L>): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<f32, m![{ Chip }, { Out }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Channel>
-where
-    (W, Option<Source<f32, Chip, L>>): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<f32, m![{ Chip }, { Out }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Source<bf16, Chip, L>, fp8::Channel>
-where
-    (W, Source<bf16, Chip, L>): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<bf16, m![{ Chip }, { Out }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
-    for fp8::ChannelScaled<In, Out, W, Option<Source<bf16, Chip, L>>, fp8::Channel>
-where
-    (W, Option<Source<bf16, Chip, L>>): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-        HostReader<bf16, m![{ Chip }, { Out }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
-        Ok(Self::new(codes, scales))
-    }
-}
-
-// nvfp4
-
-impl Load for W4A16 {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.ignore("input_scale");
-            l.ignore("input_global_scale");
-            Ok(Self)
+        Ok(Self {
+            codes,
+            scales,
+            extra: PhantomData,
         })
     }
 }
 
-fn load_global_scale<A: Load, Mode, X: Memory>(
-    loader: &mut Loader<'_>,
-) -> Result<GlobalScale<A, Mode, X>, Error>
-where
-    Held<X>: Load,
-{
-    loader.strict(|l| {
-        let mut children = Children::default();
-        let input = children.ask(l.field("input", "", A::load))?;
-        let scale = children.ask(l.field("scale", "weight_global_scale", Held::<X>::load))?;
-        children
-            .node(input.zip(scale))
-            .map(|(input, scale)| GlobalScale::new(input, scale))
-    })
+/// A scalar that holds a checkpoint's channel scales exactly.
+trait ChannelScale: MaterializableScalar + Copy {
+    fn channels<In: M + 'static, Out: M + 'static>(
+        loader: &mut Loader<'_>,
+    ) -> Result<(RawReader<f8e4m3>, RawReader<Self>), Error>;
 }
 
-impl<A: Load, X: Memory> Load for Early<A, X>
-where
-    Held<X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_global_scale(loader)
+impl ChannelScale for f32 {
+    fn channels<In: M + 'static, Out: M + 'static>(
+        loader: &mut Loader<'_>,
+    ) -> Result<(RawReader<f8e4m3>, RawReader<Self>), Error> {
+        fp8_channels::<In, Out>(loader)
     }
 }
 
-impl<A: Load, X: Memory> Load for Summed<A, X>
-where
-    Held<X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_global_scale(loader)
+impl ChannelScale for bf16 {
+    fn channels<In: M + 'static, Out: M + 'static>(
+        loader: &mut Loader<'_>,
+    ) -> Result<(RawReader<f8e4m3>, RawReader<Self>), Error> {
+        fp8_channels_bf16::<In, Out>(loader)
     }
 }
 
-impl<X: Memory> Load for Late<W4A16, X>
+impl<In: M + 'static, Out: M + 'static, W, S: Leaf<Scalar: ChannelScale>> Load
+    for Scaled<W, S, { Quantization::Fp8Channel }, Shape<In, Out>>
 where
-    Held<X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let input = l.field("input", "", W4A16::load)?;
-            let scale = l.field("scale", "weight_scale_2", Held::<X>::load)?;
-            Ok(Self::new(input, scale))
-        })
-    }
-}
-
-fn late_w4a4_reader(
-    loader: &mut Loader<'_>,
-) -> Result<
-    (
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-    ),
-    Error,
-> {
-    let [input, weight] = nvfp4_scales(loader, ["input_scale", "weight_scale_2"])?;
-    let global = 1.0 / input;
-    Ok((
-        ready_vec(nvfp4_factor::<Chip>(input * weight).into_vec()),
-        ready_vec(nvfp4_factor::<Chip>(global).into_vec()),
-        ready_vec(nvfp4_factor::<Chip>(1.0 / global).into_vec()),
-    ))
-}
-
-impl<X: Memory> Load for Late<W4A4<X>, X>
-where
-    (Held<X>, Held<X>, Held<X>): Target<(
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
-        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+    (W, S): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<S::Scalar, m![{ Chip }, { Out }]>,
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (scale, global, restore) = load_triple(loader, late_w4a4_reader)?;
-        Ok(Self::new(W4A4 { global, restore }, scale))
+        let (codes, scales) = load_pair(loader, |l| {
+            let (codes, scales) = S::Scalar::channels::<In, Out>(l)?;
+            Ok((
+                replicated::<Chip, _, m![{ Chip }, { m![{ Out }, { In }] }]>(codes),
+                replicated::<Chip, _, m![{ Chip }, { Out }]>(scales),
+            ))
+        })?;
+        Ok(Self {
+            codes,
+            scales,
+            extra: PhantomData,
+        })
     }
 }
 
@@ -865,8 +758,11 @@ mod tests {
     ];
 
     /// A channel-scaled projection of `In`-wide rows to `Out` features.
-    type Projection<In, Out, X = Dram> =
-        BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>;
+    type Projection<In, Out, X = Dram> = Scaled<
+        <X as Memory>::Tensor<f8e4m3, Chip, m![Out, In]>,
+        <X as Memory>::Tensor<f32, Chip, m![Out, 1 # 8]>,
+        { Quantization::Fp8Channel },
+    >;
 
     /// A weight's codes and the FP32 bytes of its row scales.
     type Held = (Vec<u8>, Vec<u8>);
@@ -906,10 +802,10 @@ mod tests {
     ) -> Held {
         let resident = load::<Projection<In, Out>>(projection, device).unwrap();
         let host = download::<Projection<In, Out>>(&resident, device).unwrap();
-        let lanes = bytes(&host.weight_scale);
+        let lanes = bytes(&host.scales);
         let scales = lanes.chunks_exact(8 * size_of::<f32>());
         let scales = scales.flat_map(|lanes| &lanes[..size_of::<f32>()]);
-        (bytes(&host.weight), scales.copied().collect())
+        (bytes(&host.codes), scales.copied().collect())
     }
 
     /// The projection `name` of layer 0, loaded alone from `source` and read back from HBM.
@@ -946,7 +842,7 @@ mod tests {
                     Ok((format!("{name}.weight"), stored))
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
-            let source = View::from_tensors(&stored).quantized(Quantization::Fp8PerTensor)?;
+            let source = View::from_tensors(&stored).quantized(Quantization::Fp8Tensor)?;
             let projection = load_at::<Projection<Hidden, Pairs, Storage>>(source, "k_proj")
                 .expect("a load reads no value");
             stage::<Projection<Hidden, Pairs>>(&projection)
@@ -957,13 +853,9 @@ mod tests {
         ));
         let projection = quantized(2.0)?;
         let code = f8e4m3::to_buf(&[f8e4m3::from_f32(224.0)]);
-        assert!(
-            bytes(&projection.weight)
-                .iter()
-                .all(|&held| held == code[0])
-        );
+        assert!(bytes(&projection.codes).iter().all(|&held| held == code[0]));
         let scale = (2.0_f32 / 448.0).to_le_bytes();
-        let scales = bytes(&projection.weight_scale);
+        let scales = bytes(&projection.scales);
         assert!(scales.chunks_exact(32).all(|lanes| lanes[..4] == scale));
         Ok(())
     }
@@ -992,7 +884,7 @@ mod tests {
         let checkpoint = checkpoint();
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let device = &mut device;
-        for (quantization, expected) in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel]
+        for (quantization, expected) in [Quantization::Fp8Tensor, Quantization::Fp8Channel]
             .into_iter()
             .zip(LAYER)
         {
@@ -1016,7 +908,7 @@ mod tests {
                 l.strict(|l| {
                     l.ignore("down_proj");
                     let names = ["gate_proj", "up_proj"];
-                    load_joined_block_scaled::<Hidden, GateUp, Chip, Storage, 2>(l, names)
+                    load_joined::<Hidden, GateUp, Chip, _, _, 2>(l, names)
                 })
             });
             let (codes, scales) = held(&fused.unwrap(), device);

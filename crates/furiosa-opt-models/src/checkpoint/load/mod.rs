@@ -8,10 +8,10 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
-use furiosa_opt_kernels::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 

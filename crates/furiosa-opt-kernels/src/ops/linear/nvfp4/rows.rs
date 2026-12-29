@@ -5,7 +5,7 @@
 //!   tensor registers as the lanes of one contraction; a slice holds one part of every row.
 //! - Each slice owns consecutive output rows over its part, restored in tiles of up to twelve
 //!   rows, each tile in one pass whose block scales fit the vector registers.
-//! - W4A4 inputs quantize a batch of eight rows as one row, each row under its own block
+//! - Quantized inputs quantize a batch of eight rows as one row, each row under its own block
 //!   scales; BF16 inputs enter as they are.
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
@@ -20,13 +20,10 @@ use crate::ops::linear::quantize::{Group, Quantization};
 use crate::ops::linear::tiling;
 use crate::ops::normalization::Spread;
 use crate::tensor::live::Live;
-use crate::tensor::memory::Memory;
 use crate::tensor::quantization::{
-    BlockScaled,
-    nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16},
+    self, GroupScales, InputScales, ScalePoint, Scaled, TensorScale,
 };
 use crate::{Module, tensor::parallel::Chip};
-use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// A launch's rows, each one contiguous feature vector.
@@ -103,7 +100,7 @@ type Batched<I, R> = Quantization<
 type Scalar<I, O> = VrfTensor<f32, Chip, Clusters<O>, Owners<I, O>, m![1 # 8]>;
 
 /// BF16 rows enter the contraction as they are.
-impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for W4A16 {
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for () {
     type Output = Staged<I, O, R>;
 
     fn forward(&self, _: &mut Device, (_, rows): (Live<(), R>, Staged<I, O, R>)) -> Self::Output {
@@ -113,11 +110,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>
 
 /// The live rows with each element replaced by its E2M1 code times its block's E4M3 scale, every
 /// row under its own block scales, as the single-row quantizer does.
-impl<I: AxisName, O: AxisName, R: AxisName, Space: Memory> Module<(Live<(), R>, Staged<I, O, R>)>
-    for W4A4<Space>
-where
-    Held<Space>: Borrow<Scale>,
-{
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for InputScales {
     type Output = Staged<I, O, R>;
 
     fn forward(
@@ -129,8 +122,8 @@ where
         // names it.
         let (global, restore): (Scalar<I, O>, Scalar<I, O>) = unsafe {
             (
-                broadcast(device, self.global.borrow()).reshape(),
-                broadcast(device, self.restore.borrow()).reshape(),
+                broadcast(device, &self.global).reshape(),
+                broadcast(device, &self.restore).reshape(),
             )
         };
         let mut quantize = |device: &mut Device, batch: usize| {
@@ -156,12 +149,15 @@ where
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, Space: Memory> Module<(Live<(), R>, &Rows<R, I>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
+impl<I: AxisName, O: AxisName, R: AxisName, A, const Q: quantization::Quantization>
+    Module<(Live<(), R>, &Rows<R, I>)>
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >
 where
-    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Rows<R, O>;
@@ -178,13 +174,24 @@ where
 
 /// The live rows of a launch on chip through one projection, into the feature slices the next
 /// projection reads; the projected rows keep the launch's live rows.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, Space: Memory>
-    Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
+impl<
+    'x,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    A,
+    C: M,
+    S: M,
+    F: M,
+    const Q: quantization::Quantization,
+> Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >
 where
-    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -201,15 +208,28 @@ where
 
 /// The live rows of a launch read in place from any on-chip placement through one projection,
 /// into the feature slices the next projection reads.
-impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, Space: Memory>
+impl<
+    'v,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    A,
+    C: M,
+    S: M,
+    E: M,
+    const Q: quantization::Quantization,
+>
     Module<(
         Live<PhantomData<R>, R>,
         DmTensorView<'v, bf16, Chip, C, S, E>,
-    )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
+    )>
+    for Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >
 where
-    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Space>: Borrow<Scale>,
     A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
@@ -228,12 +248,13 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, A, Space: Memory>
-    BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Space>, Chip, Space>
-where
-    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Space>: Borrow<Scale>,
+impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
+    Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        Q,
+        (TensorScale, A),
+    >
 {
     /// The live rows of `staged` in their output owners, each holding its part of every row: each
     /// weight tile restores once for all, and rows past them are unread padding.
@@ -286,7 +307,7 @@ where
                     tile: usize|
          -> Coded<Clusters<O>, Owners<I, O>, Elements<I, O>, Part<I>> {
             (
-                self.codes()
+                self.codes
                     .view()
                     .tile::<Tiles<I, O>, 1, m![
                         O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements<
@@ -295,7 +316,7 @@ where
                         > } # ({ Block<I, O> }), I
                     ]>(tile)
                     .to_dm(&mut device.tdma),
-                self.scales()
+                self.scales
                     .view()
                     .tile::<Tiles<I, O>, 1, m![
                         O / (O / 2), O % (O / 2) / ({ Block<I, O> }), { Elements<
@@ -311,6 +332,14 @@ where
             Self::restore::<_, _, _, _, m![1], Elements<I, O>, _, _>(device, coded, |values| values)
         };
         const {
+            assert!(matches!(
+                Q,
+                quantization::Quantization::Nvfp4 {
+                    group: 16,
+                    scale: ScalePoint::Late,
+                    ..
+                }
+            ));
             assert!(
                 I::SIZE > 0
                     && O::SIZE > 0
@@ -325,8 +354,8 @@ where
         let batches = live.count::<Batch<R>>();
         // SAFETY: relabels each slice's input part as its 16-input blocks.
         let staged: Staged<I, O, R> = self
-            .contract
-            .input
+            .extra
+            .1
             .forward(&mut *device, (live, unsafe { staged.reshape() }));
         // SAFETY: the inverse of the relabel above.
         let rows: DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]> =
@@ -367,7 +396,7 @@ where
         }
         // SAFETY: every slice holds the same broadcast value, so any partition names it.
         let scale: VrfTensor<f32, Chip, Clusters<O>, Reduced<I, O>, m![1 # 8]> =
-            unsafe { broadcast(device, self.contract.scale.borrow()).reshape() };
+            unsafe { broadcast(device, &self.extra.0).reshape() };
         let scaled = device
             .main
             .begin(sums.view())
@@ -417,7 +446,7 @@ where
 /// switch ring, far cheaper than a DMA into each slice.
 fn broadcast(
     device: &mut Device,
-    value: &Scale,
+    value: &TensorScale,
 ) -> VrfTensor<f32, Chip, m![2], m![256], m![1 # 8]> {
     let in_dm: DmTensor<f32, Chip, m![2], m![1 # 256], m![1 # 8]> = value.to_dm(&mut device.tdma);
     device
@@ -434,6 +463,7 @@ mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
     use crate::ops::lanes::{Eight, Sixteen};
+    use crate::tensor::quantization::{Activations, Quantization};
     use crate::tensor::{
         live::{Live, tests::count},
         scalar::Value,
@@ -448,7 +478,12 @@ mod tests {
     fn projected<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
         rows: &Value,
-        linear: &BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A4>>,
+        linear: &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+            (TensorScale, InputScales),
+        >,
         input: &Rows<R, I>,
     ) -> Rows<R, O> {
         linear.forward(&mut *device, (Live::<(), R>::read(rows), input))
@@ -458,7 +493,12 @@ mod tests {
     fn resident<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
         rows: &Value,
-        linear: &BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A16>>,
+        linear: &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+            (TensorScale, ()),
+        >,
         input: &Rows<R, I>,
     ) -> Rows<R, O> {
         let value = input.to_dm(&mut device.tdma);
@@ -496,7 +536,12 @@ mod tests {
     /// The live rows' outputs, rows past `live` being NaN on input.
     async fn run<I: AxisName, O: AxisName, R: AxisName>(
         device: &mut Device,
-        linear: &BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<W4A4>>,
+        linear: &Scaled<
+            HbmTensor<f4e2m1, Chip, m![O, I]>,
+            HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+            { Quantization::nvfp4(Activations::Fp4, ScalePoint::Late) },
+            (TensorScale, InputScales),
+        >,
         input: &[bf16],
         live: usize,
     ) -> Vec<bf16> {
@@ -667,9 +712,13 @@ mod tests {
             .map(|at| f8e4m3::from_f32([1.0, 1.25, 0.75, 2.0][at % 4]))
             .collect();
         let weight_scale_2 = 0.1f32;
-        let linear =
-            projection::<Input, Output, _>(&mut device, &codes, &scales, W4A16, weight_scale_2)
-                .await;
+        let linear = projection::<
+            Input,
+            Output,
+            _,
+            { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) },
+        >(&mut device, &codes, &scales, (), weight_scale_2)
+        .await;
         // Sixteenths from -1.875 to 1.875, so every product and sum is exact in FP32; row 0 puts
         // 1 and -1 under the first two codes, whose sum -0.5 cancels.
         let mut input: Vec<f32> = (0..Eight::SIZE * Input::SIZE)

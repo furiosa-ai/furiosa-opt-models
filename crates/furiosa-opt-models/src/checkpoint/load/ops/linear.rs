@@ -7,9 +7,9 @@ use furiosa_opt_kernels::ops::linear::modulation::{self, HeadModulation, Modulat
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::output::{self, Output};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::panels::{self, Panels};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::qkv::{self, QkvProjection};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Scales, Weights, mlp};
+use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Weights, mlp};
 use furiosa_opt_kernels::ops::linear::split::{
-    Biased, Embedding, Frequency, Precise, Resident, TimeEmbedding,
+    Biased, Embedding, Frequency, Precise, Resident, Sides, Stacked, TimeEmbedding,
 };
 use furiosa_opt_kernels::ops::linear::{Affine, Blocked, Linear, PerHead};
 use furiosa_opt_kernels::ops::swiglu::{
@@ -20,8 +20,7 @@ use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_kernels::tensor::quantization::{
-    BlockScaled, ProjectionPart, fp8, nvfp4,
-    split::{Sides, Stacked},
+    Activations, ProjectionPart, Quantization, ScalePoint, Scaled, Shape,
 };
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
@@ -351,47 +350,36 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     )
 }
 
-// nvfp4::tiled::Scales
-
 fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 8]>, Error> {
     let [_, output] = nvfp4_scales(loader, ["input_scale", "weight_scale_2"])?;
     Ok(ready_vec(vec![output, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
 }
 
-impl<X: Memory> Load for Scales<X>
-where
-    nvfp4::Held<X>: Target<HostReader<f32, m![1 # 8]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let output = l.field("output", "", |l| load_host(l, tiled_scale_reader))?;
-            Ok(Self { output })
-        })
-    }
-}
-
 // nvfp4::tiled::Weights
 
-impl<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: Memory> Load
-    for BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<X>, Chip, X, W>
+impl<I: AxisName, O: AxisName, W, B, T> Load
+    for Scaled<W, B, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) }, (T, Shape<I, O>)>
 where
-    X::Tensor<f4e2m1, Chip, W>: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
-    X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
-    Scales<X>: Load,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
+    B: Target<HostReader<f8e4m3, m![O, I / 16]>>,
+    T: Target<HostReader<f32, m![1 # 8]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", |l| {
+            let codes = children.ask(l.field("codes", "weight", |l| {
                 load_host(l, nvfp4_codes::<Chip, I, O>)
             }))?;
-            let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
+            let scales = children.ask(l.field("scales", "weight_scale", |l| {
                 load_host(l, tiled_blocks_reader::<I, O>)
             }))?;
-            let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
-            let ((weight, weight_scale), contract) =
-                children.node(weight.zip(weight_scale).zip(contract))?;
-            Ok(BlockScaled::new(weight, weight_scale, contract))
+            let extra = children.ask(l.field("extra", "", |l| load_host(l, tiled_scale_reader)))?;
+            let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
+            Ok(Self {
+                codes,
+                scales,
+                extra: (extra, PhantomData),
+            })
         })
     }
 }
@@ -653,26 +641,20 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, X: Memory> Load
+impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, CG, SG, CD, SD> Load
     for swiglu::Mlp<
         H,
         I,
-        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, X>>,
-        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, X>>,
+        Linear<H, G, Chips, Scaled<CG, SG, { Quantization::Fp8Channel }>>,
+        Linear<DIn, H, Chips, Scaled<CD, SD, { Quantization::Fp8Channel }>>,
     >
 where
     swiglu::Down<I>: AxisName,
-    (
-        X::Tensor<f8e4m3, Chips, m![G, H]>,
-        X::Tensor<f32, Chips, m![G, 1 # 8]>,
-    ): Target<(
+    (CG, SG): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
         HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,
     )>,
-    (
-        X::Tensor<f8e4m3, Chips, m![H, DIn]>,
-        X::Tensor<f32, Chips, m![H, 1 # 8]>,
-    ): Target<(
+    (CD, SD): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![H, DIn] }]>,
         HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
     )>,
@@ -681,17 +663,15 @@ where
         load_swiglu(
             loader,
             |l| {
-                quantization::load_joined_block_scaled::<H, G, Chips, X, 2>(
-                    l,
-                    ["gate_proj", "up_proj"],
+                quantization::load_joined::<H, G, Chips, _, _, 2>(l, ["gate_proj", "up_proj"]).map(
+                    |weight| Linear {
+                        affine: Affine::new(weight, ()),
+                        shape: PhantomData,
+                    },
                 )
-                .map(|weight| Linear {
-                    affine: Affine::new(weight, ()),
-                    shape: PhantomData,
-                })
             },
             |l| {
-                quantization::load_joined_block_scaled::<DIn, H, Chips, X, 1>(l, ["down_proj"]).map(
+                quantization::load_joined::<DIn, H, Chips, _, _, 1>(l, ["down_proj"]).map(
                     |weight| Linear {
                         affine: Affine::new(weight, ()),
                         shape: PhantomData,
@@ -789,8 +769,8 @@ impl<H: AxisName, I: AxisName, WF, SF, WD0, WD1, SD> Load
     for swiglu::Mlp<
         H,
         I,
-        fp8::ChannelScaled<m![H], m![Term, I], WF, SF, fp8::Channel>,
-        fp8::ChannelScaled<m![I], m![H], (WD0, WD1), SD, fp8::Channel>,
+        Scaled<WF, SF, { Quantization::Fp8Channel }, Shape<m![H], m![Term, I]>>,
+        Scaled<(WD0, WD1), SD, { Quantization::Fp8Channel }, Shape<m![I], m![H]>>,
     >
 where
     swiglu::Down<I>: AxisName,
@@ -826,7 +806,11 @@ where
                         )),
                     ))
                 })?;
-                Ok(fp8::ChannelScaled::new(codes, scales))
+                Ok(Scaled {
+                    codes,
+                    scales,
+                    extra: PhantomData,
+                })
             },
             |l| {
                 let (full, tail, scales) = load_triple(l, |l| {
@@ -839,7 +823,11 @@ where
                         replicated::<Chip, _, m![{ Chip }, H]>(scales),
                     ))
                 })?;
-                Ok(fp8::ChannelScaled::new((full, tail), scales))
+                Ok(Scaled {
+                    codes: (full, tail),
+                    scales,
+                    extra: PhantomData,
+                })
             },
         )
     }

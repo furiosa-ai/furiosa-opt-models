@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::ops::vector;
-use crate::tensor::quantization::fp8::Channel;
+use crate::tensor::quantization::Quantization;
 
-pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, Channel, bf16>;
+pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, { Quantization::Fp8Channel }, bf16>;
 pub type StoredIn<Hidden, QWidth, Space = Dram> =
-    super::StoredIn<Hidden, QWidth, Channel, bf16, Space>;
+    super::StoredIn<Hidden, QWidth, { Quantization::Fp8Channel }, bf16, Space>;
 
 axes![Wave = 16];
 pub(super) type DecodePartial<H, Q, R> =

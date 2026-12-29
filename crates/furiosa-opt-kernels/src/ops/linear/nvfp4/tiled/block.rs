@@ -1,10 +1,9 @@
 //! Exact NVFP4 restoration shared by tiled projections. Each local feature run consists of
 //! whole 16-feature blocks; BF16 holds E2M1 code times E4M3 block scale exactly.
-use super::Scales;
 pub(crate) use crate::ops::pointwise::Flat;
 use crate::ops::vector;
 use crate::tensor::parallel::Chip;
-use crate::tensor::quantization::nvfp4::Scale;
+use crate::tensor::quantization::TensorScale;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 
@@ -15,7 +14,7 @@ type Register<E, C, S> = VrfTensor<f32, Chip, C, S, Blocks<E>>;
 /// replicated DMA issues hundreds of tiny transfers for each scalar.
 pub(crate) fn scalar<C: M, S: M>(
     device: &mut Device,
-    value: &Scale,
+    value: &TensorScale,
 ) -> VrfTensor<f32, Chip, C, S, m![1 # 8]> {
     const {
         assert!(C::SIZE == 2 && matches!(S::SIZE, 32 | 256));
@@ -40,10 +39,10 @@ pub(crate) fn scalar<C: M, S: M>(
 /// Apply the tensor-scale product once, after every contraction partial has accumulated in FP32.
 pub(crate) fn finish<C: M, S: M, E: M + 'static>(
     device: &mut Device,
-    scales: &Scales,
+    scale: &TensorScale,
     input: DmTensor<f32, Chip, C, S, E>,
 ) -> DmTensor<bf16, Chip, C, S, E> {
-    let factor = scalar::<C, S>(device, &scales.output);
+    let factor = scalar::<C, S>(device, scale);
     // SAFETY: flatten the same contiguous local elements without changing chip/slice ownership.
     let input = unsafe { input.reshape::<Chip, C, S, m![{ Symbol<Flat<E>> }]>() };
     let stream = device

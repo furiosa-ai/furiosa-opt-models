@@ -54,12 +54,12 @@ impl<I: AxisName, O: AxisName> Panels<I, O> {
 
     pub(crate) fn load(&self, device: &mut Device, panel: usize) -> Packed<I, O> {
         (
-            self.weights.weight
+            self.weights.codes
                 .view()
                 .tile::<m![I / 1024], 1, m![I / 1024 = 1 # (I / 1024), O / (O / 64), I % 1024 / 128, O % (O / 64), I % 128]>(panel)
                 .to_dm(&mut device.tdma),
             self.weights
-                .weight_scale
+                .scales
                 .view()
                 .tile::<m![I / 1024], 1, m![I / 1024 = 1 # (I / 1024), O / (O / 64), I % 1024 / 128, O % (O / 64), I % 128 / 16]>(panel)
                 .to_dm(&mut device.tdma),

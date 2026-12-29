@@ -71,7 +71,7 @@ mod tests {
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
     use crate::tensor::Parameter;
     use crate::tensor::live::{self, Live};
-    use crate::tensor::quantization::fp8::Cancelled;
+    use crate::tensor::quantization::{self, Cancelled};
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -281,24 +281,27 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<QueryHeads>(device, &self.codes[0]).await,
-                        Cancelled,
-                    ),
+                    quantization::Scaled {
+                        codes: upload::<QueryHeads>(device, &self.codes[0]).await,
+                        scales: Cancelled,
+                        extra: PhantomData,
+                    },
                     (),
                 ),
                 key: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[1]).await,
-                        Cancelled,
-                    ),
+                    quantization::Scaled {
+                        codes: upload::<KvHeads>(device, &self.codes[1]).await,
+                        scales: Cancelled,
+                        extra: PhantomData,
+                    },
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::quantization::fp8::ChannelScaled::new(
-                        upload::<KvHeads>(device, &self.codes[2]).await,
+                    quantization::Scaled {
+                        codes: upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
-                    ),
+                        extra: PhantomData,
+                    },
                     (),
                 ),
             }

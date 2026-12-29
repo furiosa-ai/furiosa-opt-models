@@ -123,6 +123,27 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> fmt::Debu
     }
 }
 
+/// A leaf of a tree a load makes, whole or a partial update, by the tensor it stands for.
+pub(crate) trait Leaf {
+    type Scalar: MaterializableScalar;
+    type Chip: M + 'static;
+    type Element: M + 'static;
+}
+
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Leaf
+    for Source<D, Chip, Element>
+{
+    type Scalar = D;
+    type Chip = Chip;
+    type Element = Element;
+}
+
+impl<T: Leaf> Leaf for Option<T> {
+    type Scalar = T::Scalar;
+    type Chip = T::Chip;
+    type Element = T::Element;
+}
+
 /// Weight tree memory of a checkpoint: each leaf is a validated [`Source`] without bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Storage;

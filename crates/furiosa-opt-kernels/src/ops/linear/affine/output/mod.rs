@@ -35,6 +35,7 @@ mod tests {
     use crate::ops::normalization::span::Spill;
     use crate::ops::normalization::tests::random;
     use crate::tensor::live::{self, tests::count};
+    use crate::tensor::quantization::Scaled;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -210,16 +211,17 @@ mod tests {
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
         let quantized_weights = Affine::new(
-            crate::tensor::quantization::fp8::ChannelScaled::new(
-                HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
+            Scaled {
+                codes: HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
                     .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
                     .await
                     .unwrap(),
-                HostTensor::<f32, m![H]>::from_vec(channels)
+                scales: HostTensor::<f32, m![H]>::from_vec(channels)
                     .to_hbm(&mut device.pdma)
                     .await
                     .unwrap(),
-            ),
+                extra: PhantomData,
+            },
             (),
         );
         let run = async |device: &mut Device, p: &Stored<H, QWidth>, live: &Value, a: &Attended| {

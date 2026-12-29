@@ -3,11 +3,12 @@
 //! A size fixes its widths, its norm epsilon and its tying; a feature its kernels do not compute is
 //! refused. A longer declared context is served up to the compiled one.
 
-use super::quantization::{Quantization, Scheme};
+use super::quantization::QuantConfig;
 use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
 use crate::checkpoint::View;
 use furiosa_opt_kernels::models::decoder::{Attention, Shape, llama, qwen3};
+use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::Value;
@@ -119,8 +120,8 @@ pub(crate) enum Projections {
     Dense,
     /// BF16 weights that the load quantizes.
     AtLoad,
-    /// Weights the checkpoint stores quantized by a scheme.
-    Stored(Scheme),
+    /// Weights the checkpoint stores quantized.
+    Stored(Quantization),
 }
 
 impl Projections {
@@ -129,7 +130,7 @@ impl Projections {
         const DECLARED: &str = "config.json:quantization_config";
         let declared = source
             .declaration()?
-            .map(Quantization::read)
+            .map(QuantConfig::parse)
             .transpose()
             .map_err(|refusal| refusal.at(DECLARED))?;
         let unsupported = |name: &str, reason: String| {
@@ -138,8 +139,8 @@ impl Projections {
                 reason,
             })
         };
-        let scheme = declared.as_ref().map(|declared| declared.scheme);
-        match (self, scheme, source.quantization()) {
+        let stored = declared.as_ref().map(|declared| declared.quantization);
+        match (self, stored, source.quantization()) {
             (Self::Dense, None, None) | (Self::AtLoad, None, Some(_)) => return Ok(()),
             (Self::Stored(compiled), Some(found), None) if compiled == found => {}
             (_, Some(found), _) => {
@@ -164,11 +165,11 @@ impl Projections {
         let Some(declared) = declared else {
             return Ok(());
         };
-        // A block-scaled head is quantized too; the other schemes leave it in BF16.
-        let (excluded, kv_cache): (&[&str], _) = match declared.scheme {
-            Scheme::Block => (&[], false),
-            Scheme::ChannelToken => (&["lm_head"], false),
-            Scheme::Nvfp4 => (&["lm_head"], true),
+        // A block-scaled head is quantized too; the other forms leave it in BF16.
+        let (excluded, kv_cache): (&[&str], _) = match declared.quantization {
+            Quantization::Fp8Block { .. } => (&[], false),
+            Quantization::Fp8Tensor | Quantization::Fp8Channel => (&["lm_head"], false),
+            Quantization::Nvfp4 { .. } => (&["lm_head"], true),
         };
         let found: Vec<_> = declared.excluded.iter().map(String::as_str).collect();
         fixed("excluded modules", found.as_slice(), excluded)

@@ -242,12 +242,12 @@ fn last<H: AxisName, I: AxisName, R: AxisName>(
     weight: &Weight<H, I>,
     previous: &Both<I, R>,
     term: usize,
-    scales: &super::super::Scales,
+    scale: &TensorScale,
     mut current: Lanes<H, I, R>,
     rows: usize,
 ) -> (Ready<I, R>, Lanes<H, I, R>) {
     axes![Side = 2];
-    let factor = block::scalar::<Cluster<I>, Slices<I, R>>(device, &scales.output);
+    let factor = block::scalar::<Cluster<I>, Slices<I, R>>(device, scale);
     let mut part = Part::<I, R>::new();
     let mut output = Ready::new();
     let waves = rows.div_ceil(128);
@@ -377,7 +377,7 @@ pub(super) fn sweep<H: AxisName, I: AxisName, R: AxisName, const INVARIANT: bool
         &g3,
         &b2,
         0,
-        &gate.weights.contract,
+        &gate.weights.extra.0,
         first,
         rows,
     );
@@ -388,7 +388,7 @@ pub(super) fn sweep<H: AxisName, I: AxisName, R: AxisName, const INVARIANT: bool
         &u3,
         &b2,
         1,
-        &up.weights.contract,
+        &up.weights.extra.0,
         first,
         rows,
     );
