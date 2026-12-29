@@ -7,8 +7,8 @@
 
 use pyo3_stub_gen::TypeInfo;
 use pyo3_stub_gen::generate::{
-    ClassDef, MethodDef, MethodType, Module, ModuleReExport, Parameter, ParameterDefault,
-    Parameters,
+    ClassDef, EnumDef, MemberDef, MethodDef, MethodType, Module, ModuleReExport, Parameter,
+    ParameterDefault, Parameters,
 };
 use pyo3_stub_gen::pyproject::PyProject;
 use pyo3_stub_gen::type_info::ParameterKind;
@@ -58,6 +58,12 @@ fn main() -> pyo3_stub_gen::Result<()> {
         .join(package);
     let mut paths = Vec::new();
     for (name, module) in &mut info.modules {
+        let enums = std::mem::take(&mut module.enum_);
+        (module.class).extend(
+            enums
+                .into_iter()
+                .map(|(id, variants)| (id, native(variants))),
+        );
         let submodule = name.strip_prefix(&format!("{package}."));
         let receivers = match submodule {
             None => type_package(module),
@@ -297,6 +303,29 @@ fn type_components(module: &mut Module) -> Vec<Receivers> {
         }
     }
     receivers
+}
+
+/// The class a native enum is at run time: no `enum.Enum`, its variants attributes of its own type.
+fn native(variants: EnumDef) -> ClassDef {
+    let member = |&(name, doc): &(&'static str, &'static str)| MemberDef {
+        name,
+        r#type: TypeInfo::unqualified(&format!("typing.ClassVar[{}]", variants.name)),
+        doc,
+        default: None,
+        deprecated: None,
+    };
+    ClassDef {
+        name: variants.name,
+        module: variants.module,
+        doc: variants.doc,
+        attrs: variants.variants.iter().map(member).collect(),
+        getter_setters: Default::default(),
+        methods: Default::default(),
+        bases: Vec::new(),
+        classes: Vec::new(),
+        match_args: None,
+        subclass: false,
+    }
 }
 
 fn class<'a>(module: &'a mut Module, name: &str) -> &'a mut ClassDef {

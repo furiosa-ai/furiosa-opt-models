@@ -3,7 +3,6 @@
 
 import builtins
 import collections.abc
-import enum
 import typing
 
 import numpy
@@ -927,6 +926,22 @@ class Placement:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class Quantization:
+    r"""
+    The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
+    codes, restored to BF16 before each contraction.
+    """
+
+    FP8_PER_TENSOR: typing.ClassVar[Quantization]
+    r"""
+    One scale per projection, shared by the projections of one input that vLLM fuses.
+    """
+    FP8_PER_CHANNEL: typing.ClassVar[Quantization]
+    r"""
+    One scale per output channel.
+    """
+
+@typing.final
 class Submitted:
     r"""
     A submitted copy between host and device memory, or within device memory. It runs to its end
@@ -1285,19 +1300,3 @@ class Vision(typing.Generic[_M]):
         r"""
         Alias for `forward(device, inputs)`.
         """
-
-@typing.final
-class Quantization(enum.Enum):
-    r"""
-    The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
-    codes, restored to BF16 before each contraction.
-    """
-
-    FP8_PER_TENSOR = ...
-    r"""
-    One scale per projection, shared by the projections of one input that vLLM fuses.
-    """
-    FP8_PER_CHANNEL = ...
-    r"""
-    One scale per output channel.
-    """
