@@ -107,8 +107,7 @@ impl<'a> Tree<'a> {
             });
         }
         let parameters = || input.generics.type_params();
-        let memory =
-            parameters().find(|p| bounds(p, &input.generics).any(|bound| is_memory(bound)));
+        let memory = parameters().find(|p| bounds(p, &input.generics).any(is_memory));
         let memory = memory.map(|parameter| &parameter.ident);
         let owned = parameters()
             .filter(|p| bounds(p, &input.generics).next().is_none())

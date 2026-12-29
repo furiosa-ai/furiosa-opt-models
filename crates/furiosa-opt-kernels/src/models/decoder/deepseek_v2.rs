@@ -20,7 +20,7 @@ use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::swiglu;
 use crate::ops::{
-    attention::geometry::latent,
+    attention::latent,
     linear::{Affine, Experts},
     normalization::RmsNorm,
     rotary,

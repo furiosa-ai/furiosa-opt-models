@@ -55,20 +55,21 @@ pub type Causal<X> = decoder::ForCausalLM<
 >;
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-type Tree<X> = language::Decoder<
-    Embedding<
-        Vocabulary,
-        Hidden,
-        Chip,
-        Weight<
-            m![Vocabulary, Hidden],
+pub type Body<X = Dram> = language::Normalized<
+    language::Backbone<
+        Embedding<
+            Vocabulary,
+            Hidden,
             Chip,
-            <X as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
+            Weight<
+                m![Vocabulary, Hidden],
+                Chip,
+                <X as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
+            >,
         >,
+        Layer<(Depth<DEPTH>, X)>,
     >,
-    Layer<(Depth<DEPTH>, X)>,
     Norm<X>,
-    qwen3::LmHead<Size<"8B">, X>,
 >;
 pub type Layer<X = Dram> = PreNorm<
     attention::Cached<
@@ -83,7 +84,6 @@ pub type Layer<X = Dram> = PreNorm<
     Norm<X>,
     Add,
 >;
-pub type Body<X = Dram> = Tree<X>::Body;
 pub type Qkv<X = Dram> = Projection<
     QkvProjection<Hidden, QWidth, X>,
     QkvProjection<Hidden, KvWidth, X>,
