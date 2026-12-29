@@ -4,13 +4,13 @@ Add a model whose leaf operations already have kernels.
 If one is missing, add it first, as the conditional first step below describes.
 The composition example is Mistral NeMo, and the later steps follow the Qwen3 files; to write the composition itself, see [Model composition](compose.md).
 
-A model whose kind is already scheduled takes three edits: its file in `models/`, its checks and loads in `checkpoint/`, and its row in `registry/mod.rs`.
+A model whose layers the decoder family's loop already runs takes three edits: its file in `models/`, its checks and loads in `checkpoint/`, and its row in `registry/mod.rs`.
 
 | Step | File |
 |---|---|
-| Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/`, see [Writing a kernel](kernel.md) |
+| Add missing leaf ops (if needed) | `crates/furiosa-opt-kernels/src/ops/functional/`, see [Writing a kernel](kernel.md) |
 | Define the composition | `crates/furiosa-opt-kernels/src/models/<kind>/<model type>.rs` |
-| Schedule it | [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) |
+| Schedule it (if needed) | The model type's file, or [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) |
 | Validate its config | [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) |
 | Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
 | Wire it into `furiosa-opt-models` | `crates/furiosa-opt-models/src/model/decoder/mod.rs` |
@@ -21,8 +21,8 @@ A model whose kind is already scheduled takes three edits: its file in `models/`
 
 ## Add missing leaf ops
 
-Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/ops/`.
-Otherwise, write each missing operation as a leaf, following [Writing a kernel](kernel.md), before the composition uses it.
+Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/ops/functional/`.
+Otherwise, write each missing operation as a leaf over the primitives of `ops/primitives/`, following [Writing a kernel](kernel.md), before the composition uses it.
 A leaf that lacks a kernel still lets the model compile and load, but its first launch fails, so add the leaf before the first run.
 
 ## Define the composition
@@ -55,8 +55,17 @@ A decoder that mixes attention with recurrent layers holds them as `language::Hy
 
 ## Schedule it
 
-A decoder whose layer shape the schedule does not cut yet needs a `Cut` impl in [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
-Reuse the leaves' own phases (a projection's landing, a cache stage's store and reads); a new phase belongs to the leaf, not to the schedule.
+A model runs in one of the two forms that [Execution order](compose.md#execution-order) describes.
+
+To give a model a device schedule of its own, implement `Module` for `Optimized<M>` in the model type's file, where `M` is the finished model that the composition defines:
+
+- Write the schedule over leaf operations and primitives, and keep `M` unchanged: its tree holds the weights and defines what the schedule must compute.
+- Wrap the model only. A part that needs its own order, such as a layer, is a function the schedule calls.
+- When several sizes share the schedule, put it in one generic function and let each size supply its axes and tiling, as [`qwen3/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/dense.rs) does through [`dense/affine.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/dense/affine.rs).
+- Mark a `forward` over concrete types `#[inline]`, so that the crate that launches the model compiles it, not the kernel library.
+
+A decoder that runs by the family's loop, and whose layer shape the loop does not cut yet, needs a `Cut` impl in [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs): the steps its leaves take over one row tile, up to its attention's store and from its attention to its next input rows. The `Tokenwise` impls run those steps between the embedded rows and the final norm.
+Reuse the leaves' own phases (a projection's landing, a cache stage's store and reads); a new phase belongs to the leaf, not to the loop.
 A shape whose layers differ along the stack, such as a sliding-window layer between full ones, repeats one pattern of layer kinds; the loop runs the pattern unrolled and the periods rolled, so no branch picks a layer's kind at run time.
 
 ## Load its weights
@@ -75,7 +84,7 @@ A framework calls a model through the `Decoder` (or `Vision` / `Audio`) of `furi
 
 ## Add it to the registry
 
-In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(size, matcher)` entry in the matching kind module (`registry/decoder.rs`, `registry/encoder.rs`, or `registry/diffusion.rs`) for each concrete type, one per size, and bind it to the row of each upstream architecture name in `registry/mod.rs`.
+In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs), add an `Implementation::of::<Model>(size, matcher)` entry in the matching kind module (`registry/decoder.rs`, `registry/encoder.rs`, or `registry/diffusion.rs`) for each concrete type, one per size (`Optimized<Model>` where the model has a schedule of its own), and bind it to the row of each upstream architecture name in `registry/mod.rs`.
 The matcher in that kind module checks that the type serves a checkpoint and returns the prefix its tensors are read under.
 A type is listed once the registry has its size, matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
 [The model registry](compose.md#the-model-registry) states how a load chooses among them.

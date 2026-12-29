@@ -151,22 +151,29 @@ Components: `furiosa-opt-kernels`.
 
 ### Responsibility
 
-Pure device computation: numerical ops, reusable modules, sized model trees, and schedules.
+Pure device computation: numerical ops, reusable modules, sized model trees, and the order each model runs in.
 This layer has no checkpoint I/O, weight loading, host staging, serving, or Python dependency.
 
 ### Public surface and contracts
 
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers in one tensor for each leaf.
-- **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and `Backbone`. `models/` holds only the implemented models: sized definitions that fix constants and compose modules. An upstream architecture without one is listed in the registry alone.
-- **Execution order:** `models/decoder/tokenwise.rs` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
-- **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.
+- **Source layers:** the crate has four, and each names only the ones above it in this table ([Kinds of module](../develop/compose.md#kinds-of-module)). An upstream architecture without a sized definition in `models/` is listed in the registry alone.
+
+    | Layer | Holds |
+    | --- | --- |
+    | `tensor/` | Axes, mappings, memories, caches, live row counts and quantized weight forms |
+    | `ops/` | `primitives/`, the six device primitives `Contramap`, `Map`, `ZipWith`, `Fold`, `Scan` and `FlatMap`, then `functional/`, the leaf operations written over them, in eight domains named after `torch.nn.functional` |
+    | `modules/` | Reusable blocks such as `Attention`, `Residual`, and `Backbone` |
+    | `models/` | Sized definitions that fix constants and compose modules, and the order each runs in |
+
+- **Execution order:** `Optimized<M>` wraps a finished model `M` and runs all of it as one flat device schedule, over the same weights. A decoder without one, and any launch with adapters, runs by its family's loop ([Execution order](../develop/compose.md#execution-order)). Either order lies below `Module::forward`, so changing it never alters a serving signature.
 - **Launch boundary:** a kernel meets the host at the `#[device]` entry.
 
 ### Invariants
 
 - Shapes, dtypes, and mappings are checked at compile time. There is no CPU fallback.
-- Only leaf operations touch hardware ([Kinds of module](../develop/compose.md#kinds-of-module)).
+- Only the primitives of `ops/primitives/` run a pass of a Tensor Unit ([Kinds of module](../develop/compose.md#kinds-of-module)).
 - Modules own weights and never state, so one loaded tree serves any number of requests ([The `Module` contract](../develop/compose.md#the-module-contract)).
 
 ## End-to-end lifecycle
@@ -187,7 +194,7 @@ Compositions exist across model types, and a model runs once every layer below h
 
 | Layer | Holds | Blocks when |
 | --- | --- | --- |
-| `ops/` | One kernel per operation | A leaf operation has no kernel |
+| `ops/functional/` | One kernel per operation | A leaf operation has no kernel |
 | `modules/`, `models/` | Compositions, sized instances | No sized instance |
 | Registry | Concrete implementations for each `architecture` | The `architecture` is refused |
 | `furiosa-opt-models` | A `model_kind` entry point for each implementation | The entry point is missing |

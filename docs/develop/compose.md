@@ -40,12 +40,16 @@ The shape of the API follows from four choices.
 
 | Kind | Location | Examples |
 |---|---|---|
-| Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
+| Primitive | [`ops/primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/primitives/mod.rs) | `Contramap`, `Map`, `ZipWith`, `Fold`, `Scan`, `FlatMap` |
+| Leaf operation | [`ops/functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/functional/mod.rs) | `Add`, `RmsNorm`, `Linear` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
 | Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
 
-- Only leaves touch hardware.
-- A leaf implements `Module<Args>` over only the operands it uses.
+Each kind names only the kinds above it and the tensor types of `tensor/`, which all of them share.
+
+- Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
+- A leaf operation composes primitives into one mathematical function, and implements `Module<Args>` over only the operands it uses. The leaves are grouped as `torch.nn.functional` groups its functions: activation, attention, convolution, embedding, linear, normalization, rotary and routing.
+- Structural modules reach primitives only through leaf operations.
 - Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
@@ -145,18 +149,35 @@ A tree in `Lazy`, `Staged` or `Hbm` is what a model root in `host::Storage`, `ho
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder runs instead in the order its family's schedule writes, kept in [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
+A decoder, or any model with a schedule of its own, runs instead in an order written for the whole launch and kept apart from the tree: the tree says what is computed, the order says when.
+The order takes one of two forms:
+
+| Form | Where | Runs |
+|---|---|---|
+| [`Optimized<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model's own files, such as [`qwen3/dense.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/dense.rs) | The whole model `M` as one flat device schedule for its sizes |
+| The family's loop | [`models/decoder/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/tokenwise.rs) | Any pre-norm decoder whose layer has a `Cut`, in every projection form, and every decoder launch with adapters |
+
+### One schedule for a whole model
+
+`Optimized<M>` wraps a finished model, never one of its layers or steps, and adds no weight: it loads under the same checkpoint names as `M`.
+Its `Module` impl takes the launch's arguments and writes the layers out as plain loops over leaf operations and primitives, so weights land, rows store and passes run across the borders of the tree's modules.
+`M` stays the definition of what the schedule must compute.
+A family whose sizes differ only in axes and tiling writes the schedule once over a configuration trait, and each size fills in the types.
+
+### The family's loop
 
 Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
 `Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
 That work is a `Tokenwise`: the end of one part, a layer after its attention or the embedded rows, then the start of the next, a layer up to its attention's store or the final norm.
 A layer shape is cut at its attention, and its weights' landings are placed, only in its `Cut` impl, whose steps the `Tokenwise` impls run.
 
-- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the scheduler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
+### Rules for either form
+
+- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the device compiler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
 - **A device loop cannot carry a struct whose fields it also reads apart.** A period loop that carries a staging struct and reads the struct's own stored rows is refused with `Loop inputs/outputs contain duplicate tensor indices`; keep the rows in a place of their own.
 - **A capture-free closure is not a value on the device.** Passing one is refused with `unsupported aggregate constant`; split the step around the work instead.
-- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, so only the launches that run it compile it.
+- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, or mark a `forward` over concrete types `#[inline]`, so only the launches that run it compile it. This also keeps the kernel library's own build short: a concrete `forward` without `#[inline]` compiles every layer of its model there.
 
 ## The model registry
 
