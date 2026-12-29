@@ -57,7 +57,19 @@ pub struct Turn<Outer, Row, Column, Unit: TensorUnit>(
     PhantomData<fn() -> (Outer, Row, Column, Unit)>,
 );
 
-marker!([Outer, Row, Column, Unit: TensorUnit] Turn<Outer, Row, Column, Unit>);
+impl<Outer, Row, Column, Unit: TensorUnit> Clone for Turn<Outer, Row, Column, Unit> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Outer, Row, Column, Unit: TensorUnit> Copy for Turn<Outer, Row, Column, Unit> {}
+
+impl<Outer, Row, Column, Unit: TensorUnit> Default for Turn<Outer, Row, Column, Unit> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<Outer, Row, Column, Unit: TensorUnit> method::sealed::Sealed
     for Turn<Outer, Row, Column, Unit>

@@ -44,8 +44,6 @@ impl<S: Decode + 'static> AxisName for Positions<S> {
 /// position's again, times its temperature.
 pub struct Rotations<S>(PhantomData<fn() -> S>);
 
-marker!([S] Rotations<S>);
-
 impl<S: Decode + 'static> AxisName for Rotations<S> {
     const NAME: Ident = Ident::new("Rotations");
     const SIZE: usize = Positions::<S>::SIZE * (1 + S::TEMPERED as usize);
