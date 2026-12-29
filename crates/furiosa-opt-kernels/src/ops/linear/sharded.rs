@@ -11,6 +11,7 @@ use crate::tensor::memory::{Dram, Memory, Transfer};
 /// in memory `Space`.
 /// Exactly one axis may be partitioned, into one equal consecutive share per chip.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Sharded<
     In: AxisName,
     Out: AxisName,

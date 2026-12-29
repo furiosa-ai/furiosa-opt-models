@@ -19,6 +19,7 @@ pub type Projection<C = Chips, X = Dram> = Fused<
 
 /// Conversion owns no alternate numerical path: the children are public `PerHead` leaves.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Fused<C: M, T, B> {
     pub projection: attention::Projection<Part<C, T, B>>,
 }

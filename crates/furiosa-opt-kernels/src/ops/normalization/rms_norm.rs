@@ -107,6 +107,7 @@ where
 /// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
 /// ones a load places, held as `T`, so it runs the learned norm's kernel.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct UnitRmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },

@@ -15,6 +15,7 @@ use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Dram> {
     pub weight: X::Tensor<bf16, C, m![Out, In]>,
     pub bias: Bf16Rounded<C, m![Out], X>,
@@ -57,6 +58,7 @@ where
 
 /// The same converted affine parameters, evaluated by public `Unrounded` into FP32 rows.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Dram>(
     pub Dense<In, Out, C, X>,
 );
@@ -83,6 +85,7 @@ where
 
 /// Learned per-feature scale, stored as the shared FP32 residual add's single-row gate.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Scale<C: M + 'static, X: Memory = Dram> {
     pub weight: Bf16Rounded<C, m![Hidden], X, Gate>,
 }
@@ -110,6 +113,7 @@ where
 
 /// The final LayerNorm, with source BF16 rounding and a replicated generated epsilon.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct FinalNorm<C: M, T, E> {
     pub norm: LayerNorm<T, E, EPSILON>,
     pub shape: PhantomData<fn() -> C>,
@@ -143,6 +147,7 @@ pub type Gate = m![Single, Hidden];
 /// A tensor whose FP32 storage holds BF16-rounded values, held in memory `X`.
 /// `S` is the logical element mapping, and `E` is the element mapping on each chip of `C`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Bf16Rounded<C: M + 'static, S: M + 'static, X: Memory = Dram, E: M + 'static = S>(
     pub X::Tensor<f32, C, E>,
     PhantomData<fn() -> (C, S, E)>,

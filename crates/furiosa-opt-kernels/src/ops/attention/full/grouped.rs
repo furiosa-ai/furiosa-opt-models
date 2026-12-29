@@ -16,6 +16,7 @@ use furiosa_opt_std::prelude::*;
 /// Input intervals must start at zero and contain whole contraction blocks; every input row
 /// within that work, including semantic padding, must be initialized.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Joined<P>(pub P);
 
 impl<

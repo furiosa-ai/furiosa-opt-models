@@ -23,6 +23,7 @@ pub type StoredScales<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64 / 16];
 
 /// Packed checkpoint tensors, reordered once on the host into contraction slices.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct QkvProjection<H: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>, Space>,
 }

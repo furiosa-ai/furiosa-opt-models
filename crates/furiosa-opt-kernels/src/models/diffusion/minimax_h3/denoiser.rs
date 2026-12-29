@@ -104,6 +104,7 @@ where
 
 /// Loads the paired head's common weights once while preserving its execution types.
 #[derive(Debug, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct TiedHeads<T>(pub T);
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
@@ -111,6 +112,7 @@ pub struct TiedHeads<T>(pub T);
 /// Callers borrow the children for separately launched embeddings, blocks and heads from this one
 /// weight tree.
 #[derive(Debug, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     #[transfer(flatten)]
     pub embeddings: Embeddings,

@@ -72,6 +72,7 @@ type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
     /// Reversed token IDs V::SIZE - 1 - token; larger ranks choose the first tied index.
     pub indices: Indices,

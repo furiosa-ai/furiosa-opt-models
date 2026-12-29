@@ -165,6 +165,7 @@ impl<Out, In> Stored<Out, In> {
 /// FP32 coefficients as stacked BF16 high and low parts, made from the checkpoint's FP32 `weight`,
 /// with FP32 offsets: one contraction makes the FP32 product within 2^-17 of each term.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Precise<
     In: AxisName,
     Out: AxisName,
@@ -281,6 +282,7 @@ where
 /// FP32 rows times FP32 coefficients plus offsets, rounded once, within 2^-17 of each term: rows as
 /// BF16 high and low parts, coefficients from FP32 `weight` as `[high | high]` and `[low | 0]`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Embedding<
     In: AxisName,
     Out: AxisName,
@@ -837,6 +839,7 @@ impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for 
 /// The time embedding of `t` in `[0, 1]`: `[cos | sin](t f)`, `f_j = 10000^(-j / 128)`, then FP32
 /// projection, SiLU and FP32 projection, each within 2^-17 of each term; a load places `f`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct TimeEmbedding<
     Hidden: AxisName,
     Out: AxisName,

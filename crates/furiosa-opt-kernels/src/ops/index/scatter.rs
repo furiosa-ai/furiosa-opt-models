@@ -911,6 +911,7 @@ pub enum RegisterShape {
 /// `N` learned rows written over rows `AT..AT + N` of a stream, after its `AT` tokens: the rows of
 /// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Registers<
     W: AxisName,
     const AT: usize,

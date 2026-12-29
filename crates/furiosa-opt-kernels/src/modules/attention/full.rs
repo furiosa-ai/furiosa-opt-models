@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 /// Attends to Q/K/V from this call only, without a cache, then projects the attended rows; each
 /// child reads under the names its family gives it.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Full<Qkv, Attend, Project> {
     pub qkv: Qkv,
     pub attend: Attend,

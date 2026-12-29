@@ -2,7 +2,6 @@
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
     AmpBlock, AmpUnit, BigVGAN, BigVganStage, C8, C16, C32, C64, C128, C256, C512, Stage, Stages,
-    WaveformHead,
     input::{BiasLayout, C1024, Folded, K7, Layout},
 };
 use furiosa_opt_kernels::ops::convolution::frames::Edge;
@@ -13,10 +12,6 @@ use furiosa_opt_std::prelude::*;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-
-load_tree! {
-    WaveformHead<Activation, Waveform> [Activation: Load, Waveform: Load],
-}
 
 const PROJECTED: usize = 2048;
 

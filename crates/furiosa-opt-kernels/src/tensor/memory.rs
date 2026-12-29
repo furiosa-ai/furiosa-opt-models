@@ -106,6 +106,13 @@ pub trait Build<T> {
     fn child(&mut self, name: &'static str) -> Option<T>;
 }
 
+/// A tree that `V` makes from its children alone, each read under its field's name.
+pub trait AutoLoad<V>: Sized {
+    /// The tree of its children as `visitor` reads them, each of which it asks for; `None` when it
+    /// lacks one.
+    fn build(visitor: &mut V) -> Option<Self>;
+}
+
 /// A weight tree as a type family over its memory, named by its type in [`Dram`].
 pub trait Transfer {
     type In<X: Memory>;

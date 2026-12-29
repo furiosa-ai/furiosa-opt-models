@@ -1,31 +1,17 @@
-//! [`Load`] implementations for diffusion, tensor-parallel, and convolution modules.
+//! [`Load`] implementations for diffusion and convolution modules.
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::modules::convolution::{AntiAliased, Branch, Stack, Stage};
-use furiosa_opt_kernels::modules::diffusion::{Adaptive, DropExtra};
-use furiosa_opt_kernels::modules::parallel::{Exchanged, Gathered, RowParallel};
+use furiosa_opt_kernels::modules::convolution::AntiAliased;
+use furiosa_opt_kernels::modules::diffusion::Adaptive;
 use furiosa_opt_kernels::ops::convolution::Convolution;
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
 use furiosa_opt_kernels::ops::convolution::transpose::ConvolutionTranspose;
-use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
-
-load_tree! {
-    DropExtra,
-    RowParallel<L, P> [L: Load, P: Parallelism],
-    Gathered<L, P, Strategy> [L: Load, P: Parallelism, Strategy],
-    Exchanged<L, P> [L: Load, P: Parallelism],
-    Branch<First, Norm, Activation, Second> [
-        First: Load, Norm: Load, Activation: Load, Second: Load,
-    ],
-    Stage<Layers, Resample> [Layers: Load, Resample: Load],
-    Stack<First, Layer, REPEATS> [First: Load, Layer: Load, const REPEATS: usize],
-}
 
 impl<
     Modulation: Load,

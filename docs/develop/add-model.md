@@ -129,8 +129,9 @@ Add it to [`checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-model
 
 ## Load its weights
 
-Implement the crate-internal `checkpoint::Load` in [`checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs) for each struct the composition adds.
-`build` comes from `#[derive(Transfer)]` and asks for each field, so the impl states only the names that differ:
+A struct that derives `Transfer` loads each field under the field's name, with nothing to write.
+When the checkpoint names some of them otherwise, mark the struct `#[transfer(manual)]` and implement the crate-internal `checkpoint::Load` for it in [`checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs).
+The derived `build` asks for each field, so the impl states only the names that differ:
 
 ```rust
 impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
@@ -143,7 +144,6 @@ impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value>
 }
 ```
 
-Use `loader.tree(Self::build)` when every field has its checkpoint name.
 A checkpoint tensor that no field reads fails the load unless an `ignore` prefix covers it, so declare the prefixes of the tensors the model leaves unused.
 [Weights and loading](compose.md#weights-and-loading) describes what happens to a tree after it loads.
 

@@ -37,6 +37,7 @@ const NEGATIVE: TagGuard =
 /// A key packs a logit's order-preserving bits above the expert's rank `Experts - 1 - expert`,
 /// so one integer maximum finds the largest logit and the lower of equal ones.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct TopK<Experts, Selected, C = Chip, Ranks = HbmTensor<i32, C, m![Experts]>> {
     /// `Experts - 1 - expert` for every expert, on every chip.
     pub ranks: Ranks,

@@ -8,7 +8,6 @@ use furiosa_opt_kernels::modules::lora::Layer;
 use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
 use furiosa_opt_kernels::ops::linear::lora::{GateUp, RANK, Term};
-use furiosa_opt_kernels::ops::moe::{Normalize, Reduce};
 use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
@@ -18,11 +17,6 @@ use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::transfer::{Delta, Source, Storage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
-
-load_tree! {
-    Normalize,
-    Reduce<P> [P],
-}
 
 const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 

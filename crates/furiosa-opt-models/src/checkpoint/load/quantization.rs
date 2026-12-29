@@ -1,5 +1,4 @@
-//! [`Load`] implementations for [`Parameter`], [`Scaled`], [`Grouped`], [`Bf16Rounded`], and
-//! [`Sharded`].
+//! [`Load`] implementations for [`Scaled`], [`Grouped`], [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
 
@@ -7,7 +6,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16R
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Chip;
-use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quantization::{
     Activations, BlockScales, Cancelled, InputScales, ProjectionPart, Quantization, ScalePoint,
@@ -26,10 +24,6 @@ use crate::checkpoint::quantization::{
 use crate::checkpoint::transfer::Leaf;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
-
-load_tree! {
-    Parameter<S, Chips, T> [T: Load, S: M, Chips: M],
-}
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
 

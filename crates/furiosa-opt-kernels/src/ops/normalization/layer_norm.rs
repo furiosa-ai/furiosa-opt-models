@@ -11,6 +11,7 @@ pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
 /// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct LayerNorm<Weight, Epsilon, const EPSILON: usize = { self::EPSILON }> {
     /// Learned scale per feature.
     pub weight: Weight,

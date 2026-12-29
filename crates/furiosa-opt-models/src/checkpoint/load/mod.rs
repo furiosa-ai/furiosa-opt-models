@@ -1,7 +1,7 @@
 //! [`Load`] implementations for kernel trees.
 //!
-//! - A tree whose children load themselves is listed in a `load_tree!`, or is [`Loader::rename`] of
-//!   its derived `build` when the checkpoint names some of them otherwise.
+//! - A tree whose children load themselves is [`AutoLoad`]. One marked `#[transfer(manual)]` is
+//!   implemented here, as [`Loader::rename`] of its derived `build` when only names differ.
 //! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer.
 //!   [`Target`] says how the leaf, or a tree that wraps it, takes what the parser reads.
 
@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::tensor::memory::{AutoLoad, Memory};
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
@@ -19,26 +19,16 @@ use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
 use decode::lay_out;
 
-/// Implements [`Load`] for trees that are [`Loader::tree`] of their derived `build`, each followed
-/// by the generics its `impl` declares.
-macro_rules! load_tree {
-    ($($tree:ty $([$($generics:tt)*])?),* $(,)?) => {$(
-        impl<$($($generics)*)?> $crate::checkpoint::Load for $tree {
-            fn load(loader: &mut $crate::checkpoint::Loader<'_>) -> Result<Self, $crate::Error> {
-                loader.tree(Self::build)
-            }
-        }
-    )*};
-}
-
 pub(crate) mod decode;
 mod models;
 mod modules;
 mod ops;
 pub(crate) mod quantization;
 
-load_tree! {
-    F32<BITS> [const BITS: usize],
+impl<T: for<'a> AutoLoad<Loader<'a>>> Load for T {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.tree(T::build)
+    }
 }
 
 /// Reads a leaf's scalars `D` as a host tensor in layout `E`.

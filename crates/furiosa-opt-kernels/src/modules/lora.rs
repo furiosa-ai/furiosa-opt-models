@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::*;
 /// query, key, value and output projections' and its feed-forward's packed gate/up and down
 /// projections'.
 #[derive(Clone, Copy, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Layer<Q, K, V, O, G, D> {
     pub query: Q,
     pub key: K,

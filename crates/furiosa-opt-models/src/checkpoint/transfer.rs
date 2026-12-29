@@ -704,6 +704,7 @@ mod tests {
 
     /// A table, a stack of two layers, and a head tied to the table.
     #[derive(Transfer)]
+    #[transfer(manual)]
     struct Tree<T, L> {
         table: T,
         layers: L,

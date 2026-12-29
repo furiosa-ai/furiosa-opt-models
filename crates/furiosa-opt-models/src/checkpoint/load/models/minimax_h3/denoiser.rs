@@ -1,32 +1,11 @@
-//! [`Load`] implementations for denoiser, embedding, transformer, and text projection wrappers.
+//! [`Load`] implementations for the denoiser, its embeddings, and its tied heads.
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{
-    Model, PairedHead, TiedHeads, WithSpans,
-};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, PairedHead, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::text::{
-    BlockedHeadProjection, DeferredQkv,
-};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{
-    LiveNormalizedQkv, Prefix, RefinerBlock, RefinerStack, Unpositioned,
-};
 use furiosa_opt_kernels::modules::diffusion::Head;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
-
-load_tree! {
-    WithSpans<M> [M: Load],
-    LiveNormalizedQkv<M> [M: Load],
-    RefinerStack<Blocks, FinalNorm> [Blocks: Load, FinalNorm: Load],
-    RefinerBlock<Attention, FeedForward, Norm, Add> [
-        Attention: Load, FeedForward: Load, Norm: Load, Add: Load,
-    ],
-    Unpositioned<Qkv> [Qkv: Load],
-    Prefix<M> [M: Load],
-    BlockedHeadProjection<Projection, View> [Projection: Load, View],
-    DeferredQkv<Qkv> [Qkv: Load],
-}
 
 impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {

@@ -29,6 +29,7 @@ pub struct ForCausalLM<
 
 /// The checkpoint's cache scales, checked and dropped: a BF16 cache reads neither.
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Calibration;
 
 /// The causal model over [`TokenScaled`] layers, whose launch keeps the codes a checkpoint

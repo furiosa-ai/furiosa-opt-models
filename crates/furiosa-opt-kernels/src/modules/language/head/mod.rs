@@ -195,6 +195,7 @@ where
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
 /// pass by pass, as candidates, so no row's logits are stored whole.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
     /// the lowest finite score for the padded rows.
@@ -276,6 +277,7 @@ where
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
 /// [`affine::COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Classifier<H: AxisName, X: Memory = Dram>(
     pub Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
 );

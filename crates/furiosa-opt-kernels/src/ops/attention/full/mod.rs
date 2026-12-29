@@ -43,6 +43,7 @@ impl<W: AxisName> AxisName for Joint<W> {
 /// Rows projected once into query, key and value columns, each returned as rows; a load orders the
 /// head-major `weight` by part, pairing query and key features by `Rotated`, each chip its heads.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Projection<L, Head, Rotated = Head>(pub L, pub PhantomData<fn() -> (Head, Rotated)>);
 
 impl<L, Head, Rotated> Projection<L, Head, Rotated> {
@@ -698,6 +699,7 @@ impl<
 /// Each head normalized alone over flattened feature columns, its `weight` gain in the order the
 /// `Rotated` rotation pairs the features; `EPSILON` holds epsilon's FP32 bits, which a load places.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct HeadNorm<
     Head: AxisName,
     Chips: M = m![1],

@@ -9,6 +9,7 @@ pub mod moe;
 
 /// Projects hidden values up, applies an activation and projects back down.
 #[derive(Clone, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Mlp<Up, Activation, Down> {
     pub up: Up,
     pub activation: Activation,

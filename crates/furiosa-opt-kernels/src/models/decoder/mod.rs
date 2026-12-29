@@ -163,6 +163,7 @@ impl<const C: Config> AxisName for Windows<C> {
 /// A causal language model of dimensions `C`: the base model, then the head that reads its rows.
 /// `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ForCausalLM<const C: Config, Model, Head, const TIED: bool = false> {
     pub model: Model,
     pub lm_head: Head,

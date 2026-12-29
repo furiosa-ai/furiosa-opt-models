@@ -141,6 +141,7 @@ type Embedded<R> = HbmTensor<bf16, Chip, m![R, Embed]>;
 /// The embedders of the conditional checkpoint without its language model: what a load of the
 /// media encoder alone reads, under `model`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Embedders<Vision, Image, Audio> {
     pub vision_embedder: Vision,
     pub embed_vision: Image,

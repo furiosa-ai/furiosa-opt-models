@@ -1,20 +1,9 @@
-//! [`Load`] implementations for media encoder root structs.
+//! [`Load`] implementation for the root of the media encoders.
 
-use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
-    Embedders, MultimodalEmbedder, VisionEmbedder,
-};
+use furiosa_opt_kernels::models::vision_language::gemma4_unified::Embedders;
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
-
-load_tree! {
-    VisionEmbedder<Wide, Norm, Dense, Position> [
-        Wide: Load, Norm: Load, Dense: Load, Position: Load,
-    ],
-    MultimodalEmbedder<Norm, Projection> [Norm: Load, Projection: Load],
-}
-
-// Embedders
 
 impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, Audio> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {

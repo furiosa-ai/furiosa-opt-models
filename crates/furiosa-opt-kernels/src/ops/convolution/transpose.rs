@@ -100,6 +100,7 @@ pub trait Upsampled<const STRIDE: usize>: Window {
 /// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
 /// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
     pub weight: W,
     pub bias: B,

@@ -26,6 +26,7 @@ impl<W: AxisName> AxisName for ShiftScale<W> {
 /// The final norm's `(shift, scale)` of timestep `TIMESTEP` (video 0, audio 1): `bf16(silu(t))`
 /// projected with an FP32 bias by `weight` and `bias`, rounded once, the shift features first.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct HeadModulation<
     In: AxisName,
     W: AxisName,
@@ -120,6 +121,7 @@ type Tables<W, Chips = m![1]> = ((Table<W, Chips>, Table<W, Chips>), Table<W, Ch
 /// A layer's modulation tables, `bf16(silu(t))` projected by `weight` with an FP32 `bias`: feature
 /// `modality * 6W + chunk * W + j` lies in table `chunk`, row `timestep * 3 + modality`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Projection<
     In: AxisName,
     W: AxisName,

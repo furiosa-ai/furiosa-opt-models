@@ -42,6 +42,7 @@ impl<const N: usize> AxisName for Rank<N> {
 /// One adapter's update of a projection, `lora_B (lora_A x)`: `A` holds `[Rank, In]` and `B`
 /// `[Out, Rank]`, the adapter's scale folded in.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Term<A, B> {
     pub lora_a: Affine<A, ()>,
     pub lora_b: Affine<B, ()>,
@@ -68,6 +69,7 @@ impl<T, S, const N: usize> Copy for Adapters<'_, T, S, N> {}
 /// the gate's rows then the up's: its rank holds the gate's, then the up's, and each output row
 /// reads only its own part's.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct GateUp<T>(pub T);
 
 impl<T> GateUp<T> {

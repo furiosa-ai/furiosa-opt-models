@@ -2256,6 +2256,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
 
 /// Half-split rotary pairs with a load-time frequency spectrum.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct SplitHalf<Head: AxisName, Frequency = HbmTensor<f32, m![1], m![Head / 2]>> {
     pub frequency: Frequency,
     pub head: PhantomData<Head>,

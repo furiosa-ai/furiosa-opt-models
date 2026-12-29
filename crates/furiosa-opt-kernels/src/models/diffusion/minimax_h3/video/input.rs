@@ -29,6 +29,7 @@ pub type Input<C = Chip, X = Dram> =
 /// Quantization weight/bias shapes are `[24, 24, 1, 1, 1]`/`[24]`; embedding
 /// weight/bias shapes are `[2048, 24]`/`[2048]`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = HbmTensor<f32, C, BiasLayout>> {
     pub weight: T,
     pub bias: B,

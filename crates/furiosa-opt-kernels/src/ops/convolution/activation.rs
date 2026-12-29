@@ -16,6 +16,7 @@ use crate::tensor::Chip;
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Snake<
     C: AxisName,
     X: M = Chip,

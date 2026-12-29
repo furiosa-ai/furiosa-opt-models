@@ -39,6 +39,7 @@ pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
 
 /// Look up token features by a row byte offset or by token IDs.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Embedding<
     Vocabulary: AxisName,
     Hidden: AxisName,

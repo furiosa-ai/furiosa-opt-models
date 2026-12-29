@@ -11,13 +11,15 @@ use syn::{
     Token, Type, TypeParam, TypeParamBound, WherePredicate, parse_macro_input, parse_quote,
 };
 
-/// Derives `Transfer` for a weight tree, and `build`, which makes the tree from its children as a
-/// `Build` visitor reads them.
+/// Derives `Transfer` for a weight tree, and `AutoLoad`, whose `build` makes the tree from its
+/// children as a `Build` visitor reads them.
 ///
 /// - A type parameter without bounds that a field holds is a child of the tree. One bound by
 ///   `Memory` is the memory of the tree's leaves: `Dram`, or `(Depth<N>, Dram)` for a stack.
 /// - `build` asks for a child under its field's name. `#[transfer(flatten)]` on a field, or on the
 ///   struct for all of them, asks for it under its parent's; so are the fields of a tuple struct.
+/// - A struct marked `#[transfer(manual)]` has `build` as its own function and no `AutoLoad`, so a
+///   loader can read it in another way.
 /// - A `PhantomData` holds nothing, nor does a field marked `#[transfer(skip)]`, which is rebuilt
 ///   by `Default`.
 #[proc_macro_derive(Transfer, attributes(transfer))]
@@ -33,6 +35,7 @@ pub fn transfer(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[derive(Default)]
 struct Options {
     flatten: bool,
+    manual: bool,
     skip: bool,
 }
 
@@ -43,10 +46,12 @@ impl Options {
             attribute.parse_nested_meta(|meta| {
                 if meta.path.is_ident("flatten") {
                     options.flatten = true;
+                } else if meta.path.is_ident("manual") {
+                    options.manual = true;
                 } else if meta.path.is_ident("skip") {
                     options.skip = true;
                 } else {
-                    return Err(meta.error("expected `flatten` or `skip`"));
+                    return Err(meta.error("expected `flatten`, `manual` or `skip`"));
                 }
                 Ok(())
             })?;
@@ -73,6 +78,8 @@ struct Tree<'a> {
     owned: Vec<&'a Ident>,
     /// The type parameter that is the memory of the leaves.
     memory: Option<&'a Ident>,
+    /// Whether a loader reads the tree in its own way.
+    manual: bool,
 }
 
 impl<'a> Tree<'a> {
@@ -125,6 +132,7 @@ impl<'a> Tree<'a> {
             empty,
             owned,
             memory,
+            manual: all.manual,
         })
     }
 
@@ -245,10 +253,11 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// `build` as the tree's `AutoLoad`, or as a function of its own when it is `manual`.
     fn build(&self) -> TokenStream {
-        let build = quote!(::furiosa_opt_kernels::tensor::memory::Build);
+        let memory = quote!(::furiosa_opt_kernels::tensor::memory);
+        let build = quote!(#memory::Build);
         let name = self.name;
-        let (parameters, arguments, bounds) = self.generics.split_for_impl();
         let (members, types): (Vec<_>, Vec<_>) = self
             .children
             .iter()
@@ -259,21 +268,44 @@ impl<'a> Tree<'a> {
             .map(|index| format_ident!("child{index}", span = Span::mixed_site()))
             .collect();
         let (empty, values): (Vec<_>, Vec<_>) = self.empty.iter().cloned().unzip();
+        let body = quote! {
+            #(let #locals = #build::<#types>::child(visitor, #segments);)*
+            ::core::option::Option::Some(Self {
+                #(#members: #locals?,)*
+                #(#empty: #values,)*
+            })
+        };
+        let (_, arguments, _) = self.generics.split_for_impl();
+        if self.manual {
+            let (parameters, _, bounds) = self.generics.split_for_impl();
+            return quote! {
+                #[automatically_derived]
+                impl #parameters #name #arguments #bounds {
+                    /// The tree of its children as `visitor` reads them, each of which it asks for;
+                    /// `None` when it lacks one.
+                    #[allow(dead_code, unused_variables)]
+                    pub fn build<__V>(visitor: &mut __V) -> ::core::option::Option<Self>
+                    where
+                        #(__V: #build<#types>,)*
+                    {
+                        #body
+                    }
+                }
+            };
+        }
+        let mut generics = self.generics.clone();
+        generics.params.push(parse_quote!(__V));
+        let predicates = &mut generics.make_where_clause().predicates;
+        for ty in &types {
+            predicates.push(parse_quote!(__V: #build<#ty>));
+        }
+        let (parameters, _, bounds) = generics.split_for_impl();
         quote! {
             #[automatically_derived]
-            impl #parameters #name #arguments #bounds {
-                /// The tree of its children as `visitor` reads them, each of which it asks for;
-                /// `None` when it lacks one.
-                #[allow(dead_code, unused_variables)]
-                pub fn build<__V>(visitor: &mut __V) -> ::core::option::Option<Self>
-                where
-                    #(__V: #build<#types>,)*
-                {
-                    #(let #locals = #build::<#types>::child(visitor, #segments);)*
-                    ::core::option::Option::Some(Self {
-                        #(#members: #locals?,)*
-                        #(#empty: #values,)*
-                    })
+            impl #parameters #memory::AutoLoad<__V> for #name #arguments #bounds {
+                #[allow(unused_variables)]
+                fn build(visitor: &mut __V) -> ::core::option::Option<Self> {
+                    #body
                 }
             }
         }

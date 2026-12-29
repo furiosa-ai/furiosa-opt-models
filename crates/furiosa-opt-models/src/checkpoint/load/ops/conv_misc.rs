@@ -1,74 +1,23 @@
-//! [`Load`] implementations for convolution, reduction, index, pointwise, mapping, and collective
-//! ops.
+//! [`Load`] implementations for convolution, reduction, and index ops.
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::ops::collective::{AllGather, AllReduce};
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
-use furiosa_opt_kernels::ops::convolution::input::Lift;
 use furiosa_opt_kernels::ops::convolution::output::{Band, Lag, Lane, Term, Waveform};
-use furiosa_opt_kernels::ops::convolution::residual::{Mean as ResidualMean, Sum as ResidualSum};
 use furiosa_opt_kernels::ops::convolution::transpose::{
     Coefficients as TransposeCoefficients, ConvolutionTranspose,
 };
 use furiosa_opt_kernels::ops::convolution::{Coefficients, Convolution};
-use furiosa_opt_kernels::ops::index::gather::Gather;
-use furiosa_opt_kernels::ops::index::scatter::{RegisterShape, Registers, Scatter};
+use furiosa_opt_kernels::ops::index::scatter::{RegisterShape, Registers};
 use furiosa_opt_kernels::ops::index::table::{Derive, Grid, Pairs};
-use furiosa_opt_kernels::ops::pointwise::SwiGlu;
-use furiosa_opt_kernels::ops::pointwise::abs::Abs;
-use furiosa_opt_kernels::ops::pointwise::activation::{
-    Gelu, NewGelu, QuickGelu, Relu, Sigmoid, Silu, Tanh,
-};
-use furiosa_opt_kernels::ops::pointwise::add::Add;
-use furiosa_opt_kernels::ops::pointwise::cast::Convert;
-use furiosa_opt_kernels::ops::pointwise::clamp::Clamp;
-use furiosa_opt_kernels::ops::pointwise::gated::Add as GatedAdd;
-use furiosa_opt_kernels::ops::pointwise::multiply::{Multiply, Scale};
-use furiosa_opt_kernels::ops::pointwise::rescale::Denormalize;
-use furiosa_opt_kernels::ops::pointwise::softplus::Softplus;
-use furiosa_opt_kernels::ops::pointwise::subtract::Subtract;
-use furiosa_opt_kernels::ops::pointwise::sum::Sum as PointwiseSum;
 use furiosa_opt_kernels::ops::reduction::Argmax;
-use furiosa_opt_kernels::tensor::mapping::{Reshape, Split};
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
-
-load_tree! {
-    Lift,
-    ResidualSum,
-    ResidualMean<P> [P],
-    Scatter,
-    Gather,
-    Add,
-    Relu,
-    QuickGelu,
-    Gelu,
-    NewGelu,
-    Silu,
-    Sigmoid,
-    Tanh,
-    Multiply,
-    GatedAdd,
-    SwiGlu,
-    Convert<D> [D],
-    Denormalize,
-    Softplus,
-    Clamp<Lower, Upper> [Lower, Upper],
-    Subtract,
-    Abs,
-    Reshape<Output> [Output],
-    Split<Left, Right> [Left, Right],
-    AllGather<P, Strategy> [P, Strategy],
-    AllReduce<P> [P],
-    Scale<Factor> [Factor: Load],
-    PointwiseSum<F> [F: Load],
-}
 
 impl Loader<'_> {
     pub(in crate::checkpoint::load) fn normed(

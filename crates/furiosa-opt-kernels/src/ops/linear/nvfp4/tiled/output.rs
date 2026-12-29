@@ -12,6 +12,7 @@ use crate::tensor::{Chip, live::Live};
 use furiosa_opt_std::prelude::*;
 
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Output<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }

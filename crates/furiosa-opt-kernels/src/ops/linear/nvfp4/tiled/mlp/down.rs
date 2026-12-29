@@ -4,6 +4,7 @@ use crate::tensor::memory::Transfer;
 
 /// Each cluster owns half the intermediate features and accumulates full-width outputs.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Down<I: AxisName, O: AxisName, Space: Memory = Dram> {
     pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }

@@ -73,6 +73,7 @@ pub struct Context<Positions, Write, Read> {
 /// Projects the same input independently into query, key and value rows; each reads under the
 /// name its family gives it.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Projection<Query, Key = Query, Value = Key> {
     pub query: Query,
     pub key: Key,
@@ -97,6 +98,7 @@ where
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
     #[transfer(flatten)]
     pub projection: Projection,
@@ -141,6 +143,7 @@ where
 
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Attention<Qkv, Cache, Attend, Project> {
     #[transfer(flatten)]
     pub qkv: Qkv,

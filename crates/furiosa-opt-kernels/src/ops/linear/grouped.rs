@@ -32,6 +32,7 @@ impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
 
 /// BF16 coefficients packed by output block and K group, held in memory `Space`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Grouped<In: AxisName, Out: AxisName, Chips: M + 'static = m![1], Space: Memory = Dram> {
     pub weight: Space::Tensor<bf16, Chips, Layout<In, Out>>,
     pub shape: PhantomData<fn() -> (In, Out, Chips)>,

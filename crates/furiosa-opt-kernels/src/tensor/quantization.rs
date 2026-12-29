@@ -110,6 +110,7 @@ pub enum ScalePoint {
 /// A weight quantized as `Q`: its codes, their scales, and `Extra`, what else restoring them
 /// takes. A form whose codes are rearranged for the device names the weight's [`Shape`] there.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Scaled<Codes, Scales, const Q: Quantization, Extra = ()> {
     pub codes: Codes,
     pub scales: Scales,

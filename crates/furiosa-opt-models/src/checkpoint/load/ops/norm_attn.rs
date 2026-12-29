@@ -1,19 +1,16 @@
-//! [`Load`] implementations for normalization, embedding, rotary, and attention ops.
+//! [`Load`] implementations for normalization, embedding, and attention ops.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
+use furiosa_opt_kernels::ops::attention::Packed;
 use furiosa_opt_kernels::ops::attention::full::{
-    HeadNorm, Joined as FullJoined, Joint, Projection, UnitDivision, head,
+    HeadNorm, Joined as FullJoined, Joint, Projection, head,
 };
-use furiosa_opt_kernels::ops::attention::gqa::causal::Causal;
-use furiosa_opt_kernels::ops::attention::{Attention, Flash, Packed, Split, Strategy};
-use furiosa_opt_kernels::ops::embedding::{Embedding, Factorized};
+use furiosa_opt_kernels::ops::embedding::Embedding;
 use furiosa_opt_kernels::ops::linear::Linear;
-use furiosa_opt_kernels::ops::normalization::{
-    AdaptiveRms, FinalNorm, LayerNorm, PerRow, RmsNorm, UnitRmsNorm,
-};
-use furiosa_opt_kernels::ops::rotary::{Coefficients, Component, Rotary};
+use furiosa_opt_kernels::ops::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
+use furiosa_opt_kernels::ops::rotary::Rotary;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
@@ -24,30 +21,6 @@ use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
-
-load_tree! {
-    RmsNorm<Width, EPSILON, Chips, P> [
-        P: Load, Width: AxisName, const EPSILON: usize, Chips: M,
-    ],
-    AdaptiveRms<Width, EPSILON, Chips, T> [
-        T: Load, Width: AxisName, const EPSILON: usize, Chips: M,
-    ],
-    FinalNorm<Width, EPSILON, Chips, T> [T: Load, Width: AxisName, const EPSILON: usize, Chips: M],
-    PerRow<Norm> [Norm: Load],
-    Factorized<Table> [Table: Load],
-    Rotary<Head, Rotated, D, Chips> [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M],
-    Component<T> [T: Load],
-    Coefficients<Rotated, Chips, T> [T: Load, Rotated: AxisName, Chips: M],
-    Attention<Heads, Scale, STRATEGY, FLASH> [
-        Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash,
-    ],
-    UnitDivision<Head, EPSILON> [Head: AxisName, const EPSILON: usize],
-    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> [
-        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
-        const SCALE: usize,
-    ],
-    Split<Width, KvHeads, Groups, Head> [Width, KvHeads, Groups, Head],
-}
 
 // UnitRmsNorm
 

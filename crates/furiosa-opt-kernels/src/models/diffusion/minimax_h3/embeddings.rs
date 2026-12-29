@@ -21,6 +21,7 @@ use furiosa_opt_std::prelude::*;
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 #[derive(Debug, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Embeddings<
     Text = self::Text,
     Video = Input<Patch>,

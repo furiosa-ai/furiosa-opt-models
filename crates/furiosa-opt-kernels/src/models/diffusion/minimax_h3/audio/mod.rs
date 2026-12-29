@@ -43,6 +43,7 @@ pub type Decoder<C = Chips, X = Dram> = BigVGAN<Lift, input::Input<C, X>, Stages
 /// Only the final average repeats its edge samples, preparing the post activation; earlier averages
 /// zero their padding rows.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Stages<C: M + 'static = Chips, X: Memory = Dram> {
     pub stage0: Stage<C1024, C512, 5, C, X>,
     pub stage1: Stage<C512, C256, 5, C, X>,
@@ -218,6 +219,7 @@ pub mod input {
     /// Projection weight/bias shapes are `[2048, 32, 1]`/`[2048]`; convolution magnitude,
     /// direction and bias shapes are `[1024, 1, 1]`, `[1024, 2048, 7]` and `[1024]`.
     #[derive(DeviceSend, Transfer)]
+    #[transfer(manual)]
     pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<C1024, C>> {
         pub weight: Coefficients<Lifted, C1024, K7, C, T>,
         pub bias: B,

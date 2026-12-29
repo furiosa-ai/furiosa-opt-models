@@ -8,9 +8,9 @@ use furiosa_opt_kernels::ops::linear::nvfp4::tiled::panels::{self, Panels};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::qkv::{self, QkvProjection};
 use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Weights, mlp};
 use furiosa_opt_kernels::ops::linear::split::{
-    Biased, Embedding, Frequency, Precise, Resident, Sides, Stacked, TimeEmbedding,
+    Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };
-use furiosa_opt_kernels::ops::linear::{Affine, Blocked, Linear, PerHead};
+use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::ops::swiglu::{
     self,
     spans::{self, Term, fp8::channel},
@@ -31,19 +31,6 @@ use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-
-load_tree! {
-    Affine<Matrix, Offset> [Matrix: Load, Offset: Load],
-    Linear<In, Out, Chips, T> [T: Load, In: AxisName, Out: AxisName, Chips: M],
-    PerHead<In, Out, H, Chips, W, B> [
-        W: Load, B: Load, In: AxisName, Out: AxisName, H: AxisName, Chips: M,
-    ],
-    Blocked<L, Block> [L: Load, Block],
-    Biased<In, Out, Chips, Matrix, Offset> [
-        Matrix: Load, Offset: Load, In: AxisName, Out: AxisName, Chips: M,
-    ],
-    Resident<E> [E: Load],
-}
 
 pub(in crate::checkpoint::load) fn split(value: f32) -> (bf16, bf16) {
     let high = bf16::from_f32(value);

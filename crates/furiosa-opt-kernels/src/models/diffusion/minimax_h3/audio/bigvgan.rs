@@ -6,6 +6,7 @@ use furiosa_opt_std::prelude::{Device, DeviceSend, Topology};
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
 #[derive(Clone, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct BigVGAN<Normalization, Convolution, Stages, Waveform> {
     #[transfer(flatten)]
     pub normalization: Normalization,
@@ -68,6 +69,7 @@ where
 /// Three residual units of one kernel width at rising dilation, each closed by an undilated
 /// convolution: checkpoint `activations`, dilated `convs1` and undilated `convs2`, unit by unit.
 #[derive(Clone, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
     pub first: AmpUnit<Activation, First, Undilated, Add>,
     pub second: AmpUnit<Activation, Second, Undilated, Add>,

@@ -115,6 +115,7 @@ where
 /// `down(snake(up(x)))` by two from checkpoint `upsample.filter`, `downsample.lowpass.filter` and
 /// `act`: `input` repeats its edge samples over its padding rows, the result's are zero.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct AntiAliased<
     C: AxisName,
     X: M = Chip,

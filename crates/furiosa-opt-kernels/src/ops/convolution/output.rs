@@ -17,6 +17,7 @@ pub use super::{Band, Lag, Lane, Term};
 
 /// Seven taps into one channel, without bias, followed by a clamp to `[-1, 1]`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Waveform<C: AxisName, X: M = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> {
     /// Lane `l` weighs row `q` of the window pair by tap `q - l`.
     pub band: T,

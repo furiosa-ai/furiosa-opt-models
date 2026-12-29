@@ -1,27 +1,10 @@
 //! [`Load`] implementations for attention and feed-forward module structs.
 
-use furiosa_opt_kernels::modules::attention::{
-    Attention, Full, KeyValue, NormalizedQkv, Positioned, Projection, Unprojected,
-};
-use furiosa_opt_kernels::modules::feedforward::glu::Glu;
-use furiosa_opt_kernels::modules::feedforward::{ExpertMlp, Mlp, Moe, Routed};
+use furiosa_opt_kernels::modules::attention::{Attention, Full, NormalizedQkv, Projection};
+use furiosa_opt_kernels::modules::feedforward::Mlp;
 
 use crate::Error;
 use crate::checkpoint::{Load, Loader};
-
-load_tree! {
-    Positioned<Proj, Position> [Proj: Load, Position: Load],
-    KeyValue<Write, Read> [Write: Load, Read: Load],
-    Unprojected<Qkv, Attend> [Qkv: Load, Attend: Load],
-    Glu<Gate, Activation, Up, Multiply, Down> [
-        Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load,
-    ],
-    Moe<R, Shared, Add> [R: Load, Shared: Load, Add: Load],
-    Routed<Router, Experts, Weighting> [Router: Load, Experts: Load, Weighting: Load],
-    ExpertMlp<Gate, Activation, Up, Multiply, Down> [
-        Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load,
-    ],
-}
 
 impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
     for Attention<Qkv, Cache, Attend, Project>

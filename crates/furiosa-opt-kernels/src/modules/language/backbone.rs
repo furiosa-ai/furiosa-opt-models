@@ -7,6 +7,7 @@ use furiosa_opt_std::prelude::*;
 /// Embeds the input, then passes the hidden values to the body; the body is its checkpoint's
 /// `layers`, and the embedding names itself.
 #[derive(Clone, DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Backbone<Embedding, Body> {
     pub embedding: Embedding,
     pub body: Body,

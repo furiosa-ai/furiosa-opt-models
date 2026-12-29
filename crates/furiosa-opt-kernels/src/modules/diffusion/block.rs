@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 /// Modulates pre-norm attention and feed-forward residuals from a shared condition; `norm` is the
 /// attention's, `feedforward_norm` the feed-forward's.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm = Norm> {
     pub modulation: Modulation,
     pub attention: Attention,

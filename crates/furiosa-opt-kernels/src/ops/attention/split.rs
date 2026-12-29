@@ -19,6 +19,7 @@ pub struct Split<Width, KvHeads, Groups, Head>(pub PhantomData<(Width, KvHeads, 
 /// Query, key and value weights of scalar `D` joined in memory `Space` as `S`, each head's rows in that
 /// order.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Packed<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar = bf16>(
     pub Space::Tensor<D, m![1], S>,
     pub PhantomData<KvHeads>,

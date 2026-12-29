@@ -13,6 +13,7 @@ use std::borrow::Borrow;
 /// Packed-row coordinates bound at load time, independent of request packing, a copy on each chip
 /// of `Chips`, in memory `Space`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, Space: Memory = Dram> {
     /// Each row's index, a row a flit.
     pub iota: Space::Tensor<i32, Chips, m![Rows, 1 # 8]>,

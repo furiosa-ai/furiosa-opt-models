@@ -2,9 +2,7 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::models::decoder::{
-    BaseModel, Config, ForCausalLM, ForSequenceClassification, HeadNorm, ProjectedHeads, llama,
-};
+use furiosa_opt_kernels::models::decoder::{Config, ForCausalLM, llama};
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
@@ -17,17 +15,6 @@ use crate::checkpoint::config::rotary::Rotary;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-
-load_tree! {
-    BaseModel<C, Body, Rotary, LAYERS, L> [
-        const C: Config, Body: Load, Rotary: Load, const LAYERS: usize, L,
-    ],
-    ForSequenceClassification<C, Inner, Score> [const C: Config, Inner: Load, Score: Load],
-    ProjectedHeads<Projection, View> [Projection: Load, View],
-    HeadNorm<Heads, Norm> [Heads: Load, Norm: Load],
-    llama::TokenScaledForCausalLM<Inner> [Inner: Load],
-    llama::ForCausalLM<BATCH_INVARIANT, Inner> [const BATCH_INVARIANT: bool, Inner: Load],
-}
 
 // ForCausalLM
 
