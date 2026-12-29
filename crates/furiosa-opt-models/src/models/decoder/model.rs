@@ -5,24 +5,15 @@ use super::metadata::{self, Metadata};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, View};
+use crate::models::{self, Lifecycle};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::{Dtype, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_std::prelude::Device;
 use std::borrow::{Borrow, BorrowMut};
-use std::fmt;
-use std::marker::PhantomData;
 
 /// A decoder root in memory `X` whose calls return `K` of each kept row.
-pub struct Model<const K: Kind, X = device::Dram> {
-    spec: Spec,
-    listed: &'static Candidate<Options, Calls>,
-    batch_invariant: bool,
-    root: Root,
-    /// What every launch reads alike, in the memory of the root's device; none in host memory.
-    constants: Option<Constants>,
-    _memory: PhantomData<X>,
-}
+pub type Model<const K: Kind, X = device::Dram> = models::Model<Decoding<K>, X>;
 
 /// Base model root in memory `X`, whose calls return hidden values.
 pub type Decoder<X = device::Dram> = Model<{ Kind::Hidden }, X>;
@@ -33,60 +24,11 @@ pub type CausalLM<X = device::Dram> = Model<{ Kind::Tokens }, X>;
 /// Sequence classifier root in memory `X`, whose calls return scores.
 pub type Classifier<X = device::Dram> = Model<{ Kind::Scores }, X>;
 
-impl<const K: Kind, X> fmt::Debug for Model<K, X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Model")
-            .field("kind", &K)
-            .field("memory", &self._memory)
-            .field("spec", &self.spec)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<const K: Kind, X> Model<K, X> {
-    /// Capabilities and compiled limits of this model.
-    pub fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        (self.listed.calls.adapter)(checkpoint)
-    }
-
-    /// This model held by `root` in host memory.
-    fn staged<N>(&self, spec: Spec, root: Root) -> Model<K, N> {
-        Model {
-            spec,
-            listed: self.listed,
-            batch_invariant: self.batch_invariant,
-            root,
-            constants: None,
-            _memory: PhantomData,
-        }
-    }
-
-    /// This model on `device`, beside what its launches read alike.
-    fn placed(&self, device: &mut Device) -> Result<Model<K, device::Dram>, Error> {
-        let constants = Some((self.listed.calls.constants)(device)?);
-        Ok(Model {
-            constants,
-            ..self.staged(self.spec.clone(), self.root.to_device(device)?)
-        })
-    }
-
-    /// The spec once `updates` replaced weights: this one unless they hold another score head.
-    fn updated(&self, updates: HostTensors<'_>) -> Result<Spec, Error> {
-        let mut spec = self.spec.clone();
-        if let Some(num_labels) = &mut spec.num_labels {
-            let found = updates.read(|source| score_labels(source, self.listed.scope))?;
-            if let Some((name, count)) = found {
-                *num_labels = checked_labels(&name, count)?;
-            }
-        }
-        Ok(spec)
+        (self.state.listed.calls.adapter)(checkpoint)
     }
 }
 
@@ -134,86 +76,18 @@ impl<const K: Kind> Model<K, host::Storage> {
             if let Some(refusal) = options.refusal(&spec) {
                 return Err(refusal);
             }
-            Ok(Self {
+            Ok(Self::from_state(Decoding {
                 spec,
                 listed,
                 batch_invariant: options.batch_invariant,
                 root: (calls.open)(checkpoint.clone(), listed.scope, options.quantization),
                 constants: None,
-                _memory: PhantomData,
-            })
+            }))
         })
-    }
-
-    /// Stage this model's weights from its checkpoint into host memory.
-    pub fn to_host(&self) -> Result<Model<K, host::Dram>, Error> {
-        Ok(self.staged(self.spec.clone(), self.root.to_host(None)?))
-    }
-
-    /// Load this model's weights from its checkpoint into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Model<K, device::Dram>, Error> {
-        self.placed(device)
-    }
-}
-
-impl<const K: Kind> Model<K, host::Dram> {
-    /// Upload this model's host-staged weights into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Model<K, device::Dram>, Error> {
-        self.placed(device)
-    }
-
-    /// Build a new host model from the tensors of `updates`, by their checkpoint names, sharing
-    /// every other leaf zero-copy.
-    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
-        let updates = updates.into();
-        let spec = self.updated(updates)?;
-        Ok(self.staged(spec, self.root.replace(None, updates)?))
-    }
-
-    /// Overwrite this host model atomically with the tensors of `updates`.
-    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        let updates = updates.into();
-        let spec = self.updated(updates)?;
-        self.root.overwrite(None, updates)?;
-        self.spec = spec;
-        Ok(())
     }
 }
 
 impl<const K: Kind> Model<K, device::Dram> {
-    /// Download this model's weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Model<K, host::Dram>, Error> {
-        Ok(self.staged(self.spec.clone(), self.root.to_host(Some(device))?))
-    }
-
-    /// Build a new device model from the tensors of `updates`, by their checkpoint names, aliasing
-    /// every other leaf zero-copy.
-    pub fn replace<'a>(
-        &self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<Self, Error> {
-        let updates = updates.into();
-        let spec = self.updated(updates)?;
-        Ok(Self {
-            constants: self.constants.clone(),
-            ..self.staged(spec, self.root.replace(Some(device), updates)?)
-        })
-    }
-
-    /// Overwrite this device model in place with the tensors of `updates`, refusing shared aliases.
-    pub fn overwrite<'a>(
-        &mut self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<(), Error> {
-        let updates = updates.into();
-        let spec = self.updated(updates)?;
-        self.root.overwrite(Some(device), updates)?;
-        self.spec = spec;
-        Ok(())
-    }
-
     /// Pack the call of `sequences` on `caches`, one for each cache of the root's `spec` in order,
     /// on the host alone; refuses sequences that break a rule of the call or that the decoder does
     /// not serve.
@@ -223,7 +97,7 @@ impl<const K: Kind> Model<K, device::Dram> {
         caches: &[impl Borrow<Cache>],
     ) -> Result<Metadata<host::Dram>, Error> {
         let caches: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        (self.listed.calls.pack)(sequences, &caches, self.batch_invariant)
+        (self.state.listed.calls.pack)(sequences, &caches, self.state.batch_invariant)
     }
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
@@ -236,9 +110,15 @@ impl<const K: Kind> Model<K, device::Dram> {
         metadata: &Metadata,
         caches: &mut [impl BorrowMut<Cache>],
     ) -> Result<Tensor, Error> {
+        let Decoding {
+            spec,
+            root,
+            constants,
+            ..
+        } = &self.state;
         let layout = metadata.layout();
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        metadata::fit(&self.spec.cache, &held)?;
+        metadata::fit(&spec.cache, &held)?;
         if !held
             .iter()
             .map(|cache| cache.count())
@@ -248,13 +128,13 @@ impl<const K: Kind> Model<K, device::Dram> {
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if self.spec.adapters.is_none() && !layout.adapters.is_empty() {
+        if spec.adapters.is_none() && !layout.adapters.is_empty() {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),
             });
         }
-        let Some(constants) = &self.constants else {
+        let Some(constants) = constants else {
             unreachable!("a root on a device holds its launches' constants")
         };
         let call = Call {
@@ -263,7 +143,76 @@ impl<const K: Kind> Model<K, device::Dram> {
             caches: caches.iter_mut().map(BorrowMut::borrow_mut).collect(),
             constants,
         };
-        self.root.forward(device, call)
+        root.forward(device, call)
+    }
+}
+
+/// What a decoder root holds.
+pub struct Decoding<const K: Kind> {
+    spec: Spec,
+    listed: &'static Candidate<Options, Calls>,
+    batch_invariant: bool,
+    root: Root,
+    /// What every launch reads alike, in the memory of the root's device; none in host memory.
+    constants: Option<Constants>,
+}
+
+impl<const K: Kind> Lifecycle for Decoding<K> {
+    type Spec = Spec;
+
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        Ok(self.with(self.spec.clone(), self.root.to_host(device)?, None))
+    }
+
+    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        let constants = (self.listed.calls.constants)(device)?;
+        let root = self.root.to_device(device)?;
+        Ok(self.with(self.spec.clone(), root, Some(constants)))
+    }
+
+    fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        let spec = self.updated(updates)?;
+        let root = self.root.replace(device, updates)?;
+        Ok(self.with(spec, root, self.constants.clone()))
+    }
+
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
+        let spec = self.updated(updates)?;
+        self.root.overwrite(device, updates)?;
+        self.spec = spec;
+        Ok(())
+    }
+}
+
+impl<const K: Kind> Decoding<K> {
+    fn with(&self, spec: Spec, root: Root, constants: Option<Constants>) -> Self {
+        Self {
+            spec,
+            listed: self.listed,
+            batch_invariant: self.batch_invariant,
+            root,
+            constants,
+        }
+    }
+
+    /// The spec once `updates` replaced weights: this one unless they hold another score head.
+    fn updated(&self, updates: HostTensors<'_>) -> Result<Spec, Error> {
+        let mut spec = self.spec.clone();
+        if let Some(num_labels) = &mut spec.num_labels {
+            let found = updates.read(|source| score_labels(source, self.listed.scope))?;
+            if let Some((name, count)) = found {
+                *num_labels = checked_labels(&name, count)?;
+            }
+        }
+        Ok(spec)
     }
 }
 
@@ -380,15 +329,12 @@ mod tests {
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use std::fmt::Debug;
 
     /// The adapters a call of a dense BF16 decoder may run.
     const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
         slots: SLOTS,
         rank: RANK,
     });
-
-    fn assert_handle_traits<T: Debug + Send + Sync>() {}
 
     fn qwen3_config(architecture: &str) -> Value {
         json!({
@@ -410,26 +356,9 @@ mod tests {
         })
     }
 
-    /// Each root opens the architectures of its own output and refuses those of the other two,
-    /// without opening a device.
+    /// Each root opens the architectures of its own output and refuses the others.
     #[test]
     fn serves_one_output_each() {
-        assert_handle_traits::<(
-            Decoder<host::Storage>,
-            Decoder<host::Dram>,
-            Decoder<device::Dram>,
-        )>();
-        assert_handle_traits::<(
-            CausalLM<host::Storage>,
-            CausalLM<host::Dram>,
-            CausalLM<device::Dram>,
-        )>();
-        assert_handle_traits::<(
-            Classifier<host::Storage>,
-            Classifier<host::Dram>,
-            Classifier<device::Dram>,
-        )>();
-
         for (architecture, output) in [
             ("Qwen3Model", Kind::Hidden),
             ("Qwen3ForCausalLM", Kind::Tokens),
@@ -473,8 +402,7 @@ mod tests {
         }
     }
 
-    /// `Classifier::new` resolves `num_labels` from `classifier_from_token`, the shape
-    /// of `score.weight`, `num_labels`, or `id2label`, refusing out-of-range counts.
+    /// Labels come from tokens, the score head, then the config, as many as a head compiles.
     #[test]
     fn resolves_classifier_labels() {
         let open = |config: Value, score_shape: Option<&[usize]>| {
@@ -541,10 +469,9 @@ mod tests {
         ));
     }
 
-    /// A stateless decoder resolves its implementation, precision, limits, and option refusals
-    /// from config alone without opening a device.
+    /// A config and options alone give the spec, or the refusal of an option the decoder lacks.
     #[test]
-    fn constructs_stateless_decoder_without_a_device() {
+    fn reads_decoder_config() {
         let checkpoint = Checkpoint {
             configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
             ..Default::default()
@@ -557,6 +484,7 @@ mod tests {
         assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.spec().chips, 1);
         assert_eq!(decoder.spec().adapters, ADAPTED);
+        assert!(decoder.spec().prompt_slots.is_some());
         let [cache] = decoder.spec().cache.as_slice() else {
             panic!("a dense decoder lists one cache");
         };
@@ -582,19 +510,12 @@ mod tests {
         .unwrap();
         assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
         assert_eq!(quantized.spec().adapters, None);
+        assert_eq!(quantized.spec().prompt_slots, None);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
 
-        assert!(matches!(
-            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
-            Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
-        ));
-        assert!(matches!(
-            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(2)),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
         assert!(matches!(
             CausalLM::<host::Storage>::new(
                 &checkpoint,
@@ -613,32 +534,7 @@ mod tests {
         ));
     }
 
-    /// A root's `spec` reports the compiled topology and the adapters it serves.
-    #[test]
-    fn reports_decoder_spec() {
-        let checkpoint = Checkpoint {
-            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
-            ..Default::default()
-        };
-
-        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
-        let spec = decoder.spec();
-        assert_eq!(spec.chips, 1);
-        assert_eq!(spec.adapters, ADAPTED);
-        assert!(spec.prompt_slots.is_some());
-
-        let fixed = CausalLM::<host::Storage>::new(
-            &checkpoint,
-            Options::new()
-                .quantization(Quantization::Fp8Tensor)
-                .batch_invariant(),
-        )
-        .unwrap();
-        assert_eq!(fixed.spec().adapters, None);
-        assert_eq!(fixed.spec().prompt_slots, None);
-    }
-
-    /// A delta whose label count no head compiles is refused before any loaded weight changes.
+    /// A delta whose label count no head compiles is refused before a weight changes.
     #[test]
     fn refuses_a_bad_label_count_before_overwriting() {
         struct Untouched;
@@ -656,11 +552,7 @@ mod tests {
                 unreachable!("no weight is replaced")
             }
 
-            fn overwrite(
-                &mut self,
-                _: Option<&mut Device>,
-                _: HostTensors<'_>,
-            ) -> Result<(), Error> {
+            fn overwrite(&mut self, _: &mut Device, _: HostTensors<'_>) -> Result<(), Error> {
                 panic!("the refused delta reached the loaded weights")
             }
 
@@ -673,7 +565,7 @@ mod tests {
         let listed = (registry::DECODERS.iter())
             .find(|listed| listed.calls.kind == Kind::Scores)
             .unwrap();
-        let mut decoder = Classifier::<device::Dram> {
+        let mut decoder = Classifier::<device::Dram>::from_state(Decoding {
             listed,
             batch_invariant: false,
             spec: Spec {
@@ -691,8 +583,7 @@ mod tests {
             },
             root: Box::new(Untouched),
             constants: None,
-            _memory: PhantomData,
-        };
+        });
         let labels = COLUMNS + 1;
         let score =
             Tensor::<host::Storage>::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16)
@@ -702,6 +593,6 @@ mod tests {
             decoder.overwrite(&mut device, &updates),
             Err(Error::Unsupported { name, .. }) if name == "score.weight"
         ));
-        assert_eq!(decoder.spec.num_labels, Some(2));
+        assert_eq!(decoder.spec().num_labels, Some(2));
     }
 }

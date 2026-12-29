@@ -102,9 +102,7 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    /// Token IDs are one-dimensional I32 tensors on a device and embeddings two-dimensional
-    /// BF16 ones; another rank or dtype is refused with `ValueError` and why, and a host tensor
-    /// with `TypeError`.
+    /// An operand of another rank or dtype raises `ValueError`, and a host tensor `TypeError`.
     #[test]
     fn takes_device_tensors_of_each_operand() {
         crate::tensor::tests::run_on_device(

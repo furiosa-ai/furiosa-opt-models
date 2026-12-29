@@ -1,23 +1,23 @@
-//! The metadata of an encoder's call: its inputs' rows packed into launches, and where each patch
-//! lies in its frame.
+//! How the rows of a call are packed into launches, and the metadata of a vision encoder's call:
+//! those launches, and where each patch lies in its frame.
 
-use super::{Clip, Image, rows};
+use super::{Image, rows};
 use crate::Error;
 use crate::models;
-use crate::tensor::{Tensor, device, host};
+use crate::tensor::{device, host};
 use furiosa_opt_kernels::modules::multimodal::{self, Coordinate};
 use furiosa_opt_std::prelude::*;
 use std::ops::Range;
 
-/// The metadata of one call in memory `X`: the launches that embed its inputs, which it holds, and
-/// each patch's place in the position table.
+/// The metadata of one call of a vision encoder in memory `X`: the launches that embed its images,
+/// and each patch's place in the position table.
 pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
 
-/// The launches of a call and the rows each reads.
+/// The launches of a call and the rows each reads, opaque to callers.
 #[derive(Debug)]
 pub struct Layout {
-    /// Each input's rows.
-    pub(super) media: Vec<Tensor>,
+    /// The rows of each image.
+    pub(super) counts: Vec<usize>,
     pub(super) batches: Vec<Batch>,
 }
 
@@ -28,10 +28,12 @@ pub(super) fn images<E: multimodal::Vision>(
 ) -> Result<Metadata<host::Dram>, Error> {
     let positions = images.iter().flat_map(|image| image.positions.iter());
     validate_positions(positions, E::Positions::SIZE)?;
-    let media: Vec<_> = images.iter().map(|image| image.patches.clone()).collect();
-    let layout = Layout::new::<Symbol<E::Patch>>(media, E::LargeRows::SIZE)?;
-    let mut arrays = Vec::with_capacity(2 * layout.batches.len());
-    for batch in &layout.batches {
+    let counts = (images.iter())
+        .map(|image| Ok(rows::<Symbol<E::Patch>>(&image.patches)?.len()))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let batches = batches(counts.iter().copied(), E::LargeRows::SIZE);
+    let mut arrays = Vec::with_capacity(2 * batches.len());
+    for batch in &batches {
         let envelope = match batch.rows <= E::SmallRows::SIZE {
             true => E::SmallRows::SIZE,
             false => E::LargeRows::SIZE,
@@ -47,38 +49,18 @@ pub(super) fn images<E: multimodal::Vision>(
             arrays.push((offsets, envelope));
         }
     }
-    Metadata::pack(&arrays, layout)
-}
-
-/// Packs `clips` into launches of `E`, which read nothing beside their frames; refuses frames of
-/// another width.
-pub(super) fn clips<E: multimodal::Audio>(clips: &[Clip]) -> Result<Metadata<host::Dram>, Error> {
-    let media: Vec<_> = clips.iter().map(|clip| clip.frames.clone()).collect();
-    let layout = Layout::new::<Symbol<E::Samples>>(media, E::LargeRows::SIZE)?;
-    Metadata::pack(&[], layout)
-}
-
-impl Layout {
-    /// The launches of at most `largest` rows that embed `media`, refused unless each row is of the
-    /// width `Row` maps.
-    fn new<Row: M>(media: Vec<Tensor>, largest: usize) -> Result<Self, Error> {
-        let counts = (media.iter())
-            .map(|media| Ok(rows::<Row>(media)?.len()))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let batches = batches(counts, largest);
-        Ok(Self { media, batches })
-    }
+    Metadata::pack(&arrays, Layout { counts, batches })
 }
 
 /// A consecutive part of one input item's rows.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct ItemRows {
     pub(super) item: usize,
     pub(super) rows: Range<usize>,
 }
 
 /// The consecutive item rows one launch embeds, and their total row count.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Batch {
     pub(super) items: Vec<ItemRows>,
     pub(super) rows: usize,
@@ -145,145 +127,43 @@ pub(super) fn batches(rows: impl IntoIterator<Item = usize>, largest: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, ItemRows, batches, validate_positions};
+    use super::{batches, validate_positions};
     use crate::Error;
 
+    /// Launches hold every row of every item once and in order, and none more than the largest.
     #[test]
-    fn packs_ordered_items_at_small_and_large_boundaries() {
-        // Two images fit one small launch; next image (video frames) needs a large launch.
-        let packed = batches([256, 256, 2304], 2304);
-
-        assert_eq!(
-            packed,
-            [
-                Batch {
-                    items: vec![
-                        ItemRows {
-                            item: 0,
-                            rows: 0..256,
-                        },
-                        ItemRows {
-                            item: 1,
-                            rows: 0..256,
-                        },
-                    ],
-                    rows: 512,
-                },
-                Batch {
-                    items: vec![ItemRows {
-                        item: 2,
-                        rows: 0..2304,
-                    }],
-                    rows: 2304,
-                }
-            ]
-        );
+    fn covers_every_row() {
+        const LARGEST: usize = 2304;
+        for counts in [
+            &[256, 256, 2304][..],
+            &[1800, 504, 1],
+            &[256, 2305],
+            &[0, 5, 0],
+            &[0],
+        ] {
+            let packed = batches(counts.iter().copied(), LARGEST);
+            for batch in &packed {
+                let rows: usize = batch.items.iter().map(|item| item.rows.len()).sum();
+                assert_eq!(batch.rows, rows, "{counts:?}");
+                assert!((1..=LARGEST).contains(&rows), "{counts:?}");
+            }
+            let held = (packed.iter().flat_map(|batch| &batch.items))
+                .flat_map(|item| item.rows.clone().map(move |row| (item.item, row)));
+            let given = (counts.iter().enumerate())
+                .flat_map(|(item, &count)| (0..count).map(move |row| (item, row)));
+            assert!(held.eq(given), "{counts:?}");
+        }
     }
 
+    /// A position of the table is taken and the first one past it refused.
     #[test]
-    fn starts_a_new_launch_after_filling_long_capacity() {
-        let packed = batches([1800, 504, 1], 2304);
-
-        assert_eq!(
-            packed,
-            [
-                Batch {
-                    items: vec![
-                        ItemRows {
-                            item: 0,
-                            rows: 0..1800,
-                        },
-                        ItemRows {
-                            item: 1,
-                            rows: 0..504,
-                        },
-                    ],
-                    rows: 2304,
-                },
-                Batch {
-                    items: vec![ItemRows {
-                        item: 2,
-                        rows: 0..1,
-                    }],
-                    rows: 1,
-                }
-            ]
-        );
-    }
-
-    #[test]
-    fn splits_oversized_item_and_keeps_order() {
-        let packed = batches([256, 2305], 2304);
-
-        assert_eq!(
-            packed,
-            [
-                Batch {
-                    items: vec![
-                        ItemRows {
-                            item: 0,
-                            rows: 0..256,
-                        },
-                        ItemRows {
-                            item: 1,
-                            rows: 0..2048,
-                        },
-                    ],
-                    rows: 2304,
-                },
-                Batch {
-                    items: vec![ItemRows {
-                        item: 1,
-                        rows: 2048..2305,
-                    }],
-                    rows: 257,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn skips_zero_row_items() {
-        assert!(batches([0], 16).is_empty());
-        assert!(batches([0, 0], 16).is_empty());
-
-        let packed = batches([0, 5], 16);
-
-        assert_eq!(
-            packed,
-            [Batch {
-                items: vec![ItemRows {
-                    item: 1,
-                    rows: 0..5,
-                }],
-                rows: 5,
-            }]
-        );
-
-        let packed = batches([16, 0], 16);
-
-        assert_eq!(
-            packed,
-            [Batch {
-                items: vec![ItemRows {
-                    item: 0,
-                    rows: 0..16,
-                }],
-                rows: 16,
-            }]
-        );
-    }
-
-    #[test]
-    fn validates_position_table_boundary() {
+    fn refuses_distant_positions() {
         validate_positions([&[1119, 1119]], 1120).unwrap();
-
-        let error = validate_positions([&[1120, 0]], 1120).unwrap_err();
-
-        assert!(matches!(error, Error::InvalidInput(_)), "{error:?}");
-        assert_eq!(
-            error.to_string(),
-            "a patch position reaches past the 1120 positions"
-        );
+        for position in [[1120, 0], [0, 1120]] {
+            assert!(matches!(
+                validate_positions([&position], 1120),
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 }

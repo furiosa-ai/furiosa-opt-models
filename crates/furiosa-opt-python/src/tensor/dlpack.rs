@@ -381,8 +381,7 @@ mod tests {
         });
     }
 
-    /// DLPack exporters are read through the versioned capsule, which carries read-only arrays,
-    /// and through the legacy capsule of exporters that do not take `max_version`.
+    /// DLPack is read as a versioned capsule, and as a legacy one from older exporters.
     #[test]
     fn imports_dlpack_capsules() {
         run(c"
@@ -399,8 +398,7 @@ np.testing.assert_array_equal(Tensor.from_dlpack(legacy).numpy(), [0, 1, 2])
 ");
     }
 
-    /// A capsule `from_dlpack` cannot copy is refused with `ValueError` and why, from memory off
-    /// the host to strides outside the address space; unchanged, it copies.
+    /// A capsule that cannot be copied raises `ValueError` and why.
     #[test]
     fn refuses_capsules_it_cannot_copy() {
         run(c"
@@ -498,7 +496,7 @@ for exporter, reason in (
 ");
     }
 
-    /// A strided DLPack source is copied in logical element order, a reversed axis from its end.
+    /// A strided DLPack source is copied in logical element order.
     #[test]
     fn copies_strided_dlpack_in_order() {
         run(c"
@@ -510,8 +508,7 @@ for source in (values.T, np.flip(values), np.flip(values, 0), values[::-2, 1:], 
 ");
     }
 
-    /// A host tensor's versioned and legacy capsules share its memory, name its dtype and shape, and
-    /// give back its values; `copy=True` exports a copy instead.
+    /// A host tensor's capsules share its memory; `copy=True` exports a copy.
     #[test]
     fn exports_host_tensors() {
         run(c"
@@ -560,8 +557,7 @@ assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
 ");
     }
 
-    /// An axis or a stride past DLPack's signed 64 bits is refused with `ValueError`, and leaves the
-    /// memory free for transfers and later exports.
+    /// An axis or stride past DLPack's 64 bits raises `ValueError` and leaves the memory free.
     #[test]
     fn refuses_axes_past_dlpack() {
         run_on_device(
@@ -613,8 +609,7 @@ host.__dlpack__(dl_device=(1, 0), copy=False)
         );
     }
 
-    /// Transfers of exported memory are refused while a capsule or its consumer lives, and run once
-    /// either is freed; a copy leaves the tensor free.
+    /// Transfers of exported memory are refused until its capsule or consumer is freed.
     #[test]
     fn holds_transfers_until_an_export_ends() {
         run_on_device(

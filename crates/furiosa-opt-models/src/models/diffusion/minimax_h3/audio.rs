@@ -144,7 +144,7 @@ impl Latents {
 mod tests {
     use super::*;
 
-    /// Check channel-major to time-major packing and the zero-padded final time row.
+    /// Channel-major latents pack time-major with a zeroed last row; other layouts are refused.
     #[test]
     fn preserves_audio_latents() {
         let values: Vec<f32> = (0..INPUT_SHAPE.into_iter().product::<usize>())

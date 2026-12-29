@@ -264,13 +264,12 @@ class Metadata(typing.Generic[_M]):
         self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
     ) -> Metadata[furiosa_opt_models.device.Dram]:
         r"""
-        Place this metadata on `device` and condition its prompt there, once for all of the
-        request's steps. The pipeline reserves device memory for one request's, so drop another's
-        first.
+        Copy this metadata to `device`; the first step that reads it there refines its prompt, once
+        for all of the request's. The pipeline reserves device memory for one request's, so drop
+        another's first.
 
         Raises:
             TypeError: This metadata is already in `device.Dram`.
-            ValueError: The pipeline lies on another device.
             RuntimeError: The device fails, or this thread already runs a call on it.
         """
 

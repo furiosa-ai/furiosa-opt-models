@@ -63,6 +63,7 @@ pub(super) async fn step(
     weights: &model::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
+    text: &Text,
     sample: &Sample,
 ) -> Result<(Video, Audio), Error> {
     let mut embedded = (Hidden::alloc(device)?, EmbeddedTime::alloc(device)?);
@@ -72,8 +73,8 @@ pub(super) async fn step(
     works.push(launch_embeddings(
         weights,
         device,
-        request,
-        sample,
+        request.inputs(),
+        (text, sample),
         &mut embedded,
     )?);
     let (hidden, time) = embedded;
@@ -109,10 +110,18 @@ pub(super) async fn embed(
     weights: &model::Denoiser<Dram>,
     device: &mut Device,
     request: &Request,
+    text: &Text,
     sample: &Sample,
 ) -> Result<(Hidden, EmbeddedTime), Error> {
     let mut output = (Hidden::alloc(device)?, EmbeddedTime::alloc(device)?);
-    launch_embeddings(weights, device, request, sample, &mut output)?.await?;
+    launch_embeddings(
+        weights,
+        device,
+        request.inputs(),
+        (text, sample),
+        &mut output,
+    )?
+    .await?;
     Ok(output)
 }
 
@@ -153,13 +162,13 @@ pub(super) async fn head(
 fn launch_embeddings(
     weights: &model::Denoiser<Dram>,
     device: &mut Device,
-    request: &Request,
-    sample: &Sample,
+    inputs: &Inputs,
+    (text, sample): (&Text, &Sample),
     output: &mut (Hidden, EmbeddedTime),
 ) -> Result<Work, Error> {
     let model = borrow::<model::Embeddings>(&weights.embeddings);
     let media = (&sample.video, &sample.audio);
-    let args = ((&sample.times, media, &request.text), &request.inputs);
+    let args = ((&sample.times, media, text), inputs);
     Ok(launch(forward, (device, &model, args))
         .output(output)
         .submit()
@@ -175,7 +184,7 @@ fn launch_block(
     output: &mut Hidden,
 ) -> Result<Work, Error> {
     let model = borrow::<model::Block>(&weights.blocks[index]);
-    let args = (input, &request.inputs);
+    let args = (input, request.inputs());
     Ok(launch(forward, (device, &model, args))
         .output(output)
         .submit()
@@ -190,7 +199,7 @@ fn launch_heads(
     output: &mut (Video, Audio),
 ) -> Result<Work, Error> {
     let model = borrow::<model::Heads>(&weights.heads);
-    let args = (input, &request.inputs);
+    let args = (input, request.inputs());
     Ok(launch(forward, (device, &model, args))
         .output(output)
         .submit()

@@ -4,7 +4,7 @@ use super::{Candidate, PREFIX};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::media;
-use crate::models::encoder::{Calls, Clip, Image, Options};
+use crate::models::encoder::{Calls, Clip, Image, Media, Options};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
 use furiosa_opt_kernels::tensor::memory::Dram;
 
@@ -20,7 +20,7 @@ pub(crate) static AUDIO_ENCODERS: &[Candidate<Options, Calls<Clip>>] = &[gemma4(
 )];
 
 /// One path of the Gemma 4 encoder, which runs by `calls`.
-const fn gemma4<Input>(calls: Calls<Input>) -> Candidate<Options, Calls<Input>> {
+const fn gemma4<Input: Media>(calls: Calls<Input>) -> Candidate<Options, Calls<Input>> {
     Candidate {
         architecture: "Gemma4UnifiedForConditionalGeneration",
         size: "12B",

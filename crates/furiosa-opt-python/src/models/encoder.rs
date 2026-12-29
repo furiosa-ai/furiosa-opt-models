@@ -4,8 +4,8 @@
 //! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
 //!   position in its frame; a video's frames are one image each, or one image of all of them.
 //! - `Clip` is frames of samples on the model's device, one row each.
-//! - `Vision.metadata(images)` and `Audio.metadata(clips)` pack a call on the host alone, and the
-//!   `to_device` of that `Metadata` places it in one transfer.
+//! - `Vision.metadata(images)` and `Audio.metadata(clips)` hold a call's media and pack what it reads
+//!   beside them on the host alone, and the `to_device` of that `Metadata` places it in one transfer.
 //! - `forward(device, metadata)` returns each item's rows of the language model's width, in order.
 //!
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
@@ -20,7 +20,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::convert::Infallible;
-use std::sync::RwLock;
 
 /// Adds the encoder spec and the media classes to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -152,9 +151,9 @@ impl Vision {
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
         inputs: Vec<PyRef<'_, Image>>,
     ) -> Result<Metadata, Error> {
-        let inputs: Vec<_> = inputs.iter().map(|input| input.image.clone()).collect();
-        let packed = each_tier!(self.0.read(py), model => model.metadata(&inputs));
-        Ok(Metadata(Tier::Host(packed?)))
+        let images: Vec<_> = inputs.iter().map(|input| input.image.clone()).collect();
+        let packed = each_tier!(self.0.read(py), model => model.metadata(&images))?;
+        Ok(Metadata(Tier::Host(Media::Images(images, packed))))
     }
 
     /// The rows of each image `metadata` packs, `[patches, width]` BF16 in order, returned once the
@@ -172,7 +171,13 @@ impl Vision {
         device: &Device,
         #[gen_stub(override_type(type_repr = "encoder.Metadata[device.Dram]"))] metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        metadata.run(py, self.0.placed()?, device)
+        let model = self.0.placed()?;
+        let Media::Images(images, metadata) = metadata.0.placed("metadata")? else {
+            return Err(foreign());
+        };
+        embed(py, device, |device| {
+            shared(model).forward(device, images, metadata)
+        })
     }
 
     /// Alias for `forward(device, metadata)`.
@@ -295,30 +300,24 @@ impl Audio {
         self.0.overwrite(py, &updates, device)
     }
 
-    /// Pack the call that embeds `inputs` on the host alone: another call may run on the device
-    /// meanwhile.
-    ///
-    /// Raises:
-    ///     ValueError: A frame is not of the model's samples.
+    /// Hold the clips of the call that embeds `inputs`, which reads nothing beside them.
     #[gen_stub(override_return_type(type_repr = "encoder.Metadata[host.Dram]"))]
     fn metadata(
         &self,
-        py: Python<'_>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
         inputs: Vec<PyRef<'_, Clip>>,
-    ) -> Result<Metadata, Error> {
-        let inputs: Vec<_> = inputs.iter().map(|input| input.clip.clone()).collect();
-        let packed = each_tier!(self.0.read(py), model => model.metadata(&inputs));
-        Ok(Metadata(Tier::Host(packed?)))
+    ) -> Metadata {
+        let clips = inputs.iter().map(|input| input.clip.clone()).collect();
+        Metadata(Tier::Host(Media::Clips(clips)))
     }
 
-    /// The rows of each clip `metadata` packs, `[frames, width]` BF16 in order, returned once the
+    /// The rows of each clip `metadata` holds, `[frames, width]` BF16 in order, returned once the
     /// device accepted the call; reading them waits for it.
     ///
     /// Raises:
     ///     TypeError: This audio encoder is not in `device.Dram`, or `metadata` is not.
-    ///     ValueError: Another encoder packed `metadata`, or the model or a tensor lies on another
-    ///         device.
+    ///     ValueError: A frame is not of the model's samples, another encoder packed `metadata`, or
+    ///         the model or a tensor lies on another device.
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[device.Dram]]", imports = ("builtins",)))]
     fn forward(
@@ -327,7 +326,11 @@ impl Audio {
         device: &Device,
         #[gen_stub(override_type(type_repr = "encoder.Metadata[device.Dram]"))] metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        metadata.run(py, self.0.placed()?, device)
+        let model = self.0.placed()?;
+        let Media::Clips(clips) = metadata.0.placed("metadata")? else {
+            return Err(foreign());
+        };
+        embed(py, device, |device| shared(model).forward(device, clips))
     }
 
     /// Alias for `forward(device, metadata)`.
@@ -358,8 +361,14 @@ fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> encode
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.encoder")]
 pub(crate) struct Metadata(
-    Tier<Infallible, encoder::Metadata<models::host::Dram>, encoder::Metadata>,
+    Tier<Infallible, Media<models::host::Dram>, Media<models::device::Dram>>,
 );
+
+/// The media of one call, images beside what the call reads of them in memory `X`.
+enum Media<X: models::Memory> {
+    Images(Vec<encoder::Image>, encoder::Metadata<X>),
+    Clips(Vec<encoder::Clip>),
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -377,30 +386,36 @@ impl Metadata {
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
         device: &Device,
     ) -> Result<Self, Error> {
-        Ok(Self(Tier::Device(place(
-            py,
-            self.0.staged("metadata")?,
-            device,
-        )?)))
+        let placed = match self.0.staged("metadata")? {
+            Media::Images(images, packed) => {
+                Media::Images(images.clone(), place(py, packed, device)?)
+            }
+            Media::Clips(clips) => Media::Clips(clips.clone()),
+        };
+        Ok(Self(Tier::Device(placed)))
     }
 }
 
-impl Metadata {
-    /// Runs the call with `model`, which lies on `device`.
-    fn run<I: 'static>(
-        &self,
-        py: Python<'_>,
-        model: &RwLock<encoder::Encoder<I>>,
-        device: &Device,
-    ) -> Result<Vec<Tensor>, Error> {
-        let metadata = self.0.placed("metadata")?;
-        let rows = device.run(py, |Context { device, runtime }| {
-            // The runtime drives the launches the call submits.
-            let _entered = runtime.enter();
-            shared(model).forward(device, metadata)
-        })?;
-        Ok(rows.into_iter().map(Tensor::from_device).collect())
-    }
+/// The refusal of the metadata of another modality.
+fn foreign() -> Error {
+    models::Error::InvalidInput("metadata of another model".into()).into()
+}
+
+/// The rows `call` submits on `device`, a tensor for each input.
+fn embed(
+    py: Python<'_>,
+    device: &Device,
+    call: impl FnOnce(
+        &mut furiosa_opt_std::prelude::Device,
+    ) -> Result<Vec<models::Tensor>, models::Error>
+    + Send,
+) -> Result<Vec<Tensor>, Error> {
+    let rows = device.run(py, |Context { device, runtime }| {
+        // The runtime drives the launches the call submits.
+        let _entered = runtime.enter();
+        call(device)
+    })?;
+    Ok(rows.into_iter().map(Tensor::from_device).collect())
 }
 
 /// Capabilities, topology and tensor widths of a `Vision` or `Audio` encoder.
@@ -531,8 +546,7 @@ impl Clip {
 
 #[cfg(test)]
 mod tests {
-    /// Media are two-dimensional BF16 rows on a device, one patch for each position; others are
-    /// refused with `ValueError`, and a host tensor with `TypeError`.
+    /// Rows of media lie on a device; other shapes raise `ValueError` and host tensors `TypeError`.
     #[test]
     fn takes_rows_of_media() {
         crate::tensor::tests::run_on_device(

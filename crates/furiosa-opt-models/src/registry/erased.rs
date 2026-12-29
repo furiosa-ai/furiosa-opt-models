@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::Device;
 use std::collections::BTreeMap;
 
 /// The arguments of a model's calls, borrowed for one call.
-pub(crate) trait Arguments {
+pub trait Arguments {
     type Of<'a>;
 }
 
@@ -28,11 +28,8 @@ pub(crate) trait Erased<Args: Arguments, Output>: Send + Sync {
         updates: HostTensors<'_>,
     ) -> Result<Box<dyn Erased<Args, Output>>, Error>;
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error>;
+    /// Writes the leaves of `updates` into the weights on `device` in place.
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error>;
 
     /// Submits a call and returns once the device accepted its launches.
     fn forward<'a>(&'a self, device: &'a mut Device, args: Args::Of<'a>) -> Result<Output, Error>;
@@ -82,11 +79,7 @@ where
         }))
     }
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error> {
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
         self.parameters.overwrite(device, updates)
     }
 
@@ -150,10 +143,10 @@ mod tests {
         unreachable!("no call is launched")
     }
 
-    /// A delta refused before any transfer leaves the loaded parameters readable and writable, from
-    /// tensors of either host memory.
+    /// An overwrite refused for its delta, or while a replaced model aliases the weights, leaves them
+    /// readable and writable, from tensors of either host memory.
     #[test]
-    fn a_refused_delta_does_not_poison_loaded_parameters() -> Result<(), Error> {
+    fn keeps_refused_parameters() -> Result<(), Error> {
         let tensors = |tensors: &[(&str, usize)]| {
             let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];
@@ -176,22 +169,28 @@ mod tests {
 
         let misshapen = tensors(&[("weight", Width::SIZE / 2)])?;
         assert!(matches!(
-            model.overwrite(Some(&mut device), (&misshapen).into()),
+            model.overwrite(&mut device, (&misshapen).into()),
             Err(Error::InvalidData { name, .. }) if name == "weight"
         ));
         model.to_host(Some(&mut device))?;
 
         let unread = tensors(&[("weight", Width::SIZE), ("weight.extra", 1)])?;
         assert!(matches!(
-            model.overwrite(Some(&mut device), (&unread).into()),
+            model.overwrite(&mut device, (&unread).into()),
             Err(Error::Unexpected(names)) if names == ["weight.extra"]
         ));
         model.to_host(Some(&mut device))?;
 
-        model.overwrite(Some(&mut device), (&valid).into())?;
+        model.overwrite(&mut device, (&valid).into())?;
         let staged = (valid.iter())
             .map(|(name, stored)| Ok((name.clone(), stored.to_host()?)))
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        model.overwrite(Some(&mut device), (&staged).into())
+        let next = model.replace(Some(&mut device), (&staged).into())?;
+        assert!(matches!(
+            model.overwrite(&mut device, (&staged).into()),
+            Err(Error::InvalidInput(_))
+        ));
+        drop(next);
+        model.overwrite(&mut device, (&staged).into())
     }
 }

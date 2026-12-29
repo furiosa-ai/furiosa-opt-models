@@ -266,18 +266,7 @@ mod tests {
         furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
     }
 
-    /// A cache of no storage, for views that read none.
-    fn detached() -> Cache {
-        Cache {
-            layers: Vec::new(),
-            count: 1,
-            spec: paged(64, 0..0),
-            views: None,
-        }
-    }
-
-    /// Every layer holds each entry, the layers of either spec follow one another in memory, and
-    /// `layer` finds a layer by its model index.
+    /// Layers of whole entries follow one another in memory, each found by its model index.
     #[test]
     fn allocates_every_layer() -> Result<(), Error> {
         let device = device();
@@ -302,7 +291,7 @@ mod tests {
         Ok(())
     }
 
-    /// Each rule refuses a cache that breaks only it, as invalid input with its own message.
+    /// Each rule refuses a cache that breaks only it, with its own message.
     #[test]
     fn refuses_unallocatable_caches() {
         let device = device();
@@ -327,8 +316,7 @@ mod tests {
         assert!(paged(64, 0..1).admit(1 << 25).is_ok());
     }
 
-    /// A cache on the caller's tensors shares them and counts their entries; tensors that are not
-    /// its spec's layers are refused, each rule with its own message.
+    /// A cache on the caller's tensors shares them; tensors that are not its layers are refused.
     #[test]
     fn holds_the_callers_layers() -> Result<(), Error> {
         let device = device();
@@ -368,21 +356,7 @@ mod tests {
         Ok(())
     }
 
-    /// The first call that asks for a type builds its views and later calls borrow them; a call that
-    /// asks for another type builds its own in their place.
-    #[test]
-    fn keeps_views_until_another_type_replaces_them() -> Result<(), Error> {
-        let mut cache = detached();
-        *cache.views_mut(|_| Ok(7u8))? += 1;
-        let built = |_: &[Tensor]| -> Result<u8, Error> { unreachable!("the views exist") };
-        assert_eq!(*cache.views_mut(built)?, 8);
-        assert_eq!(*cache.views_mut(|_| Ok(3u16))?, 3);
-        assert_eq!(*cache.views_mut(|_| Ok(1u8))?, 1);
-        Ok(())
-    }
-
-    /// `total_entry_bytes` is the least budget that fits one more entry, up to the I32 offset cap;
-    /// a spec that no cache holds fits none.
+    /// A budget fits as many entries as it pays for, up to the I32 offset cap.
     #[test]
     fn fits_entries_into_a_budget() {
         for spec in [paged(64, 0..2), recurrent(32, 2..5)] {

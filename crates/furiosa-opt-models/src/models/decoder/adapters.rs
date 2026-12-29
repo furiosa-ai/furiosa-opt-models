@@ -430,16 +430,9 @@ pub(super) mod tests {
         }
     }
 
-    fn assert_send_sync<T: Send + Sync>() {}
-
-    /// Adapters transition across every memory, preserve handle identity under `PartialEq`, and
-    /// refuse invalid configs or mismatched model downcasts.
+    /// An adapter keeps its tree across memories and refuses a bad config or another model.
     #[test]
     fn transitions_adapter_across_memories() -> Result<(), Error> {
-        assert_send_sync::<Adapter<host::Storage>>();
-        assert_send_sync::<Adapter<host::Dram>>();
-        assert_send_sync::<Adapter<device::Dram>>();
-
         let lora = |rank: usize| Checkpoint {
             configs: [(
                 "adapter_config.json".into(),

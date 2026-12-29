@@ -1,9 +1,9 @@
 //! The placed components of one pipeline; each request's state is owned by its caller.
 
-use super::request::{HostRequest, Request};
+use super::request::{Prompt, Request};
 use super::{
     AudioRows, HostParameters, Inputs, JointRows, KeySpans, TextRows, VideoRows, audio, condition,
-    denoiser, parameters, request, text, video,
+    denoiser, parameters, text, video,
 };
 use crate::Error;
 use crate::checkpoint::View;
@@ -82,25 +82,14 @@ impl Components {
         )
     }
 
-    /// Conditions one checked packing on device-resident BF16 prompt rows without uploading them
-    /// again.
-    pub(super) async fn prepare(
+    /// Packs `condition`, the encoded rows of one checked packing, for the denoiser's steps.
+    pub(super) fn pack(
         &self,
-        device: &mut Device,
         packing: Packing,
         positions: &[[f64; 3]],
-        condition: &Tensor<device::Dram>,
-    ) -> Result<Request, Error> {
-        let envelope = Envelope::new(Capacity::default())?;
-        let theta = self.inputs.rope_theta;
-        let host = HostRequest::new(&envelope, packing, positions, theta)?;
-        let inputs = request::upload(host, device).await?;
-        let text = condition::refine(&self.denoiser, device, packing, condition).await?;
-        Ok(Request {
-            packing,
-            inputs,
-            text,
-        })
+        condition: Tensor,
+    ) -> Result<Prompt, Error> {
+        Prompt::new(packing, positions, self.inputs.rope_theta, condition)
     }
 
     /// Parses a partial weight update against this pipeline's component prefixes before any write.

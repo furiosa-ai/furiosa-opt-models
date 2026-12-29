@@ -3,7 +3,8 @@
 //! - Every component's `forward` runs strictly from `Tensor[device.Dram]` to `Tensor[device.Dram]`
 //!   on the device without the GIL.
 //! - The denoising steps of a request share one `Metadata`: `metadata(input)` packs its prompt on
-//!   the host alone, `to_device(device)` conditions it once, and every `Step` runs beside it.
+//!   the host alone, `to_device(device)` copies it, and every `Step` runs beside it. The first step
+//!   refines the prompt, once for all of them.
 
 use super::{ModelMemory, Tier, Updates, shared};
 use crate::Error;
@@ -447,13 +448,12 @@ pub(super) struct Metadata(
 #[gen_stub_pymethods]
 #[pymethods]
 impl Metadata {
-    /// Place this metadata on `device` and condition its prompt there, once for all of the
-    /// request's steps. The pipeline reserves device memory for one request's, so drop another's
-    /// first.
+    /// Copy this metadata to `device`; the first step that reads it there refines its prompt, once
+    /// for all of the request's. The pipeline reserves device memory for one request's, so drop
+    /// another's first.
     ///
     /// Raises:
     ///     TypeError: This metadata is already in `device.Dram`.
-    ///     ValueError: The pipeline lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a call on it.
     #[gen_stub(override_return_type(type_repr = "Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn to_device(

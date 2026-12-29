@@ -279,8 +279,7 @@ mod tests {
     use super::*;
     use pyo3::types::PyDict;
 
-    /// Kept rows compare by content, match as the variants they are and print as the calls that
-    /// build them.
+    /// Kept rows compare by content, match as variants and print as the calls that build them.
     #[test]
     fn matches_kept_rows() {
         Python::initialize();
@@ -302,8 +301,7 @@ match values[3]:
         });
     }
 
-    /// A sequence prints as the call that builds it. One equals only itself, as do its parts that
-    /// hold device tensors, and a host tensor is refused as such a part with `TypeError`.
+    /// A sequence prints as the call that builds it and equals only itself.
     #[test]
     fn prints_sequences_and_compares_them_by_identity() {
         crate::tensor::tests::run_on_device(

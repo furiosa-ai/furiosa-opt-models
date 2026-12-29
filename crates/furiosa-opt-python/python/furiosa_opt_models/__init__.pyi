@@ -194,23 +194,19 @@ class Audio(typing.Generic[_M]):
         self, inputs: collections.abc.Sequence[encoder.Clip]
     ) -> encoder.Metadata[host.Dram]:
         r"""
-        Pack the call that embeds `inputs` on the host alone: another call may run on the device
-        meanwhile.
-
-        Raises:
-            ValueError: A frame is not of the model's samples.
+        Hold the clips of the call that embeds `inputs`, which reads nothing beside them.
         """
     def forward(
         self: Audio[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each clip `metadata` packs, `[frames, width]` BF16 in order, returned once the
+        The rows of each clip `metadata` holds, `[frames, width]` BF16 in order, returned once the
         device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This audio encoder is not in `device.Dram`, or `metadata` is not.
-            ValueError: Another encoder packed `metadata`, or the model or a tensor lies on another
-                device.
+            ValueError: A frame is not of the model's samples, another encoder packed `metadata`, or
+                the model or a tensor lies on another device.
             RuntimeError: The device refuses the call.
         """
     def __call__(

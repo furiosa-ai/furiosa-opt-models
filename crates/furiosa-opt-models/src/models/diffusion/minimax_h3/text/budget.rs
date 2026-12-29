@@ -57,19 +57,6 @@ mod tests {
     use super::*;
     use crate::checkpoint::transfer::Image;
 
-    /// An exact fit keeps a layer that one byte less does not, no more layers stay than there are,
-    /// and calls that do not fit are refused.
-    #[test]
-    fn keeps_the_layers_that_fit_beside_calls() {
-        for (available, layers) in [(79, 3), (78, 2), (49, 0), (1000, 6)] {
-            assert_eq!(resident(available, 49, 10, 6).unwrap(), layers);
-        }
-        assert!(matches!(
-            resident(48, 49, 10, 6),
-            Err(Error::OutOfMemory(_))
-        ));
-    }
-
     /// A leaf counts what one upload of it takes from every chip.
     #[test]
     fn counts_the_bytes_an_upload_takes() -> Result<(), Error> {

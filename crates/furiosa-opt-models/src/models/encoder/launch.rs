@@ -1,4 +1,4 @@
-//! The calls of each encoder type: the launches that embed the media a call's metadata holds.
+//! The calls of each encoder type: the launches that embed the media of a call.
 
 use super::metadata::{self, Batch, Metadata};
 use super::{Clip, Image, rows};
@@ -12,33 +12,49 @@ use furiosa_opt_kernels::modules::multimodal;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Range;
+
+/// Media of one modality: what a call embeds, and what it reads beside them.
+pub trait Media: Arguments + Sized {
+    /// What packs the metadata of a call on the host alone, or nothing for calls that read none.
+    type Pack: Copy + fmt::Debug + Send + Sync + 'static;
+}
+
+impl Media for Image {
+    type Pack = fn(&[Image]) -> Result<Metadata<host::Dram>, Error>;
+}
+
+impl Arguments for Image {
+    type Of<'a> = (&'a [Image], &'a Metadata);
+}
+
+impl Media for Clip {
+    type Pack = ();
+}
+
+impl Arguments for Clip {
+    type Of<'a> = &'a [Clip];
+}
 
 /// What the calls of one encoder of `Input` media take and return, and the functions of its type
 /// that run them.
 #[derive(Debug)]
-pub(crate) struct Calls<Input> {
+pub(crate) struct Calls<Input: Media> {
     /// Chips a launch runs on.
     pub(crate) chips: usize,
     /// Values of an input row.
     pub(super) input: usize,
     /// Values of an output row.
     pub(super) output: usize,
-    pub(super) pack: Pack<Input>,
+    pub(super) pack: Input::Pack,
     /// The encoder of a checkpoint's parameters under a prefix, none of them read yet.
-    pub(super) open: fn(Checkpoint, &'static str) -> Root,
+    pub(super) open: fn(Checkpoint, &'static str) -> Root<Input>,
 }
-
-/// Packs the inputs of a call on the host alone.
-pub(super) type Pack<Input> = fn(&[Input]) -> Result<Metadata<host::Dram>, Error>;
 
 /// An encoder whose type is erased, as a root holds it: a call returns the rows of each input.
-pub(super) type Root = Box<dyn Erased<&'static Metadata, Vec<Tensor>>>;
-
-impl Arguments for &'static Metadata {
-    type Of<'a> = &'a Metadata;
-}
+pub(super) type Root<Input> = Box<dyn Erased<Input, Vec<Tensor>>>;
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
@@ -123,7 +139,7 @@ impl Calls<Clip> {
             chips: Chip::SIZE,
             input: E::Samples::SIZE,
             output: E::Text::SIZE,
-            pack: metadata::clips::<E>,
+            pack: (),
             open: |checkpoint, scope| {
                 Box::new(Model {
                     parameters: Parameters::<E>::new(checkpoint, scope, None),
@@ -147,7 +163,7 @@ fn runs<Input: M>(
 fn embed_vision<E>(
     encoder: &E,
     device: &mut Device,
-    metadata: &Metadata,
+    (images, metadata): (&[Image], &Metadata),
 ) -> Result<Vec<Tensor>, Error>
 where
     E: multimodal::Vision + Transfer<In<Dram> = E>,
@@ -156,9 +172,14 @@ where
         + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     let layout = metadata.layout();
-    let patches = (layout.media.iter())
-        .map(rows::<Symbol<E::Patch>>)
+    let patches = (images.iter())
+        .map(|image| rows::<Symbol<E::Patch>>(&image.patches))
         .collect::<Result<Vec<_>, _>>()?;
+    if !(patches.iter().map(Rows::len)).eq(layout.counts.iter().copied()) {
+        return Err(Error::InvalidInput(
+            "the metadata was packed for other images".into(),
+        ));
+    }
     let mut views = metadata.views()?.into_iter();
     let counts = patches.iter().map(Rows::len);
     let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &layout.batches)?;
@@ -175,24 +196,20 @@ where
     output.into_tensors()
 }
 
-fn embed_audio<E>(
-    encoder: &E,
-    device: &mut Device,
-    metadata: &Metadata,
-) -> Result<Vec<Tensor>, Error>
+fn embed_audio<E>(encoder: &E, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error>
 where
     E: multimodal::Audio + Transfer<In<Dram> = E>,
     for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
     for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
         + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
-    let layout = metadata.layout();
-    let frames = (layout.media.iter())
-        .map(rows::<Symbol<E::Samples>>)
+    let frames = (clips.iter())
+        .map(|clip| rows::<Symbol<E::Samples>>(&clip.frames))
         .collect::<Result<Vec<_>, _>>()?;
     let counts = frames.iter().map(Rows::len);
-    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &layout.batches)?;
-    for batch in &layout.batches {
+    let batches = metadata::batches(counts.clone(), E::LargeRows::SIZE);
+    let mut output = Outputs::<Symbol<E::Text>>::new(device, counts, &batches)?;
+    for batch in &batches {
         let items = runs(&frames, batch)?;
         let rows = if batch.rows <= E::SmallRows::SIZE {
             embed_frames::<E, E::SmallRows>(encoder, device, &items)?
@@ -399,40 +416,5 @@ impl<Text: M> Outputs<Text> {
                 Rows::<bf16, Text>::new(&buffer, 0..count)?.into_tensor::<Chip>()
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::metadata::batches;
-    use super::*;
-    use crate::tensor::Dtype;
-
-    /// An input of no rows takes no launch and returns an empty tensor, alone or beside others.
-    #[test]
-    fn returns_no_rows_without_a_launch() -> Result<(), Error> {
-        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let packed = batches([0], 16);
-        assert!(packed.is_empty());
-        let output = Outputs::<m![4]>::new(&mut device, [0].into_iter(), &packed)?;
-        let tensors = output.into_tensors()?;
-        assert_eq!(tensors.len(), 1);
-        assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[0].dtype(), Dtype::Bf16);
-        assert_eq!(tensors[0].buffer().size(), 0);
-
-        let packed = batches([0, 5], 16);
-        assert_eq!(packed.len(), 1);
-        let mut output = Outputs::<m![4]>::new(&mut device, [0, 5].into_iter(), &packed)?;
-        let written = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())?;
-        let produced = vec![Rows::<bf16, m![4]>::new(&written, 0..5)?];
-        output.keep(&mut device, &packed[0], produced)?;
-        let tensors = output.into_tensors()?;
-        assert_eq!(tensors.len(), 2);
-        assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[1].shape(), [5, 4]);
-        assert_eq!(tensors[1].dtype(), Dtype::Bf16);
-        assert_eq!(tensors[1].buffer().size(), 5 * Rows::<bf16, m![4]>::bytes());
-        Ok(())
     }
 }

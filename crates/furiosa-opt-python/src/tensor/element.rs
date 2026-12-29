@@ -97,8 +97,7 @@ impl PyStubType for Element {
 mod tests {
     use super::super::tests::run;
 
-    /// Dtypes outside the supported element types are refused with `ValueError` by every way of
-    /// making a host `Tensor`.
+    /// Every way to make a host `Tensor` refuses other dtypes with `ValueError`.
     #[test]
     fn refuses_unsupported_dtypes() {
         run(c"
@@ -117,8 +116,7 @@ for dtype in ('complex64',):
 ");
     }
 
-    /// Every NumPy dtype among the supported element types round-trips through lists, DLPack and
-    /// `numpy`.
+    /// Every NumPy dtype served round-trips through lists, DLPack and `numpy`.
     #[test]
     fn round_trips_numpy_dtypes() {
         run(c"

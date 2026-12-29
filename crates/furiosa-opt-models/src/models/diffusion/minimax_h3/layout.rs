@@ -132,7 +132,7 @@ mod tests {
     use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::Capacity;
     use furiosa_opt_kernels::tensor::live::Rows;
 
-    /// Splitting unpacked media into chip parts and gathering them back preserves every value.
+    /// Splitting media into chip parts and gathering them back preserves every value.
     #[test]
     fn round_trips_unpacked_media() {
         let packing = Capacity::default().pack(5).unwrap();
@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(gathered, audio);
     }
 
-    /// Non-finite or wrong-length position arrays are refused as invalid input.
+    /// Positions of another count or not finite are refused.
     #[test]
     fn validates_canonical_positions() {
         let packing = Capacity::default().pack(2).unwrap();

@@ -324,8 +324,7 @@ mod tests {
         });
     }
 
-    /// Host memory and its copy's handle end together, in whichever order they are asked, and a
-    /// view of other bytes ends at once.
+    /// Host memory and its copy's handle end together; a view of other bytes ends at once.
     #[test]
     fn observes_copies_on_its_bytes() {
         Python::initialize();
@@ -350,8 +349,7 @@ mod tests {
         });
     }
 
-    /// A failed copy raises `RuntimeError` with its reason from `wait` and `done` of its handle
-    /// and of its host tensor every time they are asked.
+    /// A failed copy raises `RuntimeError` from its handle and its tensor every time.
     #[test]
     fn preserves_failure() {
         Python::initialize();
@@ -388,8 +386,7 @@ mod tests {
         });
     }
 
-    /// A failed copy keeps raising from its bytes, while the copies after it leave no record once
-    /// they succeeded, even when only their handles are asked.
+    /// A failed copy keeps raising from its bytes, while later copies leave no record.
     #[test]
     fn forgets_successes_after_a_failure() {
         Python::initialize();
@@ -414,8 +411,7 @@ mod tests {
         });
     }
 
-    /// Copies through host slices move exactly the slices' bytes, across allocating, `out=`, and
-    /// batched `Device` forms.
+    /// Copies through host slices move exactly the slices' bytes, in every form.
     #[test]
     fn copies_through_host_slices() {
         run_on_device(
@@ -453,8 +449,7 @@ assert placed.to_host(device).numpy().tolist() == [40, 30, 20, 10]
         );
     }
 
-    /// A transfer of host memory Python holds an export of is refused with `BufferError`, through
-    /// any view of the memory, and runs once the export is released.
+    /// A transfer of memory Python holds an export of raises `BufferError` until its release.
     #[test]
     fn refuses_transfers_of_exported_memory() {
         run_on_device(
@@ -487,8 +482,7 @@ for exported in (data, data[:1]):
         );
     }
 
-    /// `memoryview` changes a host tensor in place and reads a stored one, read-only; a device
-    /// tensor exports nothing.
+    /// `memoryview` writes a host tensor, only reads a stored one, and refuses a device one.
     #[test]
     fn exports_bytes_of_host_tensors() {
         run(c"
@@ -514,8 +508,7 @@ else:
         );
     }
 
-    /// Of two copies into overlapping host slices, the one submitted later lands last, even when
-    /// the earlier one runs longer.
+    /// Of two copies into overlapping host slices, the one submitted later lands last.
     #[test]
     fn lands_overlapping_host_writes_in_submission_order() {
         run_on_device(

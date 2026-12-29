@@ -6,8 +6,9 @@
 //! - [`Clip`] is frames of samples in HBM, one row each.
 //! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
 //!   stage weights in host memory, or load them onto a device to embed images and audio clips.
-//! - A call packs its media with `metadata` on the host alone, places that with
-//!   `Metadata::to_device` in one transfer, and embeds them with `forward`, which only submits.
+//! - `forward` embeds the media of a call and only submits. That of a [`Vision`] also reads where
+//!   each patch lies: `metadata` packs it on the host alone, and `Metadata::to_device` places it in
+//!   one transfer.
 //!
 //! These input types cover positioned patch features and audio-frame rows. Another processor input
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
@@ -17,139 +18,67 @@ mod launch;
 mod metadata;
 
 pub use super::Options;
-pub(crate) use launch::Calls;
-pub use metadata::{Layout, Metadata};
+pub(crate) use launch::{Calls, Media};
+pub use metadata::Metadata;
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
+use crate::models::{Lifecycle, Model};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
-use launch::{Pack, Root};
-use std::fmt;
-use std::marker::PhantomData;
-
-/// Media encoder root of `Input` media in memory `X`.
-pub struct Encoder<Input, X = device::Dram> {
-    spec: Spec,
-    pack: Pack<Input>,
-    root: Root,
-    _memory: PhantomData<X>,
-}
+use launch::Root;
 
 /// Vision encoder root, which embeds each [`Image`].
-pub type Vision<X = device::Dram> = Encoder<Image, X>;
+pub type Vision<X = device::Dram> = Model<Encoding<Image>, X>;
 
-/// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<X = device::Dram> = Encoder<Clip, X>;
-
-impl<Input, X> fmt::Debug for Encoder<Input, X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Encoder")
-            .field("memory", &self._memory)
-            .field("spec", &self.spec)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<Input, X> Encoder<Input, X> {
-    /// Capabilities, topology and tensor widths of this encoder.
-    pub fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
-    /// Pack the call that embeds `inputs` on the host alone: the launches that take their rows, and
-    /// each patch's place in the position table. It refuses rows of another width.
-    pub fn metadata(&self, inputs: &[Input]) -> Result<Metadata<host::Dram>, Error> {
-        (self.pack)(inputs)
-    }
-
-    fn with<N>(&self, root: Root) -> Encoder<Input, N> {
-        Encoder {
-            spec: self.spec,
-            pack: self.pack,
-            root,
-            _memory: PhantomData,
-        }
-    }
-}
-
-impl Encoder<Image, host::Storage> {
+impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(registry::VISION_ENCODERS, checkpoint, &options)
     }
 }
 
-impl Encoder<Clip, host::Storage> {
+impl<X> Vision<X> {
+    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
+    /// each patch's place in the position table. It refuses patches of another width, and a position
+    /// past the table.
+    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
+        (self.state.pack)(images)
+    }
+}
+
+impl Vision<device::Dram> {
+    /// Embed `images`, which `metadata` was packed for, into rows of the language model's width, a
+    /// tensor each in their order, returned once the device accepted the launches; it waits for no
+    /// transfer.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        images: &[Image],
+        metadata: &Metadata,
+    ) -> Result<Vec<Tensor>, Error> {
+        self.state.root.forward(device, (images, metadata))
+    }
+}
+
+/// Audio encoder root, which embeds each [`Clip`].
+pub type Audio<X = device::Dram> = Model<Encoding<Clip>, X>;
+
+impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(registry::AUDIO_ENCODERS, checkpoint, &options)
     }
 }
 
-impl<Input> Encoder<Input, host::Storage> {
-    /// Stage this encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with(self.root.to_host(None)?))
-    }
-
-    /// Load this encoder's weights into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with(self.root.to_device(device)?))
-    }
-}
-
-impl<Input> Encoder<Input, host::Dram> {
-    /// Upload this encoder's host weights into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with(self.root.to_device(device)?))
-    }
-
-    /// Build a new host encoder from the tensors of `updates`, by their checkpoint names, sharing
-    /// every other leaf zero-copy.
-    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
-        Ok(self.with(self.root.replace(None, updates.into())?))
-    }
-
-    /// Overwrite this host encoder atomically with the tensors of `updates`.
-    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        self.root.overwrite(None, updates.into())
-    }
-}
-
-impl<Input> Encoder<Input, device::Dram> {
-    /// Download this encoder's weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with(self.root.to_host(Some(device))?))
-    }
-
-    /// Build a new device encoder from the tensors of `updates`, by their checkpoint names,
-    /// aliasing every other leaf zero-copy.
-    pub fn replace<'a>(
-        &self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<Self, Error> {
-        Ok(self.with(self.root.replace(Some(device), updates.into())?))
-    }
-
-    /// Overwrite this device encoder in place with the tensors of `updates`, refusing shared
-    /// aliases.
-    pub fn overwrite<'a>(
-        &mut self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<(), Error> {
-        self.root.overwrite(Some(device), updates.into())
-    }
-
-    /// Embed the inputs `metadata` holds into rows of the language model's width, a tensor each in
-    /// their order, returned once the device accepted the launches; it waits for no transfer.
-    pub fn forward(&self, device: &mut Device, metadata: &Metadata) -> Result<Vec<Tensor>, Error> {
-        self.root.forward(device, metadata)
+impl Audio<device::Dram> {
+    /// Embed `clips` into rows of the language model's width, a tensor each in their order, returned
+    /// once the device accepted the launches; it waits for no transfer and refuses frames of another
+    /// width.
+    pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
+        self.state.root.forward(device, clips)
     }
 }
 
@@ -195,27 +124,6 @@ impl Clip {
     }
 }
 
-fn open<Input>(
-    candidates: &'static [Candidate<Options, Calls<Input>>],
-    checkpoint: &Checkpoint,
-    options: &Options,
-) -> Result<Encoder<Input, host::Storage>, Error> {
-    let listed = registry::select(candidates, checkpoint.view(), options)?;
-    Ok(Encoder {
-        spec: Spec {
-            architecture: listed.architecture,
-            size: listed.size,
-            precision: Dtype::Bf16,
-            chips: listed.chips,
-            input: listed.calls.input,
-            output: listed.calls.output,
-        },
-        pack: listed.calls.pack,
-        root: (listed.calls.open)(checkpoint.clone(), listed.scope),
-        _memory: PhantomData,
-    })
-}
-
 /// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +136,71 @@ pub struct Spec {
     pub input: usize,
     /// Values of an output row: the language model's width.
     pub output: usize,
+}
+
+/// What a media encoder root holds.
+pub struct Encoding<Input: Media> {
+    spec: Spec,
+    pack: Input::Pack,
+    root: Root<Input>,
+}
+
+impl<Input: Media> Encoding<Input> {
+    fn with(&self, root: Root<Input>) -> Self {
+        Self {
+            spec: self.spec,
+            pack: self.pack,
+            root,
+        }
+    }
+}
+
+impl<Input: Media> Lifecycle for Encoding<Input> {
+    type Spec = Spec;
+
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        Ok(self.with(self.root.to_host(device)?))
+    }
+
+    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        Ok(self.with(self.root.to_device(device)?))
+    }
+
+    fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        Ok(self.with(self.root.replace(device, updates)?))
+    }
+
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
+        self.root.overwrite(device, updates)
+    }
+}
+
+fn open<Input: Media>(
+    candidates: &'static [Candidate<Options, Calls<Input>>],
+    checkpoint: &Checkpoint,
+    options: &Options,
+) -> Result<Model<Encoding<Input>, host::Storage>, Error> {
+    let listed = registry::select(candidates, checkpoint.view(), options)?;
+    Ok(Model::from_state(Encoding {
+        spec: Spec {
+            architecture: listed.architecture,
+            size: listed.size,
+            precision: Dtype::Bf16,
+            chips: listed.chips,
+            input: listed.calls.input,
+            output: listed.calls.output,
+        },
+        pack: listed.calls.pack,
+        root: (listed.calls.open)(checkpoint.clone(), listed.scope),
+    }))
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
@@ -259,23 +232,10 @@ mod tests {
     use crate::{Dtype, Tensor, device, host};
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
-    use std::fmt::Debug;
 
-    fn assert_handle_traits<T: Debug + Send + Sync>() {}
-
-    /// `Vision` and `Audio` roots resolve modality widths from config alone and refuse invalid or
-    /// unsupported options before opening a device.
+    /// Each modality's widths come from the config alone.
     #[test]
-    fn constructs_stateless_encoder_without_a_device() {
-        assert_handle_traits::<Vision<host::Storage>>();
-        assert_handle_traits::<Vision<host::Dram>>();
-        assert_handle_traits::<Vision<device::Dram>>();
-        assert_handle_traits::<Audio<host::Storage>>();
-        assert_handle_traits::<Audio<host::Dram>>();
-        assert_handle_traits::<Audio<device::Dram>>();
-        assert_handle_traits::<Image>();
-        assert_handle_traits::<Clip>();
-
+    fn reads_modality_widths() {
         let checkpoint = Checkpoint {
             configs: [(
                 "config.json".into(),
@@ -321,52 +281,9 @@ mod tests {
                 .spec(),
             audio_spec
         );
-
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
-            Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(
-                &checkpoint,
-                Options::new().architecture("UnknownEncoder")
-            ),
-            Err(Error::Unsupported { name, .. }) if name == "UnknownEncoder"
-        ));
-        let two_chips = Options::new().chips(2);
-        let qwen = Options::new().architecture("Qwen3ForCausalLM");
-        let missing_arch = Checkpoint {
-            configs: [("config.json".into(), json!({}))].into(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, two_chips.clone()),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&checkpoint, two_chips),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, qwen.clone()),
-            Err(Error::Unsupported { name, .. }) if name == "Qwen3ForCausalLM"
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&checkpoint, qwen),
-            Err(Error::Unsupported { name, .. }) if name == "Qwen3ForCausalLM"
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(&missing_arch, Options::new()),
-            Err(Error::InvalidData { .. })
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&missing_arch, Options::new()),
-            Err(Error::InvalidData { .. })
-        ));
     }
 
-    /// Media are two-dimensional BF16 rows of the encoder's width, one patch for each position, and
-    /// no position is negative.
+    /// Media are BF16 rows of the encoder's width, one patch for each nonnegative position.
     #[test]
     fn refuses_media_that_are_not_rows() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });

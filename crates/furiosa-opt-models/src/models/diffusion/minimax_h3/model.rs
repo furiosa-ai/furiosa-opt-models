@@ -1,14 +1,12 @@
-//! Framework component calls sharing one H3 pipeline and pinned media staging.
-//!
-//! Tokenization, schedules, solver steps, TeaCache, and media packaging belong to the framework.
-//! What a request's denoising steps share is a [`Prompt`] on the host and a [`Request`] on the
-//! chips, which the framework keeps. Component views retain an `Arc<Model>` and execute strictly
-//! `Tensor<device::Dram>` inputs and outputs.
+//! The text encoder streams some layers, so placement needs the whole pipeline's memory budget.
 
 use super::components::Components;
-use super::request::Request;
-use super::{AudioRows, HostParameters, JointRows, VideoRows, audio, denoiser, layout, video};
-use crate::models::Loaded;
+use super::request::{Prompt, Request};
+use super::{
+    AudioRows, HostParameters, Inputs, JointRows, VideoRows, audio, denoiser, layout, video,
+};
+use crate::checkpoint::Checkpoint;
+use crate::models::SHARED;
 use crate::models::diffusion::{Input, Latent, Output, Step};
 use crate::registry::erased::HostTensors;
 use crate::tensor::{alias, dtype};
@@ -23,27 +21,117 @@ use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-impl HostParameters {
-    /// Uploads every component and primes its entries.
-    /// The caller has checked `device` with [`Model::check_placement`].
-    pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
-        Ok(Arc::new(Model {
-            components: Loaded::new(Components::place(self, device)?),
+pub(crate) enum Model {
+    Storage(Checkpoint),
+    Host(HostParameters),
+    Dram(Placed),
+}
+
+pub(crate) struct Placed {
+    components: Components,
+    state: Mutex<State>,
+    ownership: Arc<()>,
+    poisoned: bool,
+}
+
+impl Model {
+    /// The size, as the hub spells it.
+    pub(crate) const SIZE: &'static str = "FL2VA";
+
+    pub(crate) const CHIPS: usize = Chips::SIZE;
+
+    pub(crate) const DEPTH: usize = DEPTH;
+
+    pub(crate) fn loaded(&self) -> Result<&Placed, Error> {
+        match self {
+            Self::Dram(placed) if placed.poisoned => {
+                Err(Error::Device(furiosa_opt_std::Error::Poisoned))
+            }
+            Self::Dram(placed) => Ok(placed),
+            Self::Storage(_) | Self::Host(_) => unreachable!("the pipeline is on a device"),
+        }
+    }
+
+    fn read(checkpoint: &Checkpoint) -> Result<HostParameters, Error> {
+        let source = checkpoint.view();
+        HostParameters::from_inputs(source, Inputs::read(source)?)
+    }
+
+    pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        let host = match (self, device) {
+            (Self::Storage(checkpoint), None) => Self::read(checkpoint)?,
+            (Self::Dram(_), Some(device)) => self.loaded()?.components.to_host(device)?,
+            _ => unreachable!("only a download needs a device"),
+        };
+        Ok(Self::Host(host))
+    }
+
+    pub(crate) fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        let placement = device.placement();
+        if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
+            return Err(Error::Unsupported {
+                name: "placement".into(),
+                reason: "H3 requires four chips with all eight PEs per chip".into(),
+            });
+        }
+        let host = match self {
+            Self::Storage(checkpoint) => Self::read(checkpoint)?,
+            Self::Host(host) => host.clone(),
+            Self::Dram(_) => unreachable!("the pipeline is already on a device"),
+        };
+        Ok(Self::Dram(Placed {
+            components: Components::place(host, device)?,
             state: Mutex::new(State::new()),
+            ownership: Arc::default(),
+            poisoned: false,
         }))
+    }
+
+    pub(crate) fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        match (self, device) {
+            (Self::Host(host), None) => updates.read(|source| host.replace(source)).map(Self::Host),
+            (Self::Dram(_), Some(device)) => {
+                let placed = self.loaded()?;
+                let delta = updates.read(|source| placed.components.parse_delta(source))?;
+                Ok(Self::Dram(Placed {
+                    components: placed.components.replace(device, &delta)?,
+                    state: Mutex::new(State::new()),
+                    ownership: Arc::clone(&placed.ownership),
+                    poisoned: false,
+                }))
+            }
+            _ => unreachable!("only a device update needs a device"),
+        }
+    }
+
+    pub(crate) fn overwrite(
+        &mut self,
+        device: &mut Device,
+        updates: HostTensors<'_>,
+    ) -> Result<(), Error> {
+        let placed = self.loaded()?;
+        if Arc::strong_count(&placed.ownership) > 1 {
+            return Err(Error::InvalidInput(SHARED.into()));
+        }
+        let delta = updates.read(|source| placed.components.parse_delta(source))?;
+        let Self::Dram(placed) = self else {
+            unreachable!("the pipeline is on a device")
+        };
+        // A failed write or unwind can leave only some components updated.
+        placed.poisoned = true;
+        placed.components.overwrite(device, &delta)?;
+        placed.poisoned = false;
+        Ok(())
     }
 }
 
-/// One prompt's checked operands, whose refinement needs the device.
-pub(crate) struct Prompt {
-    packing: Packing,
-    positions: Vec<[f64; 3]>,
-    condition: Tensor,
-}
-
-impl Prompt {
+impl Placed {
     /// Checks `input` and packs its rows over the chips, on the host alone.
-    pub(crate) fn new(input: &Input) -> Result<Self, Error> {
+    pub(crate) fn pack(&self, input: &Input) -> Result<Prompt, Error> {
         let Input {
             condition,
             position,
@@ -61,86 +149,7 @@ impl Prompt {
         }
         let positions: Vec<[f64; 3]> = bytemuck::pod_collect_to_vec(position.bytes()?);
         layout::check_positions(packing, &positions)?;
-        Ok(Self {
-            packing,
-            positions,
-            condition: condition.clone(),
-        })
-    }
-}
-
-/// Framework component facade retaining the complete four-chip core.
-pub(crate) struct Model {
-    components: Loaded<Components>,
-    state: Mutex<State>,
-}
-
-impl Model {
-    /// The size, as the hub spells it.
-    pub(crate) const SIZE: &'static str = "FL2VA";
-
-    pub(crate) const CHIPS: usize = Chips::SIZE;
-
-    pub(crate) const DEPTH: usize = DEPTH;
-
-    /// Refuses a device placement before any host weight or device allocation is prepared.
-    pub(crate) fn check_placement(placement: &Placement) -> Result<(), Error> {
-        if placement.chips.len() != Self::CHIPS || placement.pes != (0..8) {
-            return Err(Error::Unsupported {
-                name: "placement".into(),
-                reason: "H3 requires four chips with all eight PEs per chip".into(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Downloads the weights of every component into host memory.
-    pub(crate) fn to_host(&self, device: &mut Device) -> Result<HostParameters, Error> {
-        self.components.get()?.to_host(device)
-    }
-
-    /// Builds a new placed model from `updates`, aliasing every unchanged leaf zero-copy.
-    pub(crate) fn replace(
-        &self,
-        device: &mut Device,
-        updates: HostTensors<'_>,
-    ) -> Result<Arc<Self>, Error> {
-        let components = self.components.replace(|components| {
-            let delta = updates.read(|source| components.parse_delta(source))?;
-            components.replace(device, &delta)
-        })?;
-        Ok(Arc::new(Self {
-            components,
-            state: Mutex::new(State::new()),
-        }))
-    }
-
-    /// Overwrites this placed model's weights in place, refusing shared or torn weights.
-    pub(crate) fn overwrite(
-        &mut self,
-        device: &mut Device,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error> {
-        self.components.overwrite(
-            |components| updates.read(|source| components.parse_delta(source)),
-            |components, delta| components.overwrite(device, delta),
-        )
-    }
-
-    /// Places `prompt` on the chips: its metadata, and its condition's rows refined and
-    /// distributed.
-    pub(crate) async fn condition(
-        &self,
-        device: &mut Device,
-        prompt: &Prompt,
-    ) -> Result<Request, Error> {
-        let Prompt {
-            packing,
-            positions,
-            condition,
-        } = prompt;
-        let components = self.components.get()?;
-        (components.prepare(device, *packing, positions, condition)).await
+        self.components.pack(packing, &positions, condition.clone())
     }
 
     /// Runs one complete denoising step over device tensors.
@@ -150,11 +159,13 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<Output, Error> {
-        let components = self.components.get()?;
+        let weights = &self.components.denoiser;
+        // The refinement and the step each fit beside the request, so neither runs in the other.
+        let text = request.text(weights, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing).await?;
-        let velocities = denoiser::step(&components.denoiser, device, request, &sample).await?;
-        state.finish(device, request.packing, velocities).await
+        let sample = state.upload(device, step, request.packing()).await?;
+        let velocities = denoiser::step(weights, device, request, text, &sample).await?;
+        state.finish(device, request.packing(), velocities).await
     }
 
     /// Runs the embedding stage over device tensors, returning joint hidden rows and the step's
@@ -165,11 +176,11 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<(Tensor, Tensor), Error> {
-        let components = self.components.get()?;
+        let weights = &self.components.denoiser;
+        let text = request.text(weights, device).await?;
         let mut state = self.state.lock().await;
-        let sample = state.upload(device, step, request.packing).await?;
-        let (hidden, time) =
-            denoiser::embed(&components.denoiser, device, request, &sample).await?;
+        let sample = state.upload(device, step, request.packing()).await?;
+        let (hidden, time) = denoiser::embed(weights, device, request, text, &sample).await?;
         Ok((
             Tensor::from_hbm(hidden, HIDDEN.to_vec())?,
             Tensor::from_hbm(time, embedded_time().to_vec())?,
@@ -185,7 +196,7 @@ impl Model {
         time: &Tensor,
         request: &Request,
     ) -> Result<Tensor, Error> {
-        let weights = &self.components.get()?.denoiser;
+        let weights = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
         let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
         let output = denoiser::block(weights, device, index, request, &time, input).await?;
@@ -200,12 +211,12 @@ impl Model {
         time: &Tensor,
         request: &Request,
     ) -> Result<Output, Error> {
-        let weights = &self.components.get()?.denoiser;
+        let weights = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
         let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
         let mut state = self.state.lock().await;
         let velocities = denoiser::head(weights, device, request, &time, &input).await?;
-        state.finish(device, request.packing, velocities).await
+        state.finish(device, request.packing(), velocities).await
     }
 
     /// Encodes 1D I32 device token IDs `[tokens]` into `[tokens, Condition::SIZE]` BF16 on device.
@@ -214,7 +225,7 @@ impl Model {
         device: &mut Device,
         tokens: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         if !tokens.is_replicated() {
             return Err(invalid("tokens must be replicated across chips"));
         }
@@ -243,7 +254,7 @@ impl Model {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = video::tiling::Latents::new(&host)?;
@@ -262,7 +273,7 @@ impl Model {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = audio::Latents::new(&host)?;
