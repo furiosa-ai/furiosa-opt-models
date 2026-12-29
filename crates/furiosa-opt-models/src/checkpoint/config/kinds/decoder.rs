@@ -2,7 +2,7 @@
 
 pub(crate) mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
-    use furiosa_opt_kernels::models::decoder::Geometry;
+    use furiosa_opt_kernels::models::decoder::{Geometry, qwen3};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::{io, marker::PhantomData};
@@ -82,7 +82,7 @@ pub(crate) mod qwen3 {
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != S::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != qwen3::EPSILON {
                 return Err(invalid(format!(
                     "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
@@ -195,7 +195,7 @@ pub(crate) mod qwen3 {
 
 pub(crate) mod llama {
     use crate::checkpoint::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::Geometry;
+    use furiosa_opt_kernels::models::decoder::{Geometry, llama};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::{io, marker::PhantomData};
@@ -277,7 +277,7 @@ pub(crate) mod llama {
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != S::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != llama::EPSILON {
                 return Err(invalid(format!(
                     "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps

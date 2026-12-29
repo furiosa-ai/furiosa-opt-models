@@ -5,7 +5,7 @@ use super::{Decoder, Tokenwise};
 use crate::Module;
 use crate::models::decoder;
 use crate::models::decoder::form::TokenScaled;
-use crate::models::decoder::llama::fp8;
+use crate::models::decoder::llama::{self, fp8};
 use crate::models::decoder::qwen3::QueryHeads;
 use crate::models::decoder::{Geometry, Head, KvHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
@@ -35,7 +35,7 @@ type Width = super::Width<S>;
 type Queries = <S as Geometry>::Queries;
 type Intermediate = <S as Geometry>::Intermediate;
 type Capacity = super::Capacity;
-type Layer = super::SizedLayer<TokenScaled, S>;
+type Layer = super::SizedLayer<TokenScaled, S, (), { fp8::EPSILON }>;
 type Rows = super::Rows<S>;
 struct Stored {
     queries: super::QueryRows<S>,
@@ -45,7 +45,7 @@ struct Places {
     stored: Stored,
     attended: super::Attended<S>,
 }
-type FinalNorm = super::FinalNorm<S>;
+type FinalNorm = super::FinalNorm<S, { fp8::EPSILON }>;
 #[derive(Clone, Copy)]
 struct Launched<'c, 'a> {
     call: super::Launched<'c, 'a, S>,
@@ -64,7 +64,7 @@ type AttentionReady = (FullPanel, RawRow);
 type Output<'p> = super::Output<'p, S, Projecting>;
 
 struct Front {
-    gain: <Stage as Module<&'static <S as Geometry>::Norm<Width, Dram>>>::Output,
+    gain: super::Gain<S, { fp8::EPSILON }>,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
     query: qkv::Prepared<Width, QueryHeads<S>, Head>,
@@ -188,7 +188,7 @@ impl<'m, 'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
         decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
-    )> for Decoder<&'m decoder::Model<S, TokenScaled, { fp8::DEPTH }>>
+    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled, { fp8::DEPTH }>>
 {
     type Output = ();
 

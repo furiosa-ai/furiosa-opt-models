@@ -49,7 +49,6 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
-use crate::tensor::Weight;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{self, Fill, Live, Spill};
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
@@ -68,13 +67,13 @@ struct Tokenwise<A, B>(A, B);
 /// A decoder run by its family's loops over its layers and its row tiles.
 struct Decoder<M>(M);
 
-/// The family's layer of the size `Z` whose projections hold form `P`: a [`Layer`] of the
-/// form's leaves.
-type SizedLayer<P, Z> = qwen3::Layer<Z, P, bf16, Dram>;
+/// The family's layer of the size `Z` whose projections hold form `P` and whose heads `N` norms: a
+/// [`Layer`] of the form's leaves.
+type SizedLayer<P, Z, N, const E: usize> = qwen3::Layer<Z, P, bf16, N, E, Dram>;
 /// A pre-norm layer of the size `Z` over the leaves its form chooses: the query, key and value
 /// projections `Q`, `K`, `V`, their head norms `QN`, `KN`, the attention `A`, the output projection
 /// `O` and the MLP's gate/up and down projections `G`, `D`; the family's layer in every form.
-type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = PreNorm<
+type Layer<Z, Q, K, V, QN, KN, A, O, G, D, const E: usize> = PreNorm<
     attention::Cached<
         NormalizedQkv<Projection<Q, K, V>, QN, KN>,
         Rotary<Head>,
@@ -84,7 +83,7 @@ type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = PreNorm<
         O,
     >,
     Mlp<Width<Z>, Intermediate<Z>, G, D>,
-    Norm<Z>,
+    Norm<Z, E>,
     Add,
 >;
 /// The layer's output projection in form `P`.
@@ -104,11 +103,11 @@ type QueryRows<Z> =
     HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<Z>> }, Head]>;
 /// A launch's rows of each KV head: its keys or its values.
 type KeyRows = HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>;
-type Norm<Z> = <Z as Geometry>::Norm<Width<Z>, Dram>;
+type Norm<Z, const E: usize> = RmsNorm<Width<Z>, E, Chip>;
 /// The final norm, where the head starts.
-type FinalNorm<Z> = Norm<Z>;
+type FinalNorm<Z, const E: usize> = Norm<Z, E>;
 /// A norm's gain staged for a tile's rows.
-type Gain<Z> = <Stage as Module<&'static Norm<Z>>>::Output;
+type Gain<Z, const E: usize> = <Stage as Module<&'static Norm<Z, E>>>::Output;
 /// A launch's call as its layers read it: the context its rotary table prepares and its token IDs.
 type Launched<'c, 'a, Z> = Call<
     'c,
@@ -315,11 +314,10 @@ impl<
     DR,
     DX,
     T,
-> Cut<Z, T> for Layer<Z, Q, K, V, QN, KN, A, O, G, D>
+> Cut<Z, T> for Layer<Z, Q, K, V, QN, KN, A, O, G, D, E>
 where
     T: States,
-    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Dram> = RmsNorm<H, E, Chip>>
-        + 'static,
+    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H> + 'static,
     H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
     swiglu::Down<Intermediate<Z>>: AxisName,
     V: Module<(Begin<()>, Live<(), Capacity>), Output = VB>,
@@ -370,8 +368,8 @@ where
         + for<'f> Module<Begin<Live<(DR, &'f DF), Capacity>>, Output = DX>
         + for<'x> Module<(Live<DX, Capacity>, &'x mut T::Down), Output = Owned<Width<Z>, Span>>,
 {
-    type Begun = Front<Gain<Z>, VB, KB, Begin<QS>, QNB, KNB>;
-    type Front = Front<Gain<Z>, VB, KB, QB, QNB, KNB>;
+    type Begun = Front<Gain<Z, E>, VB, KB, Begin<QS>, QNB, KNB>;
+    type Front = Front<Gain<Z, E>, VB, KB, QB, QNB, KNB>;
     type Landed = OL;
     type First = DF;
     type Staged = Staged<DR, Z>;
@@ -722,14 +720,15 @@ impl<
     X: Cut<Z, T, Landed = L, First = F>,
     L,
     F,
+    const E: usize,
 >
     Module<(
         (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity>),
         Launched<'c, 'a, Z>,
         (&'s mut T, &'f F),
-    )> for Tokenwise<&'l X, &'l FinalNorm<Z>>
+    )> for Tokenwise<&'l X, &'l FinalNorm<Z, E>>
 where
-    FinalNorm<Z>: for<'r> Module<&'r RowTile<Z>, Output = RowTile<Z>>,
+    FinalNorm<Z, E>: for<'r> Module<&'r RowTile<Z>, Output = RowTile<Z>>,
 {
     type Output = RowTile<Z>;
 
@@ -766,6 +765,7 @@ impl<
     'b,
     Z,
     P,
+    N,
     T,
     const DEPTH: usize,
     H,
@@ -778,29 +778,18 @@ impl<
     Module<(
         &'i mut decoder::Input<'a, Z>,
         decoder::Body<'s, Z, decoder::Stack<'b, [decoder::Layer<T>; DEPTH]>>,
-    )> for Decoder<&'m decoder::Base<Z, P, DEPTH>>
+    )> for Decoder<&'m decoder::Base<Z, P, N, DEPTH, E>>
 where
-    Z: Geometry<
-            KvHeads = KvHeads,
-            Head = Head,
-            Hidden = H,
-            Norm<H, Dram> = RmsNorm<H, E, Chip>,
-            Norm<H, (Depth<DEPTH>, Dram)> = RmsNorm<
-                H,
-                E,
-                Chip,
-                Weight<m![H], Chip, HbmTensor<bf16, Chip, m![{ Symbol<Depth<DEPTH>> }, H]>>,
-            >,
-        > + qwen3::Front
-        + 'static,
+    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H> + 'static,
+    N: Transfer,
     H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
     P: HeadMajorForm,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,
-    SizedLayer<P, Z>: Cut<Z, T, Landed = OL, First = DF>
+    SizedLayer<P, Z, N, E>: Cut<Z, T, Landed = OL, First = DF>
         + Transfer<
-            In<Dram> = SizedLayer<P, Z>,
-            In<(Depth<DEPTH>, Dram)> = qwen3::Layer<Z, P, bf16, (Depth<DEPTH>, Dram)>,
+            In<Dram> = SizedLayer<P, Z, N, E>,
+            In<(Depth<DEPTH>, Dram)> = qwen3::Layer<Z, P, bf16, N, E, (Depth<DEPTH>, Dram)>,
         >,
     OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
     DownProjection<P, Z>:
@@ -839,7 +828,7 @@ where
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
-                      layer: &SizedLayer<P, Z>,
+                      layer: &SizedLayer<P, Z, N, E>,
                       mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
                       places: &mut Places<Z>| {
             let PreNorm {
@@ -877,10 +866,11 @@ where
             panel
         };
         let slice = |index| {
-            let Ok(layer) = <SizedLayer<P, Z> as Transfer>::map::<(Depth<DEPTH>, Dram), Dram, _>(
-                layers,
-                &mut SliceLayer(index),
-            );
+            let Ok(layer) = <SizedLayer<P, Z, N, E> as Transfer>::map::<
+                (Depth<DEPTH>, Dram),
+                Dram,
+                _,
+            >(layers, &mut SliceLayer(index));
             layer
         };
         let mut places = Places::new();
@@ -1030,7 +1020,7 @@ impl<'i, 'a, 's, L>
         decoder::State<'s, qwen3::Size<"8B">, L>,
     )> for fp8::ForCausalLM
 where
-    decoder::Model<qwen3::Size<"8B">, BlockScaled, { fp8::DEPTH }>: Module<
+    qwen3::Qwen3ForCausalLM<qwen3::Size<"8B">, BlockScaled, { fp8::DEPTH }, false>: Module<
             (
                 &'i mut decoder::Input<'a, qwen3::Size<"8B">>,
                 decoder::State<'s, qwen3::Size<"8B">, L>,
@@ -1111,36 +1101,64 @@ mod tests {
         {
         }
         type Q<const N: &'static str> = qwen3::Size<N>;
-        runs::<decoder::Model<Q<"0.6B">, Affine, 28, Dram, true>, Q<"0.6B">, decoder::Tokens, 28>();
-        runs::<decoder::Base<Q<"0.6B">, Affine, 28>, Q<"0.6B">, decoder::Values<Q<"0.6B">>, 28>();
-        runs::<decoder::Classifier<Q<"0.6B">, Affine, 28>, Q<"0.6B">, decoder::Scores, 28>();
-        runs::<decoder::Model<Q<"1.7B">, Affine, 28, Dram, true>, Q<"1.7B">, decoder::Tokens, 28>();
-        runs::<decoder::Base<Q<"1.7B">, Affine, 28>, Q<"1.7B">, decoder::Values<Q<"1.7B">>, 28>();
-        runs::<decoder::Classifier<Q<"1.7B">, Affine, 28>, Q<"1.7B">, decoder::Scores, 28>();
-        runs::<decoder::Model<Q<"4B">, Affine, 36, Dram, true>, Q<"4B">, decoder::Tokens, 36>();
-        runs::<decoder::Base<Q<"4B">, Affine, 36>, Q<"4B">, decoder::Values<Q<"4B">>, 36>();
-        runs::<decoder::Classifier<Q<"4B">, Affine, 36>, Q<"4B">, decoder::Scores, 36>();
-        runs::<decoder::Model<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Tokens, 36>();
-        runs::<decoder::Base<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Values<Q<"8B">>, 36>();
-        runs::<decoder::Classifier<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Scores, 36>();
+        runs::<qwen3::Qwen3ForCausalLM<Q<"0.6B">, Affine, 28, true>, Q<"0.6B">, decoder::Tokens, 28>(
+        );
+        runs::<qwen3::Qwen3Model<Q<"0.6B">, Affine, 28>, Q<"0.6B">, decoder::Values<Q<"0.6B">>, 28>(
+        );
         runs::<
-            decoder::Model<Q<"0.6B">, ChannelScaled, 28, Dram, true>,
+            qwen3::Qwen3ForSequenceClassification<Q<"0.6B">, Affine, 28>,
+            Q<"0.6B">,
+            decoder::Scores,
+            28,
+        >();
+        runs::<qwen3::Qwen3ForCausalLM<Q<"1.7B">, Affine, 28, true>, Q<"1.7B">, decoder::Tokens, 28>(
+        );
+        runs::<qwen3::Qwen3Model<Q<"1.7B">, Affine, 28>, Q<"1.7B">, decoder::Values<Q<"1.7B">>, 28>(
+        );
+        runs::<
+            qwen3::Qwen3ForSequenceClassification<Q<"1.7B">, Affine, 28>,
+            Q<"1.7B">,
+            decoder::Scores,
+            28,
+        >();
+        runs::<qwen3::Qwen3ForCausalLM<Q<"4B">, Affine, 36, true>, Q<"4B">, decoder::Tokens, 36>();
+        runs::<qwen3::Qwen3Model<Q<"4B">, Affine, 36>, Q<"4B">, decoder::Values<Q<"4B">>, 36>();
+        runs::<
+            qwen3::Qwen3ForSequenceClassification<Q<"4B">, Affine, 36>,
+            Q<"4B">,
+            decoder::Scores,
+            36,
+        >();
+        runs::<qwen3::Qwen3ForCausalLM<Q<"8B">, Affine, 36, false>, Q<"8B">, decoder::Tokens, 36>();
+        runs::<qwen3::Qwen3Model<Q<"8B">, Affine, 36>, Q<"8B">, decoder::Values<Q<"8B">>, 36>();
+        runs::<
+            qwen3::Qwen3ForSequenceClassification<Q<"8B">, Affine, 36>,
+            Q<"8B">,
+            decoder::Scores,
+            36,
+        >();
+        runs::<
+            qwen3::Qwen3ForCausalLM<Q<"0.6B">, ChannelScaled, 28, true>,
             Q<"0.6B">,
             decoder::Tokens,
             28,
         >();
         runs::<
-            decoder::Model<Q<"1.7B">, ChannelScaled, 28, Dram, true>,
+            qwen3::Qwen3ForCausalLM<Q<"1.7B">, ChannelScaled, 28, true>,
             Q<"1.7B">,
             decoder::Tokens,
             28,
         >();
-        runs::<decoder::Model<Q<"4B">, ChannelScaled, 36, Dram, true>, Q<"4B">, decoder::Tokens, 36>(
-        );
+        runs::<
+            qwen3::Qwen3ForCausalLM<Q<"4B">, ChannelScaled, 36, true>,
+            Q<"4B">,
+            decoder::Tokens,
+            36,
+        >();
         runs::<fp8::ForCausalLM, Q<"8B">, decoder::Tokens, { fp8::DEPTH }>();
         type Llama = llama::Size<"8B">;
-        runs::<decoder::Model<Llama, Affine, 32>, Llama, decoder::Tokens, 32>();
+        runs::<llama::LlamaForCausalLM<Llama, Affine, 32>, Llama, decoder::Tokens, 32>();
         type Mistral = llama::Size<"Mistral-7B">;
-        runs::<decoder::Model<Mistral, Affine, 32>, Mistral, decoder::Tokens, 32>();
+        runs::<llama::LlamaForCausalLM<Mistral, Affine, 32>, Mistral, decoder::Tokens, 32>();
     }
 }

@@ -106,17 +106,18 @@ type Position<S, X = Dram> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<H
 /// rotation from.
 pub type Over<S, B, P, const N: usize, X = Dram> = BaseModel<S, B, Position<S, X>, N, P>;
 
-/// The base model of size `S` and `N` layers in form `P`.
-pub type Base<S, P, const N: usize, X = Dram> = Over<S, CatalogBody<S, P, bf16, N, X>, P, N, X>;
+/// The base model of size `S` and `N` layers in form `P`, its query and key heads normed by `H` and
+/// its rows by an RMS norm of epsilon `E`.
+pub type Base<S, P, H, const N: usize, const E: usize> =
+    Over<S, CatalogBody<S, P, bf16, H, N, E, Dram>, P, N>;
 
-/// The causal model of size `S` and `N` layers in form `P`: the base model and the greedy head.
-pub type Model<S, P, const N: usize, X = Dram, const TIED: bool = false> =
-    ForCausalLM<S, Base<S, P, N, X>, LmHead<S, X>, P, TIED>;
+/// The causal model over a [`Base`] and the greedy head, tied to the embedding when `TIED`.
+pub type Model<S, P, H, const N: usize, const E: usize, const TIED: bool = false> =
+    ForCausalLM<S, Base<S, P, H, N, E>, LmHead<S, Dram>, P, TIED>;
 
-/// The sequence classifier of size `S` and `N` layers in form `P`: the base model and its score
-/// head.
-pub type Classifier<S, P, const N: usize, X = Dram> =
-    ForSequenceClassification<S, Base<S, P, N, X>, language::Classifier<Hidden<S>, X>, P>;
+/// The sequence classifier over a [`Base`] and its score head.
+pub type Classifier<S, P, H, const N: usize, const E: usize> =
+    ForSequenceClassification<S, Base<S, P, H, N, E>, language::Classifier<Hidden<S>>, P>;
 
 /// The slots of an attention's front: its projections', then its norms'; none holds anything.
 type Front = (((), (), ()), (), ());

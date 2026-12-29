@@ -1,15 +1,15 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the layers are the decoder family's.
 
-use crate::models::decoder::{self, Geometry, Head, KvHeads, form::TokenScaled, qwen3};
-use crate::tensor::memory::{Memory, Transfer};
+use crate::models::decoder::{Geometry, Head, KvHeads, form::TokenScaled};
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
 /// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]
-pub struct ForCausalLM<Model = decoder::Model<Size<"8B">, TokenScaled, DEPTH>> {
+pub struct ForCausalLM<Model = super::LlamaForCausalLM<Size<"8B">, TokenScaled, DEPTH>> {
     pub model: Model,
 }
 
@@ -33,10 +33,4 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Windows = <Original as Geometry>::Windows;
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const EPSILON: usize = EPSILON;
-}
-
-impl qwen3::Front for Size<"8B"> {
-    type HeadNorm<Norm> = ();
 }

@@ -118,8 +118,6 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Windows = <Original as Geometry>::Windows;
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const EPSILON: usize = EPSILON;
 }
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.

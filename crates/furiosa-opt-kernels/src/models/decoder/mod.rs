@@ -77,7 +77,7 @@ impl<const N: usize> AxisName for Windows<N> {
     const SIZE: usize = N;
 }
 
-/// A published size of an attention decoder: its axes and the config values its type fixes.
+/// A published size of an attention decoder: its axes.
 pub trait Geometry {
     /// Features of a row: `hidden_size`.
     type Hidden: AxisName;
@@ -102,17 +102,10 @@ pub trait Geometry {
 
     /// Features of every query head together: `num_attention_heads * head_dim`.
     type Queries: AxisName;
-
-    /// A norm of `W` features of memory `X` with the size's `rms_norm_eps`.
-    type Norm<W: AxisName, X: Memory>;
-
-    /// `rms_norm_eps`, as the bits of the FP32 nearest to it.
-    const EPSILON: usize;
 }
 
 /// A causal language model of size `G` whose projections hold form `P`: the base model, then the
-/// head that reads its rows.
-/// `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
+/// head that reads its rows. `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
 pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine, const TIED: bool = false> {
     size: PhantomData<G>,

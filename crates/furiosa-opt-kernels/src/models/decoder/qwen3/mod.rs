@@ -1,13 +1,12 @@
 //! Qwen3, by published size: the [`CatalogBody`] binding over a [`Size`] and the
 //! [`HeadMajorForm`] of the projections, whose roots a launch runs, e.g.
-//! `decoder::Model<Size<"0.6B">, form::Affine>`.
+//! `Qwen3ForCausalLM<Size<"0.6B">, form::Affine, 28, true>`.
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare, and the context it is compiled for.
 //! - [`CatalogBody`] is the one body of `Qwen3ForCausalLM` every projection form instantiates: a
 //!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
 //!   E4M3 or block-scaled E4M3.
-//! - A size's [`Front`] is whether its family normalizes each query and key head; Llama's sizes
-//!   instantiate it without the head norms.
+//! - Its layers normalize each query and key head by [`HeadNorm`]; Llama's take them as projected.
 //! - Every size has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
@@ -33,7 +32,7 @@ use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
 use crate::tensor::live;
-use crate::tensor::memory::{Depth, Memory};
+use crate::tensor::memory::{Depth, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -58,29 +57,18 @@ pub type LmHead<S, X> = Greedy<
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;
 type Groups<S> = <S as Geometry>::Groups;
-type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
-
-/// Whether a family normalizes each query and key head of a row: Qwen3 does by `Norm`, Llama
-/// takes the heads as projected.
-pub trait Front {
-    /// The norm of each query or key head of a layer: `Norm`, or none, `()`.
-    type HeadNorm<Norm>;
-}
-
-impl<const N: &'static str> Front for Size<N> {
-    type HeadNorm<Norm> = Norm;
-}
 
 type Intermediate<S> = <S as Geometry>::Intermediate;
 
 /// The score multiplier of Qwen3's 128-feature heads.
 const SCALE: usize = scale(Head::SIZE);
 
-/// The norm of every Qwen3 size: `rms_norm_eps` 1e-6.
-type QwenNorm<W, X> =
-    RmsNorm<W, { EPSILON }, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
+/// The norm of `W` features whose `rms_norm_eps` is `E`, as the bits of the FP32 nearest to it.
+type Norm<W, const E: usize, X> =
+    RmsNorm<W, E, Chip, Weight<m![W], Chip, <X as Memory>::Tensor<bf16, Chip, m![W]>>>;
 
-const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
+pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"0.6B"> {
     type Queries = QueryWidth<2048>;
@@ -91,9 +79,6 @@ impl Geometry for Size<"0.6B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
-
-    const EPSILON: usize = EPSILON;
 }
 
 impl Geometry for Size<"1.7B"> {
@@ -105,9 +90,6 @@ impl Geometry for Size<"1.7B"> {
     type Groups = QueryGroups<2>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
-
-    const EPSILON: usize = EPSILON;
 }
 
 impl Geometry for Size<"4B"> {
@@ -119,9 +101,6 @@ impl Geometry for Size<"4B"> {
     type Groups = QueryGroups<4>;
     type Head = Head;
     type Windows = Windows<256>;
-    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
-
-    const EPSILON: usize = EPSILON;
 }
 
 impl Geometry for Size<"8B"> {
@@ -135,9 +114,6 @@ impl Geometry for Size<"8B"> {
     // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
     // windows a row, and more windows take more tiles, a kernel change to measure.
     type Windows = Chunks;
-    type Norm<W: AxisName, X: Memory> = QwenNorm<W, X>;
-
-    const EPSILON: usize = EPSILON;
 }
 
 impl Tiled for geometry::Hidden<1024> {
@@ -184,14 +160,10 @@ type HeadOf<S> = <S as Geometry>::Head;
 type KvHeadsOf<S> = <S as Geometry>::KvHeads;
 
 /// The norm of each query and key head, its gain replicated over the slices.
-type HeadNorm<S, X> = full::HeadNorm<
+pub type HeadNorm<S> = full::HeadNorm<
     <S as Geometry>::Head,
     Chip,
-    Weight<
-        Replicated<<S as Geometry>::Head>,
-        Chip,
-        <X as Memory>::Tensor<bf16, Chip, Replicated<<S as Geometry>::Head>>,
-    >,
+    Weight<Replicated<<S as Geometry>::Head>, Chip>,
     F32<EPSILON>,
 >;
 
@@ -206,11 +178,10 @@ type Embed<S, X> = Embedding<
     >,
 >;
 
-/// The norm of a layer's query or key heads, as the size's front takes it.
-type FrontNorm<S, X> = <S as Front>::HeadNorm<HeadNorm<S, X>>;
-
-/// A layer's query, key and value projections in form `P` and its head norms.
-type Heads<S, P, X> = NormalizedQkv<Qkv<S, P, X>, FrontNorm<S, X>, FrontNorm<S, X>>;
+/// A layer's query, key and value projections in form `P` and the norm `H` of its query and key
+/// heads.
+type Heads<S, P, H, X> =
+    NormalizedQkv<Qkv<S, P, X>, <H as Transfer>::In<X>, <H as Transfer>::In<X>>;
 
 type Qkv<S, P, X> = attention::Projection<
     <P as HeadMajorForm>::Query<Hidden<S>, QueryHeads<S>, HeadOf<S>, X>,
@@ -230,10 +201,11 @@ type Ffn<S, P, X> = swiglu::Mlp<
     <P as HeadMajorForm>::Down<Hidden<S>, Intermediate<S>, X>,
 >;
 
-/// One layer of the binding, `model.layers.N`: a subtree that loads alone.
-pub type Layer<S, P, C, X> = PreNorm<
+/// One layer of the binding, `model.layers.N`: a subtree that loads alone. `H` norms each query and
+/// key head, or is `()` where the family takes them as projected.
+pub type Layer<S, P, C, H, const E: usize, X> = PreNorm<
     attention::Cached<
-        Heads<S, P, X>,
+        Heads<S, P, H, X>,
         Rotary<HeadOf<S>, HeadOf<S>, C>,
         Scatter,
         Gather,
@@ -241,16 +213,27 @@ pub type Layer<S, P, C, X> = PreNorm<
         <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
     >,
     Ffn<S, P, X>,
-    Norm<S, Hidden<S>, X>,
+    Norm<Hidden<S>, E, X>,
     Add,
 >;
 
 /// The binding's body of `N` layers over `S`'s axes in `P` form, with `C` rotary values over memory
 /// `X`: the embedding, the layers and the final norm.
-pub type CatalogBody<S, P, C, const N: usize, X> = language::Normalized<
-    language::Backbone<Embed<S, X>, Layer<S, P, C, (Depth<N>, X)>>,
-    Norm<S, Hidden<S>, X>,
+pub type CatalogBody<S, P, C, H, const N: usize, const E: usize, X> = language::Normalized<
+    language::Backbone<Embed<S, X>, Layer<S, P, C, H, E, (Depth<N>, X)>>,
+    Norm<Hidden<S>, E, X>,
 >;
+
+/// Qwen3's causal model of `N` layers over `S`'s axes in form `P`, its head tied when `TIED`.
+pub type Qwen3ForCausalLM<S, P, const N: usize, const TIED: bool> =
+    decoder::Model<S, P, HeadNorm<S>, N, EPSILON, TIED>;
+
+/// Qwen3's base model of `N` layers over `S`'s axes in form `P`.
+pub type Qwen3Model<S, P, const N: usize> = decoder::Base<S, P, HeadNorm<S>, N, EPSILON>;
+
+/// Qwen3's sequence classifier of `N` layers over `S`'s axes in form `P`.
+pub type Qwen3ForSequenceClassification<S, P, const N: usize> =
+    decoder::Classifier<S, P, HeadNorm<S>, N, EPSILON>;
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
