@@ -1,7 +1,7 @@
 //! The `dlpack.h` C ABI: the copy of an exporter's capsule into a host tensor, and the capsule that
 //! shares a host tensor's memory with a consumer.
 
-use super::host::{HostMemory, HostView};
+use super::host::{HostAllocation, HostView};
 use super::{Dtype, Element};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::types::IntoPyDict;
@@ -64,7 +64,7 @@ pub(super) fn import(value: &Bound<'_, PyAny>) -> PyResult<super::Tensor> {
 
 /// An export of a host tensor's memory, and the axes its capsule points at.
 pub(super) struct Export {
-    memory: Arc<HostMemory>,
+    memory: Arc<HostAllocation>,
     data: *const u8,
     dtype: [u8; 2],
     shape: Vec<i64>,
@@ -555,7 +555,7 @@ class Host:
         return self.exporter.__dlpack__(max_version=options.get('max_version'))
 
 shared, copied = np.from_dlpack(host), np.from_dlpack(Host(Fresh()))
-host.write(np.array([4, 5, 6], dtype=np.int32).tobytes())
+memoryview(host)[:] = np.array([4, 5, 6], dtype=np.int32).tobytes()
 assert (shared.tolist(), copied.tolist()) == ([4, 5, 6], [1, 2, 3])
 ");
     }

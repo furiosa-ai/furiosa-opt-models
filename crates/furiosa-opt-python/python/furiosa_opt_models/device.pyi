@@ -10,7 +10,7 @@ __all__ = [
 @typing.final
 class Dram:
     r"""
-    The device's own memory, its HBM.
+    The device's own memory.
     """
 
     ...

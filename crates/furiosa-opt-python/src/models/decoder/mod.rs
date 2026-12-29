@@ -11,7 +11,7 @@
 use super::{ModelMemory, Updates, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context, Device, Element, Tensor};
+use crate::tensor::{Context, Device, Element, Tensor, describe};
 use cache::Table;
 use furiosa_opt_models::{self as models, Dtype, decoder};
 use furiosa_opt_std::prelude::Device as NpuDevice;
@@ -530,10 +530,6 @@ fn embedding_rows(tensor: &Tensor) -> PyResult<models::Tensor> {
             "embeddings are two-dimensional BF16 rows",
         )),
     }
-}
-
-fn describe(tensor: &models::Tensor) -> String {
-    format!("<{} {:?}>", tensor.dtype(), tensor.shape())
 }
 
 fn optional(value: Option<impl ToString>) -> String {
@@ -1072,7 +1068,7 @@ ids = tensor([2], 'int32')
 sequence = decoder.Sequence(2, 0, [decoder.cache.Table.Paged([0])])
 decoder.Batch(decoder.Input.ids(tensor([2], 'int32')), [sequence])
 mixed = decoder.Input.mixed(ids, [(1, tensor([1, 4], 'bfloat16'))])
-assert repr(mixed) == 'Input.mixed(<I32 [2]>, [(1, <BF16 [1, 4]>)])', mixed
+assert repr(mixed) == 'Input.mixed(<int32 [2]>, [(1, <bfloat16 [1, 4]>)])', mixed
 host = engine.Tensor([1, 2])
 for call in (
     lambda: decoder.Input.ids(host),
@@ -1124,7 +1120,7 @@ for one, other in (
 ):
     assert one == one and one != other, one
 assert repr(batch) == (
-    'Batch(input=Input.ids(<I32 [2]>), sequences=[Sequence(len=2, '
+    'Batch(input=Input.ids(<int32 [2]>), sequences=[Sequence(len=2, '
     'past=3, cache=[Table.Paged([0, 1])], mask=Mask.causal(), keep=Keep.Last(), '
     'adapter=None)], position=Position.sequential())'
 ), batch

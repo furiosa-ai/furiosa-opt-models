@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
 
 /// An allocation of host memory, which every view of its bytes shares.
-pub(super) struct HostMemory {
+pub(super) struct HostAllocation {
     bytes: Mutex<prelude::HostBuffer>,
     /// Never locked while waiting for a copy or for the GIL.
     copies: Mutex<Copies>,
@@ -22,7 +22,7 @@ pub(super) struct HostMemory {
     exports: AtomicUsize,
 }
 
-impl HostMemory {
+impl HostAllocation {
     /// The bytes, for the host to use.
     pub(super) fn lock(&self) -> MutexGuard<'_, prelude::HostBuffer> {
         self.bytes.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,7 +73,7 @@ impl Copies {
 /// through any view of the memory is refused until every export is released.
 #[derive(Clone)]
 pub(crate) struct HostView {
-    pub(super) memory: Arc<HostMemory>,
+    pub(super) memory: Arc<HostAllocation>,
     pub(super) bytes: Range<usize>,
 }
 
@@ -82,7 +82,7 @@ impl From<prelude::HostBuffer> for HostView {
     fn from(memory: prelude::HostBuffer) -> Self {
         Self {
             bytes: 0..memory.len(),
-            memory: Arc::new(HostMemory {
+            memory: Arc::new(HostAllocation {
                 bytes: Mutex::new(memory),
                 copies: Mutex::default(),
                 exports: AtomicUsize::new(0),
@@ -124,7 +124,7 @@ impl HostView {
     }
 
     /// Runs `write` on the bytes without the GIL, once no copy reads or writes them.
-    pub(super) fn write<T: Send>(
+    fn write<T: Send>(
         &self,
         py: Python<'_>,
         write: impl FnOnce(&mut [u8]) -> T + Send,
@@ -151,7 +151,7 @@ impl HostView {
     }
 
     /// Begin an export of the bytes at the returned address, once the copies writing or reading
-    /// them ended; transfers of the memory are refused until [`HostMemory::release`] ends it.
+    /// them ended; transfers of the memory are refused until [`HostAllocation::release`] ends it.
     pub(super) fn export(&self, py: Python<'_>) -> Result<*mut u8, Error> {
         let address = self.write(py, |bytes| {
             // Counted under the memory's lock, which a transfer takes to look for exports.
@@ -523,7 +523,7 @@ else:
 size = 64 << 20
 def filled(value, size):
     host = engine.Tensor.empty([size], 'uint8')
-    host.write(bytes([value]) * size)
+    memoryview(host)[:] = bytes([value]) * size
     return host.to_device(device)
 ones, twos = filled(1, size), filled(2, 8)
 host = engine.Tensor.empty([size], 'uint8')

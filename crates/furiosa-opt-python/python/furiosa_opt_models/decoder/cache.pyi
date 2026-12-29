@@ -35,7 +35,7 @@ class Cache:
     @property
     def bytes(self) -> builtins.int:
         r"""
-        HBM bytes all layers hold together on each chip.
+        Bytes of `device.Dram` all layers hold together on each chip.
         """
     @property
     def layers(self) -> builtins.list[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]:
@@ -75,6 +75,7 @@ class Cache:
         r"""
         Entries per layer.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing_extensions.disjoint_base
 class Spec:

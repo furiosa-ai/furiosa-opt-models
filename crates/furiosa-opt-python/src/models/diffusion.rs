@@ -6,7 +6,7 @@
 use super::{ModelMemory, Tier, Updates};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context as DeviceContext, Device, Tensor};
+use crate::tensor::{Context as DeviceContext, Device, Tensor, describe};
 use furiosa_opt_models::{self as root, diffusion};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -708,8 +708,4 @@ impl Vae {
     ) -> Result<Tensor, Error> {
         self.forward(py, device, latents)
     }
-}
-
-fn describe(tensor: &root::Tensor) -> String {
-    format!("<{} {:?}>", tensor.dtype(), tensor.shape())
 }

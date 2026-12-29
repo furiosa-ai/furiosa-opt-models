@@ -25,6 +25,7 @@ class Clip:
         Raises:
             ValueError: `frames` are not two-dimensional BF16 rows.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Image:
@@ -44,6 +45,7 @@ class Image:
             ValueError: `patches` are not two-dimensional BF16 rows, one for each position, or a
                 position is negative.
         """
+    def __repr__(self) -> builtins.str: ...
 
 @typing.final
 class Spec:

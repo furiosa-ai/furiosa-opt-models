@@ -28,7 +28,7 @@ pub(crate) mod device {
     use pyo3::prelude::*;
     use pyo3_stub_gen::derive::gen_stub_pyclass;
 
-    /// The device's own memory, its HBM.
+    /// The device's own memory.
     #[gen_stub_pyclass]
     #[pyclass(frozen, module = "furiosa_opt_models.device")]
     pub(crate) struct Dram;

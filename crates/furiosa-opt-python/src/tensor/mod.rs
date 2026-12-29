@@ -31,9 +31,6 @@ use pyo3::{ffi, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::ffi::{c_int, c_void};
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 mod device;
@@ -306,13 +303,12 @@ impl Tensor {
         #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
         #[gen_stub(override_type(type_repr = "typing_extensions.Buffer", imports = ("typing_extensions",)))]
         data: &Bound<'_, PyAny>,
-    ) -> PyResult<Self> {
+    ) -> Result<Self, Error> {
         let view = PyMemoryView::from(data)?.call_method1("cast", ("B",))?;
         let buffer = PyBuffer::<u8>::get(&view)?;
         let mut bytes = vec![0u8; buffer.item_count()];
         buffer.copy_to_slice(data.py(), &mut bytes)?;
-        let tensor = models::Tensor::<models::host::Storage>::from_bytes(bytes, shape, dtype.0)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let tensor = models::Tensor::<models::host::Storage>::from_bytes(bytes, shape, dtype.0)?;
         Ok(Self::from_storage(tensor))
     }
 
@@ -324,52 +320,6 @@ impl Tensor {
     fn detach(&self, py: Python<'_>) -> PyResult<Self> {
         let stored = self.as_storage()?;
         Ok(Self::from_storage(py.detach(|| stored.detach())))
-    }
-
-    /// Overwrite a host tensor's contents with raw little-endian `bytes`.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is not in `host.Dram`.
-    ///     ValueError: `len(bytes)` differs from the tensor size.
-    fn write(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "bytes"))] bytes: &[u8],
-    ) -> PyResult<()> {
-        let (view, _, _) = self.as_host()?;
-        if bytes.len() != view.len() {
-            return Err(PyValueError::new_err("host bytes do not match tensor size"));
-        }
-        Ok(view.write(py, |held| held.copy_from_slice(bytes))?)
-    }
-
-    /// Read `size` bytes at `offset` of the file `path` into this host tensor.
-    ///
-    /// Raises:
-    ///     TypeError: This tensor is not in `host.Dram`.
-    ///     ValueError: `size` is not the tensor's `nbytes`.
-    ///     OSError: Opening, seeking or reading `path` fails.
-    fn read_from_file(
-        &self,
-        py: Python<'_>,
-        path: PathBuf,
-        offset: u64,
-        size: usize,
-    ) -> Result<(), Error> {
-        let (view, _, _) = self.as_host()?;
-        if size != view.len() {
-            return Err(PyValueError::new_err(format!(
-                "read size {size} does not match the tensor's {} bytes",
-                view.len()
-            ))
-            .into());
-        }
-        view.write(py, |bytes| -> io::Result<()> {
-            let mut file = File::open(&path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(bytes)
-        })??;
-        Ok(())
     }
 
     /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
@@ -755,6 +705,15 @@ impl Tensor {
     }
 }
 
+/// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
+pub(super) fn describe(tensor: &models::Tensor) -> String {
+    let dtype = tensor.dtype();
+    let name = Element(dtype).name().map(str::to_owned);
+    // Python names only the dtypes it can make a tensor of.
+    let name = name.unwrap_or_else(|_| dtype.to_string());
+    format!("<{name} {:?}>", tensor.shape())
+}
+
 /// A tensor element type, which Python names as PyTorch names its dtypes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Element(pub(super) Dtype);
@@ -957,14 +916,14 @@ for rows in (2**62, 2**61):
 ");
     }
 
-    /// A copy or write between storage of unequal lengths is refused with `ValueError` and why,
-    /// and a refused write leaves the tensor unchanged.
+    /// A copy between storage of unequal lengths is refused with `ValueError` and why, and leaves
+    /// the tensor unchanged.
     #[test]
     fn refuses_transfers_of_unequal_length() {
         run_on_device(
             c"
 placed = engine.Tensor.empty([4], 'int32', device=device)
-short, host = engine.Tensor([1, 2]), engine.Tensor([1, 2, 3])
+short = engine.Tensor([1, 2])
 shape = 'invalid request: the host and device tensors differ in shape or dtype'
 length = 'invalid request: the host bytes do not match the memory on its chips'
 for transfer, reason in (
@@ -979,13 +938,7 @@ for transfer, reason in (
         assert str(error) == reason, error
     else:
         raise AssertionError('a transfer between unequal lengths must be refused')
-try:
-    host.write(b'x')
-except ValueError as error:
-    assert str(error) == 'host bytes do not match tensor size', error
-else:
-    raise AssertionError('a write of other bytes must be refused')
-assert host.numpy().tolist() == [1, 2, 3]
+assert short.numpy().tolist() == [1, 2]
 ",
         );
     }
@@ -1048,36 +1001,6 @@ assert engine.Tensor([1, 2]).to_device(device).mapping == ('1', 'd0')
 assert engine.Tensor(7).to_device(device).mapping == ('1', '1')
 ",
         );
-    }
-
-    /// A host tensor reads exactly its bytes from a file at an offset; another size is refused with
-    /// `ValueError` and a missing file raises its `OSError`.
-    #[test]
-    fn reads_a_file_into_host_memory() {
-        run(c"
-import pathlib
-import tempfile
-
-host = Tensor.empty([2, 2], 'uint8')
-with tempfile.TemporaryDirectory() as tmp:
-    path = pathlib.Path(tmp) / 'values'
-    path.write_bytes(b'abcd')
-    host[1:].read_from_file(path, 1, 2)
-    assert bytes(host) == bytes(2) + b'bc'
-    for call, error in (
-        (lambda: host.read_from_file(path, 0, 2), ValueError),
-        (lambda: host.read_from_file(path, 1, 4), EOFError),
-        (lambda: host.read_from_file(path.with_name('none'), 0, 4), FileNotFoundError),
-    ):
-        try:
-            call()
-        except error:
-            pass
-        except OSError:
-            assert error is EOFError
-        else:
-            raise AssertionError(f'must raise {error}')
-");
     }
 
     /// A slice of a tensor's leading axis holds those rows and shares their memory; a tensor without

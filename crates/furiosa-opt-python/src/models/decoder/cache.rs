@@ -275,7 +275,7 @@ impl Cache {
         self.0.count()
     }
 
-    /// HBM bytes all layers hold together on each chip.
+    /// Bytes of `device.Dram` all layers hold together on each chip.
     #[getter]
     fn bytes(&self) -> usize {
         self.0.bytes()
@@ -300,6 +300,10 @@ impl Cache {
     /// Entries per layer.
     fn __len__(&self) -> usize {
         self.0.count()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Cache({}, count={})", self.spec().__repr__(), self.count())
     }
 }
 
@@ -358,6 +362,7 @@ spec = cache.Spec.Paged([3, 5], 16, 64)
 pool = engine.Tensor.empty([6, 64], 'uint8', device=device)
 held = cache.Cache.from_layers(spec, [pool[:3], pool[3:]])
 assert (held.spec, len(held), held.count, held.bytes) == (spec, 3, 3, 384)
+assert repr(held) == f'Cache({spec}, count=3)', held
 assert [layer.shape for layer in held.layers] == [[3, 64], [3, 64]]
 engine.Tensor([[7] * 64], dtype='uint8').to_device(device, held.layer(5)[2:]).wait()
 assert bytes(pool[5:].to_host(device)) == bytes([7]) * 64 and held.layer(0) is None

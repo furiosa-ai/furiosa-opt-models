@@ -1,11 +1,13 @@
 //! Where a device opens, the opened device, and its batched copies.
 
-use super::host::{HostMemory, HostView, Submitted};
+use super::host::{HostAllocation, HostView, Submitted};
 use super::{Tensor, nbytes};
 use crate::Error;
 use furiosa_opt_models as models;
 use furiosa_opt_std::{ToPlacements, prelude};
-use pyo3::exceptions::{PyIndexError, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -38,7 +40,7 @@ impl Placement {
     #[new]
     fn new(
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
-        chips: Vec<u8>,
+        chips: Vec<usize>,
         #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
     ) -> PyResult<Self> {
         let distinct = chips.iter().collect::<HashSet<_>>().len() == chips.len();
@@ -47,6 +49,13 @@ impl Placement {
                 "chips must name one or more distinct chips",
             ));
         }
+        let chips = (chips.into_iter())
+            .map(|chip| {
+                u8::try_from(chip).map_err(|_| {
+                    PyOverflowError::new_err(format!("chip {chip} is past 255, the last index"))
+                })
+            })
+            .collect::<PyResult<_>>()?;
         let bound = |name: &str| pes.getattr(name)?.extract::<u8>();
         let step = pes.step()?;
         let pes = bound("start")?..bound("stop")?;
@@ -72,7 +81,7 @@ impl Placement {
     #[staticmethod]
     fn visible(
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
-        positions: Vec<u8>,
+        positions: Vec<usize>,
         #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
     ) -> PyResult<Self> {
         // The runtime lists the installed chips; one placement a chip and PE names each chip once.
@@ -80,9 +89,10 @@ impl Placement {
             let topology = furiosa_opt_std::Topology { chips: 1, pes: 1 };
             let placements = <furiosa_opt_std::Topology as ToPlacements>::to_placements(&topology)
                 .map_err(|why| PyOSError::new_err(why.to_string()))?;
-            let mut chips: Vec<u8> = placements
+            let mut chips: Vec<usize> = placements
                 .into_iter()
                 .flat_map(|placement| placement.chips)
+                .map(usize::from)
                 .collect();
             chips.dedup();
             Ok(chips)
@@ -119,9 +129,9 @@ impl Placement {
     /// `installed` is read only while the variable lists none.
     fn listed(
         value: Result<String, VarError>,
-        installed: impl FnOnce() -> PyResult<Vec<u8>>,
-        positions: &[u8],
-    ) -> PyResult<Vec<u8>> {
+        installed: impl FnOnce() -> PyResult<Vec<usize>>,
+        positions: &[usize],
+    ) -> PyResult<Vec<usize>> {
         let value = match value {
             Err(VarError::NotPresent) => String::new(),
             value => value
@@ -132,13 +142,13 @@ impl Placement {
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
             .map(|entry| {
-                entry.parse().map_err(|_| {
+                entry.parse::<u8>().map(usize::from).map_err(|_| {
                     PyValueError::new_err(format!(
                         "FURIOSA_VISIBLE_CHIPS: `{entry}` is not a chip index"
                     ))
                 })
             })
-            .collect::<PyResult<Vec<u8>>>()?;
+            .collect::<PyResult<Vec<_>>>()?;
         let (chips, source) = if listed.is_empty() {
             (installed()?, "chips are installed")
         } else {
@@ -147,7 +157,7 @@ impl Placement {
         positions
             .iter()
             .map(|&position| {
-                chips.get(usize::from(position)).copied().ok_or_else(|| {
+                chips.get(position).copied().ok_or_else(|| {
                     PyIndexError::new_err(format!(
                         "{} {source}, none at position {position}",
                         chips.len()
@@ -493,14 +503,14 @@ fn moved<'a, 'py: 'a>(
         .unzip())
 }
 
-fn host_owners(hosts: &[HostView]) -> Vec<Arc<HostMemory>> {
+fn host_owners(hosts: &[HostView]) -> Vec<Arc<HostAllocation>> {
     let mut owners: Vec<_> = hosts.iter().map(|host| Arc::clone(&host.memory)).collect();
     owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
     owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
     owners
 }
 
-fn owner_index(owners: &[Arc<HostMemory>], memory: &Arc<HostMemory>) -> usize {
+fn owner_index(owners: &[Arc<HostAllocation>], memory: &Arc<HostAllocation>) -> usize {
     let addr = Arc::as_ptr(memory).addr();
     owners
         .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
@@ -615,8 +625,8 @@ assert engine.Placement.PE_COUNT == 8 and whole == device.placement
         Python::attach(|py| {
             let placement = py.get_type::<Placement>();
             let pes = |start, stop, step| PyRange::new_with_step(py, start, stop, step).unwrap();
-            assert!(placement.call1((vec![0u8, 1], pes(2, 6, 1))).is_ok());
-            let refused = |chips: Vec<u8>, pes| {
+            assert!(placement.call1((vec![0usize, 1], pes(2, 6, 1))).is_ok());
+            let refused = |chips: Vec<usize>, pes| {
                 let error = placement.call1((chips, pes)).unwrap_err();
                 assert!(error.is_instance_of::<PyValueError>(py));
                 error.value(py).to_string()
@@ -628,6 +638,8 @@ assert engine.Placement.PE_COUNT == 8 and whole == device.placement
             assert_eq!(refused(vec![0], pes(0, 8, 2)), range);
             assert_eq!(refused(vec![0], pes(4, 2, 1)), range);
             assert_eq!(refused(vec![0], pes(0, 9, 1)), range);
+            let error = placement.call1((vec![256usize], pes(0, 8, 1))).unwrap_err();
+            assert!(error.is_instance_of::<PyOverflowError>(py), "{error}");
         });
     }
 
@@ -637,7 +649,7 @@ assert engine.Placement.PE_COUNT == 8 and whole == device.placement
     #[test]
     fn places_positions_on_visible_chips() {
         Python::initialize();
-        let placed = |value: Option<&str>, positions: &[u8]| {
+        let placed = |value: Option<&str>, positions: &[usize]| {
             let value = value.map(str::to_owned).ok_or(VarError::NotPresent);
             Placement::listed(value, || Ok(vec![4, 5, 6, 7]), positions)
                 .map_err(|error| error.to_string())

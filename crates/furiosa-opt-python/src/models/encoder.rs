@@ -13,7 +13,7 @@
 use super::{ModelMemory, Updates, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::tensor::{Context, Device, Element, Tensor};
+use crate::tensor::{Context, Device, Element, Tensor, describe};
 use furiosa_opt_models::{self as models, encoder};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -152,7 +152,7 @@ impl Vision {
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
         inputs: Vec<PyRef<'_, Image>>,
     ) -> Result<Vec<Tensor>, Error> {
-        let inputs: Vec<_> = inputs.iter().map(|image| image.0.clone()).collect();
+        let inputs: Vec<_> = inputs.iter().map(|input| input.image.clone()).collect();
         embed(py, self.0.placed()?, device, &inputs)
     }
 
@@ -293,7 +293,7 @@ impl Audio {
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
         inputs: Vec<PyRef<'_, Clip>>,
     ) -> Result<Vec<Tensor>, Error> {
-        let inputs: Vec<_> = inputs.iter().map(|clip| clip.0.clone()).collect();
+        let inputs: Vec<_> = inputs.iter().map(|input| input.clip.clone()).collect();
         embed(py, self.0.placed()?, device, &inputs)
     }
 
@@ -395,7 +395,11 @@ impl Spec {
 /// (x, y) position of each patch in its frame.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "furiosa_opt_models.encoder")]
-pub(crate) struct Image(encoder::Image);
+pub(crate) struct Image {
+    image: encoder::Image,
+    /// The patches, as `repr` shows them.
+    patches: String,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -412,15 +416,25 @@ impl Image {
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[collections.abc.Sequence[int]]", imports = ("collections.abc",)))]
         positions: Vec<[i32; 2]>,
     ) -> Result<Self, Error> {
-        let patches = patches.as_device()?.clone();
-        Ok(Self(encoder::Image::new(patches, positions)?))
+        let tensor = patches.as_device()?;
+        let patches = describe(tensor);
+        let image = encoder::Image::new(tensor.clone(), positions)?;
+        Ok(Self { image, patches })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Image({})", self.patches)
     }
 }
 
 /// Audio clip: `frames`, BF16 rows `[n, samples]` of samples each.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "furiosa_opt_models.encoder")]
-pub(crate) struct Clip(encoder::Clip);
+pub(crate) struct Clip {
+    clip: encoder::Clip,
+    /// The frames, as `repr` shows them.
+    frames: String,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -434,7 +448,14 @@ impl Clip {
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         frames: &Tensor,
     ) -> Result<Self, Error> {
-        Ok(Self(encoder::Clip::new(frames.as_device()?.clone())?))
+        let tensor = frames.as_device()?;
+        let frames = describe(tensor);
+        let clip = encoder::Clip::new(tensor.clone())?;
+        Ok(Self { clip, frames })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Clip({})", self.frames)
     }
 }
 
@@ -448,8 +469,8 @@ mod tests {
             c"
 Clip, Image = engine.encoder.Clip, engine.encoder.Image
 rows = engine.Tensor.empty([2, 4], 'bfloat16', device=device)
-Clip(rows)
-Image(rows, [(0, 0), (1, 0)])
+assert repr(Clip(rows)) == 'Clip(<bfloat16 [2, 4]>)'
+assert repr(Image(rows, [(0, 0), (1, 0)])) == 'Image(<bfloat16 [2, 4]>)'
 flat = engine.Tensor.empty([2], 'bfloat16', device=device)
 for call, error in (
     (lambda: Clip(flat), ValueError),

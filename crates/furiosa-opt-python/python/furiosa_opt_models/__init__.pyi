@@ -4,8 +4,6 @@
 import builtins
 import collections.abc
 import enum
-import os
-import pathlib
 import typing
 
 import numpy
@@ -976,7 +974,7 @@ class Tensor(typing.Generic[_M]):
         Bytes the values span, on each chip.
         """
     @property
-    def is_pinned(self) -> builtins.bool:
+    def is_pinned(self: Tensor[host.Dram]) -> builtins.bool:
         r"""
         Whether the memory is page-locked, so transfers use it directly and asynchronously.
 
@@ -1079,28 +1077,6 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is not in `host.Storage`.
-        """
-    def write(self: Tensor[host.Dram], bytes: bytes) -> None:
-        r"""
-        Overwrite a host tensor's contents with raw little-endian `bytes`.
-
-        Raises:
-            TypeError: This tensor is not in `host.Dram`.
-            ValueError: `len(bytes)` differs from the tensor size.
-        """
-    def read_from_file(
-        self: Tensor[host.Dram],
-        path: builtins.str | os.PathLike | pathlib.Path,
-        offset: builtins.int,
-        size: builtins.int,
-    ) -> None:
-        r"""
-        Read `size` bytes at `offset` of the file `path` into this host tensor.
-
-        Raises:
-            TypeError: This tensor is not in `host.Dram`.
-            ValueError: `size` is not the tensor's `nbytes`.
-            OSError: Opening, seeking or reading `path` fails.
         """
     def numpy(self: Tensor[host.Dram]) -> numpy.typing.NDArray[numpy.generic]:
         r"""
