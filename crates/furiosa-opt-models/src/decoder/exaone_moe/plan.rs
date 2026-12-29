@@ -2,10 +2,10 @@
 
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::decoder::exaone_moe::{
-    Chips, Head, Hidden, LocalKvHeads, Sliding, THETA, WINDOW, Windows,
+    Chips, Head, Hidden, LocalKvHeads, LocalQuery, Sliding, THETA, WINDOW, Windows,
 };
 use furiosa_opt_kernels::ops::{
-    attention::gqa::{Cache as Span, DIRECT_ROWS, Stream},
+    attention::gqa::{Cache as Span, DIRECT_FIRST_ROWS, DIRECT_ROWS, Stream},
     index::table::{BlockIndex, FIELDS},
     rotary::Rotation,
 };
@@ -42,14 +42,45 @@ pub(crate) fn reads<K: AxisName>(
         let block = blocks[start as usize + position as usize / Block::SIZE];
         slots.push(block * Layer::BLOCK_STRIDE + position % Block::SIZE as i32 * Layer::ROW_STRIDE);
     }
+    let plan = (segments, blocks);
+    let prefix = global_prefix(plan);
+    let shared = shared_local_prefix(plan);
+    let mut full = global(plan);
+    let (history, mode, offsets) = if (!shared || prefix == 0)
+        && let Some(order) = arranged(plan)
+    {
+        if prefix == 0 {
+            group_descriptors(&mut full, &order);
+        }
+        // A locally aligned batch can still benefit from grouping its
+        // global histories. Keep the original local lane pairs in that case.
+        let (history, mode) = if shared {
+            (history::<Sliding>(plan, WINDOW), 3)
+        } else {
+            let grouped: Vec<_> = order.iter().map(|&row| segments[row]).collect();
+            (history::<Sliding>((&grouped, blocks), WINDOW), 2)
+        };
+        let offsets = order
+            .into_iter()
+            .map(|row| (row * QUERY_BYTES) as i32)
+            .collect();
+        (history, mode, offsets)
+    } else {
+        (
+            history::<Sliding>(plan, WINDOW),
+            i32::from(shared),
+            Vec::new(),
+        )
+    };
     [low, high, slots, keep]
         .into_iter()
-        .chain(history::<Sliding>((segments, blocks), WINDOW))
+        .chain(history)
         .map(sized)
-        .chain(global((segments, blocks)))
+        .chain(full)
         .chain([
-            sized(vec![global_prefix((segments, blocks))]),
-            sized(vec![i32::from(shared_local_prefix((segments, blocks)))]),
+            sized(vec![prefix]),
+            sized(vec![mode]),
+            (offsets, segments.len()),
         ])
         .collect()
 }
@@ -88,6 +119,10 @@ fn global((segments, blocks): Plan<'_>) -> [(Vec<i32>, usize); 6] {
     let mut lists = Vec::new();
     if direct {
         table.resize(rows * windows * BlockIndex::SIZE, 0);
+        if rows > DIRECT_FIRST_ROWS {
+            // Stage just the first window. All later windows are direct.
+            lists.extend((0..rows).map(|row| (row * BlockIndex::SIZE * size_of::<i32>()) as i32));
+        }
     } else {
         lists.resize(rows * windows, 0);
     }
@@ -222,6 +257,69 @@ fn shared_local_prefix((segments, blocks): Plan<'_>) -> bool {
     })
 }
 
+/// Fill the first seven rows of each lane from a single compatible
+/// prefix. The eighth row can use any other list. A permutation changes
+/// only the order in which attention computes independent queries.
+fn arranged((segments, blocks): Plan<'_>) -> Option<Vec<usize>> {
+    const LANES: usize = 32;
+    const PRIOR: usize = 7;
+    if segments.len() != LANES * (PRIOR + 1) {
+        return None;
+    }
+    let mut lanes = Vec::with_capacity(LANES);
+    let mut single = Vec::with_capacity(LANES);
+    let mut first = 0;
+    while first < segments.len() {
+        if lanes.len() < LANES && first + PRIOR <= segments.len() {
+            let rows = &segments[first..first + PRIOR];
+            let last = pages(rows[PRIOR - 1], blocks, WINDOW);
+            let max = Windows::SIZE * Span::SIZE;
+            let full = pages(rows[PRIOR - 1], blocks, max);
+            if rows[..PRIOR - 1].iter().all(|&row| {
+                covers(last, pages(row, blocks, WINDOW)) && covers(full, pages(row, blocks, max))
+            }) {
+                lanes.push(first);
+                first += PRIOR;
+                continue;
+            }
+        }
+        if single.len() == LANES {
+            return None;
+        }
+        single.push(first);
+        first += 1;
+    }
+    // Every row belongs to one of at most 32 seven-row groups or
+    // at most 32 singletons. Filling all 256 slots requires 32 of each.
+    debug_assert_eq!((lanes.len(), single.len()), (LANES, LANES));
+    let mut order = Vec::with_capacity(segments.len());
+    for (first, last) in lanes.into_iter().zip(single) {
+        order.extend(first..first + PRIOR);
+        order.push(last);
+    }
+    Some(order)
+}
+
+const QUERY_BYTES: usize = LocalQuery::SIZE * size_of::<bf16>();
+
+/// Global attention runs two tiles. Each uses sixteen lanes and puts
+/// the eight queries per lane in the outer dimension. Leave the packed
+/// physical page lists and masks intact, and index them in lane order.
+fn group_descriptors(full: &mut [(Vec<i32>, usize); 6], order: &[usize]) {
+    let [_, lists, lengths, _, masks, _] = full;
+    for (words, _) in [lists, lengths, masks] {
+        for tile in words.chunks_exact_mut(256) {
+            let original = tile.to_vec();
+            for (lane, queries) in order.chunks_exact(8).enumerate() {
+                for (i, &source) in queries.iter().enumerate() {
+                    let at = lane / 16 * 128 + i * 16 + lane % 16;
+                    tile[at] = original[source];
+                }
+            }
+        }
+    }
+}
+
 /// Table and bias are row-major. Block counts are window-major for the gather's prefix.
 /// In a sliding read the earliest visible token can fall inside a block. Include that
 /// block and mask its prefix as well as every token following the query.
@@ -278,7 +376,7 @@ mod tests {
             blocks.extend((0..count).map(|i| physical(request, i * 16) / 16384));
         }
         let reads = reads::<Rows<K>>((&segments, &blocks), kept);
-        assert_eq!(reads.len(), 16);
+        assert_eq!(reads.len(), 17);
         assert_eq!(
             reads[15].0,
             [i32::from(shared_local_prefix((&segments, &blocks)))]
@@ -316,7 +414,15 @@ mod tests {
                     let (list, bias_at) = if global {
                         (
                             if positions.len() <= DIRECT_ROWS {
-                                assert!(reads[9].0.is_empty());
+                                if positions.len() <= DIRECT_FIRST_ROWS {
+                                    assert!(reads[9].0.is_empty());
+                                } else {
+                                    assert_eq!(reads[9].0.len(), positions.len());
+                                    assert_eq!(
+                                        reads[9].0[row] as usize,
+                                        row * 32 * size_of::<i32>()
+                                    );
+                                }
                                 index * 32
                             } else {
                                 reads[9].0[index] as usize / 4
@@ -352,6 +458,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grouped_attention_reorders_only_history_descriptors() {
+        let mut segments = Vec::new();
+        let mut blocks = Vec::new();
+        for len in [21usize, 23, 26, 57, 20, 23, 25, 61] {
+            let start = blocks.len();
+            for p in 0..len {
+                if p % Block::SIZE == 0 {
+                    blocks.push((blocks.len() * 7 + 19) as i32);
+                }
+                segments.push([
+                    segments.len() as i32,
+                    1,
+                    p as i32,
+                    start as i32,
+                    (p / Block::SIZE + 1) as i32,
+                ]);
+            }
+        }
+        let plan = (&segments[..], &blocks[..]);
+        let order = arranged(plan).unwrap();
+        let mut identity = order.clone();
+        identity.sort_unstable();
+        assert_eq!(identity, (0..256).collect::<Vec<_>>());
+        let result = reads::<Rows<1>>(plan, &[117]);
+        assert_eq!(result[15].0, [2]);
+        assert_eq!(result[3].0, [117 * Hidden::SIZE as i32 * 2]);
+        let offsets: Vec<_> = order.iter().map(|row| (row * QUERY_BYTES) as i32).collect();
+        assert_eq!(result[16].0, offsets);
+        for lane in order.chunks_exact(8) {
+            for limit in [WINDOW, Windows::SIZE * Span::SIZE] {
+                let last = pages(segments[lane[6]], &blocks, limit);
+                for &row in &lane[..6] {
+                    assert!(covers(last, pages(segments[row], &blocks, limit)));
+                }
+            }
+        }
+        let history = history::<Sliding>(plan, WINDOW);
+        let full = global(plan);
+        for (i, &original) in order.iter().enumerate() {
+            for (index, width) in [(0, BlockIndex::SIZE), (1, 1), (2, Span::SIZE)] {
+                assert_eq!(
+                    &result[4 + index].0[i * width..][..width],
+                    &history[index][original * width..][..width]
+                );
+            }
+            let row = (i / 128) * 128 + (i % 8) * 16 + (i % 128) / 8;
+            for index in [1, 2, 4] {
+                assert_eq!(result[8 + index].0[row], full[index].0[original]);
+            }
+        }
+        let independent: Vec<_> = (0..256i32).map(|i| [i, 1, 0, i, 1]).collect();
+        let blocks: Vec<_> = (0..256i32).collect();
+        assert!(arranged((&independent, &blocks)).is_none());
+    }
     #[test]
     fn sharing_requires_a_matching_physical_prefix_on_every_lane() {
         // Interleaved requests with the same pages at each logical position
@@ -412,6 +573,26 @@ mod tests {
     }
 
     #[test]
+    fn grouping_global_prefixes_preserves_aligned_local_history() {
+        let blocks: Vec<i32> = (0..272).rev().collect();
+        let segments: Vec<_> = (0..256)
+            .map(|row| {
+                let position = 1024 + row % 64;
+                [row, 1, position, row / 64 * 68, position / 16 + 1]
+            })
+            .collect();
+        let plan = (&segments[..], &blocks[..]);
+        assert!(shared_local_prefix(plan));
+        assert_eq!(global_prefix(plan), 0);
+        let result = reads::<Rows<1>>(plan, &[]);
+        assert_eq!(result[15].0, [3]);
+        assert_eq!(result[16].0.len(), 256);
+        for (i, expected) in history::<Sliding>(plan, WINDOW).into_iter().enumerate() {
+            assert_eq!(result[4 + i].0, expected);
+        }
+    }
+
+    #[test]
     fn local_sharing_checks_page_transitions_inside_a_lane() {
         let blocks: Vec<_> = (0..160).rev().collect();
         for n in [128, 256] {
@@ -425,7 +606,9 @@ mod tests {
             assert_eq!(reads::<Rows<1>>((&aligned, &blocks), &[])[15].0, [1]);
             let offset = rows(513);
             assert!(!shared_local_prefix((&offset, &blocks)));
-            assert_eq!(reads::<Rows<1>>((&offset, &blocks), &[])[15].0, [0]);
+            // An unaligned plan may still use the grouped path (mode 2).
+            let fallback = if n == 256 { 2 } else { 0 };
+            assert_eq!(reads::<Rows<1>>((&offset, &blocks), &[])[15].0, [fallback]);
             // Each half of a lane pair is consistent on its own, but the
             // two halves read distinct physical pages.
             let mut split = aligned.clone();
@@ -433,7 +616,7 @@ mod tests {
                 row[3] = 1;
             }
             assert!(!shared_local_prefix((&split, &blocks)));
-            assert_eq!(reads::<Rows<1>>((&split, &blocks), &[])[15].0, [0]);
+            assert_eq!(reads::<Rows<1>>((&split, &blocks), &[])[15].0, [fallback]);
 
             let mut mixed = aligned;
             mixed[1][3] = 1;
@@ -457,6 +640,10 @@ mod tests {
         .enumerate()
         .collect();
         check::<16>(&mixed, &[15, 0, 3, 2]);
+        for width in [32, 64] {
+            let rows: Vec<_> = mixed.iter().copied().cycle().take(width).collect();
+            check::<1>(&rows, &[width - 1]);
+        }
         assert_eq!(Windows::SIZE * Span::SIZE, 262144);
         check::<4>(&[(1, 2559), (2, 2560), (3, 4095), (4, 4096)], &[1, 3]);
         check::<4>(

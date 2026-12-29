@@ -30,14 +30,14 @@ use crate::tensor::{
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+mod decode;
 mod paired;
 mod segmented;
 mod verify;
 
 type Rows<R, W = Hidden> = HbmTensor<bf16, Chips, m![R, W]>;
 type QueryTile = Resident<Hidden, LocalQuery, Chips>;
-type KeyTile = Resident<Hidden, LocalKv, Chips>;
-type AttentionTiles = (QueryTile, KeyTile);
+type AttentionTiles<R> = (QueryTile, decode::KeyTile<R>);
 type Pool = Blocks<LocalKvHeads, Head, bf16, Chips>;
 type PerSlice<R> = m![{ linear::Groups<R> },Single];
 type HeadLanes<R> = m![{ Layout<R>::Lanes } # 8, LocalKvHeads, 1 # 16];
@@ -223,19 +223,23 @@ impl<R: AxisName, K: AxisName> Input<R, K> {
 }
 
 impl<F> Layer<F> {
-    // Four rows leave enough time under the final routed projection
-    // for both Q and K. A single row fits Q, and sixteen fit three
-    // quarters of Q. Only the four-row schedule consumes the K tile.
-    fn stage_query<R: AxisName>(&self, device: &mut Device) -> AttentionTiles {
-        let q = if const { R::SIZE <= 4 } {
+    // At sixteen rows, stage all of Q and both copies of K during
+    // the last routed projection. The eight-row schedule still
+    // finishes the last quarter of Q during normalization.
+    fn stage_query<R: AxisName>(&self, device: &mut Device) -> AttentionTiles<R> {
+        let q = if const { R::SIZE <= 4 || R::SIZE == 16 } {
             load_weight(device, &self.self_attn.q_proj)
         } else {
             let mut tile = QueryTile::new();
             self.self_attn.load_query::<3>(device, &mut tile, 0);
             tile
         };
-        let k = if const { R::SIZE == 4 } {
-            load_weight(device, &self.self_attn.k_proj)
+        let k = if const { matches!(R::SIZE, 4 | 16) } {
+            self.self_attn
+                .k_proj
+                .weight
+                .tensor()
+                .to_dm(&mut device.tdma)
         } else {
             DmTensor::new()
         };
@@ -267,7 +271,7 @@ impl<F> Layer<F> {
         rows: Rows<R>,
         sliding: bool,
         rest: usize,
-        tiles: Option<(AttentionTiles, Live<(), R>)>,
+        tiles: Option<(AttentionTiles<R>, Live<(), R>)>,
     ) -> Rows<R> {
         let attended = self.self_attn.forward(
             device,
@@ -574,7 +578,7 @@ impl Attention {
         cache: &mut Pool,
         residual: &Rows<R>,
         norm: &Norm<Hidden>,
-        staged: Option<(AttentionTiles, Live<(), R>)>,
+        staged: Option<(AttentionTiles<R>, Live<(), R>)>,
         sliding: bool,
         rest: usize,
     ) -> Rows<R> {
@@ -585,64 +589,87 @@ impl Attention {
             let gain: InDm<Hidden, Chips> = norm.weight().tensor().to_dm(&mut device.tdma);
             let norm = RmsNorm::<Hidden, EPSILON, Chips, _>::new(gain);
             let (weight, wk, live) = if let Some(((mut weight, key), live)) = staged {
-                if const { R::SIZE > 4 } {
+                if const { R::SIZE > 4 && R::SIZE != 16 } {
                     self.load_query::<1>(device, &mut weight, 3);
                 }
-                let key = if const { R::SIZE == 4 } {
+                let key = if const { matches!(R::SIZE, 4 | 16) } {
                     key
                 } else {
-                    load_weight(device, &self.k_proj)
+                    self.k_proj.weight.tensor().to_dm(&mut device.tdma)
                 };
                 (weight, key, Some(live))
             } else {
                 (
                     load_weight(device, &self.q_proj),
-                    load_weight(device, &self.k_proj),
+                    self.k_proj.weight.tensor().to_dm(&mut device.tdma),
                     None,
                 )
             };
-            let wv = load_weight(device, &self.v_proj);
-            // Overlap part of O with QKV and the rest with attention.
-            // Four rows can issue a second stripe here because K is
-            // already resident in the sparse layers.
             if const { R::SIZE == 16 } {
-                self.load_output::<3>(device, &mut output_weight, 0);
-            } else if const { R::SIZE == 4 } {
-                self.load_output::<2>(device, &mut output_weight, 0);
-            } else {
-                self.load_output::<1>(device, &mut output_weight, 0);
-            }
-            let normalized = norm.forward(device, &spread);
-            let query = InputBatch::<Hidden, LocalQuery, R, Chips>::normalized(device, &normalized);
-            let result = query.project_one(device, &weight);
-            let batch = InputBatch::<Hidden, LocalKv, R, Chips>::normalized(device, &normalized);
-            let key = batch.project_one(device, &wk);
-            let value = batch.project_one(device, &wv);
-            // One row is cheaper to deliver directly to the head lanes.
-            // Larger batches benefit from packing 128 features at a time.
-            if const { R::SIZE == 1 } {
-                self.scatter_from(
+                let (q, k, v) = self.split_projections::<R>(
                     device,
-                    input,
-                    cache,
-                    sliding,
-                    (result.view(), key.view(), value.view()),
-                    live,
-                )
-            } else {
-                let projected = (
-                    output::write::<Hidden, LocalQuery, R, Chips, 128>(device, &result),
-                    output::write::<Hidden, LocalKv, R, Chips, 128>(device, &key),
-                    output::write::<Hidden, LocalKv, R, Chips, 128>(device, &value),
+                    &norm,
+                    &spread,
+                    &weight,
+                    wk,
+                    &mut output_weight,
                 );
                 self.scatter_from(
                     device,
                     input,
                     cache,
                     sliding,
-                    (projected.0.view(), projected.1.view(), projected.2.view()),
+                    (q.view(), k.view(), v.view()),
                     live,
                 )
+            } else {
+                const {
+                    assert!(Contraction::<Hidden, LocalKv>::SIZE == 768);
+                    assert!(<linear::kernel::Block<Hidden, LocalKv> as M>::SIZE == 4);
+                }
+                // SAFETY: one group of four-column blocks has exactly the
+                // same cluster, slice, and feature order as the resident slab.
+                let wk: Resident<Hidden, LocalKv, Chips> = unsafe { wk.reshape() };
+                let wv = load_weight(device, &self.v_proj);
+                if const { R::SIZE == 4 } {
+                    self.load_output::<2>(device, &mut output_weight, 0);
+                } else {
+                    self.load_output::<1>(device, &mut output_weight, 0);
+                }
+                let normalized = norm.forward(device, &spread);
+                let query =
+                    InputBatch::<Hidden, LocalQuery, R, Chips>::normalized(device, &normalized);
+                let result = query.project_one(device, &weight);
+                let batch =
+                    InputBatch::<Hidden, LocalKv, R, Chips>::normalized(device, &normalized);
+                let key = batch.project_one(device, &wk);
+                let value = batch.project_one(device, &wv);
+                // One row is cheaper to deliver directly to the head lanes.
+                // Larger batches benefit from packing 128 features at a time.
+                if const { R::SIZE == 1 } {
+                    self.scatter_from(
+                        device,
+                        input,
+                        cache,
+                        sliding,
+                        (result.view(), key.view(), value.view()),
+                        live,
+                    )
+                } else {
+                    let projected = (
+                        output::write::<Hidden, LocalQuery, R, Chips, 128>(device, &result),
+                        output::write::<Hidden, LocalKv, R, Chips, 128>(device, &key),
+                        output::write::<Hidden, LocalKv, R, Chips, 128>(device, &value),
+                    );
+                    self.scatter_from(
+                        device,
+                        input,
+                        cache,
+                        sliding,
+                        (projected.0.view(), projected.1.view(), projected.2.view()),
+                        live,
+                    )
+                }
             }
         } else {
             type Tile = crate::tensor::axis::Rows<128>;
@@ -720,13 +747,31 @@ impl Attention {
                     &query,
                     cache,
                     &input.sliding,
-                    input.shared_local_prefix.extent::<m![2]>() != 0,
+                    input.shared_local_prefix.extent::<m![4]>(),
+                    if const { R::SIZE == 256 } {
+                        Some(&input.grouped_offsets)
+                    } else {
+                        None
+                    },
                     prefetch,
                 )
                 .0
         } else {
             let prefix = input.shared_prefix.extent::<m![Windows, 2]>();
-            if (const { R::SIZE == 256 }) && prefix >= 2 {
+            if (const { R::SIZE == 256 })
+                && prefix == 0
+                && input.shared_local_prefix.extent::<m![4]>() >= 2
+            {
+                Attend::default().grouped_prefill(
+                    device,
+                    &query,
+                    cache,
+                    &input.full,
+                    rest,
+                    &input.grouped_offsets,
+                    prefetch,
+                )
+            } else if (const { R::SIZE == 256 }) && prefix >= 2 {
                 Attend::default().paired_prefill(
                     device,
                     &query,

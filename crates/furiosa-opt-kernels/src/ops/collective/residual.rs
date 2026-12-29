@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 type Chips = ChipMap<4>;
+type OwnerRows = crate::tensor::axis::Rows<256>;
 type Rows<R, W> = HbmTensor<bf16, Chips, m![R, W]>;
 
 #[derive(Clone, Debug)]
@@ -244,6 +245,63 @@ impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Module<(&Rows<Q, W
 /// Keep this in HBM until the remaining projection tiles have finished.
 pub(crate) struct HalfBand<R: AxisName, W: AxisName>(Incoming<R, W>);
 impl<R: AxisName> ReduceScatter<R> {
+    pub(crate) fn gathered<W: AxisName, Q: AxisName>(
+        device: &mut Device,
+        prior: &Rows<Q, W>,
+        incoming: Rows<R, W>,
+    ) -> Rows<Q, W> {
+        const {
+            assert!(R::SIZE == 4 * Q::SIZE);
+        }
+        // SAFETY: the original ranks' partial outputs are already contiguous
+        // on the owner in the same order as after the four-way exchange.
+        let received = unsafe {
+            incoming
+                .view()
+                .reshape::<m![Four], m![{Sources},{Band<R,W>}]>()
+        }
+        .to_dm(&mut device.tdma);
+        let part = reduce::<R, W>(device, received, |device| {
+            unsafe { prior.view().reshape::<m![Four], Band<R, W>>() }.to_dm(&mut device.tdma)
+        });
+        // SAFETY: the local result has one quarter of the incoming rows.
+        unsafe { part.to_hbm::<Band<R, W>>(&mut device.tdma).reshape() }
+    }
+
+    /// Each active slice holds one 3072-wide feature half for each
+    /// destination rank. Write directly to the owner's contiguous band.
+    pub(crate) fn expert_bands<W: AxisName, Q: AxisName>(
+        device: &mut Device,
+        prior: &Rows<Q, W>,
+        input: DmTensor<bf16, Chips, m![W / 3072], m![OwnerRows #256], m![R / 256, W % 3072]>,
+    ) -> Rows<Q, W> {
+        const {
+            assert!(R::SIZE == 1024 && Q::SIZE == 256 && W::SIZE == 6144);
+        }
+        let mut incoming = HbmTensor::<bf16, m![Four], m![{ Sources }, Q, W]>::new();
+        // SAFETY: name the four source and destination ranks separately.
+        // The slice number equals the row within each destination band.
+        unsafe {
+            input
+                .view()
+                .reshape::<Sources, m![W / 3072], m![Q #256], m![Four, W % 3072]>()
+        }
+        .to_hbm_view(&mut device.tdma, incoming.view_mut());
+        // SAFETY: the four contributions for these rows are in source
+        // order. Both operands use the normal residual reduction stripes.
+        let received = unsafe {
+            incoming
+                .view()
+                .reshape::<m![Four], m![{Sources},{Band<R,W>}]>()
+        }
+        .to_dm(&mut device.tdma);
+        let part = reduce::<R, W>(device, received, |device| {
+            unsafe { prior.view().reshape::<m![Four], Band<R, W>>() }.to_dm(&mut device.tdma)
+        });
+        // SAFETY: return the Q complete rows in original order.
+        unsafe { part.to_hbm::<Band<R, W>>(&mut device.tdma).reshape() }
+    }
+
     pub(crate) fn send<W: AxisName>(device: &mut Device, x: Rows<R, W>) -> HalfBand<R, W> {
         let mut target = Incoming::<R, W>::new();
         // SAFETY: split the four owner tiles without changing their order.

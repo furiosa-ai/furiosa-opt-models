@@ -248,6 +248,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
             m![Eight, 1 # 32],
             m![KvHeads % ({ Local<KvHeads> }), Groups, Head],
         > = merge::<
+            false,
             Input,
             m![Input % 2],
             m![KvHeads % ({ Local<KvHeads> }), Groups],

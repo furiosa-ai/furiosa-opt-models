@@ -15,6 +15,7 @@ pub(crate) struct Geometry<
     Key,
     const SHARDS: usize,
     const SCALE: usize,
+    const FUSE: bool = false,
 >(
     PhantomData<(
         Chip,
@@ -43,6 +44,7 @@ impl<
     Key: AxisName,
     const SHARDS: usize,
     const SCALE: usize,
+    const FUSE: bool,
 > Partition
     for Geometry<
         Chip,
@@ -57,6 +59,7 @@ impl<
         Key,
         SHARDS,
         SCALE,
+        FUSE,
     >
 {
     type Chip = Chip;
@@ -71,6 +74,9 @@ impl<
     type Key = Key;
 
     const SHARDS: usize = SHARDS;
+    // The two interleaved shares must both fit in the register file.
+    const FUSE: bool =
+        FUSE && Groups::SIZE == 8 && Head::SIZE == 128 && Keys::SIZE == 32 && Rows::SIZE <= 8;
     const DIVISOR: f32 = {
         let scale = f32::from_bits(SCALE as u32);
         let divisor = 1.0 / scale;

@@ -91,6 +91,8 @@ pub(crate) trait Partition: Sized {
     type Key: AxisName;
 
     const SHARDS: usize;
+    /// Opt in to a register-resident merge for short rows of grouped queries.
+    const FUSE: bool = false;
     /// The immediate the logits are divided by; its reciprocal is exactly the score scale.
     const DIVISOR: f32;
 
@@ -118,8 +120,21 @@ pub(crate) trait Partition: Sized {
     }
 
     fn finish(device: &mut Device, carry: Partial<Self>, running: Local<Self>) -> Attended<Self> {
-        // Each of a head's shard slices adds its part of the epsilon, so it is added once.
+        if const { Self::FUSE } {
+            Self::finish_with::<true>(device, carry, running)
+        } else {
+            Self::finish_with::<false>(device, carry, running)
+        }
+    }
+
+    fn finish_with<const FUSE: bool>(
+        device: &mut Device,
+        carry: Partial<Self>,
+        running: Local<Self>,
+    ) -> Attended<Self> {
+        // Each slice adds its part of epsilon, so it is added once.
         merge::<
+            FUSE,
             Self::Key,
             m![1],
             m![{ Self::Rows }, { Self::Groups }],
@@ -489,6 +504,137 @@ pub(crate) trait Partition: Sized {
                     .commit_trim::<m![1 # 8]>()
                     .commit()
             };
+        let held: Statistics<Self> = operand::<Self, _>(device, running);
+        let top: Statistics<Self> = device
+            .main
+            .begin(lse.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &held)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let old = shifted(device, running, &top);
+        let new = shifted(device, lse, &top);
+        let new_operand: Statistics<Self> = operand::<Self, _>(device, &new);
+        let total: Local<Self> = device
+            .main
+            .begin(old.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, &new_operand)
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let divisor: Statistics<Self> = operand::<Self, _>(device, &total);
+        let folded = if const { Self::FUSE } {
+            Self::fold_interleaved(device, carry, partial, &old, &new, &divisor)
+        } else {
+            Self::fold_staged(device, carry, partial, &old, &new, &divisor)
+        };
+        let statistic: Local<Self> = device
+            .main
+            .begin(total.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_unary(FpUnaryOp::Log)
+            .vector_fp_binary(FpBinaryOp::AddF, &top)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        (folded, statistic)
+    }
+
+    /// Keep the two FP32 shares in registers. Feeding the corresponding
+    /// partials as old then new preserves the product and reduction order
+    /// without a round trip through a pair of full-head tensors.
+    fn fold_interleaved(
+        device: &mut Device,
+        carry: &Partial<Self>,
+        partial: &Partial<Self>,
+        old: &Local<Self>,
+        new: &Local<Self>,
+        divisor: &Statistics<Self>,
+    ) -> Partial<Self> {
+        type Shares<G> = VrfTensor<
+            f32,
+            Chip<G>,
+            <G as Partition>::Cluster,
+            <G as Partition>::Slices,
+            m![{<G as Partition>::Rows},{<G as Partition>::Groups},Summand,1#8],
+        >;
+        let shares: Shares<Self> = device
+            .main
+            .begin_interleaved::<Summand, _, _, _, _, _>(old.view(), new.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, Summand], m![1#8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, Summand], m![1#8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1#4]>()
+            .vector_fp_div(divisor)
+            .vector_widen_pad::<m![1#8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        device
+            .main
+            .begin_interleaved::<Summand,_,_,_,_,_>(carry.view(),partial.view())
+            .fetch::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .collect::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    Summand,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0),&shares)
+            .vector_intra_slice_reduce::<
+                Summand,
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit()
+    }
+
+    fn fold_staged(
+        device: &mut Device,
+        carry: &Partial<Self>,
+        partial: &Partial<Self>,
+        old: &Local<Self>,
+        new: &Local<Self>,
+        divisor: &Statistics<Self>,
+    ) -> Partial<Self> {
         let share = |device: &mut Device,
                      shifted: &Local<Self>,
                      divisor: &Statistics<Self>|
@@ -548,43 +694,12 @@ pub(crate) trait Partition: Sized {
                         { Self::Head } % 8
                     ]>(at));
         };
-        let held: Statistics<Self> = operand::<Self, _>(device, running);
-        let top: Statistics<Self> = device
-            .main
-            .begin(lse.view())
-            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Max, &held)
-            .vector_final()
-            .to_vrf(&mut device.sub);
-        let old = shifted(device, running, &top);
-        let new = shifted(device, lse, &top);
-        let new_operand: Statistics<Self> = operand::<Self, _>(device, &new);
-        let total: Local<Self> = device
-            .main
-            .begin(old.view())
-            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, &new_operand)
-            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let divisor: Statistics<Self> = operand::<Self, _>(device, &total);
         let mut terms = Terms::<Self>::new();
-        let old_share = share(device, &old, &divisor);
+        let old_share = share(device, old, divisor);
         scaled(device, carry, &old_share, &mut terms, 0);
-        let new_share = share(device, &new, &divisor);
+        let new_share = share(device, new, divisor);
         scaled(device, partial, &new_share, &mut terms, 1);
-        let folded: Partial<Self> = device
+        device
             .main
             .begin(terms.view())
             .fetch::<
@@ -620,22 +735,7 @@ pub(crate) trait Partition: Sized {
             >()
             .vector_final()
             .commit_trim::<m![{ Self::Head } % 8]>()
-            .commit();
-        let statistic: Local<Self> = device
-            .main
-            .begin(total.view())
-            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_unary(FpUnaryOp::Log)
-            .vector_fp_binary(FpBinaryOp::AddF, &top)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        (folded, statistic)
+            .commit()
     }
 }
 

@@ -48,7 +48,28 @@ impl<F> Layer<F> {
             let mut weight = Resident::<LocalQuery, Hidden, Chips>::new();
             let prefetch = |d: &mut Device| attn.load_output::<6>(d, &mut weight, 0);
             let result = if sliding {
-                Attend::default().prefetched(device, &query, &*cache, &input.sliding, 0, prefetch)
+                if const { R::SIZE == 64 } {
+                    Attend::default()
+                        .sliding_prefetched(
+                            device,
+                            &query,
+                            &*cache,
+                            &input.sliding,
+                            0,
+                            None,
+                            prefetch,
+                        )
+                        .0
+                } else {
+                    Attend::default().prefetched(
+                        device,
+                        &query,
+                        &*cache,
+                        &input.sliding,
+                        0,
+                        prefetch,
+                    )
+                }
             } else {
                 Attend::default().prefetched(device, &query, &*cache, &input.full, rest, prefetch)
             };
@@ -59,29 +80,11 @@ impl<F> Layer<F> {
                 &weight,
                 attended.view(),
             );
-            let projected = output::write::<LocalQuery, Hidden, R, Chips, 384>(device, &y);
+            let projected = output::write_switched::<LocalQuery, Hidden, R, Chips, 384>(device, &y);
             return add_shards(device, rows, projected);
         }
-        let result = if sliding {
-            Attend::default().sliding_prefill(
-                device,
-                &query,
-                cache,
-                &input.sliding,
-                input.shared_local_prefix.extent::<m![2]>() != 0,
-            )
-        } else {
-            Attend::default().global_prefill(
-                device,
-                &query,
-                cache,
-                &input.full,
-                rest,
-                input.shared_prefix.extent::<m![2]>() != 0,
-            )
-        };
-        // SAFETY: the local query heads are contiguous in projection order.
-        let attended: Rows<R, LocalQuery> = unsafe { result.reshape() };
+        let attended =
+            Attention::attend_prefill(device, input, cache, query, sliding, rest, |_| ());
         let projected = decode_project(device, &attn.o_proj, &attended);
         add_shards(device, rows, projected)
     }
@@ -160,7 +163,7 @@ impl Layer<Moe<Routed<Hidden>>> {
                 &down,
                 hidden.view(),
             );
-            output::write::<LocalShared, Hidden, R, Chips, 384>(device, &y)
+            output::write_switched::<LocalShared, Hidden, R, Chips, 384>(device, &y)
         };
         let (local, other, staged) = routed
             .experts

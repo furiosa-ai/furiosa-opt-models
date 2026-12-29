@@ -22,6 +22,7 @@ type ScalarRows<R, C, X, Sl> = VrfTensor<f32, C, X, Sl, m![{R},1 # 8]>;
 /// Each row `R` of `partials` merged over its summands `S` onto the `Merged` slices, statistics
 /// agreed over a group's `Agreed` slices, each slice adding `regularizer` to its group's divisor.
 pub(crate) fn merge<
+    const FUSE: bool,
     S: AxisName,
     SliceTime: M,
     R: M,
@@ -53,7 +54,12 @@ pub(crate) fn merge<
         .to_vrf(&mut device.sub);
     // SAFETY: the collective gives each of a group's slices the group's divisor.
     let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { total.reshape() };
-    weighted::<S, SliceTime, R, Head, _, _, _, _, _, _, _>(device, (partials, lses), top, total)
+    weighted::<FUSE, S, SliceTime, R, Head, _, _, _, _, _, _, _>(
+        device,
+        (partials, lses),
+        top,
+        total,
+    )
 }
 
 /// One maximum per row, replicated to every slice in its reduction group.
@@ -122,6 +128,7 @@ pub(crate) fn divisor<
 
 /// Weight and combine partials over just the participating shards.
 pub(crate) fn weighted<
+    const FUSE: bool,
     S: AxisName,
     SliceTime: M,
     R: M,
@@ -156,6 +163,37 @@ pub(crate) fn weighted<
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .to_vrf(&mut device.sub);
+    if const { FUSE && SliceTime::SIZE == 1 } {
+        // One summand per slice. Inter-slice reduction can consume
+        // each finite, weighted partial directly.
+        return device
+        .main
+        .begin(partials)
+        .fetch::<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>()
+        .collect::<m![{ R }, { Head } / 8, { SliceTime }], m![{ Head } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Less(f32::INFINITY),
+            Cmp::Greater(f32::NEG_INFINITY),
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(
+            LogicBinaryOpF32::BitAnd,
+            Branched::imm(FIRST, 0.0f32).imm(SECOND, 0.0f32),
+        )
+        .vector_narrow_split::<m![{ R }, { Head } / 8, { SliceTime }, { Head } % 8 / 4], m![{ Head } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &shares)
+        .vector_intra_slice_reduce::<S, m![{ R }, { Head } / 4], m![{ Head } % 4]>(
+            IntraSliceReduceOpF32::Add,
+        )
+        .vector_widen_concat::<m![{ R }, { Head } / 8], m![{ Head } % 8]>()
+        .vector_inter_slice_reduce::<Merged, m![{ R }, { Head } / 8]>(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .cast::<bf16, m![{ Head } % 8 # 16]>()
+        .commit_trim::<m![{ Head } % 8]>()
+        .commit();
+    }
     let weighted: DmTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, { Head }]> = device
         .main
         .begin(partials)

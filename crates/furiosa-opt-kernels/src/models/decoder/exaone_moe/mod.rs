@@ -112,7 +112,14 @@ pub struct Input<R: AxisName, Keep: AxisName = R> {
     /// Sliding prefill has 16 pairs of adjacent lanes. A one means
     /// the next-to-last page list of each pair covers every earlier
     /// prefix in that pair. The final row always has a separate read.
+    /// Two selects a permutation grouping seven compatible queries
+    /// per lane. The final query in each lane is independent.
+    /// Three retains the original pairs for local attention and uses
+    /// the permutation for global attention only.
     pub shared_local_prefix: HbmTensor<i32, Chips, m![1]>,
+    /// Byte offsets into projected queries for grouped attention.
+    /// The same offsets put attended rows back in original prompt order.
+    pub grouped_offsets: Tokens<R>,
     pub keep: Tokens<Keep>,
     /// Number of real rows, including those whose tokens are discarded.
     /// A padded suffix repeats the final query but must never write KV.

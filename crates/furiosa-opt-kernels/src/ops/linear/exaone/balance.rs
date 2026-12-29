@@ -136,6 +136,13 @@ pub(super) fn lane(device: &mut Device, values: &Lane) -> VrfTensor<i32, Chips, 
 /// Slice i computes groups 2*i and 2*i+1 using rank[i] = 127-i.
 /// Thus prefix[e] + 2*rank[i] < 255 + side iff prefix[e] <= 2*i + side.
 fn inverse(device: &mut Device, values: All, rank: &Lane) -> Ordered {
+    owners::<E>(device, values, rank)
+}
+fn owners<Width: AxisName>(
+    device: &mut Device,
+    values: DmTensor<i32, Chips, Cluster, Dest, m![Width]>,
+    rank: &Lane,
+) -> Ordered {
     let twice: Lane = device
         .main
         .begin(rank.view())
@@ -149,24 +156,24 @@ fn inverse(device: &mut Device, values: All, rank: &Lane) -> Ordered {
         .commit();
     // SAFETY: the 128 rank lanes correspond one-to-one to the targets.
     let r: VrfTensor<i32, Chips, Cluster, Dest, V> = unsafe { lane(device, &twice).reshape() };
-    let diff: All = device
+    let diff: DmTensor<i32, Chips, Cluster, Dest, m![Width]> = device
         .main
         .begin(values.view())
-        .fetch::<m![E / 8], m![E % 8]>()
-        .collect::<m![E / 8], m![E % 8]>()
+        .fetch::<m![Width / 8], m![Width % 8]>()
+        .collect::<m![Width / 8], m![Width % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::AddFxp, &r)
         .vector_final()
-        .commit_trim::<m![E % 8]>()
+        .commit_trim::<m![Width % 8]>()
         .commit();
     let mut ids: DmTensor<i32, Chips, Cluster, Dest, m![Side,1#2]> = DmTensor::new();
     let mut bucket = |device: &mut Device, i: usize, threshold: i32| {
         device
             .main
             .begin(diff.view())
-            .fetch::<m![E / 8], m![E % 8]>()
-            .collect::<m![E / 8], m![E % 8]>()
+            .fetch::<m![Width / 8], m![Width % 8]>()
+            .collect::<m![Width / 8], m![Width % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Comparison([
                 Cmp::Less(threshold),
@@ -176,8 +183,8 @@ fn inverse(device: &mut Device, values: All, rank: &Lane) -> Ordered {
             ]))
             .vector_logic(LogicBinaryOpI32::BitAnd, 0)
             .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(YES, 1))
-            .vector_narrow_split::<m![E / 4], m![E % 4]>()
-            .vector_intra_slice_reduce::<E, m![1], m![1#4]>(IntraSliceReduceOpI32::AddSat)
+            .vector_narrow_split::<m![Width / 4], m![Width % 4]>()
+            .vector_intra_slice_reduce::<Width, m![1], m![1#4]>(IntraSliceReduceOpI32::AddSat)
             .vector_widen_pad::<V>()
             .vector_final()
             .commit_trim::<W>()
@@ -188,8 +195,8 @@ fn inverse(device: &mut Device, values: All, rank: &Lane) -> Ordered {
     let all: DmTensor<i32, Chips, Cluster, One, m![Target,Side,1#2]> = ids.to_dm(&mut device.tdma);
     // SAFETY: the two sides of each target occupy adjacent slots.
     let all: Ordered = unsafe { all.reshape() };
-    // Every unused group counted all 128 experts. Map that sentinel
-    // to expert zero for safe speculative reads past the active prefix.
+    // Each completed list contributes exactly 128. Mask it out,
+    // mapping every unused slot to expert zero for safe lookahead.
     device
         .main
         .begin(all.view())
@@ -483,11 +490,7 @@ fn finish<const WIDTH: i32, const SHIFT: i32>(
     let ordered = inverse(device, values, rank);
     // Every projection has 6144 * 512 packed FP4 weights, one scale
     // per 16 weights, and a 32-byte reciprocal packet per expert.
-    let transfers = Transfers {
-        codes: bank::<1572864>(device, &ordered),
-        scales: bank::<196608>(device, &ordered),
-        factors: bank::<32>(device, &ordered),
-    };
+    let transfers = transfers(device, &ordered);
     let count = lane(device, counts);
     let starts: Lane = device
         .main
@@ -502,4 +505,175 @@ fn finish<const WIDTH: i32, const SHIFT: i32>(
         .commit_trim::<W>()
         .commit();
     (n, transfers, starts)
+}
+
+// Concatenate three inclusive prefixes in decreasing width order. The
+// offsets already include the lengths of the preceding lists, so owners()
+// finds the expert within each list with one reduction modulo 128.
+fn band_owners(device: &mut Device, values: All, rank: &Lane) -> Ordered {
+    axes![Width = 384, Third = 3];
+    type Full = DmTensor<i32, Chips, Cluster, Dest, m![Width]>;
+    let mut fields = DmTensor::<i32, Chips, Cluster, Dest, m![Third, E]>::new();
+    let mut unpack = |device: &mut Device, k: usize, offset: i32| {
+        device
+            .main
+            .begin(values.view())
+            .fetch::<m![E / 8], m![E % 8]>()
+            .collect::<m![E / 8], m![E % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_logic(LogicBinaryOpI32::BitAnd, 1023 << offset)
+            .vector_fxp(FxpBinaryOp::ArithRightShift, offset)
+            .vector_final()
+            .commit_trim::<m![E % 8]>()
+            .commit_view(
+                fields
+                    .view_mut()
+                    .tile::<m![Third], 1, m![Third=1#{!}3,E]>(k),
+            );
+    };
+    unpack(device, 0, 0);
+    unpack(device, 1, 10);
+    unpack(device, 2, 20);
+    // SAFETY: flatten the three consecutive lists of 128 ends.
+    let all: Full = unsafe { fields.reshape() };
+    owners::<Width>(device, all, rank)
+}
+
+/// Group 1,024 routed inputs in bands of 32. Count 96-row groups in
+/// the low ten bits, 64-row groups in the next ten and 32-row groups
+/// in the high field. Each expert has at most one shorter group.
+/// Across 128 experts, at most (8192 + 128*95)/96 = 212 groups
+/// are live, so each field holds its prefix without a carry.
+pub(super) fn plan_bands(
+    device: &mut Device,
+    units: &Lane,
+    ranks: &HbmTensor<i32, Chips, m![E]>,
+) -> (Pairs, Transfers, Lane, Lane, Lane) {
+    let rank: Lane = ranks.to_dm(&mut device.tdma);
+    // floor(43*u/128) equals floor(u/3) for 0 <= u <= 32.
+    let large = transform(device, units, |v| {
+        v.vector_fxp(FxpBinaryOp::MulInt, 43)
+            .vector_fxp(FxpBinaryOp::ArithRightShift, 7)
+    });
+    let used = transform(device, &large, |v| v.vector_fxp(FxpBinaryOp::MulInt, 3));
+    let consumed = lane(device, &used);
+    let rem = transform(device, units, |v| {
+        v.vector_fxp(FxpBinaryOp::SubFxp, &consumed)
+    });
+    let mid = transform(device, &rem, |v| {
+        v.vector_fxp(FxpBinaryOp::ArithRightShift, 1)
+            .vector_fxp(FxpBinaryOp::MulInt, 1024)
+    });
+    let small = transform(device, &rem, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1)
+            .vector_fxp(FxpBinaryOp::MulInt, 1 << 20)
+    });
+    let medium = lane(device, &mid);
+    let little = lane(device, &small);
+    let counts = transform(device, &large, |v| {
+        v.vector_fxp(FxpBinaryOp::AddFxp, &medium)
+            .vector_clip(ClipBinaryOpI32::AddFxp, &little)
+    });
+    let totals = prefix(device, &counts, &rank);
+    let track: Track = totals.to_dm(&mut device.tdma);
+    let count = iterations::<0>(device, &track);
+    let copies = broadcast_count(device, &count);
+    // In the upper fields add the total number of preceding groups.
+    let base3 = transform(device, &copies, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023)
+            .vector_fxp(FxpBinaryOp::MulInt, (1 << 10) + (1 << 20))
+    });
+    let base2 = transform(device, &copies, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023 << 10)
+            .vector_fxp(FxpBinaryOp::MulInt, 1 << 10)
+    });
+    let base3 = lane(device, &base3);
+    let base2 = lane(device, &base2);
+    let ends = transform(device, &totals, |v| {
+        v.vector_fxp(FxpBinaryOp::AddFxp, &base3)
+            .vector_clip(ClipBinaryOpI32::AddFxp, &base2)
+    });
+    let values = distribute(device, &ends);
+    let ordered = band_owners(device, values, &rank);
+    let transfers = transfers(device, &ordered);
+    // The input lookup uses a stride of 96 rows even for the short
+    // groups. Subtracting span from a one-based rank makes it positive
+    // precisely when it selects the short group at tail.
+    let span = transform(device, &large, |v| v.vector_fxp(FxpBinaryOp::MulInt, 96));
+    let end = transform(device, &ends, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023)
+            .vector_fxp(FxpBinaryOp::MulInt, 96)
+    });
+    let last = transform(device, &ends, |v| {
+        v.vector_fxp(FxpBinaryOp::ArithRightShift, 20)
+    });
+    let med = transform(device, &ends, |v| {
+        v.vector_fxp(FxpBinaryOp::ArithRightShift, 10)
+    });
+    let med = transform(device, &med, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023)
+    });
+    let medium_end = lane(device, &med);
+    let small_end = lane(device, &last);
+    let tail: Lane = device
+        .main
+        .begin(mid.view())
+        .fetch::<m![1], W>()
+        .collect::<m![1], V>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Greater(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::rf(YES, &medium_end))
+        .vector_fxp(FxpBinaryOp::AddFxp, Branched::rf(NO, &small_end))
+        .vector_fxp(FxpBinaryOp::MulInt, 96)
+        .vector_clip(ClipBinaryOpI32::AddFxp, -96)
+        .vector_final()
+        .commit_trim::<W>()
+        .commit();
+    (count, transfers, span, end, tail)
+}
+
+// Number of slots in all packets with at least three or two bands,
+// including every group promoted to fill a packet of sixteen.
+pub(super) fn band_limits(device: &mut Device, count: &Pairs) -> (Lane, Lane) {
+    let copies = broadcast_count(device, count);
+    let f = transform(device, &copies, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023)
+            .vector_fxp(FxpBinaryOp::AddFxp, 15)
+    });
+    let first = transform(device, &f, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, -16)
+    });
+    let f = lane(device, &f);
+    let x = transform(device, &copies, |v| {
+        v.vector_fxp(FxpBinaryOp::ArithRightShift, 10)
+    });
+    let y = transform(device, &x, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 1023)
+            .vector_fxp(FxpBinaryOp::AddFxp, &f)
+    });
+    let second = transform(device, &y, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, -16)
+    });
+    (first, second)
+}
+
+fn transfers(device: &mut Device, ordered: &Ordered) -> Transfers {
+    Transfers {
+        codes: bank::<1572864>(device, ordered),
+        scales: bank::<196608>(device, ordered),
+        factors: bank::<32>(device, ordered),
+    }
+}
+
+fn broadcast_count(device: &mut Device, count: &Pairs) -> Lane {
+    let copies: DmTensor<i32, Chips, Cluster, m![1#2,128], W> = count.to_dm(&mut device.tdma);
+    // SAFETY: every expert slice receives the same scalar.
+    unsafe { copies.reshape() }
 }

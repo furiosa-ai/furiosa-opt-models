@@ -238,7 +238,7 @@ pub(super) enum Source<
     Sorted(&'a Rows<H, G, A>),
 }
 // A gate/up TRF lane bank holds 16 rows at K=1536. The largest
-// group reuses the same gate and up weights across four loads.
+// group reuses the same gate and up weights across six loads.
 type Slab<R> = crate::tensor::axis::Tile<R, 16>;
 type Slabs<R> = m![R / ({ Symbol<Slab<R>> })];
 impl<H: AxisName> Experts<H> {
@@ -284,6 +284,155 @@ impl<H: AxisName> Experts<H> {
         );
         (gs, early_up, gc)
     }
+
+    /// Process the 96-, 64- and 32-row groups as a single stream.
+    /// The first group determines the width of a packet of sixteen,
+    /// so only the last packet of each width can contain padding.
+    pub(super) fn fill_bands<Inputs: AxisName, A: AxisName, G: AxisName, O: AxisName>(
+        &self,
+        device: &mut Device,
+        count: &Pairs,
+        transfer: &Transfers,
+        x: &super::Tokens<Inputs, H>,
+        ids: &HbmTensor<i32, Chips, m![A, G]>,
+        output: &mut Rows<H, G, O>,
+    ) {
+        const {
+            assert!(Inputs::SIZE == 1024 && A::SIZE == 672 && G::SIZE == 32 && O::SIZE == 416);
+        }
+        type R = crate::tensor::axis::Rows<96>;
+        type Q = Prefill;
+        let codes = &transfer.codes;
+        let scales = &transfer.scales;
+        let factors = self.factors::<Q, _, false>(device, &transfer.factors);
+        // At most 128 short groups in each high field, hence < 2^28.
+        // The final lookahead fits the transfer table (224 + 16 <= 256).
+        let packed = count.extent::<m![268435456]>();
+        let full_groups = packed % 1024;
+        let wide_groups = full_groups + (packed / 1024) % 1024;
+        let groups = wide_groups + packed / 1048576;
+        let steps = (groups + 15) / 16;
+        let width = |tile: usize| {
+            if tile * 16 < full_groups {
+                3usize
+            } else if tile * 16 < wide_groups {
+                2usize
+            } else {
+                1usize
+            }
+        };
+
+        let full_steps = (full_groups + 15) / 16;
+        let wide_steps = (wide_groups + 15) / 16;
+        // Count the 32-row bands stored before each step. Every
+        // step has one, wide steps a second and full steps a third.
+        // The sum before rounding is <= (8192 + 128*31)/32 = 380.
+        // Rounding all three counts adds <= 45. The final sum is
+        // divisible by 16 and thus <= 416, the existing output capacity.
+        let position = |tile: usize| {
+            tile + (if tile < full_steps { tile } else { full_steps })
+                + (if tile < wide_steps { tile } else { wide_steps })
+        };
+        let read = |d: &mut Device,
+                    bank: &Projection<H, L>,
+                    step: usize,
+                    ready: Option<WideBlocks<Q, H>>|
+         -> WideGate<Q, H> {
+            let blocks = ready.unwrap_or_else(|| {
+                scales_for::<Q, H, WideSlices<Q, H>>(d, bank, &select::<Q, _>(scales, step))
+            });
+            let packed = self::codes::<Q, H, L, WideSlices<Q, H>, 1536, GateRows<Q>>(
+                d,
+                bank,
+                &select::<Q, _>(codes, step),
+            );
+            (blocks, packed)
+        };
+
+        let first = read(device, &self.gate_proj, 0, None);
+        let up = read(device, &self.up_proj, 0, None);
+        let run = |device: &mut Device, tile: usize, ready: WidePair<Q, H>| {
+            let get_input = |d: &mut Device, k: usize, input: &mut RowInput<Q, H, HalfGroup>| {
+                // SAFETY: source_offsets stored three packets per step,
+                // each with sixteen contiguous lists of 32 row indices.
+                let part: HbmTensor<i32, Chips, m![Q, HalfGroup]> = unsafe {
+                    ids.view()
+                        .reshape::<Chips, m![A / Q, Q, HalfGroup]>()
+                        .tile::<m![A / Q], 1, m![A/Q=1#(A/Q),Q,HalfGroup]>(tile * 3 + k)
+                        .reshape::<Chips, m![Q, HalfGroup]>()
+                        .alias()
+                };
+                x.gather::<m![Inputs], m![H]>()
+                    .by_byte_offsets::<m![Q, HalfGroup]>(&part)
+                    .to_dm_view(&mut d.tdma, input.view_mut());
+            };
+            self.gate_and_up::<Q, R, _>(
+                device,
+                get_input,
+                codes,
+                scales,
+                &factors,
+                tile,
+                ready,
+                width(tile),
+            )
+        };
+        let mut finish =
+            |device: &mut Device, tile: usize, mid: PendingDown<Q, H, R>, size: usize| {
+                let mut result = DownOutput::new();
+                let ready = self.finish_long::<Q, R, _, true, _>(
+                    device,
+                    codes,
+                    scales,
+                    &factors,
+                    tile,
+                    mid,
+                    &mut result,
+                    false,
+                    size,
+                    |d, blocks| read(d, &self.gate_proj, tile + 1, Some(blocks)),
+                );
+                store_bands(device, size, position(tile), result, output);
+                ready
+            };
+
+        let mut mid = run(device, 0, (first, up));
+        let last = steps - 1;
+        // Keep each output width static in the steady-state loop.
+        // Peel the final step to avoid prefetching another projection.
+        let full_end = if full_steps < last { full_steps } else { last };
+        let wide_end = if wide_steps < last { wide_steps } else { last };
+        for i in 0..full_end {
+            let pair = finish(device, i, mid, 3);
+            mid = run(device, i + 1, pair);
+        }
+        for j in 0..wide_end - full_end {
+            let i = full_end + j;
+            let pair = finish(device, i, mid, 2);
+            mid = run(device, i + 1, pair);
+        }
+        for j in 0..last - wide_end {
+            let i = wide_end + j;
+            let pair = finish(device, i, mid, 1);
+            mid = run(device, i + 1, pair);
+        }
+        let mut result = DownOutput::new();
+
+        self.finish_long::<Q, R, _, false, _>(
+            device,
+            codes,
+            scales,
+            &factors,
+            last,
+            mid,
+            &mut result,
+            false,
+            width(last),
+            |_, _| (),
+        );
+        store_bands(device, width(last), position(last), result, output);
+    }
+
     /// Two 192 KiB restored matrices share each 16-row activation broadcast.
     /// Gather at most 32 rows per expert at a time so both restored
     /// weights fit while the previous result is still being stored.
@@ -296,6 +445,7 @@ impl<H: AxisName> Experts<H> {
         factors: &Scale<Q, N>,
         tile: usize,
         ready: WidePair<Q, H>,
+        bands: usize,
     ) -> PendingDown<Q, H, R> {
         let codes_at = select(code_offsets, tile);
         let scales_at = select(scale_offsets, tile);
@@ -310,11 +460,13 @@ impl<H: AxisName> Experts<H> {
         // it again in finish_long, on the other side of the loop boundary.
         let global_gate = factors.get::<Reduced<Q, Slab<R>>, GATE>(device, tile);
         let global_up = factors.get::<Reduced<Q, Slab<R>>, UP>(device, tile);
-        let mut input = RowInput::<Q, H, HalfGroup>::new();
-        get_input(device, 0, &mut input);
         let uw = restore::<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>(
             device, &up_codes, &up_scale, None,
         );
+        // Restore both matrices before allocating the first 12 KiB
+        // input band.
+        let mut input = RowInput::<Q, H, HalfGroup>::new();
+        get_input(device, 0, &mut input);
         let mut act = Rounded::<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>::new();
 
         // While main contracts gate, sub finishes the previous up dot.
@@ -334,17 +486,6 @@ impl<H: AxisName> Experts<H> {
             let up = partial_dot::<Q, Slab<R>, H>(d, &uw, x);
             (g, up)
         };
-        // Use the last two slabs to hide the down matrix transfers.
-        let first = if const { R::SIZE == 64 } {
-            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
-            let pending = project_slab(device, &x, 0, None);
-            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
-            // Both slabs now reside in registers or have been consumed.
-            get_input(device, 1, &mut input);
-            Some(project_slab(device, &x, 1, Some(pending)))
-        } else {
-            None
-        };
         // SAFETY: the packed up and down matrices have equal per-slice
         // lengths. All up reads are complete. Overwrite both whole buffers
         // in the down layout before using them again.
@@ -352,39 +493,89 @@ impl<H: AxisName> Experts<H> {
             unsafe { up_codes.reshape() };
         let mut ds: Blocks<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>> =
             unsafe { up_scale.reshape() };
-        let bank = &self.down_proj;
-        // SAFETY: pack_down writes 192-channel bands in three-row
-        // strips. Every slice receives the strips of its own band.
-        let striped = unsafe {
-            bank.codes.view().reshape::<Chips, m![
-                E,
-                H / 768,
-                H % 192 / 96,
-                H % 96 / 3,
-                H % 768 / 192,
-                H % 3,
-                L
-            ]>()
+
+        let mut read_down = |device: &mut Device| {
+            let bank = &self.down_proj;
+            // SAFETY: pack_down writes 192-channel bands in three-row
+            // strips. Every slice receives the strips of its own band.
+            let striped = unsafe {
+                bank.codes.view().reshape::<Chips, m![
+                    E,
+                    H / 768,
+                    H % 192 / 96,
+                    H % 96 / 3,
+                    H % 768 / 192,
+                    H % 3,
+                    L
+                ]>()
+            };
+            let target = unsafe {
+                dc.view_mut().reshape::<Chips,C<Q>,m![Q / 2, H / 768, H % 768 / 192],m![H % 192 / 96, H % 96 / 3, H % 3, L]>()
+            };
+            // Issue scales first so that a long code DMA does not stall the
+            // next activation broadcast, particularly in the two-slab case.
+            // SAFETY: one contiguous scale per 16 down columns.
+            unsafe { bank.scales.view().reshape::<Chips, m![E, H, L / 16]>() }
+                .gather::<m![E], m![H, L / 16]>()
+                .by_byte_offsets::<m![Q]>(&scales_at)
+                .to_dm_view(&mut device.tdma, ds.view_mut());
+            striped
+                .gather::<m![E], m![H / 768, H % 192 / 96, H % 96 / 3, H % 768 / 192, H % 3, L]>()
+                .by_byte_offsets::<m![Q]>(&codes_at)
+                .to_dm_view(&mut device.tdma, target);
         };
-        let target = unsafe {
-            dc.view_mut().reshape::<Chips,C<Q>,m![Q / 2, H / 768, H % 768 / 192],m![H % 192 / 96, H % 96 / 3, H % 3, L]>()
+
+        // A band consists of two 16-row slabs. Fetch the following band
+        // after its predecessor has left the input buffer. Use the last
+        // band to overlap the down weight DMA with gate and up arithmetic.
+        let (g, u) = if const { R::SIZE == 96 } {
+            if bands == 1 {
+                read_down(device);
+            }
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+            let p = project_slab(device, &x, 0, None);
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+            if bands > 1 {
+                get_input(device, 1, &mut input);
+            }
+            let mut pending = project_slab(device, &x, 1, Some(p));
+            for k0 in 0..bands - 1 {
+                let k = k0 + 1;
+                if k + 1 == bands {
+                    read_down(device);
+                }
+                let x =
+                    broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+                let p = project_slab(device, &x, k * 2, Some(pending));
+                let x =
+                    broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+                if k + 1 < bands {
+                    get_input(device, k + 1, &mut input);
+                }
+                pending = project_slab(device, &x, k * 2 + 1, Some(p));
+            }
+            pending
+        } else {
+            // Use the last two slabs to hide the down matrix transfers.
+            let first = if const { R::SIZE == 64 } {
+                let x =
+                    broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+                let pending = project_slab(device, &x, 0, None);
+                let x =
+                    broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+                // Both slabs now reside in registers or have been consumed.
+                get_input(device, 1, &mut input);
+                Some(project_slab(device, &x, 1, Some(pending)))
+            } else {
+                None
+            };
+            read_down(device);
+            let last = R::SIZE / Slab::<R>::SIZE - 1;
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+            let pending = project_slab(device, &x, last - 1, first);
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+            project_slab(device, &x, last, Some(pending))
         };
-        // Issue scales first so that a long code DMA does not stall the
-        // next activation broadcast, particularly in the two-slab case.
-        // SAFETY: one contiguous scale per 16 down columns.
-        unsafe { bank.scales.view().reshape::<Chips, m![E, H, L / 16]>() }
-            .gather::<m![E], m![H, L / 16]>()
-            .by_byte_offsets::<m![Q]>(&scales_at)
-            .to_dm_view(&mut device.tdma, ds.view_mut());
-        striped
-            .gather::<m![E], m![H / 768, H % 192 / 96, H % 96 / 3, H % 768 / 192, H % 3, L]>()
-            .by_byte_offsets::<m![Q]>(&codes_at)
-            .to_dm_view(&mut device.tdma, target);
-        let last = R::SIZE / Slab::<R>::SIZE - 1;
-        let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
-        let pending = project_slab(device, &x, last - 1, first);
-        let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
-        let (g, u) = project_slab(device, &x, last, Some(pending));
         let next_scales = scales_for::<Q, H, WideSlices<Q, H>>(
             device,
             &self.gate_proj,
@@ -406,6 +597,7 @@ impl<H: AxisName> Experts<H> {
         mid: PendingDown<Q, H, R>,
         result: &mut DownOutput<Q, Single, R, H>,
         has_tail: bool,
+        bands: usize,
         advance: impl FnOnce(&mut Device, WideBlocks<Q, H>) -> Next,
     ) -> (Next, WideGate<Q, H>) {
         let (mut act, dc, ds, next_scales, (g, u)) = mid;
@@ -419,13 +611,7 @@ impl<H: AxisName> Experts<H> {
         // Finish the product on sub so main can start the first down dot
         // immediately after restoring the coefficients.
         let up = load_up_slab(device, &u);
-        multiply_into(
-            &mut device.sub,
-            &g,
-            &up,
-            &mut act,
-            R::SIZE / Slab::<R>::SIZE - 1,
-        );
+        multiply_into(&mut device.sub, &g, &up, &mut act, bands * 2 - 1);
         // SAFETY: the reverse of gate_and_up's scratch buffer reshape.
         // The next wide step, including the first 32-row tail, uses
         // this buffer. Discard it after the last 32-row step.
@@ -458,6 +644,7 @@ impl<H: AxisName> Experts<H> {
             factors,
             tile,
             result,
+            bands,
             |d, i| {
                 // At the end of the 64-row pass, chain() appended
                 // offsets for the first tail. Its gate and up projections
@@ -678,7 +865,7 @@ impl<H: AxisName> Experts<H> {
         let dw =
             restore::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>(device, &dc, &ds, down.as_ref());
 
-        Self::down_into::<Q, R, N, Y, EARLY>(device, act, &dw, factors, tile, result, |_, _| ());
+        Self::down_into::<Q, R, N, Y, EARLY>(device, act, &dw, factors, tile, result, 1, |_, _| ());
         prepared
     }
     fn down_into<Q: AxisName, R: AxisName, N: AxisName, Y: AxisName, const EARLY: bool>(
@@ -688,6 +875,7 @@ impl<H: AxisName> Experts<H> {
         factors: &Scale<Q, N>,
         tile: usize,
         result: &mut DownOutput<Q, Y, R, H>,
+        bands: usize,
         mut prefetch: impl FnMut(&mut Device, usize),
     ) {
         type Band<T> = crate::tensor::axis::Tile<T, 32>;
@@ -704,8 +892,7 @@ impl<H: AxisName> Experts<H> {
         let output_index = if const { Y::SIZE == 1 } { 0 } else { tile };
         // The transpose following the dot packs at most 32 rows.
         // Split larger groups without rereading the down weights.
-        #[unroll]
-        for i in 0..R::SIZE / Band::<R>::SIZE {
+        let mut project = |device: &mut Device, i: usize| {
             // SAFETY: split only the leading row axis into complete
             // consecutive bands. The reads cover every input row once.
             let rows = unsafe {
@@ -751,6 +938,16 @@ impl<H: AxisName> Experts<H> {
                 _,
             >(device, dw, &ax, factors, tile, target);
             prefetch(device, i);
+        };
+        if const { R::SIZE == 96 } {
+            for i in 0..bands {
+                project(device, i);
+            }
+        } else {
+            #[unroll]
+            for i in 0..R::SIZE / Band::<R>::SIZE {
+                project(device, i);
+            }
         }
     }
     /// All eight experts selected for one token share one projection step.
@@ -1106,7 +1303,14 @@ impl<H: AxisName> Experts<H> {
                             .to_dm_view(&mut d.tdma, input.view_mut());
                     };
                 self.gate_and_up::<Q, R, _>(
-                    device, get_input, &codes, &scales, &factors, tile, ready,
+                    device,
+                    get_input,
+                    &codes,
+                    &scales,
+                    &factors,
+                    tile,
+                    ready,
+                    R::SIZE / 32,
                 )
             };
             let mut finish = |device: &mut Device, tile: usize, mid: PendingDown<Q, H, R>| {
@@ -1120,6 +1324,7 @@ impl<H: AxisName> Experts<H> {
                     mid,
                     &mut result,
                     false,
+                    R::SIZE / 32,
                     |d, blocks| read(d, &self.gate_proj, tile + 1, Some(blocks)),
                 );
                 store::<Q, R, H, N, G, A>(device, position(tile), result, output);
@@ -1141,6 +1346,7 @@ impl<H: AxisName> Experts<H> {
                 mid,
                 &mut result,
                 has_tail,
+                R::SIZE / 32,
                 |d, blocks| {
                     if const { R::SIZE == 64 } {
                         let mut packed = DmTensor::new();
@@ -1836,4 +2042,75 @@ fn finish_dot<Q: AxisName, R: AxisName, H: AxisName, const P: usize>(
         .transpose::<m![{Activated<Q,R>}/4,{Layout<R>::Groups},{Layout<R>::Lanes}], m![L%4 #16]>()
         .commit_trim::<m![L % 4]>()
         .commit()
+}
+
+fn store_bands<H: AxisName, G: AxisName, O: AxisName>(
+    device: &mut Device,
+    bands: usize,
+    at: usize,
+    result: DownOutput<Prefill, Single, crate::tensor::axis::Rows<96>, H>,
+    output: &mut Rows<H, G, O>,
+) {
+    type Q = Prefill;
+    type R = crate::tensor::axis::Rows<96>;
+    // SAFETY: remove the singleton step. Only the initialized prefix
+    // of bands*32 rows is read by store_prefix.
+    let result: Rounded<Q, R, H, DownSlices<Q, H>, DownRows<Q, H>> = unsafe { result.reshape() };
+    if bands == 3 {
+        store_prefix::<H, G, O, 96, 3>(device, at, &result, output);
+    } else if bands == 2 {
+        store_prefix::<H, G, O, 64, 2>(device, at, &result, output);
+    } else {
+        store_prefix::<H, G, O, 32, 1>(device, at, &result, output);
+    }
+}
+fn store_prefix<H: AxisName, G: AxisName, O: AxisName, const W: usize, const B: usize>(
+    device: &mut Device,
+    tile: usize,
+    result: &Rounded<
+        Prefill,
+        crate::tensor::axis::Rows<96>,
+        H,
+        DownSlices<Prefill, H>,
+        DownRows<Prefill, H>,
+    >,
+    output: &mut Rows<H, G, O>,
+) {
+    type Q = Prefill;
+    type R = crate::tensor::axis::Rows<96>;
+    const {
+        assert!(W == B * 32 && G::SIZE == 32 && O::SIZE == LongStorage::SIZE);
+    }
+    let rows: DmTensor<bf16, Chips, C<Q>, m![Q/2,H/384,1#(32/Q)], m![R = { W }, H % 384]> = device
+        .main
+        .begin(result.view().tile::<m![R], W, m![R={W}#R,H%(H/(512/Q))]>(0))
+        .fetch::<m![R = { W }, H % (H / (512 / Q)) / 16], m![H % 16]>()
+        .switch::<m![Q/2,H/384,1#(32/Q)], m![
+            R = { W },
+            H % (H / (512 / Q)) / 16,
+            H % 384 / (H / (512 / Q))
+        ]>(SwitchConfig::CustomBroadcast {
+            ring_size: 32 / Q::SIZE,
+        })
+        .collect::<m![
+            R = { W },
+            H % (H / (512 / Q)) / 16,
+            H % 384 / (H / (512 / Q))
+        ], m![H % 16]>()
+        .commit_trim::<m![H % 16]>()
+        .commit();
+    // SAFETY: rename the contiguous W-row prefix to its actual size.
+    type Band<const W: usize> = crate::tensor::axis::Rows<W>;
+    let rows: DmTensor<bf16, Chips, C<Q>, m![Q/2,H/384,1#(32/Q)], m![{Symbol<Band<W>>},H%384]> =
+        unsafe { rows.reshape() };
+    // SAFETY: the destination tile spans B packets of 16*32 rows.
+    // Regroup them as 16 consecutive lists of W rows, retaining the
+    // outer stride. fill_bands assigns each step a disjoint interval.
+    rows.view().to_hbm_view(&mut device.tdma, unsafe {
+        output
+            .view_mut()
+            .reshape::<Chips, m![LongStorage / Q, Q, G, H]>()
+            .tile::<m![LongStorage / Q], B, m![LongStorage/Q={B}#{!}(LongStorage/Q),Q,G,H]>(tile)
+            .reshape::<Chips, m![(Q,{Symbol<Band<W>>}/32)#{!}LongStorage,{Symbol<Band<W>>}%32,H]>()
+    });
 }

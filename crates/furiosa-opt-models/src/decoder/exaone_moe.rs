@@ -293,6 +293,7 @@ fn operands<R: AxisName, K: AxisName>(
         full: plan::full(&mut next)?,
         shared_prefix: alias(&next(), ..)?,
         shared_local_prefix: alias(&next(), ..)?,
+        grouped_offsets: alias(&next(), ..)?,
         live: alias(&next(), ..)?,
     })
 }

@@ -318,9 +318,9 @@ impl Model<Routed<Hidden>> {
                 &rows,
                 i % 4 != 3,
             );
-            let (routed, shared) = if const { N == 4 && Skip::SIZE == 256 } {
+            rows = if const { N == 4 && Skip::SIZE == 256 } {
                 // The shared gate and up contractions for even tiles run during
-                // the second gather. Routing still sees all rows in input order.
+                // the second gather. The router scores only this rank's rows.
                 type Tile = crate::tensor::axis::Rows<128>;
                 let (local, ()) =
                     normalize_prefill(device, &layer.post_attention_layernorm, &skip, |_| ());
@@ -334,8 +334,10 @@ impl Model<Routed<Hidden>> {
                         expert.down_proj.weight.tensor(),
                         &x,
                     );
-                let routed = layer.mlp.routed.long(device, &normalized.unwrap());
-                (routed, shared)
+                layer
+                    .mlp
+                    .routed
+                    .sharded_prefill(device, &x, &normalized.unwrap(), &shared, &skip)
             } else {
                 let normalized = normalize_chunks::<R, N, Chunk, Skip>(
                     device,
@@ -366,16 +368,15 @@ impl Model<Routed<Hidden>> {
                 } else {
                     layer.mlp.shared_experts.forward(device, &normalized)
                 };
-                (routed, shared)
-            };
-            rows = if const { Skip::SIZE != R::SIZE } {
-                ReduceScatter::<R>(PhantomData).forward(device, (&skip, (&routed, &shared)))
-            } else {
-                // SAFETY: the full rows remain replicated on the other schedules.
-                let prior: Rows<R> = unsafe { skip.reshape() };
-                let out = AllReduce::<Parallel<4>>::default()
-                    .forward(device, (&prior, (&routed, &shared)));
-                unsafe { out.reshape() }
+                if const { Skip::SIZE != R::SIZE } {
+                    ReduceScatter::<R>(PhantomData).forward(device, (&skip, (&routed, &shared)))
+                } else {
+                    // SAFETY: the full rows remain replicated on the other schedules.
+                    let prior: Rows<R> = unsafe { skip.reshape() };
+                    let out = AllReduce::<Parallel<4>>::default()
+                        .forward(device, (&prior, (&routed, &shared)));
+                    unsafe { out.reshape() }
+                }
             };
         }
         let rows = reassemble::<R, Skip>(device, rows);
