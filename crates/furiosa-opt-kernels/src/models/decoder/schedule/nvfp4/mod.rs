@@ -3,10 +3,7 @@
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::{
-    self, Head, KvHeads, Tiled,
-    llama::{tiled::*, *},
-};
+use crate::models::decoder::{self, Head, KvHeads, Tiled, llama::*};
 use crate::modules::attention;
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
@@ -37,11 +34,11 @@ type Qkv = attention::Projection<
     QkvProjection<Hidden, KvWidth>,
 >;
 
-impl<'i, 'a, 's, 'b, M: Mode>
+impl<'i, 'a, 's, 'b, const BATCH_INVARIANT: bool>
     Module<(
         &'i mut decoder::Input<'a, Dimensions>,
         decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-    )> for ForCausalLM<M>
+    )> for ForCausalLM<BATCH_INVARIANT>
 {
     type Output = ();
     fn forward(
@@ -51,21 +48,6 @@ impl<'i, 'a, 's, 'b, M: Mode>
             &'i mut decoder::Input<'a, Dimensions>,
             decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
-    ) {
-        if const { M::INVARIANT } {
-            self.run::<true>(device, state, input);
-        } else {
-            self.run::<false>(device, state, input);
-        }
-    }
-}
-
-impl<M: Mode> ForCausalLM<M> {
-    fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
-        &self,
-        device: &mut Device,
-        state: decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-        input: &'i mut decoder::Input<'a, Dimensions>,
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);
@@ -112,7 +94,7 @@ impl<M: Mode> ForCausalLM<M> {
         for index in 0..spans {
             let tile = live.tile::<Span>(index);
             let rows = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
-            let (gain, projection) = prefetch::Head::<INVARIANT> {
+            let (gain, projection) = prefetch::Head::<BATCH_INVARIANT> {
                 norm: first_norm,
                 qkv: &attention.qkv.projection.projection,
                 enabled: true,
@@ -129,7 +111,7 @@ impl<M: Mode> ForCausalLM<M> {
                 QueryHeads,
                 Reach,
                 Slots,
-                INVARIANT,
+                BATCH_INVARIANT,
             >(
                 device,
                 (
@@ -220,7 +202,7 @@ impl<M: Mode> ForCausalLM<M> {
                 );
                 let (output, entry) = attention
                     .output
-                    .prepared_window_with_next::<_, _, _, INVARIANT>(
+                    .prepared_window_with_next::<_, _, _, BATCH_INVARIANT>(
                         device,
                         Live::<(), Span>::all().subrange(0, tile.rows()),
                         &attended,
@@ -231,21 +213,22 @@ impl<M: Mode> ForCausalLM<M> {
                 let residual = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
                 let residual = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 let normalized = Module::forward(&gain, &mut *device, &residual);
-                let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
-                    device,
-                    &mlp.gate_up.gate_proj,
-                    &mlp.gate_up.up_proj,
-                    &mlp.down,
-                    normalized.value(),
-                    tile.rows(),
-                    entry,
-                    prefetch::Head::<INVARIANT> {
-                        norm: next_norm,
-                        qkv: &next_attention.qkv.projection.projection,
-                        enabled: index + 1 < DEPTH,
-                        rows: tile.rows(),
-                    },
-                );
+                let (output, (gain, projection)) =
+                    mlp::forward_prepared::<_, _, _, _, BATCH_INVARIANT>(
+                        device,
+                        &mlp.gate_up.gate_proj,
+                        &mlp.gate_up.up_proj,
+                        &mlp.down,
+                        normalized.value(),
+                        tile.rows(),
+                        entry,
+                        prefetch::Head::<BATCH_INVARIANT> {
+                            norm: next_norm,
+                            qkv: &next_attention.qkv.projection.projection,
+                            enabled: index + 1 < DEPTH,
+                            rows: tile.rows(),
+                        },
+                    );
                 let output = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 Spill.forward(&mut *device, (&mut *hidden, output.value(), tile));
                 if index + 1 < DEPTH {
@@ -260,7 +243,7 @@ impl<M: Mode> ForCausalLM<M> {
                         QueryHeads,
                         Reach,
                         Slots,
-                        INVARIANT,
+                        BATCH_INVARIANT,
                     >(
                         device,
                         (&qkv.query, &qkv.key, &qkv.value),

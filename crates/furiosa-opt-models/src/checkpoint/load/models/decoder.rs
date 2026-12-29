@@ -91,9 +91,9 @@ impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
     }
 }
 
-// llama::tiled::Calibration & ForCausalLM
+// llama::Calibration & ForCausalLM
 
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibration, Error> {
+fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
     for layer in 0..llama::DEPTH {
@@ -105,10 +105,10 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibra
             }
         }
     }
-    children.node(all_ok.then_some(llama::tiled::Calibration))
+    children.node(all_ok.then_some(llama::Calibration))
 }
 
-impl Load for llama::tiled::Calibration {
+impl Load for llama::Calibration {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| match l.is_optional() {
             true => l.optional(validate_calibration).map(|_| Self),
@@ -117,7 +117,7 @@ impl Load for llama::tiled::Calibration {
     }
 }
 
-impl<Mode: llama::tiled::Mode, Inner: Load> Load for llama::tiled::ForCausalLM<Mode, Inner> {
+impl<const BATCH_INVARIANT: bool, Inner: Load> Load for llama::ForCausalLM<BATCH_INVARIANT, Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
