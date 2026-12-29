@@ -16,7 +16,37 @@ use crate::tensor::{Dtype, TensorView};
 
 /// What a parse returns in place of a tensor's values once it checked the header: a read of them
 /// that a transfer runs, which owns a handle to the stored bytes and no copy.
-pub(crate) type Reader<T> = Arc<dyn Fn() -> Result<T, Error> + Send + Sync>;
+pub(crate) struct Reader<T>(Arc<dyn Fn() -> Result<T, Error> + Send + Sync>);
+
+impl<T> Clone for Reader<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Reader<T> {
+    pub(super) fn new(read: impl Fn() -> Result<T, Error> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    pub(super) fn ready(value: T) -> Self
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        Self::new(move || Ok(value.clone()))
+    }
+
+    pub(super) fn read(&self) -> Result<T, Error> {
+        (self.0)()
+    }
+
+    pub(super) fn map<U>(self, change: impl Fn(T) -> U + Send + Sync + 'static) -> Reader<U>
+    where
+        T: 'static,
+    {
+        Reader::new(move || self.read().map(&change))
+    }
+}
 
 /// One host-only traversal of a checkpoint's [`View`]: where it is, what it read, which keys are
 /// tied, and whether absent leaves resolve to `None` (delta mode).
@@ -415,7 +445,7 @@ impl<'a> Loader<'a> {
             return Err(Error::InvalidData { name, reason });
         }
         let stored = self.stored(&name);
-        Ok(Arc::new(move || {
+        Ok(Reader::new(move || {
             read(&stored.view()).map_err(|reason| Error::InvalidData {
                 name: name.clone(),
                 reason,

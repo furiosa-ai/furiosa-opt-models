@@ -1,7 +1,6 @@
 //! [`Load`] implementations for decoder root structs and config-derived rotary tables.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, ProjectedHeads,
@@ -19,7 +18,7 @@ use crate::checkpoint::config::rotary::Rotary;
 use crate::checkpoint::load::load_raw_const;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 
 // ForCausalLM
 
@@ -145,7 +144,7 @@ impl<Head: AxisName, Position: AxisName> Load
                 .map_err(|refusal| refusal.at(source.config_name()))?;
             let frequency = l.field("frequency", "", |l| {
                 load_raw_const::<bf16, _>(l, |_| {
-                    Ok(Arc::new(move || {
+                    Ok(Reader::new(move || {
                         let amplitude = f64::from(frequencies.amplitude());
                         let pairs = frequencies.pairs();
                         let table = (0..Position::SIZE).flat_map(|position| {

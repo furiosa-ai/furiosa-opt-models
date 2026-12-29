@@ -12,7 +12,7 @@ use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target, load_raw_pair, mapped};
+use crate::checkpoint::load::{RawReader, Target, load_raw_pair};
 use crate::checkpoint::{Children, Load, Loader};
 
 impl<
@@ -94,8 +94,8 @@ fn filter_bands<Chips: M + 'static>(
         children.ask(loader.field("down", "downsample.lowpass.filter", |l| l.floats(&shape)))?;
     let (up, down) = children.node(up.zip(down))?;
     Ok((
-        mapped(up, |taps: Vec<f32>| upsampling(&taps).repeat(Chips::SIZE)),
-        mapped(down, |taps: Vec<f32>| lowpass(&taps).repeat(Chips::SIZE)),
+        up.map(|taps| upsampling(&taps).repeat(Chips::SIZE)),
+        down.map(|taps| lowpass(&taps).repeat(Chips::SIZE)),
     ))
 }
 

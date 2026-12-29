@@ -1,7 +1,6 @@
 //! Each layer stores whole axes in first-use order, even when the device splits them across chips.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{
     AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar,
@@ -54,7 +53,7 @@ impl Loader<'_> {
     ) -> Result<Reader<HostTensor<D, E>>, Error> {
         let name = self.name();
         let image = self.image::<D>(S::to_value(), E::to_value())?;
-        Ok(Arc::new(move || TensorView::typed(image()?, &name)))
+        Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
     }
 
     pub(super) fn image<D: MaterializableScalar>(
@@ -69,7 +68,7 @@ impl Loader<'_> {
                 .map(|axis| axis.size)
                 .collect();
             let to = TensorView::admit_layout::<D>(Dtype::F32, &shape, &name, &element, &layout)?;
-            return Ok(Arc::new(move || {
+            return Ok(Reader::new(move || {
                 let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
                 Ok(TensorView::new(Dtype::F32, shape.clone(), &data)?.pack(to, &element, &layout))
             }));
@@ -77,7 +76,7 @@ impl Loader<'_> {
         let (name, (dtype, shape)) = self.header()?;
         let to = TensorView::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
         let stored = self.stored(&name);
-        Ok(Arc::new(move || {
+        Ok(Reader::new(move || {
             Ok(stored.view().pack(to, &element, &layout))
         }))
     }

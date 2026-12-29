@@ -2,7 +2,6 @@
 
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
@@ -27,11 +26,10 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::decode::convert;
+use crate::checkpoint::load::ops::linear::split;
 use crate::checkpoint::load::quantization::round_f32;
-use crate::checkpoint::load::{
-    HostReader, RawReader, Target, host_vec, load_pair, load_triple, mapped, replicated, split,
-};
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::load::{HostReader, RawReader, Target, load_pair, load_triple};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 
 const CHANNELS: usize = 24;
@@ -151,11 +149,16 @@ fn folded_readers<C: M + 'static>(
     ))?;
     let (((quant, quant_bias), embed), bias) =
         children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
-    let embedding = Arc::clone(&embed);
-    let weight: RawReader<bf16> = Arc::new(move || Ok(folded_parts(&quant()?, &embedding()?)));
-    let bias: RawReader<f32> =
-        Arc::new(move || Ok(folded_bias(&quant_bias()?, &embed()?, &bias()?)));
-    Ok((replicated::<C, _, _>(weight), replicated::<C, _, _>(bias)))
+    let embedding = embed.clone();
+    let weight = Reader::new(move || Ok(folded_parts(&quant.read()?, &embedding.read()?)));
+    let bias = Reader::new(move || {
+        Ok(folded_bias(
+            &quant_bias.read()?,
+            &embed.read()?,
+            &bias.read()?,
+        ))
+    });
+    Ok((weight.replicated::<C, _>(), bias.replicated::<C, _>()))
 }
 
 // video::parameters::Dense
@@ -319,7 +322,7 @@ fn qkv_biases(
     let bias = rounded(loader, &[3 * AttentionWidth::SIZE])?;
     let part = |part| {
         let split = move |bias: Vec<f32>| split_bias(&bias, part);
-        host_vec(mapped(Arc::clone(&bias), split))
+        bias.clone().map(split).host()
     };
     Ok((part(0), part(1), part(2)))
 }
@@ -368,7 +371,5 @@ fn check_shape(loader: &mut Loader<'_>, shape: &[usize]) -> Result<(), Error> {
 
 fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f32>, Error> {
     let values = loader.floats(shape)?;
-    Ok(mapped(values, |values| {
-        values.into_iter().map(round_f32).collect()
-    }))
+    Ok(values.map(|values| values.into_iter().map(round_f32).collect()))
 }

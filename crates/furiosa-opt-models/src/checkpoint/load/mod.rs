@@ -6,7 +6,6 @@
 //!   holds, in `Storage` and in `Delta`, and lays the values out as the leaf's layer.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Weight;
@@ -15,7 +14,7 @@ use furiosa_opt_kernels::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
-use super::{Children, Load, Loader, Reader};
+use super::{Load, Loader, Reader};
 use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
 use decode::lay_out;
@@ -32,71 +31,17 @@ pub(super) type HostReader<D, E> = Reader<HostTensor<D, E>>;
 /// Reads a leaf's scalars whose order is already the target tensor's.
 pub(super) type RawReader<D> = Reader<Vec<D>>;
 
-/// A reader of `values`, a constant of the leaf's type or config rather than checkpoint weights.
-pub(super) fn ready_vec<D: MaterializableScalar + Copy + Send + Sync + 'static, E: M + 'static>(
-    values: Vec<D>,
-) -> HostReader<D, E> {
-    host_vec(ready_raw(values))
-}
+impl<D: MaterializableScalar + 'static> Reader<Vec<D>> {
+    fn host<E: M + 'static>(self) -> HostReader<D, E> {
+        self.map(HostTensor::from_vec)
+    }
 
-/// A reader of `values` whose order is already the target tensor's.
-pub(super) fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
-    Arc::new(move || Ok(values.clone()))
-}
-
-/// `value` as a BF16 high part and the BF16 rest.
-pub(super) fn split(value: f32) -> (bf16, bf16) {
-    let high = bf16::from_f32(value);
-    (high, bf16::from_f32(value - high.to_f32()))
-}
-
-/// The values of `read` as a host tensor in layout `E`.
-pub(super) fn host_vec<D: MaterializableScalar + 'static, E: M + 'static>(
-    read: RawReader<D>,
-) -> HostReader<D, E> {
-    Arc::new(move || Ok(HostTensor::from_vec(read()?)))
-}
-
-/// The values of `read` once for each chip of `C`, as a host tensor in layout `E`.
-pub(super) fn replicated<C: M + 'static, D, E: M + 'static>(read: RawReader<D>) -> HostReader<D, E>
-where
-    D: MaterializableScalar + Copy + 'static,
-{
-    Arc::new(move || Ok(HostTensor::from_vec(read()?.repeat(C::SIZE))))
-}
-
-/// What `read` reads, changed by `change`.
-pub(super) fn mapped<T: 'static, U: 'static>(
-    read: Reader<T>,
-    change: impl Fn(T) -> U + Send + Sync + 'static,
-) -> Reader<U> {
-    Arc::new(move || read().map(&change))
-}
-
-/// A weight-normalized convolution's coefficients of `shape`: each row of `weight_v` scaled to the
-/// norm `weight_g` holds for it.
-pub(super) fn normed(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f64>, Error> {
-    let rows = shape[0];
-    let mut children = Children::default();
-    let magnitude =
-        children.ask(loader.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
-    let direction = children.ask(loader.field("weight_v", "weight_v", |l| l.floats(shape)))?;
-    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
-    Ok(Arc::new(move || {
-        let direction = direction()?;
-        let normed = direction
-            .chunks_exact(direction.len() / rows)
-            .zip(magnitude()?)
-            .flat_map(|(row, g)| {
-                let norm = row
-                    .iter()
-                    .map(|&v| f64::from(v).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
-            });
-        Ok(normed.collect())
-    }))
+    fn replicated<C: M, E: M + 'static>(self) -> HostReader<D, E>
+    where
+        D: Copy,
+    {
+        self.map(|values| HostTensor::from_vec(values.repeat(C::SIZE)))
+    }
 }
 
 /// What a parser reads of one layer of a leaf of `Element` cells on each chip of `Chip`.
@@ -107,7 +52,7 @@ pub(super) trait Values<D: MaterializableScalar, Chip: M, Element: M> {
 
 impl<D: MaterializableScalar, Chip: M, Element: M> Values<D, Chip, Element> for RawReader<D> {
     fn image(self) -> Reader<HostBuffer> {
-        mapped(self, |values: Vec<D>| D::to_buf(&values).into())
+        self.map(|values| D::to_buf(&values).into())
     }
 }
 
@@ -116,7 +61,7 @@ impl<D: MaterializableScalar, Chip: M, Element: M, E: M + 'static> Values<D, Chi
 {
     fn image(self) -> Reader<HostBuffer> {
         let layout = Chip::to_value().pair(layer::<Element>());
-        mapped(self, move |host| lay_out(host, &layout))
+        self.map(move |host| lay_out(host, &layout))
     }
 }
 
@@ -338,9 +283,7 @@ where
     ) -> Result<Self, Error> {
         load_raw::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || {
-                Ok(reader()?.into_iter().map(quantization::round_f32).collect())
-            }))
+            Ok(reader.map(|values| values.into_iter().map(quantization::round_f32).collect()))
         })
         .map(Self::new)
     }
@@ -351,9 +294,7 @@ where
     ) -> Result<Self, Error> {
         load_raw_const::<f32, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || {
-                Ok(reader()?.into_iter().map(quantization::round_f32).collect())
-            }))
+            Ok(reader.map(|values| values.into_iter().map(quantization::round_f32).collect()))
         })
         .map(Self::new)
     }
@@ -370,7 +311,7 @@ where
     ) -> Result<Self, Error> {
         load_host::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || Ok(quantization::round_host(reader()?))))
+            Ok(reader.map(quantization::round_host))
         })
         .map(Self::new)
     }
@@ -381,7 +322,7 @@ where
     ) -> Result<Self, Error> {
         load_host_const::<f32, L, X::Tensor<f32, C, E>>(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || Ok(quantization::round_host(reader()?))))
+            Ok(reader.map(quantization::round_host))
         })
         .map(Self::new)
     }

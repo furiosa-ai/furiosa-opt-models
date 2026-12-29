@@ -1,7 +1,5 @@
 //! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
-use std::sync::Arc;
-
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };
@@ -11,8 +9,8 @@ use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, load_host, normed, replicated};
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::load::{HostReader, Target, load_host};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 
 const PROJECTED: usize = 2048;
 
@@ -134,15 +132,15 @@ fn folded_coefficients<C: M + 'static>(
         l.floats(&[PROJECTED])
     }))?;
     let pre = children.ask(loader.field("decoder.conv_pre", "decoder.conv_pre", |l| {
-        normed(l, &[C1024::SIZE, PROJECTED, K7::SIZE])
+        l.normed(&[C1024::SIZE, PROJECTED, K7::SIZE])
     }))?;
     let ((projection, bias), pre) = children.node(projection.zip(bias).zip(pre))?;
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let fold = Fold {
-            projection: projection()?,
-            bias: bias()?,
+            projection: projection.read()?,
+            bias: bias.read()?,
         };
-        let folded = fold.apply(pre()?);
+        let folded = fold.apply(pre.read()?);
         let coefficients: Vec<bf16> = folded.into_iter().map(bf16::from_f32).collect();
         Ok(HostTensor::from_vec(coefficients.repeat(C::SIZE)))
     }))
@@ -151,7 +149,7 @@ fn folded_coefficients<C: M + 'static>(
 fn folded_bias<C: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ C }, { BiasLayout }]>, Error> {
-    loader.floats(&[C1024::SIZE]).map(replicated::<C, _, _>)
+    Ok(loader.floats(&[C1024::SIZE])?.replicated::<C, _>())
 }
 
 struct Fold {

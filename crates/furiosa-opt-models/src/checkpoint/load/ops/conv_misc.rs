@@ -3,7 +3,6 @@
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::collective::{AllGather, AllReduce};
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
@@ -38,17 +37,45 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::{
-    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, mapped,
-    normed, ready_raw, replicated,
+    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple,
 };
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+
+impl Loader<'_> {
+    pub(in crate::checkpoint::load) fn normed(
+        &mut self,
+        shape: &[usize],
+    ) -> Result<RawReader<f64>, Error> {
+        let rows = shape[0];
+        let mut children = Children::default();
+        let magnitude =
+            children.ask(self.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
+        let direction = children.ask(self.field("weight_v", "weight_v", |l| l.floats(shape)))?;
+        let (magnitude, direction) = children.node(magnitude.zip(direction))?;
+        Ok(Reader::new(move || {
+            let direction = direction.read()?;
+            let normed = direction
+                .chunks_exact(direction.len() / rows)
+                .zip(magnitude.read()?)
+                .flat_map(|(row, g)| {
+                    let norm = row
+                        .iter()
+                        .map(|&v| f64::from(v).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
+                });
+            Ok(normed.collect())
+        }))
+    }
+}
 
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
-    let normed = normed(loader, &[Out::SIZE, inputs, taps])?;
-    Ok(mapped(normed, move |normed: Vec<f64>| {
+    let normed = loader.normed(&[Out::SIZE, inputs, taps])?;
+    Ok(normed.map(move |normed| {
         let at = |index: usize| {
             let (out, tap, input) = (
                 index / (taps * inputs),
@@ -67,8 +94,8 @@ fn band_values<C: AxisName, Chips: M + 'static>(
 ) -> Result<RawReader<bf16>, Error> {
     const TAPS: usize = 7;
     let channels = C::SIZE;
-    let normed = normed(loader, &[1, channels, TAPS])?;
-    Ok(mapped(normed, move |normed: Vec<f64>| {
+    let normed = loader.normed(&[1, channels, TAPS])?;
+    Ok(normed.map(move |normed| {
         let band: Vec<bf16> = (0..Lane::SIZE)
             .flat_map(|lane| {
                 let normed = &normed;
@@ -111,11 +138,11 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
         None => 0,
     };
     let mut children = Children::default();
-    let weight = children.ask(normed(loader, &[inputs, outputs, kernel]))?;
+    let weight = children.ask(loader.normed(&[inputs, outputs, kernel]))?;
     let bias = children.ask(loader.field("bias", "bias", |l| l.floats(&[outputs])))?;
     let (weight, bias) = children.node(weight.zip(bias))?;
     let padding = (kernel - STRIDE) / 2;
-    let phased = mapped(weight, move |weight: Vec<f64>| {
+    let phased = weight.map(move |weight| {
         let mut phased = vec![bf16::from_f32(0.0); STRIDE * outputs * THREE * inputs];
         for phase in 0..STRIDE {
             for tap in 0..THREE {
@@ -134,7 +161,7 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
         }
         phased.repeat(Chips::SIZE)
     });
-    let bias = mapped(bias, |bias: Vec<f32>| bias.repeat(STRIDE * Chips::SIZE));
+    let bias = bias.map(|bias| bias.repeat(STRIDE * Chips::SIZE));
     Ok((phased, bias))
 }
 
@@ -158,20 +185,24 @@ fn snake_forms<C: AxisName, Chips: M + 'static>(
     fn scale(beta: f32) -> f64 {
         0.5 / (f64::from(beta).exp() + 1e-9)
     }
-    let periods = mapped(alpha, |alpha: Vec<f32>| -> Vec<i32> {
+    let periods = alpha.map(|alpha| -> Vec<i32> {
         let period = |a: f32| fixed(f64::from(a).exp() / PI, 30);
         alpha.into_iter().map(period).collect()
     });
-    let offset = mapped(Arc::clone(&beta), |beta: Vec<f32>| -> Vec<i32> {
-        beta.into_iter().map(|b| fixed(scale(b), 21)).collect()
+    let offset = beta.clone().map(|beta| {
+        beta.into_iter()
+            .map(|b| fixed(scale(b), 21))
+            .collect::<Vec<_>>()
     });
-    let weight = mapped(beta, |beta: Vec<f32>| -> Vec<f32> {
-        beta.into_iter().map(|b| -scale(b) as f32).collect()
+    let weight = beta.map(|beta| {
+        beta.into_iter()
+            .map(|b| -scale(b) as f32)
+            .collect::<Vec<_>>()
     });
     Ok((
-        replicated::<Chips, _, _>(periods),
-        replicated::<Chips, _, _>(offset),
-        replicated::<Chips, _, _>(weight),
+        periods.replicated::<Chips, _>(),
+        offset.replicated::<Chips, _>(),
+        weight.replicated::<Chips, _>(),
     ))
 }
 
@@ -346,7 +377,7 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
-                    Ok(ready_raw(ranks.repeat(Chips::SIZE)))
+                    Ok(Reader::ready(ranks.repeat(Chips::SIZE)))
                 })
             })?;
             Ok(Self {
@@ -410,21 +441,21 @@ where
         loader.strict(|l| {
             let iota = l.field("iota", "iota", |l| {
                 load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
+                    Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8)
                     })))
                 })
             })?;
             let grid = l.field("grid", "grid", |l| {
                 load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * row * 8, &|at| {
+                    Ok(Reader::ready(lanes(row * row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8 / row)
                     })))
                 })
             })?;
             let pairs = l.field("pairs", "pairs", |l| {
                 load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
+                    Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 < 4).then_some(at % 8)
                     })))
                 })

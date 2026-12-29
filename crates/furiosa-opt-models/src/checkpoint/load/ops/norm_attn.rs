@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, UnitDivision, head,
@@ -22,8 +21,8 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const, ready_vec};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
 impl<Parameter: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
@@ -45,10 +44,8 @@ where
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
                 load_host_const(l, |_| {
-                    Ok(ready_vec::<bf16, m![{ Chips }, { m![Width] }]>(vec![
-                        bf16::from_f32(1.0);
-                        Chips::SIZE * Width::SIZE
-                    ]))
+                    let ones = vec![bf16::from_f32(1.0); Chips::SIZE * Width::SIZE];
+                    Ok(Reader::ready(ones).host::<m![{ Chips }, { m![Width] }]>())
                 })
             })
             .map(|ones| Self(RmsNorm::new(ones)))
@@ -70,9 +67,8 @@ where
             let (weight, bias) = children.node(weight.zip(bias))?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
                 load_host_const(l, |_| {
-                    Ok(ready_vec::<f32, m![{ m![1] }, { m![1] }]>(vec![
-                        f32::from_bits(EPSILON as u32),
-                    ]))
+                    Ok(Reader::ready(vec![f32::from_bits(EPSILON as u32)])
+                        .host::<m![{ m![1] }, { m![1] }]>())
                 })
             })?;
             Ok(Self::new(weight, bias, epsilon))
@@ -122,7 +118,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
         });
     }
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
         let table = match view.bf16(&name)? {
@@ -226,9 +222,7 @@ where
     ) -> Result<Self, Error> {
         load_host::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || {
-                Ok(replicate_gain::<Head, Chips>(reader()?))
-            }))
+            Ok(reader.map(replicate_gain::<Head, Chips>))
         })
         .map(Self::new)
     }
@@ -241,9 +235,7 @@ where
     ) -> Result<Self, Error> {
         load_host_const::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || {
-                Ok(replicate_gain::<Head, Chips>(reader()?))
-            }))
+            Ok(reader.map(replicate_gain::<Head, Chips>))
         })
         .map(Self::new)
     }
@@ -270,7 +262,7 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
         )));
     }
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
         let values = Checkpoint::floats(&view).expect("float dtype admitted above");
         let mut ordered = vec![0.0_f32; Head::SIZE];
@@ -300,10 +292,8 @@ where
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
                 load_host_const(l, |_| {
-                    Ok(ready_vec::<f32, m![{ Chips }, { m![1] }]>(vec![
-                        f32::from_bits(EPSILON as u32);
-                        Chips::SIZE
-                    ]))
+                    let values = vec![f32::from_bits(EPSILON as u32); Chips::SIZE];
+                    Ok(Reader::ready(values).host::<m![{ Chips }, { m![1] }]>())
                 })
             })?;
             Ok(Self {
@@ -349,7 +339,7 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
     }
     TensorView::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
         let data = view.bf16(&name)?;
         let src: &[u8] = &data;
@@ -522,7 +512,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
         let entry = loader.stored(&part);
         (part, entry)
     });
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let views: Vec<_> = stored.iter().map(|(_, entry)| entry.view()).collect();
         let data = views
             .iter()

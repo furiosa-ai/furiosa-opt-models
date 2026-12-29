@@ -2,7 +2,6 @@
 //! [`Bf16Rounded`], and [`Sharded`].
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::grouped::{self, Chunk, Grouped};
 use furiosa_opt_kernels::ops::linear::sharded::Sharded;
@@ -18,17 +17,14 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::{
-    HostReader, RawReader, Target, load_host, load_host_const, load_pair, load_triple, mapped,
-    ready_vec, replicated,
-};
+use super::{HostReader, RawReader, Target, load_host, load_host_const, load_pair, load_triple};
 use crate::Error;
 use crate::checkpoint::quantization::{
     QuantizedSource, SCALE_SPELLINGS, fp8_block_layout, fp8_channels, fp8_channels_bf16,
     fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 
 const GROUPED_OUTPUT_BLOCK: usize = 32;
@@ -59,8 +55,8 @@ where
             let (weight, weight_scale) = load_pair(l, |l| {
                 let (codes, scales) = QuantizedSource::load::<In, Out>(l)?.readers();
                 Ok((
-                    replicated::<Chips, _, m![{ Chips }, { m![Out, In] }]>(codes),
-                    replicated::<Chips, _, m![{ Chips }, { m![Out, 1 # 8] }]>(widened(scales)),
+                    codes.replicated::<Chips, m![{ Chips }, { m![Out, In] }]>(),
+                    widened(scales).replicated::<Chips, m![{ Chips }, { m![Out, 1 # 8] }]>(),
                 ))
             })?;
             Ok(Self::new(weight, weight_scale, ()))
@@ -70,7 +66,7 @@ where
 
 /// Each scale in lane 0 of 8.
 fn widened(scales: RawReader<f32>) -> RawReader<f32> {
-    mapped(scales, |scales: Vec<f32>| {
+    scales.map(|scales| {
         let lanes = scales.into_iter();
         lanes
             .flat_map(|scale| [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -80,8 +76,8 @@ fn widened(scales: RawReader<f32>) -> RawReader<f32> {
 
 /// The values of each of `parts` in turn.
 fn concatenated<D: 'static>(parts: Vec<RawReader<D>>) -> RawReader<D> {
-    Arc::new(move || {
-        let parts = parts.iter().map(|read| read());
+    Reader::new(move || {
+        let parts = parts.iter().map(Reader::read);
         Ok(parts
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
@@ -122,10 +118,8 @@ where
         let parts = children.node(parts.into_iter().collect::<Option<Vec<_>>>())?;
         let (codes, scales) = parts.into_iter().map(QuantizedSource::readers).unzip();
         Ok((
-            replicated::<Chips, _, m![{ Chips }, { m![Out, In] }]>(concatenated(codes)),
-            replicated::<Chips, _, m![{ Chips }, { m![Out, 1 # 8] }]>(widened(concatenated(
-                scales,
-            ))),
+            concatenated(codes).replicated::<Chips, m![{ Chips }, { m![Out, In] }]>(),
+            widened(concatenated(scales)).replicated::<Chips, m![{ Chips }, { m![Out, 1 # 8] }]>(),
         ))
     })?;
     Ok(BlockScaled::new(weight, weight_scale, ()))
@@ -140,8 +134,8 @@ fn fp8_block_scales<In: AxisName, Out: AxisName, C: M + 'static>(
         scope => format!("{scope}.{spelling}"),
     });
     let grid = fp8_grid::<m![In], m![Out]>(loader, names)?;
-    let scales = mapped(grid, |grid: Vec<f32>| fp8_block_layout::<In, Out>(&grid));
-    Ok(replicated::<C, _, _>(scales))
+    let scales = grid.map(|grid| fp8_block_layout::<In, Out>(&grid));
+    Ok(scales.replicated::<C, _>())
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, X: Memory> Load
@@ -249,14 +243,14 @@ fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
 ) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>, Error> {
     let (codes, rows) = fp8_folded::<In, Out>(loader)?;
     let name = loader.name();
-    let exact: RawReader<f8e4m3> = Arc::new(move || {
-        let rows = rows()?;
+    let exact: RawReader<f8e4m3> = Reader::new(move || {
+        let rows = rows.read()?;
         let exact = |(index, code): (usize, f8e4m3)| {
             let value = f64::from(code.to_f32()) * f64::from(rows[index / In::SIZE]);
             let folded = f8e4m3::from_f32(value as f32);
             (f64::from(folded.to_f32()) == value).then_some(folded)
         };
-        codes()?
+        codes.read()?
             .into_iter()
             .enumerate()
             .map(exact)
@@ -266,7 +260,7 @@ fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
                 reason: "a row's block scale does not fold into its E4M3 codes exactly, and the form holds no row scales".into(),
             })
     });
-    Ok(replicated::<Chip, _, _>(exact))
+    Ok(exact.replicated::<Chip, _>())
 }
 
 fn cancelled_folded_reader<In: M + 'static, Heads: AxisName, Head: AxisName>(
@@ -274,17 +268,17 @@ fn cancelled_folded_reader<In: M + 'static, Heads: AxisName, Head: AxisName>(
 ) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>, Error> {
     let (codes, rows) = fp8_folded::<In, m![Heads, Head]>(loader)?;
     let name = loader.name();
-    let shared: RawReader<f8e4m3> = Arc::new(move || {
+    let shared = Reader::new(move || {
         let shared = |head: &[f32]| head.iter().all(|&row| row == head[0]);
-        match rows()?.chunks_exact(Head::SIZE).all(shared) {
-            true => codes(),
+        match rows.read()?.chunks_exact(Head::SIZE).all(shared) {
+            true => codes.read(),
             false => Err(Error::InvalidData {
                 name: name.clone(),
                 reason: "the rows of a head hold different block scales".into(),
             }),
         }
     });
-    Ok(replicated::<Chip, _, _>(shared))
+    Ok(shared.replicated::<Chip, _>())
 }
 
 fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
@@ -297,10 +291,7 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
     Error,
 > {
     let (codes, rows) = fp8_folded::<In, Out>(loader)?;
-    Ok((
-        replicated::<Chip, _, _>(codes),
-        replicated::<Chip, _, _>(rows),
-    ))
+    Ok((codes.replicated::<Chip, _>(), rows.replicated::<Chip, _>()))
 }
 
 impl<In: M + 'static, Out: M + 'static, W> Load for fp8::ChannelScaled<In, Out, W, (), fp8::Block>
@@ -362,10 +353,7 @@ fn channel_f32_reader<In: M + 'static, Out: M + 'static>(
     Error,
 > {
     let (codes, rows) = fp8_channels::<In, Out>(loader)?;
-    Ok((
-        replicated::<Chip, _, _>(codes),
-        replicated::<Chip, _, _>(rows),
-    ))
+    Ok((codes.replicated::<Chip, _>(), rows.replicated::<Chip, _>()))
 }
 
 fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
@@ -378,10 +366,7 @@ fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
     Error,
 > {
     let (codes, rows) = fp8_channels_bf16::<In, Out>(loader)?;
-    Ok((
-        replicated::<Chip, _, _>(codes),
-        replicated::<Chip, _, _>(rows),
-    ))
+    Ok((codes.replicated::<Chip, _>(), rows.replicated::<Chip, _>()))
 }
 
 impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
@@ -512,9 +497,9 @@ fn late_w4a4_reader(
     let [input, weight] = nvfp4_scales(loader, ["input_scale", "weight_scale_2"])?;
     let global = 1.0 / input;
     Ok((
-        ready_vec(nvfp4_factor::<Chip>(input * weight).into_vec()),
-        ready_vec(nvfp4_factor::<Chip>(global).into_vec()),
-        ready_vec(nvfp4_factor::<Chip>(1.0 / global).into_vec()),
+        Reader::ready(nvfp4_factor::<Chip>(input * weight).into_vec()).host(),
+        Reader::ready(nvfp4_factor::<Chip>(global).into_vec()).host(),
+        Reader::ready(nvfp4_factor::<Chip>(1.0 / global).into_vec()).host(),
     ))
 }
 
@@ -608,9 +593,7 @@ where
             X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
         >(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || {
-                Ok(pack_grouped::<In, Out, Chips>(reader()?))
-            }))
+            Ok(reader.map(pack_grouped::<In, Out, Chips>))
         })
         .map(|weight| Self {
             weight,
@@ -630,9 +613,7 @@ where
             X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
         >(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || {
-                Ok(pack_grouped::<In, Out, Chips>(reader()?))
-            }))
+            Ok(reader.map(pack_grouped::<In, Out, Chips>))
         })
         .map(|weight| Self {
             weight,
@@ -657,7 +638,7 @@ where
             X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
         >(loader, |l| {
             let reader = parse(l)?;
-            Ok(Arc::new(move || Ok(pack_replicated::<In, Out>(reader()?))))
+            Ok(reader.map(pack_replicated::<In, Out>))
         })
         .map(|weight| Self {
             weight,
@@ -675,7 +656,7 @@ where
             X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
         >(loader, |l| {
             let reader = build(l)?;
-            Ok(Arc::new(move || Ok(pack_replicated::<In, Out>(reader()?))))
+            Ok(reader.map(pack_replicated::<In, Out>))
         })
         .map(|weight| Self {
             weight,
@@ -740,10 +721,7 @@ where
                         reason: format!("shape {shape:?}, the leaf holds {expected:?}"),
                     });
                 }
-                Ok(mapped(
-                    l.host::<f32, m![A], m![{ C }, { E }]>()?,
-                    round_host,
-                ))
+                Ok(l.host::<f32, m![A], m![{ C }, { E }]>()?.map(round_host))
             })?;
             Ok(Self::new(tensor))
         })
@@ -782,7 +760,7 @@ where
                     ByInput::<WI, In, WO>::to_value()
                 };
                 let image = l.image::<bf16>(<m![WO, WI]>::to_value(), layout)?;
-                Ok(Arc::new(move || TensorView::typed(image()?, &name)))
+                Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
             })?;
             Ok(Self {
                 tensor,
