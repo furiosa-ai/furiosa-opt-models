@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::{HostReader, RawReader, Target, load_host, load_host_const, load_pair, load_triple};
+use super::{HostReader, Layers, RawReader, Target};
 use crate::Error;
 use crate::checkpoint::quantization::{
     QuantizedSource, SCALE_SPELLINGS, fp8_block_layout, fp8_channels, fp8_channels_bf16,
@@ -52,7 +52,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, weight_scale) = load_pair(l, |l| {
+            let (weight, weight_scale) = l.leaf(|l| {
                 let (codes, scales) = QuantizedSource::load::<In, Out>(l)?.readers();
                 Ok((
                     codes.replicated::<Chips, m![{ Chips }, { m![Out, In] }]>(),
@@ -106,7 +106,7 @@ where
         HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
     )>,
 {
-    let (weight, weight_scale) = load_pair(loader, |l| {
+    let (weight, weight_scale) = loader.leaf(|l| {
         let mut children = Children::default();
         let parts = names
             .iter()
@@ -154,7 +154,7 @@ where
                 <X::Tensor<f8e4m3, Chips, m![Out, In]> as Load>::load,
             ))?;
             let weight_scale = children.ask(l.field("weight_scale", "", |l| {
-                load_host(l, fp8_block_scales::<In, Out, Chips>)
+                l.leaf(fp8_block_scales::<In, Out, Chips>)
             }))?;
             let (weight, weight_scale) = children.node(weight.zip(weight_scale))?;
             Ok(Self::new(weight, weight_scale, fp8::Block))
@@ -176,7 +176,7 @@ where
     loader.strict(|l| {
         let mut children = Children::default();
         let weight = children.ask(l.field("weight", codes_name, |l| {
-            load_host(l, nvfp4_codes::<Chip, In, Out>)
+            l.leaf(nvfp4_codes::<Chip, In, Out>)
         }))?;
         let weight_scale = children.ask(l.field(
             "weight_scale",
@@ -299,7 +299,7 @@ where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let codes = load_host(loader, exact_folded_reader::<In, Out>)?;
+        let codes = loader.leaf(exact_folded_reader::<In, Out>)?;
         Ok(Self::new(codes, ()))
     }
 }
@@ -310,7 +310,7 @@ where
     W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let codes = load_host(loader, cancelled_folded_reader::<In, Heads, Head>)?;
+        let codes = loader.leaf(cancelled_folded_reader::<In, Heads, Head>)?;
         Ok(Self::new(codes, fp8::Cancelled))
     }
 }
@@ -324,7 +324,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(folded_pair_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -338,7 +338,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(folded_pair_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -378,7 +378,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(channel_f32_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -392,7 +392,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(channel_f32_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -406,7 +406,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(channel_bf16_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -420,7 +420,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
+        let (codes, scales) = loader.leaf(channel_bf16_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -512,7 +512,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (scale, global, restore) = load_triple(loader, late_w4a4_reader)?;
+        let (scale, global, restore) = loader.leaf(late_w4a4_reader)?;
         Ok(Self::new(W4A4 { global, restore }, scale))
     }
 }
@@ -580,45 +580,17 @@ where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
         Target<HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
 {
-    fn load_with(
+    fn fill(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(
-            &mut Loader<'_>,
+        layers: Layers<'_, HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
+    ) -> Result<Self, Error> {
+        let packed = layers.map(|host| host.map(pack_grouped::<In, Out, Chips>));
+        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(loader, packed).map(
+            |weight| Self {
+                weight,
+                shape: PhantomData,
+            },
         )
-            -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, Error>,
-    ) -> Result<Self, Error> {
-        load_host::<
-            bf16,
-            m![{ Chips }, { grouped::Layout<In, Out> }],
-            X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
-        >(loader, |l| {
-            let reader = parse(l)?;
-            Ok(reader.map(pack_grouped::<In, Out, Chips>))
-        })
-        .map(|weight| Self {
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(
-            &mut Loader<'_>,
-        ) -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, Error>,
-    ) -> Result<Self, Error> {
-        load_host_const::<
-            bf16,
-            m![{ Chips }, { grouped::Layout<In, Out> }],
-            X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
-        >(loader, |l| {
-            let reader = build(l)?;
-            Ok(reader.map(pack_grouped::<In, Out, Chips>))
-        })
-        .map(|weight| Self {
-            weight,
-            shape: PhantomData,
-        })
     }
 }
 
@@ -628,40 +600,17 @@ where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
         Target<HostReader<bf16, grouped::Layout<In, Out>>>,
 {
-    fn load_with(
+    fn fill(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<bf16, m![Out, In]>, Error>,
+        layers: Layers<'_, HostReader<bf16, m![Out, In]>>,
     ) -> Result<Self, Error> {
-        load_host::<
-            bf16,
-            grouped::Layout<In, Out>,
-            X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
-        >(loader, |l| {
-            let reader = parse(l)?;
-            Ok(reader.map(pack_replicated::<In, Out>))
-        })
-        .map(|weight| Self {
-            weight,
-            shape: PhantomData,
-        })
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<bf16, m![Out, In]>, Error>,
-    ) -> Result<Self, Error> {
-        load_host_const::<
-            bf16,
-            grouped::Layout<In, Out>,
-            X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
-        >(loader, |l| {
-            let reader = build(l)?;
-            Ok(reader.map(pack_replicated::<In, Out>))
-        })
-        .map(|weight| Self {
-            weight,
-            shape: PhantomData,
-        })
+        let packed = layers.map(|host| host.map(pack_replicated::<In, Out>));
+        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(loader, packed).map(
+            |weight| Self {
+                weight,
+                shape: PhantomData,
+            },
+        )
     }
 }
 
@@ -678,11 +627,7 @@ where
                     reason: "grouped checkpoint load cannot split Out or In across chips".into(),
                 });
             }
-            let weight = load_host::<
-                bf16,
-                grouped::Layout<In, Out>,
-                X::Tensor<bf16, Chips, grouped::Layout<In, Out>>,
-            >(l, |l| {
+            let weight = l.leaf(|l| {
                 l.compare()?;
                 l.host::<bf16, m![Out, In], grouped::Layout<In, Out>>()
             })?;
@@ -712,7 +657,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let tensor = load_host::<f32, m![{ C }, { E }], X::Tensor<f32, C, E>>(l, |l| {
+            let tensor = l.leaf(|l| {
                 let (name, (_, shape)) = l.header()?;
                 let expected = [A::SIZE];
                 if shape != expected {
@@ -744,11 +689,7 @@ where
             );
         }
         loader.strict(|l| {
-            let tensor = load_host::<
-                bf16,
-                m![{ C }, { m![Out, In] }],
-                X::Tensor<bf16, C, m![Out, In]>,
-            >(l, |l| {
+            let tensor = l.leaf::<HostReader<bf16, m![{ C }, { m![Out, In] }]>, _>(|l| {
                 l.compare()?;
                 let name = l.name();
                 let layout = if const { WI::SIZE == In::SIZE } {

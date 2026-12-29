@@ -15,7 +15,6 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::config::rotary::Rotary;
-use crate::checkpoint::load::load_raw_const;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
@@ -142,24 +141,20 @@ impl<Head: AxisName, Position: AxisName> Load
             let frequencies = Rotary::read(source.config())
                 .and_then(Rotary::bind::<Head>)
                 .map_err(|refusal| refusal.at(source.config_name()))?;
-            let frequency = l.field("frequency", "", |l| {
-                load_raw_const::<bf16, _>(l, |_| {
-                    Ok(Reader::new(move || {
-                        let amplitude = f64::from(frequencies.amplitude());
-                        let pairs = frequencies.pairs();
-                        let table = (0..Position::SIZE).flat_map(|position| {
-                            pairs.iter().flat_map(move |&frequency| {
-                                let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
-                                [cos, -sin, sin, cos]
-                                    .map(|value| bf16::from_f32((amplitude * value) as f32))
-                            })
-                        });
-                        Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
-                    }))
-                })
-            })?;
+            let table = Reader::new(move || {
+                let amplitude = f64::from(frequencies.amplitude());
+                let pairs = frequencies.pairs();
+                let table = (0..Position::SIZE).flat_map(|position| {
+                    pairs.iter().flat_map(move |&frequency| {
+                        let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
+                        [cos, -sin, sin, cos]
+                            .map(|value| bf16::from_f32((amplitude * value) as f32))
+                    })
+                });
+                Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
+            });
             Ok(Self {
-                frequency,
+                frequency: Source::new([Some(table.bytes())]),
                 head: PhantomData,
             })
         })

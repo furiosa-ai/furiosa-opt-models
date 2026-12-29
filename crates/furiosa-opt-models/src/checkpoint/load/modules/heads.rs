@@ -13,7 +13,7 @@ use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, RawReader, Target, Values, load_host, load_host_const};
+use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::transfer::{Delta, Source, Storage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
@@ -68,12 +68,12 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("head", "", |l| {
-                l.field("weight", "weight", |l| load_host(l, vocab_table::<V, H>))
+                l.field("weight", "weight", |l| l.leaf(vocab_table::<V, H>))
             }))?;
             // Zero for live tokens and f32::MIN for padded rows so bias differences never form NaN.
             let bias = children.ask(l.field("head", "", |l| {
                 l.field("bias", "bias", |l| {
-                    load_host_const(l, |l| {
+                    l.constant(|l| {
                         let tokens = l.vocab_size(V::SIZE)?;
                         let values = (0..V::SIZE)
                             .map(|row| if row < tokens { 0.0 } else { f32::MIN })
@@ -253,9 +253,7 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                 .enumerate()
                 .map(|(label, row)| {
                     l.field(&label.to_string(), "", |l| {
-                        load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
-                            Ok(row.clone().host())
-                        })
+                        l.leaf::<_, Source<f32, m![1], m![H]>>(|_| Ok(row.clone().host::<m![H]>()))
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -273,8 +271,8 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
-                                    Ok(row.clone().host())
+                                l.leaf::<_, Source<f32, m![1], m![4]>>(|_| {
+                                    Ok(row.clone().host::<m![4]>())
                                 })
                             })
                         })
@@ -297,8 +295,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
-                                    Ok(row.clone().host())
+                                l.leaf::<_, Source<f32, m![1], m![H]>>(|_| {
+                                    Ok(row.clone().host::<m![H]>())
                                 })
                                 .map(Some)
                             })
@@ -321,8 +319,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
-                                    Ok(row.clone().host())
+                                l.leaf::<_, Source<f32, m![1], m![4]>>(|_| {
+                                    Ok(row.clone().host::<m![4]>())
                                 })
                                 .map(Some)
                             })
@@ -437,8 +435,8 @@ fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
     a: RawReader<bf16>,
     b: RawReader<bf16>,
 ) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let lora_a = Source::new([Some(Values::<bf16, Chip, m![K, In]>::image(a))]);
-    let lora_b = Source::new([Some(Values::<bf16, Chip, m![Out, K]>::image(b))]);
+    let lora_a = Source::new([Some(a.bytes())]);
+    let lora_b = Source::new([Some(b.bytes())]);
     Term {
         lora_a: Affine::new(lora_a, ()),
         lora_b: Affine::new(lora_b, ()),
@@ -498,7 +496,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("ranks", "ranks", |l| {
-                load_host_const(l, |_| {
+                l.constant(|_| {
                     let ranks = (0..Experts::SIZE)
                         .map(|index| (Experts::SIZE - 1 - index) as i32)
                         .collect::<Vec<_>>()

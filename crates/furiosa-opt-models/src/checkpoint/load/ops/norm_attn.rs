@@ -21,7 +21,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const};
+use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
@@ -43,7 +43,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                load_host_const(l, |_| {
+                l.constant(|_| {
                     let ones = vec![bf16::from_f32(1.0); Chips::SIZE * Width::SIZE];
                     Ok(Reader::ready(ones).host::<m![{ Chips }, { m![Width] }]>())
                 })
@@ -66,7 +66,7 @@ where
             let bias = children.ask(l.field("bias", "bias", W::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                load_host_const(l, |_| {
+                l.constant(|_| {
                     Ok(Reader::ready(vec![f32::from_bits(EPSILON as u32)])
                         .host::<m![{ m![1] }, { m![1] }]>())
                 })
@@ -148,7 +148,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                load_host(l, embedding_table::<Vocabulary, Hidden>)
+                l.leaf(embedding_table::<Vocabulary, Hidden>)
             })
             .map(Self::new)
         })
@@ -214,30 +214,12 @@ impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips },
 where
     T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
-    fn load_with(
+    fn fill(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(
-            &mut Loader<'_>,
-        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
+        layers: Layers<'_, HostReader<f32, m![{ Chips }, { m![Head] }]>>,
     ) -> Result<Self, Error> {
-        load_host::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
-            let reader = parse(l)?;
-            Ok(reader.map(replicate_gain::<Head, Chips>))
-        })
-        .map(Self::new)
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(
-            &mut Loader<'_>,
-        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
-    ) -> Result<Self, Error> {
-        load_host_const::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
-            let reader = build(l)?;
-            Ok(reader.map(replicate_gain::<Head, Chips>))
-        })
-        .map(Self::new)
+        let gains = layers.map(|gain| gain.map(replicate_gain::<Head, Chips>));
+        T::fill(loader, gains).map(Self::new)
     }
 }
 
@@ -288,10 +270,10 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let weight = l.field("weight", "weight", |l| {
-                load_host(l, head_gain::<Head, Rotated, Chips>)
+                l.leaf(head_gain::<Head, Rotated, Chips>)
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                load_host_const(l, |_| {
+                l.constant(|_| {
                     let values = vec![f32::from_bits(EPSILON as u32); Chips::SIZE];
                     Ok(Reader::ready(values).host::<m![{ Chips }, { m![1] }]>())
                 })
@@ -391,9 +373,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "qkv_proj.weight", |l| {
-                load_host(l, |l| {
-                    joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated)
-                })
+                l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated))
             })
             .map(Self::new)
         })
@@ -411,9 +391,7 @@ where
         loader.strict(|l| {
             l.field("0", "", |l| {
                 l.field("0", "qkv_proj.weight", |l| {
-                    load_host(l, |l| {
-                        joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Sharded)
-                    })
+                    l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Sharded))
                 })
             })
             .map(|linear| Self(Projection::new(linear)))
@@ -545,7 +523,8 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
+            l.leaf(join_packed::<KvHeads, S, D>)
+                .map(|tensor| Self(tensor, PhantomData))
         })
     }
 }

@@ -28,7 +28,7 @@ use crate::Error;
 use crate::checkpoint::load::decode::convert;
 use crate::checkpoint::load::ops::linear::split;
 use crate::checkpoint::load::quantization::round_f32;
-use crate::checkpoint::load::{HostReader, RawReader, Target, load_pair, load_triple};
+use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 
@@ -75,7 +75,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = load_pair(l, folded_readers::<C>)?;
+            let (weight, bias) = l.leaf(folded_readers::<C>)?;
             Ok(Self {
                 weight,
                 bias,
@@ -248,10 +248,9 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weights = children
-                .ask(l.field("weight", "to_qkv.weight", |l| load_triple(l, qkv_weights)))?;
-            let biases =
-                children.ask(l.field("bias", "to_qkv.bias", |l| load_triple(l, qkv_biases)))?;
+            let weights =
+                children.ask(l.field("weight", "to_qkv.weight", |l| l.leaf(qkv_weights)))?;
+            let biases = children.ask(l.field("bias", "to_qkv.bias", |l| l.leaf(qkv_biases)))?;
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {

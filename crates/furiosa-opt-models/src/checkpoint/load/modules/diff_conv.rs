@@ -12,7 +12,7 @@ use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target, load_raw_pair};
+use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
 
 impl<
@@ -158,7 +158,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let bands = children.ask(load_raw_pair(l, filter_bands::<Chips>))?;
+            let bands = children.ask(l.leaf(filter_bands::<Chips>))?;
             let snake = children.ask(l.field("snake", "act", Snake::<C, Chips, I, F>::load))?;
             let ((up, down), snake) = children.node(bands.zip(snake))?;
             Ok(Self {

@@ -36,9 +36,7 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{
-    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple,
-};
+use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 
 impl Loader<'_> {
@@ -265,7 +263,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
-                load_raw(l, dense_coefficients::<In, Out, Tap, Chips>)
+                l.leaf(dense_coefficients::<In, Out, Tap, Chips>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", B::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -283,7 +281,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, Chips>))?;
+            let weight = l.field("weight", "", |l| l.leaf(band_values::<C, Chips>))?;
             Ok(Self {
                 weight,
                 bias: (),
@@ -302,7 +300,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, Chips>)?;
+            let (weight, bias) = l.leaf(transpose_phases::<In, Out, STRIDE, Chips>)?;
             Ok(Self {
                 weight: TransposeCoefficients::new(weight),
                 bias,
@@ -324,7 +322,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (periods, offset, weight) = load_triple(l, snake_forms::<C, Chips>)?;
+            let (periods, offset, weight) = l.leaf(snake_forms::<C, Chips>)?;
             Ok(Self {
                 periods,
                 offset,
@@ -340,7 +338,7 @@ where
 impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| load_raw(l, band_values::<C, Chips>))?;
+            let band = l.field("band", "", |l| l.leaf(band_values::<C, Chips>))?;
             Ok(Self {
                 band,
                 shape: PhantomData,
@@ -373,7 +371,7 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let indices = l.field("indices", "indices", |l| {
-                load_raw_const(l, |_| {
+                l.constant(|_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
@@ -408,7 +406,7 @@ impl<
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = l.field("rows", "", |l| {
-                load_raw(l, learned_registers::<W, N, Chips, SHAPE>)
+                l.leaf(learned_registers::<W, N, Chips, SHAPE>)
             })?;
             Ok(Self {
                 rows,
@@ -440,21 +438,21 @@ where
         let row = Rows::SIZE;
         loader.strict(|l| {
             let iota = l.field("iota", "iota", |l| {
-                load_raw_const(l, |_| {
+                l.constant(|_| {
                     Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8)
                     })))
                 })
             })?;
             let grid = l.field("grid", "grid", |l| {
-                load_raw_const(l, |_| {
+                l.constant(|_| {
                     Ok(Reader::ready(lanes(row * row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8 / row)
                     })))
                 })
             })?;
             let pairs = l.field("pairs", "pairs", |l| {
-                load_raw_const(l, |_| {
+                l.constant(|_| {
                     Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 < 4).then_some(at % 8)
                     })))

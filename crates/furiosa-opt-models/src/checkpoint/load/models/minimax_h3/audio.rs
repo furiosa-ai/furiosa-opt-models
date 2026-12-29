@@ -9,7 +9,7 @@ use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, load_host};
+use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 
 const PROJECTED: usize = 2048;
@@ -109,9 +109,9 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight =
-                children.ask(l.field("weight", "", |l| load_host(l, folded_coefficients::<C>)))?;
+                children.ask(l.field("weight", "", |l| l.leaf(folded_coefficients::<C>)))?;
             let bias = children.ask(l.field("bias", "decoder.conv_pre.bias", |l| {
-                load_host(l, folded_bias::<C>)
+                l.leaf(folded_bias::<C>)
             }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self { weight, bias })

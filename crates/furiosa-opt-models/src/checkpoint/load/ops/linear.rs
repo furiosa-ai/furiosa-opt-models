@@ -27,9 +27,7 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::decode::lay_out;
-use crate::checkpoint::load::{
-    HostReader, RawReader, Target, load_host, load_host_const, load_pair, load_triple, quantization,
-};
+use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
@@ -125,7 +123,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (weight, bias) = load_pair(loader, |l| {
+        let (weight, bias) = loader.leaf(|l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
             let stacked = weight.map(|weight| {
                 let (high, low) = weight
@@ -158,7 +156,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (weight, bias) = load_pair(loader, embedding_pair::<In, Out>)?;
+        let (weight, bias) = loader.leaf(embedding_pair::<In, Out>)?;
         Ok(Self {
             weight,
             bias,
@@ -189,7 +187,7 @@ where
             let second = children.ask(l.field("second", "proj_out", Second::load))?;
             let (first, second) = children.node(first.zip(second))?;
             let frequencies = l.field("frequencies", "frequencies", |l| {
-                load_host_const(l, |_| {
+                l.constant(|_| {
                     let values: Vec<f32> = (0..Frequency::SIZE)
                         .map(|j| (-(10000f32.ln()) * j as f32 / Frequency::SIZE as f32).exp())
                         .collect();
@@ -297,7 +295,7 @@ where
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", T::load))?;
             let bias = children.ask(l.field("bias", "bias", |l| {
-                load_host(l, widened_reader::<ShiftScale<W>, Chips>)
+                l.leaf(widened_reader::<ShiftScale<W>, Chips>)
             }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
@@ -321,11 +319,10 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                load_host(l, modulation_weight::<In, W, Chips, L>)
+                l.leaf(modulation_weight::<In, W, Chips, L>)
             }))?;
-            let bias = children.ask(l.field("bias", "bias", |l| {
-                load_host(l, modulation_bias::<W, Chips, L>)
-            }))?;
+            let bias = children
+                .ask(l.field("bias", "bias", |l| l.leaf(modulation_bias::<W, Chips, L>)))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
                 weight,
@@ -365,7 +362,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let output = l.field("output", "", |l| load_host(l, tiled_scale_reader))?;
+            let output = l.field("output", "", |l| l.leaf(tiled_scale_reader))?;
             Ok(Self { output })
         })
     }
@@ -383,11 +380,10 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", |l| {
-                load_host(l, nvfp4_codes::<Chip, I, O>)
-            }))?;
+            let weight =
+                children.ask(l.field("weight", "weight", |l| l.leaf(nvfp4_codes::<Chip, I, O>)))?;
             let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
-                load_host(l, tiled_blocks_reader::<I, O>)
+                l.leaf(tiled_blocks_reader::<I, O>)
             }))?;
             let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
             let ((weight, weight_scale), contract) =
@@ -541,10 +537,12 @@ where
     Chips: M + 'static,
     T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
 {
-    load_host(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names)).map(|weight| Linear {
-        affine: Affine::new(weight, ()),
-        shape: PhantomData,
-    })
+    loader
+        .leaf(|l| joined_bf16::<In, Out, Chips, N>(l, names))
+        .map(|weight| Linear {
+            affine: Affine::new(weight, ()),
+            shape: PhantomData,
+        })
 }
 
 fn load_swiglu<H, I, F, D>(
@@ -729,7 +727,7 @@ where
         load_swiglu(
             loader,
             |l| {
-                let (codes, scales) = load_pair(l, |l| {
+                let (codes, scales) = l.leaf(|l| {
                     let mut children = Children::default();
                     let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
                         l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
@@ -748,7 +746,7 @@ where
                 Ok(spans::fp8::GateUpWeights(codes, scales))
             },
             |l| {
-                let (codes, scales) = load_pair(l, |l| {
+                let (codes, scales) = l.leaf(|l| {
                     let (codes, scales) = l.field("down_proj", "down_proj", |l| {
                         l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
                     })?;
@@ -803,7 +801,7 @@ where
         load_swiglu(
             loader,
             |l| {
-                let (codes, scales) = load_pair(l, |l| {
+                let (codes, scales) = l.leaf(|l| {
                     let mut children = Children::default();
                     let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
                         l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
@@ -822,7 +820,7 @@ where
                 Ok(fp8::ChannelScaled::new(codes, scales))
             },
             |l| {
-                let (full, tail, scales) = load_triple(l, |l| {
+                let (full, tail, scales) = l.leaf(|l| {
                     let (codes, scales) = l.field("down_proj", "down_proj", |l| {
                         l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
                     })?;
