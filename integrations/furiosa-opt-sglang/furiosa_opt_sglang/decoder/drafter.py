@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -58,11 +58,11 @@ def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | N
 
 @dataclass(slots=True)
 class Drafter:
-    """A draft model, and once `allocate` sizes it, the session of its cache."""
+    """A draft model and the session of its cache, which `allocate` sizes with the target's."""
 
     decoder: Decoder
     mask: int | None
-    session: DraftSession | None = None
+    session: DraftSession = field(init=False)
 
     @classmethod
     def load(cls, options: Standalone, target: Decoder, context: int) -> Drafter:
@@ -147,13 +147,12 @@ class Drafter:
 
     def propose(self, requests: Sequence[Decoding]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        model, session = self.decoder.loaded, self.session
+        model = self.decoder.loaded
         # A draft loads as a causal language model only, so any other root is a released one.
         if not isinstance(model, engine.CausalLM):
             raise RuntimeError(RELEASED)
-        assert session is not None, "the runner sizes the token pools before it drafts"
-        session.retain([request.rid for request in requests])
-        return session.propose(
+        self.session.retain([request.rid for request in requests])
+        return self.session.propose(
             model,
             [
                 DraftRequest(request.rid, request.tokens, (request.blocks,), request.drafts)
@@ -163,11 +162,9 @@ class Drafter:
 
     def forget(self, rids: Set[str]) -> None:
         """Drop the cached tokens of `rids`."""
-        if self.session is not None:
-            for rid in rids:
-                self.session.retire(rid)
+        for rid in rids:
+            self.session.retire(rid)
 
     def reset(self) -> None:
         """Forget every cached request prefix."""
-        if self.session is not None:
-            self.session.reset()
+        self.session.reset()
