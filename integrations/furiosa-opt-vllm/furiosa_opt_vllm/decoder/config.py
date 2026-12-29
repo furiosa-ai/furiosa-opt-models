@@ -304,8 +304,8 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         "enable_prefix_caching",
         lambda c: (
             not (c.model_config and c.cache_config.enable_prefix_caching)
-            or (text := c.model_config.hf_text_config).model_type != "llama"
-            or (getattr(text, "quantization_config", None) or {}).get("format") != "naive-quantized"
+            or (text := c.model_config.hf_text_config.to_dict())["model_type"] != "llama"
+            or (text.get("quantization_config") or {}).get("format") != "naive-quantized"
         ),
         "requires --no-enable-prefix-caching for Llama 3.1 FP8 dynamic",
     ),

@@ -208,9 +208,12 @@ class FuriosaWorker(WorkerBase):
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         runner = self._runner()
-        if not isinstance(runner, Causal) or not isinstance(runner.selection, Speculation):
+        if not isinstance(runner, Causal):
             return None
-        drafts, runner.selection.drafts = runner.selection.drafts, None
+        selection = runner.loaded.selection
+        if not isinstance(selection, Speculation):
+            return None
+        drafts, selection.drafts = selection.drafts, None
         return drafts
 
     @override
@@ -243,6 +246,6 @@ class FuriosaWorker(WorkerBase):
 
     def _adapters(self) -> Adapters:
         runner = self._runner()
-        if isinstance(runner, Encoder) or runner.adapters is None:
+        if isinstance(runner, Encoder) or (adapters := runner.loaded.adapters) is None:
             raise RuntimeError("LoRA is not enabled; start the server with --enable-lora")
-        return runner.adapters
+        return adapters

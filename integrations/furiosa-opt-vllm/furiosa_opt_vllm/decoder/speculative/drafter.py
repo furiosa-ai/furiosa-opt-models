@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, assert_never
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
-from furiosa_opt_vllm.decoder.inputs import RELEASED
 from furiosa_opt_vllm.decoder.speculative.draft import DraftRequest, DraftSession, paged_blocks
 
 if TYPE_CHECKING:
@@ -85,7 +84,7 @@ class Drafter:
         def refused(reason: object) -> Refused:
             return Refused("speculative_config.model", str(reason))
 
-        if target is None or target.loaded is None:
+        if target is None:
             raise refused(
                 "speculative_config.model requires a target whose attention cache takes token IDs"
             )
@@ -119,18 +118,11 @@ class Drafter:
                 device = engine.Device(placement)
         except ValueError as error:
             raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
-        # The draft model shares the target's vocabulary, checked above.
+        # The draft model sleeps as the target does and takes its token IDs.
         decoder = replace(
-            target,
-            model=model,
-            loaded=None,
-            staged=None,
-            options=options,
-            checkpoint=location,
-            device=device,
-        )
-        loaded = decoder.load_weights(model, staged=target_config.enable_sleep_mode)
-        return cls(loaded, target.device, draft)
+            target, model=model, options=options, checkpoint=location, device=device
+        ).reload(model)
+        return cls(decoder, target.device, draft)
 
     def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
         """Target blocks that fit beside draft KV under each placement's cache budget.
@@ -159,7 +151,7 @@ class Drafter:
         """Drop the device memory `tag` names; `keep` leaves the weights staged in host memory."""
         match tag:
             case "weights":
-                self.decoder = self.decoder.release(keep=keep)
+                self.decoder = self.decoder.sleep(keep=keep)
             case "kv_cache":
                 self.session = None
             case _:
@@ -169,13 +161,13 @@ class Drafter:
         """Put the released weights back on the device; `allocate` gives them a cache again."""
         self.decoder = self.decoder.wake()
 
-    def reload(self, source: Root[engine.host.Storage], *, staged: bool) -> None:
+    def reload(self, source: Root[engine.host.Storage]) -> None:
         """Replace the served weights by those of `source`, and forget the prefixes they cached. A
         failed load leaves none on the device, and the ones staged before in host memory."""
-        self.decoder = self.decoder.release(keep=True)
+        self.decoder = self.decoder.sleep(keep=True)
         if self.session is not None:
             self.session.reset()
-        self.decoder = self.decoder.load_weights(source, staged=staged)
+        self.decoder = self.decoder.reload(source)
 
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> list[list[int]]:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
@@ -190,13 +182,12 @@ class Drafter:
             for index, (req_id, tokens) in enumerate(zip(batch.req_ids, sampled, strict=True))
             if tokens and count
         }
-        if self.decoder.loaded is None:
-            raise RuntimeError(RELEASED)
+        model = self.decoder.active
         if self.session is None:
             raise RuntimeError("the draft cache must be allocated and awake before drafting")
         # `load` opens no other root.
-        assert isinstance(self.decoder.loaded, engine.CausalLM)
-        proposals = self.session.propose(self.decoder.loaded, list(requests.values()))
+        assert isinstance(model, engine.CausalLM)
+        proposals = self.session.propose(model, list(requests.values()))
         drafted = dict(zip(requests, proposals, strict=True))
         return [drafted.get(index, []) for index in range(len(sampled))]
 

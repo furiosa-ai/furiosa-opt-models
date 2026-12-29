@@ -135,30 +135,34 @@ class Sampling:
 
     sampler: Sampler
     watermark: Watermark | None = None
+    # Whether vLLM asks for the tokens each sampled row could have drawn.
+    masks: bool = False
 
     @classmethod
     def parse(cls, config: VllmConfig) -> Sampling:
         """vLLM's sampler as `config` samples, under its watermark if it sets one."""
         model, settings = config.model_config, config.watermark_config
-        sampler = Sampler(model.logprobs_mode, model.use_fp64_gumbel)
-        if settings is None:
-            return cls(sampler)
-        mark = Watermark(create_watermarker(settings), settings, model.use_fp64_gumbel)
-        return cls(sampler, mark)
+        return cls(
+            Sampler(model.logprobs_mode, model.use_fp64_gumbel),
+            None
+            if settings is None
+            else Watermark(create_watermarker(settings), settings, model.use_fp64_gumbel),
+            model.return_sampling_mask,
+        )
 
     def sample(
-        self, logits: torch.Tensor, state: State, sampled: Set[int], *, masks: bool = False
+        self, logits: torch.Tensor, state: State, sampled: Set[int]
     ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
         """Each request's token from its one row of `logits`, in batch order, and its logprobs, with
-        the supports of the `sampled` rows if vLLM asks for `masks`; other rows only fill it."""
+        the supports of the `sampled` rows if vLLM asks for them; other rows only fill it."""
         forced = replayed(state, sampled)
         support = None
-        if self.watermark is None and not forced and not masks:
+        if self.watermark is None and not forced and not self.masks:
             result = self.sampler.forward(logits, state.batch.sampling_metadata)
         else:
             steered = _Steered(self, state, forced)
             result = steered.forward(logits, state.batch.sampling_metadata)
-            if masks and steered.processed is not None:
+            if self.masks and steered.processed is not None:
                 support = supports(steered.processed, sampled)
         logprobs = result.logprobs_tensors
         return (

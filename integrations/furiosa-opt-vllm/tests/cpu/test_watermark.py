@@ -3,6 +3,7 @@ and sampling masks."""
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Final, Literal, Required, TypedDict
 
@@ -188,9 +189,8 @@ def test_keeps_support(served: Path) -> None:
     ]
     logits = scores(4)
     state = scheduled(requests, vocabulary=VOCAB)
-    tokens, _, masks = Sampling.parse(config).sample(
-        logits.clone(), state, set(range(4)), masks=True
-    )
+    sampling = replace(Sampling.parse(config), masks=True)
+    tokens, _, masks = sampling.sample(logits.clone(), state, set(range(4)))
     kept = logits.topk(3).indices.sort().values
     assert masks is not None and masks.to_nested_list() == kept.numpy().tolist()
     assert config.watermark_config is not None

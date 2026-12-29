@@ -21,7 +21,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.inputs import State
-from furiosa_opt_vllm.decoder.runner import Causal, Decoder
+from furiosa_opt_vllm.decoder.runner import Active, Causal, Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
@@ -127,7 +127,7 @@ def _propose_parallel_drafts(
         )
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.loaded is not None
+    assert isinstance(drafter.decoder.weights, Active)
     drafter.allocate(256, state.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
@@ -197,14 +197,12 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
     def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
         runner = worker.runner
         assert isinstance(runner, Causal)
-        target_model = runner.model
-        assert isinstance(target_model, Decoder)
-        drafter = runner.drafter
+        drafter = runner.loaded.drafter
         assert drafter is not None
         return (
-            target_model.loaded is None,
-            not runner.caches,
-            drafter.decoder.loaded is None,
+            not isinstance(runner.loaded.decoder.weights, Active),
+            not runner.ready.caches,
+            not isinstance(drafter.decoder.weights, Active),
             drafter.session is None,
         )
 

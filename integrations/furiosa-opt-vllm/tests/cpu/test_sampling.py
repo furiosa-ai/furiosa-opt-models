@@ -22,7 +22,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from furiosa_opt_vllm.decoder.config import greedy
 from furiosa_opt_vllm.decoder.inputs import State
-from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
 
@@ -246,22 +246,21 @@ def test_tokens_match_logits() -> None:
     ]
 
 
-def draw(
+def drawn_by(
     checkpoint: Path, requests: Sequence[CachedRequestState], mode: LogprobsMode, masks: bool
 ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
     """What a step that scores only its first request draws, with optional V2 sampling masks."""
-    runner = Causal(
-        EngineArgs(
-            model=str(checkpoint),
-            dtype="bfloat16",
-            skip_tokenizer_init=True,
-            logprobs_mode=mode,
-            return_sampling_mask=masks,
-        ).create_engine_config()
-    )
-    runner.selection = Sampling(Sampler(logprobs_mode=mode))
+    config = EngineArgs(
+        model=str(checkpoint),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        logprobs_mode=mode,
+        return_sampling_mask=masks,
+    ).create_engine_config()
     values = {requests[0].req_id: [torch.arange(8, dtype=torch.float32)]}
-    return runner.draw(scheduled(requests), values, SchedulerOutput.make_empty(), None)
+    return draw(
+        Sampling.parse(config), scheduled(requests), values, SchedulerOutput.make_empty(), None
+    )
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -270,7 +269,7 @@ def test_scores_trace(served: Path) -> None:
     params = SamplingParams(temperature=0, logprobs=1, trace_decode_token_ids=[5, 6])
     traced = admitted("traced", [1], params, generated=[5])
 
-    drawn, logprobs, _ = draw(served, [traced], "raw_logprobs", masks=False)
+    drawn, logprobs, _ = drawn_by(served, [traced], "raw_logprobs", masks=False)
 
     assert logprobs is not None
     distribution = torch.arange(8, dtype=torch.float32).log_softmax(0)
@@ -287,6 +286,6 @@ def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     params = SamplingParams(temperature=1, top_k=3, seed=1)
     drawing, waiting = admitted("drawing", [1], params), admitted("waiting", [1], params)
 
-    _, _, masks = draw(served, [drawing, waiting], "processed_logprobs", masks=True)
+    _, _, masks = drawn_by(served, [drawing, waiting], "processed_logprobs", masks=True)
 
     assert masks is not None and masks.to_nested_list() == [[5, 6, 7], []]

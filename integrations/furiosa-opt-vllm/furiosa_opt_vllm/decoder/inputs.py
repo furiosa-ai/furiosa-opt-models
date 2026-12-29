@@ -38,8 +38,6 @@ Key = TypeVar("Key")
 # vLLM's draft at a scheduled position it has no draft for, which rejection refuses.
 PLACEHOLDER: Final = -1
 
-RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
-
 
 @dataclass(frozen=True, slots=True)
 class TokenScores:
@@ -303,6 +301,20 @@ class Rows:
     positions: Sequence[int]
 
 
+def plan_calls(
+    scheduled: Mapping[str, range], rows: int, prompt_slots: int | None
+) -> Iterator[Rows]:
+    """The calls that run each request's `scheduled` positions in order, each within a decoder's
+    `rows` and `prompt_slots`."""
+    pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
+    start = 0
+    while start < len(pending):
+        ids = [req_id for req_id, _ in pending[start : start + rows]]
+        end = start + prompt_prefix(ids, prompt_slots)
+        yield Rows(ids[: end - start], [position for _, position in pending[start:end]])
+        start = end
+
+
 @dataclass(frozen=True, slots=True)
 class Step:
     """The scheduled rows of `scheduler`, run on `decoder` and its `caches`."""
@@ -315,22 +327,18 @@ class Step:
     scheduler: SchedulerOutput
 
     def calls(self) -> Iterator[Rows]:
-        """The rows of each call in order, within the decoder's rows and prompt slots; the requests'
-        computed tokens advance past a call's rows once the next one is asked for."""
+        """The rows of each call in order, each request's from the first position it has not
+        computed as the step starts."""
         limits, requests = self.decoder.model.spec, self.state.requests
-        rows = [
-            (req_id, requests[req_id].num_computed_tokens + offset)
+        computed = {
+            req_id: requests[req_id].num_computed_tokens
+            for req_id in self.scheduler.num_scheduled_tokens
+        }
+        scheduled = {
+            req_id: range(computed[req_id], computed[req_id] + count)
             for req_id, count in self.scheduler.num_scheduled_tokens.items()
-            for offset in range(count)
-        ]
-        start = 0
-        while start < len(rows):
-            ids = [req_id for req_id, _ in rows[start : start + limits.rows]]
-            end = start + prompt_prefix(ids, limits.prompt_slots)
-            yield Rows(ids[: end - start], [position for _, position in rows[start:end]])
-            for req_id, _ in rows[start:end]:
-                requests[req_id].num_computed_tokens += 1
-            start = end
+        }
+        return plan_calls(scheduled, limits.rows, limits.prompt_slots)
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it
@@ -342,10 +350,8 @@ class Step:
 
     def run(self, rows: Rows, kept: Sequence[bool]) -> engine.Tensor[engine.device.Dram]:
         """The decoder's output of the `kept` ones of `rows`, which end each request's, appended to
-        the caches in one engine call."""
-        decoder = self.decoder
-        if decoder.loaded is None:
-            raise RuntimeError(RELEASED)
+        the caches in one engine call, past which the requests' computed tokens then advance."""
+        model, device, requests = self.decoder.active, self.decoder.device, self.state.requests
         if not self.caches:
             raise RuntimeError("initialize_kv_cache must precede paged execution")
         sequences: list[engine.decoder.Sequence] = []
@@ -353,7 +359,7 @@ class Step:
         for req_id, run in groupby(rows.ids):
             count = sum(1 for _ in run)
             keep = engine.decoder.Keep.Range(count - sum(kept[start : start + count]), count)
-            tables = map(engine.decoder.cache.Table.Paged, self.state.requests[req_id].block_ids)
+            tables = map(engine.decoder.cache.Table.Paged, requests[req_id].block_ids)
             sequences.append(
                 engine.decoder.Sequence(
                     count,
@@ -364,9 +370,12 @@ class Step:
                 )
             )
             start += count
-        metadata = decoder.loaded.metadata(sequences, self.caches).to_device(decoder.device)
+        metadata = model.metadata(sequences, self.caches).to_device(device)
         tokens = engine.decoder.Input.ids(self.operand(rows))
-        return decoder.loaded.forward(decoder.device, tokens, metadata, self.caches)
+        output = model.forward(device, tokens, metadata, self.caches)
+        for req_id in rows.ids:
+            requests[req_id].num_computed_tokens += 1
+        return output
 
     def operand(self, rows: Rows) -> engine.Tensor[engine.device.Dram]:
         """The token IDs of `rows` on the decoder's device: those known or drafted, and past them

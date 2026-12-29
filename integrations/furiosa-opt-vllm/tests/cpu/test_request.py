@@ -1,17 +1,15 @@
 from collections.abc import Mapping
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 import torch
 from vllm import SamplingParams
-from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.inputs import State, prompt_prefix
-from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls, prompt_prefix
+from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
 
@@ -30,18 +28,6 @@ def state() -> State:
             max_num_blocks_per_req=[4],
         )
     )
-
-
-@pytest.fixture
-def runner(served: Path) -> Causal:
-    """A runner that draws with vLLM's sampler, as loading a model without speculation selects."""
-    runner = Causal(
-        EngineArgs(
-            model=str(served), dtype="bfloat16", skip_tokenizer_init=True
-        ).create_engine_config()
-    )
-    runner.selection = Sampling(Sampler())
-    return runner
 
 
 def schedule(
@@ -197,7 +183,7 @@ def test_retires_requests_whose_blocks_are_replaced(state: State, resumed: bool)
     assert retired == ({"a"} if resumed else set())
 
 
-def test_continues_stream(runner: Causal, state: State) -> None:
+def test_continues_stream(state: State) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)
 
@@ -206,7 +192,7 @@ def test_continues_stream(runner: Causal, state: State) -> None:
         stream's alone."""
         _ = state.update(step)
         even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
-        drawn, _, _ = runner.draw(state, even, step, None)
+        drawn, _, _ = draw(Sampling(Sampler()), state, even, step, None)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
     first = sampled(resent({"a": ([1, 2], []), "b": ([1, 2], [])}, params))
@@ -253,36 +239,36 @@ def test_omits_cached(state: State) -> None:
 
 
 @pytest.mark.parametrize("resend", [True, False], ids=["new", "cached"])
-def test_restores_draw(runner: Causal, state: State, resend: bool) -> None:
+def test_restores_draw(state: State, resend: bool) -> None:
     """A scheduler rollback repeats the random draw at the dropped logical position."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     _ = state.update(step)
-    first, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+    first, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
     _ = state.report(first)
     step = resent({"a": ([1, 2], [])}, params) if resend else schedule(state, {}, {"a": 0}, {})
 
     _ = state.update(step)
-    resumed, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+    resumed, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
 
     assert resumed == first
 
 
-def test_restores_pending(runner: Causal, state: State) -> None:
+def test_restores_pending(state: State) -> None:
     """Rollback repeats outstanding draws; scheduler confirmation and completion release them."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     _ = state.update(step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
         state.report(drawn)
         expected.extend(drawn["a"])
 
     _ = state.update(resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(Sampling(Sampler()), state, {"a": [torch.zeros(32)]}, step, None)
         state.report(drawn)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]
@@ -302,3 +288,32 @@ def test_prompt_prefix() -> None:
     assert prompt_prefix(mixed, 8) == 129
     assert prompt_prefix(mixed[129:], 8) == 112
     assert prompt_prefix(mixed, None) == 241
+
+
+@pytest.mark.parametrize(
+    ("scheduled", "slots", "calls"),
+    [
+        ({}, None, []),
+        # A prompt longer than a call goes on where the call before it ended.
+        (
+            {"a": range(2, 7), "b": range(9, 10)},
+            None,
+            [
+                Rows(["a"] * 4, [2, 3, 4, 5]),
+                Rows(["a", "b"], [6, 9]),
+            ],
+        ),
+        # The second prompt waits for the next call, which has the one prompt slot free again.
+        (
+            {"a": range(2), "b": range(2)},
+            1,
+            [Rows(["a", "a"], [0, 1]), Rows(["b", "b"], [0, 1])],
+        ),
+    ],
+    ids=["idle", "rows", "prompt-slots"],
+)
+def test_splits_a_step_into_calls(
+    scheduled: dict[str, range], slots: int | None, calls: list[Rows]
+) -> None:
+    """Calls run every scheduled position once and in order, within a call's rows and prompts."""
+    assert list(plan_calls(scheduled, 4, slots)) == calls

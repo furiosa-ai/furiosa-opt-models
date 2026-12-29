@@ -1,13 +1,11 @@
 """The decoder a server runs, and the runners that generate or pool with it.
 
-- `Decoder` holds an engine root in each memory its weights are in: `host.Storage` always, to reopen
-  and to read limits from; `host.Dram` under sleep mode, from which level 1 wakes whatever later
-  happens to the files; and `device.Dram` while awake.
-- `Runner` is what generating and pooling share: a loaded decoder, its caches, and the memory vLLM's
-  sleep mode takes from both. Level 1 keeps the weights staged in host memory and wakes to them;
-  level 2 and `release` drop them, and waking reads the checkpoint's files. Waking restores one tag
-  after another, each awake once restored, so a retry after a failure restores only what still
-  sleeps.
+- `Decoder` is an engine root and where its weights lie: `Stored` in the checkpoint's files,
+  `Staged` in host memory, from which level 1 of sleep mode wakes, or `Active` on the device.
+- `Runner` is what generating and pooling share: a decoder once `Loaded`, its caches once `Ready`,
+  and the memory vLLM's sleep mode takes from both. Level 1 keeps the weights staged; level 2 and
+  `release` drop them, and waking reads the checkpoint's files. Waking restores one tag after
+  another, each awake once restored, so a retry after a failure restores only what still sleeps.
 - `Causal` generates with the decoder's greedy tokens, or with vLLM's sampler on the host. A greedy
   step's tokens stay on the device until vLLM asks for its output, which it does after it issues the
   next step: that step takes each token from the device as its input, so the device runs the two
@@ -19,9 +17,10 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, cast, final
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, assert_never, cast, final
 
 import numpy as np
 import torch
@@ -74,15 +73,34 @@ TASKS: Final[tuple[PoolingTask, ...]] = ("embed", "classify", "token_embed", "to
 
 
 @dataclass(frozen=True, slots=True)
+class Stored:
+    """The weights lie in the checkpoint's files alone."""
+
+
+@dataclass(frozen=True, slots=True)
+class Staged:
+    """The weights last loaded lie in host memory, whatever later happens to the files."""
+
+    model: Root[engine.host.Dram]
+
+
+@dataclass(frozen=True, slots=True)
+class Active:
+    """The weights lie on the device, and where else they lie while it holds them."""
+
+    model: Root[engine.device.Dram]
+    beneath: Stored | Staged
+
+
+@dataclass(frozen=True, slots=True)
 class Decoder:
-    """An engine root in each memory that holds its weights, the options and checkpoint it opens
-    from, the device it runs on and the vocabulary its token IDs index."""
+    """An engine root on its checkpoint's files, where its weights lie, the options and checkpoint
+    it opens from, the device it runs on and the vocabulary its token IDs index."""
 
     model: Root[engine.host.Storage]
-    # None while sleep mode, or a reload that failed, left the weights off the device.
-    loaded: Root[engine.device.Dram] | None
-    # Under sleep mode, the weights last loaded; None without it, and once level 2 drops them.
-    staged: Root[engine.host.Dram] | None
+    weights: Stored | Staged | Active
+    # Whether a load keeps the weights in host memory too, as sleep mode wakes from there.
+    stages: bool
     options: Options
     checkpoint: Location
     device: engine.Device
@@ -102,62 +120,112 @@ class Decoder:
             raise Refused("max_model_len", f"requires max_model_len at most {window}")
         ranks = range(config.parallel_config.tensor_parallel_size)
         chips = [current_platform.device_id_to_physical_device_id(rank) for rank in ranks]
-        device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
-        decoder = cls(model, None, None, loads, location, device, settings.get_vocab_size())
-        return decoder.load_weights(model, staged=settings.enable_sleep_mode)
+        return cls(
+            model,
+            Stored(),
+            settings.enable_sleep_mode,
+            loads,
+            location,
+            engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT))),
+            settings.get_vocab_size(),
+        ).reload(model)
+
+    @property
+    def active(self) -> Root[engine.device.Dram]:
+        """The root on the device, which runs calls."""
+        if not isinstance(self.weights, Active):
+            raise RuntimeError(
+                "no weights are on the device: wake them up, or reload them after a failed reload"
+            )
+        return self.weights.model
+
+    def sleep(self, *, keep: bool) -> Decoder:
+        """This decoder without weights on the device, and with its staged ones only if `keep`."""
+        beneath = self.weights.beneath if isinstance(self.weights, Active) else self.weights
+        return replace(self, weights=beneath if keep else Stored())
+
+    def wake(self) -> Decoder:
+        """This decoder awake with its staged weights, or its files' when it keeps none."""
+        match self.weights:
+            case Active():
+                return self
+            case Staged(model) as staged:
+                return replace(self, weights=Active(model.to_device(self.device), staged))
+            case Stored():
+                return self.reload(self.reopen())
 
     def reopen(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.checkpoint.open(), **self.options)
 
-    def load_weights(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
-        """This decoder awake with the weights of `source`, by way of host memory that keeps them
-        if `staged`."""
-        if not staged:
-            return replace(self, loaded=source.to_device(self.device), staged=None)
+    def reload(self, source: Root[engine.host.Storage]) -> Decoder:
+        """This decoder awake with the weights of `source`. The device must have room for them, so
+        a served decoder sleeps first."""
+        if not self.stages:
+            return replace(self, weights=Active(source.to_device(self.device), Stored()))
         host = source.to_host()
-        return replace(self, loaded=host.to_device(self.device), staged=host)
-
-    def release(self, *, keep: bool) -> Decoder:
-        """This decoder without weights on the device, and without its staged ones unless `keep`."""
-        return replace(self, loaded=None, staged=self.staged if keep else None)
-
-    def wake(self) -> Decoder:
-        """This decoder awake with its staged weights, or its files' when it keeps none."""
-        if self.staged is None:
-            return self.load_weights(self.reopen(), staged=True)
-        return replace(self, loaded=self.staged.to_device(self.device))
+        return replace(self, weights=Active(host.to_device(self.device), Staged(host)))
 
 
-class Runner:
-    """A decoder, its caches and the state of the requests vLLM schedules on it."""
+@dataclass(frozen=True, slots=True)
+class Init:
+    """A runner before `load_model`."""
 
-    def __init__(self, vllm_config: VllmConfig) -> None:
-        self.vllm_config: VllmConfig = vllm_config
-        # What `load_model` loads: a draft model with the selection, LoRA adapters if enabled.
-        self.model: Decoder | None = None
-        self.selection: Sampling | Speculation | None = None
-        self.adapters: Adapters | None = None
-        # What `initialize_kv_cache` allocates: one cache for each spec of the decoder, whose
-        # blocks a request's block tables name in order; sleep mode drops the caches alone.
-        self.state: State | None = None
-        self.blocks: int = 0
-        self.caches: list[engine.decoder.Cache] = []
-        # vLLM's driver of the KV connector around each step, which does nothing without one.
-        self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
-        # The memory sleep mode released.
-        self.asleep: set[Tag] = set()
 
-    @property
-    def decoder(self) -> Decoder:
-        if self.model is None:
-            raise RuntimeError("load_model must precede every use of the model")
-        return self.model
+@dataclass(slots=True)
+class Loaded:
+    """A runner once `load_model` loaded its decoder, what selects its tokens, with a draft model if
+    one proposes them, and its LoRA adapters if enabled."""
+
+    decoder: Decoder
+    selection: Sampling | Speculation
+    adapters: Adapters | None
 
     @property
     def drafter(self) -> Drafter | None:
         """The draft model loaded beside the target, if the speculative method uses one."""
         return self.selection.drafter if isinstance(self.selection, Speculation) else None
+
+
+@dataclass(slots=True)
+class Ready:
+    """A loaded runner once `initialize_kv_cache` allocated its caches."""
+
+    loaded: Loaded
+    state: State
+    # The blocks of each cache, which waking allocates again.
+    blocks: int
+    # One cache for each spec of the decoder, whose blocks a request's block tables name in order;
+    # none while they sleep.
+    caches: list[engine.decoder.Cache]
+    # vLLM's driver of the KV connector around each step, which does nothing without one.
+    connector: KVConnector
+
+
+class Runner(ABC):
+    """A decoder, its caches and the state of the requests vLLM schedules on it."""
+
+    def __init__(self, vllm_config: VllmConfig) -> None:
+        self.vllm_config: VllmConfig = vllm_config
+        self.stage: Init | Loaded | Ready = Init()
+        # The memory sleep mode released.
+        self.asleep: set[Tag] = set()
+
+    @property
+    def loaded(self) -> Loaded:
+        match self.stage:
+            case Init():
+                raise RuntimeError("load_model must precede every use of the model")
+            case Loaded() as loaded:
+                return loaded
+            case Ready(loaded=loaded):
+                return loaded
+
+    @property
+    def ready(self) -> Ready:
+        if not isinstance(self.stage, Ready):
+            raise RuntimeError("initialize_kv_cache must precede every use of the cache")
+        return self.stage
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         """Load the decoder vLLM's model config names, and a draft model beside it."""
@@ -172,93 +240,91 @@ class Runner:
                 and spec.block_size != config.cache_config.block_size
             ):
                 raise ValueError(f"the compiled cache uses block_size={spec.block_size}")
+        adapters = None
         if config.lora_config is not None:
             positions = config.model_config.max_model_len
-            self.adapters = Adapters(config.lora_config, decoder.model, decoder.device, positions)
-        self.model = decoder
+            adapters = Adapters(config.lora_config, decoder.model, decoder.device, positions)
         match speculative(config):
             case None:
-                self.selection = Sampling.parse(config)
+                selection = Sampling.parse(config)
             case Method.NGRAM:
-                self.selection = Speculation.over(NgramProposer(config), config)
+                selection = Speculation.over(NgramProposer(config), config)
             case Method.SUFFIX:
-                self.selection = Speculation.over(SuffixDecodingProposer(config), config)
+                selection = Speculation.over(SuffixDecodingProposer(config), config)
             case Draft() as draft:
                 drafter = Drafter.load(draft, decoder, config.model_config)
-                self.selection = Speculation.over(drafter, config)
+                selection = Speculation.over(drafter, config)
+        self.stage = Loaded(decoder, selection, adapters)
 
+    @abstractmethod
     def check(self, decoder: Decoder) -> None:
         """Refuse a `decoder` whose calls do not return what this runner reads."""
-        raise NotImplementedError
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return cache.describe(self.vllm_config, self.decoder)
+        return cache.describe(self.vllm_config, self.loaded.decoder)
 
     def available_memory(self) -> int:
-        device, config = self.decoder.device, self.vllm_config.cache_config
+        loaded, config = self.loaded, self.vllm_config.cache_config
+        device = loaded.decoder.device
         # A call allocates its buffers as it runs, from the memory the caches leave free.
         memory = config.kv_cache_memory_bytes
         if memory is None:
             memory = cache.budget(device, config.gpu_memory_utilization)
         elif memory > device.available:
             raise ValueError("requested KV memory exceeds available memory")
-        caches = self.decoder.model.spec.cache
+        caches = loaded.decoder.model.spec.cache
         blocks, size = cache.fit(caches, memory), cache.block_bytes(caches)
-        if self.drafter is not None:
-            blocks = self.drafter.capacity(blocks, size)
+        if loaded.drafter is not None:
+            blocks = loaded.drafter.capacity(blocks, size)
         return blocks * size
 
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
-        state = State.allocate(self.vllm_config, config)
-        self.caches = cache.allocate(self.vllm_config, self.decoder, config)
-        self.state, self.blocks = state, config.num_blocks
-        if self.drafter is not None:
-            self.drafter.allocate(self.blocks, state.requests)
+        loaded, state = self.loaded, State.allocate(self.vllm_config, config)
+        caches = cache.allocate(self.vllm_config, loaded.decoder, config)
+        if loaded.drafter is not None:
+            loaded.drafter.allocate(config.num_blocks, state.requests)
+        driver: KVConnector = NO_OP_KV_CONNECTOR
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
             # The platform admits only the offloading connector, for a decoder whose layers share
             # one cache.
             assert isinstance(connector, RNGDOffloadingConnector)
-            (offloaded,) = self.caches
-            connector.register(offloaded, self.decoder.device)
+            (offloaded,) = caches
+            connector.register(offloaded, loaded.decoder.device)
             # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
-            self.kv_connector = get_kv_connector(self.vllm_config, {})
+            driver = get_kv_connector(self.vllm_config, {})
+        self.stage = Ready(loaded, state, config.num_blocks, caches, driver)
 
     def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput | None:
-        decoder, state = self.decoder, self.state
-        if state is None:
-            raise RuntimeError("initialize_kv_cache must precede execution")
+        ready = self.ready
+        loaded, state, connector = ready.loaded, ready.state, ready.connector
         retired = state.update(scheduler)
-        if self.drafter is not None:
+        if loaded.drafter is not None:
             for req_id in retired:
-                self.drafter.retire(req_id)
+                loaded.drafter.retire(req_id)
         if not (scheduled := scheduler.num_scheduled_tokens):
-            return self.kv_connector.no_forward(scheduler)
-        self.kv_connector.pre_forward(scheduler)
+            return connector.no_forward(scheduler)
+        connector.pre_forward(scheduler)
         requests = [state.requests[req_id] for req_id in scheduled]
-        adapters = {} if self.adapters is None else self.adapters.activate(requests)
-        output = self.forward(Step(decoder, self.caches, adapters, state, scheduler))
-        self.kv_connector.finish_forward()
+        adapters = {} if loaded.adapters is None else loaded.adapters.activate(requests)
+        output = self.forward(Step(loaded.decoder, ready.caches, adapters, state, scheduler))
+        connector.finish_forward()
         if output is None:
             # Sampling reports the step's transfers with its tokens.
             return None
-        transferred = self.kv_connector.post_forward(scheduler.finished_req_ids)
+        transferred = connector.post_forward(scheduler.finished_req_ids)
         return output if transferred is None else replace(output, kv_connector_output=transferred)
 
+    @abstractmethod
     def forward(self, step: Step) -> ModelRunnerOutput | None:
         """Run the rows of `step`, and return its output unless `sample_tokens` does."""
-        raise NotImplementedError
-
-    def sample_tokens(
-        self, grammar: GrammarOutput | None
-    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        raise RuntimeError("a pooling step samples nothing")
 
     def synchronize(self) -> None:
         """Wait for the calls of the target and its draft model to end."""
-        self.decoder.device.synchronize()
-        if self.drafter is not None:
-            self.drafter.decoder.device.synchronize()
+        loaded = self.loaded
+        loaded.decoder.device.synchronize()
+        if loaded.drafter is not None:
+            loaded.drafter.decoder.device.synchronize()
 
     def sleep(self, level: int) -> None:
         """Release the weights and the KV cache; level 1 keeps the weights in host memory."""
@@ -274,6 +340,7 @@ class Runner:
                 + "level 1",
             )
         self.synchronize()
+        loaded = self.loaded
         # The cache first, so that one never allocated is refused before the weights leave.
         order: tuple[Tag, ...] = ("kv_cache", "weights")
         for tag in order:
@@ -281,36 +348,35 @@ class Runner:
                 continue
             match tag:
                 case "kv_cache":
-                    if not self.caches:
-                        raise RuntimeError("initialize_kv_cache must precede sleep mode")
-                    self.caches = []
+                    self.ready.caches = []
                 case "weights":
-                    self.model = self.decoder.release(keep=keep)
+                    loaded.decoder = loaded.decoder.sleep(keep=keep)
                 case _:
                     assert_never(tag)
-            if self.drafter is not None:
-                self.drafter.release(tag, keep=keep)
+            if loaded.drafter is not None:
+                loaded.drafter.release(tag, keep=keep)
             self.asleep.add(tag)
 
     def wake_up(self, tags: Collection[str] | None) -> None:
         """Restore the memory of the sleeping `tags`, or of every sleeping tag."""
+        loaded = self.loaded
         order: tuple[Tag, ...] = ("weights", "kv_cache")
         for tag in order:
             if tag not in self.asleep or (tags is not None and tag not in tags):
                 continue
             match tag:
                 case "weights":
-                    woken = self.decoder.wake()
-                    if self.drafter is not None:
-                        self.drafter.wake()
-                    self.model = woken
+                    woken = loaded.decoder.wake()
+                    if loaded.drafter is not None:
+                        loaded.drafter.wake()
+                    loaded.decoder = woken
                 case "kv_cache":
-                    device, specs = self.decoder.device, self.decoder.model.spec.cache
-                    caches = [engine.decoder.Cache(spec, device, self.blocks) for spec in specs]
-                    assert self.state is not None, "only an allocated cache sleeps"
-                    if self.drafter is not None:
-                        self.drafter.allocate(self.blocks, self.state.requests)
-                    self.caches = caches
+                    ready = self.ready
+                    device, specs = loaded.decoder.device, loaded.decoder.model.spec.cache
+                    caches = [engine.decoder.Cache(spec, device, ready.blocks) for spec in specs]
+                    if loaded.drafter is not None:
+                        loaded.drafter.allocate(ready.blocks, ready.state.requests)
+                    ready.caches = caches
                 case _:
                     assert_never(tag)
             self.asleep.remove(tag)
@@ -324,22 +390,22 @@ class Runner:
         the device, and each decoder the ones it staged before."""
         if "weights" in self.asleep:
             raise RuntimeError("reload_weights requires awake weights; wake them up first")
-        staged = self.vllm_config.model_config.enable_sleep_mode
-        source = self.decoder.reopen()
-        draft = None if self.drafter is None else self.drafter.decoder.reopen()
+        loaded = self.loaded
+        source = loaded.decoder.reopen()
+        draft = None if loaded.drafter is None else loaded.drafter.decoder.reopen()
         # The load takes the served weights' memory: their calls end (vLLM does not pause its steps
         # for reload_weights), then their last reference drops.
         self.synchronize()
-        self.model = released = self.decoder.release(keep=True)
-        loaded = released.load_weights(source, staged=staged)
-        if self.drafter is not None and draft is not None:
+        loaded.decoder = loaded.decoder.sleep(keep=True)
+        woken = loaded.decoder.reload(source)
+        if loaded.drafter is not None and draft is not None:
             try:
-                self.drafter.reload(draft, staged=staged)
+                loaded.drafter.reload(draft)
             except BaseException:
                 # The target's new weights leave with the draft's.
-                del loaded
+                del woken
                 raise
-        self.model = loaded
+        loaded.decoder = woken
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,7 +515,6 @@ class Causal(Runner):
                 sampled.setdefault(req_id, []).append(Token(output, row))
         self.pending = step, Argmax(sampled) if unmodified else Logits({})
 
-    @override
     def sample_tokens(
         self, grammar: GrammarOutput | None
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
@@ -458,12 +523,14 @@ class Causal(Runner):
         (step, outputs), self.pending = self.pending, None
         state, scheduler, device = step.state, step.scheduler, step.decoder.device
         # As vLLM's runners do, the connector finishes the step's transfers once it is sampled.
-        transferred = self.kv_connector.post_forward(scheduler.finished_req_ids)
+        ready = self.ready
+        selection = ready.loaded.selection
+        transferred = ready.connector.post_forward(scheduler.finished_req_ids)
         ids = list(state.batch.req_ids)
         logprobs = masks = None
-        match outputs, self.selection:
-            case Argmax(values=values), Speculation() as speculation:
-                drawn = speculation.accept(values, state.batch, device)
+        match outputs, selection:
+            case Argmax(values=values), Speculation():
+                drawn = selection.accept(values, state.batch, device)
             case Argmax(values=values), _:
                 # A request's one sampled row selects its next token, which the next call may take
                 # on the device.
@@ -473,56 +540,54 @@ class Causal(Runner):
                 self.issued.append(collected)
                 return collected
             case Logits(values=values), _:
-                drawn, logprobs, masks = self.draw(state, values, scheduler, grammar)
+                drawn, logprobs, masks = draw(selection, state, values, scheduler, grammar)
         sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
         output = state.report(sampled, logprobs, masks)
         output.kv_connector_output = transferred
-        if isinstance(self.selection, Speculation):
-            self.selection.propose(
+        if isinstance(selection, Speculation):
+            selection.propose(
                 state.batch, list(sampled.values()), scheduler.num_spec_tokens_to_schedule
             )
         return output
 
-    def draw(
-        self,
-        state: State,
-        values: Mapping[str, list[torch.Tensor]],
-        scheduler: SchedulerOutput,
-        grammar: GrammarOutput | None,
-    ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
-        """The tokens vLLM's sampler, or its rejection, draws from the scores `values` of each
-        request's sampled rows under the step's grammar, the logprobs of every batch row, and its
-        supports when vLLM asks for sampling masks."""
-        if not values:
-            return {}, None, None
-        batch, ids = state.batch, state.batch.req_ids
-        # The sampler draws for every batch row: a request without sampled rows takes a zero row,
-        # made only for it.
-        scores = [values.get(req_id) or [torch.zeros(batch.vocab_size)] for req_id in ids]
-        logits = torch.stack([row for rows in scores for row in rows])
-        if grammar is not None:
-            apply_grammar_bitmask(scheduler, grammar, batch, logits)
-        sampled = {row for row, req_id in enumerate(ids) if req_id in values}
-        streams = {row: generator.get_state() for row, generator in batch.generators.items()}
-        for row in streams.keys() & sampled:
-            position = len(state.requests[ids[row]].output_token_ids)
-            state.draws.setdefault(ids[row], {})[position] = streams[row]
-        masks = None
-        match self.selection:
-            case Sampling() as sampling:
-                asked = self.vllm_config.model_config.return_sampling_mask
-                drawn, logprobs, masks = sampling.sample(logits, state, sampled, masks=asked)
-            case Speculation() as speculation:
-                # vLLM serves neither trace replay nor sampling masks with speculative decoding.
-                drawn, logprobs = speculation.sample(logits, [len(rows) for rows in scores], batch)
-            case None:
-                raise RuntimeError("load_model must precede sampling")
-            case _:
-                assert_never(self.selection)
-        # An idle row's draw does not advance its request's random stream.
-        for row in streams.keys() - sampled:
-            _ = batch.generators[row].set_state(streams[row])
-        return {ids[row]: drawn[row] for row in sampled}, logprobs, masks
+
+def draw(
+    selection: Sampling | Speculation,
+    state: State,
+    values: Mapping[str, list[torch.Tensor]],
+    scheduler: SchedulerOutput,
+    grammar: GrammarOutput | None,
+) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+    """The tokens `selection` draws from the scores `values` of each request's sampled rows under
+    the step's grammar, the logprobs of every batch row, and its supports when vLLM asks for
+    sampling masks."""
+    if not values:
+        return {}, None, None
+    batch, ids = state.batch, state.batch.req_ids
+    # The sampler draws for every batch row: a request without sampled rows takes a zero row,
+    # made only for it.
+    scores = [values.get(req_id) or [torch.zeros(batch.vocab_size)] for req_id in ids]
+    logits = torch.stack([row for rows in scores for row in rows])
+    if grammar is not None:
+        apply_grammar_bitmask(scheduler, grammar, batch, logits)
+    sampled = {row for row, req_id in enumerate(ids) if req_id in values}
+    streams = {row: generator.get_state() for row, generator in batch.generators.items()}
+    for row in streams.keys() & sampled:
+        position = len(state.requests[ids[row]].output_token_ids)
+        state.draws.setdefault(ids[row], {})[position] = streams[row]
+    masks = None
+    match selection:
+        case Sampling():
+            drawn, logprobs, masks = selection.sample(logits, state, sampled)
+        case Speculation():
+            # vLLM serves neither trace replay nor sampling masks with speculative decoding.
+            drawn, logprobs = selection.sample(logits, [len(rows) for rows in scores], batch)
+        case _:
+            assert_never(selection)
+    # An idle row's draw does not advance its request's random stream.
+    for row in streams.keys() - sampled:
+        _ = batch.generators[row].set_state(streams[row])
+    return {ids[row]: drawn[row] for row in sampled}, logprobs, masks
 
 
 @final
@@ -594,3 +659,6 @@ class Pooling(Runner):
                 for index in range(len(ids))
             ],
         )
+
+    def sample_tokens(self, _grammar: GrammarOutput | None) -> NoReturn:
+        raise RuntimeError("a pooling step samples nothing")
