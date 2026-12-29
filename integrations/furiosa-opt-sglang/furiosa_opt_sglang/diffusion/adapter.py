@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any
 
 import torch
 from torch import nn
@@ -10,166 +10,141 @@ from typing_extensions import override
 
 import furiosa_opt_models as engine
 
-from .inputs import FRAMES, Conditioning, transformer_inputs
+from .inputs import Step
 
 
-class _EngineModule(nn.Module):
-    """Retain one native component and the device its calls run on, which it does not hold."""
+def upload(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+    return engine.Tensor.from_dlpack(values).to_device(device)
 
-    def __init__(self, component: object, device: engine.Device) -> None:
+
+def download(values: engine.Tensor[engine.device.Dram], device: engine.Device) -> torch.Tensor:
+    return torch.from_dlpack(values.to_host(device))
+
+
+class TextEncoder(nn.Module):
+    def __init__(
+        self, component: engine.diffusion.Text[engine.device.Dram], device: engine.Device
+    ) -> None:
         super().__init__()
         self.component = component
-        self.engine_device = device
+        self.accelerator = device
 
-
-class _TextEncoderModule(_EngineModule):
-    @override
-    def forward(self, *args: object, **kwargs: object) -> object:
-        if len(args) != 1:
-            raise TypeError("text encoder requires one input_ids argument")
-        if kwargs:
+    def encode_ids(self, input_ids: torch.Tensor, **media: object) -> torch.Tensor:
+        if media:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-        component = cast("engine.diffusion.Text", self.component)
-        ids = cast(torch.Tensor, args[0]).to(dtype=torch.int32).reshape(-1).contiguous()
-        tokens = engine.Tensor.from_dlpack(ids).to_device(self.engine_device)
-        output = component.forward(self.engine_device, tokens)
-        return torch.from_dlpack(output.to_host(self.engine_device))
-
-    def encode_ids(self, input_ids: object, **media: object) -> object:
-        return self.forward(input_ids, **media)
+        tokens = upload(input_ids.to(torch.int32).flatten(), self.accelerator)
+        return download(self.component.forward(self.accelerator, tokens), self.accelerator)
 
 
-class _VideoDecoderModule(_EngineModule):
-    def __init__(self, component: object, device: engine.Device, *, processor: object) -> None:
+class Vae(nn.Module):
+    """A decoder of video or audio latents."""
+
+    def __init__(
+        self, component: engine.diffusion.Vae[engine.device.Dram], device: engine.Device
+    ) -> None:
+        super().__init__()
+        self.component = component
+        self.accelerator = device
+
+    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        output = self.component.forward(self.accelerator, upload(latents, self.accelerator))
+        return download(output, self.accelerator)
+
+
+class VideoDecoder(Vae):
+    def __init__(
+        self,
+        component: engine.diffusion.Vae[engine.device.Dram],
+        device: engine.Device,
+        *,
+        processor: object,
+    ) -> None:
         super().__init__(component, device)
         self.processor = processor
 
     def prepare_decoder_autocast_weights(self, dtype: torch.dtype) -> int:
-        """Engine-owned decoder weights require no PyTorch autocast preparation."""
-        if dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(
-                f"MiniMax H3 decoder autocast weights require fp16 or bf16, got {dtype}"
-            )
+        """The engine owns the decoder's weights, so none is cast for autocast."""
+        del dtype
         return 0
 
-    @override
-    def forward(self, *args: object, **kwargs: object) -> object:
-        if len(args) != 1:
-            raise TypeError("video decoder requires one latents argument")
-        if kwargs.pop("on_frames", None) is not None:
+    def decode_base(self, latents: torch.Tensor, *, on_frames: object = None) -> torch.Tensor:
+        if on_frames is not None:
             raise NotImplementedError("Furiosa H3 video decoding does not stream frames")
-        unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
-        if unsupported:
-            raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
-        if kwargs.get("process_image"):
-            raise NotImplementedError("image decoding is not supported")
-        frame_num = cast("int | None", kwargs.get("frame_num"))
-        if frame_num is not None and not 1 <= frame_num <= FRAMES:
-            raise ValueError(f"video frame_num must be in 1..={FRAMES}")
-        component = cast("engine.diffusion.Vae", self.component)
-        latents = engine.Tensor.from_dlpack(args[0]).to_device(self.engine_device)
-        frames = torch.from_dlpack(
-            component.forward(self.engine_device, latents).to_host(self.engine_device)
-        )
-        if frame_num is not None:
-            return frames[:, :, -frame_num:].contiguous()
-        return frames
-
-    def decode_base(
-        self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
-    ) -> object:
-        return self.forward(z, frame_num=frame_num, process_image=process_image, **kwargs)
+        return self.decode(latents)
 
 
-class _AudioDecoderModule(_EngineModule):
-    def __init__(self, component: object, device: engine.Device, *, sample_rate: int) -> None:
+class AudioDecoder(Vae):
+    def __init__(
+        self,
+        component: engine.diffusion.Vae[engine.device.Dram],
+        device: engine.Device,
+        *,
+        sample_rate: int,
+    ) -> None:
         super().__init__(component, device)
         self.sample_rate = sample_rate
 
-    @override
-    def forward(self, *args: object, **kwargs: object) -> object:
-        if len(args) != 1:
-            raise TypeError("audio decoder requires one latents argument")
-        if kwargs:
-            raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        component = cast("engine.diffusion.Vae", self.component)
-        latents = engine.Tensor.from_dlpack(args[0]).to_device(self.engine_device)
-        output = component.forward(self.engine_device, latents)
-        return torch.from_dlpack(output.to_host(self.engine_device))
 
-    def decode(self, z: object) -> object:
-        return self.forward(z)
+class Transformer(nn.Module):
+    # SGLang builds attention metadata for this backend; the engine runs the attention.
+    _resolved_attention_backend: None = None
 
-
-class _TransformerModule(_EngineModule):
-    def __init__(self, component: object, device: engine.Device) -> None:
-        super().__init__(component, device)
-        self._resolved_attention_backend = None
-        self._conditioning = Conditioning()
+    def __init__(
+        self, component: engine.diffusion.Denoiser[engine.device.Dram], device: engine.Device
+    ) -> None:
+        super().__init__()
+        self.component = component
+        self.accelerator = device
+        # The latest request's prompt, and its metadata on the device, which its steps share.
+        self.prompt: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.metadata: engine.diffusion.Metadata[engine.device.Dram] | None = None
 
     @override
-    def forward(self, *args: object, **kwargs: object) -> object:
-        if args:
-            raise TypeError("transformer requires keyword arguments")
-        return self._transformer(**kwargs)
+    def forward(
+        self,
+        *,
+        update_mask: torch.Tensor,
+        block_combined_indices: torch.Tensor,
+        local_embedding_layout: object,
+        **call: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The engine computes its own layout and AdaLN, and `Step` refuses calls that mask rows.
+        del update_mask, block_combined_indices, local_embedding_layout
+        step = Step.parse(**call)
+        latent = engine.diffusion.Latent.audio_video(
+            upload(step.video, self.accelerator), upload(step.audio, self.accelerator)
+        )
+        output = self.component.forward(
+            self.accelerator,
+            engine.diffusion.Step(time=upload(step.time, self.accelerator), latent=latent),
+            self.conditioning(step),
+        )
+        if output.audio is None:
+            raise ValueError("H3 denoiser returned no audio velocity tensor")
+        video = download(output.video, self.accelerator)
+        return video[step.selected], download(output.audio, self.accelerator)
+
+    def conditioning(self, step: Step) -> engine.diffusion.Metadata[engine.device.Dram]:
+        """The metadata of the request of `step`, placed on the device at its first step."""
+        prompt = step.condition, step.position
+        if (
+            self.metadata is None
+            or self.prompt is None
+            or not all(map(torch.equal, self.prompt, prompt))
+        ):
+            # The pipeline reserves device memory for one request's metadata.
+            self.prompt = self.metadata = None
+            operands = engine.diffusion.Input(
+                condition=upload(step.condition, self.accelerator),
+                position=engine.Tensor.from_dlpack(step.position),
+            )
+            self.metadata = self.component.metadata(operands).to_device(self.accelerator)
+            # SGLang owns the condition's storage and may write the next request there.
+            self.prompt = step.condition.clone(), step.position
+        return self.metadata
 
     def prepare_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> None:
         """The engine computes AdaLN; this adapter supplies no SGLang cache slots."""
-        del step_timesteps
-        return None
-
-    def _transformer(self, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
-        for name in ("subblock_sparse_query_block_mask", "adaln_cache_slot"):
-            if kwargs.get(name) is not None:
-                raise NotImplementedError(f"Furiosa H3 does not accept SGLang {name}")
-        # SGLang keeps this row-local attention hint instead of the full model token_tags.
-        if "token_tags" not in kwargs and "block_token_tags" in kwargs:
-            kwargs["token_tags"] = kwargs.pop("block_token_tags")
-        else:
-            kwargs.pop("block_token_tags", None)
-        # Native SGLang supplies FP32 positions; widening supplies the engine's FP64 operand
-        # without recovering precision lost by the upstream cast.
-        positions = kwargs.get("img_position_ids")
-        if isinstance(positions, torch.Tensor) and positions.dtype == torch.float32:
-            kwargs["img_position_ids"] = positions.to(torch.float64)
-        # These are SGLang-only attention/embedding schedules. On this single CPU control worker,
-        # the engine rebuilds its own packed layout, tags, times, and positional inputs.
-        kwargs.pop("block_combined_indices", None)
-        kwargs.pop("local_embedding_layout", None)
-        supported = {
-            "x",
-            "audio_x",
-            "img_position_ids",
-            "unique_timesteps",
-            "inverse_indices",
-            "update_mask",
-            "token_tags",
-            "prompt_embeds",
-            "img_pos_info",
-            "audio_pos_info",
-            "text_pos_info",
-            "img_pos_for_infer_output_info",
-            "packed_seq_params",
-            "refiner_packed_seq_params",
-            "update_audio_mask",
-            "skip_mask_out_condition",
-            "video_token_layout",
-            "rope_table",
-        }
-        unsupported = sorted(
-            name for name, value in kwargs.items() if name not in supported and value is not None
-        )
-        if unsupported:
-            raise NotImplementedError(
-                f"Furiosa MiniMax H3 does not accept SGLang transformer options {unsupported}"
-            )
-        call = {name: value for name, value in kwargs.items() if name in supported}
-        step = transformer_inputs(**call)
-        component = cast("engine.diffusion.Denoiser", self.component)
-        metadata = self._conditioning.of(step, component, self.engine_device)
-        output = component.forward(self.engine_device, step.to_device(self.engine_device), metadata)
-        return step.select(output, self.engine_device)
 
     def _resolve_attention_backend_once(self) -> None:
-        """Tell native H3 metadata builders the engine owns all attention work."""
-        self._resolved_attention_backend = None
+        """SGLang resolves the backend before it reads `_resolved_attention_backend`."""
