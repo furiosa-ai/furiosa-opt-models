@@ -6,32 +6,6 @@ use crate::ops::normalization::{Offset, Part};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
-pub(super) fn load<const C: Config>(
-    device: &mut Device,
-    buffer: &Rows<C>,
-    tile: Live<(), Capacity>,
-) -> Owned<Width<C>, Span> {
-    if tile.rows() == Span::SIZE {
-        return Fill.forward(device, (buffer, tile));
-    }
-    let mut rows = Owned::new();
-    Load::<C>(buffer, &mut rows, tile.start()).prefix(device, tile.rows());
-    rows
-}
-
-pub(super) fn store<const C: Config>(
-    device: &mut Device,
-    rows: &Owned<Width<C>, Span>,
-    buffer: &mut Rows<C>,
-    tile: Live<(), Capacity>,
-) {
-    if tile.rows() == Span::SIZE {
-        Spill.forward(device, (buffer, rows, tile));
-    } else {
-        Store::<C>(rows, buffer, tile.start()).prefix(device, tile.rows());
-    }
-}
-
 /// Each cluster owns a contiguous half-span. Decompose a partial half into aligned
 /// power-of-two windows, so a one-token decode moves one hidden row.
 trait Transfer {
@@ -111,3 +85,29 @@ impl<const C: Config> Transfer for Store<'_, C> {
 type Cap = Symbol<Capacity>;
 type Half = m![Span % (Span / 2)];
 type Cluster = m![Span / (Span / 2)];
+
+pub(super) fn load<const C: Config>(
+    device: &mut Device,
+    buffer: &Rows<C>,
+    tile: Live<(), Capacity>,
+) -> Owned<Width<C>, Span> {
+    if tile.rows() == Span::SIZE {
+        return Fill.forward(device, (buffer, tile));
+    }
+    let mut rows = Owned::new();
+    Load::<C>(buffer, &mut rows, tile.start()).prefix(device, tile.rows());
+    rows
+}
+
+pub(super) fn store<const C: Config>(
+    device: &mut Device,
+    rows: &Owned<Width<C>, Span>,
+    buffer: &mut Rows<C>,
+    tile: Live<(), Capacity>,
+) {
+    if tile.rows() == Span::SIZE {
+        Spill.forward(device, (buffer, rows, tile));
+    } else {
+        Store::<C>(rows, buffer, tile.start()).prefix(device, tile.rows());
+    }
+}

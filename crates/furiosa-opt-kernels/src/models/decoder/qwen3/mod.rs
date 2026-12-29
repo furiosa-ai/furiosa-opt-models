@@ -172,17 +172,17 @@ impl<const C: Config> Tiled for Hidden<C> {
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
+type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
+
+/// The score multiplier of Qwen3's 128-feature heads.
+const SCALE: usize = scale(Head::SIZE);
+
 /// The wide tiles of the work of dimensions `C`: as many as a call of its rows takes when every row
 /// attends the whole context `C` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<const C: Config>() -> usize {
     assert!(C.kv_heads == KvHeads::SIZE && C.head_dim == Head::SIZE && C.rotated == C.head_dim);
     paged::Plan::waves::<Groups<C>>(decoder::rows::<Windows<C>>(), decoder::Positions::<C>::SIZE)
 }
-
-type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
-
-/// The score multiplier of Qwen3's 128-feature heads.
-const SCALE: usize = scale(Head::SIZE);
 
 #[cfg(test)]
 mod tests {

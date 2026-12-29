@@ -443,7 +443,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-            Scaled {
+            crate::tensor::quantization::Scaled {
                 codes,
                 scales,
                 extra: (),

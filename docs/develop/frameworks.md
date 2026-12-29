@@ -59,7 +59,7 @@ Drafting with another model is plugin code too: a draft session batches the draf
 
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `CausalLM.forward` and keeps them on the device for the next step.
 Every other step needs scores for the framework's sampler, which a causal model's calls do not return yet, so the plugins refuse it.
-The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/admit.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/runner.py).
+The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/config.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/runner.py).
 
 ## Keep the cache allocation alive
 
@@ -72,13 +72,13 @@ Evicting a request releases its block assignments, not the cache allocation, and
 - With the overlap schedule, SGLang schedules the next step and processes the last one while the device runs. Recurrent state and embeddings are read back within their step, so the plugin turns overlap off for them.
 - Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
 
-The full step logic is in [`decoder/step.py` of vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/step.py) and [of SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/step.py).
+The full step logic is in [`decoder/inputs.py` of vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/inputs.py) and [of SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/inputs.py).
 
 ## Encoder-only media
 
 The [encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/encoder/mod.rs) returns one BF16 `[rows, spec.output]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: furiosa-opt-models leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for item-count, rank, and output-width guarantees.
 
-`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, `Vision.metadata(images)` packs a call of `encoder.Image` inputs that `Vision.forward(device, images, metadata)` embeds, and `Audio.forward(device, clips)` embeds `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/encoder/admit.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder/runner.py).
+`Vision(checkpoint)` and `Audio(checkpoint)` validate media encoders without a device, separately from the language model's root (see the [models reference](../reference/models.md)); `to_device(device)` loads each encoder's weights, `Vision.metadata(images)` packs a call of `encoder.Image` inputs that `Vision.forward(device, images, metadata)` embeds, and `Audio.forward(device, clips)` embeds `encoder.Clip` inputs. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/encoder/config.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder/runner.py).
 
 Both encoder-only loaders use one chip. SGLang rejects `tp_size != 1` during platform config resolution; vLLM rejects `tensor_parallel_size != 1` before checkpoint verification. Neither silently drops a requested multi-chip layout.
 

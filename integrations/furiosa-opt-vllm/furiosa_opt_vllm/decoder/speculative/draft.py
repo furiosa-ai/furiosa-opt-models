@@ -3,6 +3,11 @@
 Without a mask token the model drafts each position after the first from the draft before it. With
 one it reads the mask there instead, in the calls that append the known tokens, so that one step's
 drafts are the outputs of one forward of the known tokens and the masks.
+
+Intentionally duplicated with `furiosa_opt_sglang.decoder.speculative.draft`: request prefix
+tracking, block-table sharing and multi-step drafting are framework-side scheduling rather than
+stateless `furiosa_opt_models` compute, and the two plugins ship as independent wheels without a
+third shared package. Keep both copies in sync.
 """
 
 from __future__ import annotations

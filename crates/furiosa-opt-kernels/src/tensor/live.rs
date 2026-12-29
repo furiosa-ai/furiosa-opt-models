@@ -349,9 +349,9 @@ pub(crate) mod tests {
     /// such group; rows that are not live touch none.
     #[test]
     fn touches_the_groups_holding_live_rows() {
-        for start in 0..=SixtyFour::SIZE {
-            for rows in 0..=SixtyFour::SIZE - start {
-                let live = Live::<(), SixtyFour>::over(64).subrange(start, rows);
+        for start in 0..=Rows::<64>::SIZE {
+            for rows in 0..=Rows::<64>::SIZE - start {
+                let live = Live::<(), Rows<64>>::over(64).subrange(start, rows);
                 let touched: Vec<usize> = (start..start + rows).map(|row| row / 8).fold(
                     Vec::new(),
                     |mut groups, group| {
