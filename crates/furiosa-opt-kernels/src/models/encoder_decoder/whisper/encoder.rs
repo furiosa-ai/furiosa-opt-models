@@ -1,8 +1,9 @@
 //! Spectrogram encoding uses two temporal convolutions and unmasked self attention.
 
-use super::{Ids, Rows};
+use super::Ids;
 use crate::Module;
 use crate::ops::convolution::Half;
+use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 
 /// Spectrogram embedding, unmasked transformer layers, and final normalization.
@@ -21,12 +22,14 @@ impl<Embedding, Layer, Norm, Mel: AxisName, Frames: AxisName, Width: AxisName, c
 where
     Embedding: for<'x> Module<
             (&'x Features<Mel, Frames>, &'x Ids<Half<Frames>>),
-            Output = Rows<Width, Half<Frames>>,
+            Output = Rows<f32, Half<Frames>, Width>,
         >,
-    Layer: for<'x> Module<&'x Rows<Width, Half<Frames>>, Output = Rows<Width, Half<Frames>>>,
-    Norm: for<'x> Module<&'x Rows<Width, Half<Frames>>, Output = Rows<Width, Half<Frames>>>,
+    Layer:
+        for<'x> Module<&'x Rows<f32, Half<Frames>, Width>, Output = Rows<f32, Half<Frames>, Width>>,
+    Norm:
+        for<'x> Module<&'x Rows<f32, Half<Frames>, Width>, Output = Rows<f32, Half<Frames>, Width>>,
 {
-    type Output = Rows<Width, Half<Frames>>;
+    type Output = Rows<f32, Half<Frames>, Width>;
 
     fn forward(&self, device: &mut Device, input: &mut Input<Mel, Frames>) -> Self::Output {
         let mut hidden = self

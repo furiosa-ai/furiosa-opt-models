@@ -14,11 +14,11 @@ use furiosa_opt_std::prelude::{
     PaddingKind, Pair, Resize, Scalar, Symbol, m,
 };
 
-/// One FP32 value: a norm's epsilon, an attention scale or a learned gate.
-pub type ScalarTensor = HbmTensor<f32, m![1], m![1]>;
-
 /// One signed token, position or segment index per row of `Count`.
 pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
+
+/// `Count` rows of `Width` features, a copy on each chip of `Chip`.
+pub type Rows<D, Count, Width, Chip = m![1]> = HbmTensor<D, Chip, m![Count, Width]>;
 
 /// A memory as a type family: one tensor type for each scalar, chip mapping and element mapping.
 pub trait Memory {

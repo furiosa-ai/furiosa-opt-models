@@ -18,7 +18,7 @@ use crate::ops::{
     },
 };
 use crate::tensor::live::Single;
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.
@@ -71,7 +71,7 @@ pub struct Embedding {
 
 /// Layer normalization over image rows that come in no whole norm tile.
 #[derive(DeviceSend)]
-pub struct Norm(pub LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, ScalarTensor>);
+pub struct Norm(pub LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, Scalar<f32>>);
 
 impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
     type Output = HbmTensor<bf16, m![1], m![R, VisionWidth]>;
@@ -89,7 +89,7 @@ pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
-    crate::ops::attention::Attention<PhantomData<VisionHeads>, ScalarTensor>,
+    crate::ops::attention::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;
 
@@ -104,7 +104,7 @@ type Mlp = feedforward::Mlp<
 
 type Global = transformer::PreNorm<Attention, Mlp, Norm, SumGate>;
 
-type SumGate = Scaled<ScalarTensor, Tanh, gated::Add>;
+type SumGate = Scaled<Scalar<f32>, Tanh, gated::Add>;
 
 /// Tiled RGB inputs in tile, channel, row, column order.
 pub type Pixels = HbmTensor<bf16, m![1], m![Tiles, Channels, Height, Width]>;

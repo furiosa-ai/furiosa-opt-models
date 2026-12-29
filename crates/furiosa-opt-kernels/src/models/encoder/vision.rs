@@ -3,7 +3,7 @@ use crate::Module;
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
 use crate::ops;
-use crate::ops::image::{self, Grid, Image};
+use crate::ops::image::{Grid, Image};
 use crate::ops::{
     index::{
         gather::Gather,
@@ -18,7 +18,8 @@ use crate::ops::{
     },
 };
 use crate::tensor::live::Single;
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -53,7 +54,7 @@ pub type ClipBody<C, H, W, P, D, I, A, const N: usize> = Body<
     vision::Embedding<
         Patch<C, D, P, P, f32, ()>,
         Prefix<D>,
-        Rows<D, Tokens<H, W, P>>,
+        Rows<f32, Tokens<H, W, P>, D>,
         RowNorm<D>,
         Add,
     >,
@@ -89,13 +90,13 @@ impl<X> Module<X> for NoNorm {
 #[derive(DeviceSend)]
 pub struct RowNorm<D: AxisName>(pub Norm<D>);
 
-impl<D: AxisName, R: AxisName> Module<Rows<D, R>> for RowNorm<D>
+impl<D: AxisName, R: AxisName> Module<Rows<f32, R, D>> for RowNorm<D>
 where
-    Norm<D>: for<'x> Module<&'x Rows<D, R>, Output = Rows<D, R>>,
+    Norm<D>: for<'x> Module<&'x Rows<f32, R, D>, Output = Rows<f32, R, D>>,
 {
-    type Output = Rows<D, R>;
+    type Output = Rows<f32, R, D>;
 
-    fn forward(&self, device: &mut Device, input: Rows<D, R>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: Rows<f32, R, D>) -> Self::Output {
         self.0.forward(device, &input)
     }
 }
@@ -105,11 +106,11 @@ type Body<E, L, N> = transformer::TappedStack<E, L, N>;
 impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
     Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
 where
-    Embedding: for<'x> Module<&'x I, Output = Rows<D, R>>,
-    Layer: for<'x> Module<&'x Rows<D, R>, Output = Rows<D, R>>,
-    Norm: Module<Rows<D, R>, Output = Rows<D, R>>,
+    Embedding: for<'x> Module<&'x I, Output = Rows<f32, R, D>>,
+    Layer: for<'x> Module<&'x Rows<f32, R, D>, Output = Rows<f32, R, D>>,
+    Norm: Module<Rows<f32, R, D>, Output = Rows<f32, R, D>>,
 {
-    type Output = Rows<D, R>;
+    type Output = Rows<f32, R, D>;
 
     fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
         self.forward(
@@ -119,9 +120,9 @@ where
     }
 }
 
-type Prefix<W> = vision::Prepend<Rows<W, Single>, Concat>;
+type Prefix<W> = vision::Prepend<Rows<f32, Single, W>, Concat>;
 
-pub type Norm<W> = LayerNorm<Vector<W>, ScalarTensor>;
+pub type Norm<W> = LayerNorm<Vector<W>, Scalar<f32>>;
 
 type Vector<W> = HbmTensor<f32, m![1], m![W]>;
 
@@ -129,7 +130,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    ops::attention::Attention<PhantomData<H>, ScalarTensor>,
+    ops::attention::Attention<PhantomData<H>, Scalar<f32>>,
     Linear<W, W>,
 >;
 
@@ -187,18 +188,18 @@ pub type Siglip<C, H, W, P, D, I, A, const N: usize> =
 
 /// SigLIP patch encoding with no class token and a final normalization.
 pub type SiglipBody<C, H, W, P, D, I, A, const N: usize> = Body<
-    vision::Embedding<Patch<C, D, P, P>, NoPrefix, Rows<D, Patches<H, W, P>>, NoNorm, Add>,
+    vision::Embedding<Patch<C, D, P, P>, NoPrefix, Rows<f32, Patches<H, W, P>, D>, NoNorm, Add>,
     [Layer<D, I, A, NewGelu>; N],
     RowNorm<D>,
 >;
 
 /// Learned-probe attention pooling followed by a residual feed-forward layer.
 pub type SiglipHead<D, I, A> = vision::Pool<
-    Rows<D, Single>,
+    Rows<f32, Single, D>,
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::attention::Attention<PhantomData<A>, ScalarTensor>,
+    ops::attention::Attention<PhantomData<A>, Scalar<f32>>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;
@@ -212,18 +213,15 @@ pub type Patches<H, W, P> = Grid<H, W, P, P>;
 /// CLIP patch rows plus one prepended class-token row.
 pub type Tokens<H, W, P> = Sum<Single, Patches<H, W, P>>;
 
-/// Row-major F32 image features.
-pub type Rows<W, N> = image::Rows<W, N>;
-
 /// Image input with writable layer-input captures and a pre-normalization final capture.
 #[derive(DeviceSend)]
 pub struct Context<I, D: AxisName, R: AxisName, const N: usize> {
     /// Pixel input accepted by the selected image embedding.
     pub input: I,
     /// Input feature rows for each encoder layer.
-    pub features: [Rows<D, R>; N],
+    pub features: [Rows<f32, R, D>; N],
     /// Final layer output before the encoder's final normalization.
-    pub last: Rows<D, R>,
+    pub last: Rows<f32, R, D>,
 }
 
 /// Image tower family and its embedding and pooling conventions.

@@ -9,6 +9,7 @@ use crate::ops::{
     linear::Affine,
     pointwise::{activation::Gelu, cast::Convert as Cast},
 };
+use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 
 /// Selected encoder depth with the class-token row removed.
@@ -68,13 +69,13 @@ pub type Patches = vision::Patches<Height, Width, Patch>;
 pub type Tokens = vision::Tokens<Height, Width, Patch>;
 
 /// Selected image patch features before projection into language width.
-pub type Features = vision::Rows<Embedding, Patches>;
+pub type Features = Rows<f32, Patches, Embedding>;
 
 /// Pixels and writable captures for the selected encoder depth.
 pub type Context = vision::Context<Pixels, Embedding, Tokens, SELECTED>;
 
 /// Projected image patch rows used to replace language placeholders.
-pub type Rows = HbmTensor<bf16, m![1], m![Patches, Hidden]>;
+pub type Projected = Rows<bf16, Patches, Hidden>;
 
 /// Total layer count of the checkpoint's image encoder.
 pub const LAYERS: usize = 24;

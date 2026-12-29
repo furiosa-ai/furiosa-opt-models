@@ -7,6 +7,9 @@ use crate::tensor::{
 };
 use furiosa_opt_std::prelude::*;
 
+/// One value, a copy on each chip of `Chip`: a norm's epsilon, an attention scale or a learned gate.
+pub type Scalar<D, Chip = m![1]> = HbmTensor<D, Chip, m![1]>;
+
 /// One I32 row index or position, a copy on each chip of `Chips`.
 pub type Value<Chips = Chip> = HbmTensor<i32, Chips, m![1]>;
 

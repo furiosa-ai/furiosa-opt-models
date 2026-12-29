@@ -23,7 +23,8 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::Gelu, add::Add, multiply::Scale},
 };
-pub use crate::tensor::memory::{Ids, ScalarTensor};
+pub use crate::tensor::memory::Ids;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -120,12 +121,12 @@ where
 pub type Linear<In, Out, const BIAS: usize = 1> =
     Affine<HbmTensor<f32, m![1], m![Out, In]>, [HbmTensor<f32, m![1], m![Out]>; BIAS]>;
 
-type Attend<Heads> = Attention<PhantomData<Heads>, ScalarTensor>;
+type Attend<Heads> = Attention<PhantomData<Heads>, Scalar<f32>>;
 
 pub type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 
 /// Per-row layer normalization with placed affine parameters and epsilon.
-pub type Norm<Width> = LayerNorm<HbmTensor<f32, m![1], m![Width]>, ScalarTensor>;
+pub type Norm<Width> = LayerNorm<HbmTensor<f32, m![1], m![Width]>, Scalar<f32>>;
 
 /// Normalized causal decoder with a bias-free vocabulary head.
 pub type Decoder<V, W, P, I, H, A, const N: usize> =
@@ -171,9 +172,6 @@ where
         (key, value)
     }
 }
-
-/// Frame- or token-major F32 feature rows.
-pub type Rows<Width, Count> = HbmTensor<f32, m![1], m![Count, Width]>;
 
 /// Additive query/key attention mask.
 pub type Mask<Queries, Keys> = HbmTensor<f32, m![1], m![Queries, Keys]>;

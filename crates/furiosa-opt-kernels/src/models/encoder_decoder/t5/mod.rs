@@ -25,7 +25,9 @@ use crate::ops::{
     normalization::Rms,
     pointwise::{add::Add, multiply::Multiply},
 };
-pub use crate::tensor::memory::{Ids, ScalarTensor};
+pub use crate::tensor::memory::Ids;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -227,21 +229,21 @@ impl<
     const LAYERS: usize,
 > Module<&'c mut Context<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm, B>
 where
-    Embedding: Module<&'c Ids<Count>, Output = Rows<Width, Count>>,
+    Embedding: Module<&'c Ids<Count>, Output = Rows<f32, Count, Width>>,
     B: for<'x> Module<
             (&'x relative::Positions<&'x Ids<Count>>, &'x Mask<Count>),
             Output = Bias<Heads, Count>,
         >,
     Layer: for<'b> Module<
             (
-                Rows<Width, Count>,
+                Rows<f32, Count, Width>,
                 &'b attention::Context<&'static (), (), &'b Bias<Heads, Count>>,
             ),
-            Output = Rows<Width, Count>,
+            Output = Rows<f32, Count, Width>,
         >,
-    Norm: for<'x> Module<&'x Rows<Width, Count>, Output = Rows<Width, Count>>,
+    Norm: for<'x> Module<&'x Rows<f32, Count, Width>, Output = Rows<f32, Count, Width>>,
 {
-    type Output = Rows<Width, Count>;
+    type Output = Rows<f32, Count, Width>;
 
     fn forward(
         &self,
@@ -280,7 +282,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabula
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, Unpositioned>,
-        Attention<PhantomData<Heads>, ScalarTensor>,
+        Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<KvWidth, Width>,
     >,
     F,
@@ -292,7 +294,7 @@ type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
 pub type Linear<In, Out> = Coefficients<f32, In, Out, 0>;
 
 /// Per-row RMS normalization with a placed epsilon.
-pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, ScalarTensor>;
+pub type Norm<Width> = Rms<HbmTensor<f32, m![1], m![Width]>, Scalar<f32>>;
 
 /// Two-projection feed-forward residual branch.
 pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Linear<Inner, Width>>;
@@ -300,9 +302,6 @@ pub type Dense<Width, Inner, A> = feedforward::Mlp<Linear<Width, Inner>, A, Line
 /// Feed-forward branch multiplying activated gate and up-projection features.
 pub type Gated<Width, Inner, A> =
     Glu<Linear<Width, Inner>, A, Linear<Width, Inner>, Multiply, Linear<Inner, Width>>;
-
-/// Token-major F32 feature rows.
-pub type Rows<Width, Count> = HbmTensor<f32, m![1], m![Count, Width]>;
 
 /// Additive query/key attention mask, with blocked entries set to negative infinity.
 pub type Mask<Queries, Keys = Queries> = HbmTensor<f32, m![1], m![Queries, Keys]>;
@@ -323,7 +322,7 @@ pub struct Context<Width: AxisName, Count: AxisName, const LAYERS: usize> {
     /// Additive attention mask broadcast across heads.
     pub mask: Mask<Count>,
     /// Captures retain layer inputs; the final normalized output is returned.
-    pub features: [Rows<Width, Count>; LAYERS],
+    pub features: [Rows<f32, Count, Width>; LAYERS],
 }
 
 /// Source: Transformers `src/transformers/models/t5/modeling_t5.py`.

@@ -1,11 +1,11 @@
 //! Select the caller's pooling row, then apply the optional text projection.
-use super::Rows;
 use crate::Module;
 use crate::ops::index::{
     gather::{Gather, RowStorage},
     table::Offset,
 };
 use crate::tensor::live::Single;
+use crate::tensor::memory::Rows;
 
 use furiosa_opt_std::prelude::*;
 
@@ -30,9 +30,9 @@ impl<Project> Pool<Project> {
 
 impl<Width: AxisName, Output: AxisName, Project> Module<&Context<Width>> for Pool<Project>
 where
-    Project: Module<Rows<Width, Single>, Output = Rows<Output, Single>>,
+    Project: Module<Rows<f32, Single, Width>, Output = Rows<f32, Single, Output>>,
 {
-    type Output = Rows<Output, Single>;
+    type Output = Rows<f32, Single, Output>;
 
     fn forward(&self, device: &mut Device, context: &Context<Width>) -> Self::Output {
         let selected = self
@@ -43,13 +43,17 @@ where
 }
 
 impl<Width: AxisName, Size: AxisName, Count: AxisName, Project>
-    Module<(&Rows<Width, Count>, &Offset)> for Pool<Project>
+    Module<(&Rows<f32, Count, Width>, &Offset)> for Pool<Project>
 where
-    Project: Module<Rows<Width, Single>, Output = Rows<Size, Single>>,
+    Project: Module<Rows<f32, Single, Width>, Output = Rows<f32, Single, Size>>,
 {
-    type Output = Rows<Size, Single>;
+    type Output = Rows<f32, Single, Size>;
 
-    fn forward(&self, device: &mut Device, input: (&Rows<Width, Count>, &Offset)) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: (&Rows<f32, Count, Width>, &Offset),
+    ) -> Self::Output {
         let selected = self.select.forward(&mut *device, input);
         self.project.forward(device, selected)
     }

@@ -33,13 +33,13 @@ pub mod vision;
 pub type Model =
     text::Decoder<Embedding, [language::Layer; LAYERS], language::Norm, language::HeadProjection>;
 
-impl<const N: usize> Module<&mut Context<'_, [(vision::Rows, Offset); N]>> for Model {
+impl<const N: usize> Module<&mut Context<'_, [(vision::Projected, Offset); N]>> for Model {
     type Output = HbmTensor<bf16, m![1], m![Vocabulary]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        context: &mut Context<'_, [(vision::Rows, Offset); N]>,
+        context: &mut Context<'_, [(vision::Projected, Offset); N]>,
     ) -> Self::Output {
         let (caches, attention) = &mut context.states;
         let mut layers = caches.each_mut();

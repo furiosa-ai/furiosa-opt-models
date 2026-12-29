@@ -19,7 +19,8 @@ use crate::ops::{
 };
 use crate::tensor::Weight;
 pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::{Memory, ScalarTensor};
+use crate::tensor::memory::Memory;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -211,7 +212,7 @@ type Layer<
     Add,
 >;
 
-pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
+pub type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
 
 /// The time steps are `softplus(dt_proj(x_proj(x)))`, as HF's slow path computes them.
 pub type Mixer<
@@ -245,8 +246,6 @@ pub type Linear<In, Out, const BIAS: usize = 0, D = bf16> =
     Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
 
 pub type Head<Width, Vocabulary> = CastHead<Linear<Width, Vocabulary>>;
-
-pub type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;
 
 pub type State<Width, Kernel, Recurrence> = recurrent::Ssm<
     HbmTensor<f32, m![1], m![Width, Kernel]>,

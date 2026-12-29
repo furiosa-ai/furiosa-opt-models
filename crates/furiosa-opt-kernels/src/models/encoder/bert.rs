@@ -15,7 +15,9 @@ use crate::ops::{
         cast::Convert as Cast,
     },
 };
-pub use crate::tensor::memory::{Ids, ScalarTensor};
+pub use crate::tensor::memory::Ids;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -71,16 +73,17 @@ pub struct Encoder<Embedding, Layers> {
 impl<'x, Embedding, Layer, Tokens, Width: AxisName, Count: AxisName, const LAYERS: usize>
     Module<&'x Operands<Tokens, Count>> for Encoder<Embedding, [Layer; LAYERS]>
 where
-    Embedding: Module<(&'x Tokens, &'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
+    Embedding:
+        Module<(&'x Tokens, &'x Ids<Count>, &'x Ids<Count>), Output = Rows<bf16, Count, Width>>,
     Layer: for<'c> Module<
             (
-                Rows<Width, Count>,
+                Rows<bf16, Count, Width>,
                 &'c attention::Context<&'static (), (), &'x Bias<Count>>,
             ),
-            Output = Rows<Width, Count>,
+            Output = Rows<bf16, Count, Width>,
         >,
 {
-    type Output = Rows<Width, Count>;
+    type Output = Rows<bf16, Count, Width>;
 
     fn forward(&self, device: &mut Device, input: &'x Operands<Tokens, Count>) -> Self::Output {
         let hidden = self.embedding.forward(
@@ -106,12 +109,12 @@ pub type Embeddings<Vocabulary, Positions, Segments, Width> = language::Embeddin
 
 pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>;
 
-pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, ScalarTensor>;
+pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scalar<f32>>;
 
 pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, ScalarTensor>,
+        Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Gelu, Linear<Intermediate, Width>>,
@@ -220,9 +223,6 @@ where
         self.head.forward(device, &cast)
     }
 }
-
-/// Row-major token features, with BF16 storage by default.
-pub type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;
 
 /// Additive attention mask indexed by query row and key row.
 pub type Bias<Count> = HbmTensor<f32, m![1], m![Count, Count]>;

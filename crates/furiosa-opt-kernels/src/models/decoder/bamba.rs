@@ -25,7 +25,8 @@ use crate::ops::{
     rotary::prefix,
 };
 use crate::tensor::Weight;
-use crate::tensor::memory::{Memory, ScalarTensor};
+use crate::tensor::memory::Memory;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -54,14 +55,14 @@ type Mlp = Glu<
 type Linear<In, Out> =
     Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
 
-type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
+type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
 
 pub type Attention = attention::Cached<
     attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
     prefix::Rotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<AttentionHeads>, ScalarTensor>,
+    ops::attention::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
 >;
 

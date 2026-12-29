@@ -18,13 +18,14 @@
 //!   `q - STRIDE l`), and two windows of the input one block apart cover an output block's reach.
 //!   Banded reduces the input channels into one output channel; depthwise filters each channel
 //!   alone with one filter, the channels passing through the packet.
+use crate::tensor::memory;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::image::{self, Grid, Image};
+use crate::ops::image::{Grid, Image};
 use crate::ops::linear;
 use crate::tensor::Weight;
 use crate::tensor::live::Single;
@@ -397,7 +398,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Upsample
 pub struct Flatten;
 
 impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten {
-    type Output = (image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>);
+    type Output = (memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>);
 
     fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
         todo!("NPU transpose from CHW to row-major spatial positions and channels")
@@ -409,14 +410,14 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten 
 pub struct Restore;
 
 impl<C: AxisName, H: AxisName, W: AxisName>
-    Module<(&image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>)> for Restore
+    Module<(&memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>)> for Restore
 {
     type Output = Image<C, H, W>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: (&image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>),
+        _: (&memory::Rows<f32, Pixels<H, W>, C>, PhantomData<(H, W)>),
     ) -> Self::Output {
         todo!("NPU transpose from row-major spatial positions and channels to CHW")
     }

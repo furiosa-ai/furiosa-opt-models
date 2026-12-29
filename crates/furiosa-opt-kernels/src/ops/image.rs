@@ -3,17 +3,15 @@
 
 use crate::Module;
 use crate::tensor::live::Single;
+use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-/// Contiguous f32 feature rows.
-pub type Rows<Width, Count> = HbmTensor<f32, m![1], m![Count, Width]>;
 
 /// Contiguous channel-first f32 image.
 pub type Image<Channels, Height, Width> = HbmTensor<f32, m![1], m![Channels, Height, Width]>;
 
 /// One row of conditioning features.
-pub type Vector<Width> = Rows<Width, Single>;
+pub type Vector<Width> = Rows<f32, Single, Width>;
 
 /// Number of nonoverlapping patches in a row-major image grid.
 #[derive(Clone, Debug)]
@@ -54,7 +52,7 @@ impl<
     PatchWidth: AxisName,
 > Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
 {
-    type Output = Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
+    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
 
     fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
         const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
@@ -73,7 +71,7 @@ impl<
     PatchWidth: AxisName,
 > Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
 {
-    type Output = Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
+    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
 
     fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
         const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
@@ -117,7 +115,7 @@ impl<
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
-> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>>
+> Module<&Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>>
     for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelLast>
 {
     type Output = Image<Channels, Height, Width>;
@@ -125,7 +123,7 @@ impl<
     fn forward(
         &self,
         _: &mut Device,
-        _: &Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>,
+        _: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
     ) -> Self::Output {
         const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
         todo!("NPU row-major patches to CHW; payload is patch-height, patch-width, channel")
@@ -140,7 +138,7 @@ impl<
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
-> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>>
+> Module<&Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>>
     for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelFirst>
 {
     type Output = Image<Channels, Height, Width>;
@@ -148,7 +146,7 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        rows: &Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>,
+        rows: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
     ) -> Self::Output {
         const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
         let mut image: Self::Output = HbmTensor::new();
@@ -187,7 +185,7 @@ mod tests {
     fn packed(
         device: &mut Device,
         image: &Image<Channels, Height, Width>,
-    ) -> Rows<Features, Patches> {
+    ) -> Rows<f32, Patches, Features> {
         Pack::<Features, Two, Two, ChannelFirst>(PhantomData).forward(device, image)
     }
 
@@ -221,7 +219,7 @@ mod tests {
     #[device(chip = 1)]
     fn unpacked(
         device: &mut Device,
-        rows: &Rows<Features, Patches>,
+        rows: &Rows<f32, Patches, Features>,
     ) -> Image<Channels, Height, Width> {
         Unpatch::<Channels, Height, Width, Two, Two, ChannelFirst>(PhantomData)
             .forward(device, rows)

@@ -1,7 +1,7 @@
 //! CLIP and SigLIP retrieval: independent normalized encoders followed by pairwise logits.
 use super::{clip, vision};
 use crate::Module;
-use crate::modules::contrastive::{DotProduct, Factor};
+use crate::modules::contrastive::DotProduct;
 use crate::modules::language::{FeatureHead, Readout, SelectRow};
 use crate::ops::{
     index::{gather::Gather, table::Offset},
@@ -9,6 +9,7 @@ use crate::ops::{
     normalization::Normalize,
     pointwise::activation::NewGelu,
 };
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 
 /// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.
@@ -154,7 +155,7 @@ pub type Siglip<
 > = Model<
     SiglipText<V, P, W, I, H, D, TEXT_LAYERS>,
     SiglipImage<C, Y, X, K, D, J, A, IMAGE_LAYERS>,
-    Factor,
+    Scalar<f32>,
 >;
 
 /// Pooled, projected CLIP text features normalized per input.

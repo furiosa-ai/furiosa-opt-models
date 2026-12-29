@@ -10,7 +10,9 @@ use crate::ops::{
     pointwise::{activation::QuickGelu, add::Add},
 };
 use crate::tensor::live::Single;
-pub use crate::tensor::memory::{Ids, ScalarTensor};
+pub use crate::tensor::memory::Ids;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
 use std::marker::PhantomData;
@@ -27,10 +29,10 @@ pub enum Model<Body, Project> {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Unprojected;
 
-impl<Width: AxisName> Module<Rows<Width, Single>> for Unprojected {
-    type Output = Rows<Width, Single>;
+impl<Width: AxisName> Module<Rows<f32, Single, Width>> for Unprojected {
+    type Output = Rows<f32, Single, Width>;
 
-    fn forward(&self, _: &mut Device, input: Rows<Width, Single>) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: Rows<f32, Single, Width>) -> Self::Output {
         input
     }
 }
@@ -73,13 +75,13 @@ pub type Text<
 #[derive(DeviceSend)]
 pub struct FinalNorm<Width: AxisName>(pub Norm<Width>);
 
-impl<Width: AxisName, Count: AxisName> Module<Rows<Width, Count>> for FinalNorm<Width>
+impl<Width: AxisName, Count: AxisName> Module<Rows<f32, Count, Width>> for FinalNorm<Width>
 where
-    Norm<Width>: for<'x> Module<&'x Rows<Width, Count>, Output = Rows<Width, Count>>,
+    Norm<Width>: for<'x> Module<&'x Rows<f32, Count, Width>, Output = Rows<f32, Count, Width>>,
 {
-    type Output = Rows<Width, Count>;
+    type Output = Rows<f32, Count, Width>;
 
-    fn forward(&self, device: &mut Device, input: Rows<Width, Count>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: Rows<f32, Count, Width>) -> Self::Output {
         self.0.forward(device, &input)
     }
 }
@@ -91,17 +93,17 @@ pub type Body<Embedding, Layers, Norm> = transformer::TappedStack<Embedding, Lay
 impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
     Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
 where
-    Embedding: for<'x> Module<(&'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
+    Embedding: for<'x> Module<(&'x Ids<Count>, &'x Ids<Count>), Output = Rows<f32, Count, Width>>,
     Layer: for<'c> Module<
             (
-                Rows<Width, Count>,
+                Rows<f32, Count, Width>,
                 &'c attention::Context<&'static (), (), &'b Bias<Count>>,
             ),
-            Output = Rows<Width, Count>,
+            Output = Rows<f32, Count, Width>,
         >,
-    Norm: Module<Rows<Width, Count>, Output = Rows<Width, Count>>,
+    Norm: Module<Rows<f32, Count, Width>, Output = Rows<f32, Count, Width>>,
 {
-    type Output = Rows<Width, Count>;
+    type Output = Rows<f32, Count, Width>;
 
     fn forward(
         &self,
@@ -139,7 +141,7 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Full<
         attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
-        Attention<PhantomData<Heads>, ScalarTensor>,
+        Attention<PhantomData<Heads>, Scalar<f32>>,
         Linear<Width, Width>,
     >,
     feedforward::Mlp<Linear<Width, Intermediate>, Activation, Linear<Intermediate, Width>>,
@@ -149,12 +151,9 @@ pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
 
 pub type Linear<In, Out, const BIAS: usize = 1> = Coefficients<f32, In, Out, BIAS>;
 
-pub type Norm<Width> = LayerNorm<Vector<Width>, ScalarTensor>;
+pub type Norm<Width> = LayerNorm<Vector<Width>, Scalar<f32>>;
 
 type Vector<Width> = HbmTensor<f32, m![1], m![Width]>;
-
-/// Row-major F32 text features.
-pub type Rows<Width, Count> = HbmTensor<f32, m![1], m![Count, Width]>;
 
 /// Additive attention visibility indexed by query and key row.
 pub type Bias<Count> = HbmTensor<f32, m![1], m![Count, Count]>;
@@ -169,9 +168,9 @@ pub struct Operands<Width: AxisName, Count: AxisName, const LAYERS: usize> {
     /// Additive attention mask indexed by query and key row.
     pub bias: Bias<Count>,
     /// The input of every encoder layer, beginning with the combined embedding.
-    pub features: [Rows<Width, Count>; LAYERS],
+    pub features: [Rows<f32, Count, Width>; LAYERS],
     /// The final encoder output before normalization.
-    pub last: Rows<Width, Count>,
+    pub last: Rows<f32, Count, Width>,
 }
 
 /// Source: Transformers `src/transformers/models/clip/modeling_clip.py`.

@@ -17,7 +17,7 @@ use crate::ops::{
     normalization::GroupNorm,
     pointwise::{activation::Silu, add::Add},
 };
-pub use crate::tensor::memory::ScalarTensor;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -105,7 +105,7 @@ pub type Stack<C, G, const N: usize> = convolution::Stack<Residual<C, C, G>, Res
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
     modules::attention::Projection<Linear<C>>,
-    attention::Attention<PhantomData<Point>, ScalarTensor>,
+    attention::Attention<PhantomData<Point>, Scalar<f32>>,
     Linear<C>,
     Add,
     Flatten,

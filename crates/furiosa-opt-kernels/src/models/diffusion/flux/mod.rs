@@ -7,7 +7,7 @@ use crate::Module;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
-use crate::ops::image::{self, Rows};
+use crate::ops::image;
 use crate::ops::{
     attention::full,
     index::sequence,
@@ -18,7 +18,8 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
 use std::marker::PhantomData;
@@ -113,7 +114,7 @@ impl Guidance for () {
 }
 
 impl Guidance for TimeEmbedding {
-    type Input = ScalarTensor;
+    type Input = Scalar<f32>;
 
     const PRESENT: bool = true;
 }
@@ -198,7 +199,7 @@ impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     }
 }
 
-type Attend = Attention<PhantomData<Heads>, ScalarTensor>;
+type Attend = Attention<PhantomData<Heads>, Scalar<f32>>;
 
 /// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
 #[derive(Clone, DeviceSend)]
@@ -267,12 +268,12 @@ impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
 }
 
 /// Packed 2×2 latent patches with 64 features per row.
-pub type Sample<R> = Rows<Latent, R>;
+pub type Sample<R> = Rows<f32, R, Latent>;
 
 /// Rotary phases for text rows followed by image rows.
 pub type Phases<I, T> = rotary::Phases<sequence::Sum<T, I>, Head>;
 
-type Hidden<R> = Rows<Width<3072>, R>;
+type Hidden<R> = Rows<f32, R, Width<3072>>;
 
 /// One conditioning vector in the transformer's hidden width.
 pub type Vector = image::Vector<Width<3072>>;
@@ -282,7 +283,7 @@ type Qkv<R> = (Hidden<R>, Hidden<R>, Hidden<R>);
 #[derive(DeviceSend)]
 pub struct Encoded<T: AxisName> {
     /// T5 token features, including padded rows required by the compiled shape.
-    pub tokens: Rows<Joint, T>,
+    pub tokens: Rows<f32, T, Joint>,
     /// CLIP pooled text vector.
     pub pooled: image::Vector<Pooled>,
 }
@@ -295,7 +296,7 @@ pub struct Context<I: AxisName, T: AxisName, G: Guidance> {
     /// Token-level and pooled text features.
     pub encoded: Encoded<T>,
     /// Training timestep rather than an unscaled scheduler sigma.
-    pub time: ScalarTensor,
+    pub time: Scalar<f32>,
     /// The learned-guidance input, independent of classifier-free guidance.
     pub guidance: G::Input,
     /// Position phases in text-then-image row order.

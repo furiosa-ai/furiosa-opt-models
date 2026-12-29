@@ -1,10 +1,8 @@
 //! The selective scan: a state-space recurrence over live rows with caller-owned state.
 
 use crate::Module;
+use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
-
-/// Rows of features, a row a token.
-pub(crate) type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;
 
 /// Only the leading live rows advance either recurrent history.
 pub type Length = HbmTensor<i32, m![1], m![1]>;
@@ -23,27 +21,27 @@ pub struct SelectiveScan<Decay, Skip> {
 impl<Width: AxisName, State: AxisName, Count: AxisName>
     Module<(
         (
-            &Rows<Width, Count>,
-            &Rows<Width, Count>,
-            &Rows<State, Count>,
-            &Rows<State, Count>,
+            &Rows<bf16, Count, Width>,
+            &Rows<bf16, Count, Width>,
+            &Rows<bf16, Count, State>,
+            &Rows<bf16, Count, State>,
         ),
         &Length,
         &mut HbmTensor<f32, m![1], m![Width, State]>,
     )>
     for SelectiveScan<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
 {
-    type Output = Rows<Width, Count, f32>;
+    type Output = Rows<f32, Count, Width>;
 
     fn forward(
         &self,
         _: &mut Device,
         _: (
             (
-                &Rows<Width, Count>,
-                &Rows<Width, Count>,
-                &Rows<State, Count>,
-                &Rows<State, Count>,
+                &Rows<bf16, Count, Width>,
+                &Rows<bf16, Count, Width>,
+                &Rows<bf16, Count, State>,
+                &Rows<bf16, Count, State>,
             ),
             &Length,
             &mut HbmTensor<f32, m![1], m![Width, State]>,
@@ -65,8 +63,8 @@ impl<
 >
     Module<(
         (
-            &Rows<Width, Count>,
-            &Rows<Heads, Count>,
+            &Rows<bf16, Count, Width>,
+            &Rows<bf16, Count, Heads>,
             &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
             &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
         ),
@@ -74,15 +72,15 @@ impl<
         &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
     )> for SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
 {
-    type Output = Rows<Width, Count, f32>;
+    type Output = Rows<f32, Count, Width>;
 
     fn forward(
         &self,
         _: &mut Device,
         _: (
             (
-                &Rows<Width, Count>,
-                &Rows<Heads, Count>,
+                &Rows<bf16, Count, Width>,
+                &Rows<bf16, Count, Heads>,
                 &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
                 &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
             ),

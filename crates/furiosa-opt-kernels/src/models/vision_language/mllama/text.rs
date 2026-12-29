@@ -24,7 +24,9 @@ use crate::ops::{
     },
     rotary,
 };
-pub use crate::tensor::memory::{Ids, ScalarTensor};
+pub use crate::tensor::memory::Ids;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 
 /// The image encoder and the decoder whose cross-attention layers read its features.
@@ -46,7 +48,7 @@ pub struct Layers {
 /// Self-attention layers read the step's positions, cross layers the rows their gates keep; a
 /// layer's slot holds its cache, writes and history read, or for a cross layer its memory read.
 impl<Q: AxisName> Module<&mut Input<Q>> for Body {
-    type Output = Rows<Hidden, Q>;
+    type Output = Rows<bf16, Q, Hidden>;
 
     fn forward(&self, device: &mut Device, input: &mut Input<Q>) -> Self::Output {
         let Input {
@@ -94,7 +96,7 @@ impl<Q: AxisName> Module<&mut Input<Q>> for Body {
 
 /// Without image memory only the text layers run, so no cross layer's slot is lent.
 impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
-    type Output = Rows<Hidden, Q>;
+    type Output = Rows<bf16, Q, Hidden>;
 
     fn forward(&self, device: &mut Device, input: &mut Input<Q, ()>) -> Self::Output {
         let Input {
@@ -119,7 +121,7 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
 }
 
 impl<Q: AxisName> Module<&mut Input<Q>> for encoder::Model {
-    type Output = Rows<Hidden, Q>;
+    type Output = Rows<bf16, Q, Hidden>;
 
     fn forward(&self, device: &mut Device, input: &mut Input<Q>) -> Self::Output {
         Module::forward(&self.decoder, device, input)
@@ -144,7 +146,7 @@ type Projection =
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
-pub type Attend = Attention<PhantomData<Heads>, ScalarTensor>;
+pub type Attend = Attention<PhantomData<Heads>, Scalar<f32>>;
 
 pub type Mlp = Glu<
     Linear<Hidden, Intermediate>,
@@ -154,14 +156,14 @@ pub type Mlp = Glu<
     Linear<Intermediate, Hidden>,
 >;
 
-pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, ScalarTensor>;
+pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar<f32>>;
 
 pub type CrossLayer = transformer::Gated<
     transformer::PreNorm<
         CrossAttention,
         Mlp,
         Norm,
-        residual::Gated<ScalarTensor, Tanh, RowScale, gated::Add>,
+        residual::Gated<Scalar<f32>, Tanh, RowScale, gated::Add>,
     >,
 >;
 
@@ -234,9 +236,6 @@ where
     }
 }
 
-/// Query-major BF16 feature rows.
-pub type Rows<W, Q> = HbmTensor<bf16, m![1], m![Q, W]>;
-
 /// Opaque key/value row storage shared between image encoding and text decoding.
 pub type Storage = KeyValue<RowStorage<KvWidth, bf16>>;
 
@@ -257,7 +256,7 @@ pub struct Step<Q: AxisName> {
     /// Number of history rows each layer reads.
     pub length: HbmTensor<i32, m![1], m![1]>,
     /// Query-major additive mask over the history rows.
-    pub bias: Slice<ScalarTensor>,
+    pub bias: Slice<Scalar<f32>>,
 }
 
 impl<Q: AxisName> Step<Q> {
@@ -282,7 +281,7 @@ pub struct Memory<Q: AxisName> {
     /// Per-layer image-memory row selection and the number of rows read.
     pub read: [(Selection, HbmTensor<i32, m![1], m![1]>); 8],
     /// Query-major bias over the image-memory rows every cross-attention layer reads.
-    pub bias: Slice<ScalarTensor>,
+    pub bias: Slice<Scalar<f32>>,
     /// Per-query multiplier masking gated image-attention residuals.
     pub rows: HbmTensor<bf16, m![1], m![Q]>,
 }

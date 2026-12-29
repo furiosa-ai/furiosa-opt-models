@@ -17,7 +17,7 @@ use crate::ops::{
         gated,
     },
 };
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -104,7 +104,7 @@ pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
 type Attention = attention::Full<
     attention::Projection<Linear<Hidden, Hidden>>,
-    ops::attention::Attention<PhantomData<Heads>, ScalarTensor>,
+    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<Hidden, Hidden>,
 >;
 
@@ -127,7 +127,7 @@ pub type Patches =
 /// Class index, including the unconditional embedding-table entry.
 pub type Label = HbmTensor<i32, m![1], m![Single]>;
 
-type Condition = (ScalarTensor, Label);
+type Condition = (Scalar<f32>, Label);
 
 /// Latent image and its timestep/class conditioning.
 #[derive(DeviceSend)]
@@ -138,8 +138,8 @@ pub struct Context {
     pub condition: Condition,
 }
 
-impl From<(Sample, ScalarTensor, Label)> for Context {
-    fn from((sample, time, label): (Sample, ScalarTensor, Label)) -> Self {
+impl From<(Sample, Scalar<f32>, Label)> for Context {
+    fn from((sample, time, label): (Sample, Scalar<f32>, Label)) -> Self {
         Self {
             sample,
             condition: (time, label),

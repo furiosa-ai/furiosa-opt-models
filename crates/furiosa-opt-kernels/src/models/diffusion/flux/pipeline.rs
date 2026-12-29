@@ -5,13 +5,14 @@ use crate::models::diffusion::flux::FluxPipeline;
 use crate::ops::index::sequence::Sum;
 use crate::ops::index::table::Offset;
 use crate::ops::rotary::Axial;
-use crate::tensor::memory::ScalarTensor;
+use crate::tensor::memory::Rows;
+use crate::tensor::scalar::Scalar;
 use crate::{
     models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
     modules::diffusion::{self, flow_match},
     ops::{
         convolution::Double,
-        image::{ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector},
+        image::{ChannelFirst, Grid, Image, Pack, Unpatch, Vector},
         pointwise::{
             activation::NewGelu,
             guidance,
@@ -55,7 +56,7 @@ pub mod encode {
         for Model<Clip, T5, Rotary>
     where
         Clip: for<'i> Module<&'i mut C, Output = Vector<Width<768>>>,
-        T5: for<'i> Module<&'i mut T, Output = Rows<Width<4096>, Text>>,
+        T5: for<'i> Module<&'i mut T, Output = Rows<f32, Text, Width<4096>>>,
         Rotary: for<'x> crate::Module<&'x R, Output = Phases<Patches, Text>>,
     {
         type Output = Condition<Text, Patches>;
@@ -136,7 +137,7 @@ pub mod encode {
 
     /// Token features, pooled vector, and text-then-image rotary phases.
     pub type Output = (
-        (Rows<Width<4096>, Text>, Vector<Width<768>>),
+        (Rows<f32, Text, Width<4096>>, Vector<Width<768>>),
         Phases<Patches, Text>,
     );
 
@@ -145,7 +146,7 @@ pub mod encode {
         use super::*;
 
         pub type Model = (T5, Clip);
-        pub type Output = (Rows<Width<4096>, Text>, Vector<Width<768>>);
+        pub type Output = (Rows<f32, Text, Width<4096>>, Vector<Width<768>>);
     }
 }
 
@@ -182,7 +183,7 @@ pub mod predict {
     #[derive(DeviceSend)]
     pub struct Context<G: Guidance> {
         /// Training timestep (1000 * sigma); the schedule chooses sigma.
-        pub time: ScalarTensor,
+        pub time: Scalar<f32>,
         /// Learned guidance, distinct from classifier-free guidance.
         pub guidance: G::Input,
     }

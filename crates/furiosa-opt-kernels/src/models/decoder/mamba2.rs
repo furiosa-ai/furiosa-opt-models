@@ -19,8 +19,9 @@ use crate::ops::{
     recurrent::SelectiveScan,
 };
 use crate::tensor::Weight;
-use crate::tensor::memory::{Memory, ScalarTensor};
+use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
+use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 
 pub type Model<
@@ -146,7 +147,7 @@ type Layer<
     Add,
 >;
 
-type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, ScalarTensor>;
+type Norm<Width> = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
 
 /// The time steps are `clamp(softplus(dt + dt_bias), LOWER, UPPER)` of the `dt` rows of `in_proj`,
 /// the bounds [`F32`] bits.
@@ -174,7 +175,7 @@ pub type Mixer<
             CONVOLUTION_BIAS],
     >,
     SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>,
-    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, ScalarTensor, NORM_FIRST>,
+    RmsNormGated<HbmTensor<bf16, m![1], m![Intermediate]>, Scalar<f32>, NORM_FIRST>,
     Linear<Intermediate, Width, BIAS>,
 >;
 
