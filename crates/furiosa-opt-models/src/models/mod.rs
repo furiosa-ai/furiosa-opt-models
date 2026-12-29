@@ -23,13 +23,13 @@ mod parameters;
 
 pub use metadata::Metadata;
 pub(crate) use metadata::viewed;
-pub(crate) use model::Lifecycle;
 pub use model::Model;
 pub(crate) use parameters::Parameters;
 
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device};
 use furiosa_opt_std::runtime::DeviceOutput;
+use model::Moves;
 use parameters::SHARED;
 
 // --8<-- [start:entry]

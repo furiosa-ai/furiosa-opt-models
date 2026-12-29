@@ -5,7 +5,7 @@ use super::metadata::{self, Metadata};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
 use crate::checkpoint::{self, Checkpoint, View};
-use crate::models::{self, Lifecycle};
+use crate::models::{self, Moves};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::{Dtype, Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
@@ -25,10 +25,15 @@ pub type CausalLM<X = device::Dram> = Model<{ Kind::Tokens }, X>;
 pub type Classifier<X = device::Dram> = Model<{ Kind::Scores }, X>;
 
 impl<const K: Kind, X> Model<K, X> {
+    /// Capabilities, topology and compiled limits of this model.
+    pub fn spec(&self) -> &Spec {
+        &self.kind.spec
+    }
+
     /// Validate `checkpoint`, a PEFT LoRA checkpoint, as an adapter this model's calls run with; a
     /// model whose spec holds no adapter refuses it as unsupported.
     pub fn adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
-        (self.state.listed.calls.adapter)(checkpoint)
+        (self.kind.listed.calls.adapter)(checkpoint)
     }
 }
 
@@ -76,13 +81,14 @@ impl<const K: Kind> Model<K, host::Storage> {
             if let Some(refusal) = options.refusal(&spec) {
                 return Err(refusal);
             }
-            Ok(Self::from_state(Decoding {
+            let decoding = Decoding {
                 spec,
                 listed,
                 batch_invariant: options.batch_invariant,
                 root: (calls.open)(checkpoint.clone(), listed.scope, options.quantization),
                 constants: None,
-            }))
+            };
+            Ok(Self::from_kind(decoding, Decoding::MOVES))
         })
     }
 }
@@ -97,7 +103,7 @@ impl<const K: Kind> Model<K, device::Dram> {
         caches: &[impl Borrow<Cache>],
     ) -> Result<Metadata<host::Dram>, Error> {
         let caches: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
-        (self.state.listed.calls.pack)(sequences, &caches, self.state.batch_invariant)
+        (self.kind.listed.calls.pack)(sequences, &caches, self.kind.batch_invariant)
     }
 
     /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
@@ -115,7 +121,7 @@ impl<const K: Kind> Model<K, device::Dram> {
             root,
             constants,
             ..
-        } = &self.state;
+        } = &self.kind;
         let layout = metadata.layout();
         let held: Vec<&Cache> = caches.iter().map(Borrow::borrow).collect();
         metadata::fit(&spec.cache, &held)?;
@@ -157,12 +163,14 @@ pub struct Decoding<const K: Kind> {
     constants: Option<Constants>,
 }
 
-impl<const K: Kind> Lifecycle for Decoding<K> {
-    type Spec = Spec;
-
-    fn spec(&self) -> &Spec {
-        &self.spec
-    }
+impl<const K: Kind> Decoding<K> {
+    const MOVES: Moves<Self> = Moves {
+        spec: |kind| &kind.spec,
+        to_host: Self::to_host,
+        to_device: Self::to_device,
+        replace: Self::replace,
+        overwrite: Self::overwrite,
+    };
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
         Ok(self.with(self.spec.clone(), self.root.to_host(device)?, None))
@@ -190,9 +198,7 @@ impl<const K: Kind> Lifecycle for Decoding<K> {
         self.spec = spec;
         Ok(())
     }
-}
 
-impl<const K: Kind> Decoding<K> {
     fn with(&self, spec: Spec, root: Root, constants: Option<Constants>) -> Self {
         Self {
             spec,
@@ -565,7 +571,7 @@ mod tests {
         let listed = (registry::DECODERS.iter())
             .find(|listed| listed.calls.kind == Kind::Scores)
             .unwrap();
-        let mut decoder = Classifier::<device::Dram>::from_state(Decoding {
+        let decoding = Decoding {
             listed,
             batch_invariant: false,
             spec: Spec {
@@ -583,7 +589,8 @@ mod tests {
             },
             root: Box::new(Untouched),
             constants: None,
-        });
+        };
+        let mut decoder = Classifier::<device::Dram>::from_kind(decoding, Decoding::MOVES);
         let labels = COLUMNS + 1;
         let score =
             Tensor::<host::Storage>::from_bytes(vec![0; labels * 2], vec![labels, 1], Dtype::Bf16)

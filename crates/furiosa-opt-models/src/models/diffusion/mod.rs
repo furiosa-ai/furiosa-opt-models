@@ -11,7 +11,7 @@
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Lifecycle, Model};
+use crate::models::{Model, Moves};
 use crate::registry::{self, erased::HostTensors};
 use crate::{Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
@@ -34,7 +34,7 @@ impl Diffusion<host::Storage> {
         let source = checkpoint.view();
         let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
         minimax_h3::Inputs::read(source)?;
-        Ok(Self::from_state(Pipeline {
+        let pipeline = Pipeline {
             spec: Spec {
                 architecture: listed.architecture,
                 size: listed.size,
@@ -43,11 +43,17 @@ impl Diffusion<host::Storage> {
                 boundary: None,
             },
             parameters: Arc::new(minimax_h3::Model::Storage(checkpoint.clone())),
-        }))
+        };
+        Ok(Self::from_kind(pipeline, Pipeline::MOVES))
     }
 }
 
 impl<X> Diffusion<X> {
+    /// Capabilities, topology and concurrency of this pipeline.
+    pub fn spec(&self) -> &Spec {
+        &self.kind.spec
+    }
+
     /// Text encoder view retaining this pipeline.
     pub fn text(&self) -> Text<X> {
         Text(self.shared())
@@ -77,7 +83,7 @@ impl<X> Diffusion<X> {
 
     fn shared(&self) -> Shared<X> {
         Shared {
-            parameters: Arc::clone(&self.state.parameters),
+            parameters: Arc::clone(&self.kind.parameters),
             _memory: PhantomData,
         }
     }
@@ -357,19 +363,19 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    const MOVES: Moves<Self> = Moves {
+        spec: |kind| &kind.spec,
+        to_host: Self::to_host,
+        to_device: Self::to_device,
+        replace: Self::replace,
+        overwrite: Self::overwrite,
+    };
+
     fn with(&self, parameters: minimax_h3::Model) -> Self {
         Self {
             spec: self.spec,
             parameters: Arc::new(parameters),
         }
-    }
-}
-
-impl Lifecycle for Pipeline {
-    type Spec = Spec;
-
-    fn spec(&self) -> &Spec {
-        &self.spec
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {

@@ -23,7 +23,7 @@ pub use metadata::Metadata;
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{Lifecycle, Model};
+use crate::models::{Model, Moves};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
@@ -45,7 +45,7 @@ impl<X> Vision<X> {
     /// each patch's place in the position table. It refuses patches of another width, and a position
     /// past the table.
     pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
-        (self.state.pack)(images)
+        (self.kind.pack)(images)
     }
 }
 
@@ -59,7 +59,7 @@ impl Vision<device::Dram> {
         images: &[Image],
         metadata: &Metadata,
     ) -> Result<Vec<Tensor>, Error> {
-        self.state.root.forward(device, (images, metadata))
+        self.kind.root.forward(device, (images, metadata))
     }
 }
 
@@ -78,7 +78,14 @@ impl Audio<device::Dram> {
     /// once the device accepted the launches; it waits for no transfer and refuses frames of another
     /// width.
     pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
-        self.state.root.forward(device, clips)
+        self.kind.root.forward(device, clips)
+    }
+}
+
+impl<Input: Media, X> Model<Encoding<Input>, X> {
+    /// Capabilities, topology and tensor widths of this model.
+    pub fn spec(&self) -> &Spec {
+        &self.kind.spec
     }
 }
 
@@ -146,20 +153,20 @@ pub struct Encoding<Input: Media> {
 }
 
 impl<Input: Media> Encoding<Input> {
+    const MOVES: Moves<Self> = Moves {
+        spec: |kind| &kind.spec,
+        to_host: Self::to_host,
+        to_device: Self::to_device,
+        replace: Self::replace,
+        overwrite: Self::overwrite,
+    };
+
     fn with(&self, root: Root<Input>) -> Self {
         Self {
             spec: self.spec,
             pack: self.pack,
             root,
         }
-    }
-}
-
-impl<Input: Media> Lifecycle for Encoding<Input> {
-    type Spec = Spec;
-
-    fn spec(&self) -> &Spec {
-        &self.spec
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
@@ -189,7 +196,7 @@ fn open<Input: Media>(
     options: &Options,
 ) -> Result<Model<Encoding<Input>, host::Storage>, Error> {
     let listed = registry::select(candidates, checkpoint.view(), options)?;
-    Ok(Model::from_state(Encoding {
+    let encoding = Encoding {
         spec: Spec {
             architecture: listed.architecture,
             size: listed.size,
@@ -200,7 +207,8 @@ fn open<Input: Media>(
         },
         pack: listed.calls.pack,
         root: (listed.calls.open)(checkpoint.clone(), listed.scope),
-    }))
+    };
+    Ok(Model::from_kind(encoding, Encoding::MOVES))
 }
 
 /// The rows of `tensor`, refused unless it is two-dimensional BF16.
