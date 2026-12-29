@@ -3,8 +3,11 @@
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
 use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
+use crate::ops::collective::{ChipMap, Pieces};
 use crate::tensor::memory::residency::Residency;
+use crate::tensor::parallel::Shard;
 use crate::tensor::scalar::F32;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
@@ -130,28 +133,7 @@ where
             );
             R::SIZE / TileRows::<W, VECTORS>::SIZE
         };
-        let feature = |device: &mut Device, vector: &HbmTensor<bf16, Chips, m![W]>| {
-            let in_dm: Tile<bf16, R, W, VECTORS, Chips> = vector.view().to_dm(&mut device.tdma);
-            device
-                .sub
-                .begin(in_dm.view())
-                .fetch::<m![{ TilePart<W, VECTORS> } / 16], m![W % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                .to_vrf::<TilePart<W, VECTORS>>()
-        };
-        let (weight, bias) = (feature(device, self.weight), feature(device, self.bias));
-        let epsilon: Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> = self
-            .epsilon
-            .view()
-            .pad::<m![1 # 8]>()
-            .to_dm(&mut device.tdma);
-        let epsilon = device
-            .sub
-            .begin(epsilon.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf::<m![1 # 8]>();
+        let staged = Staged::<R, W, Chips>::new(device, (self.weight, self.bias, self.epsilon));
         let to_dm = |device: &mut Device, at: usize, tile: &mut Tile<D, R, W, VECTORS, Chips>| {
             input
                 .view()
@@ -169,25 +151,179 @@ where
                     .tile::<m![R / ({ T<W> })], 1, m![R / ({ T<W> }) = 1 #{!} (R / ({ T<W> })), R % ({ T<W> }), W]>(at),
             );
         };
-        type Statistic<R, W, Chips> = DmTensor<
-            f32,
-            Chips,
-            m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
-            m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
-            m![1 # 8],
-        >;
-        let standardize =
-            |device: &mut Device,
-             rows: &Tile<D, R, W, VECTORS, Chips>,
-             normalized: &mut Tile<bf16, R, W, VECTORS, Chips>| {
-                // SAFETY: every slice of a row holds the same statistic.
-                let agree =
-                    |sums: Statistic<R, W, Chips>| -> Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> {
-                        unsafe { sums.reshape() }
-                    };
-                let total: Statistic<R, W, Chips> = device
+        let (mut first, mut second): (
+            Tile<D, R, W, VECTORS, Chips>,
+            Tile<D, R, W, VECTORS, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let (mut kept, mut held): (
+            Tile<bf16, R, W, VECTORS, Chips>,
+            Tile<bf16, R, W, VECTORS, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        to_dm(&mut *device, 0, &mut first);
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
+            to_dm(&mut *device, 1, &mut second);
+        }
+        for pair in 0..tiles / 2 {
+            let at = 2 * pair;
+            staged.standardize(&mut *device, first.view(), kept.view_mut());
+            to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
+            store(&mut *device, &kept, at);
+            staged.standardize(&mut *device, second.view(), held.view_mut());
+            to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
+            store(&mut *device, &held, at + 1);
+        }
+        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {
+            staged.standardize(&mut *device, first.view(), kept.view_mut());
+            store(&mut *device, &kept, tiles - 1);
+        }
+        output
+    }
+}
+
+impl<'w, W: AxisName, const N: usize, const EPSILON: usize>
+    LayerNorm<
+        &'w HbmTensor<bf16, ChipMap<N>, m![W]>,
+        &'w HbmTensor<f32, ChipMap<N>, m![1]>,
+        EPSILON,
+    >
+{
+    /// Each chip's normalized rows, on every chip. They leave data memory for all of them in four
+    /// transfers, not a tile at a time, for the chips wait for each other at every one.
+    pub(crate) fn gathered<D: MaterializableScalar + FetchCast<f32>, R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, ChipMap<N>, m![R, W]>,
+    ) -> HbmTensor<bf16, ChipMap<N>, m![{ Symbol<Pieces<R, N>> }, W]> {
+        type C<R, W> = Symbol<Chunk<R, W>>;
+        type T<W> = Symbol<TileRows<W, VECTORS>>;
+        type Tiles<R, W> = m![R % ({ C<R, W> }) / ({ T<W> })];
+        type InChunk<R, W> = m![{ Tiles<R, W> } = 1 # ({ Tiles<R, W> }), { TilePart<W, VECTORS> }];
+        let mut output: HbmTensor<bf16, Broadcast<N>, m![{ Symbol<Shard<N>> }, R, W]> =
+            HbmTensor::new();
+        let staged =
+            Staged::<R, W, ChipMap<N>>::new(device, (self.weight, self.bias, self.epsilon));
+        let land = |device: &mut Device, at: usize| -> Chunked<D, R, W, ChipMap<N>> {
+            input
+                .view()
+                .tile::<m![R / ({ C<R, W> })], 1, m![
+                    R / ({ C<R, W> }) = 1 # (R / ({ C<R, W> })),
+                    R % ({ C<R, W> }),
+                    W
+                ]>(at)
+                .to_dm(&mut device.tdma)
+        };
+        let compute = |device: &mut Device, rows: &Chunked<D, R, W, ChipMap<N>>| {
+            let mut normalized: Chunked<bf16, R, W, ChipMap<N>> = DmTensor::new();
+            for tile in 0..<Tiles<R, W> as M>::SIZE {
+                staged.standardize(
+                    device,
+                    rows.view()
+                        .tile::<Tiles<R, W>, 1, InChunk<R, W>>(tile)
+                        .unpad::<TilePart<W, VECTORS>>(),
+                    normalized.view_mut().tile::<Tiles<R, W>, 1, m![
+                        { Tiles<R, W> } = 1 #{!} ({ Tiles<R, W> }),
+                        { TilePart<W, VECTORS> }
+                    ]>(tile),
+                );
+            }
+            normalized
+        };
+        let mut send = |device: &mut Device, rows: &Chunked<bf16, R, W, ChipMap<N>>, at: usize| {
+            rows.view().to_hbm_view(
+                &mut device.tdma,
+                output.view_mut().tile::<m![R / ({ C<R, W> })], 1, m![
+                    { Symbol<Shard<N>> },
+                    R / ({ C<R, W> }) = 1 #{!} (R / ({ C<R, W> })),
+                    R % ({ C<R, W> }),
+                    W
+                ]>(at),
+            );
+        };
+        let last = const { R::SIZE / Chunk::<R, W>::SIZE - 1 };
+        let mut landed = land(device, 0);
+        #[unroll]
+        for at in 0..last {
+            let rows = landed;
+            landed = land(device, at + 1);
+            let normalized = compute(device, &rows);
+            send(device, &normalized, at);
+        }
+        let normalized = compute(device, &landed);
+        send(device, &normalized, last);
+        // SAFETY: every chip holds the parts in chip order, each its rows in order.
+        unsafe { output.reshape() }
+    }
+}
+
+type Statistic<R, W, Chips> = DmTensor<
+    f32,
+    Chips,
+    m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })],
+    m![R % ({ Symbol<Lines<W, VECTORS>> }), { Symbol<TileParts<W, VECTORS>> }],
+    m![1 # 8],
+>;
+
+type Halves<R, W> = m![R % ({ Symbol<TileRows<W, VECTORS>> }) / ({ Symbol<Lines<W, VECTORS>> })];
+type Parts<R, W> =
+    m![R % ({ Symbol<Lines<W, VECTORS>> }), W / (W / ({ Symbol<TileParts<W, VECTORS>> }))];
+type Operand<R, W, Chips, E> = VrfTensor<f32, Chips, Halves<R, W>, Parts<R, W>, E>;
+
+/// A norm's scale, offset and epsilon, in the registers of the slices that hold a tile.
+struct Staged<R: AxisName, W: AxisName, Chips: M> {
+    weight: Operand<R, W, Chips, TilePart<W, VECTORS>>,
+    bias: Operand<R, W, Chips, TilePart<W, VECTORS>>,
+    epsilon: Operand<R, W, Chips, m![1 # 8]>,
+}
+
+impl<R: AxisName, W: AxisName, Chips: M> Staged<R, W, Chips> {
+    fn new(
+        device: &mut Device,
+        (weight, bias, epsilon): (
+            &HbmTensor<bf16, Chips, m![W]>,
+            &HbmTensor<bf16, Chips, m![W]>,
+            &HbmTensor<f32, Chips, m![1]>,
+        ),
+    ) -> Self {
+        let feature = |device: &mut Device, vector: &HbmTensor<bf16, Chips, m![W]>| {
+            let in_dm: Tile<bf16, R, W, VECTORS, Chips> = vector.view().to_dm(&mut device.tdma);
+            device
+                .sub
+                .begin(in_dm.view())
+                .fetch::<m![{ TilePart<W, VECTORS> } / 16], m![W % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
+                .to_vrf::<TilePart<W, VECTORS>>()
+        };
+        let (weight, bias) = (feature(device, weight), feature(device, bias));
+        let epsilon: Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> =
+            epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+        let epsilon = device
+            .sub
+            .begin(epsilon.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf::<m![1 # 8]>();
+        Self {
+            weight,
+            bias,
+            epsilon,
+        }
+    }
+
+    /// One tile of rows, each over its deviation, scaled and shifted.
+    fn standardize<D: MaterializableScalar + FetchCast<f32>, E: M>(
+        &self,
+        device: &mut Device,
+        rows: DmTensorView<'_, D, Chips, Halves<R, W>, Parts<R, W>, TilePart<W, VECTORS>>,
+        normalized: DmTensorViewMut<'_, bf16, Chips, Halves<R, W>, Parts<R, W>, E>,
+    ) {
+        // SAFETY: every slice of a row holds the same statistic.
+        let agree = |sums: Statistic<R, W, Chips>| -> Tile<f32, R, W, VECTORS, Chips, m![1 # 8]> {
+            unsafe { sums.reshape() }
+        };
+        let total: Statistic<R, W, Chips> = device
                 .main
-                .begin(rows.view())
+                .begin(rows.clone())
                 .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
                 .fetch_cast::<f32>()
                 .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
@@ -204,16 +340,16 @@ where
                 .vector_final()
                 .commit_trim::<m![1 # 8]>()
                 .commit();
-                let total = agree(total);
-                let mean = device
-                    .sub
-                    .begin(total.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf::<m![1 # 8]>();
-                let spread: Statistic<R, W, Chips> = device
+        let total = agree(total);
+        let mean = device
+            .sub
+            .begin(total.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf::<m![1 # 8]>();
+        let spread: Statistic<R, W, Chips> = device
                 .main
-                .begin(rows.view())
+                .begin(rows.clone())
                 .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
                 .fetch_cast::<f32>()
                 .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
@@ -233,68 +369,70 @@ where
                 .vector_final()
                 .commit_trim::<m![1 # 8]>()
                 .commit();
-                let spread = agree(spread);
-                let inverse = device
-                    .sub
-                    .begin(spread.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_binary(FpBinaryOp::AddF, &epsilon)
-                    .vector_fp_unary(FpUnaryOp::Sqrt)
-                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .to_vrf::<m![1 # 8]>();
-                device
-                    .main
-                    .begin(rows.view())
-                    .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
-                    .vector_fp_binary(FpBinaryOp::SubF, &mean)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &weight)
-                    .vector_widen_concat::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
-                    .vector_clip(ClipBinaryOpF32::Add, &bias)
-                    .vector_final()
-                    .cast::<bf16, m![W % 8 # 16]>()
-                    .commit_trim::<m![W % 8]>()
-                    .commit_view(normalized.view_mut());
-            };
-        let (mut first, mut second): (
-            Tile<D, R, W, VECTORS, Chips>,
-            Tile<D, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let (mut kept, mut held): (
-            Tile<bf16, R, W, VECTORS, Chips>,
-            Tile<bf16, R, W, VECTORS, Chips>,
-        ) = (DmTensor::new(), DmTensor::new());
-        to_dm(&mut *device, 0, &mut first);
-        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE > 1 } {
-            to_dm(&mut *device, 1, &mut second);
-        }
-        for pair in 0..tiles / 2 {
-            let at = 2 * pair;
-            standardize(&mut *device, &first, &mut kept);
-            to_dm(&mut *device, (at + 2).min(tiles - 1), &mut first);
-            store(&mut *device, &kept, at);
-            standardize(&mut *device, &second, &mut held);
-            to_dm(&mut *device, (at + 3).min(tiles - 1), &mut second);
-            store(&mut *device, &held, at + 1);
-        }
-        if const { R::SIZE / TileRows::<W, VECTORS>::SIZE % 2 == 1 } {
-            standardize(&mut *device, &first, &mut kept);
-            store(&mut *device, &kept, tiles - 1);
-        }
-        output
+        let spread = agree(spread);
+        let inverse = device
+            .sub
+            .begin(spread.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &self.epsilon)
+            .vector_fp_unary(FpUnaryOp::Sqrt)
+            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf::<m![1 # 8]>();
+        device
+            .main
+            .begin(rows.clone())
+            .fetch::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ TilePart<W, VECTORS> } / 8, W % 8 / 4 % 2], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &mean)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inverse)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &self.weight)
+            .vector_widen_concat::<m![{ TilePart<W, VECTORS> } / 8], m![W % 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, &self.bias)
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit_view(normalized);
     }
 }
+
+/// The rows of one transfer to the other chips: a quarter of them, unless they are one tile.
+#[derive(Clone, Debug)]
+struct Chunk<R, W>(PhantomData<(R, W)>);
+
+impl<R: AxisName, W: AxisName> AxisName for Chunk<R, W> {
+    const NAME: Ident = Ident::new("Chunk");
+    const SIZE: usize = {
+        let tile = TileRows::<W, VECTORS>::SIZE;
+        assert!(
+            R::SIZE == tile || R::SIZE.is_multiple_of(4 * tile),
+            "a quarter is whole tiles"
+        );
+        if R::SIZE == tile { tile } else { R::SIZE / 4 }
+    };
+}
+
+/// A chunk's tiles, one after the other in every slice.
+type Chunked<D, R, W, Chips> = Tile<
+    D,
+    R,
+    W,
+    VECTORS,
+    Chips,
+    m![
+        R % ({ Symbol<Chunk<R, W>> }) / ({ Symbol<TileRows<W, VECTORS>> }),
+        { TilePart<W, VECTORS> }
+    ],
+>;
 
 #[cfg(test)]
 mod tests {
