@@ -25,11 +25,11 @@ use furiosa_opt_std::prelude::*;
 /// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching
 /// denoiser, whose latents then decode.
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/flux/pipeline_flux.py`.
-pub type FluxPipeline<G> = diffusion::Pipeline<
+pub type FluxPipeline<const GUIDED: bool> = diffusion::Pipeline<
     ConditionBatch<encode::Model>,
     Prepare,
     diffusion::Sampler<
-        diffusion::Guider<predict::Model<G>, guidance::Combine<SampleShape, SampleShape>>,
+        diffusion::Guider<predict::Model<GUIDED>, guidance::Combine<SampleShape, SampleShape>>,
         Update,
     >,
     Decode,
@@ -172,31 +172,31 @@ pub mod predict {
 
     /// Transformer plus learned-guidance conversion to training-timestep units.
     #[derive(DeviceSend)]
-    pub struct Model<G> {
+    pub struct Model<const GUIDED: bool> {
         /// Joint text/image latent predictor.
-        pub transformer: super::super::FluxTransformer2DModel<Patches, Text, G>,
+        pub transformer: super::super::FluxTransformer2DModel<Patches, Text, GUIDED>,
         /// Multiplier converting learned guidance into embedding units.
         pub guidance: Scale,
     }
 
-    /// Per-step training time and the learned-guidance value `G` reads.
+    /// Per-step training time and the learned-guidance value.
     #[derive(DeviceSend)]
-    pub struct Context<G: Guidance> {
+    pub struct Context<const GUIDED: bool> {
         /// Training timestep (1000 * sigma); the schedule chooses sigma.
         pub time: Scalar<f32>,
         /// Learned guidance, distinct from classifier-free guidance.
-        pub guidance: G::Input,
+        pub guidance: Guidance<Scalar<f32>, GUIDED>,
     }
 
     /// Packed latent patches with reusable conditioning and per-step values.
     #[derive(DeviceSend)]
-    pub struct Input<G: Guidance> {
+    pub struct Input<const GUIDED: bool> {
         /// Current packed latent patches.
         pub sample: Sample,
         /// Text features and joint rotary phases.
         pub condition: Condition,
         /// Training time and learned guidance for this prediction.
-        pub context: Context<G>,
+        pub context: Context<GUIDED>,
     }
 }
 
@@ -270,8 +270,8 @@ pub type Pixels = Image<
 pub type Condition<T = Text, P = Patches> = (super::Encoded<T>, super::Phases<P, T>);
 
 /// Prediction conditions and classifier-free scale paired with a sigma update.
-pub type Step<G, const N: usize> = (
-    ([predict::Context<G>; N], guidance::Factor),
+pub type Step<const GUIDED: bool, const N: usize> = (
+    ([predict::Context<GUIDED>; N], guidance::Factor),
     flow_match::Timestep,
 );
 
