@@ -23,7 +23,9 @@ const ROOTS: [&str; 6] = [
     "Vision",
 ];
 
-const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]]";
+/// `dict` is invariant, so one of mixed memories is a type of its own.
+const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]] \
+    | dict[str, Tensor[host.Storage] | Tensor[host.Dram]]";
 
 const CHECKPOINT: &str = r#"
 @dataclasses.dataclass

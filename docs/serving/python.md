@@ -121,6 +121,7 @@ A model whose projections take LoRA adapters runs `spec.adapters.slots` distinct
 `model.adapter(checkpoint)` validates a PEFT checkpoint against the model, `to_device` loads it, and each `Sequence` binds its own adapter:
 
 ```python
+model = furiosa_opt_models.CausalLM(checkpoint, adapters=True).to_device(device)
 lora = furiosa_opt_models.Checkpoint.open("/path/to/adapter")
 adapter = model.adapter(lora).to_device(device)  # (1)!
 sequence = furiosa_opt_models.decoder.Sequence(3, 0, [table], adapter=adapter)  # (2)!

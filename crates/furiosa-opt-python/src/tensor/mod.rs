@@ -377,22 +377,23 @@ impl Tensor {
     ///     TypeError: This tensor is not in `host.Dram`.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
     fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (_, shape, dtype) = self.as_host()?;
-        let bytes = self.read_host_bytes(py)?;
+        let (view, shape, dtype) = self.as_host()?;
         if dtype == Dtype::Bf16 {
-            return bytes
-                .chunks_exact(2)
-                .map(|chunk| bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32())
-                .collect::<Vec<_>>()
+            let widen =
+                |pair: &[u8]| bf16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
+            return view
+                .read(py, |bytes| {
+                    bytes.chunks_exact(2).map(widen).collect::<Vec<_>>()
+                })?
                 .into_pyarray(py)
                 .call_method1("reshape", (shape.to_vec(),))
                 .map(Bound::unbind);
         }
+        let snapshot = PyByteArray::new_with(py, view.len(), |snapshot| {
+            Ok(view.read(py, |bytes| snapshot.copy_from_slice(bytes))?)
+        })?;
         py.import("numpy")?
-            .call_method1(
-                "frombuffer",
-                (PyByteArray::new(py, &bytes), Element(dtype).name()?),
-            )?
+            .call_method1("frombuffer", (snapshot, Element(dtype).name()?))?
             .call_method1("reshape", (shape.to_vec(),))
             .map(Bound::unbind)
     }

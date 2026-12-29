@@ -134,13 +134,17 @@ class Audio(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: Audio[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Audio[host.Dram]: ...
     @typing.overload
     def replace(
         self: Audio[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Audio[device.Dram]:
         r"""
         Build a new audio encoder in the same memory from the tensors of `updates`, by their
@@ -155,13 +159,17 @@ class Audio(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: Audio[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: Audio[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this audio encoder's weights in place with the tensors of `updates`, by their
@@ -267,13 +275,17 @@ class CausalLM(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: CausalLM[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> CausalLM[host.Dram]: ...
     @typing.overload
     def replace(
         self: CausalLM[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> CausalLM[device.Dram]:
         r"""
         Build a new causal language model in the same memory from the tensors of `updates`, by their
@@ -288,13 +300,17 @@ class CausalLM(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: CausalLM[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: CausalLM[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this causal language model's weights in place with the tensors of `updates`, by
@@ -433,13 +449,17 @@ class Classifier(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: Classifier[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Classifier[host.Dram]: ...
     @typing.overload
     def replace(
         self: Classifier[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Classifier[device.Dram]:
         r"""
         Build a new sequence classifier in the same memory from the tensors of `updates`, by their
@@ -454,13 +474,17 @@ class Classifier(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: Classifier[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: Classifier[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this sequence classifier's weights in place with the tensors of `updates`, by
@@ -573,13 +597,17 @@ class Decoder(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: Decoder[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Decoder[host.Dram]: ...
     @typing.overload
     def replace(
         self: Decoder[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Decoder[device.Dram]:
         r"""
         Build a new decoder in the same memory from the tensors of `updates`, by their checkpoint
@@ -594,13 +622,17 @@ class Decoder(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: Decoder[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: Decoder[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this decoder's weights in place with the tensors of `updates`, by their checkpoint
@@ -781,13 +813,17 @@ class Diffusion(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: Diffusion[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Diffusion[host.Dram]: ...
     @typing.overload
     def replace(
         self: Diffusion[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Diffusion[device.Dram]:
         r"""
         Build a new diffusion pipeline in the same memory from the tensors of `updates`, by their
@@ -802,13 +838,17 @@ class Diffusion(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: Diffusion[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: Diffusion[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this diffusion pipeline's weights in place with the tensors of `updates`, by their
@@ -1186,13 +1226,17 @@ class Vision(typing.Generic[_M]):
     @typing.overload
     def replace(
         self: Vision[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Vision[host.Dram]: ...
     @typing.overload
     def replace(
         self: Vision[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> Vision[device.Dram]:
         r"""
         Build a new vision encoder in the same memory from the tensors of `updates`, by their
@@ -1207,13 +1251,17 @@ class Vision(typing.Generic[_M]):
     @typing.overload
     def overwrite(
         self: Vision[host.Dram],
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None: ...
     @typing.overload
     def overwrite(
         self: Vision[device.Dram],
         device: Device,
-        updates: dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]],
+        updates: dict[str, Tensor[host.Storage]]
+        | dict[str, Tensor[host.Dram]]
+        | dict[str, Tensor[host.Storage] | Tensor[host.Dram]],
     ) -> None:
         r"""
         Overwrite this vision encoder's weights in place with the tensors of `updates`, by their
