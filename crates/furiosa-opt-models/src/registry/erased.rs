@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::Device;
 use std::collections::BTreeMap;
 
 /// The arguments of a model's calls, borrowed for one call.
-pub(crate) trait Arguments {
+pub trait Arguments {
     type Of<'a>;
 }
 

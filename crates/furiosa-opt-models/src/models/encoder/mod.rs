@@ -6,8 +6,9 @@
 //! - [`Clip`] is frames of samples in HBM, one row each.
 //! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
 //!   stage weights in host memory, or load them onto a device to embed images and audio clips.
-//! - A call packs its media with `metadata` on the host alone, places that with
-//!   `Metadata::to_device` in one transfer, and embeds them with `forward`, which only submits.
+//! - `forward` embeds the media of a call and only submits. That of a [`Vision`] also reads where
+//!   each patch lies: `metadata` packs it on the host alone, and `Metadata::to_device` places it in
+//!   one transfer.
 //!
 //! These input types cover positioned patch features and audio-frame rows. Another processor input
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
@@ -17,8 +18,8 @@ mod launch;
 mod metadata;
 
 pub use super::Options;
-pub(crate) use launch::Calls;
-pub use metadata::{Layout, Metadata};
+pub(crate) use launch::{Calls, Media};
+pub use metadata::Metadata;
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
@@ -27,56 +28,69 @@ use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
-use launch::{Pack, Root};
-
-/// Media encoder root of `Input` media in memory `X`.
-pub type Encoder<Input, X = device::Dram> = Model<Encoding<Input>, X>;
+use launch::Root;
 
 /// Vision encoder root, which embeds each [`Image`].
-pub type Vision<X = device::Dram> = Encoder<Image, X>;
+pub type Vision<X = device::Dram> = Model<Encoding<Image>, X>;
 
 /// Audio encoder root, which embeds each [`Clip`].
-pub type Audio<X = device::Dram> = Encoder<Clip, X>;
+pub type Audio<X = device::Dram> = Model<Encoding<Clip>, X>;
 
-impl<Input, X> Encoder<Input, X> {
-    /// Pack the call that embeds `inputs` on the host alone: the launches that take their rows, and
-    /// each patch's place in the position table. It refuses rows of another width.
-    pub fn metadata(&self, inputs: &[Input]) -> Result<Metadata<host::Dram>, Error> {
-        (self.state.pack)(inputs)
-    }
-}
-
-impl Encoder<Image, host::Storage> {
+impl Vision<host::Storage> {
     /// Validate `checkpoint`'s vision config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(registry::VISION_ENCODERS, checkpoint, &options)
     }
 }
 
-impl Encoder<Clip, host::Storage> {
+impl<X> Vision<X> {
+    /// Pack the call that embeds `images` on the host alone: the launches that take their rows, and
+    /// each patch's place in the position table. It refuses patches of another width, and a position
+    /// past the table.
+    pub fn metadata(&self, images: &[Image]) -> Result<Metadata<host::Dram>, Error> {
+        (self.state.pack)(images)
+    }
+}
+
+impl Vision<device::Dram> {
+    /// Embed `images`, which `metadata` was packed for, into rows of the language model's width, a
+    /// tensor each in their order, returned once the device accepted the launches; it waits for no
+    /// transfer.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        images: &[Image],
+        metadata: &Metadata,
+    ) -> Result<Vec<Tensor>, Error> {
+        self.state.root.forward(device, (images, metadata))
+    }
+}
+
+impl Audio<host::Storage> {
     /// Validate `checkpoint`'s audio config and `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
         open(registry::AUDIO_ENCODERS, checkpoint, &options)
     }
 }
 
-impl<Input> Encoder<Input, device::Dram> {
-    /// Embed the inputs `metadata` holds into rows of the language model's width, a tensor each in
-    /// their order, returned once the device accepted the launches; it waits for no transfer.
-    pub fn forward(&self, device: &mut Device, metadata: &Metadata) -> Result<Vec<Tensor>, Error> {
-        self.state.root.forward(device, metadata)
+impl Audio<device::Dram> {
+    /// Embed `clips` into rows of the language model's width, a tensor each in their order, returned
+    /// once the device accepted the launches; it waits for no transfer and refuses frames of another
+    /// width.
+    pub fn forward(&self, device: &mut Device, clips: &[Clip]) -> Result<Vec<Tensor>, Error> {
+        self.state.root.forward(device, clips)
     }
 }
 
 /// What a media encoder root holds.
-pub struct Encoding<Input> {
+pub struct Encoding<Input: Media> {
     spec: Spec,
-    pack: Pack<Input>,
-    root: Root,
+    pack: Input::Pack,
+    root: Root<Input>,
 }
 
-impl<Input> Encoding<Input> {
-    fn with(&self, root: Root) -> Self {
+impl<Input: Media> Encoding<Input> {
+    fn with(&self, root: Root<Input>) -> Self {
         Self {
             spec: self.spec,
             pack: self.pack,
@@ -85,7 +99,7 @@ impl<Input> Encoding<Input> {
     }
 }
 
-impl<Input> Lifecycle for Encoding<Input> {
+impl<Input: Media> Lifecycle for Encoding<Input> {
     type Spec = Spec;
 
     fn spec(&self) -> &Spec {
@@ -155,13 +169,13 @@ impl Clip {
     }
 }
 
-fn open<Input>(
+fn open<Input: Media>(
     candidates: &'static [Candidate<Options, Calls<Input>>],
     checkpoint: &Checkpoint,
     options: &Options,
-) -> Result<Encoder<Input, host::Storage>, Error> {
+) -> Result<Model<Encoding<Input>, host::Storage>, Error> {
     let listed = registry::select(candidates, checkpoint.view(), options)?;
-    Ok(Encoder::from_state(Encoding {
+    Ok(Model::from_state(Encoding {
         spec: Spec {
             architecture: listed.architecture,
             size: listed.size,

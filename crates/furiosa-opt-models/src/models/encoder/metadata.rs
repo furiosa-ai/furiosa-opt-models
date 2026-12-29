@@ -1,23 +1,23 @@
-//! The metadata of an encoder's call: its inputs' rows packed into launches, and where each patch
-//! lies in its frame.
+//! How the rows of a call are packed into launches, and the metadata of a vision encoder's call:
+//! those launches, and where each patch lies in its frame.
 
-use super::{Clip, Image, rows};
+use super::{Image, rows};
 use crate::Error;
 use crate::models;
-use crate::tensor::{Tensor, device, host};
+use crate::tensor::{device, host};
 use furiosa_opt_kernels::modules::multimodal::{self, Coordinate};
 use furiosa_opt_std::prelude::*;
 use std::ops::Range;
 
-/// The metadata of one call in memory `X`: the launches that embed its inputs, which it holds, and
-/// each patch's place in the position table.
+/// The metadata of one call of a vision encoder in memory `X`: the launches that embed its images,
+/// and each patch's place in the position table.
 pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
 
-/// The launches of a call and the rows each reads.
+/// The launches of a call and the rows each reads, opaque to callers.
 #[derive(Debug)]
 pub struct Layout {
-    /// Each input's rows.
-    pub(super) media: Vec<Tensor>,
+    /// The rows of each image.
+    pub(super) counts: Vec<usize>,
     pub(super) batches: Vec<Batch>,
 }
 
@@ -28,10 +28,12 @@ pub(super) fn images<E: multimodal::Vision>(
 ) -> Result<Metadata<host::Dram>, Error> {
     let positions = images.iter().flat_map(|image| image.positions.iter());
     validate_positions(positions, E::Positions::SIZE)?;
-    let media: Vec<_> = images.iter().map(|image| image.patches.clone()).collect();
-    let layout = Layout::new::<Symbol<E::Patch>>(media, E::LargeRows::SIZE)?;
-    let mut arrays = Vec::with_capacity(2 * layout.batches.len());
-    for batch in &layout.batches {
+    let counts = (images.iter())
+        .map(|image| Ok(rows::<Symbol<E::Patch>>(&image.patches)?.len()))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let batches = batches(counts.iter().copied(), E::LargeRows::SIZE);
+    let mut arrays = Vec::with_capacity(2 * batches.len());
+    for batch in &batches {
         let envelope = match batch.rows <= E::SmallRows::SIZE {
             true => E::SmallRows::SIZE,
             false => E::LargeRows::SIZE,
@@ -47,27 +49,7 @@ pub(super) fn images<E: multimodal::Vision>(
             arrays.push((offsets, envelope));
         }
     }
-    Metadata::pack(&arrays, layout)
-}
-
-/// Packs `clips` into launches of `E`, which read nothing beside their frames; refuses frames of
-/// another width.
-pub(super) fn clips<E: multimodal::Audio>(clips: &[Clip]) -> Result<Metadata<host::Dram>, Error> {
-    let media: Vec<_> = clips.iter().map(|clip| clip.frames.clone()).collect();
-    let layout = Layout::new::<Symbol<E::Samples>>(media, E::LargeRows::SIZE)?;
-    Metadata::pack(&[], layout)
-}
-
-impl Layout {
-    /// The launches of at most `largest` rows that embed `media`, refused unless each row is of the
-    /// width `Row` maps.
-    fn new<Row: M>(media: Vec<Tensor>, largest: usize) -> Result<Self, Error> {
-        let counts = (media.iter())
-            .map(|media| Ok(rows::<Row>(media)?.len()))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let batches = batches(counts, largest);
-        Ok(Self { media, batches })
-    }
+    Metadata::pack(&arrays, Layout { counts, batches })
 }
 
 /// A consecutive part of one input item's rows.

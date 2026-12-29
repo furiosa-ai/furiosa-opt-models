@@ -14,7 +14,8 @@ use std::sync::Arc;
 const ALIGNMENT: usize = 256;
 
 /// The metadata of one call in memory `X`: the arrays its launches read, and the `Layout` a model
-/// packed them by. A framework packs a call's while the device still runs the call before it.
+/// packed them by, which only that model reads. A framework packs a call's while the device still
+/// runs the call before it.
 pub struct Metadata<Layout, X: Memory = device::Dram> {
     /// The arrays' values, one array after another.
     operands: Tensor<X>,
@@ -241,7 +242,7 @@ mod tests {
         Ok(())
     }
 
-    /// Metadata of no array, as a call that reads none packs, places an empty buffer.
+    /// Metadata of no array, as a call of no image packs, places an empty buffer.
     #[tokio::test]
     async fn places_no_array() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });

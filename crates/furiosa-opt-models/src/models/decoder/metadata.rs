@@ -26,7 +26,7 @@ use std::{collections::HashSet, ops::Range};
 /// token IDs.
 pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
 
-/// The rows a call's launch reads its input into and returns.
+/// The rows a call's launch reads its input into and returns, opaque to callers.
 #[derive(Debug)]
 pub struct Layout {
     /// Each sequence's rows of the flat input and the launch's rows they fill.
