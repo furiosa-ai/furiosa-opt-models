@@ -1,14 +1,13 @@
 //! Sequence classifier root (`Classifier`): a decoder that scores batches on caches.
 
 use super::cache::Cache;
-use super::{Adapter, Batch, ClassifierSpec, Quantization, decoder_options, forward_with};
+use super::{Adapter, Batch, Quantization, Spec, decoder_options, forward_with};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::models::{ModelMemory, Updates};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
-use pyo3::types::PyRange;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// Sequence classifier root in the memory its type names, whose calls return scores.
@@ -33,10 +32,6 @@ impl Classifier {
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The checkpoint does not serve a sequence classifier, or the
     ///         registry refuses the architecture or a requested option.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each decoder option has its own Python keyword."
-    )]
     #[new]
     #[gen_stub(override_return_type(type_repr = "Classifier[host.Storage]"))]
     #[pyo3(signature = (
@@ -45,7 +40,6 @@ impl Classifier {
         chips=None,
         kv_cache=None,
         architecture=None,
-        layers=None,
         batch_invariant=false,
         quantization=None,
         adapters=false,
@@ -55,7 +49,6 @@ impl Classifier {
         chips: Option<usize>,
         kv_cache: Option<Element>,
         architecture: Option<String>,
-        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
         quantization: Option<Quantization>,
         adapters: bool,
@@ -64,19 +57,18 @@ impl Classifier {
             chips,
             kv_cache,
             architecture,
-            layers,
             batch_invariant,
             quantization,
             adapters,
-        )?;
+        );
         let model = models::Classifier::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
 
     /// Capabilities, compiled limits and labels of this sequence classifier.
     #[getter]
-    fn spec(&self, py: Python<'_>) -> ClassifierSpec {
-        each_tier!(self.0.read(py), model => ClassifierSpec(model.spec().clone()))
+    fn spec(&self, py: Python<'_>) -> Spec {
+        each_tier!(self.0.read(py), model => Spec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as

@@ -134,7 +134,7 @@ impl From<Error> for PyErr {
                     // Raised by its kind, as a bare `io::Error` is.
                     furiosa_opt_models::Error::Io(error) => error.into(),
                     // Raised by its source, as a bare runtime error is.
-                    furiosa_opt_models::Error::Device { source, .. } => source.into(),
+                    furiosa_opt_models::Error::Device(source) => source.into(),
                     // A cause this module does not list.
                     _ => return PyRuntimeError::new_err(message),
                 },
@@ -183,10 +183,11 @@ mod tests {
                 name: "a".into(),
                 reason: "b".into(),
             };
+            let device = furiosa_opt_models::Error::Device;
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
             let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 22] = [
                 (
-                    furiosa_opt_models::Error::missing(["a".to_owned()]).into(),
+                    furiosa_opt_models::Error::Missing(vec!["a".into()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "missing from the checkpoint: a",
                 ),
@@ -225,31 +226,19 @@ mod tests {
                     "a: unsupported, b",
                 ),
                 (
-                    furiosa_opt_models::Error::Device {
-                        path: "a".into(),
-                        source: Runtime::Poisoned,
-                    }
-                    .into(),
+                    device(Runtime::Poisoned).into(),
                     |py, error| error.is_instance_of::<PyRuntimeError>(py),
-                    &format!("a: {}", Runtime::Poisoned),
+                    &device(Runtime::Poisoned).to_string(),
                 ),
                 (
-                    furiosa_opt_models::Error::Device {
-                        path: "cache".into(),
-                        source: Runtime::Invalid("d"),
-                    }
-                    .into(),
+                    device(Runtime::Invalid("d")).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
-                    "cache: invalid request: d",
+                    &device(Runtime::Invalid("d")).to_string(),
                 ),
                 (
-                    furiosa_opt_models::Error::Device {
-                        path: "a".into(),
-                        source: Runtime::Device(DeviceError::ForeignBuffer),
-                    }
-                    .into(),
+                    device(Runtime::Device(DeviceError::ForeignBuffer)).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
-                    &format!("a: {}", Runtime::Device(DeviceError::ForeignBuffer)),
+                    &device(Runtime::Device(DeviceError::ForeignBuffer)).to_string(),
                 ),
                 (
                     io::Error::new(ErrorKind::InvalidInput, "c").into(),

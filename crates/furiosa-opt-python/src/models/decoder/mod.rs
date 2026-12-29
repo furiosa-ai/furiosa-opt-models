@@ -22,7 +22,6 @@ use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
 };
 use std::num::NonZeroUsize;
-use std::ops::Range;
 use std::sync::RwLock;
 
 mod adapter;
@@ -44,7 +43,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Mask>()?;
     module.add_class::<Keep>()?;
     module.add_class::<Spec>()?;
-    module.add_class::<ClassifierSpec>()?;
     module.add_class::<AdapterLimits>()?;
     module.add_class::<Cache>()?;
     Ok(())
@@ -99,10 +97,6 @@ impl Decoder {
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The checkpoint does not serve hidden states, or the registry
     ///         refuses the architecture or a requested option.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each decoder option has its own Python keyword."
-    )]
     #[new]
     #[gen_stub(override_return_type(type_repr = "Decoder[host.Storage]"))]
     #[pyo3(signature = (
@@ -111,7 +105,6 @@ impl Decoder {
         chips=None,
         kv_cache=None,
         architecture=None,
-        layers=None,
         batch_invariant=false,
         quantization=None,
         adapters=false,
@@ -121,7 +114,6 @@ impl Decoder {
         chips: Option<usize>,
         kv_cache: Option<Element>,
         architecture: Option<String>,
-        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
         quantization: Option<Quantization>,
         adapters: bool,
@@ -130,11 +122,10 @@ impl Decoder {
             chips,
             kv_cache,
             architecture,
-            layers,
             batch_invariant,
             quantization,
             adapters,
-        )?;
+        );
         let model = models::Decoder::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
@@ -283,10 +274,6 @@ impl CausalLM {
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The checkpoint does not serve a causal language model, or the
     ///         registry refuses the architecture or a requested option.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each decoder option has its own Python keyword."
-    )]
     #[new]
     #[gen_stub(override_return_type(type_repr = "CausalLM[host.Storage]"))]
     #[pyo3(signature = (
@@ -295,7 +282,6 @@ impl CausalLM {
         chips=None,
         kv_cache=None,
         architecture=None,
-        layers=None,
         batch_invariant=false,
         quantization=None,
         adapters=false,
@@ -305,7 +291,6 @@ impl CausalLM {
         chips: Option<usize>,
         kv_cache: Option<Element>,
         architecture: Option<String>,
-        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
         batch_invariant: bool,
         quantization: Option<Quantization>,
         adapters: bool,
@@ -314,11 +299,10 @@ impl CausalLM {
             chips,
             kv_cache,
             architecture,
-            layers,
             batch_invariant,
             quantization,
             adapters,
-        )?;
+        );
         let model = models::CausalLM::<models::host::Storage>::new(&checkpoint.0, options)?;
         Ok(Self(ModelMemory::stored(model)))
     }
@@ -450,12 +434,11 @@ fn decoder_options(
     chips: Option<usize>,
     kv_cache: Option<Element>,
     architecture: Option<String>,
-    layers: Option<&Bound<'_, PyRange>>,
     batch_invariant: bool,
     quantization: Option<Quantization>,
     adapters: bool,
-) -> Result<models::decoder::Options, Error> {
-    let mut opts = models::decoder::Options::new();
+) -> decoder::Options {
+    let mut opts = decoder::Options::new();
     if let Some(chips) = chips {
         opts = opts.chips(chips);
     }
@@ -464,9 +447,6 @@ fn decoder_options(
     }
     if let Some(name) = architecture {
         opts = opts.architecture(name);
-    }
-    if let Some(range) = layers {
-        opts = opts.layers(layer_range(range)?);
     }
     if batch_invariant {
         opts = opts.batch_invariant();
@@ -477,21 +457,7 @@ fn decoder_options(
     if adapters {
         opts = opts.adapters();
     }
-    Ok(opts)
-}
-
-fn layer_range(layers: &Bound<'_, PyRange>) -> PyResult<Range<usize>> {
-    let layer = |bound: isize| usize::try_from(bound).ok();
-    match (
-        layers.step()?,
-        layer(layers.start()?),
-        layer(layers.stop()?),
-    ) {
-        (1, Some(start), Some(stop)) => Ok(start..stop),
-        _ => Err(PyValueError::new_err(
-            "layers are a range of consecutive layers",
-        )),
-    }
+    opts
 }
 
 /// A model root on a device whose calls run batches on caches.
@@ -941,11 +907,11 @@ impl From<&Keep> for decoder::Keep {
     }
 }
 
-/// Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
+/// Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
-pub(crate) struct Spec(pub(super) decoder::Spec);
+pub(crate) struct Spec(decoder::Spec);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -1010,104 +976,16 @@ impl Spec {
         self.0.adapters.map(AdapterLimits)
     }
 
-    fn __repr__(&self) -> PyResult<String> {
-        let cache: Vec<_> = self.cache().iter().map(cache::Spec::__repr__).collect();
-        Ok(format!(
-            "Spec(architecture='{}', size='{}', precision='{}', kv_cache='{}', chips={}, \
-             window={}, rows={}, prompt_slots={}, cache=[{}], adapters={})",
-            self.0.architecture,
-            self.0.size,
-            self.precision().name()?,
-            self.kv_cache().name()?,
-            self.0.chips,
-            self.0.window,
-            self.0.rows,
-            optional(self.0.prompt_slots),
-            cache.join(", "),
-            optional(self.adapters().map(|adapters| adapters.__repr__())),
-        ))
-    }
-}
-
-/// Capabilities and compiled limits of a `Classifier`, and its labels.
-#[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
-#[derive(PartialEq)]
-pub(crate) struct ClassifierSpec(pub(super) decoder::ClassifierSpec);
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl ClassifierSpec {
-    /// The upstream architecture name the model implements.
+    /// Labels a `Classifier` scores each kept row on, or `None` for another root.
     #[getter]
-    fn architecture(&self) -> &'static str {
-        self.0.architecture
-    }
-
-    /// The checkpoint's size, as the hub spells it, such as `0.6B`.
-    #[getter]
-    fn size(&self) -> &'static str {
-        self.0.size
-    }
-
-    /// The dtype of the projection weights.
-    #[getter]
-    fn precision(&self) -> Element {
-        Element(self.0.precision)
-    }
-
-    /// The dtype the cache stores keys and values in.
-    #[getter]
-    fn kv_cache(&self) -> Element {
-        Element(self.0.kv_cache)
-    }
-
-    /// The chips the model runs on.
-    #[getter]
-    fn chips(&self) -> usize {
-        self.0.chips
-    }
-
-    /// Positions a request reaches at most: the context the model attends.
-    #[getter]
-    fn window(&self) -> usize {
-        self.0.window
-    }
-
-    /// Rows of one call at most, across its requests.
-    #[getter]
-    fn rows(&self) -> usize {
-        self.0.rows
-    }
-
-    /// Multi-row requests per call, or `None` when only the row budget applies.
-    #[getter]
-    fn prompt_slots(&self) -> Option<usize> {
-        self.0.prompt_slots
-    }
-
-    /// The caches the calls take, in order.
-    #[getter]
-    fn cache(&self) -> Vec<cache::Spec> {
-        self.0.cache.iter().cloned().map(Into::into).collect()
-    }
-
-    /// What LoRA adapters one call may run, or `None` for a model that runs none.
-    #[getter]
-    fn adapters(&self) -> Option<AdapterLimits> {
-        self.0.adapters.map(AdapterLimits)
-    }
-
-    /// Labels each kept row is scored on.
-    #[getter]
-    fn num_labels(&self) -> usize {
+    fn num_labels(&self) -> Option<usize> {
         self.0.num_labels
     }
 
     fn __repr__(&self) -> PyResult<String> {
         let cache: Vec<_> = self.cache().iter().map(cache::Spec::__repr__).collect();
         Ok(format!(
-            "ClassifierSpec(architecture='{}', size='{}', precision='{}', kv_cache='{}', chips={}, \
+            "Spec(architecture='{}', size='{}', precision='{}', kv_cache='{}', chips={}, \
              window={}, rows={}, prompt_slots={}, cache=[{}], adapters={}, num_labels={})",
             self.0.architecture,
             self.0.size,
@@ -1119,7 +997,7 @@ impl ClassifierSpec {
             optional(self.0.prompt_slots),
             cache.join(", "),
             optional(self.adapters().map(|adapters| adapters.__repr__())),
-            self.0.num_labels
+            optional(self.0.num_labels),
         ))
     }
 }

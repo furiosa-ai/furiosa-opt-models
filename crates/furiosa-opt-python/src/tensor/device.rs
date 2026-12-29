@@ -442,7 +442,7 @@ impl Device {
                 .map(|(owner, range)| guards[*owner].slice(range.clone()))
                 .collect::<Result<Vec<_>, prelude::Error>>()?;
             let pairs = slices.into_iter().zip(&mut targets);
-            Ok::<_, Error>(models::to_device(device, pairs))
+            Ok::<_, Error>(models::to_device(device, pairs)?)
         })?;
         Submitted::on(py, copy, &hosts)
     }

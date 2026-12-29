@@ -226,7 +226,6 @@ class CausalLM(typing.Generic[_M]):
         chips: builtins.int | None = None,
         kv_cache: builtins.str | None = None,
         architecture: builtins.str | None = None,
-        layers: range | None = None,
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,
@@ -393,7 +392,7 @@ class Classifier(typing.Generic[_M]):
     Sequence classifier root in the memory its type names, whose calls return scores.
     """
     @property
-    def spec(self) -> decoder.ClassifierSpec:
+    def spec(self) -> decoder.Spec:
         r"""
         Capabilities, compiled limits and labels of this sequence classifier.
         """
@@ -406,7 +405,6 @@ class Classifier(typing.Generic[_M]):
         chips: builtins.int | None = None,
         kv_cache: builtins.str | None = None,
         architecture: builtins.str | None = None,
-        layers: range | None = None,
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,
@@ -561,7 +559,6 @@ class Decoder(typing.Generic[_M]):
         chips: builtins.int | None = None,
         kv_cache: builtins.str | None = None,
         architecture: builtins.str | None = None,
-        layers: range | None = None,
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,

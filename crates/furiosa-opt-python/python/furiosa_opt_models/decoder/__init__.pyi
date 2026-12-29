@@ -16,7 +16,6 @@ __all__ = [
     "AdapterLimits",
     "Batch",
     "Cache",
-    "ClassifierSpec",
     "Input",
     "Keep",
     "Mask",
@@ -74,69 +73,6 @@ class Batch:
         r"""
         Build a flat batch from `input`, per-sequence `sequences`, and optional `position`.
         """
-    def __repr__(self) -> builtins.str: ...
-
-@typing.final
-class ClassifierSpec:
-    r"""
-    Capabilities and compiled limits of a `Classifier`, and its labels.
-    """
-    @property
-    def architecture(self) -> builtins.str:
-        r"""
-        The upstream architecture name the model implements.
-        """
-    @property
-    def size(self) -> builtins.str:
-        r"""
-        The checkpoint's size, as the hub spells it, such as `0.6B`.
-        """
-    @property
-    def precision(self) -> builtins.str:
-        r"""
-        The dtype of the projection weights.
-        """
-    @property
-    def kv_cache(self) -> builtins.str:
-        r"""
-        The dtype the cache stores keys and values in.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the model runs on.
-        """
-    @property
-    def window(self) -> builtins.int:
-        r"""
-        Positions a request reaches at most: the context the model attends.
-        """
-    @property
-    def rows(self) -> builtins.int:
-        r"""
-        Rows of one call at most, across its requests.
-        """
-    @property
-    def prompt_slots(self) -> builtins.int | None:
-        r"""
-        Multi-row requests per call, or `None` when only the row budget applies.
-        """
-    @property
-    def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Spec]:
-        r"""
-        The caches the calls take, in order.
-        """
-    @property
-    def adapters(self) -> AdapterLimits | None:
-        r"""
-        What LoRA adapters one call may run, or `None` for a model that runs none.
-        """
-    @property
-    def num_labels(self) -> builtins.int:
-        r"""
-        Labels each kept row is scored on.
-        """
-    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
@@ -333,7 +269,7 @@ class Sequence:
 @typing.final
 class Spec:
     r"""
-    Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
+    Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
     """
     @property
     def architecture(self) -> builtins.str:
@@ -384,6 +320,11 @@ class Spec:
     def adapters(self) -> AdapterLimits | None:
         r"""
         What LoRA adapters one call may run, or `None` for a model that runs none.
+        """
+    @property
+    def num_labels(self) -> builtins.int | None:
+        r"""
+        Labels a `Classifier` scores each kept row on, or `None` for another root.
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...

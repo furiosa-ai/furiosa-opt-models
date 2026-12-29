@@ -330,8 +330,8 @@ mod tests {
         });
     }
 
-    /// Each root opens the checkpoints of its own output alone and describes them in `spec`; loaded layers are a range of consecutive ones, and a root in `host.Storage`
-    /// refuses every call that needs weights with `TypeError`.
+    /// Each root opens the checkpoints of its own output alone and describes them in `spec`, and one
+    /// in `host.Storage` refuses every call that needs weights with `TypeError`.
     #[test]
     fn opens_each_root_in_storage() {
         Python::initialize();
@@ -399,19 +399,10 @@ for root, (source, kind) in roots.items():
             refuses(lambda: root(source), NotImplementedError)
 labelled = opened[Classifier].spec
 assert labelled.num_labels == 2 and labelled == Classifier(roots[Classifier][0]).spec
-assert repr(labelled).startswith(\"ClassifierSpec(architecture='Qwen3ForSequenceClassification', \")
+assert repr(labelled).startswith(\"Spec(architecture='Qwen3ForSequenceClassification', \")
 assert repr(labelled).endswith(', num_labels=2)'), labelled
-causal = roots[CausalLM][0]
-for layers in (range(0, 4, 2), range(-1, 2), range(0, -1)):
-    reason = 'layers are a range of consecutive layers'
-    refuses(lambda: CausalLM(causal, layers=layers), ValueError, reason)
-refuses(
-    lambda: CausalLM(causal, layers=range(2, 4)),
-    NotImplementedError,
-    'layers: unsupported, every implementation loads whole',
-)
 spec = opened[CausalLM].spec
-assert spec == CausalLM(causal).spec != opened[Decoder].spec
+assert spec == CausalLM(roots[CausalLM][0]).spec != opened[Decoder].spec
 (cache,) = spec.cache
 assert cache.layers == list(range(28))
 assert repr(cache).startswith('Spec.Paged([0, 1, '), cache
@@ -420,7 +411,7 @@ assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
 assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
 assert spec.adapters.slots > 0 and spec.adapters.rank > 0
 assert repr(spec.adapters) in repr(spec), spec
-assert opened[Classifier].spec.adapters is None
+assert spec.num_labels is None and labelled.adapters is None
 adapter = opened[CausalLM].adapter(Checkpoint({'adapter_config.json': {'peft_type': 'LORA', 'r': 8}}))
 assert type(adapter) is Adapter
 for refused in ({'adapter_config.json': {'peft_type': 'LOHA'}}, {'config.json': {'r': 8}}):
