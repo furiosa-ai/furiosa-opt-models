@@ -70,13 +70,6 @@ pub(super) type Readout<X> = PairedHead<
 #[derive(Debug, DeviceSend)]
 pub struct TiedHeads<T>(pub T);
 
-impl<T> TiedHeads<T> {
-    /// The paired head lent to the readout launch.
-    pub fn readout(&self) -> &T {
-        &self.0
-    }
-}
-
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Owning composition of the stages; all weight names stay relative to the transformer root.
 /// Callers borrow the children for separately launched embeddings, blocks and heads from this one

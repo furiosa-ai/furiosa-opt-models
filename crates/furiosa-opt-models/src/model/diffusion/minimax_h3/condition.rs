@@ -8,7 +8,7 @@ use crate::model::forward;
 use crate::tensor::alias;
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::{Denoiser, launch as kernel},
+    denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing},
     transformer,
@@ -60,7 +60,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         }
         Loadable::<(
             &mut Device,
-            &kernel::Condition<'_, '_>,
+            &embeddings::Text<Encoded, Width, Chips, &Dram>,
             (
                 &RowStorage<Encoded, bf16, Chips>,
                 &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
@@ -69,18 +69,18 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         .map_err(Error::device("text conditioner"))?;
         Loadable::<(
             &mut Device,
-            &kernel::RefinerLayer<'_, '_>,
+            &transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, &Dram>,
             (
                 Hidden<N>,
-                (
-                    &flash::Visible<RefinerKeys, Chips>,
-                    &flash::KeyCount<RefinerKeys, Chips>,
-                ),
+                &flash::Visible<RefinerKeys, Chips>,
+                &flash::KeyCount<RefinerKeys, Chips>,
             ),
         )>::load(forward, device)
         .map_err(Error::device("text conditioner"))?;
-        Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(forward, device)
-            .map_err(Error::device("text conditioner"))?;
+        Loadable::<(&mut Device, &transformer::Norm<Width, &Dram>, &Hidden<N>)>::load(
+            forward, device,
+        )
+        .map_err(Error::device("text conditioner"))?;
         Ok(Self {
             shape: std::marker::PhantomData,
         })
@@ -111,7 +111,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
             flight::submit_into(
                 device,
-                kernel::Condition { model: &model },
+                model,
                 forward,
                 (&work.metadata.rows, &work.metadata.offsets),
                 &mut output,
@@ -126,9 +126,9 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
                 flight::submit_into(
                     device,
-                    kernel::RefinerLayer { model: &model },
+                    model,
                     forward,
-                    (input, (&work.metadata.visible, &work.metadata.bound)),
+                    (input, &work.metadata.visible, &work.metadata.bound),
                     &mut output,
                 )?
             };
@@ -139,13 +139,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let work = flight.held_mut();
             let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
             let mut output: Hidden<N> = alias(&work.refined, ..)?;
-            let accepted = flight::submit_into(
-                device,
-                kernel::RefinerNorm { model: &model },
-                forward,
-                &input,
-                &mut output,
-            )?;
+            let accepted = flight::submit_into(device, model, forward, &input, &mut output)?;
             (output.into_buffer(), accepted)
         };
         flight.accepted(output, accepted);

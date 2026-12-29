@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{ChunkRows, DiagonalMask, Embed, HiddenChunk, Layer, RotationTable, Tokens};
+use text::launch::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 pub(crate) use weights::{Delta, Weights};
 
 mod budget;
@@ -49,10 +49,14 @@ impl Encoder {
         let Weights { body, capacity } = weights;
         let host_embedding = body.embedding;
         let mut host_layers = Vec::from(body.body);
-        Loadable::<(&mut Device, &Embed<'_, '_>, &Tokens)>::load(forward, device)
+        Loadable::<(&mut Device, &text::Embedding<P, &Dram>, &Tokens)>::load(forward, device)
             .map_err(Error::device("text encoder"))?;
-        Loadable::<(&mut Device, &Layer<'_, '_>, (HiddenChunk, &Tokens))>::load(forward, device)
-            .map_err(Error::device("text encoder"))?;
+        Loadable::<(
+            &mut Device,
+            &text::Layer<P, &Dram>,
+            (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
+        )>::load(forward, device)
+        .map_err(Error::device("text encoder"))?;
         let start = device.memory().usage().available;
         let mask = diagonal_mask::<ChunkRows>();
         let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
@@ -115,8 +119,7 @@ impl Encoder {
         let mut flight = Flight::new(Arc::clone(&request), 1);
         {
             let embedding = borrow::<text::Embedding<P>>(&self.embedding);
-            let (output, work) =
-                flight::submit(device, Embed(&embedding), forward, request.tokens())?;
+            let (output, work) = flight::submit(device, embedding, forward, request.tokens())?;
             flight.accepted(output.into_buffer(), work);
         }
         let mut next = if self.fit.resident == 0 {
@@ -146,13 +149,9 @@ impl Encoder {
                 let layer = borrow::<text::Layer<P>>(hbm);
                 flight::submit(
                     device,
-                    Layer {
-                        layer: &layer,
-                        rotation: &self.rotation,
-                        mask: &self.mask,
-                    },
+                    layer,
                     forward,
-                    (input, request.tokens()),
+                    (input, request.tokens(), (&*self.rotation, &*self.mask)),
                 )?
             };
             flight.accepted(output.into_buffer(), work);

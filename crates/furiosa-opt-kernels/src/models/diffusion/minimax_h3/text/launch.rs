@@ -20,7 +20,6 @@ use crate::tensor::{
     scalar::Value,
 };
 use furiosa_opt_std::prelude::*;
-use std::fmt;
 
 /// Prompt capacity of one launch, independent of the SRAM key panel.
 #[derive(Clone, Debug)]
@@ -60,31 +59,8 @@ pub type RotationTable = (Features<Head>, Features<Head>);
 pub type HostRotation = HostTensor<bf16, m![ChunkRows, Head]>;
 pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
-/// Gather the prompt's padded embedding panels. Padding uses a valid vocabulary ID.
-#[derive(DeviceSend)]
-pub struct Embed<'a, 'w: 'a>(pub &'a text::Embedding<P, &'w Dram>);
-
-impl fmt::Debug for Embed<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Embed").finish_non_exhaustive()
-    }
-}
-
-/// Apply one streamed layer to all prompt rows.
-#[derive(DeviceSend)]
-pub struct Layer<'a, 'w: 'a> {
-    pub layer: &'a text::Layer<P, &'w Dram>,
-    pub rotation: &'a RotationTable,
-    pub mask: &'a DiagonalMask,
-}
-
-impl fmt::Debug for Layer<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Layer").finish_non_exhaustive()
-    }
-}
-
-impl Module<&Tokens> for Embed<'_, '_> {
+/// Gathers the prompt's padded embedding panels; padding uses a valid vocabulary ID.
+impl Module<&Tokens> for text::Embedding<P, &Dram> {
     type Output = HiddenChunk;
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
@@ -102,7 +78,7 @@ impl Module<&Tokens> for Embed<'_, '_> {
                     .tile::<Panels, 1, PanelRow>(panel)
                     .alias()
             };
-            let rows = self.0.forward(device, (&ids, Live::all()));
+            let rows = self.forward(device, (&ids, Live::all()));
             let stored = Store.forward(device, &rows);
             panels::write(device, &mut output, panel, &stored);
         }
@@ -110,20 +86,24 @@ impl Module<&Tokens> for Embed<'_, '_> {
     }
 }
 
-impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
+/// Applies one streamed layer to all prompt rows.
+impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::Layer<P, &Dram> {
     type Output = HiddenChunk;
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
-    fn forward(&self, device: &mut Device, (input, tokens): (HiddenChunk, &Tokens)) -> HiddenChunk {
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, tokens, (rotation, mask)): (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
+    ) -> HiddenChunk {
         let context = attention::Context {
-            positions: self.rotation,
+            positions: rotation,
             write: (),
-            read: self.mask,
+            read: mask,
         };
         let work = Work::read(&tokens.blocks);
-        self.layer
-            .forward(device, (work.with(input), &context))
+        self.forward(device, (work.with(input), &context))
             .into_value()
     }
 }
@@ -151,7 +131,7 @@ mod tests {
         table: &text::Embedding<P, &Dram>,
         prompt: &Tokens,
     ) -> HiddenChunk {
-        Embed(table).forward(device, prompt)
+        table.forward(device, prompt)
     }
 
     #[tokio::test(flavor = "current_thread")]

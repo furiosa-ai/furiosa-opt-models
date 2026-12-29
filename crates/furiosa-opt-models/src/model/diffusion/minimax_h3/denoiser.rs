@@ -146,7 +146,7 @@ impl<
     pub(super) fn new(device: &mut Device) -> Result<Self, Error> {
         Loadable::<(
             &mut Device,
-            &kernel::Embed<'_, '_>,
+            &model::Embeddings<&Dram>,
             (
                 (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
                 &request::Inputs<R, K, T, A, V>,
@@ -155,7 +155,7 @@ impl<
         .map_err(Error::device("denoiser"))?;
         Loadable::<(
             &mut Device,
-            &kernel::Block<'_, '_>,
+            &model::Block<&Dram>,
             (
                 (Hidden<R>, &kernel::EmbeddedTime),
                 &request::Inputs<R, K, T, A, V>,
@@ -164,7 +164,7 @@ impl<
         .map_err(Error::device("denoiser"))?;
         Loadable::<(
             &mut Device,
-            &kernel::Heads<'_, '_>,
+            &model::Heads<&Dram>,
             (
                 (&Hidden<R>, &kernel::EmbeddedTime),
                 &request::Inputs<R, K, T, A, V>,
@@ -250,7 +250,7 @@ impl<
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
             let accepted = flight::submit_into(
                 device,
-                kernel::Embed { model: &model },
+                model,
                 forward,
                 (
                     (
@@ -300,7 +300,7 @@ impl<
             let mut out: Hidden<R> = alias(output, ..)?;
             let accepted = flight::submit_into(
                 device,
-                kernel::Block { model: &model },
+                model,
                 forward,
                 ((input, &time), &state.request.inputs),
                 &mut out,
@@ -362,7 +362,7 @@ impl<
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
             flight::submit_into(
                 device,
-                kernel::Embed { model: &model },
+                model,
                 forward,
                 (
                     (
@@ -400,7 +400,7 @@ impl<
                 let mut output: Hidden<R> = alias(output, ..)?;
                 flight::submit_into(
                     device,
-                    kernel::Block { model: &model },
+                    model,
                     forward,
                     ((input, &time), &state.request.inputs),
                     &mut output,
@@ -432,9 +432,7 @@ impl<
             let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
             let accepted = flight::submit_into(
                 device,
-                kernel::Heads {
-                    model: model.readout(),
-                },
+                model,
                 forward,
                 ((&input, &time), &state.request.inputs),
                 &mut output,
