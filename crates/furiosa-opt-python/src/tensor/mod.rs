@@ -24,22 +24,23 @@ use numpy::IntoPyArray;
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
-use pyo3::types::{
-    PyByteArray, PyInt, PyList, PyMemoryView, PySlice, PySliceMethods, PyString, PyTuple,
-};
+use pyo3::types::{PyByteArray, PyMemoryView, PySlice, PySliceMethods};
 use pyo3::{ffi, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::ffi::{c_int, c_void};
-use std::sync::Arc;
 
 mod device;
 mod dlpack;
+mod element;
 mod host;
+mod list;
 pub(crate) mod memory;
+mod transfer;
 
 pub(super) use device::{Context, Device, Placement};
+pub(super) use element::Element;
 pub(super) use host::Submitted;
+use list::Listed;
 
 enum TensorMemory {
     Storage(models::Tensor<models::host::Storage>),
@@ -135,69 +136,11 @@ impl Tensor {
         values: &Bound<'_, PyAny>,
         dtype: Option<Element>,
     ) -> PyResult<Self> {
-        fn walk<'py>(
-            value: &Bound<'py, PyAny>,
-            depth: usize,
-            shape: &mut Vec<usize>,
-            leaves: &mut Vec<Bound<'py, PyAny>>,
-        ) -> PyResult<()> {
-            let items = match value.cast::<PyList>() {
-                Ok(list) => list.iter().collect::<Vec<_>>(),
-                Err(_) => match value.cast::<PyTuple>() {
-                    Ok(tuple) => tuple.iter().collect(),
-                    Err(_) if depth == shape.len() => {
-                        leaves.push(value.clone());
-                        return Ok(());
-                    }
-                    Err(_) => return Err(PyValueError::new_err("values must not be ragged")),
-                },
-            };
-            if depth == shape.len() && leaves.is_empty() {
-                shape.push(items.len());
-            } else if shape.get(depth) != Some(&items.len()) {
-                return Err(PyValueError::new_err("values must not be ragged"));
-            }
-            items
-                .iter()
-                .try_for_each(|item| walk(item, depth + 1, shape, leaves))
-        }
-        let (mut shape, mut leaves) = (Vec::new(), Vec::new());
-        walk(values, 0, &mut shape, &mut leaves)?;
-        let dtype = match dtype {
-            Some(Element(dtype)) => dtype,
-            None if leaves.iter().all(|leaf| leaf.is_instance_of::<PyInt>()) => Dtype::I32,
-            None => Dtype::F32,
-        };
-        let range = |_| PyValueError::new_err("value does not fit the tensor dtype");
-        let bytes = leaves
-            .iter()
-            .map(|leaf| {
-                let integer = || leaf.extract::<i64>();
-                Ok(match dtype {
-                    Dtype::Bool => vec![u8::from(leaf.extract::<bool>()?)],
-                    Dtype::U8 => vec![u8::try_from(integer()?).map_err(range)?],
-                    Dtype::I8 => i8::try_from(integer()?)
-                        .map_err(range)?
-                        .to_le_bytes()
-                        .to_vec(),
-                    Dtype::I16 => i16::try_from(integer()?)
-                        .map_err(range)?
-                        .to_le_bytes()
-                        .to_vec(),
-                    Dtype::I32 => i32::try_from(integer()?)
-                        .map_err(range)?
-                        .to_le_bytes()
-                        .to_vec(),
-                    Dtype::I64 => integer()?.to_le_bytes().to_vec(),
-                    Dtype::F16 => half::f16::from_f64(leaf.extract()?).to_le_bytes().to_vec(),
-                    Dtype::Bf16 => bf16::from_f64(leaf.extract()?).to_le_bytes().to_vec(),
-                    Dtype::F32 => (leaf.extract::<f64>()? as f32).to_le_bytes().to_vec(),
-                    Dtype::F64 => leaf.extract::<f64>()?.to_le_bytes().to_vec(),
-                    _ => return Err(PyValueError::new_err("use from_dlpack for this dtype")),
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?
-            .concat();
+        let Listed {
+            bytes,
+            shape,
+            dtype,
+        } = Listed::read(values, dtype)?;
         Ok(Self::from_host_buffer(bytes.into(), shape, dtype))
     }
 
@@ -646,64 +589,6 @@ impl Tensor {
             _ => Err(PyTypeError::new_err("expected a Tensor[device.Dram]")),
         }
     }
-
-    /// `stored` copied into host memory a transfer reads.
-    fn stage(stored: &models::Tensor<models::host::Storage>, py: Python<'_>) -> PyResult<Self> {
-        let host = py.detach(|| stored.to_host()).map_err(Error::from)?;
-        Ok(Self::from_host(host))
-    }
-
-    fn submit_to_device(
-        &self,
-        py: Python<'_>,
-        device: &Device,
-        target: &models::Tensor,
-    ) -> PyResult<Submitted> {
-        let (source, shape, dtype) = self.as_host()?;
-        Self::alike(target, shape, dtype)?;
-        if source.len() == 0 {
-            return Ok(Submitted::ended());
-        }
-        let (memory, mut target) = (Arc::clone(&source.memory), target.clone());
-        let bytes = source.bytes.clone();
-        let copy = device.transfer(py, async move |device| {
-            let memory = memory.lend()?;
-            let host = memory.slice(bytes)?;
-            let copy = models::ToDevice::from_slice(host, shape, dtype, device);
-            Ok::<_, Error>(copy.output(&mut target).submit())
-        })?;
-        Submitted::on(py, copy, [source])
-    }
-
-    fn submit_to_host(
-        py: Python<'_>,
-        device: &Device,
-        source: &models::Tensor,
-        target: &Tensor,
-    ) -> PyResult<Submitted> {
-        let (host, shape, dtype) = target.as_host()?;
-        Self::alike(source, shape, dtype)?;
-        if host.len() == 0 {
-            return Ok(Submitted::ended());
-        }
-        let memory = Arc::clone(&host.memory);
-        let bytes = host.bytes.clone();
-        let copy = device.transfer(py, async move |device| {
-            let mut memory = memory.lend()?;
-            let host = memory.slice_mut(bytes)?;
-            Ok::<_, Error>(source.to_host(device).output(host).submit())
-        })?;
-        Submitted::on(py, copy, [host])
-    }
-
-    /// Refuses `placed` unless it has the shape and dtype of the host values a copy moves.
-    fn alike(placed: &models::Tensor, shape: &[usize], dtype: Dtype) -> Result<(), Error> {
-        if placed.shape() != shape || placed.dtype() != dtype {
-            let refused = "the host and device tensors differ in shape or dtype";
-            return Err(prelude::Error::Invalid(refused).into());
-        }
-        Ok(())
-    }
 }
 
 /// `tensor` as a value's `repr` shows it: its dtype and shape, without its elements.
@@ -713,93 +598,6 @@ pub(super) fn describe(tensor: &models::Tensor) -> String {
     // Python names only the dtypes it can make a tensor of.
     let name = name.unwrap_or_else(|_| dtype.to_string());
     format!("<{name} {:?}>", tensor.shape())
-}
-
-/// A tensor element type, which Python names as PyTorch names its dtypes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Element(pub(super) Dtype);
-
-/// Every element type with its PyTorch name and its DLPack `(code, bits)`; the dtypes vLLM
-/// exchanges with a platform.
-const ELEMENTS: [(&str, Dtype, [u8; 2]); 12] = [
-    ("bool", Dtype::Bool, [6, 8]),
-    ("uint8", Dtype::U8, [1, 8]),
-    ("int8", Dtype::I8, [0, 8]),
-    ("int16", Dtype::I16, [0, 16]),
-    ("int32", Dtype::I32, [0, 32]),
-    ("int64", Dtype::I64, [0, 64]),
-    ("float16", Dtype::F16, [2, 16]),
-    ("bfloat16", Dtype::Bf16, [4, 16]),
-    ("float32", Dtype::F32, [2, 32]),
-    ("float64", Dtype::F64, [2, 64]),
-    ("float8_e4m3fn", Dtype::F8E4M3, [10, 8]),
-    ("float8_e5m2", Dtype::F8E5M2, [12, 8]),
-];
-
-impl Element {
-    /// The element type of [`ELEMENTS`] that `matches`.
-    fn find(
-        matches: impl Fn(&(&str, Dtype, [u8; 2])) -> bool,
-    ) -> PyResult<(&'static str, Dtype, [u8; 2])> {
-        ELEMENTS
-            .iter()
-            .find(|element| matches(element))
-            .copied()
-            .ok_or_else(|| PyValueError::new_err("unsupported tensor dtype"))
-    }
-
-    pub(super) fn name(self) -> PyResult<&'static str> {
-        Self::find(|&(_, dtype, _)| dtype == self.0).map(|(name, _, _)| name)
-    }
-
-    fn from_dlpack(code: [u8; 2]) -> PyResult<Self> {
-        Self::find(|&(_, _, held)| held == code).map(|(_, dtype, _)| Self(dtype))
-    }
-
-    fn to_dlpack(self) -> PyResult<[u8; 2]> {
-        Self::find(|&(_, dtype, _)| dtype == self.0).map(|(_, _, code)| code)
-    }
-
-    /// Bytes a contiguous tensor of `shape` spans.
-    fn bytes(self, shape: &[usize]) -> PyResult<usize> {
-        shape
-            .iter()
-            .try_fold(self.0.size(), |size, &axis| size.checked_mul(axis))
-            .ok_or_else(|| PyValueError::new_err("tensor size overflows"))
-    }
-}
-
-impl TryFrom<&str> for Element {
-    type Error = PyErr;
-
-    fn try_from(name: &str) -> PyResult<Self> {
-        Self::find(|&(label, _, _)| label == name).map(|(_, dtype, _)| Self(dtype))
-    }
-}
-
-impl<'a, 'py> FromPyObject<'a, 'py> for Element {
-    type Error = PyErr;
-
-    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        Self::try_from(object.extract::<&str>()?)
-    }
-}
-
-impl<'py> IntoPyObject<'py> for Element {
-    type Target = PyString;
-    type Output = Bound<'py, PyString>;
-
-    type Error = PyErr;
-
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        Ok(PyString::new(py, self.name()?))
-    }
-}
-
-impl PyStubType for Element {
-    fn type_output() -> TypeInfo {
-        TypeInfo::builtin("str")
-    }
 }
 
 #[cfg(test)]
@@ -820,85 +618,6 @@ pub(super) mod tests {
         });
     }
 
-    /// Dtypes outside the supported element types are refused with `ValueError` by every way of
-    /// making a host `Tensor`.
-    #[test]
-    fn refuses_unsupported_dtypes() {
-        run(c"
-for dtype in ('complex64',):
-    for make in (
-        lambda: Tensor([1], dtype=dtype),
-        lambda: Tensor.empty([1], dtype=dtype),
-        lambda: Tensor.from_dlpack(np.zeros(1, dtype=dtype)),
-    ):
-        try:
-            make()
-        except ValueError as error:
-            assert str(error) == 'unsupported tensor dtype', error
-        else:
-            raise AssertionError(f'{dtype} must be refused')
-");
-    }
-
-    /// Every NumPy dtype among the supported element types round-trips through lists, DLPack and
-    /// `numpy`.
-    #[test]
-    fn round_trips_numpy_dtypes() {
-        run(c"
-for dtype in ('bool', 'uint8', 'int8', 'int16', 'int32', 'int64', 'float16', 'float32', 'float64'):
-    values = np.array([0, 1, 1], dtype=dtype)
-    for host in (Tensor(values.tolist(), dtype=dtype), Tensor.from_dlpack(values)):
-        assert host.dtype == dtype
-        np.testing.assert_array_equal(host.numpy(), values)
-");
-    }
-
-    /// Nested lists take their shape from the nesting; integers default to int32, other numbers
-    /// to float32, and bfloat16 snapshots read as float32.
-    #[test]
-    fn infers_list_shape_and_dtype() {
-        run(c"
-listed = Tensor([[1, 2, 3], (4, 5, 6)])
-assert listed.shape == [2, 3] and listed.dtype == 'int32'
-np.testing.assert_array_equal(listed.numpy(), [[1, 2, 3], [4, 5, 6]])
-assert Tensor([1, 2.5]).dtype == 'float32'
-halves = Tensor([1.0, -2.0], dtype='bfloat16').numpy()
-assert halves.dtype == np.float32
-np.testing.assert_array_equal(halves, [1.0, -2.0])
-");
-    }
-
-    /// Ragged nesting, values outside the dtype and a dtype a list cannot spell are refused with
-    /// `ValueError`, each with its reason.
-    #[test]
-    fn refuses_ragged_and_overflowing_lists() {
-        run(c"
-ragged, wide, dlpack = (
-    'values must not be ragged',
-    'value does not fit the tensor dtype',
-    'use from_dlpack for this dtype',
-)
-for values, dtype, reason in (
-    ([[1], [2, 3]], 'int32', ragged),
-    ([[1], 2], 'int32', ragged),
-    ([2**31], 'int32', wide),
-    ([256], 'uint8', wide),
-    ([128], 'int8', wide),
-    ([2**15], 'int16', wide),
-    ([1.0], 'float8_e4m3fn', dlpack),
-    ([1.0], 'float8_e5m2', dlpack),
-):
-    try:
-        Tensor(values, dtype=dtype)
-    except ValueError as error:
-        assert str(error) == reason, (values, dtype, error)
-    else:
-        raise AssertionError(f'{values} as {dtype} must be refused')
-for values, dtype in (([255], 'uint8'), ([-128], 'int8'), ([2**15 - 1], 'int16')):
-    assert Tensor(values, dtype=dtype).numpy().tolist() == values
-");
-    }
-
     /// An empty host tensor holds zeros of its shape, and a shape whose bytes overflow the address
     /// space is refused with `ValueError`.
     #[test]
@@ -915,77 +634,6 @@ for rows in (2**62, 2**61):
     else:
         raise AssertionError(f'{rows} float32 rows must be refused')
 ");
-    }
-
-    /// A copy between storage of unequal lengths is refused with `ValueError` and why, and leaves
-    /// the tensor unchanged.
-    #[test]
-    fn refuses_transfers_of_unequal_length() {
-        run_on_device(
-            c"
-placed = engine.Tensor.empty([4], 'int32', device=device)
-short = engine.Tensor([1, 2])
-shape = 'invalid request: the host and device tensors differ in shape or dtype'
-length = 'invalid request: the host bytes do not match the memory on its chips'
-for transfer, reason in (
-    (lambda: short.to_device(device, placed), shape),
-    (lambda: placed.to_host(device, short), shape),
-    (lambda: device.to_device([(short, placed)]), length),
-    (lambda: device.to_host([(placed, short)]), length),
-):
-    try:
-        transfer()
-    except ValueError as error:
-        assert str(error) == reason, error
-    else:
-        raise AssertionError('a transfer between unequal lengths must be refused')
-assert short.numpy().tolist() == [1, 2]
-",
-        );
-    }
-
-    /// A tensor moves through all three memories with its values; a transfer refuses with `TypeError`
-    /// a device or a tensor its memory does not call for.
-    #[test]
-    fn moves_through_each_memory() {
-        run_on_device(
-            c"
-stored = engine.Tensor.from_bytes('uint8', [2], b'ab')
-host = stored.to_host()
-placed = host.to_device(device)
-assert stored.to_device(device).to_host(device).numpy().tolist() == [97, 98]
-assert placed.to_host(device).numpy().tolist() == [97, 98]
-assert bytes(stored.detach()) == bytes(stored) == bytes(host) == b'ab'
-assert stored.nbytes == host.nbytes == placed.nbytes == 2
-assert host.is_pinned in (True, False)
-back = placed.to_host(device)
-for moved in (host, placed, back):
-    moved.wait()
-    assert moved.done() is True
-for call, reason in (
-    (lambda: stored.to_host(device), 'tensor is in host memory; pass no device'),
-    (lambda: stored.to_host(out=host), 'tensor is in host.Storage; to_host() takes no out'),
-    (lambda: host.to_host(), 'tensor is already in host.Dram'),
-    (lambda: placed.to_host(), 'tensor is in device.Dram; pass its device'),
-    (lambda: placed.to_device(device), 'tensor is already in device.Dram'),
-    (lambda: host.detach(), 'expected a Tensor[host.Storage]'),
-    (lambda: stored.wait(), 'tensor is in host.Storage; no transfer uses it'),
-    (lambda: stored.done(), 'tensor is in host.Storage; no transfer uses it'),
-    (lambda: stored[:1], 'expected a Tensor[host.Dram] or a Tensor[device.Dram]'),
-    (lambda: placed.is_pinned, 'expected a Tensor[host.Dram]'),
-    (lambda: host.mapping, 'expected a Tensor[device.Dram]'),
-    (lambda: stored.mapping, 'expected a Tensor[device.Dram]'),
-    (lambda: device.to_device([(stored, placed)]), 'expected a Tensor[host.Dram]'),
-    (lambda: device.copy([(placed, host)]), 'expected a Tensor[device.Dram]'),
-):
-    try:
-        call()
-    except TypeError as error:
-        assert str(error) == reason, error
-    else:
-        raise AssertionError(reason)
-",
-        );
     }
 
     /// A device tensor names its axes in row-major order on its one chip, also when a copy made it
