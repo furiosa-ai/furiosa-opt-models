@@ -15,8 +15,8 @@ from vllm.engine.arg_utils import EngineArgs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.contracts import Section
-from furiosa_opt_vllm.decoder.draft import paged_blocks, validate_draft_decoder
-from furiosa_opt_vllm.decoder.drafter import Drafter
+from furiosa_opt_vllm.decoder.draft import paged_blocks
+from furiosa_opt_vllm.decoder.drafter import Drafter, draft_placement, validate_draft_decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 MODEL = "Qwen/Qwen3-0.6B"
@@ -40,6 +40,29 @@ def test_refuses_draft_placement_without_draft_model(served: Path, method: str |
         "additional_config.furiosa.draft_placement",
         "requires speculative_config.method=draft_model",
     )
+
+
+def test_places_the_draft_on_the_target_or_apart() -> None:
+    """A draft model runs on the target's own placement or on chips the target does not use."""
+    target, apart = engine.Placement([1, 2], range(8)), engine.Placement([3, 4], range(8))
+    assert draft_placement(target, None, 2) == target
+    assert draft_placement(target, engine.Placement([1, 2], range(8)), 2) == target
+    assert draft_placement(target, apart, 2) == apart
+
+
+@pytest.mark.parametrize(
+    ("requested", "reason"),
+    [
+        (engine.Placement([2, 3], range(8)), "overlaps"),
+        (engine.Placement([1, 2], range(4)), "overlaps"),
+        (engine.Placement([3], range(8)), "must provide 2 chips; got 1"),
+    ],
+    ids=["partial-chips", "different-pes", "too-few-chips"],
+)
+def test_refuses_a_placement(requested: engine.Placement, reason: str) -> None:
+    """A placement that shares only part of the target's, or lacks a chip a rank, is refused."""
+    with pytest.raises(ValueError, match=reason):
+        _ = draft_placement(engine.Placement([1, 2], range(8)), requested, 2)
 
 
 def test_refuses_unlike_caches_and_windows() -> None:

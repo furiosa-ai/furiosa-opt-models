@@ -9,7 +9,7 @@ from typing import Final, Literal, Required, TypedDict
 import numpy as np
 import pytest
 import torch
-from test_sampling import admitted, batch
+from test_sampling import admitted, scheduled
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
@@ -19,7 +19,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, choose
+from furiosa_opt_vllm.decoder.sampling import Sampling, choose
 
 VOCAB: Final = 32
 WIDTH: Final = 2
@@ -56,22 +56,19 @@ def scores(rows: int) -> torch.Tensor:
     return torch.randn(rows, VOCAB, generator=torch.Generator().manual_seed(0))
 
 
-def selected(config: VllmConfig, requests: Sequence[CachedRequestState]) -> Sampling:
-    """The runner's selection for `config`, which serves `requests` without speculation."""
-    sampling = choose(config, None, None, {request.req_id: request for request in requests})
+def selected(config: VllmConfig) -> Sampling:
+    """The runner's selection for `config` without speculation."""
+    sampling = choose(config, None, None)
     assert isinstance(sampling, Sampling)
     return sampling
 
 
 def drawn(
-    config: VllmConfig, requests: Sequence[CachedRequestState], logits: torch.Tensor
+    sampling: Sampling, requests: Sequence[CachedRequestState], logits: torch.Tensor
 ) -> tuple[list[int], LogprobsLists | None]:
-    """The token and logprobs the runner's selection for `config` draws for each of `requests` from
-    its row of `logits`."""
-    replay = Replay.of(requests, set(range(len(requests))), masks=False)
-    tokens, logprobs, _ = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
-    )
+    """The token and logprobs `sampling` draws for each of `requests` from its row of `logits`."""
+    state = scheduled(requests, vocabulary=VOCAB)
+    tokens, logprobs, _ = sampling.sample(logits.clone(), state, set(range(len(requests))))
     return [token for (token,) in tokens], logprobs
 
 
@@ -79,11 +76,7 @@ def unwatermarked(
     requests: Sequence[CachedRequestState], logits: torch.Tensor, mode: LogprobsMode
 ) -> tuple[list[int], LogprobsLists | None]:
     """The token and logprobs vLLM's sampler draws for each of `requests` without a watermark."""
-    replay = Replay.of(requests, set(range(len(requests))), masks=False)
-    tokens, logprobs, _ = Sampling(Sampler(logprobs_mode=mode)).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
-    )
-    return [token for (token,) in tokens], logprobs
+    return drawn(Sampling(Sampler(logprobs_mode=mode)), requests, logits)
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -116,7 +109,9 @@ def test_matches_watermark(watermark: Watermark, served: Path) -> None:
     expected = create_watermarker(config.watermark_config).sample(
         logits / torch.tensor(temperatures).unsqueeze(-1), torch.tensor(contexts)
     )
-    assert torch.equal(torch.tensor(drawn(config, requests, logits)[0]), expected.token_ids)
+    assert torch.equal(
+        torch.tensor(drawn(selected(config), requests, logits)[0]), expected.token_ids
+    )
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -141,7 +136,7 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
         ]
 
     logits = scores(2)
-    tokens, logprobs = drawn(configured(served, GUMBEL, mode), requests(), logits)
+    tokens, logprobs = drawn(selected(configured(served, GUMBEL, mode)), requests(), logits)
     expected, reference = unwatermarked(requests(), logits, mode)
     assert tokens == expected
     assert logprobs is not None and reference is not None
@@ -174,7 +169,7 @@ def test_watermarks_eligible(served: Path) -> None:
         ]
 
     logits = scores(4)
-    tokens, logprobs = drawn(config, requests(), logits)
+    tokens, logprobs = drawn(selected(config), requests(), logits)
     plain, _ = unwatermarked(requests(), logits, "raw_logprobs")
     assert config.watermark_config is not None
     marked = create_watermarker(config.watermark_config).sample(
@@ -199,10 +194,8 @@ def test_keeps_support(served: Path) -> None:
         for index in range(4)
     ]
     logits = scores(4)
-    replay = Replay.of(requests, set(range(4)), masks=True)
-    tokens, _, masks = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
-    )
+    state = scheduled(requests, vocabulary=VOCAB)
+    tokens, _, masks = selected(config).sample(logits.clone(), state, set(range(4)), masks=True)
     kept = logits.topk(3).indices.sort().values
     assert masks is not None and masks.to_nested_list() == kept.numpy().tolist()
     assert config.watermark_config is not None
@@ -243,7 +236,7 @@ def test_skips_context(
         ]
 
     logits = scores(4)
-    tokens, _ = drawn(config, requests(), logits)
+    tokens, _ = drawn(selected(config), requests(), logits)
     plain, _ = unwatermarked(requests(), logits, "raw_logprobs")
     assert config.watermark_config is not None
     marks = create_watermarker(config.watermark_config).sample(
@@ -270,7 +263,7 @@ def test_draws_keys(served: Path) -> None:
         ]
 
     logits = scores(8)
-    tokens = torch.tensor(drawn(config, requests(), logits)[0])
+    tokens = torch.tensor(drawn(selected(config), requests(), logits)[0])
     keys = DualKeyGumbelWatermarker(7, WIDTH, alpha=0.5)
     contexts = torch.tensor([[-1, index] for index in range(8)])
     first = keys.draft_watermarker.sample(logits, contexts).token_ids
@@ -278,4 +271,4 @@ def test_draws_keys(served: Path) -> None:
     assert ((tokens == first) | (tokens == second)).all()
     assert ((tokens == first) & (first != second)).any()
     assert ((tokens == second) & (first != second)).any()
-    assert torch.equal(torch.tensor(drawn(config, requests(), logits)[0]), tokens)
+    assert torch.equal(torch.tensor(drawn(selected(config), requests(), logits)[0]), tokens)

@@ -66,8 +66,8 @@ class Encoder:
             raise ValueError("the engine loads only checkpoint weights")
         model = self.vllm_config.model_config
         adapter = adapter_for(model.architectures)
-        located = checkpoint.located(model, self.vllm_config.load_config.download_dir)
-        vision, audio = stored(located.mapped())
+        location = checkpoint.locate(model, self.vllm_config.load_config.download_dir)
+        vision, audio = stored(location.open())
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))

@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final, TypeAlias, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Final, Required, TypeAlias, TypedDict, TypeVar
 
 from vllm import envs
 
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 class Options(TypedDict, total=False):
     """Keyword options of the engine's decoder roots."""
 
-    chips: int
+    chips: Required[int]
     kv_cache: str | None
     architecture: str
     batch_invariant: bool

@@ -29,8 +29,9 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.cache import LAYOUTS
-from furiosa_opt_vllm.decoder.runner import Causal, Pooling
-from furiosa_opt_vllm.decoder.sampling import Speculation
+from furiosa_opt_vllm.decoder.causal import Causal
+from furiosa_opt_vllm.decoder.pooling import Pooling
+from furiosa_opt_vllm.decoder.rejection import Speculation
 from furiosa_opt_vllm.encoder.runner import Encoder
 
 if TYPE_CHECKING:
@@ -80,11 +81,10 @@ class FuriosaWorker(WorkerBase):
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
         if self.vllm_config.is_mm_encoder_only:
-            self.runner = Encoder(self.vllm_config)
-        elif self.model_config.runner_type == "pooling":
-            self.runner = Pooling(self.vllm_config)
+            runner = Encoder
         else:
-            self.runner = Causal(self.vllm_config)
+            runner = Pooling if self.model_config.runner_type == "pooling" else Causal
+        self.runner = runner(self.vllm_config)
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 

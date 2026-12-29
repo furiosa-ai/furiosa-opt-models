@@ -3,12 +3,10 @@
 - Loaded adapters, by LoRA ID: the worker's `add_lora`, or a step that schedules a request naming
   an adapter, loads the adapter's PEFT checkpoint onto the device, again when the request asks to
   load in place; up to `max_cpu_loras` stay loaded, least recently used out first.
-- Active adapters: the slots of the list each call takes, `max_loras` of them. A load puts its
-  adapter into a slot, as vLLM activates every adapter it adds, and each engine request names its
-  sequence's slot; a slot holds an adapter by reference, which the engine reads where it lies.
-- A pinned adapter stays loaded and in its slot until it is removed. A load or a pin that would
-  have to evict a pinned adapter, or an adapter of the step, from the loaded adapters or from the
-  slots is refused before anything changes.
+- Active adapters: those that hold one of vLLM's `max_loras` slots. A load activates its adapter, as
+  vLLM activates every adapter it adds.
+- A pinned adapter stays loaded and active until it is removed. A load or a pin that would have to
+  evict a pinned adapter, or an adapter of the step, is refused before anything changes.
 """
 
 from __future__ import annotations
@@ -35,8 +33,7 @@ NOTHING: Final[frozenset[int]] = frozenset()
 
 @final
 class Adapters:
-    """The adapters vLLM loaded, by LoRA ID, and the slot each active one holds in the calls'
-    list."""
+    """The adapters vLLM loaded, by LoRA ID, and which of them are active."""
 
     def __init__(
         self,
@@ -45,25 +42,22 @@ class Adapters:
         device: engine.Device,
         positions: int,
     ) -> None:
-        self.config: LoRAConfig = config
+        self.config = config
         # The root whose calls run the adapters, which validates each one's checkpoint.
-        self.model: Root[engine.host.Storage] = model
-        self.device: engine.Device = device
+        self.model = model
+        self.device = device
         # The checkpoint's position limit, which vLLM's PEFT parser records.
-        self.positions: int = positions
+        self.positions = positions
         # LoRA ID -> its engine adapter, least recently used first.
         self.loaded: OrderedDict[int, engine.Adapter[engine.device.Dram]] = OrderedDict()
         self.pins: set[int] = set()
-        # LoRA ID -> its slot, least recently used first.
-        self.held: OrderedDict[int, int] = OrderedDict()
-        # The list every call takes: the adapter of each slot, or none.
-        self.slots: list[engine.Adapter[engine.device.Dram] | None] = [None] * config.max_loras
+        # The LoRA IDs of the active adapters, least recently used first.
+        self.active: OrderedDict[int, None] = OrderedDict()
 
     def add(self, request: LoRARequest, keep: Set[int] = NOTHING) -> bool:
         """Load the adapter of `request` unless it is loaded, or again in place when `request`
-        asks to, under its pin, and put it in a slot unless it holds one; refused, with nothing
-        changed, when it needs room among the loaded adapters or the slots that only pinned
-        adapters and those in `keep` hold."""
+        asks to, under its pin, and activate it; refused, with nothing changed, when it needs room
+        that only pinned adapters and those in `keep` hold."""
         lora_id = request.lora_int_id
         unloaded, displaced = self._admit(lora_id, keep)
         if lora_id not in self.loaded or request.load_inplace:
@@ -72,24 +66,23 @@ class Adapters:
                 _ = self.remove(unloaded)
             self.loaded[lora_id] = adapter
         self.loaded.move_to_end(lora_id)
-        self._hold(lora_id, displaced)
+        self._activate(lora_id, displaced)
         return True
 
     def remove(self, lora_id: int) -> bool:
         """Unload adapter `lora_id`; `False` if it is not loaded. A request that names it loads it
         again."""
         self.pins.discard(lora_id)
-        if (slot := self.held.pop(lora_id, None)) is not None:
-            self.slots[slot] = None
+        _ = self.active.pop(lora_id, None)
         return self.loaded.pop(lora_id, None) is not None
 
     def pin(self, lora_id: int) -> bool:
-        """Keep the loaded adapter `lora_id` loaded and in a slot until it is removed; refused,
-        with nothing changed, when every slot holds a pinned adapter."""
+        """Keep the loaded adapter `lora_id` loaded and active until it is removed; refused, with
+        nothing changed, when every active adapter is pinned."""
         if lora_id not in self.loaded:
             raise ValueError(f"LoRA adapter {lora_id} is not loaded")
         _, displaced = self._admit(lora_id, NOTHING)
-        self._hold(lora_id, displaced)
+        self._activate(lora_id, displaced)
         self.pins.add(lora_id)
         return True
 
@@ -97,9 +90,11 @@ class Adapters:
         """The LoRA IDs of the loaded adapters."""
         return set(self.loaded)
 
-    def activate(self, requests: Iterable[CachedRequestState]) -> dict[str, int]:
-        """The slot of each of `requests` that names an adapter, once each of their adapters is
-        loaded and holds a slot, as `add` puts it there."""
+    def activate(
+        self, requests: Iterable[CachedRequestState]
+    ) -> dict[str, engine.Adapter[engine.device.Dram]]:
+        """The adapter of each of `requests` that names one, loaded and active as `add` leaves
+        it."""
         named = {
             request.req_id: lora
             for request in requests
@@ -111,13 +106,13 @@ class Adapters:
         step = frozenset(adapters)
         for lora in adapters.values():
             _ = self.add(lora, step)
-        return {req_id: self.held[lora.lora_int_id] for req_id, lora in named.items()}
+        return {req_id: self.loaded[lora.lora_int_id] for req_id, lora in named.items()}
 
     def _admit(self, lora_id: int, keep: Set[int]) -> tuple[int | None, int | None]:
         """The adapters that make room for adapter `lora_id`, each the least recently used one
         neither pinned nor in `keep`: one to unload when `lora_id` is not loaded and
-        `max_cpu_loras` are, and one to leave its slot when `lora_id` holds none and no slot is
-        free once the first is unloaded; refused when room is needed and there is no such one."""
+        `max_cpu_loras` are, and one to deactivate when `lora_id` is not active and `max_loras`
+        still are once the first is unloaded; refused when there is no such one."""
         kept = self.pins | keep | {lora_id}
         unloaded = None
         capacity = self.config.max_cpu_loras or self.config.max_loras
@@ -126,25 +121,22 @@ class Adapters:
             if unloaded is None:
                 held = f"the {capacity} loaded adapters are pinned or in use"
                 raise RuntimeError(f"LoRA adapter {lora_id}: {held}; raise --max-cpu-loras")
-        holders = [other for other in self.held if other != unloaded]
+        active = [other for other in self.active if other != unloaded]
         displaced = None
-        if lora_id not in self.held and len(holders) >= self.config.max_loras:
-            displaced = next((other for other in holders if other not in kept), None)
+        if lora_id not in self.active and len(active) >= self.config.max_loras:
+            displaced = next((other for other in active if other not in kept), None)
             if displaced is None:
                 held = "pinned or running adapters hold every slot"
                 raise RuntimeError(f"LoRA adapter {lora_id}: {held}; raise --max-loras")
         return unloaded, displaced
 
-    def _hold(self, lora_id: int, displaced: int | None) -> None:
-        """Put the loaded adapter `lora_id` in its slot, or in the slot `displaced` leaves, or in
-        a free one, as `_admit` found room."""
+    def _activate(self, lora_id: int, displaced: int | None) -> None:
+        """Make the loaded adapter `lora_id` the last used active one, in place of `displaced`, as
+        `_admit` found room."""
         if displaced is not None:
-            self.slots[self.held.pop(displaced)] = None
-        slot = self.held.pop(lora_id, None)
-        if slot is None:
-            slot = min(set(range(self.config.max_loras)) - set(self.held.values()))
-        self.held[lora_id] = slot
-        self.slots[slot] = self.loaded[lora_id]
+            del self.active[displaced]
+        self.active[lora_id] = None
+        self.active.move_to_end(lora_id)
 
     def _read(self, request: LoRARequest) -> engine.Adapter[engine.device.Dram]:
         """The PEFT checkpoint of `request` onto the device, its `adapter_config.json` read once

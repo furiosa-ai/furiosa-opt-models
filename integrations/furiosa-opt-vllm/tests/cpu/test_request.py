@@ -1,8 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import pytest
 import torch
@@ -12,36 +10,43 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.causal import Causal
 from furiosa_opt_vllm.decoder.sampling import Sampling
-from furiosa_opt_vllm.decoder.step import prompt_prefix, update
+from furiosa_opt_vllm.decoder.state import State
+from furiosa_opt_vllm.decoder.step import prompt_prefix
+
+
+@pytest.fixture
+def state() -> State:
+    """No requests yet, in a batch of two rows."""
+    return State(
+        InputBatch(
+            max_num_reqs=2,
+            max_model_len=16,
+            max_num_batched_tokens=8,
+            device=torch.device("cpu"),
+            vocab_size=32,
+            block_sizes=[4],
+            kernel_block_sizes=[4],
+            max_num_blocks_per_req=[4],
+        )
+    )
 
 
 @pytest.fixture
 def runner(served: Path) -> Causal:
-    """A runner of a served checkpoint's configuration with the selection and batch that loading
-    and cache initialization, which the tests stand in for, bind."""
+    """A runner that draws with vLLM's sampler, as loading a model without speculation selects."""
     runner = Causal(
         EngineArgs(
             model=str(served), dtype="bfloat16", skip_tokenizer_init=True
         ).create_engine_config()
     )
     runner.selection = Sampling(Sampler())
-    runner.input_batch = InputBatch(
-        max_num_reqs=2,
-        max_model_len=16,
-        max_num_batched_tokens=8,
-        device=torch.device("cpu"),
-        vocab_size=32,
-        block_sizes=[4],
-        kernel_block_sizes=[4],
-        max_num_blocks_per_req=[4],
-    )
     return runner
 
 
 def schedule(
-    runner: Causal,
+    state: State,
     new: Mapping[str, list[int]],
     cached: Mapping[str, int],
     drafts: Mapping[str, list[int]],
@@ -69,7 +74,7 @@ def schedule(
             all_token_ids={},
             new_block_ids=[None for _ in cached],
             num_computed_tokens=[
-                runner.requests[req_id].num_prompt_tokens + outputs - 1
+                state.requests[req_id].num_prompt_tokens + outputs - 1
                 for req_id, outputs in cached.items()
             ],
             num_output_tokens=list(cached.values()),
@@ -88,34 +93,34 @@ def schedule(
     )
 
 
-def test_refills_emptied_batch(runner: Causal) -> None:
+def test_refills_emptied_batch(state: State) -> None:
     """Finished requests leave an empty batch ready to admit a new request."""
-    update(runner, schedule(runner, {"old": [1, 2]}, {}, {}))
-    update(runner, replace(schedule(runner, {}, {}, {}), finished_req_ids={"old"}))
+    _ = state.update(schedule(state, {"old": [1, 2]}, {}, {}))
+    _ = state.update(replace(schedule(state, {}, {}, {}), finished_req_ids={"old"}))
 
-    update(runner, schedule(runner, {"new": [1, 2]}, {}, {}))
+    _ = state.update(schedule(state, {"new": [1, 2]}, {}, {}))
 
-    assert runner.input_batch.req_ids == ["new"]
-    assert set(runner.requests) == {"new"}
+    assert state.batch.req_ids == ["new"]
+    assert set(state.requests) == {"new"}
 
 
-def test_keeps_tokens(runner: Causal) -> None:
+def test_keeps_tokens(state: State) -> None:
     """Known request tokens survive rejection, row movement, rollback and batch reentry."""
-    update(runner, schedule(runner, {"b": [4, 5], "a": [1, 2, 3]}, {}, {}))
-    runner.extend(runner.requests["b"], [7])
-    runner.extend(runner.requests["a"], [6])
+    _ = state.update(schedule(state, {"b": [4, 5], "a": [1, 2, 3]}, {}, {}))
+    state.extend(state.requests["b"], [7])
+    state.extend(state.requests["a"], [6])
     # Request a's first draft is accepted, its second rejected.
-    update(runner, schedule(runner, {}, {"b": 1, "a": 1}, {"a": [8, 9]}))
-    runner.extend(runner.requests["b"], [11])
-    runner.extend(runner.requests["a"], [8, 10])
+    _ = state.update(schedule(state, {}, {"b": 1, "a": 1}, {"a": [8, 9]}))
+    state.extend(state.requests["b"], [11])
+    state.extend(state.requests["a"], [8, 10])
     # Request b leaves the batch, whose next row moves into its row.
-    update(runner, schedule(runner, {}, {"a": 3}, {}))
-    runner.extend(runner.requests["a"], [12])
+    _ = state.update(schedule(state, {}, {"a": 3}, {}))
+    state.extend(state.requests["a"], [12])
 
     # Request b returns, and the scheduler rolls request a back to three output tokens.
-    update(runner, schedule(runner, {}, {"a": 3, "b": 2}, {}))
+    _ = state.update(schedule(state, {}, {"a": 3, "b": 2}, {}))
 
-    batch = runner.input_batch
+    batch = state.batch
     rows = {
         req_id: list(map(int, batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]]))
         for req_id, index in batch.req_id_to_index.items()
@@ -159,17 +164,17 @@ def resent(
 
 
 @pytest.mark.parametrize("later", [True, False], ids=["later", "next-step"])
-def test_keeps_resent(runner: Causal, later: bool) -> None:
+def test_keeps_resent(state: State, later: bool) -> None:
     """Resent requests retain scheduler-confirmed tokens and discard dropped outputs."""
-    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
-    runner.extend(runner.requests["a"], [7, 9])
+    _ = state.update(schedule(state, {"a": [1, 2]}, {}, {}))
+    state.extend(state.requests["a"], [7, 9])
     if later:
-        update(runner, replace(schedule(runner, {}, {}, {}), preempted_req_ids={"a"}))
+        _ = state.update(replace(schedule(state, {}, {}, {}), preempted_req_ids={"a"}))
 
-    update(runner, resent({"a": ([1, 2], [7])}, SamplingParams(temperature=0)))
+    _ = state.update(resent({"a": ([1, 2], [7])}, SamplingParams(temperature=0)))
 
-    request = runner.requests["a"]
-    batch = runner.input_batch
+    request = state.requests["a"]
+    batch = state.batch
     index = batch.req_id_to_index["a"]
     assert [request.get_token_id(position) for position in range(4)] == [1, 2, 7, -1]
     known = batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]]
@@ -177,128 +182,38 @@ def test_keeps_resent(runner: Causal, later: bool) -> None:
     assert batch.req_output_token_ids[index] == [7]
 
 
-@pytest.mark.parametrize(
-    ("resumed", "expected_blocks", "expected_retired"),
-    [
-        (False, ([1, 2],), []),
-        (True, ([7, 8],), ["request"]),
-    ],
-    ids=["decode-appends", "resume-replaces"],
-)
-def test_retires_draft_prefix_when_vllm_replaces_blocks(
-    resumed: bool,
-    expected_blocks: tuple[list[int]],
-    expected_retired: list[str],
-) -> None:
-    """Decode appends preserve draft cache; resume block-table replacement retires it."""
+@pytest.mark.parametrize("resumed", [False, True], ids=["decode-appends", "resume-replaces"])
+def test_retires_requests_whose_blocks_are_replaced(state: State, resumed: bool) -> None:
+    """A decode appends blocks to a request's table; a resume replaces the table, which caches keyed
+    by request ID must forget."""
+    _ = state.update(schedule(state, {"a": [1, 2]}, {}, {}))
+    step = schedule(state, {}, {"a": 0}, {})
+    step.scheduled_cached_reqs.new_block_ids = [([7, 8],)]
+    if resumed:
+        step.scheduled_cached_reqs.resumed_req_ids = {"a"}
 
-    class InputBatch:
-        def __init__(self) -> None:
-            self.req_id_to_index: dict[str, int] = {"request": 0}
-            self.num_tokens_no_spec: list[int] = [0]
-            self.num_computed_tokens_cpu: list[int] = [0]
+    retired = state.update(step)
 
-        def remove_request(self, req_id: str) -> None:
-            del self.req_id_to_index[req_id]
-
-        def add_request(self, _request: object) -> None:
-            self.req_id_to_index["request"] = 0
-
-        def condense(self) -> None:
-            pass
-
-        def update_req_spec_token_ids(self, _request: object, _drafts: object) -> None:
-            pass
-
-        def refresh_metadata(self) -> None:
-            pass
-
-    class Selection:
-        retired: list[str]
-
-        def __init__(self) -> None:
-            self.retired = []
-
-        def retire(self, req_id: str) -> None:
-            self.retired.append(req_id)
-
-    class RequestState:
-        block_ids: tuple[list[int], ...]
-        num_computed_tokens: int
-        output_token_ids: list[int]
-        num_tokens: int
-
-        def __init__(self) -> None:
-            self.block_ids = ([1],)
-            self.num_computed_tokens = 1
-            self.output_token_ids = []
-            self.num_tokens = 3
-
-    def acknowledge(*_args: object) -> None:
-        pass
-
-    request = RequestState()
-    runner = cast(
-        Causal,
-        cast(
-            object,
-            SimpleNamespace(
-                selection=Selection(),
-                prompt_scores={},
-                issued=(),
-                model=None,
-                draws={},
-                requests={"request": request},
-                selecting={},
-                input_batch=InputBatch(),
-                acknowledge=acknowledge,
-            ),
-        ),
-    )
-    cached = SimpleNamespace(
-        req_ids=["request"],
-        resumed_req_ids={"request"} if resumed else set(),
-        num_output_tokens=[0],
-        num_computed_tokens=[2],
-        new_block_ids=[([7, 8],) if resumed else ([2],)],
-    )
-    scheduler = cast(
-        SchedulerOutput,
-        cast(
-            object,
-            SimpleNamespace(
-                kv_cache_block_copies=[],
-                scheduled_cached_reqs=cached,
-                scheduled_new_reqs=[],
-                finished_req_ids=set(),
-                num_scheduled_tokens={"request": 1},
-                scheduled_spec_decode_tokens={},
-            ),
-        ),
-    )
-
-    update(runner, scheduler)
-
-    assert request.block_ids == expected_blocks
-    assert cast(Selection, cast(object, runner.selection)).retired == expected_retired
+    assert state.requests["a"].block_ids == (([7, 8] if resumed else [0, 7, 8]),)
+    assert retired == ({"a"} if resumed else set())
 
 
-def test_continues_stream(runner: Causal) -> None:
+def test_continues_stream(runner: Causal, state: State) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)
 
     def sampled(step: SchedulerOutput) -> dict[str, int]:
         """Each scheduled request's token, drawn from even scores, so that it is the random
         stream's alone."""
-        update(runner, step)
+        _ = state.update(step)
         even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
-        drawn, _, _ = runner.draw(even, step, None)
+        drawn, _, _ = runner.draw(state, even, step, None)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
     first = sampled(resent({"a": ([1, 2], []), "b": ([1, 2], [])}, params))
     for req_id, token in first.items():
-        runner.extend(runner.requests[req_id], [token])
-    ran_on = sampled(replace(schedule(runner, {}, {"b": 1}, {}), preempted_req_ids={"a"}))["b"]
+        state.extend(state.requests[req_id], [token])
+    ran_on = sampled(replace(schedule(state, {}, {"b": 1}, {}), preempted_req_ids={"a"}))["b"]
 
     resumed = sampled(resent({"a": ([1, 2], [first["a"]])}, params))["a"]
 
@@ -306,22 +221,22 @@ def test_continues_stream(runner: Causal) -> None:
     assert resumed == ran_on
 
 
-def test_scores_prompt(runner: Causal) -> None:
+def test_scores_prompt(state: State) -> None:
     """The first output reports requested token scores from the named prompt row onward."""
     params = SamplingParams(temperature=0, prompt_logprob_token_ids=[3, 5], prompt_logprob_start=1)
-    update(runner, resent({"a": ([1, 2, 3, 4], [])}, params))
+    _ = state.update(resent({"a": ([1, 2, 3, 4], [])}, params))
     # Each prompt row but the last scores the vocabulary differently.
     rows = torch.arange(32, dtype=torch.float32) * torch.arange(1, 4, dtype=torch.float32)[:, None]
     for position, scores in enumerate(rows):
-        runner.record(runner.requests["a"], position, scores[None])
+        state.record(state.requests["a"], position, scores[None], "raw_logprobs")
 
-    output = runner.report({"a": [7]}, None, None)
+    output = state.report({"a": [7]})
 
     expected = rows[1:].log_softmax(-1)[:, [3, 5]]
     assert torch.equal(output.prompt_token_id_logprobs_dict["a"], expected)
 
 
-def test_omits_cached(runner: Causal) -> None:
+def test_omits_cached(state: State) -> None:
     """A prefix hit past the requested start omits prompt scores, as vLLM does."""
     params = SamplingParams(
         temperature=0,
@@ -331,51 +246,51 @@ def test_omits_cached(runner: Causal) -> None:
     )
     step = resent({"a": ([1, 2, 3, 4], [])}, params)
     step.scheduled_new_reqs[0].num_computed_tokens = 2
-    update(runner, step)
+    _ = state.update(step)
 
-    output = runner.report({"a": [7]}, None, None)
+    output = state.report({"a": [7]})
 
     assert output.prompt_token_id_logprobs_dict == {}
 
 
 @pytest.mark.parametrize("resend", [True, False], ids=["new", "cached"])
-def test_restores_draw(runner: Causal, resend: bool) -> None:
+def test_restores_draw(runner: Causal, state: State, resend: bool) -> None:
     """A scheduler rollback repeats the random draw at the dropped logical position."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
-    update(runner, step)
-    first, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
-    _ = runner.report(first, None, None)
-    step = resent({"a": ([1, 2], [])}, params) if resend else schedule(runner, {}, {"a": 0}, {})
+    _ = state.update(step)
+    first, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+    _ = state.report(first)
+    step = resent({"a": ([1, 2], [])}, params) if resend else schedule(state, {}, {"a": 0}, {})
 
-    update(runner, step)
-    resumed, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
+    _ = state.update(step)
+    resumed, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
 
     assert resumed == first
 
 
-def test_restores_pending(runner: Causal) -> None:
+def test_restores_pending(runner: Causal, state: State) -> None:
     """Rollback repeats outstanding draws; scheduler confirmation and completion release them."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
-    update(runner, step)
+    _ = state.update(step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
-        runner.report(drawn, None, None)
+        drawn, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+        state.report(drawn)
         expected.extend(drawn["a"])
 
-    update(runner, resent({"a": ([1, 2], expected[:1])}, params))
+    _ = state.update(resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = runner.draw({"a": [torch.zeros(32)]}, step, None)
-        runner.report(drawn, None, None)
+        drawn, _, _ = runner.draw(state, {"a": [torch.zeros(32)]}, step, None)
+        state.report(drawn)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]
-    update(runner, schedule(runner, {}, {"a": 3}, {}))
-    assert runner.draws == {}
-    update(runner, replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
-    assert runner.requests == {} and runner.draws == {}
+    _ = state.update(schedule(state, {}, {"a": 3}, {}))
+    assert state.draws == {}
+    _ = state.update(replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
+    assert state.requests == {} and state.draws == {}
 
 
 def test_prompt_prefix() -> None:
