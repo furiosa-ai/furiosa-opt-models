@@ -7,17 +7,13 @@
 //!   each. The layers it allocates occupy
 //!   consecutive memory, in spec order; a paged cache on the caller's storage requires the same.
 //! - A `Table` names the entries of one cache that a sequence reads and writes.
-//! - A decoder's first call builds its views of a cache's layers; every later call borrows them,
-//!   one call at a time.
+//! - A decoder's first call builds its views of a cache's layers; every later call borrows them.
 
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_std::prelude::Device;
 use std::any::Any;
 use std::fmt;
-use std::mem;
-use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, PoisonError};
 
 /// The bytes of a layer that a device table's I32 byte offsets reach.
 const REACH: usize = 1 << 31;
@@ -129,7 +125,8 @@ pub struct Cache {
     /// Entries per layer.
     count: usize,
     spec: Spec,
-    views: Mutex<Views>,
+    /// The decoder's own type of views; none before its first call.
+    views: Option<Box<dyn Any + Send>>,
 }
 
 impl fmt::Debug for Cache {
@@ -140,16 +137,6 @@ impl fmt::Debug for Cache {
             .field("spec", &self.spec)
             .finish_non_exhaustive()
     }
-}
-
-/// The views a decoder keeps of a cache's layers.
-enum Views {
-    /// No call has built any.
-    Empty,
-    /// Built by a call, and free.
-    Free(Box<dyn Any + Send>),
-    /// Lent to a call.
-    Lent,
 }
 
 impl Cache {
@@ -202,7 +189,7 @@ impl Cache {
             layers,
             count,
             spec: spec.clone(),
-            views: Mutex::new(Views::Empty),
+            views: None,
         })
     }
 
@@ -232,66 +219,23 @@ impl Cache {
         self.layers.get(at)
     }
 
-    /// The views `build` makes of the layers, lent to one call at a time: the first call that asks
-    /// for views of type `V` builds them, and they stay until a call asks for another type.
-    pub(super) fn lend<V: Send + 'static>(
-        &self,
+    /// The views `build` makes of the layers: the first call that asks for views of type `V` builds
+    /// them, and they stay until a call asks for another type.
+    pub(super) fn views_mut<V: Send + 'static>(
+        &mut self,
         build: impl FnOnce(&[Tensor]) -> Result<V, Error>,
-    ) -> Result<Lent<'_, V>, Error> {
-        let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
-        let views = match mem::replace(&mut *slot, Views::Lent) {
-            Views::Lent => {
-                return Err(Error::InvalidInput("cache is already borrowed".into()));
-            }
-            Views::Free(views) => views.downcast::<V>().ok(),
-            Views::Empty => None,
-        };
-        drop(slot);
-        let mut lent = Lent { cache: self, views };
-        if lent.views.is_none() {
-            lent.views = Some(Box::new(build(&self.layers)?));
+    ) -> Result<&mut V, Error> {
+        if !self.views.as_ref().is_some_and(|views| views.is::<V>()) {
+            self.views = Some(Box::new(build(&self.layers)?));
         }
-        Ok(lent)
+        Ok((self.views.as_mut())
+            .and_then(|views| views.downcast_mut::<V>())
+            .unwrap_or_else(|| unreachable!("the cache holds views of the type just built")))
     }
 }
 
 fn invalid(message: &str) -> Error {
     Error::InvalidInput(message.into())
-}
-
-/// A cache's views lent to one call; they return to the cache when the loan drops.
-pub(super) struct Lent<'c, V: Send + 'static> {
-    cache: &'c Cache,
-    /// Present until the loan drops.
-    views: Option<Box<V>>,
-}
-
-impl<V: Send + 'static> Deref for Lent<'_, V> {
-    type Target = V;
-
-    fn deref(&self) -> &V {
-        (self.views.as_deref()).unwrap_or_else(|| unreachable!("a loan holds its views"))
-    }
-}
-
-impl<V: Send + 'static> DerefMut for Lent<'_, V> {
-    fn deref_mut(&mut self) -> &mut V {
-        (self.views.as_deref_mut()).unwrap_or_else(|| unreachable!("a loan holds its views"))
-    }
-}
-
-impl<V: Send + 'static> Drop for Lent<'_, V> {
-    fn drop(&mut self) {
-        let views = match self.views.take() {
-            Some(views) => Views::Free(views),
-            None => Views::Empty,
-        };
-        *self
-            .cache
-            .views
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = views;
-    }
 }
 
 #[cfg(test)]
@@ -322,13 +266,13 @@ mod tests {
         furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
     }
 
-    /// A cache of no storage, for loans whose views read none.
+    /// A cache of no storage, for views that read none.
     fn detached() -> Cache {
         Cache {
             layers: Vec::new(),
             count: 1,
             spec: paged(64, 0..0),
-            views: Mutex::new(Views::Empty),
+            views: None,
         }
     }
 
@@ -424,22 +368,16 @@ mod tests {
         Ok(())
     }
 
-    /// The first loan of a type builds its views and later loans borrow them, one at a time; a
-    /// loan of another type builds its own in their place.
+    /// The first call that asks for a type builds its views and later calls borrow them; a call that
+    /// asks for another type builds its own in their place.
     #[test]
-    fn lends_its_views_to_one_call_at_a_time() -> Result<(), Error> {
-        let cache = detached();
-        let mut lent = cache.lend(|_| Ok(7u8))?;
-        *lent += 1;
-        let Some(Error::InvalidInput(reason)) = cache.lend(|_| Ok(0u8)).err() else {
-            panic!("a lent cache is refused");
-        };
-        assert_eq!(reason, "cache is already borrowed");
-        drop(lent);
+    fn keeps_views_until_another_type_replaces_them() -> Result<(), Error> {
+        let mut cache = detached();
+        *cache.views_mut(|_| Ok(7u8))? += 1;
         let built = |_: &[Tensor]| -> Result<u8, Error> { unreachable!("the views exist") };
-        assert_eq!(*cache.lend(built)?, 8);
-        assert_eq!(*cache.lend(|_| Ok(3u16))?, 3);
-        assert_eq!(*cache.lend(|_| Ok(1u8))?, 1);
+        assert_eq!(*cache.views_mut(built)?, 8);
+        assert_eq!(*cache.views_mut(|_| Ok(3u16))?, 3);
+        assert_eq!(*cache.views_mut(|_| Ok(1u8))?, 1);
         Ok(())
     }
 
