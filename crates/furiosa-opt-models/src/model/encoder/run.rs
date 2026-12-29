@@ -17,12 +17,8 @@ use std::pin::Pin;
 /// Chips an encoder launch's tensors span.
 pub(crate) const CHIPS: usize = Chip::SIZE;
 
-type EmbedFn<E, Input> =
-    for<'a> fn(
-        &'a E,
-        &'a mut Device,
-        &'a [Input],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>;
+/// The rows of each input, once the device accepted their launches.
+type Embedding<'a> = Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>;
 
 type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
@@ -45,39 +41,36 @@ type AudioInput<'x, 's, E, R> = (
     &'s mut <E as multimodal::Audio>::AudioState,
 );
 
+/// Whether input rows hold values and the small launch, of at least one row, fits the large one.
+const fn launches_fit(width: usize, small: usize, large: usize) -> bool {
+    width > 0 && small > 0 && small <= large
+}
+
 /// Construct a stateless vision encoder entry for canonical HBM encoder `E`.
 pub(crate) fn serve_vision<E>(
     checkpoint: Checkpoint,
     scope: &'static str,
 ) -> Box<dyn ErasedEncoder<Image>>
 where
-    E: multimodal::RowEncoder + multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
+    E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
-        + Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::LargeRows>, Output = ()>,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
+        + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     const {
-        assert!(
-            <E as multimodal::Vision>::Patch::SIZE > 0,
-            "vision patch width must be positive"
-        );
-        assert!(
-            <E as multimodal::Vision>::SmallRows::SIZE > 0,
-            "vision small launch row count must be positive"
-        );
-        assert!(
-            <E as multimodal::Vision>::SmallRows::SIZE
-                <= <E as multimodal::Vision>::LargeRows::SIZE,
-            "vision small launch row count must not exceed large launch row count"
-        );
+        assert!(launches_fit(
+            E::Patch::SIZE,
+            E::SmallRows::SIZE,
+            E::LargeRows::SIZE
+        ))
     }
     Box::new(TypedEncoder::<E, Image> {
         state: State::Storage(checkpoint.into()),
         scope,
-        input_width: <E as multimodal::Vision>::Patch::SIZE,
+        input_width: E::Patch::SIZE,
         embed: embed_vision::<E>,
     })
 }
@@ -88,32 +81,25 @@ pub(crate) fn serve_audio<E>(
     scope: &'static str,
 ) -> Box<dyn ErasedEncoder<Clip>>
 where
-    E: multimodal::RowEncoder + multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
+    E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
     E::In<Lazy>: Load,
     E::In<Delta>: Load,
     E::In<Staged>: Send + Sync + 'static,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
-    for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
-        + Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::LargeRows>, Output = ()>,
+    for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
+        + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     const {
-        assert!(
-            <E as multimodal::Audio>::Samples::SIZE > 0,
-            "audio frame width must be positive"
-        );
-        assert!(
-            <E as multimodal::Audio>::SmallRows::SIZE > 0,
-            "audio small launch row count must be positive"
-        );
-        assert!(
-            <E as multimodal::Audio>::SmallRows::SIZE <= <E as multimodal::Audio>::LargeRows::SIZE,
-            "audio small launch row count must not exceed large launch row count"
-        );
+        assert!(launches_fit(
+            E::Samples::SIZE,
+            E::SmallRows::SIZE,
+            E::LargeRows::SIZE
+        ))
     }
     Box::new(TypedEncoder::<E, Clip> {
         state: State::Storage(checkpoint.into()),
         scope,
-        input_width: <E as multimodal::Audio>::Samples::SIZE,
+        input_width: E::Samples::SIZE,
         embed: embed_audio::<E>,
     })
 }
@@ -124,7 +110,7 @@ struct TypedEncoder<E: Transfer, Input> {
     state: Weights<E>,
     scope: &'static str,
     input_width: usize,
-    embed: EmbedFn<E, Input>,
+    embed: for<'a> fn(&'a E, &'a mut Device, &'a [Input]) -> Embedding<'a>,
 }
 
 impl<E: Transfer, Input> TypedEncoder<E, Input> {
@@ -151,7 +137,7 @@ where
     }
 
     fn output_width(&self) -> usize {
-        <E as multimodal::RowEncoder>::Text::SIZE
+        E::Text::SIZE
     }
 
     fn to_host(&self, device: Option<&mut Device>) -> Result<Box<dyn ErasedEncoder<Input>>, Error> {
@@ -175,7 +161,7 @@ where
                 checkpoint::to_hbm::<E>(&storage, device)?
             }
             State::Host(encoder) => checkpoint::upload::<E>(encoder, device)?,
-            State::Dram(_) => unreachable!("HBM encoder is already in HBM"),
+            State::Dram(_) => unreachable!("a loaded encoder is already on a device"),
         };
         Ok(Box::new(self.with(State::Dram(HbmWeights::new(encoder)))))
     }
@@ -219,11 +205,7 @@ where
         }
     }
 
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        inputs: &'a [Input],
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>> {
+    fn embed<'a>(&'a self, device: &'a mut Device, inputs: &'a [Input]) -> Embedding<'a> {
         let State::Dram(weights) = &self.state else {
             unreachable!("HBM memory holds device weights");
         };
@@ -245,33 +227,24 @@ fn launch_chunks<Input: M>(
         .collect()
 }
 
-fn embed_vision<'a, E>(
-    encoder: &'a E,
-    device: &'a mut Device,
-    images: &'a [Image],
-) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
+fn embed_vision<'a, E>(encoder: &'a E, device: &'a mut Device, images: &'a [Image]) -> Embedding<'a>
 where
-    E: multimodal::RowEncoder + multimodal::Vision + Transfer<In<Dram> = E> + Sync + 'static,
+    E: multimodal::Vision + Transfer<In<Dram> = E> + Sync + 'static,
     for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
-    for<'b, 'x, 's> E::In<&'b Dram>: Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::SmallRows>, Output = ()>
-        + Module<VisionInput<'x, 's, E, <E as multimodal::Vision>::LargeRows>, Output = ()>,
+    for<'b, 'x, 's> E::In<&'b Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
+        + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     Box::pin(async move {
         validate_positions(
             images.iter().flat_map(|image| image.positions.iter()),
-            <E as multimodal::Vision>::Positions::SIZE,
+            E::Positions::SIZE,
         )?;
         let patches = (images.iter())
-            .map(Image::patches::<Symbol<<E as multimodal::Vision>::Patch>>)
+            .map(Image::patches::<Symbol<E::Patch>>)
             .collect::<Result<Vec<_>, _>>()?;
         let counts: Vec<_> = patches.iter().map(Rows::len).collect();
-        let packed = launches(
-            counts.iter().copied(),
-            <E as multimodal::Vision>::LargeRows::SIZE,
-        );
-        let mut output = output_buffers::<Symbol<<E as multimodal::RowEncoder>::Text>>(
-            device, &counts, &packed,
-        )?;
+        let packed = launches(counts.iter().copied(), E::LargeRows::SIZE);
+        let mut output = output_buffers::<Symbol<E::Text>>(device, &counts, &packed)?;
         for launch in &packed {
             let chunks = launch_chunks(&patches, launch)?;
             let items: Vec<_> = launch
@@ -280,68 +253,52 @@ where
                 .zip(&chunks)
                 .map(|(item, chunk)| (chunk, &images[item.item].positions[item.rows.clone()]))
                 .collect();
-            let rows = if launch.rows <= <E as multimodal::Vision>::SmallRows::SIZE {
-                embed_patches::<E, <E as multimodal::Vision>::SmallRows>(encoder, device, &items)
-                    .await?
+            let rows = if launch.rows <= E::SmallRows::SIZE {
+                embed_patches::<E, E::SmallRows>(encoder, device, &items).await?
             } else {
-                embed_patches::<E, <E as multimodal::Vision>::LargeRows>(encoder, device, &items)
-                    .await?
+                embed_patches::<E, E::LargeRows>(encoder, device, &items).await?
             };
             keep_rows(device, launch, rows, &mut output)?;
         }
-        output_tensors::<Symbol<<E as multimodal::RowEncoder>::Text>>(output, &counts)
+        output_tensors::<Symbol<E::Text>>(output, &counts)
     })
 }
 
-fn embed_audio<'a, E>(
-    encoder: &'a E,
-    device: &'a mut Device,
-    clips: &'a [Clip],
-) -> Pin<Box<dyn Future<Output = Result<Vec<Tensor>, Error>> + Send + 'a>>
+fn embed_audio<'a, E>(encoder: &'a E, device: &'a mut Device, clips: &'a [Clip]) -> Embedding<'a>
 where
-    E: multimodal::RowEncoder + multimodal::Audio + Transfer<In<Dram> = E> + Sync + 'static,
+    E: multimodal::Audio + Transfer<In<Dram> = E> + Sync + 'static,
     for<'b> E::In<&'b Dram>: DeviceSend + Send + Sync,
-    for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::SmallRows>, Output = ()>
-        + Module<AudioInput<'x, 's, E, <E as multimodal::Audio>::LargeRows>, Output = ()>,
+    for<'b, 'x, 's> E::In<&'b Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
+        + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
 {
     Box::pin(async move {
         let frames = (clips.iter())
-            .map(Clip::frames::<Symbol<<E as multimodal::Audio>::Samples>>)
+            .map(Clip::frames::<Symbol<E::Samples>>)
             .collect::<Result<Vec<_>, _>>()?;
         let counts: Vec<_> = frames.iter().map(Rows::len).collect();
-        let packed = launches(
-            counts.iter().copied(),
-            <E as multimodal::Audio>::LargeRows::SIZE,
-        );
-        let mut output = output_buffers::<Symbol<<E as multimodal::RowEncoder>::Text>>(
-            device, &counts, &packed,
-        )?;
+        let packed = launches(counts.iter().copied(), E::LargeRows::SIZE);
+        let mut output = output_buffers::<Symbol<E::Text>>(device, &counts, &packed)?;
         for launch in &packed {
             let chunks = launch_chunks(&frames, launch)?;
             let items: Vec<_> = chunks.iter().collect();
-            let rows = if launch.rows <= <E as multimodal::Audio>::SmallRows::SIZE {
-                embed_frames::<E, <E as multimodal::Audio>::SmallRows>(encoder, device, &items)
-                    .await?
+            let rows = if launch.rows <= E::SmallRows::SIZE {
+                embed_frames::<E, E::SmallRows>(encoder, device, &items).await?
             } else {
-                embed_frames::<E, <E as multimodal::Audio>::LargeRows>(encoder, device, &items)
-                    .await?
+                embed_frames::<E, E::LargeRows>(encoder, device, &items).await?
             };
             keep_rows(device, launch, rows, &mut output)?;
         }
-        output_tensors::<Symbol<<E as multimodal::RowEncoder>::Text>>(output, &counts)
+        output_tensors::<Symbol<E::Text>>(output, &counts)
     })
 }
 
 async fn embed_patches<E, R>(
     encoder: &E,
     device: &mut Device,
-    items: &[(
-        &Rows<bf16, Symbol<<E as multimodal::Vision>::Patch>>,
-        &[[i32; 2]],
-    )],
-) -> Result<Vec<Rows<bf16, Symbol<<E as multimodal::RowEncoder>::Text>>>, Error>
+    items: &[(&Rows<bf16, Symbol<E::Patch>>, &[[i32; 2]])],
+) -> Result<Vec<Rows<bf16, Symbol<E::Text>>>, Error>
 where
-    E: multimodal::RowEncoder + multimodal::Vision + Transfer<In<Dram> = E> + Sync,
+    E: multimodal::Vision + Transfer<In<Dram> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
@@ -349,12 +306,10 @@ where
     let offsets = |coordinate: multimodal::Coordinate| {
         let positions = items.iter().flat_map(|(_, positions)| positions.iter());
         let mut offsets: Vec<i32> = positions
-            .map(|xy| {
-                <E as multimodal::Vision>::offset(xy[coordinate.index()] as usize, coordinate)
-            })
+            .map(|xy| E::offset(xy[coordinate.index()] as usize, coordinate))
             .collect();
         // Unused patch rows are independent, but their offsets still index the position table.
-        offsets.resize(R::SIZE, <E as multimodal::Vision>::offset(0, coordinate));
+        offsets.resize(R::SIZE, E::offset(0, coordinate));
         HostTensor::<i32, m![R]>::from_vec(offsets)
     };
     let (x, y) = (
@@ -363,44 +318,37 @@ where
     );
     let inputs: Vec<_> = items.iter().map(|(patches, _)| *patches).collect();
     let launch = Launch::new::<R, _>(device, &inputs)?;
-    let x: Offsets<R> = x
-        .to_hbm(&mut device.pdma)
-        .await
-        .map_err(Error::device("encoder"))?;
-    let y: Offsets<R> = y
-        .to_hbm(&mut device.pdma)
-        .await
-        .map_err(Error::device("encoder"))?;
-    let patches: LaunchTensor<R, <E as multimodal::Vision>::Patch> = alias(&launch.input, ..)?;
-    let mut rows: LaunchTensor<R, <E as multimodal::RowEncoder>::Text> = alias(&launch.output, ..)?;
+    let x: Offsets<R> = x.to_hbm(&mut device.pdma).await?;
+    let y: Offsets<R> = y.to_hbm(&mut device.pdma).await?;
+    let patches: LaunchTensor<R, E::Patch> = alias(&launch.input, ..)?;
+    let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
     let model = checkpoint::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
-    let mut state = <E as multimodal::Vision>::VisionState::default();
+    let mut state = E::VisionState::default();
     furiosa_opt_std::prelude::launch(forward, (device, &model, (input, &mut state)))
         .output(&mut ())
         .submit()
         .accepted()
-        .map(drop)
-        .map_err(Error::device("encoder"))?;
+        .map(drop)?;
     launch.rows()
 }
 
 async fn embed_frames<E, R>(
     encoder: &E,
     device: &mut Device,
-    items: &[&Rows<bf16, Symbol<<E as multimodal::Audio>::Samples>>],
-) -> Result<Vec<Rows<bf16, Symbol<<E as multimodal::RowEncoder>::Text>>>, Error>
+    items: &[&Rows<bf16, Symbol<E::Samples>>],
+) -> Result<Vec<Rows<bf16, Symbol<E::Text>>>, Error>
 where
-    E: multimodal::RowEncoder + multimodal::Audio + Transfer<In<Dram> = E> + Sync,
+    E: multimodal::Audio + Transfer<In<Dram> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
     for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, R>, Output = ()>,
 {
     let launch = Launch::new::<R, _>(device, items)?;
-    let frames: LaunchTensor<R, <E as multimodal::Audio>::Samples> = alias(&launch.input, ..)?;
-    let mut rows: LaunchTensor<R, <E as multimodal::RowEncoder>::Text> = alias(&launch.output, ..)?;
+    let frames: LaunchTensor<R, E::Samples> = alias(&launch.input, ..)?;
+    let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
     let model = checkpoint::borrow::<E>(encoder);
-    let mut state = <E as multimodal::Audio>::AudioState::default();
+    let mut state = E::AudioState::default();
     furiosa_opt_std::prelude::launch(
         forward,
         (device, &model, ((&frames, &mut rows), &mut state)),
@@ -408,8 +356,7 @@ where
     .output(&mut ())
     .submit()
     .accepted()
-    .map(drop)
-    .map_err(Error::device("encoder"))?;
+    .map(drop)?;
     launch.rows()
 }
 
@@ -433,17 +380,13 @@ impl<Text: M> Launch<Text> {
                 Some(start..*at)
             })
             .collect();
-        let input = HbmBuffer::alloc(device, R::SIZE * row).map_err(Error::device("encoder"))?;
+        let input = HbmBuffer::alloc(device, R::SIZE * row)?;
         let mut targets = (ranges.iter())
             .map(|range| input.alias(range.start * row..range.end * row))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(Error::device("encoder"))?;
+            .collect::<Result<Vec<_>, _>>()?;
         let sources = items.iter().map(|rows| rows.buffer());
-        copy_buffers(device, sources.zip(&mut targets))
-            .map(drop)
-            .map_err(Error::device("encoder"))?;
-        let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())
-            .map_err(Error::device("encoder"))?;
+        copy_buffers(device, sources.zip(&mut targets)).map(drop)?;
+        let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, Text>::bytes())?;
         Ok(Self {
             input,
             output,
@@ -478,9 +421,7 @@ fn output_buffers<Text: M>(
         .iter()
         .zip(pieces)
         .map(|(&count, pieces)| match (count, pieces) {
-            (0, 0) => HbmBuffer::alloc(device, 0usize)
-                .map(|buffer| OutputSlot::Single(Some(buffer)))
-                .map_err(Error::device("encoder")),
+            (0, 0) => Ok(OutputSlot::Single(Some(HbmBuffer::alloc(device, 0usize)?))),
             (0, _) => panic!("zero-row encoder item must not have launch rows"),
             (_, 0) => panic!("non-empty encoder item has no launch rows"),
             (_, 1) => Ok(OutputSlot::Single(None)),
@@ -488,9 +429,7 @@ fn output_buffers<Text: M>(
                 let size = count.checked_mul(bytes).ok_or_else(|| {
                     Error::InvalidInput("media output size overflows usize".into())
                 })?;
-                HbmBuffer::alloc(device, size)
-                    .map(OutputSlot::Split)
-                    .map_err(Error::device("encoder"))
+                Ok(OutputSlot::Split(HbmBuffer::alloc(device, size)?))
             }
         })
         .collect()
@@ -523,15 +462,13 @@ fn keep_rows<Text: M>(
                 // Split-item allocation checked count * row_bytes; launch ranges fit that count.
                 let start = item.rows.start * row_bytes;
                 let end = item.rows.end * row_bytes;
-                targets.push(buffer.alias(start..end).map_err(Error::device("encoder"))?);
+                targets.push(buffer.alias(start..end)?);
                 sources.push(rows.into_buffer());
             }
         }
     }
     if !sources.is_empty() {
-        copy_buffers(device, sources.iter().zip(&mut targets))
-            .map(drop)
-            .map_err(Error::device("encoder"))?;
+        copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
     }
     Ok(())
 }
@@ -659,8 +596,7 @@ mod tests {
         assert_eq!(packed.len(), 1);
 
         let mut slots = output_buffers::<m![4]>(&mut device, &counts, &packed)?;
-        let output = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())
-            .map_err(Error::device("encoder"))?;
+        let output = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())?;
         let produced = vec![Rows::<bf16, m![4]>::new(&output, 0..5)?];
         keep_rows(&mut device, &packed[0], produced, &mut slots)?;
         let tensors = output_tensors::<m![4]>(slots, &counts)?;

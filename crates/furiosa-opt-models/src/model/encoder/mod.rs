@@ -17,7 +17,7 @@ mod run;
 pub(crate) use run::{CHIPS, serve_audio, serve_vision};
 
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, View};
+use crate::checkpoint::{Checkpoint, View};
 use crate::registry::{self, ErasedEncoder, Implementation};
 use crate::tensor::Rows;
 use crate::{Dtype, HostMemory, Tensor, device, host};
@@ -219,14 +219,13 @@ fn open<Input>(
         .transpose()?;
     let source = checkpoint.view();
     let (architecture, implementations) = registry::resolve_architecture(source, named)?;
-    let precision = checkpoint::precision(source, true)?;
     let (implementation, scope) =
         Implementation::choose_encoder(architecture, implementations, source)?;
     let chips = implementation.chips();
-    if asked.is_some_and(|asked| asked.get() != chips) {
+    if let Some(asked) = asked.filter(|asked| asked.get() != chips) {
         return Err(Error::Unsupported {
             name: "chips".into(),
-            reason: "every implementation runs on one chip".into(),
+            reason: format!("the {architecture} encoder spans {chips}, not {asked}"),
         });
     }
     let backend =
@@ -237,7 +236,7 @@ fn open<Input>(
     let spec = Spec {
         architecture,
         size: implementation.size(),
-        precision,
+        precision: Dtype::Bf16,
         chips,
         input: backend.input_width(),
         output: backend.output_width(),
