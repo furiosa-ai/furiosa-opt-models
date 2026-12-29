@@ -720,9 +720,8 @@ mod tests {
     /// Qwen3-0.6B's key and value heads.
     const KV_HEADS: usize = 8;
 
-    /// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
-    /// quantization, as torch's quantizer of each framework gives them: of the joined query, key
-    /// and value projection (rows joined head by head), the output, gate, up and down projections.
+    /// FNV-1a 64 digests of layer 0's codes and FP32 row scales from each framework's torch quantizer:
+    /// of the query, key and value rows joined head by head, then output, gate, up and down.
     const LAYER: [[(u64, u64); 5]; 2] = [
         [
             (9294998295025189955, 11282888862993146661),
@@ -859,10 +858,8 @@ mod tests {
             .collect()
     }
 
-    /// Layer 0's projections, quantized at load, hold torch's codes and scales in HBM: vLLM's
-    /// tensor scale shared by the query, key and value rows and by gate and up, SGLang's channel
-    /// scales.
-    /// The gate and up projections a decoder joins hold the rows of both in turn.
+    /// Projections quantized at load hold the codes and scales of each framework's torch quantizer
+    /// in HBM, and a joined gate and up projection holds the rows of both in turn.
     #[test]
     fn holds_the_codes_and_scales_of_each_quantizer() {
         let checkpoint = checkpoint();
@@ -901,6 +898,7 @@ mod tests {
         }
     }
 
+    /// Each chip's grouped blocks, transposed back by the tensor library, hold its stored bits.
     #[test]
     fn packing_preserves_coefficients_on_each_chip() {
         axes![In = 128, Out = 2048];

@@ -755,6 +755,7 @@ mod tests {
         }
     }
 
+    /// A component's config with another value than the compiled one is unsupported by that field.
     #[test]
     fn checks_every_value_a_component_compiles() {
         let documents = documents().configs;
@@ -860,6 +861,7 @@ mod tests {
         }
     }
 
+    /// Latent statistics of another length or a deviation that is not positive are invalid.
     #[test]
     fn latent_statistics_are_whole_and_finite() {
         let source = documents().configs["video_vae/config.json"].clone();
@@ -884,6 +886,7 @@ mod tests {
         assert_eq!(video(&document).unwrap().mean[0], 0.12345678901234568);
     }
 
+    /// The published pipeline gives each component's weights under the folder that stores them.
     #[test]
     fn reads_the_weights_at_their_stored_prefixes() {
         let inputs = Inputs::read(documents().view()).unwrap();
@@ -896,6 +899,7 @@ mod tests {
         assert_eq!(inputs.audio.std, [1.0; 32]);
     }
 
+    /// An absent component declaration or document is `Missing` by its name.
     #[test]
     fn requires_every_declaration_and_document() {
         for value in [None, Some(Value::Null), Some(json!([null, null]))] {
@@ -918,6 +922,7 @@ mod tests {
         }
     }
 
+    /// Another component class is invalid by its declaration, and a refused value by its document.
     #[test]
     fn validates_component_classes_and_locates_errors() {
         for component in ["transformer", "text_encoder", "video_vae", "audio_vae"] {
@@ -959,6 +964,7 @@ mod tests {
         }
     }
 
+    /// `subfolder` and `source_path` move where a component's documents and weights are read.
     #[test]
     fn resolves_modular_folders_and_sources_without_renaming_tensors() {
         let mut checkpoint = documents();
@@ -994,6 +1000,7 @@ mod tests {
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
     }
 
+    /// A path that is not one plain folder name and a malformed declaration are refused by name.
     #[test]
     fn refuses_expanded_paths_and_malformed_component_declarations() {
         for path in [
