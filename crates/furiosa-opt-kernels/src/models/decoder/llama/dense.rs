@@ -247,46 +247,6 @@ pub mod llama3_8b {
     impl LlamaConfig<DEPTH> for Size {
         type Spec = Spec;
     }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
-    }
 }
 
 /// Mistral 7B: Llama 3 8B's widths over its own vocabulary.
@@ -374,45 +334,5 @@ pub mod mistral_7b {
 
     impl LlamaConfig<DEPTH> for Size {
         type Spec = Spec;
-    }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
     }
 }

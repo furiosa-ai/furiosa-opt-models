@@ -245,6 +245,7 @@ pub type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
 impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Optimized<&ForCausalLM> {
     type Output = Tokens;
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,

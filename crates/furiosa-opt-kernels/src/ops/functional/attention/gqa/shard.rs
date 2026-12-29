@@ -268,6 +268,7 @@ pub(crate) trait Partition: Sized {
         .forward(device, (a.view(), b.view(), (), partial));
     }
 
+    #[inline]
     fn fold(
         device: &mut Device,
         carry: &Partial<Self>,

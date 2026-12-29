@@ -38,6 +38,7 @@ pub struct Model {
 impl Module<&mut Input> for Model {
     type Output = Output;
 
+    #[inline]
     fn forward(&self, device: &mut Device, input: &mut Input) -> Output {
         let mask: Bias = self.mask.forward(&mut *device, &input.valid);
         let attention = attention::Context {
@@ -76,6 +77,7 @@ pub struct FinalNorm(pub Norm);
 impl Module<Features> for FinalNorm {
     type Output = Features;
 
+    #[inline]
     fn forward(&self, device: &mut Device, input: Features) -> Features {
         self.0.forward(device, &input)
     }
@@ -101,6 +103,7 @@ pub struct Embedding {
 impl Module<(&Pixels, &Aspect)> for Embedding {
     type Output = Features;
 
+    #[inline]
     fn forward(&self, device: &mut Device, (pixels, aspect): (&Pixels, &Aspect)) -> Features {
         let hidden = self.patch.forward(&mut *device, pixels);
         let hidden = self.tiles.forward(&mut *device, (&hidden, aspect));

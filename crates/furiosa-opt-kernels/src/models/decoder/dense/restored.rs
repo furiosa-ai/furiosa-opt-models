@@ -14,10 +14,7 @@ use super::{
     KeyE, KeyS, Many, Mode, Multiply, OutputE, OutputS, QWidth, QueryE, QueryS, Spec,
 };
 use crate::Module;
-use crate::models::decoder::{
-    self, Decode, Geometry, Head, KvHeads, form, qwen3,
-    serve::{HiddenHbm, SCALE},
-};
+use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form, qwen3, serve::SCALE};
 use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language;
@@ -766,36 +763,6 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Config<EPSILON>, const DEPTH: usize, const 
         },
     );
     model.lm_head.read(device, &head, selected, tokens);
-}
-
-/// Runs a restored-NVFP4 layer stack alone.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
-    device: &mut Device,
-    stack: &Stack<C, DEPTH, EPSILON>,
-    rows: &crate::tensor::scalar::Value,
-    input: &HiddenHbm<C::Size>,
-    rotation: &crate::ops::functional::rotary::Rotation<Head, Chip, decoder::Capacity<C::Size>>,
-    blocks: &mut crate::tensor::cache::Blocks<KvHeads, Head>,
-    slots: &HbmTensor<i32, Chip, m![{ Symbol<<C::Size as Decode>::Reach> }]>,
-    work: &decoder::serve::Work<C::Size>,
-) -> HiddenHbm<C::Size> {
-    decoder::serve::run_layers::<C::Size, Stack<C, DEPTH, EPSILON>, DEPTH>(
-        device,
-        stack,
-        rows,
-        input,
-        rotation,
-        blocks,
-        slots,
-        work,
-        |device, stack, hidden, launch| {
-            super::layer::forward::<Restored<C, EPSILON>, DEPTH, EPSILON>(
-                device, stack, hidden, launch,
-            )
-        },
-    )
 }
 
 #[inline]

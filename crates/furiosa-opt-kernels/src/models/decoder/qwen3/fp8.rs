@@ -12,17 +12,19 @@ pub use crate::models::decoder::channel_fp8::{
     Projections, QCodes, QE, QS, QWeight, QWidth, Reach, Sequences, Slots, Waves, Windows,
 };
 use crate::models::decoder::serve::{self as driver, SCALE};
-use crate::models::decoder::{self, Geometry, Head, form::BlockScaled, qwen3::LmHead};
+use crate::models::decoder::{self, Geometry, Head, KvHeads, form::BlockScaled, qwen3::LmHead};
 use crate::modules::attention::NormalizedQkv;
 use crate::ops::functional::normalization::RmsNorm;
+use crate::ops::functional::rotary::Rotation;
 use crate::ops::primitives::Contramap;
 use crate::ops::primitives::method::{Direct, Sub, Target, Tdma};
 use crate::tensor::{
+    cache::Blocks,
     memory::{Hbm, Layered, Memory},
     parallel::Chip,
+    scalar::Value,
 };
 use crate::{Module, Optimized};
-pub use serve::layers;
 
 pub type Size = super::Size<"8B">;
 pub type Intermediate = <Size as Geometry>::Intermediate;
@@ -151,30 +153,32 @@ impl<'i, 'a, 's, 'b>
     }
 }
 
-pub mod serve {
-    use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Spec, Stack, Work};
-    use crate::models::decoder::{Head, KvHeads, channel_fp8};
-    use crate::ops::functional::rotary::Rotation;
-    use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
-    use furiosa_opt_std::prelude::*;
-
-    /// The device entrypoint of the layer stack alone: the live `rows` of `input` through every layer.
-    #[device(chip = 1)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn layers(
-        device: &mut Device,
-        stack: &Stack<DEPTH>,
-        rows: &Value,
-        input: &HiddenHbm,
-        rotation: &Rotation<Head, Chip, Capacity>,
-        blocks: &mut Blocks<KvHeads, Head>,
-        slots: &HbmTensor<i32, Chip, m![Reach]>,
-        work: &Work,
-    ) -> HiddenHbm {
-        channel_fp8::run_layers::<Spec, DEPTH, EPSILON>(
-            device, stack, rows, input, rotation, blocks, slots, work,
-        )
-    }
+/// Runs the layer stack alone over the live `rows` of `input`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn layers(
+    device: &mut Device,
+    stack: &Stack<DEPTH>,
+    rows: &Value,
+    input: &HiddenHbm,
+    rotation: &Rotation<Head, Chip, Capacity>,
+    blocks: &mut Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![Reach]>,
+    work: &Work,
+) -> HiddenHbm {
+    driver::run_layers::<Size, _, DEPTH>(
+        device,
+        stack,
+        rows,
+        input,
+        rotation,
+        blocks,
+        slots,
+        work,
+        |device, stack, hidden, launch| {
+            channel_fp8::layer::forward::<Spec, DEPTH, EPSILON>(device, stack, hidden, launch)
+        },
+    )
 }
 
 const _: usize = SCALE;

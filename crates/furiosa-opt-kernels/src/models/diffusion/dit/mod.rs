@@ -108,6 +108,7 @@ pub struct TimeEmbedding {
 impl<'x> Module<&'x ScalarTensor> for TimeEmbedding {
     type Output = Vector<Hidden>;
 
+    #[inline]
     fn forward(&self, device: &mut Device, input: &'x ScalarTensor) -> Vector<Hidden> {
         let embedded = self.time.forward(&mut *device, input);
         self.mlp.forward(device, &embedded)
@@ -123,6 +124,7 @@ pub type Conditioning = language::ConditionedEmbedding<
 impl Module<&ConditioningInput<'_>> for Conditioning {
     type Output = Vector<Hidden>;
 
+    #[inline]
     fn forward(&self, device: &mut Device, input: &ConditioningInput<'_>) -> Self::Output {
         self.forward(device, (input.time, input.label))
     }
@@ -178,6 +180,7 @@ pub struct Context {
 impl Module<&mut Context> for Model {
     type Output = Prediction;
 
+    #[inline]
     fn forward(&self, device: &mut Device, context: &mut Context) -> Prediction {
         let (time, label) = &context.condition;
         self.forward(device, (&context.sample, (label, time)))

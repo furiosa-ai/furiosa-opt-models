@@ -666,6 +666,7 @@ struct Limits {
 }
 
 impl Limits {
+    #[inline]
     fn land(device: &mut Device, pages: &AttnPages, (keys, rows): (usize, usize)) -> Self {
         let base = keys.min(rows);
         let (keys, rows) = (keys - base, rows - base);
@@ -679,6 +680,7 @@ impl Limits {
     }
 
     /// Tags the keys after each row.
+    #[inline]
     fn tag(
         &self,
         device: &mut Device,
@@ -1044,6 +1046,7 @@ fn first_fill(rows: &QHbm<MaxRows>) -> QHbm<Wide> {
     }
 }
 
+#[inline]
 fn send_coded(device: &mut Device, coded: &RowsAllDm<f8e4m3, Wide>, fill: usize) -> Coded {
     let mut own = HbmTensor::new();
     StageTile.forward(device, (coded, fill, &mut own));
@@ -1066,6 +1069,7 @@ fn land_hidden<C: M, B: M>(
     unsafe { out.reshape() }
 }
 
+#[inline]
 fn send_sums(device: &mut Device, y: &DownOutDm<Wide>) -> Sums {
     let (mut own, mut away) = (HbmTensor::new(), HbmTensor::new());
     SplitHalves.forward(device, (y, &mut own, &mut away));
@@ -1195,6 +1199,7 @@ fn attend_streamed<const ROWS: usize, Beside>(
 }
 
 /// Projects a chunk's attended rows and adds them to the residual.
+#[inline]
 fn project_heads(
     device: &mut Device,
     attended: &Attended,
@@ -1381,6 +1386,7 @@ fn attend_resident<const ROWS: usize>(
     out
 }
 
+#[inline]
 fn land_block(
     device: &mut Device,
     query: &HbmTensor<bf16, Chips, m![MaxRows, { Symbol<LocalKvHeads> }, Groups, Head]>,
@@ -1393,6 +1399,7 @@ fn land_block(
 }
 
 /// A block's first span, all of whose keys it sees: a sample of them sets the softmax base.
+#[inline]
 fn attend_sampled(
     device: &mut Device,
     (keys, values, queries): SpanOperands<'_>,
@@ -1425,6 +1432,7 @@ fn attend_sampled(
 }
 
 /// A block's later span, all of whose keys it sees.
+#[inline]
 fn attend_whole(
     device: &mut Device,
     (keys, values, queries): SpanOperands<'_>,
@@ -1449,6 +1457,7 @@ fn attend_whole(
 }
 
 /// A block's first span when it holds keys the block must not see.
+#[inline]
 fn attend_first(
     device: &mut Device,
     (keys, values, queries): SpanOperands<'_>,
@@ -1488,6 +1497,7 @@ fn attend_first(
 }
 
 /// A block's later span when it holds keys the block must not see.
+#[inline]
 fn attend_later(
     device: &mut Device,
     (keys, values, queries): SpanOperands<'_>,

@@ -20,9 +20,12 @@ mod trace;
 use std::path::PathBuf;
 
 use furiosa_opt_kernels::models::decoder::qwen3::fp8::{
-    Capacity, DEPTH, Hidden, HiddenHbm, Windows, layers as stack_layers,
+    self, Capacity, DEPTH, Hidden, HiddenHbm, Reach, Stack, Windows, Work,
 };
+use furiosa_opt_kernels::models::decoder::{Head, KvHeads};
 use furiosa_opt_kernels::ops::functional::attention::full::paged::chunks;
+use furiosa_opt_kernels::ops::functional::rotary::Rotation;
+use furiosa_opt_kernels::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
 use furiosa_opt_std::prelude::*;
 
 use checkpoint::Checkpoint;
@@ -35,6 +38,22 @@ type Failure = Box<dyn std::error::Error>;
 
 const WARMUP: usize = 2;
 const MIN_COSINE: f64 = 0.9997;
+
+/// The layer stack alone as one launch.
+#[device(chip = 1)]
+#[allow(clippy::too_many_arguments)]
+fn stack_layers(
+    device: &mut Device,
+    stack: &Stack<DEPTH>,
+    rows: &Value,
+    input: &HiddenHbm,
+    rotation: &Rotation<Head, Chip, Capacity>,
+    blocks: &mut Blocks<KvHeads, Head>,
+    slots: &HbmTensor<i32, Chip, m![Reach]>,
+    work: &Work,
+) -> HiddenHbm {
+    fp8::layers(device, stack, rows, input, rotation, blocks, slots, work)
+}
 
 /// The timed launches of a cell and its last output.
 struct Run {

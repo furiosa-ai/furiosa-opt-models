@@ -13,9 +13,7 @@ use super::{
     KeyE, KeyS, Many, Mode, Multiply, OutputE, OutputS, QueryE, QueryS, Spec,
 };
 use crate::Module;
-use crate::models::decoder::{
-    self, Decode, Geometry, Head, KvHeads, form::Affine, qwen3, serve::HiddenHbm,
-};
+use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form::Affine, qwen3};
 use crate::ops::functional::activation::swiglu::Down as SwiGluDown;
 use crate::ops::functional::normalization::RmsNorm;
 use crate::tensor::{
@@ -605,41 +603,4 @@ pub fn forward_classifier<
         },
     );
     classifier.score.read(device, &head, selected, scores);
-}
-
-/// Runs a BF16 layer stack alone.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn run_layers<C: Config<EPSILON>, const DEPTH: usize, const EPSILON: usize>(
-    device: &mut Device,
-    stack: &qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
-    rows: &crate::tensor::scalar::Value,
-    input: &HiddenHbm<C::Size>,
-    rotation: &crate::ops::functional::rotary::Rotation<Head, Chip, decoder::Capacity<C::Size>>,
-    blocks: &mut crate::tensor::cache::Blocks<KvHeads, Head>,
-    slots: &HbmTensor<i32, Chip, m![{ Symbol<<C::Size as Decode>::Reach> }]>,
-    work: &decoder::serve::Work<C::Size>,
-) -> HiddenHbm<C::Size>
-where
-    SwiGluDown<<C::Size as Geometry>::Intermediate>: AxisName,
-{
-    decoder::serve::run_layers::<
-        C::Size,
-        qwen3::Layer<C::Size, Affine, bf16, Layered<DEPTH, Hbm>>,
-        DEPTH,
-    >(
-        device,
-        stack,
-        rows,
-        input,
-        rotation,
-        blocks,
-        slots,
-        work,
-        |device, stack, hidden, launch| {
-            super::layer::forward::<Plain<C, EPSILON>, DEPTH, EPSILON>(
-                device, stack, hidden, launch,
-            )
-        },
-    )
 }

@@ -223,31 +223,3 @@ pub fn forward_lm<'i, 'a, 's, 'b, C: Spec, const DEPTH: usize, const EPSILON: us
         );
     model.lm_head.read(device, &head, selected, tokens);
 }
-
-/// Runs a channel-scaled FP8 layer stack alone over the live `rows` of `input`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn run_layers<C: Spec, const DEPTH: usize, const EPSILON: usize>(
-    device: &mut Device,
-    stack: &Stack<C, DEPTH, EPSILON>,
-    rows: &crate::tensor::scalar::Value,
-    input: &decoder::serve::HiddenHbm<C::Size>,
-    rotation: &crate::ops::functional::rotary::Rotation<Head, Chip, Capacity>,
-    blocks: &mut crate::tensor::cache::Blocks<KvHeads, Head>,
-    slots: &HbmTensor<i32, Chip, m![Reach]>,
-    work: &decoder::serve::Work<C::Size>,
-) -> decoder::serve::HiddenHbm<C::Size> {
-    decoder::serve::run_layers::<C::Size, Stack<C, DEPTH, EPSILON>, DEPTH>(
-        device,
-        stack,
-        rows,
-        input,
-        rotation,
-        blocks,
-        slots,
-        work,
-        |device, stack, hidden, launch| {
-            layer::forward::<C, DEPTH, EPSILON>(device, stack, hidden, launch)
-        },
-    )
-}

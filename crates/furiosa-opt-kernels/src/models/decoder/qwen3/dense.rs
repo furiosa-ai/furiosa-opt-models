@@ -259,46 +259,6 @@ pub mod b0_6 {
     impl QwenConfig<DEPTH> for Size {
         type Spec = Spec;
     }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
-    }
 }
 
 /// Qwen3-1.7B.
@@ -393,46 +353,6 @@ pub mod b1_7 {
 
     impl QwenConfig<DEPTH> for Size {
         type Spec = Spec;
-    }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
     }
 }
 
@@ -529,46 +449,6 @@ pub mod b4 {
     impl QwenConfig<DEPTH> for Size {
         type Spec = Spec;
     }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
-    }
 }
 
 /// Qwen3-8B.
@@ -663,46 +543,6 @@ pub mod b8 {
 
     impl QwenConfig<DEPTH> for Size {
         type Spec = Spec;
-    }
-
-    pub mod stack {
-        pub mod serve {
-            use super::super::{DEPTH, EPSILON, Size, Spec};
-            use crate::models::decoder::{
-                self, Decode, Head, KvHeads,
-                dense::affine,
-                form::Affine,
-                qwen3,
-                serve::{HiddenHbm, Work},
-            };
-            use crate::ops::functional::rotary::Rotation;
-            use crate::tensor::{
-                cache::Blocks,
-                memory::{Hbm, Layered},
-                parallel::Chip,
-                scalar::Value,
-            };
-            use furiosa_opt_std::prelude::*;
-
-            type Stack = qwen3::Layer<Size, Affine, bf16, Layered<DEPTH, Hbm>>;
-
-            #[device(chip = 1)]
-            #[allow(clippy::too_many_arguments)]
-            pub fn layers(
-                device: &mut Device,
-                stack: &Stack,
-                rows: &Value,
-                input: &HiddenHbm<Size>,
-                rotation: &Rotation<Head, Chip, decoder::Capacity<Size>>,
-                blocks: &mut Blocks<KvHeads, Head>,
-                slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size as Decode>::Reach> }]>,
-                work: &Work<Size>,
-            ) -> HiddenHbm<Size> {
-                affine::run_layers::<Spec, DEPTH, EPSILON>(
-                    device, stack, rows, input, rotation, blocks, slots, work,
-                )
-            }
-        }
     }
 }
 

@@ -158,6 +158,7 @@ impl Guidance for () {
 
     const PRESENT: bool = false;
 
+    #[inline]
     fn add(&self, _: &mut Device, (time, ()): (Vector, &())) -> Vector {
         time
     }
@@ -175,6 +176,7 @@ impl Guidance for TimeEmbedding {
 
     const PRESENT: bool = true;
 
+    #[inline]
     fn add(&self, device: &mut Device, (time, input): (Vector, &ScalarTensor)) -> Vector {
         let guidance = self.forward(&mut *device, input);
         Add.forward(device, (&time, &guidance))

@@ -56,6 +56,7 @@ impl
 {
     type Output = HbmTensor<bf16, m![1], m![Queries, Head]>;
 
+    #[inline]
     fn forward(
         &self,
         _: &mut Device,

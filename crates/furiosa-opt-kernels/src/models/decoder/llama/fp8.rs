@@ -23,7 +23,6 @@ use crate::tensor::{
     parallel::Chip,
 };
 use crate::{Module, Optimized};
-pub use serve::layers;
 
 /// A published Llama 3.1 checkpoint size of this form, by its hub spelling.
 pub type Size<const N: &'static str> = super::Size31<"FP8", N>;
@@ -145,31 +144,5 @@ impl<'i, 'a, 's, 'b>
         ),
     ) {
         channel_fp8::forward_lm::<Spec, DEPTH, EPSILON>(device, &self.0, args);
-    }
-}
-
-pub mod serve {
-    use super::{Capacity, DEPTH, EPSILON, HiddenHbm, Reach, Spec, Stack, Work};
-    use crate::models::decoder::{Head, KvHeads, channel_fp8};
-    use crate::ops::functional::rotary::Rotation;
-    use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
-    use furiosa_opt_std::prelude::*;
-
-    /// The device entrypoint of the layer stack alone: the live `rows` of `input` through every layer.
-    #[device(chip = 1)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn layers(
-        device: &mut Device,
-        stack: &Stack<DEPTH>,
-        rows: &Value,
-        input: &HiddenHbm,
-        rotation: &Rotation<Head, Chip, Capacity>,
-        blocks: &mut Blocks<KvHeads, Head>,
-        slots: &HbmTensor<i32, Chip, m![Reach]>,
-        work: &Work,
-    ) -> HiddenHbm {
-        channel_fp8::run_layers::<Spec, DEPTH, EPSILON>(
-            device, stack, rows, input, rotation, blocks, slots, work,
-        )
     }
 }

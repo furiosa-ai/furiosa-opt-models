@@ -69,6 +69,7 @@ impl Module<&Tokens> for Embed<'_, '_> {
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
+    #[inline]
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
@@ -95,6 +96,7 @@ impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
+    #[inline]
     fn forward(&self, device: &mut Device, (input, tokens): (HiddenChunk, &Tokens)) -> HiddenChunk {
         let context = attention::Context {
             positions: self.rotation,

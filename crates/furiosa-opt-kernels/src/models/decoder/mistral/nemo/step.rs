@@ -50,6 +50,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Optimized<&ForCausalLM>
 
     const TOPOLOGY: Topology = Topology { chips: 2, pes: 8 };
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,

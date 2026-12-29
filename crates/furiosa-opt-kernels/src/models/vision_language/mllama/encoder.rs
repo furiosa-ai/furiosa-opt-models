@@ -19,6 +19,7 @@ pub struct Encoder<'a> {
 impl Module<(&mut Input, &mut [text::Storage; 8])> for Encoder<'_> {
     type Output = ();
 
+    #[inline]
     fn forward(&self, device: &mut Device, (input, memory): (&mut Input, &mut [text::Storage; 8])) {
         let hidden = self.vision.forward(&mut *device, &mut input.vision);
         #[unroll]

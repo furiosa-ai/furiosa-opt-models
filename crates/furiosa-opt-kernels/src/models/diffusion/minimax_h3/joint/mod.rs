@@ -102,6 +102,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
     const TOPOLOGY: Topology = TOPOLOGY;
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,
@@ -1923,6 +1924,7 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
 
     const TOPOLOGY: Topology = TOPOLOGY;
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,
@@ -1982,6 +1984,7 @@ impl Module<(&Request, &Hidden)> for Leave {
 
     const TOPOLOGY: Topology = TOPOLOGY;
 
+    #[inline]
     fn forward(&self, device: &mut Device, (request, input): (&Request, &Hidden)) -> Packed {
         let row_tiles = request
             .local_rows

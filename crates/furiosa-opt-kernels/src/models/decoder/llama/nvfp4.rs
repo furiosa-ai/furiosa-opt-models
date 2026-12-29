@@ -132,36 +132,3 @@ impl<'i, 'a, 's, 'b>
         Optimized(&self.model).forward(device, args);
     }
 }
-
-pub mod stack {
-    pub mod serve {
-        use super::super::{DEPTH, EPSILON, Size, Spec};
-        use crate::models::decoder::{
-            self, Decode, Head, KvHeads,
-            dense::restored,
-            serve::{HiddenHbm, Work},
-        };
-        use crate::ops::functional::rotary::Rotation;
-        use crate::tensor::{cache::Blocks, parallel::Chip, scalar::Value};
-        use furiosa_opt_std::prelude::*;
-
-        type Stack = restored::Stack<Spec, DEPTH, EPSILON>;
-
-        #[device(chip = 1)]
-        #[allow(clippy::too_many_arguments)]
-        pub fn layers(
-            device: &mut Device,
-            stack: &Stack,
-            rows: &Value,
-            input: &HiddenHbm<Size<"8B">>,
-            rotation: &Rotation<Head, Chip, decoder::Capacity<Size<"8B">>>,
-            blocks: &mut Blocks<KvHeads, Head>,
-            slots: &HbmTensor<i32, Chip, m![{ Symbol<<Size<"8B"> as Decode>::Reach> }]>,
-            work: &Work<Size<"8B">>,
-        ) -> HiddenHbm<Size<"8B">> {
-            restored::run_layers::<Spec, DEPTH, EPSILON>(
-                device, stack, rows, input, rotation, blocks, slots, work,
-            )
-        }
-    }
-}

@@ -89,6 +89,7 @@ impl Module<(&joint::Request, &joint::PackedHbm, &joint::EmbeddedTimeHbm)>
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,

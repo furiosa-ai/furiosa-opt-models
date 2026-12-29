@@ -399,6 +399,7 @@ where
 
 /// `value` in every slice's vector registers: written in one slice a cluster, then copied by the
 /// switch ring, far cheaper than a DMA into each slice.
+#[inline]
 fn broadcast(
     device: &mut Device,
     value: &Scale,
