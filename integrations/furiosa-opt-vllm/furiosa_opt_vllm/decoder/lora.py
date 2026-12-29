@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    from furiosa_opt_vllm.decoder.admit import Root
+    from furiosa_opt_vllm.decoder.options import Root
 
 # The LoRA IDs a load keeps by default besides the pinned ones: none.
 NOTHING: Final[frozenset[int]] = frozenset()

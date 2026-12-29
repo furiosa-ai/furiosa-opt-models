@@ -14,13 +14,13 @@ from vllm.platforms import current_platform
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder import admit
+from furiosa_opt_vllm.decoder import options
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from furiosa_opt_vllm.checkpoint import Location
-    from furiosa_opt_vllm.decoder.admit import Options, Root
+    from furiosa_opt_vllm.decoder.options import Options, Root
 
 RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
 
@@ -46,16 +46,16 @@ class Decoder:
         with the options the platform checked at startup. Refuses a resolved `max_model_len` past
         the decoder's window."""
         settings = config.model_config
-        options = admit.options(config)
+        loads = options.options(config)
         located = checkpoint.located(settings, config.load_config.download_dir)
-        model = admit.root(located.mapped(), options)
+        model = options.root(located.mapped(), loads)
         window = model.spec.window
         if settings.max_model_len > window:
             raise Refused("max_model_len", f"requires max_model_len at most {window}")
         ranks = range(config.parallel_config.tensor_parallel_size)
         chips = [current_platform.device_id_to_physical_device_id(rank) for rank in ranks]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
-        released = cls(model, None, None, options, located, device, settings.get_vocab_size())
+        released = cls(model, None, None, loads, located, device, settings.get_vocab_size())
         return released.placed(model, staged=settings.enable_sleep_mode)
 
     def reopened(self) -> Root[engine.host.Storage]:

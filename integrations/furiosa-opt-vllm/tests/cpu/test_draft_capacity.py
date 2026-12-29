@@ -10,11 +10,12 @@ import pytest
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import draft as drafting
-from furiosa_opt_vllm.decoder.admit import Draft, Placement, Section, speculative
+from furiosa_opt_vllm.decoder.contracts import Placement, Section
 from furiosa_opt_vllm.decoder.draft import draft_device
 from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.sampling import RejectionSampler, Speculation
+from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

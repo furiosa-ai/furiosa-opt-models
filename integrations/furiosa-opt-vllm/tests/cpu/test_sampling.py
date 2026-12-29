@@ -20,9 +20,11 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-from furiosa_opt_vllm.decoder.admit import Section, greedy, speculative
+from furiosa_opt_vllm.decoder.admit import greedy
+from furiosa_opt_vllm.decoder.contracts import Section
 from furiosa_opt_vllm.decoder.runner import Causal, Logits
 from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, accepted, choose
+from furiosa_opt_vllm.decoder.speculative import speculative
 
 
 @pytest.mark.parametrize(

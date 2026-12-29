@@ -33,10 +33,12 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import cache, lora
-from furiosa_opt_vllm.decoder.admit import Section, greedy, speculative
+from furiosa_opt_vllm.decoder.admit import greedy
+from furiosa_opt_vllm.decoder.contracts import Section
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, choose
+from furiosa_opt_vllm.decoder.speculative import speculative
 from furiosa_opt_vllm.decoder.step import Step, Token, read, update
 
 if TYPE_CHECKING:
@@ -57,7 +59,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.kv_connector import KVConnector
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    from furiosa_opt_vllm.decoder.admit import Speculative
+    from furiosa_opt_vllm.decoder.speculative import Speculative
     from furiosa_opt_vllm.decoder.step import TokenScores
 
 # The memory vLLM's sleep mode releases, by the tag vLLM names it with.

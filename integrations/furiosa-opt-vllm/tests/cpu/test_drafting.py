@@ -19,7 +19,8 @@ from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
+from furiosa_opt_vllm.decoder.contracts import Section
+from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 TARGET: Final = "Qwen/Qwen3-0.6B"
 PARALLEL: Final = "amd/PARD-Qwen3-0.6B"

@@ -29,8 +29,9 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    from furiosa_opt_vllm.decoder.admit import Draft, Root
+    from furiosa_opt_vllm.decoder.options import Root
     from furiosa_opt_vllm.decoder.runner import Tag
+    from furiosa_opt_vllm.decoder.speculative import Draft
 
 
 def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:

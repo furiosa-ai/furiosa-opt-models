@@ -14,7 +14,8 @@ from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physic
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder import admit
+from furiosa_opt_vllm.decoder import admit, contracts, options
+from furiosa_opt_vllm.decoder.speculative import speculative
 
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
@@ -82,7 +83,7 @@ class FuriosaPlatform(Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         try:
-            section = admit.Section.parse(vllm_config)
+            section = contracts.Section.parse(vllm_config)
         except ValidationError as error:
             raise Refused(
                 "additional_config.furiosa",
@@ -91,11 +92,11 @@ class FuriosaPlatform(Platform):
                     for detail in error.errors()
                 ),
             ) from None
-        admit.offload(vllm_config)
-        for contract in admit.CONTRACTS:
+        contracts.offload(vllm_config)
+        for contract in contracts.CONTRACTS:
             if not contract.accepts(vllm_config):
                 raise Refused(contract.option, contract.requirement)
-        _ = admit.speculative(vllm_config, section)
+        _ = speculative(vllm_config, section)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
@@ -111,7 +112,7 @@ class FuriosaPlatform(Platform):
 
                 verify(vllm_config)
             else:
-                admit.verify(vllm_config)
+                options.verify(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 
@@ -189,14 +190,7 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        from vllm.sampling_params import SamplingParams
-
-        if isinstance(params, SamplingParams) and not admit.greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
-            )
-        if processed_inputs["type"] == "embeds":
-            raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
+        admit.validate_request(processed_inputs, params)
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
