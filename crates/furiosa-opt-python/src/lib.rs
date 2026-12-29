@@ -18,6 +18,8 @@
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
 //!   file that cannot be read.
 
+#![feature(adt_const_params)]
+
 use furiosa_opt_std::runtime::DeviceError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;

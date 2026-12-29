@@ -261,8 +261,6 @@ where
     }
 }
 
-type Part<C, T, B> = PerHead<Hidden, AttentionWidth, HeadWidth, C, T, B>;
-
 fn qkv_weights(
     loader: &mut Loader<'_>,
 ) -> Result<
