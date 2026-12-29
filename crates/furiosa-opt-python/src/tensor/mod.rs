@@ -39,6 +39,7 @@ use std::sync::Arc;
 mod device;
 mod dlpack;
 mod host;
+pub(crate) mod memory;
 
 pub(super) use device::{Context, Device, Placement};
 pub(super) use host::Submitted;
@@ -67,7 +68,7 @@ fn nbytes<X: models::Memory>(tensor: &models::Tensor<X>) -> usize {
 /// of one in `host.Dram`. A copy of its memory is refused with `BufferError` until every such export
 /// is released.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(super) struct Tensor(TensorMemory);
 
 #[gen_stub_pymethods]
@@ -124,7 +125,7 @@ impl Tensor {
     }
 
     /// Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
-    /// int32, the engine's index type, when every value is an integer and float32 otherwise.
+    /// int32, the index type of a call, when every value is an integer and float32 otherwise.
     ///
     /// Raises:
     ///     ValueError: The nesting is ragged, a value does not fit `dtype`, or `dtype` is
@@ -681,7 +682,7 @@ impl Tensor {
         }
     }
 
-    /// The host tensor's parts, for DLPack, which names no other memory of the engine.
+    /// The host tensor's parts, for DLPack, which names no other memory.
     fn exportable(&self) -> PyResult<(&HostView, &[usize], Dtype)> {
         self.as_host().map_err(|_| {
             PyTypeError::new_err("only a Tensor[host.Dram] exports DLPack; call to_host() first")

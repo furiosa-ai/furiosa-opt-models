@@ -2,18 +2,18 @@
 //! `Tensor[host.Dram]`.
 
 /// Memories the host reads.
-pub(super) mod host {
+pub(crate) mod host {
     use pyo3::prelude::*;
     use pyo3_stub_gen::derive::gen_stub_pyclass;
 
     /// A checkpoint's own bytes: a mapped file, or bytes given in its place.
     #[gen_stub_pyclass]
-    #[pyclass(frozen, module = "engine.host")]
+    #[pyclass(frozen, module = "furiosa_opt_models.host")]
     pub(crate) struct Storage;
 
     /// Host memory a transfer to a device reads.
     #[gen_stub_pyclass]
-    #[pyclass(frozen, module = "engine.host")]
+    #[pyclass(frozen, module = "furiosa_opt_models.host")]
     pub(crate) struct Dram;
 
     pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -24,13 +24,13 @@ pub(super) mod host {
 }
 
 /// Memories a device reads.
-pub(super) mod device {
+pub(crate) mod device {
     use pyo3::prelude::*;
     use pyo3_stub_gen::derive::gen_stub_pyclass;
 
     /// The device's own memory, its HBM.
     #[gen_stub_pyclass]
-    #[pyclass(frozen, module = "engine.device")]
+    #[pyclass(frozen, module = "furiosa_opt_models.device")]
     pub(crate) struct Dram;
 
     pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

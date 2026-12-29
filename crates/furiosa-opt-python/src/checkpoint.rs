@@ -1,7 +1,6 @@
 //! Checkpoints: the documents and named tensors of the package's `Checkpoint` dataclass, which a
 //! model root reads, and the submodule `checkpoint`, whose functions read each from a directory.
 
-use super::named_tensors;
 use crate::Error;
 use crate::tensor::Tensor;
 use furiosa_opt_models as models;
@@ -9,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use pyo3_stub_gen::{PyStubType, TypeInfo};
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -57,7 +57,7 @@ impl PyStubType for Checkpoint {
 /// Raises:
 ///     ValueError: A document is malformed.
 ///     OSError: The directory or a file cannot be read.
-#[gen_stub_pyfunction(module = "engine.checkpoint")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.checkpoint")]
 #[pyfunction]
 #[gen_stub(override_return_type(type_repr = "dict[str, typing.Any]", imports = ("typing",)))]
 fn configs(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Error> {
@@ -75,15 +75,32 @@ fn configs(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Erro
 /// Raises:
 ///     ValueError: A file is malformed, or two files hold one tensor.
 ///     OSError: The directory or a file cannot be read.
-#[gen_stub_pyfunction(module = "engine.checkpoint")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.checkpoint")]
 #[pyfunction]
-#[gen_stub(override_return_type(type_repr = "dict[str, engine.Tensor[engine.host.Storage]]", imports = ("engine",)))]
+#[gen_stub(override_return_type(type_repr = "dict[str, furiosa_opt_models.Tensor[furiosa_opt_models.host.Storage]]", imports = ("furiosa_opt_models",)))]
 fn tensors(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Error> {
     let tensors = PyDict::new(py);
     for (name, tensor) in py.detach(|| models::checkpoint::tensors(directory))? {
         tensors.set_item(name, Tensor::from_storage(tensor))?;
     }
     Ok(tensors)
+}
+
+type Stored = models::Tensor<models::host::Storage>;
+
+/// The tensors of the `dict` `tensors` by name, each as `read` stores it.
+pub(crate) fn named_tensors(
+    tensors: &Bound<'_, PyAny>,
+    read: impl Fn(&Tensor) -> PyResult<Stored>,
+) -> PyResult<BTreeMap<String, Stored>> {
+    tensors
+        .cast::<PyDict>()?
+        .iter()
+        .map(|(name, tensor)| {
+            let tensor = read(tensor.cast::<Tensor>()?.get())?;
+            Ok((name.extract::<String>()?, tensor))
+        })
+        .collect()
 }
 
 /// `json`, as Python's `json.dumps` writes it, parsed as the document `name`. Python spells an infinite float
@@ -110,12 +127,12 @@ fn parse_config<C: FromStr<Err: Display>>(name: &str, json: &str) -> Result<C, E
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use pyo3::exceptions::{PyTypeError, PyValueError};
 
     /// A scope that holds `Checkpoint(configs, tensors)`, as the package's dataclass, and `Tensor`.
-    pub(in crate::model) fn scope(py: Python<'_>) -> Bound<'_, PyDict> {
+    pub(crate) fn scope(py: Python<'_>) -> Bound<'_, PyDict> {
         let scope = PyDict::new(py);
         scope.set_item("Tensor", py.get_type::<Tensor>()).unwrap();
         let code = c"

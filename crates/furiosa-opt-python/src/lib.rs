@@ -9,44 +9,39 @@
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
 //!   weights in host memory, and `to_device(device)` loads them onto a device.
-//! - The submodule `decoder` holds the batches a decoder's calls take, and `decoder.cache` the caches
-//!   they attend to; `encoder` the
-//!   images and clips `Vision` and `Audio` take; `diffusion` the component views of a `Diffusion`
-//!   pipeline; `checkpoint` the functions that read a directory's documents and tensors.
+//! - The submodule `decoder` holds the batches a decoder's calls take, and `decoder.cache` the
+//!   caches they attend to; `encoder` the images and clips `Vision` and `Audio` take; `diffusion`
+//!   the component views of a `Diffusion` pipeline; `checkpoint` the functions that read a
+//!   directory's documents and tensors.
 //! - `Checkpoint` is a dataclass of the Python package; a root reads its `configs` and `tensors`.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a
 //!   file that cannot be read.
 
-use furiosa_opt_models as models;
 use furiosa_opt_std::runtime::DeviceError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+use pyo3_stub_gen::{StubGenConfig, StubInfo};
 use std::io::{self, ErrorKind};
 
-mod decoder;
-mod encoder;
-mod memory;
-mod model;
-mod stub;
+mod checkpoint;
+mod models;
 mod tensor;
 
-pub use stub::stub_info;
-
-/// Registers the engine's Python API.
+/// Registers the Python API.
 #[pymodule(name = "_native")]
 fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
     // Model
-    module.add_class::<model::Decoder>()?;
-    module.add_class::<model::CausalLM>()?;
-    module.add_class::<model::Classifier>()?;
-    module.add_class::<model::Adapter>()?;
-    module.add_class::<model::Diffusion>()?;
-    module.add_class::<model::Vision>()?;
-    module.add_class::<model::Audio>()?;
-    module.add_class::<model::Quantization>()?;
+    module.add_class::<models::Decoder>()?;
+    module.add_class::<models::CausalLM>()?;
+    module.add_class::<models::Classifier>()?;
+    module.add_class::<models::Adapter>()?;
+    module.add_class::<models::Diffusion>()?;
+    module.add_class::<models::Vision>()?;
+    module.add_class::<models::Audio>()?;
+    module.add_class::<models::Quantization>()?;
     // Memory
     module.add_class::<tensor::Placement>()?;
     module.add_class::<tensor::Device>()?;
@@ -58,15 +53,26 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let package = native
         .rsplit_once('.')
         .map_or(native, |(package, _)| package);
-    add_submodule(module, package, "host", memory::host::register)?;
-    add_submodule(module, package, "device", memory::device::register)?;
-    add_submodule(module, package, "checkpoint", model::checkpoint::register)?;
-    let decoder = add_submodule(module, package, "decoder", decoder::register)?;
+    add_submodule(module, package, "host", tensor::memory::host::register)?;
+    add_submodule(module, package, "device", tensor::memory::device::register)?;
+    add_submodule(module, package, "checkpoint", checkpoint::register)?;
+    let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");
-    add_submodule(&decoder, &parent, "cache", decoder::cache::register)?;
-    add_submodule(module, package, "encoder", encoder::register)?;
-    add_submodule(module, package, "diffusion", model::diffusion::register)?;
+    add_submodule(&decoder, &parent, "cache", models::decoder::cache::register)?;
+    add_submodule(module, package, "encoder", models::encoder::register)?;
+    add_submodule(module, package, "diffusion", models::diffusion::register)?;
     Ok(())
+}
+
+/// The stub information each binding registers as an `inventory` item, which only this crate, whose
+/// items they are, can gather; `src/bin/stub.rs` writes the package's `.pyi` files from it.
+pub fn stub_info() -> pyo3_stub_gen::Result<StubInfo> {
+    StubInfo::from_project_root(
+        "furiosa_opt_models".into(),
+        env!("CARGO_MANIFEST_DIR").into(),
+        false,
+        StubGenConfig::default(),
+    )
 }
 
 /// Adds the submodule `name`, whose classes `classes` adds, to `module`; Python imports it as
@@ -91,8 +97,8 @@ fn add_submodule<'py>(
     Ok(child)
 }
 
-/// An engine error, raised in Python by its cause as this module lists them, and a memory request
-/// the runtime refuses as `ValueError`; a Python error stays itself.
+/// An error of the models crate, raised in Python by its cause as this module lists them, and a
+/// memory request the runtime refuses as `ValueError`; a Python error stays itself.
 #[derive(Debug)]
 struct Error(Box<dyn std::error::Error + Send + Sync>);
 
@@ -110,22 +116,25 @@ impl From<Error> for PyErr {
             Err(error) => error,
         };
         let error: Box<dyn std::error::Error + Send + Sync> =
-            match error.downcast::<models::Error>() {
+            match error.downcast::<furiosa_opt_models::Error>() {
                 Ok(error) => match *error {
-                    models::Error::Missing(_)
-                    | models::Error::Unexpected(_)
-                    | models::Error::InvalidData { .. }
-                    | models::Error::InvalidInput(_) => return PyValueError::new_err(message),
-                    models::Error::Unsupported { .. } => {
+                    furiosa_opt_models::Error::Missing(_)
+                    | furiosa_opt_models::Error::Unexpected(_)
+                    | furiosa_opt_models::Error::InvalidData { .. }
+                    | furiosa_opt_models::Error::InvalidInput(_) => {
+                        return PyValueError::new_err(message);
+                    }
+                    furiosa_opt_models::Error::Unsupported { .. } => {
                         return PyNotImplementedError::new_err(message);
                     }
-                    models::Error::OutOfMemory(_) | models::Error::Internal(_) => {
+                    furiosa_opt_models::Error::OutOfMemory(_)
+                    | furiosa_opt_models::Error::Internal(_) => {
                         return PyRuntimeError::new_err(message);
                     }
                     // Raised by its kind, as a bare `io::Error` is.
-                    models::Error::Io(error) => error.into(),
+                    furiosa_opt_models::Error::Io(error) => error.into(),
                     // Raised by its source, as a bare runtime error is.
-                    models::Error::Device { source, .. } => source.into(),
+                    furiosa_opt_models::Error::Device { source, .. } => source.into(),
                     // A cause this module does not list.
                     _ => return PyRuntimeError::new_err(message),
                 },
@@ -159,9 +168,10 @@ impl From<Error> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     /// Each refusal reaches Python as the exception its cause names, with its message: invalid
-    /// input or data a `ValueError`, what the engine does not serve a `NotImplementedError`, a
+    /// input or data a `ValueError`, what no model serves a `NotImplementedError`, a
     /// device failure a `RuntimeError`, a file error its `OSError`; a Python error stays itself.
     #[test]
     fn raises_each_refusal_as_its_cause() {
@@ -169,21 +179,21 @@ mod tests {
         use pyo3::exceptions::{PyFileNotFoundError, PyTypeError};
         Python::initialize();
         Python::attach(|py| {
-            let invalid = || models::Error::InvalidData {
+            let invalid = || furiosa_opt_models::Error::InvalidData {
                 name: "a".into(),
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
             let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 22] = [
                 (
-                    models::Error::missing(["a".to_owned()]).into(),
+                    furiosa_opt_models::Error::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "missing from the checkpoint: a",
                 ),
                 (
-                    models::Error::Unexpected(vec!["a".into()]).into(),
+                    furiosa_opt_models::Error::Unexpected(vec!["a".into()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
-                    &models::Error::Unexpected(vec!["a".into()]).to_string(),
+                    &furiosa_opt_models::Error::Unexpected(vec!["a".into()]).to_string(),
                 ),
                 (
                     invalid().into(),
@@ -191,22 +201,22 @@ mod tests {
                     "a: b",
                 ),
                 (
-                    models::Error::InvalidInput("c".into()).into(),
+                    furiosa_opt_models::Error::InvalidInput("c".into()).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "c",
                 ),
                 (
-                    models::Error::OutOfMemory("c".into()).into(),
+                    furiosa_opt_models::Error::OutOfMemory("c".into()).into(),
                     |py, error| error.is_instance_of::<PyRuntimeError>(py),
                     "c",
                 ),
                 (
-                    models::Error::Internal("c".into()).into(),
+                    furiosa_opt_models::Error::Internal("c".into()).into(),
                     |py, error| error.is_instance_of::<PyRuntimeError>(py),
                     "c",
                 ),
                 (
-                    models::Error::Unsupported {
+                    furiosa_opt_models::Error::Unsupported {
                         name: "a".into(),
                         reason: "b".into(),
                     }
@@ -215,7 +225,7 @@ mod tests {
                     "a: unsupported, b",
                 ),
                 (
-                    models::Error::Device {
+                    furiosa_opt_models::Error::Device {
                         path: "a".into(),
                         source: Runtime::Poisoned,
                     }
@@ -224,7 +234,7 @@ mod tests {
                     &format!("a: {}", Runtime::Poisoned),
                 ),
                 (
-                    models::Error::Device {
+                    furiosa_opt_models::Error::Device {
                         path: "cache".into(),
                         source: Runtime::Invalid("d"),
                     }
@@ -233,7 +243,7 @@ mod tests {
                     "cache: invalid request: d",
                 ),
                 (
-                    models::Error::Device {
+                    furiosa_opt_models::Error::Device {
                         path: "a".into(),
                         source: Runtime::Device(DeviceError::ForeignBuffer),
                     }
@@ -277,17 +287,18 @@ mod tests {
                     "e",
                 ),
                 (
-                    models::Error::Io(io::Error::new(ErrorKind::InvalidInput, "c")).into(),
+                    furiosa_opt_models::Error::Io(io::Error::new(ErrorKind::InvalidInput, "c"))
+                        .into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "c",
                 ),
                 (
-                    models::Error::Io(other(Runtime::Invalid("d"))).into(),
+                    furiosa_opt_models::Error::Io(other(Runtime::Invalid("d"))).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
                     "invalid request: d",
                 ),
                 (
-                    models::Error::Io(io::Error::new(ErrorKind::NotFound, "e")).into(),
+                    furiosa_opt_models::Error::Io(io::Error::new(ErrorKind::NotFound, "e")).into(),
                     |py, error| error.is_instance_of::<PyFileNotFoundError>(py),
                     "e",
                 ),
@@ -308,5 +319,50 @@ mod tests {
                 assert_eq!(error.value(py).to_string(), message);
             }
         });
+    }
+
+    /// Every class, function and constant the Python module exports has matching stub information,
+    /// without opening a device.
+    #[test]
+    fn describes_registered_classes() -> pyo3_stub_gen::Result<()> {
+        let info = stub_info()?;
+        Python::initialize();
+        Python::attach(|py| -> pyo3_stub_gen::Result<()> {
+            let registered = PyModule::new(py, "furiosa_opt_models")?;
+            register(&registered)?;
+            for (name, module) in &info.modules {
+                let described = module
+                    .class
+                    .values()
+                    .map(|class| class.name)
+                    .chain(module.enum_.values().map(|enumeration| enumeration.name))
+                    .chain(module.function.keys().copied())
+                    .chain(module.variables.keys().copied())
+                    .map(str::to_string)
+                    .chain(module.submodules.iter().cloned())
+                    .chain(
+                        (module.module_re_exports.iter())
+                            .flat_map(|exports| exports.items.iter().cloned()),
+                    )
+                    .collect::<BTreeSet<_>>();
+                let registered = match name.strip_prefix("furiosa_opt_models.") {
+                    Some(name) => (name.split('.'))
+                        .try_fold(registered.clone().into_any(), |module, name| {
+                            module.getattr(name)
+                        })?,
+                    None => registered.clone().into_any(),
+                };
+                assert_eq!(
+                    described,
+                    registered
+                        .getattr("__all__")?
+                        .extract::<Vec<String>>()?
+                        .into_iter()
+                        .collect::<BTreeSet<_>>(),
+                    "registered exports in {name}"
+                );
+            }
+            Ok(())
+        })
     }
 }

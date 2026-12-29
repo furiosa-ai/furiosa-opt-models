@@ -6,7 +6,7 @@ import os
 import pathlib
 import typing
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 
 __all__ = [
     "configs",
@@ -25,7 +25,7 @@ def configs(directory: builtins.str | os.PathLike | pathlib.Path) -> dict[str, t
 
 def tensors(
     directory: builtins.str | os.PathLike | pathlib.Path,
-) -> dict[str, engine.Tensor[engine.host.Storage]]:
+) -> dict[str, furiosa_opt_models.Tensor[furiosa_opt_models.host.Storage]]:
     r"""
     The tensors of a model's or a pipeline's `directory` by name, their bytes mapped; reads no
     config. A pipeline's names start with their folders' dotted path.

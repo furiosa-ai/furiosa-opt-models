@@ -1,4 +1,4 @@
-//! Write the engine's type stubs into its Python package.
+//! Write the type stubs of `furiosa_opt_models` into its Python package.
 //!
 //! - The bindings' metadata takes the types of each memory before it is rendered: overloads,
 //!   parameters, return types and generic bases.
@@ -22,6 +22,9 @@ const ROOTS: [&str; 6] = [
     "Diffusion",
     "Vision",
 ];
+
+/// The memory of a device, as a submodule's stub names it.
+const PLACED: &str = "furiosa_opt_models.device.Dram";
 
 /// `dict` is invariant, so one of mixed memories is a type of its own.
 const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]] \
@@ -84,10 +87,11 @@ fn main() -> pyo3_stub_gen::Result<()> {
         .join(package);
     let mut paths = Vec::new();
     for (name, module) in &mut info.modules {
-        let receivers = match name.as_str() {
-            "engine" => type_package(module),
-            "engine.diffusion" => type_components(module),
-            _ => Vec::new(),
+        let submodule = name.strip_prefix(&format!("{package}."));
+        let receivers = match submodule {
+            None => type_package(module),
+            Some("diffusion") => type_components(module),
+            Some(_) => Vec::new(),
         };
         // Attribute docstrings indent their blank lines too, which ruff refuses.
         let mut text: String = module
@@ -106,7 +110,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
             let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
             text = patch(text, &anchor, &replacement);
         }
-        let file = match name.strip_prefix("engine.") {
+        let file = match submodule {
             None => {
                 // The package defines `Checkpoint` in Python, where no binding describes it.
                 text = patch(
@@ -118,9 +122,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
-                text = text.replace("import engine\n", &format!("import {package} as engine\n"));
-                text = text.replace("from engine import ", &format!("from {package} import "));
-                text = text.replace("from engine.", &format!("from {package}."));
                 let file = submodule.replace('.', "/");
                 if module.submodules.is_empty() {
                     format!("{file}.pyi")
@@ -129,11 +130,11 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 }
             }
         };
-        if name == "engine.decoder" {
+        if submodule == Some("decoder") {
             // `pyo3-stub-gen` qualifies `Sequence` as `decoder.Sequence` alongside `typing.Sequence`.
             text = text.replace("decoder.Sequence", "Sequence");
             // A property `cache` hides the submodule from the annotations of its class.
-            text = text.replace("[cache.", "[engine.decoder.cache.");
+            text = text.replace("[cache.", "[furiosa_opt_models.decoder.cache.");
             // The stub writes enums last, but a sequence's default `keep` names one.
             let start = text
                 .find("\n@typing.final\nclass Keep(")
@@ -145,8 +146,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 &format!("{enums}\n@typing.final\nclass Sequence:"),
             );
         }
-        if name == "engine.diffusion" {
-            text = declare_memory(text, "Denoiser", "engine.device.Dram");
+        if submodule == Some("diffusion") {
+            text = declare_memory(text, "Denoiser", PLACED);
         }
         let path = directory.join(file);
         fs::create_dir_all(path.parent().expect("a stub lies in the package"))?;
@@ -332,7 +333,7 @@ fn type_components(module: &mut Module) -> Vec<Receivers> {
     for name in ["Denoiser", "Embedder", "Head", "Layer", "Text", "Vae"] {
         parametrize(class(module, name));
         for method in ["forward", "__call__"] {
-            receivers.push(Receivers::new(name, method, &[&["engine.device.Dram"]]));
+            receivers.push(Receivers::new(name, method, &[&[PLACED]]));
         }
     }
     receivers

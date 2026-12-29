@@ -4,8 +4,9 @@
 //! A framework validates a model root from a `Checkpoint` in `host.Storage` without a device, then
 //! stages its weights in `host.Dram` or loads them into `device.Dram` to run calls.
 
-use super::Error;
-use super::tensor::{Device, Tensor};
+use crate::Error;
+use crate::checkpoint::named_tensors;
+use crate::tensor::Device;
 use furiosa_opt_models as models;
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyTypeError;
@@ -18,54 +19,31 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 macro_rules! with_model {
     ($memory:expr, $py:expr, $model:ident => $use:expr) => {
         match &$memory.0 {
-            $crate::model::Tier::Storage($model) => $use,
-            $crate::model::Tier::Host(inner) => {
-                let $model = $crate::model::read_model(inner, $py);
+            $crate::models::Tier::Storage($model) => $use,
+            $crate::models::Tier::Host(inner) => {
+                let $model = $crate::models::read_model(inner, $py);
                 $use
             }
-            $crate::model::Tier::Device(inner) => {
-                let $model = $crate::model::read_model(inner, $py);
+            $crate::models::Tier::Device(inner) => {
+                let $model = $crate::models::read_model(inner, $py);
                 $use
             }
         }
     };
 }
 
-mod adapter;
-pub(super) mod checkpoint;
-mod classifier;
-mod decoder;
-pub(super) mod diffusion;
-mod encoder;
+pub(crate) mod decoder;
+pub(crate) mod diffusion;
+pub(crate) mod encoder;
 
-pub(crate) use adapter::Adapter;
-pub(crate) use checkpoint::Checkpoint;
-pub(crate) use classifier::Classifier;
-pub(crate) use decoder::{CausalLM, Decoder, Quantization};
+pub(crate) use decoder::{Adapter, CausalLM, Classifier, Decoder, Quantization};
 pub(crate) use diffusion::Diffusion;
 pub(crate) use encoder::{Audio, Vision};
 
 type Load<T> = Result<T, models::Error>;
 
-type Stored = models::Tensor<models::host::Storage>;
-
 /// The tensors of a `replace` or `overwrite`, by their checkpoint names.
-type Updates = BTreeMap<String, Stored>;
-
-/// The tensors of the `dict` `tensors` by name, each as `read` stores it.
-fn named_tensors(
-    tensors: &Bound<'_, PyAny>,
-    read: impl Fn(&Tensor) -> PyResult<Stored>,
-) -> PyResult<BTreeMap<String, Stored>> {
-    tensors
-        .cast::<PyDict>()?
-        .iter()
-        .map(|(name, tensor)| {
-            let tensor = read(tensor.cast::<Tensor>()?.get())?;
-            Ok((name.extract::<String>()?, tensor))
-        })
-        .collect()
-}
+type Updates = BTreeMap<String, models::Tensor<models::host::Storage>>;
 
 /// The device and tensors of a `replace` or `overwrite`: `(device, updates)` for a root in
 /// `device.Dram`, and `(updates)` for one in `host.Dram`. Host values are copied.
@@ -390,7 +368,8 @@ impl_placed!(DiffusionModel, Diffusion, "diffusion pipeline");
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{device, host};
+    use crate::checkpoint;
+    use crate::tensor::memory::{device, host};
 
     /// A weight update reads a `dict` of stored or host tensors by name, after the device when it
     /// is given one, and refuses anything else with `TypeError`.

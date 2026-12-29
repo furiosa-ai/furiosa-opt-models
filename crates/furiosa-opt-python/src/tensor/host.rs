@@ -177,7 +177,7 @@ impl HostView {
 /// A submitted copy between host and device memory, or within device memory. It runs to its end
 /// whether or not anyone keeps this handle or asks it.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
+#[pyclass(frozen, module = "furiosa_opt_models")]
 #[derive(Clone)]
 pub(crate) struct Submitted(Arc<Mutex<State>>);
 

@@ -5,7 +5,7 @@ import builtins
 import collections.abc
 import typing
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 
 __all__ = [
     "Clip",
@@ -18,7 +18,7 @@ class Clip:
     r"""
     Audio clip: `frames`, BF16 rows `[n, samples]` of samples each.
     """
-    def __new__(cls, frames: engine.Tensor[engine.device.Dram]) -> Clip:
+    def __new__(cls, frames: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Clip:
         r"""
         `frames` lie on the model's device.
 
@@ -34,7 +34,7 @@ class Image:
     """
     def __new__(
         cls,
-        patches: engine.Tensor[engine.device.Dram],
+        patches: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         positions: collections.abc.Sequence[collections.abc.Sequence[int]],
     ) -> Image:
         r"""

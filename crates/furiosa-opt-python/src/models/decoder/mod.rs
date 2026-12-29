@@ -1,4 +1,5 @@
-//! The batches and caches of a decoder's calls, as a framework builds them.
+//! Decoder roots (`Decoder`, `CausalLM` and, in `classifier`, `Classifier`), and the batches and
+//! caches their calls take, as a framework builds them.
 //!
 //! - A `Batch` pairs a flat `Input` and `Position` across all appended tokens of a step with one
 //!   `Sequence` per sequence, which names its `past` cached tokens and a `Table` for each cache.
@@ -7,29 +8,35 @@
 //! - A root's `forward(device, caches, batch)` takes the caches sequences append to and the flat
 //!   batch, and returns the rows they keep.
 
-use super::Error;
-use super::model::Adapter;
-use super::tensor::{Context, Device, Element, Tensor};
+use super::{CausalModel, DecoderModel, ModelMemory};
+use crate::Error;
+use crate::checkpoint::Checkpoint;
+use crate::tensor::{Context, Device, Element, Tensor};
 use cache::Table;
-use furiosa_opt_models::{self as models, Dtype, Tensor as EngineTensor, decoder};
+use furiosa_opt_models::{self as models, Dtype, decoder};
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyRange, PyRangeMethods};
+use pyo3::types::{PyDict, PyModule, PyRange, PyRangeMethods, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{PoisonError, RwLock};
 
+mod adapter;
 pub(crate) mod cache;
+mod classifier;
 
-pub(super) use cache::Cache;
+pub(crate) use adapter::Adapter;
+pub(crate) use cache::Cache;
+pub(crate) use classifier::Classifier;
 
-pyo3_stub_gen::reexport_module_members!("engine.decoder" from "engine.decoder.cache"; "Cache");
+pyo3_stub_gen::reexport_module_members!("furiosa_opt_models.decoder" from "furiosa_opt_models.decoder.cache"; "Cache");
 
 /// Adds the batch and spec classes, and `Cache`, to `module`.
-pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Batch>()?;
     module.add_class::<Sequence>()?;
     module.add_class::<Input>()?;
@@ -43,14 +50,446 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
+/// codes, restored to BF16 before each contraction.
+#[gen_stub_pyclass_enum]
+#[pyclass(
+    frozen,
+    eq,
+    eq_int,
+    rename_all = "SCREAMING_SNAKE_CASE",
+    module = "furiosa_opt_models"
+)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Quantization {
+    /// One scale per projection, shared by the projections of one input that vLLM fuses.
+    Fp8PerTensor,
+    /// One scale per output channel.
+    Fp8PerChannel,
+}
+
+impl From<Quantization> for models::Quantization {
+    fn from(quantization: Quantization) -> Self {
+        match quantization {
+            Quantization::Fp8PerTensor => Self::Fp8PerTensor,
+            Quantization::Fp8PerChannel => Self::Fp8PerChannel,
+        }
+    }
+}
+
+/// Base model root in the memory its type names, whose calls return hidden values.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
+pub(crate) struct Decoder(ModelMemory<DecoderModel>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Decoder {
+    /// Select and validate a base model from `checkpoint`'s config and options, reading no weights
+    /// and opening no device.
+    ///
+    /// Raises:
+    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///         checkpoint, or an option value is invalid.
+    ///     NotImplementedError: The checkpoint does not serve hidden states, or the registry
+    ///         refuses the architecture or a requested option.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each decoder option has its own Python keyword."
+    )]
+    #[new]
+    #[gen_stub(override_return_type(type_repr = "Decoder[host.Storage]"))]
+    #[pyo3(signature = (
+        checkpoint,
+        *,
+        chips=None,
+        kv_cache=None,
+        architecture=None,
+        layers=None,
+        batch_invariant=false,
+        quantization=None,
+        adapters=false,
+    ))]
+    fn new(
+        checkpoint: Checkpoint,
+        chips: Option<usize>,
+        kv_cache: Option<Element>,
+        architecture: Option<String>,
+        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
+        batch_invariant: bool,
+        quantization: Option<Quantization>,
+        adapters: bool,
+    ) -> Result<Self, Error> {
+        let options = decoder_options(
+            chips,
+            kv_cache,
+            architecture,
+            layers,
+            batch_invariant,
+            quantization,
+            adapters,
+        )?;
+        let model = models::Decoder::<models::host::Storage>::new(&checkpoint.0, options)?;
+        Ok(Self(ModelMemory::stored(model)))
+    }
+
+    /// Capabilities and compiled limits of this decoder.
+    #[getter]
+    fn spec(&self, py: Python<'_>) -> Spec {
+        with_model!(self.0, py, model => Spec(model.spec().clone()))
+    }
+
+    /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+    /// an adapter this decoder's calls run with.
+    ///
+    /// Raises:
+    ///     ValueError: The configuration is malformed.
+    ///     NotImplementedError: This decoder runs no adapters, or the configuration asks for an
+    ///         update no term holds, such as DoRA, a bias or a rank past
+    ///         `spec.adapters.rank`.
+    #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
+    fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
+        let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
+        Ok(Adapter::stored(adapter?))
+    }
+
+    /// Stage this decoder's weights from its checkpoint, or download them from `device`, which
+    /// holds them, into host memory.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is already in `host.Dram`, or `device` is given without one in
+    ///         `device.Dram` or missing with one.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (device=None))]
+    #[gen_stub(override_return_type(type_repr = "Decoder[host.Dram]"))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
+    ) -> Result<Self, Error> {
+        self.0.to_host(py, device).map(Self)
+    }
+
+    /// Load this decoder's weights from its checkpoint or host memory into the memory of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is already in `device.Dram`.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Decoder[device.Dram]"))]
+    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_device(py, device).map(Self)
+    }
+
+    /// Build a new decoder in the same memory from the tensors of `updates`, by their checkpoint
+    /// names, sharing every other leaf zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is in `host.Storage`, or `device` is given without one in
+    ///         `device.Dram` or missing with one.
+    ///     ValueError: An update is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (*args, **kwargs))]
+    #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
+    fn replace(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> Result<Self, Error> {
+        self.0.replace(py, args, kwargs).map(Self)
+    }
+
+    /// Overwrite this decoder's weights in place with the tensors of `updates`, by their checkpoint
+    /// names.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is in `host.Storage`, or `device` is given without one in
+    ///         `device.Dram` or missing with one.
+    ///     ValueError: An update is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (*args, **kwargs))]
+    fn overwrite(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> Result<(), Error> {
+        self.0.overwrite(py, args, kwargs)
+    }
+
+    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
+    /// rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
+    /// the device accepted the call; reading them waits for it.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is not in `device.Dram`.
+    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+    ///         model, a cache or a tensor lies on another device.
+    ///     NotImplementedError: The batch asks for what the model does not serve.
+    ///     RuntimeError: The device refuses the call.
+    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
+        batch: &Batch,
+    ) -> Result<Tensor, Error> {
+        forward_with(py, self.0.placed()?, device, &caches, batch)
+    }
+
+    /// Alias for `forward(device, caches, batch)`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
+        batch: &Batch,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, caches, batch)
+    }
+}
+
+/// Causal language model root in the memory its type names, whose calls return greedy token IDs.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
+pub(crate) struct CausalLM(ModelMemory<CausalModel>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl CausalLM {
+    /// Select and validate a causal language model from `checkpoint`'s config and options, reading
+    /// no weights and opening no device.
+    ///
+    /// Raises:
+    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///         checkpoint, or an option value is invalid.
+    ///     NotImplementedError: The checkpoint does not serve a causal language model, or the
+    ///         registry refuses the architecture or a requested option.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each decoder option has its own Python keyword."
+    )]
+    #[new]
+    #[gen_stub(override_return_type(type_repr = "CausalLM[host.Storage]"))]
+    #[pyo3(signature = (
+        checkpoint,
+        *,
+        chips=None,
+        kv_cache=None,
+        architecture=None,
+        layers=None,
+        batch_invariant=false,
+        quantization=None,
+        adapters=false,
+    ))]
+    fn new(
+        checkpoint: Checkpoint,
+        chips: Option<usize>,
+        kv_cache: Option<Element>,
+        architecture: Option<String>,
+        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
+        batch_invariant: bool,
+        quantization: Option<Quantization>,
+        adapters: bool,
+    ) -> Result<Self, Error> {
+        let options = decoder_options(
+            chips,
+            kv_cache,
+            architecture,
+            layers,
+            batch_invariant,
+            quantization,
+            adapters,
+        )?;
+        let model = models::CausalLM::<models::host::Storage>::new(&checkpoint.0, options)?;
+        Ok(Self(ModelMemory::stored(model)))
+    }
+
+    /// Capabilities and compiled limits of this causal language model.
+    #[getter]
+    fn spec(&self, py: Python<'_>) -> Spec {
+        with_model!(self.0, py, model => Spec(model.spec().clone()))
+    }
+
+    /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
+    /// an adapter this causal language model's calls run with.
+    ///
+    /// Raises:
+    ///     ValueError: The configuration is malformed.
+    ///     NotImplementedError: This causal language model runs no adapters, or the configuration
+    ///         asks for an update no term holds, such as DoRA, a bias or a rank past
+    ///         `spec.adapters.rank`.
+    #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
+    fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
+        let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
+        Ok(Adapter::stored(adapter?))
+    }
+
+    /// Stage this causal language model's weights from its checkpoint, or download them from
+    /// `device`, which holds them, into host memory.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is already in `host.Dram`, or `device` is given
+    ///         without one in `device.Dram` or missing with one.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (device=None))]
+    #[gen_stub(override_return_type(type_repr = "CausalLM[host.Dram]"))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
+    ) -> Result<Self, Error> {
+        self.0.to_host(py, device).map(Self)
+    }
+
+    /// Load this causal language model's weights from its checkpoint or host memory into the memory
+    /// of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is already in `device.Dram`.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "CausalLM[device.Dram]"))]
+    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_device(py, device).map(Self)
+    }
+
+    /// Build a new causal language model in the same memory from the tensors of `updates`, by their
+    /// checkpoint names, sharing every other leaf zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is in `host.Storage`, or `device` is given without
+    ///         one in `device.Dram` or missing with one.
+    ///     ValueError: An update is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (*args, **kwargs))]
+    #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
+    fn replace(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> Result<Self, Error> {
+        self.0.replace(py, args, kwargs).map(Self)
+    }
+
+    /// Overwrite this causal language model's weights in place with the tensors of `updates`, by
+    /// their checkpoint names.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is in `host.Storage`, or `device` is given without
+    ///         one in `device.Dram` or missing with one.
+    ///     ValueError: An update is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    #[pyo3(signature = (*args, **kwargs))]
+    fn overwrite(
+        &self,
+        py: Python<'_>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> Result<(), Error> {
+        self.0.overwrite(py, args, kwargs)
+    }
+
+    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
+    /// rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
+    /// the device accepted the call; reading them waits for it.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is not in `device.Dram`.
+    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
+    ///         model, a cache or a tensor lies on another device.
+    ///     NotImplementedError: The batch asks for what the model does not serve.
+    ///     RuntimeError: The device refuses the call.
+    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
+    fn forward(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
+        batch: &Batch,
+    ) -> Result<Tensor, Error> {
+        forward_with(py, self.0.placed()?, device, &caches, batch)
+    }
+
+    /// Alias for `forward(device, caches, batch)`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
+        batch: &Batch,
+    ) -> Result<Tensor, Error> {
+        self.forward(py, device, caches, batch)
+    }
+}
+
+fn decoder_options(
+    chips: Option<usize>,
+    kv_cache: Option<Element>,
+    architecture: Option<String>,
+    layers: Option<&Bound<'_, PyRange>>,
+    batch_invariant: bool,
+    quantization: Option<Quantization>,
+    adapters: bool,
+) -> Result<models::decoder::Options, Error> {
+    let mut opts = models::decoder::Options::new();
+    if let Some(chips) = chips {
+        opts = opts.chips(chips);
+    }
+    if let Some(dtype) = kv_cache {
+        opts = opts.kv_cache(dtype.0);
+    }
+    if let Some(name) = architecture {
+        opts = opts.architecture(name);
+    }
+    if let Some(range) = layers {
+        opts = opts.layers(layer_range(range)?);
+    }
+    if batch_invariant {
+        opts = opts.batch_invariant();
+    }
+    if let Some(quantization) = quantization {
+        opts = opts.quantization(quantization.into());
+    }
+    if adapters {
+        opts = opts.adapters();
+    }
+    Ok(opts)
+}
+
+fn layer_range(layers: &Bound<'_, PyRange>) -> PyResult<Range<usize>> {
+    let layer = |bound: isize| usize::try_from(bound).ok();
+    match (
+        layers.step()?,
+        layer(layers.start()?),
+        layer(layers.stop()?),
+    ) {
+        (1, Some(start), Some(stop)) => Ok(start..stop),
+        _ => Err(PyValueError::new_err(
+            "layers are a range of consecutive layers",
+        )),
+    }
+}
+
 /// A model root on a device whose calls run batches on caches.
-pub(super) trait Run: Send + Sync {
+trait Run: Send + Sync {
     async fn run(
         &self,
         device: &mut NpuDevice,
         caches: &[&decoder::Cache],
         batch: &decoder::Batch,
-    ) -> Result<EngineTensor, models::Error>;
+    ) -> Result<models::Tensor, models::Error>;
 }
 
 macro_rules! impl_run {
@@ -61,7 +500,7 @@ macro_rules! impl_run {
                 device: &mut NpuDevice,
                 caches: &[&decoder::Cache],
                 batch: &decoder::Batch,
-            ) -> Result<EngineTensor, models::Error> {
+            ) -> Result<models::Tensor, models::Error> {
                 self.forward(device, caches, batch).await
             }
         }
@@ -71,7 +510,7 @@ macro_rules! impl_run {
 impl_run!(Decoder, CausalLM, Classifier);
 
 /// Runs `batch` on `caches` with `model`, which lies on `device`.
-pub(super) fn forward_with<M: Run>(
+fn forward_with<M: Run>(
     py: Python<'_>,
     model: &RwLock<M>,
     device: &Device,
@@ -97,7 +536,7 @@ pub(super) fn forward_with<M: Run>(
 }
 
 /// The one-dimensional I32 token IDs `tensor` holds on a device.
-fn token_ids(tensor: &Tensor) -> PyResult<EngineTensor> {
+fn token_ids(tensor: &Tensor) -> PyResult<models::Tensor> {
     let ids = tensor.as_device()?;
     match (ids.dtype(), ids.shape()) {
         (Dtype::I32, [_]) => Ok(ids.clone()),
@@ -106,7 +545,7 @@ fn token_ids(tensor: &Tensor) -> PyResult<EngineTensor> {
 }
 
 /// The two-dimensional BF16 embedding rows `tensor` holds on a device.
-fn embedding_rows(tensor: &Tensor) -> PyResult<EngineTensor> {
+fn embedding_rows(tensor: &Tensor) -> PyResult<models::Tensor> {
     let rows = tensor.as_device()?;
     match (rows.dtype(), rows.shape()) {
         (Dtype::Bf16, [_, _]) => Ok(rows.clone()),
@@ -116,7 +555,7 @@ fn embedding_rows(tensor: &Tensor) -> PyResult<EngineTensor> {
     }
 }
 
-fn describe(tensor: &EngineTensor) -> String {
+fn describe(tensor: &models::Tensor) -> String {
     format!("<{} {:?}>", tensor.dtype(), tensor.shape())
 }
 
@@ -126,20 +565,20 @@ fn optional(value: Option<impl ToString>) -> String {
 
 /// Flat batch input across all appended tokens of a step.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Input(decoder::Input);
+#[pyclass(frozen, module = "furiosa_opt_models.decoder")]
+pub(crate) struct Input(decoder::Input);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Input {
-    /// One-dimensional I32 token IDs across all appended tokens. The engine never reads an ID, so
+    /// One-dimensional I32 token IDs across all appended tokens. No call checks an ID's range, so
     /// the framework keeps every ID within the model's vocabulary.
     ///
     /// Raises:
     ///     ValueError: `ids` are not one-dimensional I32 IDs.
     #[staticmethod]
     fn ids(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         ids: &Tensor,
     ) -> PyResult<Self> {
         token_ids(ids).map(decoder::Input::Ids).map(Self)
@@ -154,9 +593,9 @@ impl Input {
     ///         two-dimensional BF16 ones.
     #[staticmethod]
     fn mixed(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         ids: &Tensor,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[int, engine.Tensor[engine.device.Dram]]]", imports = ("collections.abc", "engine")))]
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[int, furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]]", imports = ("collections.abc", "furiosa_opt_models")))]
         overrides: Vec<(usize, PyRef<'_, Tensor>)>,
     ) -> PyResult<Self> {
         let overrides = (overrides.iter())
@@ -174,7 +613,7 @@ impl Input {
     ///     ValueError: `embeddings` are not two-dimensional BF16 rows.
     #[staticmethod]
     fn embeddings(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         embeddings: &Tensor,
     ) -> PyResult<Self> {
         embedding_rows(embeddings)
@@ -200,8 +639,8 @@ impl Input {
 
 /// Flat position specification across a batch's appended tokens.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Position(decoder::Position);
+#[pyclass(frozen, module = "furiosa_opt_models.decoder")]
+pub(crate) struct Position(decoder::Position);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -215,7 +654,7 @@ impl Position {
     /// Explicit I32 positions `[tokens]` or `[sections, tokens]`.
     #[staticmethod]
     fn explicit(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         positions: &Tensor,
     ) -> PyResult<Self> {
         let positions = positions.as_device()?.clone();
@@ -233,8 +672,8 @@ impl Position {
 
 /// In-step attention visibility mask for one sequence's appended rows.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Mask(decoder::Mask);
+#[pyclass(frozen, module = "furiosa_opt_models.decoder")]
+pub(crate) struct Mask(decoder::Mask);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -281,7 +720,7 @@ impl Mask {
     /// Arbitrary `[len, len]` boolean or uint8 visibility matrix.
     #[staticmethod]
     fn custom(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         mask: &Tensor,
     ) -> PyResult<Self> {
         Ok(Self(decoder::Mask::Custom(mask.as_device()?.clone())))
@@ -306,8 +745,8 @@ impl Mask {
 
 /// One sequence's slice of a flat `Batch`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Sequence {
+#[pyclass(frozen, module = "furiosa_opt_models.decoder")]
+pub(crate) struct Sequence {
     /// Number of appended tokens for this sequence.
     #[pyo3(get)]
     len: usize,
@@ -350,7 +789,7 @@ impl Sequence {
         cache: Vec<Py<Table>>,
         mask: Option<Py<Mask>>,
         keep: Kept,
-        #[gen_stub(override_type(type_repr = "engine.Adapter[engine.device.Dram] | None", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
         adapter: Option<Py<Adapter>>,
     ) -> PyResult<Self> {
         if let Some(adapter) = &adapter {
@@ -387,7 +826,7 @@ impl Sequence {
 }
 
 impl Sequence {
-    /// This sequence as the engine reads it.
+    /// This sequence as a call reads it.
     fn read(&self) -> Result<decoder::Sequence, Error> {
         Ok(decoder::Sequence {
             len: NonZeroUsize::new(self.len)
@@ -407,8 +846,8 @@ impl Sequence {
 
 /// Flat call batch pairing shared input and positions with per-sequence metadata.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder")]
-pub(super) struct Batch {
+#[pyclass(frozen, module = "furiosa_opt_models.decoder")]
+pub(crate) struct Batch {
     /// Flat input across all appended tokens in this step.
     #[pyo3(get)]
     input: Py<Input>,
@@ -463,10 +902,10 @@ impl Batch {
     eq,
     eq_int,
     rename_all = "SCREAMING_SNAKE_CASE",
-    module = "engine.decoder"
+    module = "furiosa_opt_models.decoder"
 )]
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Keep {
+pub(crate) enum Keep {
     /// None of them; the call only writes their keys and values.
     None,
     /// The last one.
@@ -536,9 +975,9 @@ impl PyStubType for Kept {
 
 /// Capabilities and compiled limits of a `Decoder` or a `CausalLM`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
-pub(super) struct Spec(pub(super) decoder::Spec);
+pub(crate) struct Spec(pub(super) decoder::Spec);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -624,9 +1063,9 @@ impl Spec {
 
 /// Capabilities and compiled limits of a `Classifier`, and its labels.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
-pub(super) struct ClassifierSpec(pub(super) decoder::ClassifierSpec);
+pub(crate) struct ClassifierSpec(pub(super) decoder::ClassifierSpec);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -719,9 +1158,9 @@ impl ClassifierSpec {
 
 /// What LoRA adapters one call of a decoder may run.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.decoder")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
-pub(super) struct AdapterLimits(decoder::AdapterLimits);
+pub(crate) struct AdapterLimits(decoder::AdapterLimits);
 
 #[gen_stub_pymethods]
 #[pymethods]

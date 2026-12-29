@@ -18,7 +18,7 @@ use tokio::runtime::Runtime;
 
 /// Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models")]
 #[derive(Clone, PartialEq)]
 pub(crate) struct Placement(furiosa_opt_std::Placement);
 
@@ -167,7 +167,7 @@ pub(crate) struct Context {
 /// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
 /// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
+#[pyclass(frozen, module = "furiosa_opt_models")]
 pub(crate) struct Device {
     // Lock order: this, then a model, then the GIL; a GIL holder only try-locks it (`lock`).
     context: Mutex<Context>,
@@ -502,12 +502,13 @@ pub(super) mod tests {
         Device::with_opened(furiosa_opt_kernels::tests::open(topology), placement).unwrap()
     }
 
-    /// Run `code` with the `engine` module and an opened single-chip `device` in scope.
+    /// Run `code` with the extension module, as `engine`, and an opened single-chip `device` in
+    /// scope.
     pub(crate) fn run_on_device(code: &CStr) {
         Python::initialize();
         let device = open();
         Python::attach(|py| {
-            let engine = PyModule::new(py, "engine").unwrap();
+            let engine = PyModule::new(py, "furiosa_opt_models").unwrap();
             crate::register(&engine).unwrap();
             let scope = PyDict::new(py);
             scope.set_item("engine", engine).unwrap();

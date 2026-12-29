@@ -1,9 +1,10 @@
 //! Sequence classifier root (`Classifier`): a decoder that scores batches on caches.
 
-use super::decoder::{Quantization, decoder_options};
-use super::{Adapter, Checkpoint, ClassifierModel, ModelMemory};
+use super::cache::Cache;
+use super::{Adapter, Batch, ClassifierSpec, Quantization, decoder_options, forward_with};
 use crate::Error;
-use crate::decoder::{self, Batch, Cache, ClassifierSpec};
+use crate::checkpoint::Checkpoint;
+use crate::models::{ClassifierModel, ModelMemory};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -12,7 +13,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// Sequence classifier root in the memory its type names, whose calls return scores.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Classifier(ModelMemory<ClassifierModel>);
 
 #[gen_stub_pymethods]
@@ -172,7 +173,7 @@ impl Classifier {
         caches: Vec<PyRef<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        decoder::forward_with(py, self.0.placed()?, device, &caches, batch)
+        forward_with(py, self.0.placed()?, device, &caches, batch)
     }
 
     /// Alias for `forward(device, caches, batch)`.

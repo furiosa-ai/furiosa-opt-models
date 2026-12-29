@@ -1,7 +1,7 @@
 //! The LoRA `Adapter` a decoder root opens and its calls bind to their sequences.
 
-use super::Tier;
 use crate::Error;
+use crate::models::Tier;
 use crate::tensor::Device;
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
@@ -11,7 +11,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 /// validated, its terms staged on the host, or on a device, where a `Sequence` of that root's calls
 /// binds it.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Adapter(
     Tier<
         models::Adapter<models::host::Storage>,

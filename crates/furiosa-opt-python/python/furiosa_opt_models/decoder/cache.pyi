@@ -7,7 +7,7 @@ import typing
 
 import typing_extensions
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 
 __all__ = [
     "Cache",
@@ -38,12 +38,12 @@ class Cache:
         HBM bytes all layers hold together on each chip.
         """
     @property
-    def layers(self) -> builtins.list[engine.Tensor[engine.device.Dram]]:
+    def layers(self) -> builtins.list[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]:
         r"""
         Each layer's entries as uint8 `[count, entry_bytes]`, in spec order, for host snapshots of
         assigned entries; a copy to the host waits for the calls submitted before it that write them.
         """
-    def __new__(cls, spec: Spec, device: engine.Device, count: builtins.int) -> Cache:
+    def __new__(cls, spec: Spec, device: furiosa_opt_models.Device, count: builtins.int) -> Cache:
         r"""
         Allocate `count` entries of every layer `spec` lists on `device`.
 
@@ -53,7 +53,8 @@ class Cache:
         """
     @staticmethod
     def from_layers(
-        spec: Spec, layers: collections.abc.Sequence[engine.Tensor[engine.device.Dram]]
+        spec: Spec,
+        layers: collections.abc.Sequence[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]],
     ) -> Cache:
         r"""
         A cache on the storage of `layers`, which it shares: a uint8 `[count, entry_bytes]` tensor
@@ -64,7 +65,9 @@ class Cache:
             TypeError: A layer is not in `device.Dram`.
             ValueError: `layers` do not hold the layers of `spec`.
         """
-    def layer(self, layer_id: builtins.int) -> engine.Tensor[engine.device.Dram] | None:
+    def layer(
+        self, layer_id: builtins.int
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None:
         r"""
         The entries of model layer `layer_id`, or `None` when the spec does not list it.
         """

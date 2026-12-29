@@ -1,18 +1,36 @@
-//! Encoder roots (`Vision`, `Audio`): models that embed images or audio clips.
+//! Encoder roots (`Vision`, `Audio`): models that embed images or audio clips, and the typed media
+//! inputs they take, as a framework's processor gives them.
+//!
+//! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
+//!   position in its frame; a video's frames are one image each, or one image of all of them.
+//! - `Clip` is frames of samples on the model's device, one row each.
+//! - `Vision.forward(device, images)` and `Audio.forward(device, clips)` return each item's rows of
+//!   the language model's width, in order.
+//!
+//! These inputs cover positioned patch features and audio-frame rows. Another processor input form
+//! needs its own typed API; these classes are not a universal media container.
 
-use super::{AudioModel, Checkpoint, ModelMemory, VisionModel};
+use super::{AudioModel, ModelMemory, VisionModel};
 use crate::Error;
-use crate::encoder::{Clip, Image, Spec};
-use crate::tensor::{Context, Device, Tensor};
-use furiosa_opt_models as models;
+use crate::checkpoint::Checkpoint;
+use crate::tensor::{Context, Device, Element, Tensor};
+use furiosa_opt_models::{self as models, encoder};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyModule, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::sync::{PoisonError, RwLock};
 
+/// Adds the encoder spec and the media classes to `module`.
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<Spec>()?;
+    module.add_class::<Image>()?;
+    module.add_class::<Clip>()?;
+    Ok(())
+}
+
 /// Vision encoder root in the memory its type names, which embeds images.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Vision(ModelMemory<VisionModel>);
 
 #[gen_stub_pymethods]
@@ -147,7 +165,7 @@ impl Vision {
 
 /// Audio encoder root in the memory its type names, which embeds audio clips.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Audio(ModelMemory<AudioModel>);
 
 #[gen_stub_pymethods]
@@ -280,8 +298,8 @@ impl Audio {
     }
 }
 
-fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> models::encoder::Options {
-    let mut opts = models::encoder::Options::new();
+fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> encoder::Options {
+    let mut opts = encoder::Options::new();
     if let Some(chips) = chips {
         opts = opts.chips(chips);
     }
@@ -293,7 +311,7 @@ fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> models
 
 fn embed<I: Send + Sync>(
     py: Python<'_>,
-    model: &RwLock<models::encoder::Encoder<I>>,
+    model: &RwLock<encoder::Encoder<I>>,
     device: &Device,
     inputs: &[I],
 ) -> Result<Vec<Tensor>, Error> {
@@ -302,4 +320,139 @@ fn embed<I: Send + Sync>(
         runtime.block_on(model.forward(device, inputs))
     })?;
     Ok(rows.into_iter().map(Tensor::from_device).collect())
+}
+
+/// Capabilities, topology and tensor widths of a `Vision` or `Audio` encoder.
+#[gen_stub_pyclass]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.encoder")]
+#[derive(PartialEq)]
+pub(crate) struct Spec(encoder::Spec);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Spec {
+    /// The upstream architecture name the encoder implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        self.0.architecture
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `12B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        self.0.size
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(self.0.precision)
+    }
+
+    /// The chips the encoder runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        self.0.chips
+    }
+
+    /// The number of BF16 values in each input row: an image or video patch, or an audio frame.
+    #[getter]
+    fn input(&self) -> usize {
+        self.0.input
+    }
+
+    /// The number of BF16 values in each output row.
+    #[getter]
+    fn output(&self) -> usize {
+        self.0.output
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!(
+            "Spec(architecture='{}', size='{}', precision='{}', chips={}, input={}, output={})",
+            self.0.architecture,
+            self.0.size,
+            self.precision().name()?,
+            self.0.chips,
+            self.0.input,
+            self.0.output
+        ))
+    }
+}
+
+/// An image or a video's frames: `patches`, merged patch features as BF16 rows `[n, features]`, and the
+/// (x, y) position of each patch in its frame.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "furiosa_opt_models.encoder")]
+pub(crate) struct Image(encoder::Image);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Image {
+    /// `patches` lie on the model's device; `positions` name the valid patches only.
+    ///
+    /// Raises:
+    ///     ValueError: `patches` are not two-dimensional BF16 rows, one for each position, or a
+    ///         position is negative.
+    #[new]
+    fn new(
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        patches: &Tensor,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[collections.abc.Sequence[int]]", imports = ("collections.abc",)))]
+        positions: Vec<[i32; 2]>,
+    ) -> Result<Self, Error> {
+        let patches = patches.as_device()?.clone();
+        Ok(Self(encoder::Image::new(patches, positions)?))
+    }
+}
+
+/// Audio clip: `frames`, BF16 rows `[n, samples]` of samples each.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "furiosa_opt_models.encoder")]
+pub(crate) struct Clip(encoder::Clip);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Clip {
+    /// `frames` lie on the model's device.
+    ///
+    /// Raises:
+    ///     ValueError: `frames` are not two-dimensional BF16 rows.
+    #[new]
+    fn new(
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
+        frames: &Tensor,
+    ) -> Result<Self, Error> {
+        Ok(Self(encoder::Clip::new(frames.as_device()?.clone())?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Media are two-dimensional BF16 rows on a device, one patch for each position; others are
+    /// refused with `ValueError`, and a host tensor with `TypeError`.
+    #[test]
+    fn takes_rows_of_media() {
+        crate::tensor::tests::run_on_device(
+            c"
+Clip, Image = engine.encoder.Clip, engine.encoder.Image
+rows = engine.Tensor.empty([2, 4], 'bfloat16', device=device)
+Clip(rows)
+Image(rows, [(0, 0), (1, 0)])
+flat = engine.Tensor.empty([2], 'bfloat16', device=device)
+for call, error in (
+    (lambda: Clip(flat), ValueError),
+    (lambda: Image(rows, [(0, 0)]), ValueError),
+    (lambda: Image(rows, [(0, 0), (-1, 0)]), ValueError),
+    (lambda: Clip(engine.Tensor([[1.0]], dtype='bfloat16')), TypeError),
+):
+    try:
+        call()
+    except error:
+        pass
+    else:
+        raise AssertionError(f'must raise {error}')
+",
+        );
+    }
 }

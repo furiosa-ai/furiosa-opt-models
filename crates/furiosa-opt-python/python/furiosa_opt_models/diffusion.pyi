@@ -6,7 +6,7 @@ import typing
 
 import typing_extensions
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 
 __all__ = [
     "Context",
@@ -31,7 +31,7 @@ class Context:
 
     ...
 
-_M = typing_extensions.TypeVar("_M", default=engine.device.Dram)
+_M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
 
 @typing.final
 class Denoiser(typing.Generic[_M]):
@@ -53,7 +53,11 @@ class Denoiser(typing.Generic[_M]):
         r"""
         Output head stage view retaining this pipeline.
         """
-    def forward(self: Denoiser[engine.device.Dram], device: engine.Device, input: Input) -> Output:
+    def forward(
+        self: Denoiser[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        input: Input,
+    ) -> Output:
         r"""
         Evaluate one denoising step on `device`, computing every block.
 
@@ -63,7 +67,11 @@ class Denoiser(typing.Generic[_M]):
             NotImplementedError: The pipeline does not serve `input.latent`.
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
-    def __call__(self: Denoiser[engine.device.Dram], device: engine.Device, input: Input) -> Output:
+    def __call__(
+        self: Denoiser[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        input: Input,
+    ) -> Output:
         r"""
         Alias for `forward(device, input)`.
         """
@@ -76,8 +84,10 @@ class Embedder(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Embedder[engine.device.Dram], device: engine.Device, input: Input
-    ) -> tuple[engine.Tensor[engine.device.Dram], Context]:
+        self: Embedder[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        input: Input,
+    ) -> tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]:
         r"""
         Run the denoiser's embedding stage on `device`, returning `(hidden, context)`.
 
@@ -88,8 +98,10 @@ class Embedder(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Embedder[engine.device.Dram], device: engine.Device, input: Input
-    ) -> tuple[engine.Tensor[engine.device.Dram], Context]:
+        self: Embedder[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        input: Input,
+    ) -> tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]:
         r"""
         Alias for `forward(device, input)`.
         """
@@ -102,9 +114,9 @@ class Head(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Head[engine.device.Dram],
-        device: engine.Device,
-        hidden: engine.Tensor[engine.device.Dram],
+        self: Head[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         context: Context,
     ) -> Output:
         r"""
@@ -116,9 +128,9 @@ class Head(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Head[engine.device.Dram],
-        device: engine.Device,
-        hidden: engine.Tensor[engine.device.Dram],
+        self: Head[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         context: Context,
     ) -> Output:
         r"""
@@ -131,12 +143,12 @@ class Input:
     Device operands of one denoising step.
     """
     @property
-    def time(self) -> engine.Tensor[engine.device.Dram]:
+    def time(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Timestep tensor in `device.Dram`.
         """
     @property
-    def condition(self) -> engine.Tensor[engine.device.Dram]:
+    def condition(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Conditioning tensor in `device.Dram`.
         """
@@ -148,8 +160,8 @@ class Input:
     def __new__(
         cls,
         *,
-        time: engine.Tensor[engine.device.Dram],
-        condition: engine.Tensor[engine.device.Dram],
+        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        condition: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         latent: Latent,
     ) -> Input:
         r"""
@@ -165,7 +177,7 @@ class Latent:
     Noisy latent operand of one denoising step, in device memory.
     """
     @staticmethod
-    def video(latent: engine.Tensor[engine.device.Dram]) -> Latent:
+    def video(latent: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Latent:
         r"""
         Single video latent tensor in `device.Dram`.
 
@@ -174,9 +186,9 @@ class Latent:
         """
     @staticmethod
     def guided(
-        latent: engine.Tensor[engine.device.Dram],
-        image: engine.Tensor[engine.device.Dram],
-        reference: engine.Tensor[engine.device.Dram],
+        latent: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        image: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        reference: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ) -> Latent:
         r"""
         Video latent conditioned on `image` and `reference` tensors in `device.Dram`.
@@ -186,9 +198,9 @@ class Latent:
         """
     @staticmethod
     def audio_video(
-        video: engine.Tensor[engine.device.Dram],
-        audio: engine.Tensor[engine.device.Dram],
-        position: engine.Tensor[engine.device.Dram],
+        video: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        audio: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        position: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ) -> Latent:
         r"""
         Joint `video` and `audio` latents with packed `position` coordinates in `device.Dram`.
@@ -206,11 +218,11 @@ class Layer(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Layer[engine.device.Dram],
-        device: engine.Device,
-        hidden: engine.Tensor[engine.device.Dram],
+        self: Layer[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         context: Context,
-    ) -> engine.Tensor[engine.device.Dram]:
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Run this transformer block on `device` over `hidden` and `context`.
 
@@ -220,11 +232,11 @@ class Layer(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Layer[engine.device.Dram],
-        device: engine.Device,
-        hidden: engine.Tensor[engine.device.Dram],
+        self: Layer[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         context: Context,
-    ) -> engine.Tensor[engine.device.Dram]:
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Alias for `forward(device, hidden, context)`.
         """
@@ -235,12 +247,12 @@ class Output:
     Velocity outputs of one denoising step, in device memory.
     """
     @property
-    def video(self) -> engine.Tensor[engine.device.Dram]:
+    def video(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Video velocity tensor in `device.Dram`.
         """
     @property
-    def audio(self) -> engine.Tensor[engine.device.Dram] | None:
+    def audio(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None:
         r"""
         Audio velocity tensor in `device.Dram`, or `None` for video-only pipelines.
         """
@@ -287,10 +299,10 @@ class Text(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Text[engine.device.Dram],
-        device: engine.Device,
-        tokens: engine.Tensor[engine.device.Dram],
-    ) -> engine.Tensor[engine.device.Dram]:
+        self: Text[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        tokens: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` in
         `device.Dram`, one for each token in order.
@@ -301,10 +313,10 @@ class Text(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Text[engine.device.Dram],
-        device: engine.Device,
-        tokens: engine.Tensor[engine.device.Dram],
-    ) -> engine.Tensor[engine.device.Dram]:
+        self: Text[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        tokens: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Alias for `forward(device, tokens)`.
         """
@@ -317,10 +329,10 @@ class Vae(typing.Generic[_M]):
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
     def forward(
-        self: Vae[engine.device.Dram],
-        device: engine.Device,
-        latents: engine.Tensor[engine.device.Dram],
-    ) -> engine.Tensor[engine.device.Dram]:
+        self: Vae[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        latents: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Decode FP32 `latents` on `device` into FP32 media samples in `device.Dram`.
 
@@ -330,10 +342,10 @@ class Vae(typing.Generic[_M]):
             RuntimeError: The device fails, or this thread already runs a diffusion call on it.
         """
     def __call__(
-        self: Vae[engine.device.Dram],
-        device: engine.Device,
-        latents: engine.Tensor[engine.device.Dram],
-    ) -> engine.Tensor[engine.device.Dram]:
+        self: Vae[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        latents: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Alias for `forward(device, latents)`.
         """

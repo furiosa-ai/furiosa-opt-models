@@ -991,7 +991,7 @@ class Tensor(typing.Generic[_M]):
     ) -> Tensor[host.Dram]:
         r"""
         Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
-        int32, the engine's index type, when every value is an integer and float32 otherwise.
+        int32, the index type of a call, when every value is an integer and float32 otherwise.
 
         Raises:
             ValueError: The nesting is ragged, a value does not fit `dtype`, or `dtype` is

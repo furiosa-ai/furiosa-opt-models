@@ -25,7 +25,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// The entries of one `Cache` that a sequence reads and writes.
 #[gen_stub_pyclass_complex_enum]
-#[pyclass(frozen, eq, module = "engine.decoder.cache")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
 #[derive(PartialEq)]
 pub(crate) enum Table {
     /// The blocks that hold the sequence's positions, in position order.
@@ -77,7 +77,7 @@ impl From<&Table> for cache::Table {
 /// The layers and the entry format of one `Cache`. `Cache(spec, device, count)` allocates its
 /// storage on `device`.
 #[gen_stub_pyclass_complex_enum]
-#[pyclass(frozen, eq, module = "engine.decoder.cache")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
 #[derive(PartialEq)]
 pub(crate) enum Spec {
     /// Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
@@ -235,7 +235,7 @@ impl From<&Spec> for cache::Spec {
 
 /// The cached positions the layers of a paged cache attend to.
 #[gen_stub_pyclass_complex_enum]
-#[pyclass(frozen, eq, module = "engine.decoder.cache")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
 #[derive(Clone, PartialEq)]
 pub(crate) enum Window {
     /// All of them.
@@ -261,7 +261,7 @@ impl Window {
 /// The storage of one `Spec`: `count` entries of every layer it lists, on a `Device`. The
 /// framework assigns the entries to sequences.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.decoder.cache")]
+#[pyclass(frozen, module = "furiosa_opt_models.decoder.cache")]
 pub(crate) struct Cache(pub(super) cache::Cache);
 
 #[gen_stub_pymethods]
@@ -292,7 +292,7 @@ impl Cache {
     #[staticmethod]
     fn from_layers(
         spec: &Spec,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[engine.Tensor[engine.device.Dram]]", imports = ("collections.abc", "engine")))]
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("collections.abc", "furiosa_opt_models")))]
         layers: Vec<PyRef<'_, Tensor>>,
     ) -> Result<Self, Error> {
         let layers = (layers.iter())
@@ -322,7 +322,7 @@ impl Cache {
     /// Each layer's entries as uint8 `[count, entry_bytes]`, in spec order, for host snapshots of
     /// assigned entries; a copy to the host waits for the calls submitted before it that write them.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "builtins.list[engine.Tensor[engine.device.Dram]]", imports = ("builtins", "engine")))]
+    #[gen_stub(override_return_type(type_repr = "builtins.list[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]", imports = ("builtins", "furiosa_opt_models")))]
     fn layers(&self) -> Vec<Tensor> {
         (self.0.layers().iter().cloned())
             .map(Tensor::from_device)
@@ -330,7 +330,7 @@ impl Cache {
     }
 
     /// The entries of model layer `layer_id`, or `None` when the spec does not list it.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram] | None", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
     fn layer(&self, layer_id: usize) -> Option<Tensor> {
         self.0.layer(layer_id).cloned().map(Tensor::from_device)
     }

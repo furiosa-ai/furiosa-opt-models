@@ -3,8 +3,9 @@
 //! Every component's `forward` runs strictly from `Tensor[device.Dram]` to `Tensor[device.Dram]`
 //! on the device without the GIL.
 
-use super::{Checkpoint, DiffusionModel, ModelMemory, Tier, read_model};
+use super::{DiffusionModel, ModelMemory, Tier, read_model};
 use crate::Error;
+use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context as DeviceContext, Device, Tensor};
 use furiosa_opt_models::{self as root, diffusion};
 use pyo3::prelude::*;
@@ -74,7 +75,7 @@ macro_rules! each_model_tier {
 /// Diffusion pipeline root in the memory its type names, which lends each of its components as a
 /// view in that memory.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct Diffusion(ModelMemory<DiffusionModel>);
 
 #[gen_stub_pymethods]
@@ -212,7 +213,7 @@ impl Diffusion {
 
 /// Capabilities, topology, concurrency, and optional noise-schedule boundary of a `Diffusion`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, eq, module = "engine.diffusion")]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.diffusion")]
 #[derive(PartialEq)]
 pub(super) struct Spec(diffusion::Spec);
 
@@ -263,7 +264,7 @@ impl Spec {
 
 /// Noisy latent operand of one denoising step, in device memory.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Latent(diffusion::Latent);
 
 #[gen_stub_pymethods]
@@ -275,7 +276,7 @@ impl Latent {
     ///     TypeError: `latent` is not in `device.Dram`.
     #[staticmethod]
     fn video(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         latent: &Tensor,
     ) -> PyResult<Self> {
         Ok(Self(diffusion::Latent::Video(latent.as_device()?.clone())))
@@ -287,11 +288,11 @@ impl Latent {
     ///     TypeError: A tensor is not in `device.Dram`.
     #[staticmethod]
     fn guided(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         latent: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         image: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         reference: &Tensor,
     ) -> PyResult<Self> {
         Ok(Self(diffusion::Latent::Guided {
@@ -307,11 +308,11 @@ impl Latent {
     ///     TypeError: A tensor is not in `device.Dram`.
     #[staticmethod]
     fn audio_video(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         video: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         audio: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         position: &Tensor,
     ) -> PyResult<Self> {
         Ok(Self(diffusion::Latent::AudioVideo {
@@ -350,7 +351,7 @@ impl Latent {
 
 /// Device operands of one denoising step.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Input(diffusion::Input);
 
 #[gen_stub_pymethods]
@@ -363,9 +364,9 @@ impl Input {
     #[new]
     #[pyo3(signature = (*, time, condition, latent))]
     fn new(
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         time: &Tensor,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         condition: &Tensor,
         latent: &Latent,
     ) -> PyResult<Self> {
@@ -378,14 +379,14 @@ impl Input {
 
     /// Timestep tensor in `device.Dram`.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn time(&self) -> Tensor {
         Tensor::from_device(self.0.time.clone())
     }
 
     /// Conditioning tensor in `device.Dram`.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn condition(&self) -> Tensor {
         Tensor::from_device(self.0.condition.clone())
     }
@@ -399,7 +400,7 @@ impl Input {
 
 /// Velocity outputs of one denoising step, in device memory.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Output(diffusion::Output);
 
 #[gen_stub_pymethods]
@@ -407,7 +408,7 @@ pub(super) struct Output(diffusion::Output);
 impl Output {
     /// Video velocity tensor in `device.Dram`.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn video(&self) -> Tensor {
         match &self.0 {
             diffusion::Output::Video(video) | diffusion::Output::AudioVideo { video, .. } => {
@@ -418,7 +419,7 @@ impl Output {
 
     /// Audio velocity tensor in `device.Dram`, or `None` for video-only pipelines.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram] | None", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
     fn audio(&self) -> Option<Tensor> {
         match &self.0 {
             diffusion::Output::Video(_) => None,
@@ -443,7 +444,7 @@ impl Output {
 /// Per-step conditioning and embedded-timestep context produced by `Embedder` and consumed by
 /// `Layer` and `Head`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Context(diffusion::Context);
 
 fn run<T: Send>(
@@ -458,7 +459,7 @@ fn run<T: Send>(
 /// Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
 /// stages.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Denoiser(
     Tier<
         diffusion::Denoiser<root::host::Storage>,
@@ -519,7 +520,7 @@ impl Denoiser {
 
 /// Embedding stage view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Embedder(
     Tier<
         diffusion::Embedder<root::host::Storage>,
@@ -538,7 +539,7 @@ impl Embedder {
     ///     ValueError: The pipeline refuses an operand of `input`, or lies on another device.
     ///     NotImplementedError: The pipeline does not serve `input.latent`.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[gen_stub(override_return_type(type_repr = "tuple[engine.Tensor[engine.device.Dram], Context]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
         py: Python<'_>,
@@ -556,7 +557,7 @@ impl Embedder {
     }
 
     /// Alias for `forward(device, input)`.
-    #[gen_stub(override_return_type(type_repr = "tuple[engine.Tensor[engine.device.Dram], Context]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]", imports = ("furiosa_opt_models",)))]
     fn __call__(
         &self,
         py: Python<'_>,
@@ -569,7 +570,7 @@ impl Embedder {
 
 /// One transformer block view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Layer(
     Tier<
         diffusion::Layer<root::host::Storage>,
@@ -587,12 +588,12 @@ impl Layer {
     ///     TypeError: This layer is not in `device.Dram`, or `hidden` is not in `device.Dram`.
     ///     ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         hidden: &Tensor,
         context: &Context,
     ) -> Result<Tensor, Error> {
@@ -608,12 +609,12 @@ impl Layer {
     }
 
     /// Alias for `forward(device, hidden, context)`.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         hidden: &Tensor,
         context: &Context,
     ) -> Result<Tensor, Error> {
@@ -623,7 +624,7 @@ impl Layer {
 
 /// Output head stage view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Head(
     Tier<diffusion::Head<root::host::Storage>, diffusion::Head<root::host::Dram>, diffusion::Head>,
 );
@@ -641,7 +642,7 @@ impl Head {
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         hidden: &Tensor,
         context: &Context,
     ) -> Result<Output, Error> {
@@ -661,7 +662,7 @@ impl Head {
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         hidden: &Tensor,
         context: &Context,
     ) -> Result<Output, Error> {
@@ -671,7 +672,7 @@ impl Head {
 
 /// Text encoder layers of the pipeline.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Text(
     Tier<diffusion::Text<root::host::Storage>, diffusion::Text<root::host::Dram>, diffusion::Text>,
 );
@@ -686,12 +687,12 @@ impl Text {
     ///     TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
     ///     ValueError: The pipeline refuses `tokens`, or lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         tokens: &Tensor,
     ) -> Result<Tensor, Error> {
         let text = self.0.placed("text encoder")?;
@@ -705,12 +706,12 @@ impl Text {
     }
 
     /// Alias for `forward(device, tokens)`.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         tokens: &Tensor,
     ) -> Result<Tensor, Error> {
         self.forward(py, device, tokens)
@@ -719,7 +720,7 @@ impl Text {
 
 /// VAE decoder view in memory `_M`, returning decoded media samples in `device.Dram`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, generic, module = "engine.diffusion")]
+#[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Vae(
     Tier<diffusion::Vae<root::host::Storage>, diffusion::Vae<root::host::Dram>, diffusion::Vae>,
 );
@@ -733,12 +734,12 @@ impl Vae {
     ///     TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
     ///     ValueError: The pipeline refuses `latents`, or lies on another device.
     ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
         let vae = self.0.placed("vae decoder")?;
@@ -752,12 +753,12 @@ impl Vae {
     }
 
     /// Alias for `forward(device, latents)`.
-    #[gen_stub(override_return_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+    #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
-        #[gen_stub(override_type(type_repr = "engine.Tensor[engine.device.Dram]", imports = ("engine",)))]
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
         self.forward(py, device, latents)

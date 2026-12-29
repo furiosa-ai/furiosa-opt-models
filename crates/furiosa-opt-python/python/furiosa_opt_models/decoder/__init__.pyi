@@ -6,7 +6,7 @@ import collections.abc
 import enum
 import typing
 
-import furiosa_opt_models as engine
+import furiosa_opt_models
 from furiosa_opt_models.decoder.cache import Cache
 
 from . import cache
@@ -121,7 +121,7 @@ class ClassifierSpec:
         Multi-row requests per call, or `None` when only the row budget applies.
         """
     @property
-    def cache(self) -> builtins.list[engine.decoder.cache.Spec]:
+    def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Spec]:
         r"""
         The caches the calls take, in order.
         """
@@ -144,9 +144,9 @@ class Input:
     Flat batch input across all appended tokens of a step.
     """
     @staticmethod
-    def ids(ids: engine.Tensor[engine.device.Dram]) -> Input:
+    def ids(ids: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Input:
         r"""
-        One-dimensional I32 token IDs across all appended tokens. The engine never reads an ID, so
+        One-dimensional I32 token IDs across all appended tokens. No call checks an ID's range, so
         the framework keeps every ID within the model's vocabulary.
 
         Raises:
@@ -154,8 +154,10 @@ class Input:
         """
     @staticmethod
     def mixed(
-        ids: engine.Tensor[engine.device.Dram],
-        overrides: collections.abc.Sequence[tuple[int, engine.Tensor[engine.device.Dram]]],
+        ids: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        overrides: collections.abc.Sequence[
+            tuple[int, furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]]
+        ],
     ) -> Input:
         r"""
         One-dimensional I32 token IDs, of which some rows take embeddings instead: each of `overrides`
@@ -167,7 +169,7 @@ class Input:
                 two-dimensional BF16 ones.
         """
     @staticmethod
-    def embeddings(embeddings: engine.Tensor[engine.device.Dram]) -> Input:
+    def embeddings(embeddings: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Input:
         r"""
         Two-dimensional BF16 embeddings `[tokens, hidden]` on the device.
 
@@ -200,7 +202,7 @@ class Mask:
             ValueError: A span has a step other than 1, a negative bound, or ends before it starts.
         """
     @staticmethod
-    def custom(mask: engine.Tensor[engine.device.Dram]) -> Mask:
+    def custom(mask: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Mask:
         r"""
         Arbitrary `[len, len]` boolean or uint8 visibility matrix.
         """
@@ -217,7 +219,7 @@ class Position:
         Assign positions `past .. past + len` per sequence.
         """
     @staticmethod
-    def explicit(positions: engine.Tensor[engine.device.Dram]) -> Position:
+    def explicit(positions: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Position:
         r"""
         Explicit I32 positions `[tokens]` or `[sections, tokens]`.
         """
@@ -258,7 +260,7 @@ class Sequence:
         Positions the sequence already holds in the caches.
         """
     @property
-    def cache(self) -> builtins.list[engine.decoder.cache.Table]:
+    def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Table]:
         r"""
         The entries the sequence reads and writes of each cache of the call, in order.
         """
@@ -273,7 +275,7 @@ class Sequence:
         The appended rows the call returns.
         """
     @property
-    def adapter(self) -> engine.Adapter | None:
+    def adapter(self) -> furiosa_opt_models.Adapter | None:
         r"""
         Optional LoRA adapter this sequence runs with.
         """
@@ -281,11 +283,11 @@ class Sequence:
         cls,
         len: builtins.int,
         past: builtins.int,
-        cache: typing.Sequence[engine.decoder.cache.Table],
+        cache: typing.Sequence[furiosa_opt_models.decoder.cache.Table],
         *,
         mask: Mask | None = None,
         keep: Keep | range = Keep.LAST,
-        adapter: engine.Adapter[engine.device.Dram] | None = None,
+        adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
         Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
@@ -344,7 +346,7 @@ class Spec:
         Multi-row requests per call, or `None` when only the row budget applies.
         """
     @property
-    def cache(self) -> builtins.list[engine.decoder.cache.Spec]:
+    def cache(self) -> builtins.list[furiosa_opt_models.decoder.cache.Spec]:
         r"""
         The caches the calls take, in order.
         """

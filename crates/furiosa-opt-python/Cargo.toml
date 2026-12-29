@@ -1,5 +1,5 @@
-# The engine's Python binding, which maturin builds as the extension module
-# `furiosa_opt_models._native`: a package of its own, so the engine stays a plain library that
+# The Python binding of furiosa-opt-models, which maturin builds as the extension module
+# `furiosa_opt_models._native`: a package of its own, so that crate stays a plain library that
 # links no Python.
 [package]
 name = "furiosa-opt-python"
@@ -18,7 +18,7 @@ pyo3 = { version = "0.27", features = ["abi3-py311"] }
 pyo3-log = "0.13"
 pyo3-stub-gen = "0.23.1"
 tokio = { version = "1", features = ["rt"] }
-# Unused in code: emits the engine's tracing events as `log` records, which `pyo3-log` passes to
+# Unused in code: emits its tracing events as `log` records, which `pyo3-log` passes to
 # Python's logging.
 tracing = { version = "0.1", features = ["log"] }
 
