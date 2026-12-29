@@ -11,9 +11,10 @@
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
+use crate::models::Parameters;
 use crate::registry::{self, erased::HostTensors};
 use crate::{Tensor, device, host};
-use furiosa_opt_std::prelude::{Device, Placement};
+use furiosa_opt_std::prelude::Device;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -75,25 +76,16 @@ pub enum Output {
     AudioVideo { video: Tensor, audio: Tensor },
 }
 
-/// The pipeline in the memory it is in, which its component views share.
-#[derive(Clone)]
-enum State {
-    /// A checkpoint no weight is read from yet.
-    Storage(Arc<Checkpoint>),
-    Host(Arc<minimax_h3::HostParameters>),
-    Dram(Arc<minimax_h3::Model>),
-}
-
-/// The pipeline in memory `X` that a root and its component views share.
+/// The pipeline's parameters in memory `X`, which a root and its component views share.
 struct Shared<X> {
-    state: State,
+    parameters: Arc<Parameters<minimax_h3::Model>>,
     _memory: PhantomData<X>,
 }
 
 impl<X> Shared<X> {
-    fn new(state: State) -> Self {
+    fn new(parameters: Parameters<minimax_h3::Model>) -> Self {
         Self {
-            state,
+            parameters: Arc::new(parameters),
             _memory: PhantomData,
         }
     }
@@ -101,7 +93,10 @@ impl<X> Shared<X> {
 
 impl<X> Clone for Shared<X> {
     fn clone(&self) -> Self {
-        Self::new(self.state.clone())
+        Self {
+            parameters: Arc::clone(&self.parameters),
+            _memory: PhantomData,
+        }
     }
 }
 
@@ -115,11 +110,9 @@ impl<X> fmt::Debug for Shared<X> {
 }
 
 impl Shared<device::Dram> {
-    fn model(&self) -> &minimax_h3::Model {
-        let State::Dram(model) = &self.state else {
-            unreachable!("device memory holds a placed model")
-        };
-        model
+    /// The placed pipeline, refused once a failed overwrite may have torn it.
+    fn model(&self) -> Result<&minimax_h3::Model, Error> {
+        self.parameters.loaded()
     }
 }
 
@@ -167,7 +160,7 @@ impl Metadata<host::Dram> {
         let Conditioning::Host(prompt) = &self.conditioning else {
             unreachable!("host memory holds a packed prompt")
         };
-        let request = self.pipeline.model().condition(device, prompt).await?;
+        let request = self.pipeline.model()?.condition(device, prompt).await?;
         Ok(Metadata {
             conditioning: Conditioning::Dram(Arc::new(request)),
             pipeline: self.pipeline.clone(),
@@ -179,7 +172,7 @@ impl Metadata<host::Dram> {
 impl Metadata<device::Dram> {
     /// The conditioned request, refused unless `pipeline` conditioned it.
     fn request(&self, pipeline: &Shared<device::Dram>) -> Result<&minimax_h3::Request, Error> {
-        if !std::ptr::eq(self.pipeline.model(), pipeline.model()) {
+        if !Arc::ptr_eq(&self.pipeline.parameters, &pipeline.parameters) {
             return Err(Error::InvalidInput(
                 "the metadata was packed by another pipeline".into(),
             ));
@@ -240,25 +233,17 @@ impl<X> Diffusion<X> {
         })
     }
 
-    /// Validate whether `placement` satisfies this pipeline's device topology.
-    fn check_placement(&self, placement: &Placement) -> Result<(), Error> {
-        minimax_h3::Model::check_placement(placement)
-    }
-
-    /// Place `prepared` on `device`, releasing each component's handle once it is uploaded.
-    fn place(
-        &self,
-        prepared: minimax_h3::HostParameters,
-        device: &mut Device,
-    ) -> Result<Diffusion<device::Dram>, Error> {
-        Ok(self.with(State::Dram(prepared.place(device)?)))
-    }
-
-    fn with<N>(&self, state: State) -> Diffusion<N> {
+    fn with<N>(&self, parameters: Parameters<minimax_h3::Model>) -> Diffusion<N> {
         Diffusion {
             spec: self.spec,
-            shared: Shared::new(state),
+            shared: Shared::new(parameters),
         }
+    }
+
+    /// This pipeline on `device`, whose topology is checked before a weight is read.
+    fn placed(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
+        minimax_h3::Model::check_placement(device.placement())?;
+        Ok(self.with(self.shared.parameters.to_device(device)?))
     }
 }
 
@@ -277,57 +262,46 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            shared: Shared::new(State::Storage(Arc::new(checkpoint.clone()))),
+            shared: Shared::new(Parameters::read_by(
+                checkpoint.clone(),
+                listed.scope,
+                |checkpoint, _, _| {
+                    let source = checkpoint.view();
+                    minimax_h3::HostParameters::from_inputs(
+                        source,
+                        minimax_h3::Inputs::read(source)?,
+                    )
+                },
+            )),
         })
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
     pub fn to_host(&self) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(self.with(State::Host(Arc::new(self.prepare()?))))
+        Ok(self.with(self.shared.parameters.to_host(None)?))
     }
 
     /// Validate placement, load weights into host memory, and place the pipeline on `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
-        self.check_placement(device.placement())?;
-        self.place(self.prepare()?, device)
-    }
-
-    fn prepare(&self) -> Result<minimax_h3::HostParameters, Error> {
-        let State::Storage(checkpoint) = &self.shared.state else {
-            unreachable!("Storage holds a checkpoint")
-        };
-        let source = checkpoint.view();
-        minimax_h3::HostParameters::from_inputs(source, minimax_h3::Inputs::read(source)?)
+        self.placed(device)
     }
 }
 
 impl Diffusion<host::Dram> {
     /// Validate placement and upload this pipeline's host-staged weights onto `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
-        self.check_placement(device.placement())?;
-        let State::Host(prepared) = &self.shared.state else {
-            unreachable!("host memory holds prepared weights")
-        };
-        self.place(minimax_h3::HostParameters::clone(prepared), device)
+        self.placed(device)
     }
 
     /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
     /// every other leaf zero-copy.
     pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
-        let State::Host(prepared) = &self.shared.state else {
-            unreachable!("host memory holds prepared weights")
-        };
-        let next = updates.into().read(|source| prepared.replace(source))?;
-        Ok(self.with(State::Host(Arc::new(next))))
+        Ok(self.with(self.shared.parameters.replace(None, updates.into())?))
     }
 
     /// Overwrite this host pipeline atomically with the tensors of `updates`.
     pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        let State::Host(prepared) = &self.shared.state else {
-            unreachable!("host memory holds prepared weights")
-        };
-        let next = updates.into().read(|source| prepared.replace(source))?;
-        self.shared = Shared::new(State::Host(Arc::new(next)));
+        *self = self.replace(updates)?;
         Ok(())
     }
 }
@@ -335,8 +309,7 @@ impl Diffusion<host::Dram> {
 impl Diffusion<device::Dram> {
     /// Download this pipeline's weights from `device` into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<host::Dram>, Error> {
-        let prepared = self.shared.model().to_host(device)?;
-        Ok(self.with(State::Host(Arc::new(prepared))))
+        Ok(self.with(self.shared.parameters.to_host(Some(device))?))
     }
 
     /// Build a new device pipeline from the tensors of `updates`, by their checkpoint names,
@@ -346,8 +319,8 @@ impl Diffusion<device::Dram> {
         device: &mut Device,
         updates: impl Into<HostTensors<'a>>,
     ) -> Result<Self, Error> {
-        let next = self.shared.model().replace(device, updates.into())?;
-        Ok(self.with(State::Dram(next)))
+        let next = (self.shared.parameters).replace(Some(device), updates.into())?;
+        Ok(self.with(next))
     }
 
     /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
@@ -362,13 +335,10 @@ impl Diffusion<device::Dram> {
         device: &mut Device,
         updates: impl Into<HostTensors<'a>>,
     ) -> Result<(), Error> {
-        let State::Dram(model) = &mut self.shared.state else {
-            unreachable!("device memory holds a placed model")
-        };
-        let Some(model) = Arc::get_mut(model) else {
+        let Some(parameters) = Arc::get_mut(&mut self.shared.parameters) else {
             return Err(Error::InvalidInput(super::SHARED.into()));
         };
-        model.overwrite(device, updates.into())
+        parameters.overwrite(device, updates.into())
     }
 }
 
@@ -420,7 +390,7 @@ impl Denoiser<device::Dram> {
         metadata: &Metadata,
     ) -> Result<Output, Error> {
         let request = metadata.request(&self.shared)?;
-        self.shared.model().denoise(device, step, request).await
+        self.shared.model()?.denoise(device, step, request).await
     }
 }
 
@@ -438,7 +408,7 @@ impl Embedder<device::Dram> {
         metadata: &Metadata,
     ) -> Result<(Tensor, Tensor), Error> {
         let request = metadata.request(&self.0)?;
-        self.0.model().embed(device, step, request).await
+        self.0.model()?.embed(device, step, request).await
     }
 }
 
@@ -460,7 +430,7 @@ impl Layer<device::Dram> {
     ) -> Result<Tensor, Error> {
         let request = metadata.request(&self.shared)?;
         self.shared
-            .model()
+            .model()?
             .block(device, self.index, hidden, time, request)
             .await
     }
@@ -481,7 +451,7 @@ impl Head<device::Dram> {
         metadata: &Metadata,
     ) -> Result<Output, Error> {
         let request = metadata.request(&self.0)?;
-        self.0.model().head(device, hidden, time, request).await
+        self.0.model()?.head(device, hidden, time, request).await
     }
 }
 
@@ -493,7 +463,7 @@ impl Text<device::Dram> {
     /// Encode 1D I32 prompt `tokens` (`[tokens]`) on `device` into BF16 rows `[tokens, width]` on
     /// `device`.
     pub async fn forward(&self, device: &mut Device, tokens: &Tensor) -> Result<Tensor, Error> {
-        self.0.model().encode(device, tokens).await
+        self.0.model()?.encode(device, tokens).await
     }
 }
 
@@ -514,8 +484,8 @@ impl Vae<device::Dram> {
     /// Decode FP32 `latents` on `device` into FP32 media samples on `device`.
     pub async fn forward(&self, device: &mut Device, latents: &Tensor) -> Result<Tensor, Error> {
         match self.media {
-            Media::Video => self.shared.model().decode_video(device, latents).await,
-            Media::Audio => self.shared.model().decode_audio(device, latents).await,
+            Media::Video => self.shared.model()?.decode_video(device, latents).await,
+            Media::Audio => self.shared.model()?.decode_audio(device, latents).await,
         }
     }
 }

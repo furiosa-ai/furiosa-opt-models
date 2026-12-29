@@ -172,10 +172,7 @@ impl<const K: Kind> Model<K, host::Dram> {
 
     /// Overwrite this host model atomically with the tensors of `updates`.
     pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        let updates = updates.into();
-        let spec = self.updated(updates)?;
-        self.root.overwrite(None, updates)?;
-        self.spec = spec;
+        *self = self.replace(updates)?;
         Ok(())
     }
 }
@@ -209,7 +206,7 @@ impl<const K: Kind> Model<K, device::Dram> {
     ) -> Result<(), Error> {
         let updates = updates.into();
         let spec = self.updated(updates)?;
-        self.root.overwrite(Some(device), updates)?;
+        self.root.overwrite(device, updates)?;
         self.spec = spec;
         Ok(())
     }
@@ -656,11 +653,7 @@ mod tests {
                 unreachable!("no weight is replaced")
             }
 
-            fn overwrite(
-                &mut self,
-                _: Option<&mut Device>,
-                _: HostTensors<'_>,
-            ) -> Result<(), Error> {
+            fn overwrite(&mut self, _: &mut Device, _: HostTensors<'_>) -> Result<(), Error> {
                 panic!("the refused delta reached the loaded weights")
             }
 

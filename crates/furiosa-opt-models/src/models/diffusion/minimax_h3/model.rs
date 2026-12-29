@@ -7,9 +7,12 @@
 
 use super::components::Components;
 use super::request::Request;
-use super::{AudioRows, HostParameters, JointRows, VideoRows, audio, denoiser, layout, video};
-use crate::models::Loaded;
+use super::{
+    AudioRows, HostParameters, JointRows, VideoRows, audio, denoiser, layout, parameters, video,
+};
+use crate::checkpoint::Quantization;
 use crate::models::diffusion::{Input, Latent, Output, Step};
+use crate::models::{Tree, Update};
 use crate::registry::erased::HostTensors;
 use crate::tensor::{alias, dtype};
 use crate::{Dtype, Error, Memory, Tensor, device, host};
@@ -20,19 +23,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
-use std::sync::Arc;
 use tokio::sync::Mutex;
-
-impl HostParameters {
-    /// Uploads every component and primes its entries.
-    /// The caller has checked `device` with [`Model::check_placement`].
-    pub(crate) fn place(self, device: &mut Device) -> Result<Arc<Model>, Error> {
-        Ok(Arc::new(Model {
-            components: Loaded::new(Components::place(self, device)?),
-            state: Mutex::new(State::new()),
-        }))
-    }
-}
 
 /// One prompt's checked operands, whose refinement needs the device.
 pub(crate) struct Prompt {
@@ -71,7 +62,7 @@ impl Prompt {
 
 /// Framework component facade retaining the complete four-chip core.
 pub(crate) struct Model {
-    components: Loaded<Components>,
+    components: Components,
     state: Mutex<State>,
 }
 
@@ -94,39 +85,6 @@ impl Model {
         Ok(())
     }
 
-    /// Downloads the weights of every component into host memory.
-    pub(crate) fn to_host(&self, device: &mut Device) -> Result<HostParameters, Error> {
-        self.components.get()?.to_host(device)
-    }
-
-    /// Builds a new placed model from `updates`, aliasing every unchanged leaf zero-copy.
-    pub(crate) fn replace(
-        &self,
-        device: &mut Device,
-        updates: HostTensors<'_>,
-    ) -> Result<Arc<Self>, Error> {
-        let components = self.components.replace(|components| {
-            let delta = updates.read(|source| components.parse_delta(source))?;
-            components.replace(device, &delta)
-        })?;
-        Ok(Arc::new(Self {
-            components,
-            state: Mutex::new(State::new()),
-        }))
-    }
-
-    /// Overwrites this placed model's weights in place, refusing shared or torn weights.
-    pub(crate) fn overwrite(
-        &mut self,
-        device: &mut Device,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error> {
-        self.components.overwrite(
-            |components| updates.read(|source| components.parse_delta(source)),
-            |components, delta| components.overwrite(device, delta),
-        )
-    }
-
     /// Places `prompt` on the chips: its metadata, and its condition's rows refined and
     /// distributed.
     pub(crate) async fn condition(
@@ -139,7 +97,7 @@ impl Model {
             positions,
             condition,
         } = prompt;
-        let components = self.components.get()?;
+        let components = &self.components;
         (components.prepare(device, *packing, positions, condition)).await
     }
 
@@ -150,7 +108,7 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<Output, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         let mut state = self.state.lock().await;
         let sample = state.upload(device, step, request.packing).await?;
         let velocities = denoiser::step(&components.denoiser, device, request, &sample).await?;
@@ -165,7 +123,7 @@ impl Model {
         step: &Step,
         request: &Request,
     ) -> Result<(Tensor, Tensor), Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         let mut state = self.state.lock().await;
         let sample = state.upload(device, step, request.packing).await?;
         let (hidden, time) =
@@ -185,7 +143,7 @@ impl Model {
         time: &Tensor,
         request: &Request,
     ) -> Result<Tensor, Error> {
-        let weights = &self.components.get()?.denoiser;
+        let weights = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
         let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
         let output = denoiser::block(weights, device, index, request, &time, input).await?;
@@ -200,7 +158,7 @@ impl Model {
         time: &Tensor,
         request: &Request,
     ) -> Result<Output, Error> {
-        let weights = &self.components.get()?.denoiser;
+        let weights = &self.components.denoiser;
         let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
         let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
         let mut state = self.state.lock().await;
@@ -214,7 +172,7 @@ impl Model {
         device: &mut Device,
         tokens: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         if !tokens.is_replicated() {
             return Err(invalid("tokens must be replicated across chips"));
         }
@@ -243,7 +201,7 @@ impl Model {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = video::tiling::Latents::new(&host)?;
@@ -262,13 +220,76 @@ impl Model {
         device: &mut Device,
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
-        let components = self.components.get()?;
+        let components = &self.components;
         check_replicated(latents, "latents")?;
         let host = latents.to_host(device).await?;
         let latents = audio::Latents::new(&host)?;
         let samples = components.audio.decode(device, latents).await?;
         let host = host_tensor(f32::to_buf(&samples), &audio::OUTPUT_SHAPE)?;
         Ok(host.to_device(device).await?)
+    }
+}
+
+impl From<Components> for Model {
+    fn from(components: Components) -> Self {
+        Self {
+            components,
+            state: Mutex::new(State::new()),
+        }
+    }
+}
+
+/// The caller has checked the device with [`Model::check_placement`].
+impl Tree for Model {
+    type Stored = HostParameters;
+    type Staged = HostParameters;
+
+    fn stage(stored: HostParameters) -> Result<HostParameters, Error> {
+        Ok(stored)
+    }
+
+    /// Uploads every component, releasing its host memory once uploaded, and primes its entries.
+    fn load(stored: HostParameters, device: &mut Device) -> Result<Self, Error> {
+        Components::place(stored, device).map(Self::from)
+    }
+
+    fn upload(staged: &HostParameters, device: &mut Device) -> Result<Self, Error> {
+        Self::load(staged.clone(), device)
+    }
+
+    fn download(&self, device: &mut Device) -> Result<HostParameters, Error> {
+        self.components.to_host(device)
+    }
+}
+
+/// A pipeline's documents name the prefix of each component, so an update has none of its own.
+impl Update for Model {
+    type Delta = parameters::Delta;
+
+    fn restage(
+        staged: &HostParameters,
+        updates: HostTensors<'_>,
+        _: &str,
+        _: Option<Quantization>,
+    ) -> Result<HostParameters, Error> {
+        updates.read(|source| staged.replace(source))
+    }
+
+    fn delta(
+        &self,
+        updates: HostTensors<'_>,
+        _: &str,
+        _: Option<Quantization>,
+    ) -> Result<parameters::Delta, Error> {
+        updates.read(|source| self.components.parse_delta(source))
+    }
+
+    fn replace(&self, delta: &parameters::Delta, device: &mut Device) -> Result<Self, Error> {
+        self.components.replace(device, delta).map(Self::from)
+    }
+
+    fn overwrite(&mut self, delta: &parameters::Delta, device: &mut Device) -> Result<(), Error> {
+        self.components.overwrite(device, delta)
     }
 }
 

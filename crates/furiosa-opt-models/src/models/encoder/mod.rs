@@ -116,7 +116,8 @@ impl<Input> Encoder<Input, host::Dram> {
 
     /// Overwrite this host encoder atomically with the tensors of `updates`.
     pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        self.root.overwrite(None, updates.into())
+        *self = self.replace(updates)?;
+        Ok(())
     }
 }
 
@@ -143,7 +144,7 @@ impl<Input> Encoder<Input, device::Dram> {
         device: &mut Device,
         updates: impl Into<HostTensors<'a>>,
     ) -> Result<(), Error> {
-        self.root.overwrite(Some(device), updates.into())
+        self.root.overwrite(device, updates.into())
     }
 
     /// Embed the inputs `metadata` holds into rows of the language model's width, a tensor each in

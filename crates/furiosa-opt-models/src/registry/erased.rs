@@ -3,7 +3,7 @@
 
 use crate::Error;
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
-use crate::models::Parameters;
+use crate::models::{Parameters, Tree};
 use crate::tensor::{Tensor, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
@@ -28,18 +28,15 @@ pub(crate) trait Erased<Args: Arguments, Output>: Send + Sync {
         updates: HostTensors<'_>,
     ) -> Result<Box<dyn Erased<Args, Output>>, Error>;
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error>;
+    /// Writes the leaves of `updates` into the weights on `device` in place.
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error>;
 
     /// Submits a call and returns once the device accepted its launches.
     fn forward<'a>(&'a self, device: &'a mut Device, args: Args::Of<'a>) -> Result<Output, Error>;
 }
 
 /// A model `M` and the function that runs its calls.
-pub(crate) struct Model<M: Transfer, F> {
+pub(crate) struct Model<M: Tree, F> {
     pub(crate) parameters: Parameters<M>,
     pub(crate) forward: F,
 }
@@ -82,11 +79,7 @@ where
         }))
     }
 
-    fn overwrite(
-        &mut self,
-        device: Option<&mut Device>,
-        updates: HostTensors<'_>,
-    ) -> Result<(), Error> {
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
         self.parameters.overwrite(device, updates)
     }
 
@@ -176,22 +169,22 @@ mod tests {
 
         let misshapen = tensors(&[("weight", Width::SIZE / 2)])?;
         assert!(matches!(
-            model.overwrite(Some(&mut device), (&misshapen).into()),
+            model.overwrite(&mut device, (&misshapen).into()),
             Err(Error::InvalidData { name, .. }) if name == "weight"
         ));
         model.to_host(Some(&mut device))?;
 
         let unread = tensors(&[("weight", Width::SIZE), ("weight.extra", 1)])?;
         assert!(matches!(
-            model.overwrite(Some(&mut device), (&unread).into()),
+            model.overwrite(&mut device, (&unread).into()),
             Err(Error::Unexpected(names)) if names == ["weight.extra"]
         ));
         model.to_host(Some(&mut device))?;
 
-        model.overwrite(Some(&mut device), (&valid).into())?;
+        model.overwrite(&mut device, (&valid).into())?;
         let staged = (valid.iter())
             .map(|(name, stored)| Ok((name.clone(), stored.to_host()?)))
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
-        model.overwrite(Some(&mut device), (&staged).into())
+        model.overwrite(&mut device, (&staged).into())
     }
 }
