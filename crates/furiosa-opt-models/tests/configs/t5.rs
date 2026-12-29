@@ -172,9 +172,9 @@ const MODELS: [(Published, fn(&Value) -> io::Result<()>); 11] = [
     (T5_V1_1_LARGE, accepts::<GatedLarge>),
     (T5_V1_1_XL, accepts::<GatedXl>),
     (T5_V1_1_XXL, accepts::<GatedXxl>),
-    (MT5_SMALL, accepts::<mT5Small>),
-    (MT5_BASE, accepts::<mT5Base>),
-    (MT5_LARGE, accepts::<mT5Large>),
+    (MT5_SMALL, accepts::<Mt5Small>),
+    (MT5_BASE, accepts::<Mt5Base>),
+    (MT5_LARGE, accepts::<Mt5Large>),
 ];
 
 /// Each model parses its published checkpoint's config, and every other refuses it by a field they
@@ -320,7 +320,7 @@ fn refuses_what_the_model_does_not_hold() {
 fn absent_key_holds_its_config_class_default() {
     let mut document = MT5_BASE.config();
     document.as_object_mut().unwrap().remove("d_ff");
-    let error = accepts::<mT5Base>(&document).unwrap_err();
+    let error = accepts::<Mt5Base>(&document).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     assert_eq!(error.to_string(), "d_ff: 1024, the model holds 2048");
 }
