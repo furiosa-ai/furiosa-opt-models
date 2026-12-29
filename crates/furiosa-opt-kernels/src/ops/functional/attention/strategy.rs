@@ -18,7 +18,7 @@ pub enum Strategy {
     /// Over the windows its call's device preparation pages, each window split into shards whose
     /// softmax parts merge.
     Windows,
-    /// As the work items its call's host plans, over the whole history.
+    /// As the work items its call's host packs, over the whole history.
     Items,
 }
 

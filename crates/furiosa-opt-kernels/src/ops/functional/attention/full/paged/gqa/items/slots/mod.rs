@@ -17,7 +17,7 @@ use std::{io, iter};
 pub(super) use super::wide::{Column, ColumnSlices};
 
 mod attend;
-pub(super) mod plan;
+pub(super) mod packing;
 
 axes![Lane = 8, Half = 2, SlotGroups = 4];
 axes![Span = 4];
@@ -47,7 +47,7 @@ impl<KvHeads: AxisName, D: Scalar> AxisName for Run<KvHeads, D> {
     const SIZE: usize = RECORDS / (Slot::<KvHeads, D>::SIZE * KvHeads::SIZE * D::BITS / 8);
 }
 
-/// Host-planned slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
+/// Host-packed slot tables for `Waves` waves of `T`-block runs and `J` slots per column.
 #[derive(DeviceSend)]
 pub struct Slots<
     KvHeads: AxisName,
@@ -172,18 +172,18 @@ pub(crate) type Input<'a, KvHeads, Groups, Head, Waves, QRows, ORows, D, H, S, C
 /// Cache record scalar selecting whether launches may use the slot domain (8-bit records) or
 /// stay purely packed/wide (BF16 records).
 pub trait Records: ItemKvScalar {
-    type Plan;
+    type Packing;
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>: DeviceSend;
     type Shape: Copy;
 
     fn holds<KvHeads: AxisName, Waves: AxisName>(keys: &[i32], tiling: Tiling) -> bool;
 
-    fn plan<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
+    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
         segments: &[&[i32; FIELDS]],
         ids: &[i32],
-    ) -> Self::Plan;
+    ) -> Self::Packing;
 
-    fn reads(plan: &Self::Plan) -> impl Iterator<Item = (&[i32], usize)>;
+    fn reads(packing: &Self::Packing) -> impl Iterator<Item = (&[i32], usize)>;
 
     fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(
         next: &mut impl FnMut() -> io::Result<HbmBuffer>,
@@ -211,7 +211,7 @@ pub trait Records: ItemKvScalar {
 }
 
 impl Records for bf16 {
-    type Plan = ();
+    type Packing = ();
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static> = ();
     type Shape = ();
 
@@ -219,7 +219,7 @@ impl Records for bf16 {
         false
     }
 
-    fn plan<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
+    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
         _: &[&[i32; FIELDS]],
         _: &[i32],
     ) {
@@ -259,21 +259,21 @@ impl Records for bf16 {
 }
 
 impl Records for f8e4m3 {
-    type Plan = plan::Plan;
+    type Packing = packing::Packing;
     type Slots<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static> =
         Slots<KvHeads, Head, Waves, Run<KvHeads, Self>, Slot<KvHeads, Self>, Chips>;
     type Shape = Shape;
 
     fn holds<KvHeads: AxisName, Waves: AxisName>(keys: &[i32], tiling: Tiling) -> bool {
         tiling == Tiling::Adaptive
-            && plan::Plan::holds::<Run<KvHeads, Self>, Slot<KvHeads, Self>, Waves>(keys)
+            && packing::Packing::holds::<Run<KvHeads, Self>, Slot<KvHeads, Self>, Waves>(keys)
     }
 
-    fn plan<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
+    fn pack<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
         segments: &[&[i32; FIELDS]],
         ids: &[i32],
-    ) -> plan::Plan {
-        plan::Plan::new::<
+    ) -> packing::Packing {
+        packing::Packing::new::<
             KvHeads,
             G,
             Head,
@@ -285,8 +285,8 @@ impl Records for f8e4m3 {
         >(segments, ids)
     }
 
-    fn reads(plan: &plan::Plan) -> impl Iterator<Item = (&[i32], usize)> {
-        plan.reads()
+    fn reads(packing: &packing::Packing) -> impl Iterator<Item = (&[i32], usize)> {
+        packing.reads()
     }
 
     fn bind<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M + 'static>(

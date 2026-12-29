@@ -1,13 +1,13 @@
-//! Paged attention over a launch's host-planned work: the rows from row 0 attended one at a time
+//! Paged attention over a launch's host-packed work: the rows from row 0 attended one at a time
 //! as work items over the pool, then the prompt chunks after them over the pool's committed history
 //! and the chunks' own keys and values.
 //!
-//! - [`Work`] is what the host plans and stages for a launch; [`Work::read`] reads its counts once
+//! - [`Work`] is what the host packs and stages for a launch; [`Work::read`] reads its counts once
 //!   at the launch's start into the [`Context`] every layer borrows.
 //! - Attention only reads: the step writes the item rows' keys and values before it, and the
 //!   chunks' rows wherever its schedule puts the cache stage.
 //! - The catalog's sequential layer has written every row's keys and values when it attends, so
-//!   its host plans every row as an item; a step whose history retains the launch's own keys and
+//!   its host packs every row as an item; a step whose history retains the launch's own keys and
 //!   values also attends prompt chunks.
 
 use crate::Module;
@@ -23,8 +23,8 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
 use gqa::items::{GroupTile, SINKS, Shape, Tiled};
 pub use gqa::items::{
-    ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
-    Waves, WideTime64, WideTime128,
+    ItemKvScalar, Items, ItemsShape, Packing, PagedItems, ReachRows, ReadItemsShape, Records,
+    Tiling, Waves, WideTime64, WideTime128,
 };
 use std::io;
 use std::marker::PhantomData;
@@ -43,7 +43,7 @@ mod gqa {
 
 type Attention<Heads, Groups, Head> = attention::Attention<PhantomData<(Heads, Groups, Head)>, f32>;
 
-/// A launch's attention work as its host planned it: heads of `Head` channels, `G` to each of
+/// A launch's attention work as its host packed it: heads of `Head` channels, `G` to each of
 /// `KvHeads`, items within `Waves` wide waves and at most `Sequences` prompt chunks, each over at
 /// most `W` 512-key windows of history.
 #[derive(DeviceSend)]
@@ -87,7 +87,7 @@ impl<
     W: AxisName,
 > Work<Sequences, KvHeads, G, Head, Waves, W>
 {
-    /// The work whose arrays [`Plan::reads`], then [`chunks::Plan::reads`], list, as `next` names
+    /// The work whose arrays [`Packing::reads`], then [`chunks::Packing::reads`], list, as `next` names
     /// each in turn, with the chunks' `masks`.
     pub fn bind(
         mut next: impl FnMut() -> io::Result<HbmBuffer>,
@@ -106,9 +106,9 @@ impl<
         ids: &[i32],
         tiling: Tiling,
     ) -> io::Result<Vec<(Vec<i32>, usize)>> {
-        let items = Plan::new::<KvHeads, G, Head, Waves, Sinked<R>>(segments, ids, tiling);
+        let items = Packing::new::<KvHeads, G, Head, Waves, Sinked<R>>(segments, ids, tiling);
         let items = items.reads().map(|(read, words)| (read.to_vec(), words));
-        let chunks = chunks::Plan::<W>::new::<Sequences>().reads()?;
+        let chunks = chunks::Packing::<W>::new::<Sequences>().reads()?;
         Ok(items.chain(chunks).collect())
     }
 
@@ -574,9 +574,11 @@ mod tests {
         let queries = HostTensor::<bf16, Layout<R, KvHeads, G>>::from_vec(queries);
         let queries: Queries<R, KvHeads, G> = queries.to_hbm(&mut device.pdma).await.unwrap();
         let rows = lengths.iter().copied().enumerate();
-        let plan = items::plan::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
-        let chunks = chunks::Plan::<Windows>::new::<Sequences>().reads().unwrap();
-        let reads = plan
+        let packing = items::pack::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
+        let chunks = chunks::Packing::<Windows>::new::<Sequences>()
+            .reads()
+            .unwrap();
+        let reads = packing
             .reads()
             .chain(chunks.iter().map(|(read, words)| (&read[..], *words)));
         let mut buffers = items::place(device, reads).await;
@@ -669,7 +671,7 @@ mod tests {
         }
     }
 
-    /// Each live row of a sequential layer's envelope `R` of `G` query groups a KV head, planned
+    /// Each live row of a sequential layer's envelope `R` of `G` query groups a KV head, packed
     /// within `WAVES` wide waves, through the head layout the catalog's projection leaves, attends
     /// its own prefix of the pool as a host softmax does.
     async fn check<R: AxisName, G: AxisName, const WAVES: usize>(
@@ -682,9 +684,11 @@ mod tests {
         let queries = HostTensor::<bf16, Layout<R, KvHeads, G>>::from_vec(queries);
         let queries: Queries<R, KvHeads, G> = queries.to_hbm(&mut device.pdma).await.unwrap();
         let rows = lengths.iter().copied().enumerate();
-        let plan = items::plan::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
-        let chunks = chunks::Plan::<Windows>::new::<Sequences>().reads().unwrap();
-        let reads = plan
+        let packing = items::pack::<KvHeads, G, WAVES, Sinked<R>>(rows, firsts, Tiling::Adaptive);
+        let chunks = chunks::Packing::<Windows>::new::<Sequences>()
+            .reads()
+            .unwrap();
+        let reads = packing
             .reads()
             .chain(chunks.iter().map(|(read, words)| (&read[..], *words)));
         let mut buffers = items::place(device, reads).await;

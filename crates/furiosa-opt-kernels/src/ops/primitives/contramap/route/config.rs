@@ -1,4 +1,4 @@
-//! Compile-time switch route, broadcast, and permutation plan derivation.
+//! Compile-time switch route, broadcast, and permutation layout derivation.
 
 use core::marker::{ConstParamTy, PhantomData};
 
@@ -10,14 +10,14 @@ use crate::tensor::map::{ConstMap, ConstMapping};
 type RouteMarker<S, E, DS, DE, P> = PhantomData<fn() -> (S, E, DS, DE, P)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct BroadcastPlan {
+pub(super) struct BroadcastLayout {
     pub(super) config: SwitchConfig,
     pub(super) slice1: usize,
     pub(super) dst_post: usize,
     pub(super) permute: bool,
 }
 
-impl BroadcastPlan {
+impl BroadcastLayout {
     pub(super) const NONE: Self = Self {
         config: SwitchConfig::Forwarding,
         slice1: 1,
@@ -27,7 +27,7 @@ impl BroadcastPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct InterPlan {
+pub(super) struct InterLayout {
     pub(super) config: SwitchConfig,
     pub(super) slice1: usize,
     pub(super) src_post: usize,
@@ -35,7 +35,7 @@ pub(super) struct InterPlan {
     pub(super) permute: bool,
 }
 
-impl InterPlan {
+impl InterLayout {
     pub(super) const NONE: Self = Self {
         config: SwitchConfig::Forwarding,
         slice1: 1,
@@ -84,16 +84,16 @@ impl<
         let (extent, slices) = match PART {
             Part::Ring => (Route::<SS, SE, DS, DE, P>::transpose_dims().0, 1),
             Part::RingOuter => (Route::<SS, SE, DS, DE, P>::transpose_dims().1, 1),
-            Part::BroadcastSlice => (Route::<SS, SE, DS, DE, P>::broadcast_plan().slice1, 1),
-            Part::BroadcastPost => (Route::<SS, SE, DS, DE, P>::broadcast_plan().dst_post, 1),
-            Part::InterSlice => (Route::<SS, SE, DS, DE, P>::inter_plan().slice1, 1),
+            Part::BroadcastSlice => (Route::<SS, SE, DS, DE, P>::broadcast_layout().slice1, 1),
+            Part::BroadcastPost => (Route::<SS, SE, DS, DE, P>::broadcast_layout().dst_post, 1),
+            Part::InterSlice => (Route::<SS, SE, DS, DE, P>::inter_layout().slice1, 1),
             Part::InterSource => {
-                let plan = Route::<SS, SE, DS, DE, P>::inter_plan();
-                (plan.src_post, plan.slice1)
+                let layout = Route::<SS, SE, DS, DE, P>::inter_layout();
+                (layout.src_post, layout.slice1)
             }
             Part::InterTarget => {
-                let plan = Route::<SS, SE, DS, DE, P>::inter_plan();
-                (plan.dst_post, plan.slice1)
+                let layout = Route::<SS, SE, DS, DE, P>::inter_layout();
+                (layout.dst_post, layout.slice1)
             }
         };
         if PRE { extent * slices } else { extent }
@@ -142,59 +142,59 @@ where
         Route::resolve_flat(SrcSlice::MAP, SrcElem::MAP, DstSlice::MAP)
     }
 
-    pub(super) const fn inter_plan() -> InterPlan {
+    pub(super) const fn inter_layout() -> InterLayout {
         let (Some((in_t, _)), Some((out_t, _))) = (
             SrcElem::MAP.try_split_tail(Packet::SIZE),
             DstElem::MAP.try_split_tail(Packet::SIZE),
         ) else {
-            return InterPlan::NONE;
+            return InterLayout::NONE;
         };
         let (in_s, out_s) = (SrcSlice::MAP, DstSlice::MAP);
         if in_s.size() != out_s.size() || in_t.size() != out_t.size() {
-            return InterPlan::NONE;
+            return InterLayout::NONE;
         }
         if Route::matches_outer(in_s, out_s, in_s, in_t) && in_t.eq(out_t) {
-            return InterPlan::NONE;
+            return InterLayout::NONE;
         }
         if in_t.eq(out_t) && Route::transpose(in_s, out_s, in_t).is_some() {
-            return InterPlan::NONE;
+            return InterLayout::NONE;
         }
         if Route::inter_transpose(in_s, in_t, out_s, out_t).is_some() {
-            return InterPlan::NONE;
+            return InterLayout::NONE;
         }
         match Route::permuted_inter(in_s, in_t, out_s, out_t) {
-            Some(plan) => plan,
-            None => InterPlan::NONE,
+            Some(layout) => layout,
+            None => InterLayout::NONE,
         }
     }
 
-    pub(super) const fn broadcast_plan() -> BroadcastPlan {
+    pub(super) const fn broadcast_layout() -> BroadcastLayout {
         let (Some((in_t, _)), Some((out_t, _))) = (
             SrcElem::MAP.try_split_tail(Packet::SIZE),
             DstElem::MAP.try_split_tail(Packet::SIZE),
         ) else {
-            return BroadcastPlan::NONE;
+            return BroadcastLayout::NONE;
         };
         let (in_s, out_s) = (SrcSlice::MAP, DstSlice::MAP);
         if in_s.size() != out_s.size()
             || out_t.size() <= in_t.size()
             || !out_t.size().is_multiple_of(in_t.size())
         {
-            return BroadcastPlan::NONE;
+            return BroadcastLayout::NONE;
         }
         let ratio = out_t.size() / in_t.size();
         if !ratio.is_power_of_two() || !in_s.size().is_multiple_of(ratio) {
-            return BroadcastPlan::NONE;
+            return BroadcastLayout::NONE;
         }
         if Route::broadcast1(in_s, in_t, out_s, out_t, ratio).is_some()
             || Route::transposed_bcast1(in_s, in_t, out_s, out_t, ratio).is_some()
             || Route::broadcast01(in_s, in_t, out_s, out_t, ratio).is_some()
         {
-            return BroadcastPlan::NONE;
+            return BroadcastLayout::NONE;
         }
         match Route::permuted_bcast1(in_s, in_t, out_s, out_t, ratio) {
-            Some(plan) => plan,
-            None => BroadcastPlan::NONE,
+            Some(layout) => layout,
+            None => BroadcastLayout::NONE,
         }
     }
 
@@ -262,8 +262,8 @@ impl Route<(), (), (), (), ()> {
             if let Some(cfg) = Self::inter_transpose(in_slice, in_time, out_slice, out_time) {
                 return cfg;
             }
-            if let Some(plan) = Self::permuted_inter(in_slice, in_time, out_slice, out_time) {
-                return plan.config;
+            if let Some(layout) = Self::permuted_inter(in_slice, in_time, out_slice, out_time) {
+                return layout.config;
             }
         }
         if out_t > in_t && out_t.is_multiple_of(in_t) {
@@ -281,10 +281,10 @@ impl Route<(), (), (), (), ()> {
                 {
                     return cfg;
                 }
-                if let Some(plan) =
+                if let Some(layout) =
                     Self::permuted_bcast1(in_slice, in_time, out_slice, out_time, ratio)
                 {
-                    return plan.config;
+                    return layout.config;
                 }
             }
         }
@@ -533,7 +533,7 @@ impl Route<(), (), (), (), ()> {
         in_time: ConstMap,
         out_slice: ConstMap,
         out_time: ConstMap,
-    ) -> Option<InterPlan> {
+    ) -> Option<InterLayout> {
         let (slices, in_t) = (in_slice.size(), in_time.size());
         let mut ring = 2;
         while ring <= slices {
@@ -573,7 +573,7 @@ impl Route<(), (), (), (), ()> {
                                             in_time,
                                         )
                                     {
-                                        return Some(InterPlan {
+                                        return Some(InterLayout {
                                             config: SwitchConfig::InterTranspose {
                                                 slice1,
                                                 slice0,
@@ -605,7 +605,7 @@ impl Route<(), (), (), (), ()> {
         out_slice: ConstMap,
         out_time: ConstMap,
         slice1: usize,
-    ) -> Option<BroadcastPlan> {
+    ) -> Option<BroadcastLayout> {
         let rem = in_time.size();
         let max_s0 = in_slice.size() / slice1;
         let mut dst_post = 1;
@@ -627,7 +627,7 @@ impl Route<(), (), (), (), ()> {
                         && os1.disjoint(in_slice)
                         && os1.disjoint(in_time)
                     {
-                        return Some(BroadcastPlan {
+                        return Some(BroadcastLayout {
                             config: SwitchConfig::Broadcast1 { slice1, slice0 },
                             slice1,
                             dst_post,

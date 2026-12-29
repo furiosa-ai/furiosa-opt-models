@@ -419,7 +419,7 @@ where
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
-    paged::Plan::waves::<S::Groups>(S::Rows::SIZE, decoder::Positions::<S>::SIZE)
+    paged::Packing::waves::<S::Groups>(S::Rows::SIZE, decoder::Positions::<S>::SIZE)
 }
 
 #[cfg(test)]
@@ -427,10 +427,10 @@ mod tests {
     use super::*;
     use crate::ops::functional::attention::table::FIELDS;
 
-    /// A call of a size's rows, each attending its whole compiled context, plans within the tiles
+    /// A call of a size's rows, each attending its whole compiled context, packs within the tiles
     /// the size's launch work is compiled for, under either tiling.
     #[test]
-    fn plans_every_row_over_the_whole_context() {
+    fn packs_every_row_over_the_whole_context() {
         fn rows<S: Decode>(keys: usize) -> Vec<[i32; FIELDS]> {
             let row = |at: usize| [at, 1, keys - 1, 0, keys.div_ceil(16)].map(|f| f as i32);
             (0..S::Rows::SIZE).map(row).collect()

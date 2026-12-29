@@ -246,10 +246,10 @@ where
         );
     }
     if const {
-        Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::broadcast_plan().permute
+        Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::broadcast_layout().permute
     } {
         let bcast = const {
-            Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::broadcast_plan()
+            Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::broadcast_layout()
         };
         type Pkt<D> = Symbol<Packet<D>>;
         type BcastTime<SS, SE, DS, DE, D> = Pair<
@@ -275,8 +275,8 @@ where
             .commit();
     }
     let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::CONFIG;
-    let plan =
-        const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::inter_plan() };
+    let layout =
+        const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::inter_layout() };
     let is_transpose = const {
         matches!(
             Route::<SrcSlice, SrcElem, DstSlice, DstElem, Symbol<Packet<D>>>::CONFIG,
@@ -335,7 +335,7 @@ where
             SwitchConfig::InterTranspose { .. }
         )
     } {
-        if plan.permute {
+        if layout.permute {
             type Pkt<D> = Symbol<Packet<D>>;
             type PermTime<const PART: Part, SS, SE, DS, DE, D, TMap> = Pair<
                 Pair<
@@ -366,7 +366,7 @@ where
                     DstElem,
                     D,
                     PktTime<D, DstElem>,
-                >>(plan.config)
+                >>(layout.config)
                 .collect::<PermTime<
                     { Part::InterTarget },
                     SrcSlice,
@@ -744,14 +744,15 @@ mod tests {
                 time0: 1,
             }
         );
-        let plan = const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, m![16]>::inter_plan() };
-        assert!(plan.permute);
-        assert_eq!(plan.slice1, 8);
-        assert_eq!(plan.src_post, 32);
-        assert_eq!(plan.dst_post, 8);
+        let layout =
+            const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, m![16]>::inter_layout() };
+        assert!(layout.permute);
+        assert_eq!(layout.slice1, 8);
+        assert_eq!(layout.src_post, 32);
+        assert_eq!(layout.dst_post, 8);
     }
 
-    /// Permuted slice-to-time broadcast resolves to `Broadcast1` with `broadcast_plan.permute`.
+    /// Permuted slice-to-time broadcast resolves to `Broadcast1` with `broadcast_layout.permute`.
     #[test]
     fn resolves_permuted_broadcast() {
         axes![M = 32, K = 64, N = 16];
@@ -759,21 +760,21 @@ mod tests {
         type SrcElem = m![K / 16, K % 16];
         type DstSlice = m![16, N % 4, N / 4];
         type DstElem = m![M / 8, K / 16, K % 16];
-        let plan =
-            const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, m![16]>::broadcast_plan() };
-        assert!(plan.permute);
+        let layout =
+            const { Route::<SrcSlice, SrcElem, DstSlice, DstElem, m![16]>::broadcast_layout() };
+        assert!(layout.permute);
         assert_eq!(
-            plan.config,
+            layout.config,
             SwitchConfig::Broadcast1 {
                 slice1: 4,
                 slice0: 4,
             }
         );
-        assert_eq!(plan.slice1, 4);
-        assert_eq!(plan.dst_post, 4);
+        assert_eq!(layout.slice1, 4);
+        assert_eq!(layout.dst_post, 4);
         assert_eq!(
             Route::<SrcSlice, SrcElem, DstSlice, DstElem, m![16]>::CONFIG,
-            plan.config
+            layout.config
         );
     }
 }

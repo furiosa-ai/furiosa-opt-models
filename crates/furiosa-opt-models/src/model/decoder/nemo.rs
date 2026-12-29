@@ -81,10 +81,10 @@ impl Work {
     }
 }
 
-type Planned = paged::Plan<f8e4m3>;
+type Packing = paged::Packing<f8e4m3>;
 
 /// The work items of `rows`, each a launch row's cached positions and its request's blocks.
-fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling) -> Planned {
+fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling) -> Packing {
     let (mut segments, mut ids) = (Vec::new(), Vec::<i32>::new());
     for (row, (cached, blocks)) in rows.into_iter().enumerate() {
         let blocks = &blocks[..(cached + 1).div_ceil(Block::SIZE)];
@@ -92,7 +92,7 @@ fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling)
         ids.extend(blocks.iter().map(|&id| id as i32));
         ids.resize(ids.len().next_multiple_of(RUN), 0);
     }
-    Planned::new_records::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128>(
+    Packing::new_records::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128>(
         &segments, &ids, tiling,
     )
 }
@@ -301,8 +301,8 @@ mod tests {
             for rows in [1, 7, 64, Work::most(keys)] {
                 let rows = rows.min(Work::most(keys));
                 for tiling in [Tiling::Adaptive, Tiling::Fixed] {
-                    let planned = items((0..rows).map(|_| (keys - 1, &blocks[..])), tiling);
-                    let held = planned.reads().all(|(values, words)| values.len() <= words);
+                    let packing = items((0..rows).map(|_| (keys - 1, &blocks[..])), tiling);
+                    let held = packing.reads().all(|(values, words)| values.len() <= words);
                     assert!(held, "{rows} rows of {keys} keys, {tiling:?}");
                 }
             }

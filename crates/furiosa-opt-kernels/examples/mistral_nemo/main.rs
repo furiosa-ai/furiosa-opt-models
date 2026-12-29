@@ -22,11 +22,11 @@ use furiosa_opt_kernels::models::decoder::mistral::{
     Groups, Head, Hidden,
     nemo::{
         self, AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, HalfHidden,
-        HalfRows, Layers, LocalKvHeads, MaxRows, PLAN, RotRows, SlotTable, StepPlan, Wide,
+        HalfRows, Layers, LocalKvHeads, MaxRows, RotRows, SlotTable, StepWork, WORK, Wide,
     },
 };
 use furiosa_opt_kernels::ops::functional::attention::full::paged::{
-    CausalChunkMasks, CausalChunkPages, Items, Plan, ReachRows, Tiling, Waves, WideTime128,
+    CausalChunkMasks, CausalChunkPages, Items, Packing, ReachRows, Tiling, Waves, WideTime128,
 };
 use furiosa_opt_kernels::ops::functional::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::{Block, KeyValue};
@@ -71,7 +71,7 @@ fn nemo_prod(
     pages: &AttnPages,
 ) -> HalfRows {
     let request = (live, input, (rot_low, rot_high), slots, items, pages);
-    launched(device, PLAN, stack, cache, request)
+    launched(device, WORK, stack, cache, request)
 }
 
 #[device(chip = 2)]
@@ -91,9 +91,9 @@ fn nemo_without_cache(
     let request = (live, input, (rot_low, rot_high), slots, items, pages);
     launched(
         device,
-        StepPlan {
+        StepWork {
             cache_write: false,
-            ..PLAN
+            ..WORK
         },
         stack,
         cache,
@@ -118,9 +118,9 @@ fn nemo_sub(
     let request = (live, input, (rot_low, rot_high), slots, items, pages);
     launched(
         device,
-        StepPlan {
+        StepWork {
             sub_activation: true,
-            ..PLAN
+            ..WORK
         },
         stack,
         cache,
@@ -139,7 +139,7 @@ type Launched<'a> = (
 
 fn launched(
     device: &mut Device,
-    plan: StepPlan,
+    work: StepWork,
     stack: &Layers<Hbm, DEPTH>,
     cache: &mut AttnBlocks,
     (live, input, (rot_low, rot_high), slots, items, pages): Launched,
@@ -155,7 +155,7 @@ fn launched(
     };
     nemo::run::<DEPTH>(
         device,
-        plan,
+        work,
         rows,
         causal_rows,
         stack,
@@ -409,7 +409,7 @@ impl Request {
             segments.push([0, 1, 0, 0, 1]);
             ids.resize(16, 0);
         }
-        let plan = Plan::<f8e4m3>::new_records::<
+        let packing = Packing::<f8e4m3>::new_records::<
             LocalKvHeads,
             Groups,
             Head,
@@ -418,7 +418,7 @@ impl Request {
             WideTime128,
         >(&segments, &ids, Tiling::Adaptive);
         let mut buffers = Vec::new();
-        for (words, len) in plan.reads() {
+        for (words, len) in packing.reads() {
             buffers.push(table(device, words, len).await?);
         }
         let mut buffers = buffers.into_iter();

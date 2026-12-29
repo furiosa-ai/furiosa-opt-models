@@ -18,14 +18,14 @@ use crate::tensor::scalar::Value;
 use furiosa_opt_std::runtime::HbmBuffer;
 
 pub use attend::ItemKvScalar;
-pub use plan::{Plan, Tiling};
+pub use packing::{Packing, Tiling};
 pub use slots::Records;
 use std::io;
 pub use wide::{WideTime64, WideTime128};
 
 mod attend;
 mod packed;
-mod plan;
+mod packing;
 mod slots;
 mod wide;
 
@@ -77,8 +77,8 @@ impl<R: AxisName, G: AxisName> AxisName for Tiled<R, G> {
     const SIZE: usize = R::SIZE * GroupTile::<G>::TILES;
 }
 
-/// A launch's decode rows as items of its domains, planned on the host: the rows, and each
-/// domain's launch counts and tables, `Waves` wide waves. [`Plan`] makes the arrays.
+/// A launch's decode rows as items of its domains, packed on the host: the rows, and each
+/// domain's launch counts and tables, `Waves` wide waves. [`Packing`] makes the arrays.
 #[derive(DeviceSend)]
 pub struct Items<
     KvHeads: AxisName,
@@ -116,7 +116,7 @@ impl<
     D: Records,
 > Items<KvHeads, G, Head, Waves, Chips, Time, D>
 {
-    /// The items whose arrays [`Plan::reads`] lists, as `next` names each in turn.
+    /// The items whose arrays [`Packing::reads`] lists, as `next` names each in turn.
     pub fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         Ok(Self {
             rows: alias(&next()?, ..)?,
@@ -460,11 +460,11 @@ pub(crate) mod tests {
     /// The items within `WAVES` wide waves of rows of `H` KV heads of `G` groups of `firsts`' pool,
     /// in `R`'s rows, tiled as `tiling` says: row `r` sees a prefix of `rows[r].1` keys of fixture
     /// row `rows[r].0`'s history, their block IDs padded to 16 with its last.
-    pub(crate) fn plan<H: AxisName, G: AxisName, const WAVES: usize, R: AxisName>(
+    pub(crate) fn pack<H: AxisName, G: AxisName, const WAVES: usize, R: AxisName>(
         rows: impl IntoIterator<Item = (usize, usize)>,
         firsts: &[usize],
         tiling: Tiling,
-    ) -> Plan {
+    ) -> Packing {
         let blocks = |history: usize| keys(history).div_ceil(Block::SIZE);
         let (mut segments, mut ids) = (Vec::new(), Vec::new());
         for (row, (source, length)) in rows.into_iter().enumerate() {
@@ -473,7 +473,7 @@ pub(crate) mod tests {
             let last = firsts[history] + blocks(history) - 1;
             ids.extend((0..used.next_multiple_of(16)).map(|b| (last - b.min(used - 1)) as i32));
         }
-        Plan::new::<H, G, Head, Waves<WAVES>, R>(&segments, &ids, tiling)
+        Packing::new::<H, G, Head, Waves<WAVES>, R>(&segments, &ids, tiling)
     }
 
     /// The largest distance of row `row`'s attention over its `length` keys for `H` KV heads of `G`
@@ -701,8 +701,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let layers = count(2).to_hbm(&mut device.pdma).await.unwrap();
-        let plan = plan::<H, G, WAVES, Reach>(rows.iter().copied(), firsts, tiling);
-        let mut buffers = place(device, plan.reads()).await;
+        let packing = pack::<H, G, WAVES, Reach>(rows.iter().copied(), firsts, tiling);
+        let mut buffers = place(device, packing.reads()).await;
         let items: Items<H, G, Head, Waves<WAVES>> =
             Items::bind(|| Ok(buffers.next().expect("an array a buffer"))).unwrap();
         let unwritten_rows = vec![bf16::from_f32(UNWRITTEN); Reach::SIZE * stride::<H, G>()];

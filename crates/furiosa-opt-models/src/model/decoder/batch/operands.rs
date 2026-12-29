@@ -42,7 +42,7 @@ struct Tables<W> {
     decode: Vec<[i32; FIELDS]>,
     /// The item rows' requests' block IDs, each request's padded to whole runs with its last.
     history: Vec<i32>,
-    chunks: chunks::Plan<W>,
+    chunks: chunks::Packing<W>,
     /// The blocked hidden-row byte offset of each row the launch returns, in order.
     selected: Vec<i32>,
 }
@@ -78,7 +78,7 @@ impl<W: AxisName> Tables<W> {
             slots: vec![0; Reach::SIZE],
             decode: Vec::new(),
             history: Vec::new(),
-            chunks: chunks::Plan::new::<Sequences>(),
+            chunks: chunks::Packing::new::<Sequences>(),
             selected: (kept.iter())
                 .map(|&row| int(row * ROW_BYTES))
                 .collect::<Result<_, Error>>()?,
@@ -165,7 +165,7 @@ impl<A> Packed<'_, A> {
             &self.kept,
             tiling,
         )?;
-        let items = paged::Plan::new::<KvHeads, G, Head, Waves, Reach>(
+        let items = paged::Packing::new::<KvHeads, G, Head, Waves, Reach>(
             &tables.decode,
             &tables.history,
             tiling,

@@ -194,10 +194,10 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
             &'e request::Inputs<R, K, T, A, V>,
         ),
     ) -> Self::Output {
-        let plan = inputs.rows.read();
+        let layout = inputs.rows.read();
         let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
-        plan.extract_into::<2, V, _, _>(device, hidden, &mut video);
-        plan.extract_into::<1, A, _, _>(device, hidden, &mut audio);
+        layout.extract_into::<2, V, _, _>(device, hidden, &mut video);
+        layout.extract_into::<1, A, _, _>(device, hidden, &mut audio);
         let heads = &self.model;
         let video = heads.video.forward(device, (&video, time));
         let audio = heads.audio.forward(device, (&audio, time));

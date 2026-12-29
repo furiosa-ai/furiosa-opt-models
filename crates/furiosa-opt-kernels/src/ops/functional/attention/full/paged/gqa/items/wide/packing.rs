@@ -1,4 +1,4 @@
-//! A launch's wide rows as work items, planned on the host from the rows' compact history.
+//! A launch's wide rows as work items, packed on the host from the rows' compact history.
 //!
 //! - A row of `keys` keys holds `ceil(keys / 16)` blocks and takes `ceil(blocks / 64 C)`
 //!   consecutive items; `C` columns serve an item, `16 / C` items a wave.
@@ -11,7 +11,7 @@
 //!   tiles, the key positions only with waves and the merge inputs only with merges, and no other
 //!   word; the columns of a wave past the last are columns of no item.
 
-use super::super::plan::Tiling;
+use super::super::packing::Tiling;
 use super::*;
 use crate::ops::functional::attention::table::FIELDS;
 use crate::ops::functional::attention::table::{CACHED, LEN, START, TABLE};
@@ -35,7 +35,7 @@ const PAIR: usize = 2;
 
 /// A launch's wide rows as the arrays the wide body reads, each the leading words the launch uses
 /// of its compiled capacity.
-pub(in super::super) struct Plan {
+pub(in super::super) struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],
 }
@@ -111,7 +111,7 @@ impl Layout {
     }
 }
 
-impl Plan {
+impl Packing {
     /// Byte stride of an item's slot of f32 outputs, and of log-sum-exps.
     pub(crate) const fn partial_stride<KvHeads: AxisName, G: AxisName, Head: AxisName>() -> i32 {
         (<m![KvHeads, G, Head]>::SIZE * size_of::<f32>()) as i32

@@ -11,7 +11,7 @@ use crate::Module;
 use crate::ops::functional::attention::sequence::Sum;
 use furiosa_opt_std::prelude::*;
 
-pub use rows::{RowInputs, RowPlan};
+pub use rows::{RowInputs, RowLayout};
 
 mod rows;
 
@@ -194,7 +194,7 @@ pub(crate) mod row_tests {
     //! their previous values. Head outputs initialize their aligned extensions.
 
     use crate::Module;
-    use crate::ops::functional::attention::packed::{Join, RowInputs, RowPlan, Rows};
+    use crate::ops::functional::attention::packed::{Join, RowInputs, RowLayout, Rows};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -220,8 +220,8 @@ pub(crate) mod row_tests {
         header: &Header<R, T, A, V>,
         output: &mut Rows<R, Width, Chips>,
     ) {
-        let plan = header.read();
-        Join.forward(device, ((text, &media.1, &media.0), output, &plan));
+        let layout = header.read();
+        Join.forward(device, ((text, &media.1, &media.0), output, &layout));
     }
 
     #[device(chip = 4)]
@@ -231,8 +231,8 @@ pub(crate) mod row_tests {
         text: &Rows<T, Width, Chips>,
         header: &Header<R, T, A, V>,
     ) -> Rows<R, Width, Chips> {
-        let plan = header.read();
-        Join.forward(device, ((text, &media.1, &media.0), &plan))
+        let layout = header.read();
+        Join.forward(device, ((text, &media.1, &media.0), &layout))
             .into_value()
     }
 
@@ -242,10 +242,10 @@ pub(crate) mod row_tests {
         input: &Rows<R, Width, Chips>,
         header: &Header<R, T, A, V>,
     ) -> Media<A, V> {
-        let plan = header.read();
+        let layout = header.read();
         let (mut video, mut audio) = (HbmTensor::new(), HbmTensor::new());
-        plan.extract_into::<2, V, _, _>(device, input, &mut video);
-        plan.extract_into::<1, A, _, _>(device, input, &mut audio);
+        layout.extract_into::<2, V, _, _>(device, input, &mut video);
+        layout.extract_into::<1, A, _, _>(device, input, &mut audio);
         (video, audio)
     }
 
@@ -306,7 +306,7 @@ pub(crate) mod row_tests {
 
     pub(crate) async fn cases<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         device: &mut Device,
-        cases: &[(Case, RowPlan<R, T, A, V>)],
+        cases: &[(Case, RowLayout<R, T, A, V>)],
     ) {
         let mut expected: Vec<_> = (0..4)
             .flat_map(|chip| {
@@ -317,8 +317,8 @@ pub(crate) mod row_tests {
             .collect();
         // Reuse the same allocation while work grows and shrinks, without resetting its tail.
         let mut output = upload::<R, Width>(device, expected.clone()).await;
-        for (case_index, (case, plan)) in cases.iter().enumerate() {
-            let header = Header::upload(device, plan).await.unwrap();
+        for (case_index, (case, layout)) in cases.iter().enumerate() {
+            let header = Header::upload(device, layout).await.unwrap();
             let values = |modality: usize, capacity: usize| {
                 (0..4).flat_map(move |chip| {
                     (0..capacity).flat_map(move |row| {
@@ -341,7 +341,7 @@ pub(crate) mod row_tests {
                 .await
                 .unwrap();
             // Host address oracle: initialize the work prefix, then place each source cell at its
-            // destination. This does not use Join, Split, plan accessors or production strip logic.
+            // destination. This does not use Join, Split, layout accessors or production strip logic.
             for chip in 0..4 {
                 let start = chip * R::SIZE * Width::SIZE;
                 expected[start..start + case.work * Width::SIZE].fill(bf16::from_bits(0));

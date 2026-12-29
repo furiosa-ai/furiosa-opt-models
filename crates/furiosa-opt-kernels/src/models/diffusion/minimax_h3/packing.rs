@@ -6,7 +6,7 @@
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
 use crate::Error;
-use crate::ops::functional::attention::packed::RowPlan;
+use crate::ops::functional::attention::packed::RowLayout;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::BlockPrefix;
 use furiosa_opt_std::prelude::AxisName;
@@ -65,10 +65,10 @@ impl Packing {
     /// tokens. Join clears the final work guard; The heads extract the same media spans for the heads.
     pub(super) fn row_layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         &self,
-    ) -> Result<RowPlan<R, T, A, V>, Error> {
+    ) -> Result<RowLayout<R, T, A, V>, Error> {
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
             .map(|modality| self.coordinates(modality));
-        RowPlan::try_new(
+        RowLayout::try_new(
             std::array::from_fn(|i| 0..spans[i].stride),
             std::array::from_fn(|i| (0..spans[i].stride, spans[i].local_start)),
             self.work.computed,
@@ -672,7 +672,7 @@ pub(super) mod tests {
 #[cfg(test)]
 mod device_tests {
     use super::Capacity;
-    use crate::ops::functional::attention::packed::RowPlan;
+    use crate::ops::functional::attention::packed::RowLayout;
     use crate::ops::functional::attention::packed::row_tests::{Case, cases};
     use crate::tensor::axis;
     use furiosa_opt_std::prelude::*;
@@ -681,7 +681,7 @@ mod device_tests {
     async fn checked_join_split_preserve_addresses_and_work_guards() {
         let _lease = crate::tests::DEVICE.lock().await;
         type Transfers =
-            RowPlan<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
+            RowLayout<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
             .into_iter()

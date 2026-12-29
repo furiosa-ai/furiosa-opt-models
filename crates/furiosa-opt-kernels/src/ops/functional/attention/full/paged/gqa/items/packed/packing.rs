@@ -1,4 +1,4 @@
-//! A launch's packed rows as work items, planned on the host from the rows' compact history.
+//! A launch's packed rows as work items, laid out on the host from the rows' compact history.
 //!
 //! - A row of `keys` keys holds `ceil(keys / 16)` blocks, at most 16384 keys: a cluster's
 //!   columns' every block round.
@@ -13,7 +13,7 @@
 //! - A launch uploads its tables' rows of its waves rounded up to a pair, the key positions only
 //!   with waves, and no other word.
 
-use super::super::plan::Tiling;
+use super::super::packing::Tiling;
 use super::*;
 use crate::ops::functional::attention::table::FIELDS;
 use crate::ops::functional::attention::table::{CACHED, LEN, START, TABLE};
@@ -34,7 +34,7 @@ const UNSEEN: i32 = i32::MAX / 2;
 
 /// A launch's packed rows as the arrays the packed body reads, each the leading words the launch
 /// uses of its compiled capacity.
-pub(in super::super) struct Plan {
+pub(in super::super) struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],
 }
@@ -106,7 +106,7 @@ impl Placement {
     }
 }
 
-impl Plan {
+impl Packing {
     /// The items of packed rows `segments`, whose block IDs are `ids`, tiled as `tiling` says;
     /// `Reach` holds the attended rows, its last [`SINKS`] the column lanes' sinks.
     pub(in super::super) fn new<
@@ -289,12 +289,12 @@ mod tests {
             firsts.push(next);
             next += used;
         }
-        let plan = Plan::new::<KvHeads, Groups, Head, Reach, bf16>(
+        let packing = Packing::new::<KvHeads, Groups, Head, Reach, bf16>(
             &segments.iter().collect::<Vec<_>>(),
             &ids,
             Tiling::Adaptive,
         );
-        let image = |at: usize| &plan.images[at];
+        let image = |at: usize| &packing.images[at];
         let (waves, units) = (image(0)[0] as usize, image(2)[0] as usize);
         let cell = |wave: usize, column: usize, lane: usize| {
             (wave * Column::SIZE + column) * Pack::SIZE + lane

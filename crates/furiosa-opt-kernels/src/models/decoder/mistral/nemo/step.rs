@@ -3,7 +3,7 @@
 
 use super::{
     AttnBlocks, AttnPages, CachePool, Chips, DEPTH, DecodeItems, ForCausalLM, Hidden, LocalHidden,
-    MaxRows, Narrow64, PLAN, RotRows, SlotTable, run,
+    MaxRows, Narrow64, RotRows, SlotTable, WORK, run,
 };
 use crate::ops::functional::embedding::{Embedding, scatter::Store};
 use crate::ops::functional::linear::collective::AllGather;
@@ -72,7 +72,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Optimized<&ForCausalLM>
         let causal = input.pages.rows.extent::<m![MaxRows]>();
         let hidden = run::<DEPTH>(
             device,
-            PLAN,
+            WORK,
             live.rows(),
             causal,
             &model.layers,

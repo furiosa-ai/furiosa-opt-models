@@ -188,7 +188,7 @@ pub struct Invocation<Sequences: AxisName, W: AxisName> {
     pub lanes: HbmTensor<i32, Chip, m![Sequences, Cache]>,
     pub start: HbmTensor<i32, Chip, m![Sequences]>,
     pub tables: HbmTensor<i32, Chip, m![Sequences, { Symbol<Chunks<W>> }, Cache / Block]>,
-    /// Each chunk's query records and the runs of its history, as [`Plan::reads`] plans them.
+    /// Each chunk's query records and the runs of its history, as [`Packing::reads`] lays them out.
     pub work: HbmTensor<i32, Chip, m![{ Symbol<Words<Sequences, W>> }]>,
     pub slots: SlotTable<W>,
     pub causal: append::Causal,
@@ -197,7 +197,7 @@ pub struct Invocation<Sequences: AxisName, W: AxisName> {
 /// A launch's prompt chunks as the arrays the chunk body reads, at the capacities of `Sequences`
 /// chunks over `W` windows; the masks and the slot table are every launch's, placed once.
 #[derive(Clone, Debug)]
-pub struct Plan<W> {
+pub struct Packing<W> {
     /// Chunks of the launch.
     pub count: usize,
     /// Per chunk: its rows, the history before them and its first row.
@@ -211,7 +211,7 @@ pub struct Plan<W> {
     history: PhantomData<W>,
 }
 
-impl<W: AxisName> Plan<W> {
+impl<W: AxisName> Packing<W> {
     /// No chunk yet, at the capacities of `Sequences` chunks.
     pub fn new<Sequences: AxisName>() -> Self {
         Self {
@@ -386,7 +386,7 @@ impl<W: AxisName> Masks<W> {
 }
 
 impl<Sequences: AxisName, W: AxisName> Invocation<Sequences, W> {
-    /// The chunks whose arrays [`Plan::reads`] lists, as `next` names each in turn, with `masks`.
+    /// The chunks whose arrays [`Packing::reads`] lists, as `next` names each in turn, with `masks`.
     pub fn bind(
         mut next: impl FnMut() -> io::Result<HbmBuffer>,
         masks: &Masks<W>,
@@ -736,18 +736,18 @@ mod tests {
     type Decoded = (usize, [usize; RECORD.len()]);
 
     /// Each chunk's records in the order the domains' bodies attend them, and its history runs, as
-    /// the bodies unpack them from `plan`'s work table.
-    fn decode<W: AxisName>(plan: &Plan<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
-        let [.., (work, words)] = plan.reads().unwrap();
+    /// the bodies unpack them from `packing`'s work table.
+    fn decode<W: AxisName>(packing: &Packing<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
+        let [.., (work, words)] = packing.reads().unwrap();
         let row = Chunks::<W>::ROW;
         assert_eq!(
             (work.len(), words),
-            (plan.q.len() * row, plan.q.len() * row)
+            (packing.q.len() * row, packing.q.len() * row)
         );
         let word = |chunk: usize, at: usize| usize::try_from(work[chunk * row + at]).unwrap();
         let begins = Field::words(&Chunks::<W>::BEGINS);
         let mut chunks = Vec::new();
-        for chunk in 0..plan.count {
+        for chunk in 0..packing.count {
             let shape = word(chunk, 0);
             let starts: Vec<usize> = (0..begins).map(|at| word(chunk, 1 + at)).collect();
             assert!(shape <= Field::largest(&Chunks::<W>::SHAPE, 0));
@@ -809,15 +809,16 @@ mod tests {
     }
 
     /// A launch of chunks of `(rows, history)` packed from row `start`.
-    fn launch<W: AxisName>(chunks: &[(usize, usize)], start: usize) -> Plan<W> {
-        let mut plan = Plan::new::<Rows<8>>();
+    fn launch<W: AxisName>(chunks: &[(usize, usize)], start: usize) -> Packing<W> {
+        let mut packing = Packing::new::<Rows<8>>();
         let mut row = start;
         for (index, &(q, h)) in chunks.iter().enumerate() {
-            (plan.q[index], plan.h[index], plan.start[index]) = (q as i32, h as i32, row as i32);
+            (packing.q[index], packing.h[index], packing.start[index]) =
+                (q as i32, h as i32, row as i32);
             row += q;
         }
-        plan.count = chunks.len();
-        plan
+        packing.count = chunks.len();
+        packing
     }
 
     /// The keys, as half-open intervals of a chunk's history keys then its rows' keys, that live
@@ -859,13 +860,13 @@ mod tests {
         keys
     }
 
-    /// Every live row of every chunk of `plan` attends each key of its history and of its chunk's
+    /// Every live row of every chunk of `packing` attends each key of its history and of its chunk's
     /// rows up to its own exactly once, through one record; a record reads no word its body
     /// skips, and the run counts and starts fit the bounds its body reads them with.
-    fn check_keys<W: AxisName>(plan: &Plan<W>) {
+    fn check_keys<W: AxisName>(packing: &Packing<W>) {
         let keys_of = |width: usize| Chunks::<W>::KEYS / width;
-        for (chunk, (records, runs)) in decode(plan).into_iter().enumerate() {
-            let (q, h) = (plan.q[chunk] as usize, plan.h[chunk] as usize);
+        for (chunk, (records, runs)) in decode(packing).into_iter().enumerate() {
+            let (q, h) = (packing.q[chunk] as usize, packing.h[chunk] as usize);
             // Each run's blocks of its width in a full history, and the count its body reads.
             let (doubles, wides) = (keys_of(Keys2048::SIZE), keys_of(Keys1024::SIZE));
             let (halves, panels) = (keys_of(Keys512::SIZE), Chunks::<W>::SIZE);
@@ -968,12 +969,12 @@ mod tests {
             [chunks.clone(), reversed]
         }) {
             for start in [0, 30] {
-                let plan = launch::<Shared>(&chunks, start);
-                check_keys(&plan);
+                let packing = launch::<Shared>(&chunks, start);
+                check_keys(&packing);
                 let mut writer = vec![None; 2 * Query::SIZE];
                 let mut guests = Vec::new();
-                for (chunk, (records, _)) in decode(&plan).into_iter().enumerate() {
-                    let row = plan.start[chunk] as usize;
+                for (chunk, (records, _)) in decode(&packing).into_iter().enumerate() {
+                    let row = packing.start[chunk] as usize;
                     for (tiles, [first, _, _, _, guest, ..]) in records {
                         guests.extend((0..guest).map(|_| (chunk, first)));
                         for j in first * Cache::SIZE..(first + tiles) * Cache::SIZE {
@@ -982,7 +983,7 @@ mod tests {
                     }
                 }
                 for (chunk, &(q, _)) in chunks.iter().enumerate() {
-                    let row = plan.start[chunk] as usize;
+                    let row = packing.start[chunk] as usize;
                     assert!(
                         (0..q).all(|j| writer[row + j] == Some((chunk, j))),
                         "{chunks:?}"

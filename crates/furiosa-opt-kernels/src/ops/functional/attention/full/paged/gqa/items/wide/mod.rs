@@ -16,11 +16,11 @@ use crate::ops::functional::attention::{DECODES, INPUTS, SLOTS};
 use crate::tensor::axis::Rows;
 use std::io;
 
-use plan::Plan;
+use packing::Packing;
 
 mod attend;
 mod merge;
-pub(super) mod plan;
+pub(super) mod packing;
 
 axes![
     Column = 16,
@@ -55,8 +55,8 @@ const LEAST: usize = 4;
 /// Rows past the attended rows' last 16 take no writes; each column of a wave owns one of them.
 pub(super) const SINKS: usize = Column::SIZE;
 
-/// A launch's wide rows as items, planned on the host: the launch counts as loop extents and the
-/// tables the wide body reads, its waves `Waves`. [`plan::Plan`] makes the arrays.
+/// A launch's wide rows as items, packed on the host: the launch counts as loop extents and the
+/// tables the wide body reads, its waves `Waves`. [`packing::Packing`] makes the arrays.
 #[derive(DeviceSend)]
 pub(super) struct Wide<
     KvHeads: AxisName,
@@ -117,7 +117,7 @@ pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName, Chips: M = Chip> {
 impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName, Chips: M, Time: AxisName>
     Wide<KvHeads, Head, Waves, Chips, Time>
 {
-    /// The items whose arrays [`plan::Plan::reads`] lists, as `next` names each in turn.
+    /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
     pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         Ok(Self {
             waves: alias(&next()?, ..)?,

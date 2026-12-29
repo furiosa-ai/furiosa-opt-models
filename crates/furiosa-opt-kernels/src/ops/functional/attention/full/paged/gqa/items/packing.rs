@@ -1,10 +1,10 @@
-//! A launch's decode rows as the items of its two domains, planned on the host.
+//! A launch's decode rows as the items of its two domains, packed on the host.
 //!
 //! - A row of more than four query groups a KV head is its group tiles, each an item row over the
 //!   row's history: tile `t` of row `r` is item row `r T + t` of `T` tiles a row.
 //! - An item row of at most [`SHORT`] keys may be packed: an adaptive launch packs them all when
 //!   that takes fewer waves in all than the wide domain alone would, and none otherwise; a fixed
-//!   one packs them all. Each domain keeps its rows in row order and plans them alone.
+//!   one packs them all. Each domain keeps its rows in row order and lays them out alone.
 //! - The arrays are the launch's row count, then the packed domain's, then the wide domain's.
 
 use super::*;
@@ -15,7 +15,7 @@ use std::{iter, slice};
 /// The longest history a packed row has.
 const SHORT: usize = 256;
 const _: () = assert!(
-    SHORT <= packed::plan::COLUMN,
+    SHORT <= packed::packing::COLUMN,
     "a short row exceeds a column"
 );
 
@@ -32,14 +32,14 @@ pub enum Tiling {
 }
 
 /// A launch's items as the arrays the domains' bodies read, at the compiled capacities.
-pub struct Plan<D: Records = bf16> {
+pub struct Packing<D: Records = bf16> {
     rows: i32,
-    packed: packed::plan::Plan,
-    wide: wide::plan::Plan,
-    slots: D::Plan,
+    packed: packed::packing::Packing,
+    wide: wide::packing::Packing,
+    slots: D::Packing,
 }
 
-impl Plan<bf16> {
+impl Packing<bf16> {
     /// The items of decode rows `segments`, block IDs `ids` padded to whole runs, tiled as `tiling`
     /// says in `Waves` wide waves; `Reach` holds the rows as group tiles, the last [`SINKS`] sinks.
     pub fn new<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
@@ -54,19 +54,19 @@ impl Plan<bf16> {
     /// each row attends at most `keys` keys, either tiled: the capacity that holds any such launch.
     pub const fn waves<G: AxisName>(rows: usize, keys: usize) -> usize {
         let rows = rows * GroupTile::<G>::TILES;
-        let waves = wide::plan::Plan::most(rows, keys);
+        let waves = wide::packing::Packing::most(rows, keys);
         // A batch-invariant load serves every call its line admits.
         assert!(
             rows <= DECODES
-                && packed::plan::Plan::fixes(rows)
-                && wide::plan::Plan::fixes(rows, keys, waves),
+                && packed::packing::Packing::fixes(rows)
+                && wide::packing::Packing::fixes(rows, keys, waves),
             "a fixed tiling of every row over the whole context exceeds the compiled items"
         );
         waves
     }
 }
 
-impl<D: Records> Plan<D> {
+impl<D: Records> Packing<D> {
     pub fn new_records<
         KvHeads: AxisName,
         G: AxisName,
@@ -102,8 +102,9 @@ impl<D: Records> Plan<D> {
                 .partition(|row| keys(row).is_ok_and(|keys| keys <= SHORT));
             let packs = tiling == Tiling::Fixed || {
                 let alone =
-                    wide::plan::Plan::waves::<Waves, Time>(&tiled.iter().collect::<Vec<_>>());
-                packed::plan::Plan::waves(&packed) + wide::plan::Plan::waves::<Waves, Time>(&wide)
+                    wide::packing::Packing::waves::<Waves, Time>(&tiled.iter().collect::<Vec<_>>());
+                packed::packing::Packing::waves(&packed)
+                    + wide::packing::Packing::waves::<Waves, Time>(&wide)
                     < alone
             };
             match packs {
@@ -113,10 +114,10 @@ impl<D: Records> Plan<D> {
         };
         Self {
             rows: i32::try_from(segments.len()).expect("the decode rows fit i32"),
-            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
+            packed: packed::packing::Packing::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
                 &packed, ids, tiling,
             ),
-            wide: wide::plan::Plan::new::<
+            wide: wide::packing::Packing::new::<
                 KvHeads,
                 GroupTile<G>,
                 Head,
@@ -125,7 +126,7 @@ impl<D: Records> Plan<D> {
                 D,
                 Time,
             >(&wide, ids, tiling),
-            slots: D::plan::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(&slots, ids),
+            slots: D::pack::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(&slots, ids),
         }
     }
 
@@ -155,9 +156,10 @@ mod tests {
             .map(|(row, &keys)| [row, 1, keys - 1, 0, keys.div_ceil(16)].map(|field| field as i32))
             .collect();
         let ids = vec![1; 1 << 18];
-        let plan = Plan::new::<Heads, G, Head, Waves<WAVES>, Rows<1280>>(&segments, &ids, tiling);
-        let leading = |at: usize| plan.reads().nth(at).map_or(0, |(read, _)| read[0]);
-        [leading(1), leading(1 + packed::plan::ARRAYS)]
+        let packing =
+            Packing::new::<Heads, G, Head, Waves<WAVES>, Rows<1280>>(&segments, &ids, tiling);
+        let leading = |at: usize| packing.reads().nth(at).map_or(0, |(read, _)| read[0]);
+        [leading(1), leading(1 + packed::packing::ARRAYS)]
     }
 
     /// A short row is packed only when that takes fewer waves in all than every row wide would;
@@ -199,7 +201,7 @@ mod tests {
     }
 
     /// 77 rows of the whole history take items of eight columns, 193 waves past
-    /// [`HISTORY_WAVES`], so their plan is refused; 76 take 190.
+    /// [`HISTORY_WAVES`], so their packing is refused; 76 take 190.
     #[test]
     #[should_panic(expected = "items exceed the envelope")]
     fn refuses_77_rows_of_the_whole_history() {
@@ -210,12 +212,12 @@ mod tests {
         waves::<Groups, HISTORY_WAVES>(&[40960; 77], Tiling::Adaptive);
     }
 
-    /// The capacity [`Plan::waves`] names holds a launch of odd waves: one row of a wave's 16,384
+    /// The capacity [`Packing::waves`] names holds a launch of odd waves: one row of a wave's 16,384
     /// keys fills one, and a launch uses its waves rounded up to a pair.
     #[test]
     fn holds_a_launch_of_odd_waves() {
         const KEYS: usize = 16384;
-        const CAPACITY: usize = Plan::waves::<Pairs>(1, KEYS);
+        const CAPACITY: usize = Packing::waves::<Pairs>(1, KEYS);
         assert_eq!(waves::<Pairs, CAPACITY>(&[KEYS], Tiling::Adaptive), [0, 1]);
     }
 }

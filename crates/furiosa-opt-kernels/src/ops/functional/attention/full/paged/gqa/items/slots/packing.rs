@@ -1,4 +1,4 @@
-//! Host planner for the slot domain: assigns each row a persistent slot spanning `2^d` columns.
+//! Host packing of the slot domain: assigns each row a persistent slot spanning `2^d` columns.
 
 use super::*;
 use crate::ops::functional::attention::table::{CACHED, FIELDS, LEN, START, TABLE};
@@ -8,12 +8,12 @@ pub(in super::super) const ARRAYS: usize = 9;
 const FLIT: usize = 8;
 
 /// Launch-scoped slot tables, each carrying the used leading words and full compiled word count.
-pub struct Plan {
+pub struct Packing {
     images: [Vec<i32>; ARRAYS],
     words: [usize; ARRAYS],
 }
 
-impl Plan {
+impl Packing {
     fn blocks(keys: i32) -> usize {
         usize::try_from(keys).unwrap_or(0).div_ceil(Block::SIZE)
     }

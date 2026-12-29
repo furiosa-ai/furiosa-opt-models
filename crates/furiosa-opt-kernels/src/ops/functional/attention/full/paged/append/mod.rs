@@ -1837,9 +1837,9 @@ mod tests {
         .to_hbm(&mut context.pdma)
         .await
         .expect("host transfer");
-        let mut plan = chunks::Plan::<Windows>::new::<Sequences>();
-        (plan.count, plan.q[0], plan.h[0]) = (1, q as i32, h as i32);
-        let [.., (work, _)] = plan.reads().unwrap();
+        let mut packing = chunks::Packing::<Windows>::new::<Sequences>();
+        (packing.count, packing.q[0], packing.h[0]) = (1, q as i32, h as i32);
+        let [.., (work, _)] = packing.reads().unwrap();
         let chunk = Chunk {
             query,
             key: fresh,

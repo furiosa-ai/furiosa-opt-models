@@ -14,7 +14,7 @@ use furiosa_opt_kernels::ops::functional::activation::Silu;
 use furiosa_opt_kernels::ops::functional::activation::elementwise::add::Add;
 use furiosa_opt_kernels::ops::functional::activation::elementwise::multiply::Multiply;
 use furiosa_opt_kernels::ops::functional::attention;
-use furiosa_opt_kernels::ops::functional::attention::full::paged::{self, Plan, Tiling, chunks};
+use furiosa_opt_kernels::ops::functional::attention::full::paged::{self, Packing, Tiling, chunks};
 use furiosa_opt_kernels::ops::functional::attention::table::FIELDS;
 use furiosa_opt_kernels::ops::functional::embedding::gather::Gather;
 use furiosa_opt_kernels::ops::functional::embedding::scatter::Scatter;
@@ -610,27 +610,27 @@ pub async fn build_cell_state(
                 ids.push(blk as i32);
             }
         }
-        let item_plan =
-            Plan::new::<KvHeads, Groups, Head, Waves, Reach>(&segments, &ids, Tiling::Adaptive);
-        reads.extend(item_plan.reads().map(|(s, w)| (s.to_vec(), w)));
-        let chunk_plan = chunks::Plan::<Windows>::new::<Sequences>();
-        reads.extend(chunk_plan.reads().expect("chunks reads"));
+        let item_packing =
+            Packing::new::<KvHeads, Groups, Head, Waves, Reach>(&segments, &ids, Tiling::Adaptive);
+        reads.extend(item_packing.reads().map(|(s, w)| (s.to_vec(), w)));
+        let chunk_packing = chunks::Packing::<Windows>::new::<Sequences>();
+        reads.extend(chunk_packing.reads().expect("chunks reads"));
     } else {
-        let item_plan =
-            Plan::new::<KvHeads, Groups, Head, Waves, Reach>(&[], &[0; 16], Tiling::Adaptive);
-        reads.extend(item_plan.reads().map(|(s, w)| (s.to_vec(), w)));
-        let mut chunk_plan = chunks::Plan::<Windows>::new::<Sequences>();
-        chunk_plan.count = 1;
-        chunk_plan.q[0] = cell.live as i32;
-        chunk_plan.h[0] = cell.history as i32;
-        chunk_plan.start[0] = 0;
-        for lane in &mut chunk_plan.lanes[..128] {
+        let item_packing =
+            Packing::new::<KvHeads, Groups, Head, Waves, Reach>(&[], &[0; 16], Tiling::Adaptive);
+        reads.extend(item_packing.reads().map(|(s, w)| (s.to_vec(), w)));
+        let mut chunk_packing = chunks::Packing::<Windows>::new::<Sequences>();
+        chunk_packing.count = 1;
+        chunk_packing.q[0] = cell.live as i32;
+        chunk_packing.h[0] = cell.history as i32;
+        chunk_packing.start[0] = 0;
+        for lane in &mut chunk_packing.lanes[..128] {
             *lane = cell.history as i32;
         }
         for b in 0..full_blocks {
-            chunk_plan.tables[b] = (b * blk_stride) as i32;
+            chunk_packing.tables[b] = (b * blk_stride) as i32;
         }
-        reads.extend(chunk_plan.reads().expect("chunks reads"));
+        reads.extend(chunk_packing.reads().expect("chunks reads"));
     }
     let mut bufs = place_words(device, reads).await.into_iter();
     let work =

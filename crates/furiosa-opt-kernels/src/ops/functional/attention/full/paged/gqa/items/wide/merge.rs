@@ -97,8 +97,8 @@ impl<
                 .forward(context, slots.view());
             bytes.to_hbm(&mut context.tdma)
         };
-        let pieces = bytes(context, Plan::partial_stride::<KvHeads, Groups, Head>());
-        let parts = bytes(context, Plan::scale_stride::<KvHeads, Groups>());
+        let pieces = bytes(context, Packing::partial_stride::<KvHeads, Groups, Head>());
+        let parts = bytes(context, Packing::scale_stride::<KvHeads, Groups>());
         let inputs: HbmTensor<i32, Chips, m![Eight]> = inputs.to_hbm(&mut context.tdma);
         let targets: HbmTensor<i32, Chips, m![Eight]> = targets.to_hbm(&mut context.tdma);
         let live: HbmTensor<i32, Chips, m![Eight, Input]> = live.to_hbm(&mut context.tdma);

@@ -428,15 +428,15 @@ type AttnInvVrfT<T> = VrfTensor<
 
 /// What a prompt chunk's step does besides its contractions, and where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StepPlan {
+pub struct StepWork {
     /// Whether `Sub` activates the MLP product, not `Main`.
     pub sub_activation: bool,
     /// Whether the chunk's keys and values enter the cache, which every later step reads.
     pub cache_write: bool,
 }
 
-/// The plan [`run`] is built with.
-pub const PLAN: StepPlan = StepPlan {
+/// The work [`run`] is built with.
+pub const WORK: StepWork = StepWork {
     sub_activation: selected::SUB_ACTIVATION,
     cache_write: true,
 };
@@ -484,12 +484,12 @@ impl<R: AxisName> HeadRows<R> {
     fn store<T: AxisName>(
         mut self,
         device: &mut Device,
-        plan: StepPlan,
+        work: StepWork,
         at: usize,
         (turned, plain): (&QkvProjDm<T>, &QkvProjDm<T>),
     ) -> Self {
         StoreQueries.forward(device, (turned, &mut self.query, at));
-        if plan.cache_write {
+        if work.cache_write {
             StoreCluster::<0>.forward(device, (turned, &mut self.key, at));
             StoreCluster::<1>.forward(device, (plain, &mut self.value, at));
         }
@@ -834,7 +834,7 @@ where
     let o_sc_dm = dma::<OScaleDm<T>, _>(device, &stack.o_scale.layer(l));
     let o_w = dma::<OWeightDm, _>(device, &stack.o_codes.layer(l));
     let turned = Turn.forward(device, (&qkv_dm, (&low, &high), 0));
-    let heads = HeadRows::<MaxRows>::new().store::<T>(device, PLAN, 0, (&turned, &qkv_dm));
+    let heads = HeadRows::<MaxRows>::new().store::<T>(device, WORK, 0, (&turned, &qkv_dm));
     let cache = Scatter.forward(
         device,
         (cache, slots, (&heads.key, &heads.value), (l, 0..rows)),
@@ -1563,7 +1563,7 @@ fn walk<Carry, Begun, Fill>(
 #[allow(clippy::too_many_arguments)]
 pub fn run_prefill<'c, const L: usize>(
     device: &mut Device,
-    plan: StepPlan,
+    work: StepWork,
     rows: usize,
     stack: &Layers<Hbm, L>,
     input: HalfRows,
@@ -1634,9 +1634,9 @@ pub fn run_prefill<'c, const L: usize>(
                 if let Some(coming) = coming {
                     next = land_hidden(device, coming);
                 }
-                heads = heads.store::<Wide>(device, plan, f - 1, (&turned, &y));
+                heads = heads.store::<Wide>(device, work, f - 1, (&turned, &y));
                 y = latest;
-                if plan.cache_write && f >= 2 && f < whole + 2 {
+                if work.cache_write && f >= 2 && f < whole + 2 {
                     let rows = (&heads.key, &heads.value);
                     cache =
                         Scatter.forward(device, (cache, slots, rows, (l, InnerTile::<256>(f - 2))));
@@ -1645,8 +1645,8 @@ pub fn run_prefill<'c, const L: usize>(
             },
         );
         let turned = Turn.forward(device, (&y, turns, last));
-        heads = heads.store::<Wide>(device, plan, last, (&turned, &y));
-        if plan.cache_write {
+        heads = heads.store::<Wide>(device, work, last, (&turned, &y));
+        if work.cache_write {
             if whole == last {
                 let rows = (&heads.key, &heads.value);
                 cache = Scatter.forward(
@@ -1737,12 +1737,12 @@ pub fn run_prefill<'c, const L: usize>(
                 if let Some(coming) = coming {
                     next = land_hidden(device, coming);
                 }
-                products = activate::<Wide>(device, plan, products, f - 1, (&gate, &up), &inv);
+                products = activate::<Wide>(device, work, products, f - 1, (&gate, &up), &inv);
                 let upped = project.forward(device, (&trf, &up_w, &up_scale));
                 (next, gated, upped, products)
             },
         );
-        products = activate::<Wide>(device, plan, products, last, (&gate, &up), &inv);
+        products = activate::<Wide>(device, work, products, last, (&gate, &up), &inv);
 
         // Down, the exchange of its halves, and the next layer's normalized input.
         let scale = dma::<DownScaleDm<Wide>, _>(device, &stack.down_scale.layer(l));
@@ -1801,13 +1801,13 @@ pub fn run_prefill<'c, const L: usize>(
 /// Writes a fill of `silu(gate) * up` as the down projection's activation codes.
 fn activate<T: TileSpec>(
     device: &mut Device,
-    plan: StepPlan,
+    work: StepWork,
     products: MlpDownSpillFull,
     fill: usize,
     (gate, up): (&MlpOutDm<T>, &MlpOutDm<T>),
     inv: &MlpScaleVrf<T>,
 ) -> MlpDownSpillFull {
-    let coded = if plan.sub_activation {
+    let coded = if work.sub_activation {
         let product =
             Target::<SwiGlu, MlpOutDm<T>, Direct<Sub>>::new(SwiGlu).forward(device, (gate, up));
         Encode::<Fp8Tensor, MlpProdDm<T>, Direct<Sub>>::new().forward(device, (&product, inv))
@@ -1826,7 +1826,7 @@ fn activate<T: TileSpec>(
 #[allow(clippy::too_many_arguments)]
 pub fn run<const L: usize>(
     device: &mut Device,
-    plan: StepPlan,
+    work: StepWork,
     rows: usize,
     causal_rows: usize,
     stack: &Layers<Hbm, L>,
@@ -1920,7 +1920,7 @@ pub fn run<const L: usize>(
         }
     } else {
         run_prefill::<L>(
-            device, plan, rows, stack, input, rot_low, rot_high, cache, slots, pages,
+            device, work, rows, stack, input, rot_low, rot_high, cache, slots, pages,
         )
     };
     out

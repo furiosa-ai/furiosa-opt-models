@@ -15,9 +15,9 @@ use std::ops::Range;
 /// padding inside a copied interval is preserved, including its exact BF16 bits. Join initializes
 /// every gap inside the work prefix to positive zero; rows past work remain untouched.
 ///
-/// This is transfer geometry only. A model derives it from its request plan; it carries no
+/// This is transfer geometry only. A model derives it from its request packing; it carries no
 /// modulation rows, valid-token counts, attention layout, or model-specific rounding rules.
-pub struct RowPlan<R, First, Second, Third> {
+pub struct RowLayout<R, First, Second, Third> {
     source: [usize; 3],
     rows: [usize; 3],
     destination: [usize; 3],
@@ -25,17 +25,17 @@ pub struct RowPlan<R, First, Second, Third> {
     shape: PhantomData<(R, First, Second, Third)>,
 }
 
-impl<R, T, A, V> Copy for RowPlan<R, T, A, V> {}
+impl<R, T, A, V> Copy for RowLayout<R, T, A, V> {}
 
-impl<R, T, A, V> Clone for RowPlan<R, T, A, V> {
+impl<R, T, A, V> Clone for RowLayout<R, T, A, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for RowPlan<R, T, A, V> {
+impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for RowLayout<R, T, A, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RowPlan")
+        f.debug_struct("RowLayout")
             .field("copies", &self.copies())
             .field("work_rows", &self.work)
             .field("capacity", &R::SIZE)
@@ -43,7 +43,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> fmt::Debug for RowPlan<
     }
 }
 
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
+impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowLayout<R, T, A, V> {
     /// Check initialized intervals and `(source range, destination start)` pairs in source order.
     /// Empty copies, gaps, nonzero source starts and exact endpoints are supported. Device execution
     /// additionally requires transfer layouts supported by the compiler.
@@ -143,7 +143,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
         Ok(result)
     }
 
-    // Transport is immutable and only created from checked plans. Bound even malformed counts
+    // Transport is immutable and only created from checked layouts. Bound even malformed counts
     // to physical source/destination allocations; a valid encoding is preserved exactly.
     fn bounded(source: [usize; 3], rows: [usize; 3], destination: [usize; 3], work: usize) -> Self {
         let work = work.min(R::SIZE);
@@ -174,8 +174,8 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> RowPlan<R, T, A, V> {
     }
 }
 
-/// Request-owned transport for one checked transfer plan. Decode once at a device entry and
-/// pass that local plan to the join or extraction. Counts are rows.
+/// Request-owned transport for one checked transfer layout. Decode once at a device entry and
+/// pass that local layout to the join or extraction. Counts are rows.
 #[derive(DeviceSend)]
 pub struct RowInputs<R, First, Second, Third, Chips: M = m![1]> {
     counts: [Value<Chips>; 10],
@@ -192,8 +192,11 @@ impl<R, T, A, V, C: M> fmt::Debug for RowInputs<R, T, A, V, C> {
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A, V, C> {
     /// Validate transport sizes before any transfer. Retain the result until its launches finish.
-    pub async fn upload(device: &mut Device, plan: &RowPlan<R, T, A, V>) -> Result<Self, Error> {
-        let counts = plan.counts()?;
+    pub async fn upload(
+        device: &mut Device,
+        layout: &RowLayout<R, T, A, V>,
+    ) -> Result<Self, Error> {
+        let counts = layout.counts()?;
         let mut values = Vec::with_capacity(10);
         for count in counts {
             values.push(
@@ -212,9 +215,9 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A
     }
 
     /// Read each count once, with bounds supplied by the typed allocations. No source tensor is
-    /// read here and no work is re-rounded. A local plan can be shared by all transfer consumers.
-    pub fn read(&self) -> RowPlan<R, T, A, V> {
-        RowPlan::bounded(
+    /// read here and no work is re-rounded. A local layout can be shared by all transfer consumers.
+    pub fn read(&self) -> RowLayout<R, T, A, V> {
+        RowLayout::bounded(
             [
                 self.counts[0].extent::<m![T]>(),
                 self.counts[1].extent::<m![A]>(),
@@ -239,7 +242,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     Module<(
         (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
         &mut Rows<R, W, C>,
-        &RowPlan<R, A, B, D>,
+        &RowLayout<R, A, B, D>,
     )> for Join
 {
     type Output = ();
@@ -247,37 +250,37 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     fn forward(
         &self,
         device: &mut Device,
-        ((first, second, third), output, plan): (
+        ((first, second, third), output, layout): (
             (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
             &mut Rows<R, W, C>,
-            &RowPlan<R, A, B, D>,
+            &RowLayout<R, A, B, D>,
         ),
     ) {
         copy(
             device,
             first,
             output,
-            plan.source[0],
-            plan.destination[0],
-            plan.rows[0],
+            layout.source[0],
+            layout.destination[0],
+            layout.rows[0],
         );
         copy(
             device,
             second,
             output,
-            plan.source[1],
-            plan.destination[1],
-            plan.rows[1],
+            layout.source[1],
+            layout.destination[1],
+            layout.rows[1],
         );
         copy(
             device,
             third,
             output,
-            plan.source[2],
-            plan.destination[2],
-            plan.rows[2],
+            layout.source[2],
+            layout.destination[2],
+            layout.rows[2],
         );
-        let [a, b, c, d] = plan.gaps();
+        let [a, b, c, d] = layout.gaps();
         clear(device, output, a.start(), a.rows());
         clear(device, output, b.start(), b.rows());
         clear(device, output, c.start(), c.rows());
@@ -288,7 +291,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
 impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     Module<(
         (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
-        &RowPlan<R, A, B, D>,
+        &RowLayout<R, A, B, D>,
     )> for Join
 {
     type Output = Live<Rows<R, W, C>, R>;
@@ -296,18 +299,18 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
     fn forward(
         &self,
         device: &mut Device,
-        (sources, plan): (
+        (sources, layout): (
             (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
-            &RowPlan<R, A, B, D>,
+            &RowLayout<R, A, B, D>,
         ),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        self.forward(device, (sources, &mut output, plan));
-        plan.work().with(output)
+        self.forward(device, (sources, &mut output, layout));
+        layout.work().with(output)
     }
 }
 
-impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowPlan<R, A, B, D> {
+impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
     /// Invert one checked copy, producing a fully initialized destination.
     /// The slot and its output axis are chosen by the caller.
     pub(crate) fn extract_into<const SLOT: usize, O: AxisName, W: AxisName, C: M>(
@@ -459,7 +462,7 @@ mod tests {
     use super::*;
     use crate::tensor::axis;
 
-    type Plan = RowPlan<axis::Rows<1024>, axis::Rows<1024>, axis::Rows<64>, axis::Rows<128>>;
+    type Layout = RowLayout<axis::Rows<1024>, axis::Rows<1024>, axis::Rows<64>, axis::Rows<128>>;
 
     #[test]
     fn refuses_uninitialized_sources_and_invalid_destination_geometry() {
@@ -507,11 +510,11 @@ mod tests {
                 "overflows",
             ),
         ] {
-            let error = Plan::try_new(ready, copies, work).unwrap_err();
+            let error = Layout::try_new(ready, copies, work).unwrap_err();
             assert!(matches!(error, Error::Invalid(_)), "{error}");
             assert!(error.to_string().contains(reason), "{error}");
         }
         let reversed = Range { start: 16, end: 0 };
-        assert!(Plan::try_new([reversed, 0..16, 0..16], base, 64).is_err());
+        assert!(Layout::try_new([reversed, 0..16, 0..16], base, 64).is_err());
     }
 }

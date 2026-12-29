@@ -8,7 +8,7 @@ use super::packing::{
 use super::positions::Positions;
 use crate::Error;
 use crate::ops::functional::attention::flash;
-use crate::ops::functional::attention::packed::{RowInputs, RowPlan};
+use crate::ops::functional::attention::packed::{RowInputs, RowLayout};
 use crate::ops::functional::linear::collective::Pieces;
 use crate::ops::functional::rotary::Rotation;
 use crate::tensor::axis::Rows;
@@ -71,7 +71,7 @@ impl<R: AxisName, K: AxisName> Envelope<R, K> {
 /// callers cannot mix another request's row transfers, modulation spans or packed-key order.
 pub struct Prepared<R, K, T, A, V> {
     blocks: BlockSpans<R, K>,
-    rows: RowPlan<R, T, A, V>,
+    rows: RowLayout<R, T, A, V>,
     positions: Positions,
 }
 
@@ -116,7 +116,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName> Prepared<R
         &self.blocks
     }
 
-    pub fn rows(&self) -> &RowPlan<R, T, A, V> {
+    pub fn rows(&self) -> &RowLayout<R, T, A, V> {
         &self.rows
     }
 

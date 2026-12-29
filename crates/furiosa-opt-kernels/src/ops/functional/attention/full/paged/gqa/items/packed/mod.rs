@@ -18,7 +18,7 @@ use crate::ops::functional::attention::WAVES;
 use std::io;
 
 mod attend;
-pub(super) mod plan;
+pub(super) mod packing;
 
 axes![Column = 64, Round = 16, Slot = 64, Pack = 2, Depth = 6];
 
@@ -28,8 +28,8 @@ const LEAST: usize = 2;
 /// owns one of them.
 pub(super) const SINKS: usize = 2 * Column::SIZE * Pack::SIZE;
 
-/// A launch's packed rows as items, planned on the host: the launch counts as loop extents and
-/// the tables the packed body reads. [`plan::Plan`] makes the arrays.
+/// A launch's packed rows as items, laid out on the host: the launch counts as loop extents and
+/// the tables the packed body reads. [`packing::Packing`] makes the arrays.
 #[derive(DeviceSend)]
 pub(super) struct Packed<KvHeads: AxisName, Head: AxisName, Chips: M = Chip> {
     waves: Value<Chips>,
@@ -70,7 +70,7 @@ pub(crate) struct Tables<Waves: AxisName, Chips: M = Chip> {
 }
 
 impl<KvHeads: AxisName, Head: AxisName, Chips: M> Packed<KvHeads, Head, Chips> {
-    /// The items whose arrays [`plan::Plan::reads`] lists, as `next` names each in turn.
+    /// The items whose arrays [`packing::Packing::reads`] lists, as `next` names each in turn.
     pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         use crate::tensor::memory::alias;
         Ok(Self {
