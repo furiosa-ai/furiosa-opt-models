@@ -31,6 +31,22 @@ impl AxisName for ChunkRows {
     const SIZE: usize = DEFAULT_MAX_TEXT;
 }
 
+impl ChunkRows {
+    /// Build the static `[low, high]` rotary coefficient tables of every row.
+    pub fn rotation(theta: f32) -> [HostRotation; 2] {
+        let (mut low, mut high) = (
+            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
+            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
+        );
+        for row in 0..ChunkRows::SIZE {
+            let (l, h) = Rotation::<Head>::coefficients(row, theta);
+            low.extend(l);
+            high.extend(h);
+        }
+        [HostTensor::from_vec(low), HostTensor::from_vec(high)]
+    }
+}
+
 /// The replicated vocabulary IDs and checked panel count shared by the prompt launches. The
 /// count's chips broadcast, so every chip runs the same panels and their exchanges pair.
 #[derive(Debug, DeviceSend)]
@@ -121,20 +137,6 @@ type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
 type P = Parallel<4>;
 type Chips = <P as Parallelism>::Chip;
 type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
-
-/// Build the static `[low, high]` rotary coefficient tables for positions `0..ChunkRows`.
-pub fn rotation_table(theta: f32) -> [HostRotation; 2] {
-    let (mut low, mut high) = (
-        Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-        Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-    );
-    for row in 0..ChunkRows::SIZE {
-        let (l, h) = Rotation::<Head>::coefficients(row, theta);
-        low.extend(l);
-        high.extend(h);
-    }
-    [HostTensor::from_vec(low), HostTensor::from_vec(high)]
-}
 
 #[cfg(test)]
 mod tests {

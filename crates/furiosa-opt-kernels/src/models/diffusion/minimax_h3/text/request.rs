@@ -39,7 +39,9 @@ impl Prepared {
                 .iter()
                 .any(|&id| !(0..text::Vocabulary::SIZE as i32).contains(&id))
         {
-            return Err(invalid_tokens());
+            return Err(Error::invalid(
+                "H3 text requires nonempty in-vocabulary tokens within its configured capacity (at most 2048)",
+            ));
         }
         let mut image = vec![0; Self::IMAGE_BYTES];
         let blocks = rows.div_ceil(KeyPanel::SIZE) as i32;
@@ -63,12 +65,6 @@ impl Prepared {
         };
         Ok((self.rows, tokens))
     }
-}
-
-fn invalid_tokens() -> Error {
-    Error::invalid(
-        "H3 text requires nonempty in-vocabulary tokens within its configured capacity (at most 2048)",
-    )
 }
 
 #[cfg(test)]

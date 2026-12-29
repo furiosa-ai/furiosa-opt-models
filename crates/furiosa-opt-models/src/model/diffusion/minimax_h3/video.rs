@@ -108,7 +108,7 @@ impl Decoder {
             let group = tiling::GroupIndex::try_from(index)?;
             let slot = index % 2;
             {
-                let source = input.latents.pack(group)?.into_buffer();
+                let source = input.latents.pack(group).into_buffer();
                 let mut target = workspace.inputs[slot]
                     .alias(..)
                     .map_err(Error::device("video decoder"))?;

@@ -19,9 +19,7 @@ use std::sync::Arc;
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{
-    ChunkRows, DiagonalMask, Embed, HiddenChunk, Layer, RotationTable, Tokens, rotation_table,
-};
+use text::launch::{ChunkRows, DiagonalMask, Embed, HiddenChunk, Layer, RotationTable, Tokens};
 pub(crate) use weights::{Delta, Weights};
 
 mod budget;
@@ -57,7 +55,7 @@ impl Encoder {
             .map_err(Error::device("text encoder"))?;
         let start = device.memory().usage().available;
         let mask = diagonal_mask::<ChunkRows>();
-        let [low, high] = rotation_table(TextEncoder::ROPE_THETA);
+        let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
         let mask = block_on(mask.to_hbm(&mut device.pdma).into_future())
             .map_err(Error::device("text encoder"))?;
         let low = block_on(low.to_hbm(&mut device.pdma).into_future())

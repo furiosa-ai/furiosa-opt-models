@@ -2,7 +2,6 @@
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::host::filled;
 use furiosa_opt_std::prelude::*;
 use video::{Parts, TOKENS};
 
@@ -27,8 +26,8 @@ impl Latents {
     /// Each live row is `[z_hi | z_lo | z_hi | 0]`; unused lanes and all rows after
     /// token 1,791 are finite positive zero, including register and class-token input rows.
     /// Values are packed directly, without latent mean or standard-deviation transforms.
-    pub(super) fn pack(&self, group: GroupIndex) -> Result<Packed, Error> {
-        let mut values = filled(Chips::SIZE * Rows::SIZE * Parts::SIZE, bf16::from_f32(0.0))?;
+    pub(super) fn pack(&self, group: GroupIndex) -> Packed {
+        let mut values = vec![bf16::from_f32(0.0); Chips::SIZE * Rows::SIZE * Parts::SIZE];
         for chip in 0..Chips::SIZE {
             let tile = group.spatial() * Chips::SIZE + chip;
             let top = LATENT_TOPS[tile / LATENT_LEFTS.len()];
@@ -54,7 +53,7 @@ impl Latents {
                 }
             }
         }
-        Ok(HostTensor::from_vec(values))
+        HostTensor::from_vec(values)
     }
 }
 
@@ -217,7 +216,6 @@ mod tests {
             let rows = Latents::new(latent)
                 .unwrap()
                 .pack(GroupIndex::try_from(group).unwrap())
-                .unwrap()
                 .into_vec();
             assert_eq!(rows.len(), expected.len());
             for (index, (got, want)) in rows.iter().zip(&expected).enumerate() {

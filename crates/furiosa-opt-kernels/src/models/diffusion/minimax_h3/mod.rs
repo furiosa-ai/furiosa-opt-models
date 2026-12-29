@@ -15,7 +15,6 @@ use crate::tensor::parallel::Parallel;
 pub mod audio;
 pub mod denoiser;
 pub mod embeddings;
-pub mod host;
 pub mod joint;
 pub mod packing;
 pub mod positions;

@@ -1,7 +1,6 @@
 //! Canonical H3 media packing and unpacking between contiguous modality tensors and chip parts.
 
 use crate::Error;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::host::filled;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{
     AUDIO_TOKENS, Modality, PARTS, Packing, VIDEO_TOKENS,
 };
@@ -19,9 +18,7 @@ pub(super) fn positions(packing: Packing, source: &[[f64; 3]]) -> Result<Vec<[f6
     if source.iter().flatten().any(|value| !value.is_finite()) {
         return Err(invalid("position triples must be finite"));
     }
-    let mut out = filled(packing.key_count(), [0.0; 3])?;
-    out.copy_from_slice(source);
-    Ok(out)
+    Ok(source.to_vec())
 }
 
 /// Split unpacked FP32 `[count, width]` media rows into `[4, R, width]` chip parts, clearing all
@@ -74,7 +71,7 @@ pub(super) fn gather<R: AxisName>(
             parts.len()
         )));
     }
-    let mut gathered = filled(elements(count, width)?, 0.0)?;
+    let mut gathered = vec![0.0; elements(count, width)?];
     for index in 0..count {
         let token = packing
             .locate(modality, index)

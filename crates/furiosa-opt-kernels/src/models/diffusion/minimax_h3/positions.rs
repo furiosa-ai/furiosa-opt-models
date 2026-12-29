@@ -6,7 +6,6 @@
 //! envelope. Visibility instead describes the video/audio/text key prefix: K/V placement must
 //! use the packed key order from [`Packing::key_runs`], not query or upstream position order.
 
-use super::host::filled;
 use super::packing::{self, Packing};
 use crate::Error;
 use half::bf16;
@@ -81,9 +80,17 @@ impl Positions {
             }
         }
 
-        let mut low = filled(rotation_len, bf16::ZERO)?;
-        let mut high = filled(rotation_len, bf16::ZERO)?;
-        let mut visibility = filled(visibility_len, bf16::ZERO)?;
+        let zeros = |count| {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(count)
+                .map_err(Error::OutOfMemory)?;
+            values.resize(count, bf16::ZERO);
+            Ok::<_, Error>(values)
+        };
+        let mut low = zeros(rotation_len)?;
+        let mut high = zeros(rotation_len)?;
+        let mut visibility = zeros(visibility_len)?;
         for (low, high) in low.chunks_exact_mut(HEAD).zip(high.chunks_exact_mut(HEAD)) {
             low[..HALF].fill(bf16::ONE);
             high[HALF..].fill(bf16::ONE);
