@@ -23,7 +23,7 @@ from .adapter import (
     _VideoDecoderModule,
 )
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
-from .inputs import CHIPS
+from .inputs import CHIPS, FPS, FRAMES, HEIGHT, WIDTH
 
 if TYPE_CHECKING:
     import furiosa_opt_models as engine
@@ -56,16 +56,16 @@ class _T2VAProfileStage(PipelineStage):
             raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
         shape = plan.shape
         actual = tuple(shape.get(name) for name in ("width", "height", "frame_count", "fps"))
-        if actual != (1344, 768, 124, 24):
+        if actual != (WIDTH, HEIGHT, FRAMES, FPS):
             raise NotImplementedError(
-                "Furiosa MiniMax H3 requires 1344x768, 124 frames at 24 FPS; "
+                f"Furiosa MiniMax H3 requires {WIDTH}x{HEIGHT}, {FRAMES} frames at {FPS} FPS; "
                 f"got width, height, frames, FPS={actual}"
             )
         return batch
 
 
 class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
-    """Native SGLang request stages with compute and device lifetime in opt-engine."""
+    """Native SGLang request stages with compute and device lifetime in the engine."""
 
     pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig

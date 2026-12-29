@@ -44,12 +44,12 @@ class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
 
         if name(selected) not in (None, "fa", "fa2"):
             raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                "Furiosa MiniMax H3 runs transformer attention in the engine; "
                 f"unsupported --attention-backend {selected!r}"
             )
         if name(selected_component) not in (None, "fa", "fa2"):
             raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                "Furiosa MiniMax H3 runs transformer attention in the engine; "
                 "unsupported transformer component attention backend "
                 f"{selected_component!r}"
             )
@@ -60,7 +60,7 @@ class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
         }
         if incompatible_roles:
             raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in opt-engine; "
+                "Furiosa MiniMax H3 runs transformer attention in the engine; "
                 f"unsupported transformer role attention backends {incompatible_roles!r}"
             )
         return None
@@ -120,7 +120,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
             overridden.append(option)
     if overridden:
         raise NotImplementedError(
-            "Furiosa MiniMax H3 loads its pinned FL2VA weights through opt-engine; "
+            "Furiosa MiniMax H3 loads its pinned FL2VA weights through the engine; "
             f"unsupported SGLang weight overrides: {', '.join(sorted(overridden))}"
         )
     if server_args.lora_path:

@@ -10,9 +10,7 @@ from typing_extensions import override
 
 import furiosa_opt_models as engine
 
-from .inputs import transformer_inputs
-
-_MAX_VIDEO_FRAMES = 124
+from .inputs import FRAMES, transformer_inputs
 
 
 class _EngineModule(nn.Module):
@@ -66,8 +64,8 @@ class _VideoDecoderModule(_EngineModule):
         if kwargs.get("process_image"):
             raise NotImplementedError("image decoding is not supported")
         frame_num = cast("int | None", kwargs.get("frame_num"))
-        if frame_num is not None and not 1 <= frame_num <= _MAX_VIDEO_FRAMES:
-            raise ValueError(f"video frame_num must be in 1..={_MAX_VIDEO_FRAMES}")
+        if frame_num is not None and not 1 <= frame_num <= FRAMES:
+            raise ValueError(f"video frame_num must be in 1..={FRAMES}")
         component = cast("engine.diffusion.Vae", self.component)
         latents = engine.Tensor.from_dlpack(args[0]).to_device(self.engine_device)
         frames = torch.from_dlpack(
@@ -134,7 +132,7 @@ class _TransformerModule(_EngineModule):
         if isinstance(positions, torch.Tensor) and positions.dtype == torch.float32:
             kwargs["img_position_ids"] = positions.to(torch.float64)
         # These are SGLang-only attention/embedding schedules. On this single CPU control worker,
-        # opt-engine rebuilds its own packed layout, tags, times, and positional inputs.
+        # the engine rebuilds its own packed layout, tags, times, and positional inputs.
         kwargs.pop("block_combined_indices", None)
         kwargs.pop("local_embedding_layout", None)
         supported = {
