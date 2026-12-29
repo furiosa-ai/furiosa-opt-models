@@ -81,7 +81,7 @@ def test_mamba_state_fits_the_framework_pool() -> None:
     import torch
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 
-    from furiosa_opt_sglang.decoder.recurrent import MambaConfig
+    from furiosa_opt_sglang.decoder.cache import MambaConfig
 
     config = MambaConfig(hidden_size=8, num_hidden_layers=2)
     pool = HybridReqToTokenPool(
