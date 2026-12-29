@@ -1,7 +1,6 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
-use super::{AXES, Head, Width};
+use super::{AXES, ConditionBatch, Head, Width};
 use crate::Module;
-use crate::models::diffusion::flux::FluxPipeline;
 use crate::ops::index::sequence::Sum;
 use crate::ops::index::table::Offset;
 use crate::ops::rotary::Axial;
@@ -24,14 +23,16 @@ use crate::{
 use encode::rotary;
 use furiosa_opt_std::prelude::*;
 
-/// Text encoding, guided flow matching, and latent decoding composition.
-pub type Model<G> = FluxPipeline<
-    encode::Clip,
-    encode::T5,
-    rotary::Model,
+/// CLIP pooled features, T5 token features and rotary phases condition a guided flow-matching
+/// denoiser, whose latents then decode.
+/// Source: vLLM-Omni `vllm_omni/diffusion/models/flux/pipeline_flux.py`.
+pub type FluxPipeline<G> = diffusion::Pipeline<
+    ConditionBatch<encode::Model>,
     Prepare,
-    diffusion::Guider<predict::Model<G>, guidance::Combine<SampleShape, SampleShape>>,
-    Update,
+    diffusion::Sampler<
+        diffusion::Guider<predict::Model<G>, guidance::Combine<SampleShape, SampleShape>>,
+        Update,
+    >,
     Decode,
 >;
 
@@ -174,7 +175,7 @@ pub mod predict {
     #[derive(DeviceSend)]
     pub struct Model<G> {
         /// Joint text/image latent predictor.
-        pub transformer: super::super::Model<Patches, Text, G>,
+        pub transformer: super::super::FluxTransformer2DModel<Patches, Text, G>,
         /// Multiplier converting learned guidance into embedding units.
         pub guidance: Scale,
     }

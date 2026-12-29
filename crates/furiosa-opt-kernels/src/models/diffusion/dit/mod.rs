@@ -24,7 +24,7 @@ pub mod pipeline;
 
 /// Class-conditioned latent predictor with separate noise and variance channels.
 #[derive(DeviceSend)]
-pub struct Model {
+pub struct Transformer2DModel {
     /// Patch projection plus spatial position embedding.
     pub embedding: Embedding,
     /// Adaptive-normalization transformer layers.

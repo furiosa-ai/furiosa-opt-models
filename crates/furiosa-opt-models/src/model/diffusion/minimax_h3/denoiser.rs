@@ -10,7 +10,7 @@ use crate::checkpoint::borrow;
 use crate::model::forward;
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    denoiser::{self as model, DEPTH, launch as kernel},
+    denoiser::{self as model, DEPTH},
     embeddings::{Chips, Latent, Patch, Width},
 };
 use furiosa_opt_kernels::tensor::live::Rows;
@@ -101,7 +101,7 @@ impl fmt::Debug for TimeBuffer {
 impl TimeBuffer {
     pub(super) fn allocate(device: &mut Device) -> Result<Self, Error> {
         Ok(Self(
-            kernel::EmbeddedTime::alloc(device)
+            model::EmbeddedTime::alloc(device)
                 .map_err(Error::device("denoiser"))?
                 .into_buffer(),
         ))
@@ -157,7 +157,7 @@ impl<
             &mut Device,
             &model::Block<&Dram>,
             (
-                (Hidden<R>, &kernel::EmbeddedTime),
+                (Hidden<R>, &model::EmbeddedTime),
                 &request::Inputs<R, K, T, A, V>,
             ),
         )>::load(forward, device)
@@ -166,7 +166,7 @@ impl<
             &mut Device,
             &model::Heads<&Dram>,
             (
-                (&Hidden<R>, &kernel::EmbeddedTime),
+                (&Hidden<R>, &model::EmbeddedTime),
                 &request::Inputs<R, K, T, A, V>,
             ),
         )>::load(forward, device)
@@ -246,7 +246,7 @@ impl<
         let model = borrow::<model::Embeddings>(&weights.embeddings);
         let (output, accepted) = {
             let (state, sample, hidden, time) = flight.held_mut();
-            let mut out: (Hidden<R>, kernel::EmbeddedTime) =
+            let mut out: (Hidden<R>, model::EmbeddedTime) =
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
             let accepted = flight::submit_into(
                 device,
@@ -296,7 +296,7 @@ impl<
         let (result, accepted) = {
             let (state, time, input, output) = flight.held_mut();
             let input: Hidden<R> = alias(input, ..)?;
-            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+            let time: model::EmbeddedTime = alias(time.buffer(), ..)?;
             let mut out: Hidden<R> = alias(output, ..)?;
             let accepted = flight::submit_into(
                 device,
@@ -358,7 +358,7 @@ impl<
                 output: hidden,
                 time,
             } = slots(flight.held_mut());
-            let mut output: (Hidden<R>, kernel::EmbeddedTime) =
+            let mut output: (Hidden<R>, model::EmbeddedTime) =
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
             flight::submit_into(
                 device,
@@ -396,7 +396,7 @@ impl<
                     output,
                 } = slots(at, flight.held_mut());
                 let input: Hidden<R> = alias(input, ..)?;
-                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+                let time: model::EmbeddedTime = alias(time.buffer(), ..)?;
                 let mut output: Hidden<R> = alias(output, ..)?;
                 flight::submit_into(
                     device,
@@ -428,7 +428,7 @@ impl<
                 audio,
             } = slots(flight.held_mut());
             let input: Hidden<R> = alias(input, ..)?;
-            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+            let time: model::EmbeddedTime = alias(time.buffer(), ..)?;
             let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
             let accepted = flight::submit_into(
                 device,

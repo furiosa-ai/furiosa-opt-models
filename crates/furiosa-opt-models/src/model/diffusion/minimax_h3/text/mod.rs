@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use budget::Fit;
 pub(crate) use budget::Limits;
-use text::launch::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
+use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
 pub(crate) use weights::{Delta, Weights};
 
 mod budget;

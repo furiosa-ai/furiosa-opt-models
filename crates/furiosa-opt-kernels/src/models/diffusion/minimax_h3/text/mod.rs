@@ -29,7 +29,6 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 
-pub mod launch;
 pub mod request;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/encoder.py
@@ -71,7 +70,7 @@ pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
         >,
         decoder::Position<Group, bf16, Chips<P>>,
     >,
-    Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
+    Causal<Chips<P>, request::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
     RowParallel<Affine<Local<P, QueryWidth>, Hidden, QueryWidth, Hidden, P, X>, P>,
 >;
 

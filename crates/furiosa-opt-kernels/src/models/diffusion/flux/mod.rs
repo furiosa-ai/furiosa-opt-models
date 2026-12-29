@@ -20,7 +20,6 @@ use crate::ops::{
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
-use pipeline::encode;
 use std::marker::PhantomData;
 
 pub use super::dit::Width;
@@ -28,7 +27,7 @@ pub use super::dit::Width;
 pub mod pipeline;
 
 /// Latent velocity predictor with learned-guidance embedding `G`, or `()` without one.
-pub type Model<I, T, G> = diffusion::Transformer<
+pub type FluxTransformer2DModel<I, T, G> = diffusion::Transformer<
     Embedding,
     Conditioning<G>,
     Body<I, T>,
@@ -360,12 +359,3 @@ where
         })
     }
 }
-
-/// Source: vLLM-Omni `vllm_omni/diffusion/models/flux/pipeline_flux.py`.
-/// CLIP pooled features, T5 token features and rotary phases condition the denoiser.
-pub type FluxPipeline<Clip, T5, Rotary, Prepare, Predict, Update, Decode> = diffusion::Pipeline<
-    ConditionBatch<encode::Model<Clip, T5, Rotary>>,
-    Prepare,
-    diffusion::Sampler<Predict, Update>,
-    Decode,
->;

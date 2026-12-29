@@ -109,7 +109,7 @@ pub(crate) mod autoencoder {
 
 pub(crate) mod dit {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::dit::{Classes, Heads, Model, Width};
+    use furiosa_opt_kernels::models::diffusion::dit::{Classes, Heads, Transformer2DModel, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -156,7 +156,7 @@ pub(crate) mod dit {
         num_vector_embeds: Option<usize>,
     }
 
-    impl Family for Model {
+    impl Family for Transformer2DModel {
         type Hf = Config;
         type Checked = ();
 
@@ -260,7 +260,7 @@ pub(crate) mod dit {
 
 pub(crate) mod flux {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::flux::{Guidance, Model, Width};
+    use furiosa_opt_kernels::models::diffusion::flux::{FluxTransformer2DModel, Guidance, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -296,7 +296,7 @@ pub(crate) mod flux {
         quantization_config: Option<serde_json::Value>,
     }
 
-    impl<I: AxisName, T: AxisName, G: Guidance> Family for Model<I, T, G> {
+    impl<I: AxisName, T: AxisName, G: Guidance> Family for FluxTransformer2DModel<I, T, G> {
         type Hf = Config;
         type Checked = ();
 

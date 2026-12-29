@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 
-use furiosa_opt_kernels::models::diffusion::flux::{Model, TimeEmbedding};
+use furiosa_opt_kernels::models::diffusion::flux::{FluxTransformer2DModel, TimeEmbedding};
 use furiosa_opt_kernels::tensor::live::Single;
 
 use super::{Published, accepts};
@@ -18,8 +18,9 @@ const FLUX_1_SCHNELL: Published = Published::new(
 #[test]
 fn reads_its_published_config() {
     let config = FLUX_1_SCHNELL.config();
-    accepts::<Model<Single, Single, ()>>(&config).unwrap();
-    let error = accepts::<Model<Single, Single, TimeEmbedding>>(&config).unwrap_err();
+    accepts::<FluxTransformer2DModel<Single, Single, ()>>(&config).unwrap();
+    let error =
+        accepts::<FluxTransformer2DModel<Single, Single, TimeEmbedding>>(&config).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
     let reason = "guidance_embeds: false, the model embeds guidance: true";
     assert_eq!(error.to_string(), reason);
@@ -108,7 +109,7 @@ fn refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = accepts::<Model<Single, Single, ()>>(&config).unwrap_err();
+        let error = accepts::<FluxTransformer2DModel<Single, Single, ()>>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

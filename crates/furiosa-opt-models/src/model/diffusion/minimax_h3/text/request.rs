@@ -4,7 +4,7 @@ use super::text;
 use crate::Error;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
-use text::launch::{HiddenChunk, Tokens};
+use text::request::{HiddenChunk, Tokens};
 
 pub(super) use text::request::Prepared;
 

@@ -169,7 +169,7 @@ impl Packing {
                 stride: self.work.text,
                 local_start: 0,
                 upstream_start: 0,
-                key_start: media_tokens(),
+                key_start: MEDIA_TOKENS,
             },
             Modality::Audio => Coordinates {
                 valid: AUDIO_TOKENS,
@@ -256,7 +256,7 @@ impl Capacity {
             text_tokens,
             work,
             query_rows: multiply(PARTS, work.computed, "query work rows")?,
-            key_count: add(media_tokens(), text_tokens, "valid key count")?,
+            key_count: add(MEDIA_TOKENS, text_tokens, "valid key count")?,
         })
     }
 
@@ -264,7 +264,7 @@ impl Capacity {
         if max_text == 0 {
             return Err(Error::invalid("max_text: must be greater than zero"));
         }
-        let key_count = add(media_tokens(), max_text, "maximum valid key count")?;
+        let key_count = add(MEDIA_TOKENS, max_text, "maximum valid key count")?;
         let max_work = Work::new(max_text)?;
         let bodies = round_up(
             max_work.computed - GATHER_HEAD,
@@ -447,10 +447,7 @@ pub const DEFAULT_GATHER_ROWS: usize = GATHER_HEAD + (DEFAULT_GATHER_TILES - 1) 
 pub const KEY_SPAN: usize = 2048;
 pub const AUDIO_TOKENS: usize = 414;
 pub const VIDEO_TOKENS: usize = 37_296;
-
-fn media_tokens() -> usize {
-    AUDIO_TOKENS + VIDEO_TOKENS
-}
+const MEDIA_TOKENS: usize = AUDIO_TOKENS + VIDEO_TOKENS;
 
 fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
     left.checked_add(right)

@@ -16,7 +16,7 @@ const DIT_XL_2_256: Published = Published::new(
 /// The model reads its published config.
 #[test]
 fn reads_its_published_config() {
-    accepts::<dit::Model>(&DIT_XL_2_256.config()).unwrap();
+    accepts::<dit::Transformer2DModel>(&DIT_XL_2_256.config()).unwrap();
 }
 
 /// A value the model does not hold is invalid data and a feature it does not serve is unsupported,
@@ -144,7 +144,7 @@ fn refuses_what_it_does_not_hold() {
     for (key, value, kind, reason) in cases {
         let mut config = published.clone();
         config[key] = value;
-        let error = accepts::<dit::Model>(&config).unwrap_err();
+        let error = accepts::<dit::Transformer2DModel>(&config).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{key}");
     }

@@ -37,10 +37,10 @@ impl<X, Y> Module<(X, Y)> for SelectNoise {
 }
 
 /// Class-conditioned DDIM integration followed by latent decoding.
-pub type Model = diffusion::Pipeline<
+pub type DiTPipeline = diffusion::Pipeline<
     PassCondition,
     SelectNoise,
-    diffusion::Sampler<diffusion::Guider<super::Model, Combination>, Update>,
+    diffusion::Sampler<diffusion::Guider<super::Transformer2DModel, Combination>, Update>,
     Decode,
 >;
 
