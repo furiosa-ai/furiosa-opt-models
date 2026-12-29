@@ -279,13 +279,13 @@ impl<
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    X: Memory,
+    Space: Memory,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, X>
+    for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, Space>
 where
-    X::Tensor<f8e4m3, Chip, m![Hidden, QWidth]>:
+    Space::Tensor<f8e4m3, Chip, m![Hidden, QWidth]>:
         Borrow<HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>>,
-    X::Tensor<f32, Chip, m![Hidden, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Hidden, 1 # 8]>>,
+    Space::Tensor<f32, Chip, m![Hidden, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Hidden, 1 # 8]>>,
 {
     type Output = Live<Spread<Hidden, Rows>, Rows>;
 
@@ -310,16 +310,24 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     A,
-    X: Memory,
-    Y: Memory,
+    Space: Memory,
 > Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for BlockScaled<QWidth, Hidden, f4e2m1, f8e4m3, Scales<QWidth, Hidden>, Late<A, Y>, Chip, X>
+    for BlockScaled<
+        QWidth,
+        Hidden,
+        f4e2m1,
+        f8e4m3,
+        Scales<QWidth, Hidden>,
+        Late<A, Space>,
+        Chip,
+        Space,
+    >
 where
-    X::Tensor<f4e2m1, Chip, m![Hidden, QWidth]>:
+    Space::Tensor<f4e2m1, Chip, m![Hidden, QWidth]>:
         Borrow<HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>>,
-    X::Tensor<f8e4m3, Chip, Scales<QWidth, Hidden>>:
+    Space::Tensor<f8e4m3, Chip, Scales<QWidth, Hidden>>:
         Borrow<HbmTensor<f8e4m3, Chip, Scales<QWidth, Hidden>>>,
-    Held<Y>: Borrow<Scale>,
+    Held<Space>: Borrow<Scale>,
     Self: Module<
             (
                 Live<PhantomData<Rows>, Rows>,

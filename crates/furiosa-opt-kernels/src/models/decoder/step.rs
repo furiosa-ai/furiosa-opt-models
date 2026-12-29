@@ -96,21 +96,21 @@ pub type Operands<S> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-type Position<S, X = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<Head>, X>>;
+type Position<S, Space = Hbm> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<Head>, Space>>;
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-pub type Over<S, B, P, X = Hbm> = BaseModel<S, B, Position<S, X>, P>;
+pub type Over<S, B, P, Space = Hbm> = BaseModel<S, B, Position<S, Space>, P>;
 
 /// The base model of size `S` in form `P`.
-pub type Base<S, P, X = Hbm> = Over<S, CatalogBody<S, P, bf16, X>, P, X>;
+pub type Base<S, P, Space = Hbm> = Over<S, CatalogBody<S, P, bf16, Space>, P, Space>;
 
 /// The causal model of size `S` in form `P`: the base model and the greedy head.
-pub type Model<S, P, X = Hbm> = ForCausalLM<S, Base<S, P, X>, LmHead<S, X>, P>;
+pub type Model<S, P, Space = Hbm> = ForCausalLM<S, Base<S, P, Space>, LmHead<S, Space>, P>;
 
 /// The sequence classifier of size `S` in form `P`: the base model and its score head.
-pub type Classifier<S, P, X = Hbm> =
-    ForSequenceClassification<S, Base<S, P, X>, language::Classifier<Hidden<S>, X>, P>;
+pub type Classifier<S, P, Space = Hbm> =
+    ForSequenceClassification<S, Base<S, P, Space>, language::Classifier<Hidden<S>, Space>, P>;
 
 /// The slots of an attention's front: its projections', then its norms'; none holds anything.
 type Front = (((), (), ()), (), ());
@@ -141,24 +141,24 @@ pub type State<'s, S, L, O = Tokens<S>> = &'s mut (
     O,
 );
 
-/// A LoRA adapter of the size `S` over memory `X`: each layer's [`Terms`].
-pub type Adapter<S, X> = <S as Geometry>::Layers<Terms<S, X>>;
+/// A LoRA adapter of the size `S` over memory `Space`: each layer's [`Terms`].
+pub type Adapter<S, Space> = <S as Geometry>::Layers<Terms<S, Space>>;
 
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
 /// and of its feed-forward's packed gate/up and down projections.
-pub type Terms<S, X> = lora::Layer<
-    Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>,
-    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
-    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
-    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, X>,
-    lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, X>>,
-    Factors<Rank<1>, Intermediate<S>, Hidden<S>, X>,
+pub type Terms<S, Space> = lora::Layer<
+    Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, Space>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, Space>,
+    Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, Space>,
+    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, Space>,
+    lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, Space>>,
+    Factors<Rank<1>, Intermediate<S>, Hidden<S>, Space>,
 >;
 
-/// An update's `[K, In]` and `[Out, K]` factors in memory `X`.
-type Factors<K, In, Out, X> = lora::Term<
-    <X as Memory>::Tensor<bf16, Chip, m![K, In]>,
-    <X as Memory>::Tensor<bf16, Chip, m![Out, K]>,
+/// An update's `[K, In]` and `[Out, K]` factors in memory `Space`.
+type Factors<K, In, Out, Space> = lora::Term<
+    <Space as Memory>::Tensor<bf16, Chip, m![K, In]>,
+    <Space as Memory>::Tensor<bf16, Chip, m![Out, K]>,
 >;
 
 type Intermediate<S> = <S as Geometry>::Intermediate;

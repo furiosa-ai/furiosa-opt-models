@@ -16,13 +16,15 @@ use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.
 #[derive(DeviceSend)]
-pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Hbm> {
-    pub weight: X::Tensor<bf16, C, m![Out, In]>,
-    pub bias: Bf16Rounded<C, m![Out], X>,
+pub struct Dense<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory = Hbm> {
+    pub weight: Space::Tensor<bf16, C, m![Out, In]>,
+    pub bias: Bf16Rounded<C, m![Out], Space>,
     pub shape: PhantomData<fn() -> (In, Out, C)>,
 }
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dense<In, Out, C, X> {
+impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> fmt::Debug
+    for Dense<In, Out, C, Space>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dense").finish_non_exhaustive()
     }
@@ -31,10 +33,10 @@ impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Dens
 type Borrowed<'a, In, Out, C> =
     linear::Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Dense<In, Out, C, X>
+impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> Dense<In, Out, C, Space>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
-    X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
+    Space::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    Space::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
 {
     /// Lend the exact ordinary affine form used by both row-major and head-major projections.
     pub fn view(&self) -> Borrowed<'_, In, Out, C> {
@@ -42,11 +44,11 @@ where
     }
 }
 
-impl<I, O, In: AxisName, Out: AxisName, C: M + 'static, X: Memory> Module<I>
-    for Dense<In, Out, C, X>
+impl<I, O, In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> Module<I>
+    for Dense<In, Out, C, Space>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
-    X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
+    Space::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    Space::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
     for<'a> Borrowed<'a, In, Out, C>: Module<I, Output = O>,
 {
     type Output = O;
@@ -58,21 +60,23 @@ where
 
 /// The same converted affine parameters, evaluated by public `Unrounded` into FP32 rows.
 #[derive(DeviceSend)]
-pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, X: Memory = Hbm>(
-    pub Dense<In, Out, C, X>,
+pub struct Readout<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory = Hbm>(
+    pub Dense<In, Out, C, Space>,
 );
 
-impl<In: AxisName, Out: AxisName, C: M + 'static, X: Memory> fmt::Debug for Readout<In, Out, C, X> {
+impl<In: AxisName, Out: AxisName, C: M + 'static, Space: Memory> fmt::Debug
+    for Readout<In, Out, C, Space>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Readout").finish_non_exhaustive()
     }
 }
 
-impl<In: AxisName, Out: AxisName, R: AxisName, C: M + 'static, X: Memory>
-    Module<&HbmTensor<bf16, C, m![R, In]>> for Readout<In, Out, C, X>
+impl<In: AxisName, Out: AxisName, R: AxisName, C: M + 'static, Space: Memory>
+    Module<&HbmTensor<bf16, C, m![R, In]>> for Readout<In, Out, C, Space>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
-    X::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
+    Space::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    Space::Tensor<f32, C, m![Out]>: Borrow<HbmTensor<f32, C, m![Out]>>,
 {
     type Output = HbmTensor<f32, C, m![R, Out]>;
 
@@ -84,19 +88,20 @@ where
 
 /// Learned per-feature scale, stored as the shared FP32 residual add's single-row gate.
 #[derive(DeviceSend)]
-pub struct Scale<C: M + 'static, X: Memory = Hbm> {
-    pub weight: Bf16Rounded<C, m![Hidden], X, Gate>,
+pub struct Scale<C: M + 'static, Space: Memory = Hbm> {
+    pub weight: Bf16Rounded<C, m![Hidden], Space, Gate>,
 }
 
-impl<C: M + 'static, X: Memory> fmt::Debug for Scale<C, X> {
+impl<C: M + 'static, Space: Memory> fmt::Debug for Scale<C, Space> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scale").finish_non_exhaustive()
     }
 }
 
-impl<C: M + 'static, X: Memory> Module<(&super::Residual<C>, &super::Normalized<C>)> for Scale<C, X>
+impl<C: M + 'static, Space: Memory> Module<(&super::Residual<C>, &super::Normalized<C>)>
+    for Scale<C, Space>
 where
-    X::Tensor<f32, C, Gate>: Borrow<HbmTensor<f32, C, Gate>>,
+    Space::Tensor<f32, C, Gate>: Borrow<HbmTensor<f32, C, Gate>>,
 {
     type Output = super::Residual<C>;
 

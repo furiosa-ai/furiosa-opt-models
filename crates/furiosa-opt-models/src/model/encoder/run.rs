@@ -603,7 +603,7 @@ mod tests {
     }
 
     impl Transfer for Single {
-        type In<X: Memory> = Single<<Weight as Transfer>::In<X>>;
+        type In<Space: Memory> = Single<<Weight as Transfer>::In<Space>>;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
             from: &'a Self::In<From>,

@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use crate::tensor::memory::{Hbm, Memory};
 
 /// A chip-local numerical projection partitioned from a whole `[WholeOut, WholeIn]` matrix, held
-/// in memory `X`.
+/// in memory `Space`.
 /// Exactly one axis may be partitioned, into one equal consecutive share per chip.
 #[derive(DeviceSend)]
 pub struct Sharded<
@@ -17,16 +17,16 @@ pub struct Sharded<
     WholeIn: AxisName,
     WholeOut: AxisName,
     C: M + 'static,
-    X: Memory = Hbm,
+    Space: Memory = Hbm,
 > {
-    pub tensor: X::Tensor<bf16, C, m![Out, In]>,
+    pub tensor: Space::Tensor<bf16, C, m![Out, In]>,
     pub shape: PhantomData<fn() -> (In, Out, WholeIn, WholeOut, C)>,
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory>
-    Sharded<In, Out, WI, WO, C, X>
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, Space: Memory>
+    Sharded<In, Out, WI, WO, C, Space>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    Space::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
 {
     /// The matrix in the local axes the contraction reads on each chip.
     pub(crate) fn tensor(&self) -> &HbmTensor<bf16, C, m![Out, In]> {

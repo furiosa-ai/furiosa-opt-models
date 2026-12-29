@@ -16,19 +16,19 @@ use std::marker::PhantomData;
 #[derive(DeviceSend)]
 pub struct Split<Width, KvHeads, Groups, Head>(pub PhantomData<(Width, KvHeads, Groups, Head)>);
 
-/// Query, key and value weights of scalar `D` joined in memory `X` as `S`, each head's rows in that
+/// Query, key and value weights of scalar `D` joined in memory `Space` as `S`, each head's rows in that
 /// order.
 #[derive(DeviceSend)]
-pub struct Packed<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar = bf16>(
-    pub X::Tensor<D, m![1], S>,
+pub struct Packed<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar = bf16>(
+    pub Space::Tensor<D, m![1], S>,
     pub PhantomData<KvHeads>,
 );
 
 /// A projection form reads the joined weight it holds, owned or borrowed.
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>
-    Borrow<HbmTensor<D, m![1], S>> for Packed<KvHeads, S, X, D>
+impl<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar>
+    Borrow<HbmTensor<D, m![1], S>> for Packed<KvHeads, S, Space, D>
 where
-    X::Tensor<D, m![1], S>: Borrow<HbmTensor<D, m![1], S>>,
+    Space::Tensor<D, m![1], S>: Borrow<HbmTensor<D, m![1], S>>,
 {
     fn borrow(&self) -> &HbmTensor<D, m![1], S> {
         self.0.borrow()
@@ -36,13 +36,13 @@ where
 }
 
 /// A packed weight in row-major `[rows, inputs]` order reads as the tensor it holds.
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> linear::Matrix
-    for Packed<KvHeads, S, X, D>
+impl<KvHeads: AxisName, S: M + 'static, Space: Memory, D: MaterializableScalar> linear::Matrix
+    for Packed<KvHeads, S, Space, D>
 where
-    X::Tensor<D, m![1], S>: linear::Matrix,
+    Space::Tensor<D, m![1], S>: linear::Matrix,
 {
-    type In = <X::Tensor<D, m![1], S> as linear::Matrix>::In;
-    type Out = <X::Tensor<D, m![1], S> as linear::Matrix>::Out;
+    type In = <Space::Tensor<D, m![1], S> as linear::Matrix>::In;
+    type Out = <Space::Tensor<D, m![1], S> as linear::Matrix>::Out;
 
     fn tile<T: Tiling<Self::In, Self::Out>>(
         &self,

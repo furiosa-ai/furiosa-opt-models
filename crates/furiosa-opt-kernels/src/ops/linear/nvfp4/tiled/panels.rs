@@ -6,8 +6,8 @@ use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 
 #[derive(DeviceSend)]
-pub struct Panels<I: AxisName, O: AxisName, X: Memory = Hbm> {
-    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>,
+pub struct Panels<I: AxisName, O: AxisName, Space: Memory = Hbm> {
+    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, Space>,
 }
 
 pub type Stored<I, O> = m![

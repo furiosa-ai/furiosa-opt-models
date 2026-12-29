@@ -6,7 +6,8 @@ use crate::ops::vector;
 use crate::tensor::quant::fp8::Channel;
 
 pub type Stored<Hidden, QWidth> = super::Stored<Hidden, QWidth, Channel, bf16>;
-pub type StoredIn<Hidden, QWidth, X = Hbm> = super::StoredIn<Hidden, QWidth, Channel, bf16, X>;
+pub type StoredIn<Hidden, QWidth, Space = Hbm> =
+    super::StoredIn<Hidden, QWidth, Channel, bf16, Space>;
 
 axes![Wave = 16];
 pub(super) type DecodePartial<H, Q, R> =

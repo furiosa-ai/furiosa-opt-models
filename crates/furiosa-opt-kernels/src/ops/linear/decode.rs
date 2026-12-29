@@ -55,10 +55,10 @@ impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out,
     }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Matrix<C>
-    for Sharded<In, Out, WI, WO, C, X>
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, Space: Memory>
+    Matrix<C> for Sharded<In, Out, WI, WO, C, Space>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    Space::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
 {
     type In = In;
     type Out = Out;
@@ -73,11 +73,11 @@ where
 }
 
 /// E4M3 coefficients in [output, input] order with one FP32 scale per output row.
-impl<In: AxisName, Out: AxisName, X: Memory> Matrix
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>
+impl<In: AxisName, Out: AxisName, Space: Memory> Matrix
+    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, Space>
 where
-    X::Tensor<f8e4m3, Chip, m![Out, In]>: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
-    X::Tensor<f32, Chip, m![Out, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
+    Space::Tensor<f8e4m3, Chip, m![Out, In]>: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
+    Space::Tensor<f32, Chip, m![Out, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
 {
     type In = In;
     type Out = Out;
@@ -151,12 +151,12 @@ where
 }
 
 /// E2M1 coefficients whose E4M3 block scales and early tensor scale restore them for BF16 inputs.
-impl<In: AxisName, Out: AxisName, X: Memory, Y: Memory> Matrix
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Y>, Chip, X>
+impl<In: AxisName, Out: AxisName, Space: Memory> Matrix
+    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
-    X::Tensor<f8e4m3, Chip, Scales<In, Out>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![Out, In]>: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<In, Out>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
+    Held<Space>: Borrow<Scale>,
 {
     type In = In;
     type Out = Out;
@@ -221,8 +221,8 @@ pub(super) type Coded<C, S, Rows, Inputs> = (
 type Placed<'l, I, C, S, Rows, Inputs, Stage> =
     Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
 
-impl<In: AxisName, Out: AxisName, Contract, X: Memory>
-    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, X>
+impl<In: AxisName, Out: AxisName, Contract, Space: Memory>
+    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, Space>
 {
     /// A coded tile as BF16 code times block scale, through the tensor scale's `placement`: one
     /// pass over each of its `Parts`, `Part` rows whose block scales fit the vector registers.

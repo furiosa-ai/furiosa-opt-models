@@ -17,9 +17,12 @@ use crate::ops::linear::{Affine, Unrounded};
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 
-/// The folded input projection with both leaves in memory `X`, replicated on chips `C`.
-pub type Input<C = Chip, X = Hbm> =
-    Folded<C, <X as Memory>::Tensor<bf16, C, Layout>, <X as Memory>::Tensor<f32, C, BiasLayout>>;
+/// The folded input projection with both leaves in memory `Space`, replicated on chips `C`.
+pub type Input<C = Chip, Space = Hbm> = Folded<
+    C,
+    <Space as Memory>::Tensor<bf16, C, Layout>,
+    <Space as Memory>::Tensor<f32, C, BiasLayout>,
+>;
 
 /// A folded BF16 coefficient image and FP32 bias, owned or borrowed.
 ///

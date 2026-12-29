@@ -2384,8 +2384,8 @@ pub mod group {
     pub type HostTable<Position, Half> =
         Arc<HostTensor<bf16, m![{ Chip }, { m![Position, Half, OutputHalf, InputHalf] }]>>;
 
-    pub type TableIn<Position, Half, X = Hbm> =
-        <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+    pub type TableIn<Position, Half, Space = Hbm> =
+        <Space as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
 
     /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.
     pub trait Rotations {

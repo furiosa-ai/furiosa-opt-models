@@ -32,8 +32,8 @@ pub trait Geometry {
     type Vocabulary: AxisName;
     /// `num_hidden_layers` layers of `L`.
     type Layers<L>;
-    /// A norm of `W` features of memory `X` with the size's `layer_norm_epsilon`.
-    type Norm<W: AxisName, X: Memory>;
+    /// A norm of `W` features of memory `Space` with the size's `layer_norm_epsilon`.
+    type Norm<W: AxisName, Space: Memory>;
 
     /// The hub spelling of the size, as `"130m"`.
     const SIZE: &'static str;
@@ -285,8 +285,8 @@ pub mod axis {
 }
 
 /// The norm of every Mamba size: `layer_norm_epsilon` 1e-5.
-type MambaNorm<W, X> =
-    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
+type MambaNorm<W, Space> =
+    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>>;
 
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
@@ -296,7 +296,7 @@ impl Geometry for Size<"130m"> {
     type Hidden = geometry::Hidden<768>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = MambaNorm<W, Space>;
 
     const LAYERS: usize = 24;
     const EPSILON: usize = EPSILON;
@@ -309,7 +309,7 @@ impl Geometry for Size<"370m"> {
     type Hidden = geometry::Hidden<1024>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = MambaNorm<W, Space>;
 
     const LAYERS: usize = 48;
     const EPSILON: usize = EPSILON;
@@ -322,7 +322,7 @@ impl Geometry for Size<"790m"> {
     type Hidden = geometry::Hidden<1536>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = MambaNorm<W, Space>;
 
     const LAYERS: usize = 48;
     const EPSILON: usize = EPSILON;
@@ -335,7 +335,7 @@ impl Geometry for Size<"1.4b"> {
     type Hidden = geometry::Hidden<2048>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = MambaNorm<W, Space>;
 
     const LAYERS: usize = 48;
     const EPSILON: usize = EPSILON;
@@ -348,7 +348,7 @@ impl Geometry for Size<"2.8b"> {
     type Hidden = geometry::Hidden<2560>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = MambaNorm<W, Space>;
 
     const LAYERS: usize = 64;
     const EPSILON: usize = EPSILON;

@@ -72,12 +72,12 @@ type Part<I> = m![I % (I / ({ Ways<I> }))];
 type Elements<I, O> = m![O % ({ Block<I, O> }) = { SUMMED }];
 
 /// One contiguous BF16 row through a weight under the summed contract.
-impl<I: AxisName, O: AxisName, X: Memory, Y: Memory> Module<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
+impl<I: AxisName, O: AxisName, Space: Memory> Module<&Vector<I>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
 {
     type Output = Vector<O>;
 
@@ -90,13 +90,13 @@ where
 }
 
 /// The live rows of a launch in HBM through a weight under the summed contract, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, X: Memory, Y: Memory>
+impl<I: AxisName, O: AxisName, R: AxisName, Space: Memory>
     Module<(Live<(), R>, &HbmTensor<bf16, Chip, m![R, I]>)>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
 {
     type Output = HbmTensor<bf16, Chip, m![R, O]>;
 
@@ -111,13 +111,13 @@ where
 
 /// The live rows of a launch on chip through a weight under the summed contract, into the feature
 /// slices the next projection reads.
-impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, X: Memory, Y: Memory>
+impl<'x, I: AxisName, O: AxisName, R: AxisName, C: M, S: M, F: M, Space: Memory>
     Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Y>, Chip, X>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Summed<W4A16, Space>, Chip, Space>
 where
-    X::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    X::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
+    Space::Tensor<f4e2m1, Chip, m![O, I]>: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
+    Space::Tensor<f8e4m3, Chip, Scales<I, O>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
+    Held<Space>: Borrow<Scale>,
 {
     type Output = Live<Spread<O, R>, R>;
 

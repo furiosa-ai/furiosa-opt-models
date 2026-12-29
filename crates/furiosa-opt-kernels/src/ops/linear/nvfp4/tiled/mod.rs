@@ -20,13 +20,14 @@ pub mod qkv;
 
 /// The existing block-scaled form with each kernel's packed storage mapping.
 /// Canonical checkpoint tensors are transposed by the host upload, never at runtime.
-pub type Weights<I, O, W, B, X = Hbm> = BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<X>, Chip, X, W>;
+pub type Weights<I, O, W, B, Space = Hbm> =
+    BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<Space>, Chip, Space, W>;
 
 /// Only the weight tensor scale participates in W4A16 arithmetic. Input calibration is
 /// validated when loading and discarded; activations and cached keys/values remain BF16.
 #[derive(DeviceSend)]
-pub struct Scales<X: Memory = Hbm> {
-    pub output: nvfp4::Held<X>,
+pub struct Scales<Space: Memory = Hbm> {
+    pub output: nvfp4::Held<Space>,
 }
 
 #[cfg(test)]

@@ -16,11 +16,11 @@ pub type Weights<Hidden, Heads, Head> = ChannelScaled<
     Channel,
 >;
 
-pub type WeightsIn<Hidden, Heads, Head, X = Hbm> = ChannelScaled<
+pub type WeightsIn<Hidden, Heads, Head, Space = Hbm> = ChannelScaled<
     m![Hidden],
     m![Heads, Head],
-    StoredIn<Hidden, Heads, Head, X>,
-    HeadScalesIn<Heads, Head, bf16, X>,
+    StoredIn<Hidden, Heads, Head, Space>,
+    HeadScalesIn<Heads, Head, bf16, Space>,
     Channel,
 >;
 

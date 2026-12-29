@@ -19,10 +19,10 @@ mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
 #[derive(DeviceSend)]
-pub struct Mlp<H: AxisName, I: AxisName, X: Memory = Hbm> {
-    pub gate_proj: Panels<H, I, X>,
-    pub up_proj: Panels<H, I, X>,
-    pub down_proj: Down<I, H, X>,
+pub struct Mlp<H: AxisName, I: AxisName, Space: Memory = Hbm> {
+    pub gate_proj: Panels<H, I, Space>,
+    pub up_proj: Panels<H, I, Space>,
+    pub down_proj: Down<I, H, Space>,
 }
 type Cluster<I> = m![I / (I / 2)];
 type Owners<I> = m![I % (I / 2) / 224];

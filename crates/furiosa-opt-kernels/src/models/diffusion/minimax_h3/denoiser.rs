@@ -17,52 +17,52 @@ mod spans;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// The default four-chip weight tree, retaining each joint block as its own parameter owner.
-pub type Denoiser<X = Hbm> = Model<
-    Embeddings<X>,
-    transformer::Refiner<embeddings::Width, transformer::Attended, transformer::Expanded, X>,
-    [Block<X>; DEPTH],
-    Heads<X>,
+pub type Denoiser<Space = Hbm> = Model<
+    Embeddings<Space>,
+    transformer::Refiner<embeddings::Width, transformer::Attended, transformer::Expanded, Space>,
+    [Block<Space>; DEPTH],
+    Heads<Space>,
 >;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// The same checkpoint-owned projections, also lent to a separately launched embedding stage.
-pub type Embeddings<X = Hbm> = embeddings::Embeddings<
-    embeddings::Text<embeddings::Condition, embeddings::Width, embeddings::Chips, X>,
-    embeddings::Input<embeddings::Patch, embeddings::Width, embeddings::Chips, X>,
-    embeddings::Input<embeddings::Latent, embeddings::Width, embeddings::Chips, X>,
-    embeddings::Timesteps<embeddings::Width, embeddings::Time, embeddings::Chips, X>,
+pub type Embeddings<Space = Hbm> = embeddings::Embeddings<
+    embeddings::Text<embeddings::Condition, embeddings::Width, embeddings::Chips, Space>,
+    embeddings::Input<embeddings::Patch, embeddings::Width, embeddings::Chips, Space>,
+    embeddings::Input<embeddings::Latent, embeddings::Width, embeddings::Chips, Space>,
+    embeddings::Timesteps<embeddings::Width, embeddings::Time, embeddings::Chips, Space>,
 >;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// One ordinary adaptive block; host sequencing borrows each layer from the retained stack.
-pub type Block<X = Hbm> = WithSpans<
+pub type Block<Space = Hbm> = WithSpans<
     transformer::Block<
         embeddings::Width,
         transformer::Attended,
         transformer::Expanded,
         embeddings::Time,
-        X,
+        Space,
     >,
 >;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// Final heads sharing the modulation and norm parameters from the checkpoint.
-pub type Heads<X = Hbm> = TiedHeads<Readout<X>>;
+pub type Heads<Space = Hbm> = TiedHeads<Readout<Space>>;
 
-pub(super) type Readout<X> = PairedHead<
+pub(super) type Readout<Space> = PairedHead<
     embeddings::VideoHead<
         embeddings::Width,
         embeddings::Time,
         embeddings::Patch,
         embeddings::Chips,
-        X,
+        Space,
     >,
     embeddings::AudioHead<
         embeddings::Width,
         embeddings::Time,
         embeddings::Latent,
         embeddings::Chips,
-        X,
+        Space,
     >,
 >;
 

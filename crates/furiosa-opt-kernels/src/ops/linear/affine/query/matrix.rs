@@ -34,9 +34,9 @@ type Flat<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![{ Symbol<Width<Heads, 
 type Coded<Hidden, Heads, Head> = fp8::ChannelScaled<Hidden, Width<Heads, Head>>;
 
 /// A projection's channel-scaled weight: `Heads` heads of `Head` rows over `Hidden` inputs, the
-/// E4M3 codes and the FP32 scale of each row in memory `X`.
-pub type ChannelScaled<Hidden, Heads, Head, X = Hbm> =
-    Weight<m![Heads, Head, Hidden], Chip, fp8::ChannelScaled<Hidden, Width<Heads, Head>, X>>;
+/// E4M3 codes and the FP32 scale of each row in memory `Space`.
+pub type ChannelScaled<Hidden, Heads, Head, Space = Hbm> =
+    Weight<m![Heads, Head, Hidden], Chip, fp8::ChannelScaled<Hidden, Width<Heads, Head>, Space>>;
 
 /// A period's live rows where the launch stored them, as the dense contraction reads them.
 #[must_use]

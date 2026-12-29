@@ -266,7 +266,7 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
 
 leaves! {
     [W, B; const STRIDE: usize, const DILATION: usize, P] Convolution<W, B, STRIDE, DILATION, P>;
-    In<X> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
+    In<Space> = Convolution<W::In<Space>, B::In<Space>, STRIDE, DILATION, P>;
     { weight: W, bias: B; pads: PhantomData }
 }
 
@@ -291,7 +291,7 @@ where
 
 leaves! {
     [W, B; const STRIDE: usize, P] ConvolutionTranspose<W, B, STRIDE, P>;
-    In<X> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
+    In<Space> = ConvolutionTranspose<W::In<Space>, B::In<Space>, STRIDE, P>;
     { weight: W, bias: B; pads: PhantomData }
 }
 
@@ -320,7 +320,7 @@ where
 
 leaves! {
     [I, F; C: AxisName, X: M] Snake<C, X, I, F>;
-    In<T> = Snake<C, X, I::In<T>, F::In<T>>;
+    In<Space> = Snake<C, X, I::In<Space>, F::In<Space>>;
     {
         periods: I,
         offset: I,
@@ -345,7 +345,7 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<
 
 leaves! {
     [T; C: AxisName, X: M] Waveform<C, X, T>;
-    In<R> = Waveform<C, X, T::In<R>>;
+    In<Space> = Waveform<C, X, T::In<Space>>;
     { band: T; shape: PhantomData }
 }
 
@@ -378,7 +378,7 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
 
 leaves! {
     [Indices; V: AxisName, Chips: M] Argmax<V, Chips, Indices>;
-    In<X> = Argmax<V, Chips, Indices::In<X>>;
+    In<Space> = Argmax<V, Chips, Indices::In<Space>>;
     { indices: Indices; vocabulary: PhantomData }
 }
 
@@ -413,7 +413,7 @@ impl<
 leaves! {
     [T; W: AxisName, const AT: usize, const N: usize, Chips: M, const SHAPE: RegisterShape]
     Registers<W, AT, N, Chips, T, SHAPE>;
-    In<X> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
+    In<Space> = Registers<W, AT, N, Chips, T::In<Space>, SHAPE>;
     { rows: T; shape: PhantomData }
 }
 
@@ -423,11 +423,11 @@ parameters! {
 
 // Derive
 
-impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
+impl<Rows: AxisName, Chips: M + 'static, Space: Memory> Load for Derive<Rows, Chips, Space>
 where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
+    Space::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
+    Space::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
+    Space::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
@@ -464,7 +464,7 @@ where
 
 leaves! {
     [; Rows: AxisName, Chips: M + 'static] Derive<Rows, Chips, Hbm>;
-    In<X> = Derive<Rows, Chips, X>;
+    In<Space> = Derive<Rows, Chips, Space>;
     {
         iota: HbmTensor<i32, Chips, m![Rows, 1 # 8]>,
         grid: HbmTensor<i32, Chips, Grid<Rows>>,

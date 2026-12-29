@@ -40,19 +40,19 @@ parameters! {
 
 parameters! {
     [T; In: AxisName, Out: AxisName, Chips: M] Linear<In, Out, Chips, T>;
-    In<X> = Linear<In, Out, Chips, T::In<X>>;
+    In<Space> = Linear<In, Out, Chips, T::In<Space>>;
     { affine: Affine<T, ()> = ""; shape: PhantomData }
 }
 
 parameters! {
     [W, B; In: AxisName, Out: AxisName, H: AxisName, Chips: M] PerHead<In, Out, H, Chips, W, B>;
-    In<X> = PerHead<In, Out, H, Chips, W::In<X>, B::In<X>>;
+    In<Space> = PerHead<In, Out, H, Chips, W::In<Space>, B::In<Space>>;
     { 0: Affine<W, B> = ""; 1: PhantomData }
 }
 
 parameters! {
     [L; Block] Blocked<L, Block>;
-    In<X> = Blocked<L::In<X>, Block>;
+    In<Space> = Blocked<L::In<Space>, Block>;
     { operation: L = ""; block: PhantomData }
 }
 
@@ -107,7 +107,7 @@ fn embedding_pair<In: AxisName, Out: AxisName>(
 
 parameters! {
     [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Biased<In, Out, X, Matrix, Offset>;
-    In<T> = Biased<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    In<Space> = Biased<In, Out, X, Matrix::In<Space>, Offset::In<Space>>;
     { weight: Matrix = "", bias: Offset; shape: PhantomData }
 }
 
@@ -143,7 +143,7 @@ where
 
 leaves! {
     [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Precise<In, Out, X, Matrix, Offset>;
-    In<T> = Precise<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    In<Space> = Precise<In, Out, X, Matrix::In<Space>, Offset::In<Space>>;
     { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
@@ -169,7 +169,7 @@ where
 
 leaves! {
     [Matrix, Offset; In: AxisName, Out: AxisName, X: M] Embedding<In, Out, X, Matrix, Offset>;
-    In<T> = Embedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    In<Space> = Embedding<In, Out, X, Matrix::In<Space>, Offset::In<Space>>;
     { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
@@ -196,7 +196,7 @@ where
 leaves! {
     [Matrix, Offset; In: AxisName, Out: AxisName, X: M]
     ResidentEmbedding<In, Out, X, Matrix, Offset>;
-    In<T> = ResidentEmbedding<In, Out, X, Matrix::In<T>, Offset::In<T>>;
+    In<Space> = ResidentEmbedding<In, Out, X, Matrix::In<Space>, Offset::In<Space>>;
     { weight: Matrix, bias: Offset; shape: PhantomData }
 }
 
@@ -236,7 +236,7 @@ where
 leaves! {
     [First, Second, Frequencies; Hidden: AxisName, Out: AxisName, X: M]
     TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>;
-    In<T> = TimeEmbedding<Hidden, Out, X, First::In<T>, Second::In<T>, Frequencies::In<T>>;
+    In<Space> = TimeEmbedding<Hidden, Out, X, First::In<Space>, Second::In<Space>, Frequencies::In<Space>>;
     {
         frequencies: Frequencies,
         first: First,
@@ -351,7 +351,7 @@ where
 leaves! {
     [T, B; In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M]
     HeadModulation<In, W, TIMESTEP, Chips, T, B>;
-    In<X> = HeadModulation<In, W, TIMESTEP, Chips, T::In<X>, B::In<X>>;
+    In<Space> = HeadModulation<In, W, TIMESTEP, Chips, T::In<Space>, B::In<Space>>;
     { weight: T, bias: B; shape: PhantomData }
 }
 
@@ -385,7 +385,7 @@ where
 leaves! {
     [T, B; In: AxisName, W: AxisName, Chips: M, L: AxisName]
     modulation::Projection<In, W, Chips, L, T, B>;
-    In<X> = modulation::Projection<In, W, Chips, L, T::In<X>, B::In<X>>;
+    In<Space> = modulation::Projection<In, W, Chips, L, T::In<Space>, B::In<Space>>;
     { weight: T, bias: B; shape: PhantomData }
 }
 
@@ -412,9 +412,9 @@ fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 
     Ok(ready_vec(vec![output, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
 }
 
-impl<X: Memory> Load for Scales<X>
+impl<Space: Memory> Load for Scales<Space>
 where
-    nvfp4::Held<X>: Target<HostReader<f32, m![1 # 8]>>,
+    nvfp4::Held<Space>: Target<HostReader<f32, m![1 # 8]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -426,24 +426,24 @@ where
 
 leaves! {
     [] Scales<Hbm>;
-    In<X> = Scales<X>;
+    In<Space> = Scales<Space>;
     { output: HbmTensor<f32, Chip, m![1 # 8]> }
 }
 
 leaves! {
     [; const N: usize] Scales<Layered<N, Hbm>>;
-    In<X> = Scales<Layered<N, X>>;
+    In<Space> = Scales<Layered<N, Space>>;
     { output: StackedTensor<f32, Chip, m![1 # 8], N> }
 }
 
 // nvfp4::tiled::Weights
 
-impl<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: Memory> Load
-    for BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<X>, Chip, X, W>
+impl<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, Space: Memory> Load
+    for BlockScaled<I, O, f4e2m1, f8e4m3, B, Scales<Space>, Chip, Space, W>
 where
-    X::Tensor<f4e2m1, Chip, W>: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
-    X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
-    Scales<X>: Load,
+    Space::Tensor<f4e2m1, Chip, W>: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
+    Space::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
+    Scales<Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -454,7 +454,7 @@ where
             let weight_scale = children.ask(l.field("weight_scale", "weight_scale", |l| {
                 load_host(l, tiled_blocks_reader::<I, O>)
             }))?;
-            let contract = children.ask(l.field("contract", "", Scales::<X>::load))?;
+            let contract = children.ask(l.field("contract", "", Scales::<Space>::load))?;
             let ((weight, weight_scale), contract) =
                 children.node(weight.zip(weight_scale).zip(contract))?;
             Ok(BlockScaled::new(weight, weight_scale, contract))
@@ -464,16 +464,16 @@ where
 
 // nvfp4::tiled::QkvProjection
 
-impl<H: AxisName, O: AxisName, X: Memory> Load for QkvProjection<H, O, X>
+impl<H: AxisName, O: AxisName, Space: Memory> Load for QkvProjection<H, O, Space>
 where
-    Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, X>: Load,
+    Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
                 "",
-                Weights::<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, X>::load,
+                Weights::<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Space>::load,
             )
             .map(|weights| Self { weights })
         })
@@ -482,28 +482,28 @@ where
 
 leaves! {
     [; H: AxisName, O: AxisName] QkvProjection<H, O, Hbm>;
-    In<X> = QkvProjection<H, O, X>;
+    In<Space> = QkvProjection<H, O, Space>;
     { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Hbm> }
 }
 
 leaves! {
     [; H: AxisName, O: AxisName, const N: usize] QkvProjection<H, O, Layered<N, Hbm>>;
-    In<X> = QkvProjection<H, O, Layered<N, X>>;
+    In<Space> = QkvProjection<H, O, Layered<N, Space>>;
     { weights: Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::Panels
 
-impl<I: AxisName, O: AxisName, X: Memory> Load for Panels<I, O, X>
+impl<I: AxisName, O: AxisName, Space: Memory> Load for Panels<I, O, Space>
 where
-    Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, X>: Load,
+    Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
                 "",
-                Weights::<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, X>::load,
+                Weights::<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Space>::load,
             )
             .map(|weights| Self { weights })
         })
@@ -512,28 +512,28 @@ where
 
 leaves! {
     [; I: AxisName, O: AxisName] Panels<I, O, Hbm>;
-    In<X> = Panels<I, O, X>;
+    In<Space> = Panels<I, O, Space>;
     { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Hbm> }
 }
 
 leaves! {
     [; I: AxisName, O: AxisName, const N: usize] Panels<I, O, Layered<N, Hbm>>;
-    In<X> = Panels<I, O, Layered<N, X>>;
+    In<Space> = Panels<I, O, Layered<N, Space>>;
     { weights: Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::Output
 
-impl<I: AxisName, O: AxisName, X: Memory> Load for Output<I, O, X>
+impl<I: AxisName, O: AxisName, Space: Memory> Load for Output<I, O, Space>
 where
-    Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, X>: Load,
+    Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
                 "",
-                Weights::<I, O, output::Stored<I, O>, output::StoredScales<I, O>, X>::load,
+                Weights::<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Space>::load,
             )
             .map(|weights| Self { weights })
         })
@@ -542,28 +542,28 @@ where
 
 leaves! {
     [; I: AxisName, O: AxisName] Output<I, O, Hbm>;
-    In<X> = Output<I, O, X>;
+    In<Space> = Output<I, O, Space>;
     { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Hbm> }
 }
 
 leaves! {
     [; I: AxisName, O: AxisName, const N: usize] Output<I, O, Layered<N, Hbm>>;
-    In<X> = Output<I, O, Layered<N, X>>;
+    In<Space> = Output<I, O, Layered<N, Space>>;
     { weights: Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, Layered<N, Hbm>> }
 }
 
 // nvfp4::tiled::mlp::Down
 
-impl<I: AxisName, O: AxisName, X: Memory> Load for mlp::Down<I, O, X>
+impl<I: AxisName, O: AxisName, Space: Memory> Load for mlp::Down<I, O, Space>
 where
-    Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, X>: Load,
+    Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field(
                 "weights",
                 "",
-                Weights::<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, X>::load,
+                Weights::<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Space>::load,
             )
             .map(|weights| Self { weights })
         })
@@ -572,13 +572,13 @@ where
 
 leaves! {
     [; I: AxisName, O: AxisName] mlp::Down<I, O, Hbm>;
-    In<X> = mlp::Down<I, O, X>;
+    In<Space> = mlp::Down<I, O, Space>;
     { weights: Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Hbm> }
 }
 
 leaves! {
     [; I: AxisName, O: AxisName, const N: usize] mlp::Down<I, O, Layered<N, Hbm>>;
-    In<X> = mlp::Down<I, O, Layered<N, X>>;
+    In<Space> = mlp::Down<I, O, Layered<N, Space>>;
     {
         weights: Weights<
             I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, Layered<N, Hbm>,
@@ -588,10 +588,10 @@ leaves! {
 
 // nvfp4::tiled::mlp::Mlp
 
-impl<H: AxisName, I: AxisName, X: Memory> Load for mlp::Mlp<H, I, X>
+impl<H: AxisName, I: AxisName, Space: Memory> Load for mlp::Mlp<H, I, Space>
 where
-    Panels<H, I, X>: Load,
-    mlp::Down<I, H, X>: Load,
+    Panels<H, I, Space>: Load,
+    mlp::Down<I, H, Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -612,7 +612,7 @@ where
 
 leaves! {
     [; H: AxisName, I: AxisName] mlp::Mlp<H, I, Hbm>;
-    In<X> = mlp::Mlp<H, I, X>;
+    In<Space> = mlp::Mlp<H, I, Space>;
     {
         gate_proj: Panels<H, I, Hbm>,
         up_proj: Panels<H, I, Hbm>,
@@ -622,7 +622,7 @@ leaves! {
 
 leaves! {
     [; H: AxisName, I: AxisName, const N: usize] mlp::Mlp<H, I, Layered<N, Hbm>>;
-    In<X> = mlp::Mlp<H, I, Layered<N, X>>;
+    In<Space> = mlp::Mlp<H, I, Layered<N, Space>>;
     {
         gate_proj: Panels<H, I, Layered<N, Hbm>>,
         up_proj: Panels<H, I, Layered<N, Hbm>>,
@@ -836,33 +836,25 @@ where
     }
 }
 
-impl<
-    H: AxisName,
-    I: AxisName,
-    G: AxisName,
-    DIn: AxisName,
-    Chips: M + 'static,
-    XF: Memory,
-    XD: Memory,
-> Load
+impl<H: AxisName, I: AxisName, G: AxisName, DIn: AxisName, Chips: M + 'static, Space: Memory> Load
     for swiglu::Mlp<
         H,
         I,
-        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, XF>>,
-        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, XD>>,
+        Linear<H, G, Chips, BlockScaled<H, G, f8e4m3, f32, m![G, 1 # 8], (), Chips, Space>>,
+        Linear<DIn, H, Chips, BlockScaled<DIn, H, f8e4m3, f32, m![H, 1 # 8], (), Chips, Space>>,
     >
 where
     swiglu::Down<I>: AxisName,
     (
-        XF::Tensor<f8e4m3, Chips, m![G, H]>,
-        XF::Tensor<f32, Chips, m![G, 1 # 8]>,
+        Space::Tensor<f8e4m3, Chips, m![G, H]>,
+        Space::Tensor<f32, Chips, m![G, 1 # 8]>,
     ): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![G, H] }]>,
         HostReader<f32, m![{ Chips }, { m![G, 1 # 8] }]>,
     )>,
     (
-        XD::Tensor<f8e4m3, Chips, m![H, DIn]>,
-        XD::Tensor<f32, Chips, m![H, 1 # 8]>,
+        Space::Tensor<f8e4m3, Chips, m![H, DIn]>,
+        Space::Tensor<f32, Chips, m![H, 1 # 8]>,
     ): Target<(
         HostReader<f8e4m3, m![{ Chips }, { m![H, DIn] }]>,
         HostReader<f32, m![{ Chips }, { m![H, 1 # 8] }]>,
@@ -872,14 +864,17 @@ where
         load_swiglu(
             loader,
             |l| {
-                quant::load_joined_block_scaled::<H, G, Chips, XF, 2>(l, ["gate_proj", "up_proj"])
-                    .map(|weight| Linear {
-                        affine: Affine::new(weight, ()),
-                        shape: PhantomData,
-                    })
+                quant::load_joined_block_scaled::<H, G, Chips, Space, 2>(
+                    l,
+                    ["gate_proj", "up_proj"],
+                )
+                .map(|weight| Linear {
+                    affine: Affine::new(weight, ()),
+                    shape: PhantomData,
+                })
             },
             |l| {
-                quant::load_joined_block_scaled::<DIn, H, Chips, XD, 1>(l, ["down_proj"]).map(
+                quant::load_joined_block_scaled::<DIn, H, Chips, Space, 1>(l, ["down_proj"]).map(
                     |weight| Linear {
                         affine: Affine::new(weight, ()),
                         shape: PhantomData,
@@ -892,7 +887,7 @@ where
 
 leaves! {
     [F, D; H: AxisName, I: AxisName] swiglu::Mlp<H, I, F, D> where [swiglu::Down<I>: AxisName];
-    In<X> = swiglu::Mlp<H, I, F::In<X>, D::In<X>>;
+    In<Space> = swiglu::Mlp<H, I, F::In<Space>, D::In<Space>>;
     swiglu::Mlp::new { gate_up: F, down: D }
 }
 
@@ -903,20 +898,25 @@ fn concatenated<D: Copy + 'static>(first: RawReader<D>, second: RawReader<D>) ->
     Arc::new(move || Ok([first()?, second()?].concat()))
 }
 
-impl<H: AxisName, I: AxisName, X: Memory> Load
-    for swiglu::Mlp<H, I, spans::fp8::GateUpWeights<H, I, X>, spans::fp8::DownWeights<H, I, X>>
+impl<H: AxisName, I: AxisName, Space: Memory> Load
+    for swiglu::Mlp<
+        H,
+        I,
+        spans::fp8::GateUpWeights<H, I, Space>,
+        spans::fp8::DownWeights<H, I, Space>,
+    >
 where
     swiglu::Down<I>: AxisName,
     (
-        X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
-        X::Tensor<f32, Chip, m![Term, I]>,
+        Space::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
+        Space::Tensor<f32, Chip, m![Term, I]>,
     ): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
         HostReader<f32, m![{ Chip }, { m![Term, I] }]>,
     )>,
     (
-        X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
-        X::Tensor<f32, Chip, m![H]>,
+        Space::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
+        Space::Tensor<f32, Chip, m![H]>,
     ): Target<(
         HostReader<f8e4m3, m![{ Chip }, { m![H, I] }]>,
         HostReader<f32, m![{ Chip }, { m![H] }]>,
@@ -964,13 +964,13 @@ where
 
 leaves! {
     [; H: AxisName, I: AxisName] spans::fp8::GateUpWeights<H, I, Hbm>;
-    In<X> = spans::fp8::GateUpWeights<H, I, X>;
+    In<Space> = spans::fp8::GateUpWeights<H, I, Space>;
     { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>, 1: HbmTensor<f32, Chip, m![Term, I]> }
 }
 
 leaves! {
     [; H: AxisName, I: AxisName, const N: usize] spans::fp8::GateUpWeights<H, I, Layered<N, Hbm>>;
-    In<X> = spans::fp8::GateUpWeights<H, I, Layered<N, X>>;
+    In<Space> = spans::fp8::GateUpWeights<H, I, Layered<N, Space>>;
     {
         0: StackedTensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>, N>,
         1: StackedTensor<f32, Chip, m![Term, I], N>,
@@ -979,13 +979,13 @@ leaves! {
 
 leaves! {
     [; H: AxisName, I: AxisName] spans::fp8::DownWeights<H, I, Hbm>;
-    In<X> = spans::fp8::DownWeights<H, I, X>;
+    In<Space> = spans::fp8::DownWeights<H, I, Space>;
     { 0: HbmTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>, 1: HbmTensor<f32, Chip, m![H]> }
 }
 
 leaves! {
     [; H: AxisName, I: AxisName, const N: usize] spans::fp8::DownWeights<H, I, Layered<N, Hbm>>;
-    In<X> = spans::fp8::DownWeights<H, I, Layered<N, X>>;
+    In<Space> = spans::fp8::DownWeights<H, I, Layered<N, Space>>;
     {
         0: StackedTensor<f8e4m3, Chip, spans::fp8::Stored<H, I>, N>,
         1: StackedTensor<f32, Chip, m![H], N>,

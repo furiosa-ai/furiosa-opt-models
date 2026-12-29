@@ -3,7 +3,7 @@
 //! - A tree lists its children in visit order, each with its type; `; field: value` rebuilds the
 //!   fields that hold no weight.
 //! - `Tree<A, B> { .. }` is a tree whose parameters are all children. `[A, B; N: Bound] Tree<..>;
-//!   In<X> = ..;` names the children first, then the other generics and the tree in memory `X`.
+//!   In<Space> = ..;` names the children first, then the other generics and the tree in memory `X`.
 //! - A path before the braces, `Tree::new { .. }`, builds the tree through that constructor.
 //! - `Marker => value` is a weightless node.
 
@@ -15,7 +15,7 @@ macro_rules! leaves {
         impl $(<$($generics)*>)? $crate::checkpoint::Transfer
             for $($Marker)::+ $(<$($Arg),+>)?
         {
-            type In<X: $crate::checkpoint::Memory> = Self;
+            type In<Space: $crate::checkpoint::Memory> = Self;
 
             fn map<
                 'a,
@@ -48,7 +48,7 @@ macro_rules! leaves {
     ($($Tree:ident)::+ <$($Child:ident),+> $($body:tt)+) => {
         leaves! {
             [$($Child),+] $($Tree)::+ <$($Child),+>;
-            In<X> = $($Tree)::+ <$($Child::In<X>),+>;
+            In<Space> = $($Tree)::+ <$($Child::In<Space>),+>;
             $($body)+
         }
     };
@@ -144,7 +144,7 @@ macro_rules! parameters {
     ($($Tree:ident)::+ <$($Child:ident),+> $($body:tt)+) => {
         parameters! {
             [$($Child),+] $($Tree)::+ <$($Child),+>;
-            In<X> = $($Tree)::+ <$($Child::In<X>),+>;
+            In<Space> = $($Tree)::+ <$($Child::In<Space>),+>;
             $($body)+
         }
     };

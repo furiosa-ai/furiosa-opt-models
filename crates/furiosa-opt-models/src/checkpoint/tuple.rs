@@ -14,7 +14,7 @@ impl Load for () {
 }
 
 impl Transfer for () {
-    type In<X: Memory> = Self;
+    type In<Space: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         _: &'a Self,
@@ -41,7 +41,7 @@ impl<T: ?Sized> Load for PhantomData<T> {
 }
 
 impl<T: ?Sized> Transfer for PhantomData<T> {
-    type In<X: Memory> = Self;
+    type In<Space: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         _: &'a Self,
@@ -83,7 +83,7 @@ impl<T: Load, const N: usize> Load for [T; N] {
 }
 
 impl<T: Transfer, const N: usize> Transfer for [T; N] {
-    type In<X: Memory> = [T::In<X>; N];
+    type In<Space: Memory> = [T::In<Space>; N];
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -119,7 +119,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
 }
 
 impl<T: Transfer> Transfer for Option<T> {
-    type In<X: Memory> = Option<T::In<X>>;
+    type In<Space: Memory> = Option<T::In<Space>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -160,7 +160,7 @@ impl<A: Load, B: Load> Load for (A, B) {
 }
 
 impl<A: Transfer, B: Transfer> Transfer for (A, B) {
-    type In<X: Memory> = (A::In<X>, B::In<X>);
+    type In<Space: Memory> = (A::In<Space>, B::In<Space>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -203,7 +203,7 @@ impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>);
+    type In<Space: Memory> = (A::In<Space>, B::In<Space>, C::In<Space>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -251,7 +251,7 @@ impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, D) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>);
+    type In<Space: Memory> = (A::In<Space>, B::In<Space>, C::In<Space>, D::In<Space>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -304,7 +304,13 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
 }
 
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer for (A, B, C, D, E) {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>);
+    type In<Space: Memory> = (
+        A::In<Space>,
+        B::In<Space>,
+        C::In<Space>,
+        D::In<Space>,
+        E::In<Space>,
+    );
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -364,7 +370,14 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D,
 impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfer> Transfer
     for (A, B, C, D, E, F)
 {
-    type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>, F::In<X>);
+    type In<Space: Memory> = (
+        A::In<Space>,
+        B::In<Space>,
+        C::In<Space>,
+        D::In<Space>,
+        E::In<Space>,
+        F::In<Space>,
+    );
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,

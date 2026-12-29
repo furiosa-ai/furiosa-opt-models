@@ -101,7 +101,7 @@ where
 
 leaves! {
     [Head, Select; H: AxisName, V: AxisName] Greedy<H, V, Head, Select>;
-    In<X> = Greedy<H, V, Head::In<X>, Select::In<X>>;
+    In<Space> = Greedy<H, V, Head::In<Space>, Select::In<Space>>;
     Greedy::new { head: Head, argmax: Select }
 }
 
@@ -355,7 +355,7 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
 }
 
 impl<H: AxisName> Transfer for Classifier<H, Hbm> {
-    type In<X: Memory> = Classifier<H, X>;
+    type In<Space: Memory> = Classifier<H, Space>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -573,7 +573,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
 }
 
 impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
-    type In<X: Memory> = Term<A::In<X>, B::In<X>>;
+    type In<Space: Memory> = Term<A::In<Space>, B::In<Space>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,
@@ -661,7 +661,7 @@ where
 
 leaves! {
     [Ranks; Experts, Selected, C] TopK<Experts, Selected, C, Ranks>;
-    In<X> = TopK<Experts, Selected, C, Ranks::In<X>>;
+    In<Space> = TopK<Experts, Selected, C, Ranks::In<Space>>;
     TopK::new { ranks: Ranks }
 }
 

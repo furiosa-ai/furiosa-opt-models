@@ -455,7 +455,7 @@ fn run<T: Send>(
     device.run(py, call)
 }
 
-/// Stateless denoiser expert view in memory `M`, with composable `embed`, `blocks`, and `head`
+/// Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
 /// stages.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine.diffusion")]
@@ -517,7 +517,7 @@ impl Denoiser {
     }
 }
 
-/// Embedding stage view of a `Denoiser` in memory `M`.
+/// Embedding stage view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine.diffusion")]
 pub(super) struct Embedder(
@@ -567,7 +567,7 @@ impl Embedder {
     }
 }
 
-/// One transformer block view of a `Denoiser` in memory `M`.
+/// One transformer block view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine.diffusion")]
 pub(super) struct Layer(
@@ -621,7 +621,7 @@ impl Layer {
     }
 }
 
-/// Output head stage view of a `Denoiser` in memory `M`.
+/// Output head stage view of a `Denoiser` in memory `_M`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine.diffusion")]
 pub(super) struct Head(
@@ -717,7 +717,7 @@ impl Text {
     }
 }
 
-/// VAE decoder view in memory `M`, returning decoded media samples in `device.Dram`.
+/// VAE decoder view in memory `_M`, returning decoded media samples in `device.Dram`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine.diffusion")]
 pub(super) struct Vae(

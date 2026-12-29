@@ -41,19 +41,19 @@ parameters! {
 
 parameters! {
     [L; P: Parallelism] RowParallel<L, P>;
-    In<X> = RowParallel<L::In<X>, P>;
+    In<Space> = RowParallel<L::In<Space>, P>;
     RowParallel::new { operation: L = "" }
 }
 
 parameters! {
     [L; P: Parallelism, Strategy] Gathered<L, P, Strategy>;
-    In<X> = Gathered<L::In<X>, P, Strategy>;
+    In<Space> = Gathered<L::In<Space>, P, Strategy>;
     Gathered::new { operation: L = "" }
 }
 
 parameters! {
     [L; P: Parallelism] Exchanged<L, P>;
-    In<X> = Exchanged<L::In<X>, P>;
+    In<Space> = Exchanged<L::In<Space>, P>;
     Exchanged::new { operation: L = "" }
 }
 
@@ -80,7 +80,7 @@ parameters! {
 
 parameters! {
     [First, Layer; const REPEATS: usize] Stack<First, Layer, REPEATS>;
-    In<X> = Stack<First::In<X>, Layer::In<X>, REPEATS>;
+    In<Space> = Stack<First::In<Space>, Layer::In<Space>, REPEATS>;
     { first: First = "", layers: [Layer; REPEATS] = "" }
 }
 
@@ -182,7 +182,7 @@ where
 
 leaves! {
     [U, D, I, F; C: AxisName, X: M] AntiAliased<C, X, U, D, I, F>;
-    In<T> = AntiAliased<C, X, U::In<T>, D::In<T>, I::In<T>, F::In<T>>;
+    In<Space> = AntiAliased<C, X, U::In<Space>, D::In<Space>, I::In<Space>, F::In<Space>>;
     {
         up: ConvolutionTranspose<U, (), 2>,
         snake: Snake<C, X, I, F>,

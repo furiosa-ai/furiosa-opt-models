@@ -30,25 +30,25 @@ type ProductQuantizer<I, R> = Quantization<
     m![R % 4],
 >;
 
-pub type GateUpWeights<H, I, X = Hbm> = ChannelScaled<
+pub type GateUpWeights<H, I, Space = Hbm> = ChannelScaled<
     m![H],
     m![Term, I],
-    <X as Memory>::Tensor<f8e4m3, Chip, Blocked<H, I>>,
-    <X as Memory>::Tensor<bf16, Chip, m![Term, I]>,
+    <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+    <Space as Memory>::Tensor<bf16, Chip, m![Term, I]>,
     Channel,
 >;
 pub type Stored<H, const B: usize, const N: usize> = m![
     Panels = {N}, {Cluster<Inputs<B>>}, H / (H / 8), {Blocks<Inputs<B>>},
     H % (H / 8), {Symbol<Inputs<B>>} % {B}
 ];
-pub type DownWeights<H, I, X = Hbm> = ChannelScaled<
+pub type DownWeights<H, I, Space = Hbm> = ChannelScaled<
     m![I],
     m![H],
     (
-        <X as Memory>::Tensor<f8e4m3, Chip, Stored<H, 64, 3>>,
-        <X as Memory>::Tensor<f8e4m3, Chip, Stored<H, 32, 1>>,
+        <Space as Memory>::Tensor<f8e4m3, Chip, Stored<H, 64, 3>>,
+        <Space as Memory>::Tensor<f8e4m3, Chip, Stored<H, 32, 1>>,
     ),
-    <X as Memory>::Tensor<bf16, Chip, m![H]>,
+    <Space as Memory>::Tensor<bf16, Chip, m![H]>,
     Channel,
 >;
 

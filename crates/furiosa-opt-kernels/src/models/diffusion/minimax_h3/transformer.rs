@@ -37,14 +37,14 @@ type Local<W> = <Placement as Parallelism>::Local<W>;
 /// Joint attention and feed-forward residuals, with exact checkpoint names for all children.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles = GatherTiles> =
+pub type Block<W = Width, A = Attended, F = Expanded, T = Time, Space = Hbm, Tiles = GatherTiles> =
     diffusion::Adaptive<
-        Modulation<T, W, X>,
-        BlockAttention<W, A, X, Tiles>,
-        BlockFeedForward<W, F, X>,
-        AdaptiveNorm<W, X>,
+        Modulation<T, W, Space>,
+        BlockAttention<W, A, Space, Tiles>,
+        BlockFeedForward<W, F, Space>,
+        AdaptiveNorm<W, Space>,
         gated::Add,
-        AdaptiveNorm<W, X>,
+        AdaptiveNorm<W, Space>,
     >;
 
 /// Packed joined QKV, explicit head norms, optimized attention and whole head-to-row exchange.
@@ -52,28 +52,34 @@ pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles =
 /// through [`super::denoiser::WithSpans`]. Loading alone does not validate the numerical call.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> = attention::Full<
-    LiveNormalizedQkv<
-        attention::NormalizedQkv<
-            Gathered<
-                full::Joined<
-                    full::Projection<
-                        GroupedLinear<W, full::Joint<Local<A>>, X>,
-                        flash::Head,
-                        Rotated,
-                        { full::QkvSource::Sharded },
+pub type BlockAttention<W = Width, A = Attended, Space = Hbm, Tiles = GatherTiles> =
+    attention::Full<
+        LiveNormalizedQkv<
+            attention::NormalizedQkv<
+                Gathered<
+                    full::Joined<
+                        full::Projection<
+                            GroupedLinear<W, full::Joint<Local<A>>, Space>,
+                            flash::Head,
+                            Rotated,
+                            { full::QkvSource::Sharded },
+                        >,
                     >,
+                    Placement,
+                    Tiles,
                 >,
-                Placement,
-                Tiles,
+                HeadNorm<Rotated, Space>,
+                HeadNorm<Rotated, Space>,
             >,
-            HeadNorm<Rotated, X>,
-            HeadNorm<Rotated, X>,
         >,
-    >,
-    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Exchanged<GroupedLinear<A, W, X>, Placement>,
->;
+        Attention<
+            PhantomData<Heads<Local<A>>>,
+            F32<SCALE>,
+            { Strategy::Items },
+            { Flash::SinglePass },
+        >,
+        Exchanged<GroupedLinear<A, W, Space>, Placement>,
+    >;
 
 /// Lift a [`attention::NormalizedQkv`] composition over the shared live interval returned by its projection.
 /// The existing projection, gain loading, residency tree and three child state slots are reused.
@@ -107,24 +113,25 @@ where
 /// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> =
-    Prefix<feedforward::Mlp<GroupedLinear<W, GateUp<F>, X>, SwiGlu, GroupedLinear<F, W, X>>>;
+pub type BlockFeedForward<W = Width, F = Expanded, Space = Hbm> = Prefix<
+    feedforward::Mlp<GroupedLinear<W, GateUp<F>, Space>, SwiGlu, GroupedLinear<F, W, Space>>,
+>;
 
 /// A quarter of every one of the eighteen modulation chunks on each chip.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Modulation<T = Time, W = Width, X = Hbm> = modulation::Projection<
+pub type Modulation<T = Time, W = Width, Space = Hbm> = modulation::Projection<
     T,
     W,
     Chips,
     Local<W>,
-    <X as Memory>::Tensor<bf16, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, T]>,
-    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, 1 # 8]>,
+    <Space as Memory>::Tensor<bf16, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, T]>,
+    <Space as Memory>::Tensor<f32, Chips, m![{ Symbol<modulation::Modulations<Local<W>>> }, 1 # 8]>,
 >;
 
 /// Packed adaptive RMS normalization with the family's epsilon.
-pub type AdaptiveNorm<W = Width, X = Hbm> =
-    AdaptiveRms<W, EPSILON, Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>;
+pub type AdaptiveNorm<W = Width, Space = Hbm> =
+    AdaptiveRms<W, EPSILON, Chips, <Space as Memory>::Tensor<bf16, Chips, m![W]>>;
 
 /// Refiner layer stack followed by its final normalization.
 #[derive(Debug, DeviceSend)]
@@ -180,63 +187,69 @@ where
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
-    RefinerStack<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], Norm<W, X, P>>;
+pub type Refiner<W = Width, A = Attended, F = Expanded, Space = Hbm, P = Placement> =
+    RefinerStack<[RefinerLayer<W, A, F, Space, P>; REFINER_DEPTH], Norm<W, Space, P>>;
 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
-    RefinerBlock<RefinerAttention<W, A, X, P>, RefinerFeedForward<W, F, X, P>, Norm<W, X, P>, Add>;
+pub type RefinerLayer<W = Width, A = Attended, F = Expanded, Space = Hbm, P = Placement> =
+    RefinerBlock<
+        RefinerAttention<W, A, Space, P>,
+        RefinerFeedForward<W, F, Space, P>,
+        Norm<W, Space, P>,
+        Add,
+    >;
 
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = attention::Full<
+pub type RefinerAttention<W = Width, A = Attended, Space = Hbm, P = Placement> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
             full::Projection<
-                Dense<W, full::Joint<A>, X, P>,
+                Dense<W, full::Joint<A>, Space, P>,
                 flash::Head,
                 Unrotated,
                 { full::QkvSource::Replicated },
             >,
-            HeadNorm<Unrotated, X, P>,
-            HeadNorm<Unrotated, X, P>,
+            HeadNorm<Unrotated, Space, P>,
+            HeadNorm<Unrotated, Space, P>,
         >,
     >,
     Attention<PhantomData<Heads<A>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
-    Dense<A, W, X, P>,
+    Dense<A, W, Space, P>,
 >;
 
 /// Replicated ordinary dense matrices for the text-only refiner.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerFeedForward<W = Width, F = Expanded, X = Hbm, P = Placement> =
-    feedforward::Mlp<Dense<W, GateUp<F>, X, P>, SwiGlu, Dense<F, W, X, P>>;
+pub type RefinerFeedForward<W = Width, F = Expanded, Space = Hbm, P = Placement> =
+    feedforward::Mlp<Dense<W, GateUp<F>, Space, P>, SwiGlu, Dense<F, W, Space, P>>;
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
-pub type HeadNorm<R = Rotated, X = Hbm, P = Placement> = full::HeadNorm<
+pub type HeadNorm<R = Rotated, Space = Hbm, P = Placement> = full::HeadNorm<
     flash::Head,
     ChipsOf<P>,
-    <X as Memory>::Tensor<f32, ChipsOf<P>, m![{ Symbol<flash::Head> }]>,
-    <X as Memory>::Tensor<f32, ChipsOf<P>, m![1]>,
+    <Space as Memory>::Tensor<f32, ChipsOf<P>, m![{ Symbol<flash::Head> }]>,
+    <Space as Memory>::Tensor<f32, ChipsOf<P>, m![1]>,
     EPSILON,
     R,
 >;
 
-pub type Norm<W = Width, X = Hbm, P = Placement> = RmsNorm<
+pub type Norm<W = Width, Space = Hbm, P = Placement> = RmsNorm<
     W,
     EPSILON,
     ChipsOf<P>,
-    Weight<m![W], ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
+    Weight<m![W], ChipsOf<P>, <Space as Memory>::Tensor<bf16, ChipsOf<P>, m![W]>>,
 >;
 
 /// Linear projection with K-grouped weights.
-pub type GroupedLinear<I, O, X = Hbm> = Linear<I, O, Chips, grouped::Grouped<I, O, Chips, X>>;
+pub type GroupedLinear<I, O, Space = Hbm> =
+    Linear<I, O, Chips, grouped::Grouped<I, O, Chips, Space>>;
 
-pub type Dense<I, O, X = Hbm, P = Placement> =
-    Linear<I, O, ChipsOf<P>, <X as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
+pub type Dense<I, O, Space = Hbm, P = Placement> =
+    Linear<I, O, ChipsOf<P>, <Space as Memory>::Tensor<bf16, ChipsOf<P>, m![O, I]>>;
 
 /// Maximum-2048 gather allocation: one 256-row first tile and ten 1024-row bodies.
 pub type GatherTiles = InTiles<GATHER_BODY, DEFAULT_GATHER_TILES, GATHER_HEAD>;

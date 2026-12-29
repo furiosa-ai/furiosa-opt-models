@@ -11,15 +11,15 @@ use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
 /// Packed-row coordinates bound at load time, independent of request packing, a copy on each chip
-/// of `Chips`, in memory `X`.
+/// of `Chips`, in memory `Space`.
 #[derive(DeviceSend)]
-pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, X: Memory = Hbm> {
+pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, Space: Memory = Hbm> {
     /// Each row's index, a row a flit.
-    pub iota: X::Tensor<i32, Chips, m![Rows, 1 # 8]>,
+    pub iota: Space::Tensor<i32, Chips, m![Rows, 1 # 8]>,
     /// Each row's index for every segment.
-    pub grid: X::Tensor<i32, Chips, Grid<Rows>>,
+    pub grid: Space::Tensor<i32, Chips, Grid<Rows>>,
     /// The four lanes of an entry quad, 0 to 3, on every row.
-    pub pairs: X::Tensor<i32, Chips, Pairs<Rows>>,
+    pub pairs: Space::Tensor<i32, Chips, Pairs<Rows>>,
 }
 
 type Cells<R, Chips> = DmTensor<i32, Chips, Cluster, Slices, Grid<R>>;
@@ -38,15 +38,15 @@ type Columns<R, Chips> =
 
 /// Each row's logical position, write slot, visible length and table entry, from the segment
 /// table of a history and its flat table of block IDs.
-impl<R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
+impl<R: AxisName, B: AxisName, Chips: M + 'static, Space: Memory>
     Module<(
         &HbmTensor<i32, Chips, m![R, Fields]>,
         &HbmTensor<i32, Chips, m![B]>,
-    )> for Derive<R, Chips, X>
+    )> for Derive<R, Chips, Space>
 where
-    X::Tensor<i32, Chips, m![R, 1 # 8]>: Borrow<HbmTensor<i32, Chips, m![R, 1 # 8]>>,
-    X::Tensor<i32, Chips, Grid<R>>: Borrow<HbmTensor<i32, Chips, Grid<R>>>,
-    X::Tensor<i32, Chips, Pairs<R>>: Borrow<HbmTensor<i32, Chips, Pairs<R>>>,
+    Space::Tensor<i32, Chips, m![R, 1 # 8]>: Borrow<HbmTensor<i32, Chips, m![R, 1 # 8]>>,
+    Space::Tensor<i32, Chips, Grid<R>>: Borrow<HbmTensor<i32, Chips, Grid<R>>>,
+    Space::Tensor<i32, Chips, Pairs<R>>: Borrow<HbmTensor<i32, Chips, Pairs<R>>>,
 {
     type Output = Logical<R, Chips>;
 

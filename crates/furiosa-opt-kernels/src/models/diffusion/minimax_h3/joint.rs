@@ -28,7 +28,7 @@ use exchange::ExchangedPrefix;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, X>
+impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, Space>
     Module<(
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
@@ -41,15 +41,15 @@ impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, X>
             { Strategy::Items },
             { Flash::SinglePass },
         >,
-        Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, X>>, Parallel<PARTS>>,
+        Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, Space>>, Parallel<PARTS>>,
     >
 where
     R: AxisName,
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    X: Memory,
-    X::Tensor<bf16, Chips, Layout<A, W>>: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
+    Space: Memory,
+    Space::Tensor<bf16, Chips, Layout<A, W>>: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
     Qkv: for<'x, 'v> Module<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,

@@ -111,16 +111,16 @@ type StoredPanel<H, I> = m![{ Out<I> } / 64 = 1 # ({ Out<I> } / 64), { Cluster<I
 pub type Blocked<H, I> = m![Term, H / 1024, I / (I / 64), H % 1024 / 128, { Out<I> }, H % 128];
 /// The packed gate/up weights, E4M3 blocks of 128 inputs, and their FP32 channel scales.
 #[derive(DeviceSend)]
-pub struct GateUpWeights<H: AxisName, I: AxisName, X: Memory = Hbm>(
-    pub X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
-    pub X::Tensor<f32, Chip, m![Term, I]>,
+pub struct GateUpWeights<H: AxisName, I: AxisName, Space: Memory = Hbm>(
+    pub Space::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+    pub Space::Tensor<f32, Chip, m![Term, I]>,
 );
 
 /// The down weights, E4M3 panels of 64 inputs, and their FP32 channel scales.
 #[derive(DeviceSend)]
-pub struct DownWeights<H: AxisName, I: AxisName, X: Memory = Hbm>(
-    pub X::Tensor<f8e4m3, Chip, Stored<H, I>>,
-    pub X::Tensor<f32, Chip, m![H]>,
+pub struct DownWeights<H: AxisName, I: AxisName, Space: Memory = Hbm>(
+    pub Space::Tensor<f8e4m3, Chip, Stored<H, I>>,
+    pub Space::Tensor<f32, Chip, m![H]>,
 );
 
 pub type QuantizedMlp<H, I> = Mlp<H, I, GateUpWeights<H, I>, DownWeights<H, I>>;

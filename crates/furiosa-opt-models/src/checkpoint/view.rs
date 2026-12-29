@@ -31,7 +31,7 @@ pub(crate) trait StoredEntry: Send + Sync + 'static {
     fn share(&self) -> Box<dyn StoredEntry>;
 }
 
-impl<M: HostMemory> StoredEntry for Tensor<M> {
+impl<Space: HostMemory> StoredEntry for Tensor<Space> {
     fn meta(&self) -> (Dtype, &[usize]) {
         (self.dtype(), self.shape())
     }

@@ -128,11 +128,11 @@ impl Geometry for Size<"1.5-7b"> {
     type Head = Head;
     type Queries = language::QueryWidth;
     type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> = RmsNorm<
+    type Norm<W: AxisName, Space: Memory> = RmsNorm<
         W,
         { language::EPSILON.to_bits() as usize },
         m![1],
-        Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>,
+        Weight<m![W], m![1], <Space as Memory>::Tensor<bf16, m![1], m![W]>>,
     >;
 
     const SIZE: &'static str = "1.5-7b";

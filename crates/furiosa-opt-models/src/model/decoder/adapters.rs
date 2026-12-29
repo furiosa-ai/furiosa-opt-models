@@ -326,13 +326,13 @@ impl<A: Send + Sync + 'static> ErasedAdapter for OpaqueHbm<A> {
     }
 }
 
-/// A LoRA adapter in memory `M`, which requests of its model type run with once on a device.
-pub struct Adapter<M = device::Dram> {
+/// A LoRA adapter in memory `Space`, which requests of its model type run with once on a device.
+pub struct Adapter<Space = device::Dram> {
     backing: Arc<dyn ErasedAdapter>,
-    _memory: PhantomData<fn() -> M>,
+    _memory: PhantomData<fn() -> Space>,
 }
 
-impl<M> Clone for Adapter<M> {
+impl<Space> Clone for Adapter<Space> {
     fn clone(&self) -> Self {
         Self {
             backing: Arc::clone(&self.backing),
@@ -341,7 +341,7 @@ impl<M> Clone for Adapter<M> {
     }
 }
 
-impl<M> fmt::Debug for Adapter<M> {
+impl<Space> fmt::Debug for Adapter<Space> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("Adapter")
@@ -350,13 +350,13 @@ impl<M> fmt::Debug for Adapter<M> {
     }
 }
 
-impl<M> PartialEq for Adapter<M> {
+impl<Space> PartialEq for Adapter<Space> {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.backing, &other.backing)
     }
 }
 
-impl<M> Eq for Adapter<M> {}
+impl<Space> Eq for Adapter<Space> {}
 
 impl Adapter<host::Storage> {
     /// The adapter tree `T` that `checkpoint` holds, once its LoRA config is one the terms serve.
@@ -500,7 +500,7 @@ mod tests {
     }
 
     impl Transfer for MockTree {
-        type In<X: Memory> = Self;
+        type In<Space: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
             from: &'a Self,

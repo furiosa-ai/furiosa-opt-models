@@ -34,7 +34,7 @@ impl Geometry for Size<"8B"> {
     type Groups = Groups;
     type Head = Head;
     type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
+    type Norm<W: AxisName, Space: Memory> = <Original as Geometry>::Norm<W, Space>;
     const LAYERS: usize = DEPTH;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;

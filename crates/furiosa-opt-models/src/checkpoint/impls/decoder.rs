@@ -55,31 +55,31 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
 
 leaves! {
     [Inner, Head; G: Geometry, P] ForCausalLM<G, Inner, Head, P>;
-    In<X> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
+    In<Space> = ForCausalLM<G, Inner::In<Space>, Head::In<Space>, P>;
     ForCausalLM::new { model: Inner, lm_head: Head }
 }
 
 parameters! {
     [Body, Rotary; G: Geometry, P] BaseModel<G, Body, Rotary, P>;
-    In<X> = BaseModel<G, Body::In<X>, Rotary::In<X>, P>;
+    In<Space> = BaseModel<G, Body::In<Space>, Rotary::In<Space>, P>;
     BaseModel::new { body: Body = "", rotary_emb: Rotary }
 }
 
 parameters! {
     [Inner, Score; G: Geometry, P] ForSequenceClassification<G, Inner, Score, P>;
-    In<X> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
+    In<Space> = ForSequenceClassification<G, Inner::In<Space>, Score::In<Space>, P>;
     ForSequenceClassification::new { model: Inner, score: Score }
 }
 
 parameters! {
     [Projection; P] GatheredLogits<Projection, P>;
-    In<X> = GatheredLogits<Projection::In<X>, P>;
+    In<Space> = GatheredLogits<Projection::In<Space>, P>;
     GatheredLogits::new { projection: Projection = "" }
 }
 
 parameters! {
     [Projection; View] ProjectedHeads<Projection, View>;
-    In<X> = ProjectedHeads<Projection::In<X>, View>;
+    In<Space> = ProjectedHeads<Projection::In<Space>, View>;
     ProjectedHeads::new { projection: Projection = "" }
 }
 
@@ -136,14 +136,14 @@ leaves! {
     llama::nvfp4::Calibration => Self,
 }
 
-impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
+impl<Mode: llama::nvfp4::Mode, Space: Memory> Load for llama::nvfp4::ForCausalLM<Mode, Space>
 where
-    Nvfp4Inner<X>: Load,
+    Nvfp4Inner<Space>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let model = children.ask(l.field("model", "", Nvfp4Inner::<X>::load))?;
+            let model = children.ask(l.field("model", "", Nvfp4Inner::<Space>::load))?;
             let calibration =
                 children.ask(l.field("calibration", "", llama::nvfp4::Calibration::load))?;
             children
@@ -159,7 +159,7 @@ where
 
 leaves! {
     [; Mode: llama::nvfp4::Mode] llama::nvfp4::ForCausalLM<Mode, Hbm>;
-    In<X> = llama::nvfp4::ForCausalLM<Mode, X>;
+    In<Space> = llama::nvfp4::ForCausalLM<Mode, Space>;
     { model: Nvfp4Inner<Hbm>, calibration: llama::nvfp4::Calibration; mode: PhantomData }
 }
 

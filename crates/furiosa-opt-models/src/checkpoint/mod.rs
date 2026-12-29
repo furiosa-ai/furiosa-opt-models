@@ -141,7 +141,7 @@ pub(crate) trait PatchOp<'a, Target: Memory, Patch: Memory> {
 
 /// Stage-2 structural leaf traversal on a canonical HBM weight tree type.
 pub(crate) trait Transfer {
-    type In<X: Memory>;
+    type In<Space: Memory>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
         from: &'a Self::In<From>,

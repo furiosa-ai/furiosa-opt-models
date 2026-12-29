@@ -82,13 +82,13 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f
     >,
     (),
 >;
-pub type StoredIn<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32, X = Hbm> =
+pub type StoredIn<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32, Space = Hbm> =
     Affine<
         ChannelScaled<
             m![QWidth],
             m![Hidden],
-            <X as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
-            <X as Memory>::Tensor<S, Chip, m![Hidden]>,
+            <Space as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
+            <Space as Memory>::Tensor<S, Chip, m![Hidden]>,
             Format,
         >,
         (),

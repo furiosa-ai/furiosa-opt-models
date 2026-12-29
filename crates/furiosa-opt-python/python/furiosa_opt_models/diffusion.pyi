@@ -36,7 +36,7 @@ _M = typing_extensions.TypeVar("_M", default=engine.device.Dram)
 @typing.final
 class Denoiser(typing.Generic[_M]):
     r"""
-    Stateless denoiser expert view in memory `M`, with composable `embed`, `blocks`, and `head`
+    Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
     stages.
     """
     @classmethod
@@ -71,7 +71,7 @@ class Denoiser(typing.Generic[_M]):
 @typing.final
 class Embedder(typing.Generic[_M]):
     r"""
-    Embedding stage view of a `Denoiser` in memory `M`.
+    Embedding stage view of a `Denoiser` in memory `_M`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -97,7 +97,7 @@ class Embedder(typing.Generic[_M]):
 @typing.final
 class Head(typing.Generic[_M]):
     r"""
-    Output head stage view of a `Denoiser` in memory `M`.
+    Output head stage view of a `Denoiser` in memory `_M`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -201,7 +201,7 @@ class Latent:
 @typing.final
 class Layer(typing.Generic[_M]):
     r"""
-    One transformer block view of a `Denoiser` in memory `M`.
+    One transformer block view of a `Denoiser` in memory `_M`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -312,7 +312,7 @@ class Text(typing.Generic[_M]):
 @typing.final
 class Vae(typing.Generic[_M]):
     r"""
-    VAE decoder view in memory `M`, returning decoded media samples in `device.Dram`.
+    VAE decoder view in memory `_M`, returning decoded media samples in `device.Dram`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
