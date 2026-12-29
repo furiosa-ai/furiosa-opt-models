@@ -255,8 +255,8 @@ impl Capacity {
             capacity: *self,
             text_tokens,
             work,
-            query_rows: multiply(PARTS, work.computed, "query work rows")?,
-            key_count: add(MEDIA_TOKENS, text_tokens, "valid key count")?,
+            query_rows: Work::multiply(PARTS, work.computed, "query work rows")?,
+            key_count: Work::add(MEDIA_TOKENS, text_tokens, "valid key count")?,
         })
     }
 
@@ -264,14 +264,14 @@ impl Capacity {
         if max_text == 0 {
             return Err(Error::invalid("max_text: must be greater than zero"));
         }
-        let key_count = add(MEDIA_TOKENS, max_text, "maximum valid key count")?;
+        let key_count = Work::add(MEDIA_TOKENS, max_text, "maximum valid key count")?;
         let max_work = Work::new(max_text)?;
-        let bodies = round_up(
+        let bodies = Work::round_up(
             max_work.computed - GATHER_HEAD,
             GATHER_BODY,
             "gather bodies",
         )?;
-        let minimum = add(GATHER_HEAD, bodies, "gather allocation rows")?;
+        let minimum = Work::add(GATHER_HEAD, bodies, "gather allocation rows")?;
         let gather_rows = gather_rows.unwrap_or(minimum);
         if gather_rows < max_work.computed {
             return Err(Error::invalid(format!(
@@ -287,8 +287,8 @@ impl Capacity {
         Ok(Self {
             max_text,
             gather_rows,
-            gathered_rows: multiply(PARTS, gather_rows, "gathered allocation rows")?,
-            key_rows: round_up(key_count, KEY_SPAN, "key capacity")?,
+            gathered_rows: Work::multiply(PARTS, gather_rows, "gathered allocation rows")?,
+            key_rows: Work::round_up(key_count, KEY_SPAN, "key capacity")?,
         })
     }
 }
@@ -309,17 +309,31 @@ struct Work {
 
 impl Work {
     fn new(text_tokens: usize) -> Result<Self, Error> {
-        let text = multiply(
+        let text = Self::multiply(
             text_tokens.div_ceil(PARTS * TEXT_STRIP),
             TEXT_STRIP,
             "working text rows per part",
         )?;
-        let packed = add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
+        let packed = Self::add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
         Ok(Self {
             text,
             packed,
-            computed: round_up(packed, ROW_BLOCK, "computed rows per part")?,
+            computed: Self::round_up(packed, ROW_BLOCK, "computed rows per part")?,
         })
+    }
+
+    fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
+        left.checked_add(right)
+            .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
+    }
+
+    fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
+        left.checked_mul(right)
+            .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
+    }
+
+    fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
+        Self::multiply(rows.div_ceil(alignment), alignment, field)
     }
 }
 
@@ -448,20 +462,6 @@ pub const KEY_SPAN: usize = 2048;
 pub const AUDIO_TOKENS: usize = 414;
 pub const VIDEO_TOKENS: usize = 37_296;
 const MEDIA_TOKENS: usize = AUDIO_TOKENS + VIDEO_TOKENS;
-
-fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
-    left.checked_add(right)
-        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
-}
-
-fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
-    left.checked_mul(right)
-        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
-}
-
-fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
-    multiply(rows.div_ceil(alignment), alignment, field)
-}
 
 #[cfg(test)]
 pub(super) mod tests {

@@ -20,7 +20,7 @@ use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
-use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
 use crate::tensor::parallel::Chip;
 
 axes![
@@ -39,9 +39,6 @@ pub type Patches<R> = HbmTensor<bf16, Chip, m![R, Patch]>;
 
 /// Audio frames of 640 samples.
 pub type Frames<R> = HbmTensor<bf16, Chip, m![R, Samples]>;
-
-/// Rows of the text model's width, the embedders' output.
-pub type Rows<R> = HbmTensor<bf16, Chip, m![R, Text]>;
 
 /// The byte offset of each patch's row in the factorized position table for one coordinate:
 /// [`offset`](multimodal::Vision::offset) of its x, or of its y.
@@ -156,11 +153,11 @@ impl<'x, R: AxisName, V, I, A>
         &'x Patches<R>,
         &'x Offsets<R>,
         &'x Offsets<R>,
-        &'x mut Rows<R>,
+        &'x mut Rows<bf16, R, Text, Chip>,
     )> for Embedders<V, I, A>
 where
     V: Module<(&'x Patches<R>, (&'x Offsets<R>, &'x Offsets<R>)), Output = Embedded<R>>,
-    I: for<'e> Module<(&'e Embedded<R>, &'x mut Rows<R>), Output = ()>,
+    I: for<'e> Module<(&'e Embedded<R>, &'x mut Rows<bf16, R, Text, Chip>), Output = ()>,
 {
     type Output = ();
 
@@ -171,7 +168,7 @@ where
             &'x Patches<R>,
             &'x Offsets<R>,
             &'x Offsets<R>,
-            &'x mut Rows<R>,
+            &'x mut Rows<bf16, R, Text, Chip>,
         ),
     ) {
         let embedded = self
@@ -187,7 +184,7 @@ impl<'x, 's, R: AxisName, V, I, A>
             &'x Patches<R>,
             &'x Offsets<R>,
             &'x Offsets<R>,
-            &'x mut Rows<R>,
+            &'x mut Rows<bf16, R, Text, Chip>,
         ),
         &'s mut ((), ()),
     )> for Embedders<V, I, A>
@@ -197,7 +194,7 @@ where
                 &'x Patches<R>,
                 &'x Offsets<R>,
                 &'x Offsets<R>,
-                &'x mut Rows<R>,
+                &'x mut Rows<bf16, R, Text, Chip>,
             ),
             Output = (),
         >,
@@ -212,7 +209,7 @@ where
                 &'x Patches<R>,
                 &'x Offsets<R>,
                 &'x Offsets<R>,
-                &'x mut Rows<R>,
+                &'x mut Rows<bf16, R, Text, Chip>,
             ),
             &'s mut ((), ()),
         ),
@@ -222,28 +219,39 @@ where
 }
 
 /// Audio frames into the caller's rows.
-impl<'x, R: AxisName, V, I, A> Module<(&'x Frames<R>, &'x mut Rows<R>)> for Embedders<V, I, A>
-where
-    A: Module<(&'x Frames<R>, &'x mut Rows<R>), Output = ()>,
-{
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, input: (&'x Frames<R>, &'x mut Rows<R>)) {
-        self.embed_audio.forward(device, input);
-    }
-}
-
-impl<'x, 's, R: AxisName, V, I, A> Module<((&'x Frames<R>, &'x mut Rows<R>), &'s mut ())>
+impl<'x, R: AxisName, V, I, A> Module<(&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>)>
     for Embedders<V, I, A>
 where
-    Self: Module<(&'x Frames<R>, &'x mut Rows<R>), Output = ()>,
+    A: Module<(&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>), Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, _): ((&'x Frames<R>, &'x mut Rows<R>), &'s mut ()),
+        input: (&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>),
+    ) {
+        self.embed_audio.forward(device, input);
+    }
+}
+
+impl<'x, 's, R: AxisName, V, I, A>
+    Module<(
+        (&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>),
+        &'s mut (),
+    )> for Embedders<V, I, A>
+where
+    Self: Module<(&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>), Output = ()>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): (
+            (&'x Frames<R>, &'x mut Rows<bf16, R, Text, Chip>),
+            &'s mut (),
+        ),
     ) {
         self.forward(device, input);
     }

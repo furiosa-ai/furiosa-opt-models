@@ -47,8 +47,8 @@ impl Positions {
     /// Shape arithmetic, all input coordinates, frequencies and resulting phases are checked
     /// before allocating output buffers. Allocation failure returns [`Error::OutOfMemory`].
     pub fn new(packing: Packing, upstream: &[[f64; AXES]], theta: f32) -> Result<Self, Error> {
-        let rotation_len = elements(packing.capacity().query_capacity(), HEAD, "rotation")?;
-        let visibility_len = elements(packing.capacity().key_rows(), 1, "visibility")?;
+        let rotation_len = Self::elements(packing.capacity().query_capacity(), HEAD, "rotation")?;
+        let visibility_len = Self::elements(packing.capacity().key_rows(), 1, "visibility")?;
         if upstream.len() != packing.key_count() {
             return Err(Error::invalid(format!(
                 "positions: expected {} valid upstream triples, found {}",
@@ -160,21 +160,21 @@ impl Positions {
     fn visibility(&self) -> &[bf16] {
         &self.visibility
     }
-}
 
-fn elements(rows: usize, width: usize, field: &str) -> Result<usize, Error> {
-    let count = rows
-        .checked_mul(width)
-        .ok_or_else(|| Error::invalid(format!("{field}: element count overflows usize")))?;
-    let bytes = count
-        .checked_mul(size_of::<bf16>())
-        .ok_or_else(|| Error::invalid(format!("{field}: byte count overflows usize")))?;
-    if bytes > isize::MAX as usize {
-        return Err(Error::invalid(format!(
-            "{field}: buffer exceeds isize::MAX bytes"
-        )));
+    fn elements(rows: usize, width: usize, field: &str) -> Result<usize, Error> {
+        let count = rows
+            .checked_mul(width)
+            .ok_or_else(|| Error::invalid(format!("{field}: element count overflows usize")))?;
+        let bytes = count
+            .checked_mul(size_of::<bf16>())
+            .ok_or_else(|| Error::invalid(format!("{field}: byte count overflows usize")))?;
+        if bytes > isize::MAX as usize {
+            return Err(Error::invalid(format!(
+                "{field}: buffer exceeds isize::MAX bytes"
+            )));
+        }
+        Ok(count)
     }
-    Ok(count)
 }
 
 #[cfg(test)]
@@ -385,7 +385,7 @@ mod tests {
                 .contains("rotation: element count overflows")
         );
         assert!(
-            elements(isize::MAX as usize / 2 + 1, 1, "test")
+            Positions::elements(isize::MAX as usize / 2 + 1, 1, "test")
                 .unwrap_err()
                 .to_string()
                 .contains("isize::MAX")
