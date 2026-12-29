@@ -79,7 +79,7 @@ pub mod tests {
     #[cfg(test)]
     use tokio::sync::Mutex;
 
-    const GATE: &str = "furiosa-rngd-gate.lock";
+    const GATE: &str = "furiosa-device.lock";
     const POLL: Duration = Duration::from_millis(50);
     const TIMEOUT: Duration = Duration::from_secs(600);
 

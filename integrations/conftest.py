@@ -27,7 +27,7 @@ class Device:
 
     DEVICES: ClassVar[Path] = Path("/dev/rngd")
     POOL: ClassVar[Path] = Path("/tmp/furiosa-rngd-pool")
-    GATE: ClassVar[Path] = Path("/tmp/furiosa-rngd-gate.lock")
+    GATE: ClassVar[Path] = Path("/tmp/furiosa-device.lock")
     POLL: ClassVar[float] = 0.05
     NODE: ClassVar[re.Pattern[str]] = re.compile(r"^npu([0-9]+)mgmt$")
 
