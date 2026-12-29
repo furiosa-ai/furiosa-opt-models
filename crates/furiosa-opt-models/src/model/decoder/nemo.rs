@@ -5,9 +5,10 @@
 //!   earlier one wrote.
 
 use super::batch::{Appended, place};
+use super::execution::Tree;
 use super::rows::{keep, selected, tokens, words};
-use super::{Cache, Limits, Output, Packed, Root, Rows, Tiling, Tree, cache};
-use crate::tensor::{Dtype, alias};
+use super::{Cache, Limits, Output, Packed, Root, Tiling, cache};
+use crate::tensor::{Dtype, Rows, alias};
 use crate::{Error, model::forward};
 use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{

@@ -27,13 +27,15 @@ from transformers import MambaConfig
 from typing_extensions import override
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.step import RELEASED, budget, integers
+from furiosa_opt_sglang.decoder.model import RELEASED
+from furiosa_opt_sglang.decoder.step import integers
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
+    from furiosa_opt_sglang.decoder.model import Decoder
     from furiosa_opt_sglang.decoder.runner import Runner
-    from furiosa_opt_sglang.decoder.step import Decoder, Token
+    from furiosa_opt_sglang.decoder.step import Token
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +262,15 @@ def assign(
         start, end = int(start_offset[i]), int(end_offset[i])
         req_to_token[req_pool_indices[i], start:end] = out_cache_loc[offset : offset + end - start]
         offset += end - start
+
+
+def budget(device: engine.Device, utilization: float) -> int:
+    """Bytes a chip of `device` has left for caches while the share of its memory past `utilization`
+    stays free."""
+    if not 0.0 <= utilization <= 1.0:
+        raise ValueError(f"memory utilization must be in 0..1, not {utilization!r}")
+    headroom = device.capacity - int(device.capacity * utilization)
+    return max(0, device.available - headroom)
 
 
 def initialize(runner: Runner, decoder: Decoder) -> Cache:

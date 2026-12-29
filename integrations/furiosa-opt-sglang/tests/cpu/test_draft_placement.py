@@ -19,8 +19,9 @@ from furiosa_opt_sglang.decoder.admit import (
     Options,
     Standalone,
 )
+from furiosa_opt_sglang.decoder.cache import budget
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative import Draft
-from furiosa_opt_sglang.decoder.step import Decoder, budget
 
 
 def decoder(

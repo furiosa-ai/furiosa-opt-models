@@ -23,6 +23,7 @@ from furiosa_opt_sglang.diffusion.adapter import (
     _VideoDecoderModule,
 )
 from furiosa_opt_sglang.diffusion.config import normalize_and_validate_options
+from furiosa_opt_sglang.diffusion.inputs import PreparedStep
 
 
 def test_h3_registration(tmp_path: Path) -> None:
@@ -225,6 +226,31 @@ def test_transformer_adapter(
         transformer(subblock_sparse_query_block_mask=object())
     with pytest.raises(NotImplementedError, match="adaln_cache_slot"):
         transformer(adaln_cache_slot=torch.tensor(0))
+
+
+def test_step_selects_and_masks_rows() -> None:
+    """A step returns the video rows its indices name, in their order and as often as they name
+    them, and every audio row, with zeros for the rows its masks leave out."""
+    operand = engine.Tensor([0])
+    step = PreparedStep(
+        time=operand,
+        condition=operand,
+        video=operand,
+        audio=operand,
+        position=operand,
+        video_indices=[3, 1, 3, 0],
+        video_mask=[True, True, False, True],
+        audio_mask=[False, True, True],
+    )
+    device = object()
+    video = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
+    audio = torch.tensor([[-1.0, -2.0], [-3.0, -4.0], [-5.0, -6.0]])
+    output = SimpleNamespace(
+        video=_FakeTensor(video, on=device), audio=_FakeTensor(audio, on=device)
+    )
+    selected, heard = step.select(output, device)
+    assert selected.tolist() == [[7.0, 8.0], [3.0, 4.0], [0.0, 0.0], [1.0, 2.0]]
+    assert heard.tolist() == [[0.0, 0.0], [-3.0, -4.0], [-5.0, -6.0]]
 
 
 def test_t2va_task_refusal() -> None:

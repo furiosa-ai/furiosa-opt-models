@@ -19,7 +19,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
         AUDIO_TOKENS, Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality, Packing,
         VIDEO_TOKENS,
     },
-    video as video_kernel,
 };
 use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
@@ -269,7 +268,7 @@ impl Model {
         let core = self.core.check()?;
         if !latents.is_replicated()
             || latents.dtype() != Dtype::F32
-            || latents.shape() != video_kernel::tiling::LATENT_SHAPE
+            || latents.shape() != video::tiling::LATENT_SHAPE
         {
             return Err(invalid(
                 "video decoding requires float32 [1,24,37,48,84] latents",

@@ -451,3 +451,136 @@ parameters! {
 parameters! {
     PointwiseSum<F> { 0: F = "" }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::{Transfer, View, load_at, to_hbm};
+    use crate::model::forward;
+    use crate::tensor::{Dtype, Lazy, Tensor, host};
+    use furiosa_opt_kernels::ops::functional::convolution::frames::{
+        FrameRows, Frames, LEAD, Span, Stereo, Window,
+    };
+    use furiosa_opt_kernels::tensor::parallel::Chip;
+    use std::collections::BTreeMap;
+
+    axes![Channels = 8];
+    type Signal = Span<32, 8, 29>;
+
+    const TAPS: usize = 7;
+
+    /// The stored coefficients as the checkpoint defines them, `[channel][tap]`: the direction
+    /// over its norm, times the magnitude, in BF16.
+    fn coefficients(magnitude: f32, direction: &[f32]) -> Vec<f64> {
+        let norm = (direction.iter())
+            .map(|&v| f64::from(v).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        (direction.iter())
+            .map(|&v| {
+                let normalized = f64::from(magnitude) * f64::from(v) / norm;
+                f64::from(bf16::from_f32(normalized as f32).to_f32())
+            })
+            .collect()
+    }
+
+    /// The waveform head as a load leaves it in HBM, from stored `weight_g` and `weight_v`.
+    fn loaded(magnitude: f32, direction: &[f32], device: &mut Device) -> Waveform<Channels> {
+        let stored = |values: &[f32], shape: [usize; 3]| {
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::F32).unwrap()
+        };
+        let tensors = BTreeMap::from([
+            (
+                "conv_post.weight_g".to_owned(),
+                stored(&[magnitude], [1, 1, 1]),
+            ),
+            (
+                "conv_post.weight_v".to_owned(),
+                stored(direction, [1, Channels::SIZE, TAPS]),
+            ),
+        ]);
+        let source = load_at::<<Waveform<Channels> as Transfer>::In<Lazy>>(
+            View::from_tensors(&tensors),
+            "conv_post",
+        );
+        to_hbm::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
+    }
+
+    /// Every tap in isolation checks orientation, stereo order, slice seams, and both padded
+    /// edges. A signed multichannel case then checks accumulation and both clamp boundaries.
+    #[tokio::test]
+    async fn waveform_matches_independent_convolution_and_clamp() {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let samples = Signal::SAMPLES;
+        let signal = |stereo: usize, row: usize, channel: usize| {
+            ((row * 17 + channel * 11 + stereo * 7) % 61) as f32 / 8.0 - 3.75
+        };
+        let frame = <FrameRows<Signal>>::SIZE;
+        let mut rows = vec![bf16::from_f32(0.0); Stereo::SIZE * frame * Channels::SIZE];
+        for (at, value) in rows.iter_mut().enumerate() {
+            let (row, channel) = (at / Channels::SIZE, at % Channels::SIZE);
+            if let Some(live) = (row % frame).checked_sub(LEAD).filter(|&row| row < samples) {
+                *value = bf16::from_f32(signal(row / frame, live, channel));
+            }
+        }
+        let input: Frames<bf16, Channels, Signal> =
+            HostTensor::<bf16, m![Stereo, { FrameRows<Signal> }, Channels]>::from_vec(rows)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        for case in 0..=TAPS {
+            let impulse = case < TAPS;
+            let (magnitude, direction): (f32, Vec<f32>) = if impulse {
+                let mut direction = vec![0.0; Channels::SIZE * TAPS];
+                direction[case * TAPS + case] = 1.0;
+                (1.0, direction)
+            } else {
+                let ramp = (0..Channels::SIZE * TAPS).map(|i| (i as f32 - 23.0) / 32.0);
+                (1.75, ramp.collect())
+            };
+            let layer = loaded(magnitude, &direction, &mut device);
+            let output: HbmTensor<f32, Chip, m![Stereo, { Symbol<Signal> }]> =
+                launch(forward, (&mut device, &layer, &input))
+                    .await
+                    .unwrap();
+            let actual = output
+                .to_host::<m![Stereo, { Symbol<Signal> }]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let weights = coefficients(magnitude, &direction);
+            let mut clamped = [false; 2];
+            for (at, &got) in actual.iter().enumerate() {
+                let (stereo, row) = (at / Signal::SIZE, at % Signal::SIZE);
+                let (mut sum, mut absolute) = (0.0f64, 0.0f64);
+                for tap in 0..TAPS {
+                    let Some(source) = (row + tap).checked_sub(3).filter(|&row| row < samples)
+                    else {
+                        continue;
+                    };
+                    for channel in 0..Channels::SIZE {
+                        let product = weights[channel * TAPS + tap]
+                            * f64::from(signal(stereo, source, channel));
+                        sum += product;
+                        absolute += product.abs();
+                    }
+                }
+                clamped[0] |= sum < -1.0;
+                clamped[1] |= sum > 1.0;
+                let (got, want) = (f64::from(got), sum.clamp(-1.0, 1.0));
+                // BF16 products are exact in FP32, so this bounds a sum of the 56 terms in any
+                // order, and clamping cannot amplify its error.
+                let bound = 56.0 * f64::from(f32::EPSILON) * absolute + 1e-7;
+                assert!(
+                    (got - want).abs() <= bound,
+                    "case {case}, stereo {stereo}, row {row}: {got} vs {want}"
+                );
+                assert!((-1.0..=1.0).contains(&got));
+            }
+            if impulse {
+                assert_eq!(clamped, [true, true], "impulse case {case}");
+            }
+        }
+    }
+}

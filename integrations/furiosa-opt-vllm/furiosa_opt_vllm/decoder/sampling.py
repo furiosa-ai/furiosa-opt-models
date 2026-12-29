@@ -41,7 +41,8 @@ if TYPE_CHECKING:
 
     import furiosa_opt_models as engine
     from furiosa_opt_vllm.decoder.admit import Speculative
-    from furiosa_opt_vllm.decoder.step import Decoder, Token
+    from furiosa_opt_vllm.decoder.model import Decoder
+    from furiosa_opt_vllm.decoder.step import Token
 
 
 Proposer: TypeAlias = NgramProposer | SuffixDecodingProposer | Drafter

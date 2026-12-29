@@ -16,9 +16,8 @@ use std::task::{Poll, Waker};
 /// An allocation of host memory, which every view of its bytes shares.
 pub(super) struct HostMemory {
     bytes: Mutex<prelude::HostBuffer>,
-    /// Each copy that may still run, or failed, with the bytes it moves; never locked while
-    /// waiting for a copy or for the GIL.
-    copies: Mutex<VecDeque<(Range<usize>, Submitted)>>,
+    /// Never locked while waiting for a copy or for the GIL.
+    copies: Mutex<Copies>,
     /// The exports Python holds.
     exports: AtomicUsize,
 }
@@ -44,6 +43,26 @@ impl HostMemory {
     /// End an export that [`HostView::export`] began, so transfers may use the memory again.
     pub(super) fn release(&self) {
         self.exports.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The copies submitted on an allocation, each with the bytes it moves, oldest first.
+#[derive(Default)]
+struct Copies {
+    /// Kept to raise again. Lying apart, they keep no later success from being dropped.
+    failed: Vec<(Range<usize>, Submitted)>,
+    /// Submitted after every one of `failed`.
+    running: VecDeque<(Range<usize>, Submitted)>,
+}
+
+impl Copies {
+    /// Drop the oldest copies that succeeded and set aside those that failed, up to the first that
+    /// runs. Copies end about in turn, so this keeps few that ended.
+    fn settle(&mut self) {
+        while let Some(succeeded) = self.running.front().and_then(|(_, copy)| copy.succeeded()) {
+            let ended = self.running.pop_front();
+            self.failed.extend(ended.filter(|_| !succeeded));
+        }
     }
 }
 
@@ -146,9 +165,9 @@ impl HostView {
     fn copies(&self) -> Vec<Submitted> {
         let copies = &self.memory.copies;
         let mut copies = copies.lock().unwrap_or_else(PoisonError::into_inner);
-        copies.retain(|(_, copy)| !copy.succeeded());
-        copies
-            .iter()
+        copies.settle();
+        (copies.failed.iter())
+            .chain(&copies.running)
             .filter(|(bytes, _)| bytes.start < self.bytes.end && self.bytes.start < bytes.end)
             .map(|(_, copy)| copy.clone())
             .collect()
@@ -190,11 +209,8 @@ impl Submitted {
         for host in hosts {
             let copies = &host.memory.copies;
             let mut copies = copies.lock().unwrap_or_else(PoisonError::into_inner);
-            // Copies end about in turn, so dropping the oldest that ended keeps few of them.
-            while copies.front().is_some_and(|(_, copy)| copy.succeeded()) {
-                copies.pop_front();
-            }
-            copies.push_back((host.bytes.clone(), submitted.clone()));
+            copies.settle();
+            (copies.running).push_back((host.bytes.clone(), submitted.clone()));
         }
         Ok(submitted)
     }
@@ -211,11 +227,13 @@ impl Submitted {
         Some(state)
     }
 
-    /// Whether the copy ended and did not fail. Unlike `done` it never releases the GIL, so a
-    /// caller may hold a lock that another thread takes with the GIL.
-    fn succeeded(&self) -> bool {
-        self.ask()
-            .is_some_and(|state| matches!(*state, State::Ended(Ok(()))))
+    /// Whether the copy that ended did not fail, or `None` while it runs. Unlike `done` it never
+    /// releases the GIL, so a caller may hold a lock that another thread takes with the GIL.
+    fn succeeded(&self) -> Option<bool> {
+        match &*self.ask()? {
+            State::Running(_) => None,
+            State::Ended(outcome) => Some(outcome.is_ok()),
+        }
     }
 }
 
@@ -367,6 +385,32 @@ mod tests {
                     DeviceError::Poisoned.to_string()
                 );
             }
+        });
+    }
+
+    /// A failed copy keeps raising from its bytes, while the copies after it leave no record once
+    /// they succeeded, even when only their handles are asked.
+    #[test]
+    fn forgets_successes_after_a_failure() {
+        Python::initialize();
+        Python::attach(|py| {
+            let host = HostView::from(prelude::HostBuffer::zero(16));
+            let (head, tail) = (host.slice(0..8), host.slice(8..16));
+            let mut polled = false;
+            let copy = std::future::poll_fn(move |_| match std::mem::replace(&mut polled, true) {
+                true => Poll::Ready(Err(prelude::Error::from(DeviceError::Poisoned))),
+                false => Poll::Pending,
+            });
+            Submitted::on(py, copy, [&head]).unwrap();
+            for _ in 0..64 {
+                let copy = std::future::ready(Ok::<_, Error>(()));
+                Submitted::on(py, copy, [&host]).unwrap().wait(py).unwrap();
+            }
+            let copies = host.memory.copies.lock().unwrap();
+            assert_eq!((copies.failed.len(), copies.running.len()), (1, 1));
+            drop(copies);
+            assert!(head.wait(py).is_err() && host.done(py).is_err());
+            tail.wait(py).unwrap();
         });
     }
 

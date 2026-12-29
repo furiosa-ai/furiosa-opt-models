@@ -5,8 +5,9 @@
 //! - Each row brings its own cache slot and history: the blocks of the positions it attends.
 
 use super::batch::{Appended, place};
-use super::{Cache, Limits, Output, Packed, Root, Rows, Tiling, Tree, cache};
-use crate::tensor::{Tensor, alias, copy_buffers};
+use super::execution::Tree;
+use super::{Cache, Limits, Output, Packed, Root, Tiling, cache};
+use crate::tensor::{Rows, Tensor, alias, copy_buffers};
 use crate::{Error, model::forward};
 use furiosa_opt_kernels::Optimized;
 use furiosa_opt_kernels::models::decoder::gemma4::{Layers, large};

@@ -45,8 +45,8 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from furiosa_opt_sglang.checkpoint import Location, checkout
     from furiosa_opt_sglang.decoder import speculative
     from furiosa_opt_sglang.decoder.admit import DraftPlacement
+    from furiosa_opt_sglang.decoder.model import Decoder
     from furiosa_opt_sglang.decoder.speculative import Decoding, Draft
-    from furiosa_opt_sglang.decoder.step import Decoder
 
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)

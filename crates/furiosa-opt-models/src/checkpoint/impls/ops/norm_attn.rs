@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::functional::attention::full::{
-    HeadNorm, Joint, Projection, QkvSource, UnitDivision, head,
+    HeadNorm, Joint, Projection, UnitDivision, head,
 };
 use furiosa_opt_kernels::ops::functional::attention::gqa::causal::Causal;
 use furiosa_opt_kernels::ops::functional::attention::{Attention, Flash, Strategy};
@@ -19,7 +19,6 @@ use furiosa_opt_kernels::ops::functional::rotary::{Rotary, SplitHalf};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
-use rayon::prelude::*;
 
 use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::Error;
@@ -322,14 +321,7 @@ leaves! {
 
 // full::Projection
 
-fn joint_qkv<
-    In: AxisName,
-    W: AxisName,
-    Chips: M,
-    Head: AxisName,
-    Rotated: AxisName,
-    const SOURCE: QkvSource,
->(
+fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, Error> {
     const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
@@ -340,59 +332,37 @@ fn joint_qkv<
         reason,
     };
     let rows = Joint::<W>::SIZE;
-    let replicated = [rows, In::SIZE];
-    let sharded = [Chips::SIZE * rows, In::SIZE];
-    let shared = match (SOURCE, shape) {
-        (QkvSource::Either | QkvSource::Replicated, stored) if stored == replicated => true,
-        (QkvSource::Either | QkvSource::Sharded, stored) if stored == sharded => false,
-        (_, stored) => {
-            let expected = match SOURCE {
-                QkvSource::Either => format!(
-                    "the leaf holds {rows} rows of {} on each of {} chips",
-                    In::SIZE,
-                    Chips::SIZE
-                ),
-                QkvSource::Replicated => format!("expected replicated QKV shape {replicated:?}"),
-                QkvSource::Sharded => format!("expected sharded QKV shape {sharded:?}"),
-            };
-            return Err(invalid(format!("shape {stored:?}, {expected}")));
-        }
-    };
+    let expected = [rows, In::SIZE];
+    if shape != expected {
+        return Err(invalid(format!(
+            "shape {shape:?}, expected replicated QKV shape {expected:?}"
+        )));
+    }
     Checkpoint::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
     Ok(Arc::new(move || {
         let view = stored.view(&name)?;
         let data = Checkpoint::bf16(&view, &name)?;
         let src: &[u8] = &data;
-        let (heads, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
-        let fill = move |first: usize, image: &mut [u8]| {
-            for head in 0..heads {
-                for part in 0..3 {
-                    for dim in 0..Head::SIZE {
-                        let to = match part {
-                            2 => dim,
-                            _ => Rotary::<Head, Rotated>::paired(dim),
-                        };
-                        let from = (((first + head) * 3 + part) * Head::SIZE + dim) * row;
-                        let at = ((part * heads + head) * Head::SIZE + to) * row;
-                        image[at..][..row].copy_from_slice(&src[from..][..row]);
-                    }
-                }
-            }
-        };
+        let (count, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
         let chip_bytes = rows * row;
         let mut joint = vec![0_u8; Chips::SIZE * chip_bytes];
-        if shared {
-            let (first, rest) = joint.split_at_mut(chip_bytes);
-            fill(0, first);
-            for image in rest.chunks_exact_mut(chip_bytes) {
-                image.copy_from_slice(first);
+        let (first, rest) = joint.split_at_mut(chip_bytes);
+        for head in 0..count {
+            for part in 0..3 {
+                for dim in 0..Head::SIZE {
+                    let to = match part {
+                        2 => dim,
+                        _ => Rotary::<Head, Rotated>::paired(dim),
+                    };
+                    let from = ((head * 3 + part) * Head::SIZE + dim) * row;
+                    let at = ((part * count + head) * Head::SIZE + to) * row;
+                    first[at..][..row].copy_from_slice(&src[from..][..row]);
+                }
             }
-        } else {
-            joint
-                .par_chunks_exact_mut(chip_bytes)
-                .enumerate()
-                .for_each(|(chip, image)| fill(chip * heads, image));
+        }
+        for image in rest.chunks_exact_mut(chip_bytes) {
+            image.copy_from_slice(first);
         }
         HostTensor::try_from(HostBuffer::from_vec(joint)).map_err(|error| Error::InvalidData {
             name: name.clone(),
@@ -401,15 +371,8 @@ fn joint_qkv<
     }))
 }
 
-impl<
-    In: AxisName,
-    W: AxisName,
-    Chips: M + 'static,
-    T,
-    Head: AxisName,
-    Rotated: AxisName,
-    const SOURCE: QkvSource,
-> Load for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
+impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: AxisName> Load
+    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
 where
     Linear<In, Joint<W>, Chips, T>:
         Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
@@ -417,7 +380,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "qkv_proj.weight", |l| {
-                load_host(l, joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>)
+                load_host(l, joint_qkv::<In, W, Chips, Head, Rotated>)
             })
             .map(Self::new)
         })
@@ -425,8 +388,8 @@ where
 }
 
 leaves! {
-    [L; Head, Rotated, const SOURCE: QkvSource] Projection<L, Head, Rotated, SOURCE>;
-    In<Space> = Projection<L::In<Space>, Head, Rotated, SOURCE>;
+    [L; Head, Rotated] Projection<L, Head, Rotated>;
+    In<Space> = Projection<L::In<Space>, Head, Rotated>;
     Projection::new { 0: L }
 }
 

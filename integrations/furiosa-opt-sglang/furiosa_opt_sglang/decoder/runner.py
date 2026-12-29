@@ -62,9 +62,9 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
 from furiosa_opt_sglang.decoder import cache
 from furiosa_opt_sglang.decoder.admit import Ngram, Speculations, Standalone, options, root
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative import Corpus, Draft, Speculative
 from furiosa_opt_sglang.decoder.step import (
-    Decoder,
     Inputs,
     Sampled,
     Schedule,

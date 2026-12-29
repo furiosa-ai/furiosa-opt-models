@@ -33,13 +33,12 @@ from typing_extensions import override
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
 from furiosa_opt_sglang.decoder.admit import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
+from furiosa_opt_sglang.decoder.cache import budget
+from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
 from furiosa_opt_sglang.decoder.step import (
-    RELEASED,
-    Decoder,
     Inputs,
     Sampled,
     Token,
-    budget,
     forward,
     gather,
     integers,
