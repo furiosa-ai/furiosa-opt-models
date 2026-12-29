@@ -2406,8 +2406,10 @@ mod tests {
 
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
     use crate::ops::attention::{Attention, Flash, Strategy};
+    use crate::ops::lanes::Single;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{Live, Single, tests::count};
+    use crate::tensor::live::Live;
+    use crate::tensor::live::tests::count;
     use crate::tensor::scalar::F32;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;

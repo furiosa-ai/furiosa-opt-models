@@ -13,12 +13,13 @@
 use core::marker::PhantomData;
 
 use crate::ops::VRF;
+use crate::ops::lanes::Tile;
 use crate::ops::linear::decode::Coded;
 use crate::ops::linear::kernel::{Contraction, Rounded};
 use crate::ops::linear::quantize::{Group, Quantization};
 use crate::ops::linear::tiling;
 use crate::ops::normalization::Spread;
-use crate::tensor::live::{Live, Tile};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use crate::tensor::quantization::{
     BlockScaled,
@@ -432,7 +433,7 @@ fn broadcast(
 mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
-    use crate::tensor::live::{Eight, Sixteen};
+    use crate::ops::lanes::{Eight, Sixteen};
     use crate::tensor::{
         live::{Live, tests::count},
         scalar::Value,

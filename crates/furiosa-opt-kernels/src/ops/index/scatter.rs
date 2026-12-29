@@ -4,12 +4,14 @@ use crate::Module;
 use crate::ops::attention;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::index::table::{self, Access, Length, Offsets};
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::{Lanes, Single, Tile};
 use crate::ops::normalization::Chunk;
 use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
-use crate::tensor::live::{self, BlockPrefix, Lanes, Live, Single, Tile};
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::live;
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -214,7 +216,7 @@ impl<D: MaterializableScalar, Chips: M, E: M>
 /// Copy a checked initialized prefix into equal-capacity storage, leaving its suffix untouched.
 impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
     Module<(
-        &BlockPrefix<&HbmTensor<D, C, m![R, W]>, R, B>,
+        &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
         &mut HbmTensor<D, C, m![R, W]>,
     )> for Store
 {
@@ -224,7 +226,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
         &self,
         device: &mut Device,
         (input, output): (
-            &BlockPrefix<&HbmTensor<D, C, m![R, W]>, R, B>,
+            &Live<&HbmTensor<D, C, m![R, W]>, R, B>,
             &mut HbmTensor<D, C, m![R, W]>,
         ),
     ) {
@@ -972,8 +974,9 @@ mod tests {
     use crate::ops::attention::Heads;
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{self, Eight, Single, Sixteen, SixtyFour};
+    use crate::tensor::live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -1045,7 +1048,7 @@ mod tests {
         }
         stores_only_live_rows::<Sixteen>(&mut device, 9).await;
         for live in [63, 64] {
-            stores_only_live_rows::<SixtyFour>(&mut device, live).await;
+            stores_only_live_rows::<live::Rows<64>>(&mut device, live).await;
         }
     }
 
@@ -1208,7 +1211,7 @@ mod tests {
         }
         writes_only_live_rows::<Sixteen>(&mut device, 9).await;
         for live in [63, 64] {
-            writes_only_live_rows::<SixtyFour>(&mut device, live).await;
+            writes_only_live_rows::<live::Rows<64>>(&mut device, live).await;
         }
     }
 

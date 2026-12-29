@@ -2,9 +2,10 @@
 
 use crate::Module;
 use crate::ops::index::table::{self, Access, Offsets};
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::Tile;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
-use crate::tensor::live::{Live, Tile};
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
@@ -410,7 +411,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden;
-    use crate::tensor::live::{Eight, Single, Sixteen};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]

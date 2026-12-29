@@ -4,12 +4,12 @@
 use crate::Module;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::index::gather::RowStorage;
+use crate::ops::lanes::{Lanes, Single};
+use crate::ops::lanes::{Packets, RowGroups as Layout};
 use crate::ops::linear::Groups;
 use crate::tensor::cache::Block;
-use crate::tensor::live::{Lanes, Live, Single};
-use crate::tensor::mapping::{
-    BroadcastClusters as Cluster, BroadcastSlices as Slices, Packets, RowGroups as Layout,
-};
+use crate::tensor::live::Live;
+use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::{self, Value};
 pub use derive::Derive;
@@ -767,8 +767,9 @@ mod tests {
     use crate::ops::attention::gqa::{self, Paged};
     use crate::ops::attention::tests::{Blocks, Chunks, Head, KvHeads};
     use crate::ops::attention::{Attention, Strategy};
+    use crate::ops::lanes::Eight;
     use crate::tensor::cache::KeyValue;
-    use crate::tensor::live::{Eight, tests::count};
+    use crate::tensor::live::tests::count;
     use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

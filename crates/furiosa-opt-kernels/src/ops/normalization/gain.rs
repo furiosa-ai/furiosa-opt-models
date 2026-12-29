@@ -2,7 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
 use crate::Module;
-use crate::tensor::live::Single;
+use crate::ops::lanes::Single;
 use furiosa_opt_std::prelude::*;
 
 /// A learned gain stored as its offset from one: the norm multiplies by `1 + w`, summed in FP32.

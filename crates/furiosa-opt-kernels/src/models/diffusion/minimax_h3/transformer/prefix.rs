@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::modules::feedforward;
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 
@@ -24,19 +24,19 @@ use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 pub struct Prefix<M>(pub M);
 
 impl<'i, 'p, T, Y, Z, O, R: AxisName, B: AxisName, Up, Activation, Down, E>
-    Module<(&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E))>
+    Module<(&'i Live<T, R>, (&'p Live<(), R, B>, E))>
     for Prefix<feedforward::Mlp<Up, Activation, Down>>
 where
-    Up: for<'v> Module<&'v BlockPrefix<&'i T, R, B>, Output = Live<Y, R>>,
-    Activation: for<'y, 'v> Module<&'v BlockPrefix<&'y Y, R, B>, Output = Live<Z, R>>,
-    Down: for<'z, 'v> Module<&'v BlockPrefix<&'z Z, R, B>, Output = Live<O, R>>,
+    Up: for<'v> Module<&'v Live<&'i T, R, B>, Output = Live<Y, R>>,
+    Activation: for<'y, 'v> Module<&'v Live<&'y Y, R, B>, Output = Live<Z, R>>,
+    Down: for<'z, 'v> Module<&'v Live<&'z Z, R, B>, Output = Live<O, R>>,
 {
     type Output = Live<O, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, (prefix, _)): (&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E)),
+        (input, (prefix, _)): (&'i Live<T, R>, (&'p Live<(), R, B>, E)),
     ) -> Self::Output {
         let hidden = self.0.up.forward(&mut *device, &prefix.with(input.value()));
         let hidden = self

@@ -5,8 +5,8 @@
 use super::*;
 use crate::ops::linear::lora;
 use crate::ops::linear::{Matrix, fp8};
+use crate::ops::normalization::span::Fill;
 use crate::tensor::Parameter;
-use crate::tensor::live::Fill;
 use crate::tensor::memory::Dram;
 
 /// A launch's attended rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
@@ -43,7 +43,7 @@ impl<W> Affine<W, ()> {
         let live = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
         let mut lines = HbmTensor::<bf16, Chip, m![Span, Hidden]>::new();
         self.forward(&mut *device, (live, &attended, &mut lines));
-        lines.fill(device, Live::all().subrange(0, tile.rows()))
+        Fill.forward(device, (&lines, Live::all().subrange(0, tile.rows())))
     }
 }
 

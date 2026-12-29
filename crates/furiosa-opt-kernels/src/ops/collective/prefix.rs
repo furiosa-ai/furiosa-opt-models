@@ -2,14 +2,49 @@
 
 use super::{ChipMap, Exchange, O, Pieces, Rows};
 use crate::tensor::{
-    live::{ExtentRange, FixedPrefix, Live, Next},
+    live::Live,
     parallel::{Parallel, Part, Shard},
 };
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+/// The row counts an exchange compiles one whole copy for each of: from `First` through `Last`
+/// rows, both included, in increments of `Step`.
+pub struct Extents<First, Last, Step>(PhantomData<(First, Last, Step)>);
+
+impl<First: AxisName, Last: AxisName, Step: AxisName> Extents<First, Last, Step> {
+    /// Whether every extent is a whole number of `B`-row blocks within capacity `C`.
+    const fn fits<C: AxisName, B: AxisName>() -> bool {
+        B::SIZE > 0
+            && C::SIZE.is_multiple_of(B::SIZE)
+            && C::SIZE / B::SIZE <= i32::MAX as usize
+            && First::SIZE > 0
+            && First::SIZE <= Last::SIZE
+            && Last::SIZE <= C::SIZE
+            && First::SIZE.is_multiple_of(B::SIZE)
+            && Step::SIZE > 0
+            && Step::SIZE.is_multiple_of(B::SIZE)
+            && (Last::SIZE - First::SIZE).is_multiple_of(Step::SIZE)
+    }
+
+    /// Whether `rows` is one of the extents, which the host checks before it uploads the count.
+    pub(crate) const fn contains(rows: usize) -> bool {
+        rows >= First::SIZE && rows <= Last::SIZE && (rows - First::SIZE).is_multiple_of(Step::SIZE)
+    }
+}
+
+/// The extent `Step` rows past `Current`.
+#[derive(Clone, Debug)]
+struct Next<Current, Step>(PhantomData<(Current, Step)>);
+
+impl<Current: AxisName, Step: AxisName> AxisName for Next<Current, Step> {
+    const NAME: Ident = Ident::new("PrefixExtent");
+    const SIZE: usize = Current::SIZE + Step::SIZE;
+}
 
 impl<const N: usize> Exchange<Parallel<N>> {
     /// Exchange one initialized prefix with one whole TDMA copy, preserving destination tails.
-    /// The checked prefix guarantees a zero start and one of the range's extents.
+    /// The live rows start at zero and are one of the [`Extents`] from `First` through `Last`.
     /// Source parts use that compact row count as their stride, within allocation capacity `C`.
     /// Only the DMA mapping varies internally; callers use the same operation for every request.
     pub fn write_prefix<
@@ -23,13 +58,13 @@ impl<const N: usize> Exchange<Parallel<N>> {
     >(
         &self,
         device: &mut Device,
-        input: &FixedPrefix<&Split<D, N, C, W>, C, ExtentRange<First, Last, Step>, B>,
+        input: &Live<&Split<D, N, C, W>, C, B>,
         output: &mut Rows<D, N, C, W>,
     ) {
-        let prefix = input.prefix();
+        const { assert!(Extents::<First, Last, Step>::fits::<C, B>()) };
         self.write_selected::<D, C, W, First, Last, Step>(
             device,
-            &prefix.interval().with(prefix.value()),
+            &input.interval().with(*input.value()),
             output,
         );
     }
@@ -106,9 +141,10 @@ mod tests {
     //! Whole TDMA exchange of compact parts inside capacity-backed allocations.
 
     use super::super::tests::{Chips, Input, Narrow, Output, Width, assert_output, buffers};
-    use crate::ops::collective::Exchange;
-    use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs, Rows};
+    use crate::ops::collective::{Exchange, Extents};
+    use crate::tensor::live::{Live, Rows, tests::count};
     use crate::tensor::parallel::Parallel;
+    use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
@@ -119,11 +155,9 @@ mod tests {
         use crate::ops::attention::flash::{Duo, Head, KeyCount, Queries, Span, Tokens, Visible};
         use crate::ops::attention::{Attention, Flash, Strategy};
         use crate::ops::collective::{Exchange, Pieces};
-        use crate::tensor::live::{
-            BlockPrefix, ExtentRange, FixedPrefix, Live, PrefixInputs, Rows,
-        };
+        use crate::tensor::live::{Live, Rows, tests::count};
         use crate::tensor::parallel::{Parallel, Part, Shard};
-        use crate::tensor::scalar::F32;
+        use crate::tensor::scalar::{F32, Value};
         use crate::tests::DEVICE;
         use furiosa_opt_std::prelude::*;
         use furiosa_opt_std::runtime::{HbmBuffer, launch};
@@ -139,15 +173,13 @@ mod tests {
         type Visibility = Visible<Spans, Chips>;
         type Split = HbmTensor<bf16, Chips, m![{ Symbol<QueryRows> }, { Symbol<Part<Width, 4>> }]>;
         type Output = HbmTensor<bf16, Chips, m![Capacity, Width]>;
-        type Transfers = ExtentRange<Rows<9472>, Rows<9984>, Rows<256>>;
-        type Work = PrefixInputs<Capacity, Transfers, Rows<1>, Chips>;
         type Operands<'a> = (
             &'a Query,
             &'a Kv,
             &'a Kv,
             &'a Visibility,
             &'a KeyCount<Spans, Chips>,
-            &'a Work,
+            &'a Value<Chips>,
         );
 
         const CHIPS: usize = 4;
@@ -172,8 +204,8 @@ mod tests {
                     assert!(Heads::SIZE == Pairs::SIZE * Duo::SIZE);
                     assert!(Heads::SIZE * Head::SIZE == Part::<Width, 4>::SIZE);
                 }
-                let checked = work.read();
-                let work = checked.prefix().rows();
+                let checked = Live::<(), Capacity>::read(work);
+                let work = checked.rows();
                 let interval = Live::<(), QueryRows>::all().subrange(0, CHIPS * work);
                 let attended = Module::forward(
                     &Attention::<
@@ -396,11 +428,7 @@ mod tests {
                 let mut output: Output = buffer.try_into().unwrap();
                 let (query, key, value, visible) = inputs(&mut device, work, keys).await;
                 let key_count = KeyCount::upload(&mut device, keys).await.unwrap();
-                let plan = FixedPrefix::<(), Capacity, Transfers, Rows<1>>::new(
-                    BlockPrefix::try_over(work).unwrap(),
-                )
-                .unwrap();
-                let work_count = Work::upload(&mut device, &plan).await.unwrap();
+                let work_count: Value<Chips> = count(work).to_hbm(&mut device.pdma).await.unwrap();
                 HostTensor::<bf16, m![{ Chips }, Capacity, Width]>::from_vec(std::iter::repeat_n(
                     bf16::from_bits(POISON),
                     CHIPS * Capacity::SIZE * Width::SIZE,
@@ -426,23 +454,27 @@ mod tests {
         }
     }
 
-    type Work<C, First, Last, Step> =
-        PrefixInputs<C, ExtentRange<First, Last, Step>, Rows<1>, Chips>;
-
     #[device(chip = 4)]
     fn device_prefix<C: AxisName, W: AxisName, First: AxisName, Last: AxisName, Step: AxisName>(
         device: &mut Device,
         input: &Input<C, W>,
         output: &mut Output<C, W>,
-        rows: &Work<C, First, Last, Step>,
+        rows: &Value<Chips>,
         _geometries: &std::marker::PhantomData<(First, Last, Step)>,
     ) {
-        let rows = rows.read();
+        let rows = Live::<(), C>::read(rows);
         Exchange::<Parallel<4>>::default().write_prefix::<bf16, C, W, First, Last, Step, Rows<1>>(
             device,
             &rows.with(input),
             output,
         );
+    }
+
+    #[test]
+    fn extents_hold_only_the_rows_a_copy_is_compiled_for() {
+        type Sizes = Extents<Rows<256>, Rows<1280>, Rows<512>>;
+        let held: Vec<_> = (0..=1536).filter(|&rows| Sizes::contains(rows)).collect();
+        assert_eq!(held, [256, 768, 1280]);
     }
 
     async fn check_device_prefix<
@@ -462,13 +494,7 @@ mod tests {
             First::SIZE,
         ] {
             let (input, mut output) = buffers::<C, W>(&mut device, work).await;
-            let plan = FixedPrefix::<(), C, ExtentRange<First, Last, Step>, Rows<1>>::new(
-                BlockPrefix::try_over(work).unwrap(),
-            )
-            .unwrap();
-            let rows = Work::<C, First, Last, Step>::upload(&mut device, &plan)
-                .await
-                .unwrap();
+            let rows: Value<Chips> = count(work).to_hbm(&mut device.pdma).await.unwrap();
             for _ in 0..2 {
                 launch(
                     device_prefix,

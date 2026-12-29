@@ -5,7 +5,7 @@ use crate::ops::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
 use crate::ops::index::panels::Count;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::live::{BlockPrefix, Rows};
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -51,21 +51,21 @@ impl<
     const SCALE: usize,
 >
     Module<(
-        &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
         &'m DiagonalMask<Placement, Query>,
     )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
-    type Output = BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
+    type Output = Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
 
     fn forward(
         &self,
         device: &mut Device,
         (query, key, value, mask): (
-            &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a Live<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
             &'m DiagonalMask<Placement, Query>,
         ),
     ) -> Self::Output {
@@ -93,21 +93,21 @@ impl<
     const SCALE: usize,
 >
     Module<(
-        &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
         &'m DiagonalMask<Placement, Query>,
     )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
-    type Output = BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
+    type Output = Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
 
     fn forward(
         &self,
         device: &mut Device,
         (query, key, value, mask): (
-            &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a Live<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a Live<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
             &'m DiagonalMask<Placement, Query>,
         ),
     ) -> Self::Output {
@@ -279,7 +279,7 @@ impl<
         key: &KvRows<Placement, Query, LocalKv, Head>,
         value: &KvRows<Placement, Query, LocalKv, Head>,
         mask: &DiagonalMask<Placement, Query>,
-        work: &BlockPrefix<(), Query, Panel>,
+        work: &Live<(), Query, Panel>,
     ) -> QueryRows<Placement, Query, LocalKv, Groups, Head> {
         let mut output = QueryRows::<Placement, Query, LocalKv, Groups, Head>::new();
         let mut zero_bias = DmBias::<Placement, Query, LocalKv, Groups>::new();
@@ -349,12 +349,12 @@ mod tests {
         values: &Keys,
         count: &Value<Chip>,
     ) -> Queries {
-        let work = BlockPrefix::<(), Capacity, Panel>::read(count);
+        let work = Live::<(), Capacity, Panel>::read_blocks(count);
         // SAFETY: read-only aliases pass the three operands under the same runtime prefix.
         let (q, k, v): (
-            BlockPrefix<Queries, Capacity, Panel>,
-            BlockPrefix<Keys, Capacity, Panel>,
-            BlockPrefix<Keys, Capacity, Panel>,
+            Live<Queries, Capacity, Panel>,
+            Live<Keys, Capacity, Panel>,
+            Live<Keys, Capacity, Panel>,
         ) = unsafe {
             (
                 work.with(queries.view().alias()),

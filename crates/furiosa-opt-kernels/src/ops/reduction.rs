@@ -1,12 +1,12 @@
 //! Indexed reductions over explicitly supplied device operands.
 
 use crate::Module;
+use crate::ops::lanes::RowGroups as Layout;
+use crate::ops::lanes::Single;
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
 use crate::ops::pointwise;
-use crate::tensor::live::Single;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
-use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar;

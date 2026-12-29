@@ -2,7 +2,7 @@
 //! permuting copies between an image and its patch rows.
 
 use crate::Module;
-use crate::tensor::live::Single;
+use crate::ops::lanes::Single;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

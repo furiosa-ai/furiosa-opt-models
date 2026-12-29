@@ -280,9 +280,10 @@ mod tests {
     use super::*;
     use crate::Module;
     use crate::ops::attention::geometry;
+    use crate::ops::lanes::Sixteen;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;
-    use crate::tensor::live::{Live, Sixteen};
+    use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use furiosa_opt_std::runtime::launch;
     use std::iter;

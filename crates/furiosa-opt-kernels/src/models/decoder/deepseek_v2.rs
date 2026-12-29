@@ -15,6 +15,7 @@ use crate::modules::{attention, feedforward, feedforward::glu::Glu};
 use crate::ops::attention::geometry;
 use crate::ops::embedding;
 use crate::ops::index::table::ByteOffset;
+use crate::ops::lanes::Single;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;
@@ -25,7 +26,6 @@ use crate::ops::{
     normalization::RmsNorm,
     rotary,
 };
-use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use furiosa_opt_std::prelude::*;

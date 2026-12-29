@@ -10,7 +10,7 @@ use crate::ops::linear::Affine;
 use crate::ops::linear::rows::{KeptOutputs, panels};
 use crate::ops::linear::sharded::Sharded;
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-use crate::tensor::{live::BlockPrefix, memory::Memory};
+use crate::tensor::{live::Live, memory::Memory};
 use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
@@ -48,7 +48,7 @@ where
 
 /// The gated features of sharded projections over prompt panels, one pass a panel.
 impl<I, O, WholeI, WholeO, H, R, T, C, Space, Down, Out>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
     for Glu<
         Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
         Silu,
@@ -68,7 +68,7 @@ where
     Space: Memory,
     Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
     Down: for<'x> Module<
-            &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
+            &'x Live<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
             Output = Out,
         >,
 {
@@ -77,7 +77,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
+        input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
         let Glu {
             gate_proj: gate,
@@ -101,11 +101,13 @@ where
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden;
+    use crate::ops::lanes::{Lanes, Sixteen};
     use crate::ops::linear::Groups;
     use crate::ops::normalization::Spread;
     use crate::ops::swiglu::Intermediate;
     use crate::ops::swiglu::tests::{inputs, oracle, weights};
-    use crate::tensor::live::{Lanes, Live, Rows, Sixteen, tests::count};
+    use crate::tensor::live::tests::count;
+    use crate::tensor::live::{Live, Rows};
     use crate::tensor::{parallel::Chip, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

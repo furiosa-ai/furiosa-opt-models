@@ -7,10 +7,11 @@ use crate::Module;
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
 
+use crate::ops::lanes;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear::Groups;
 use crate::ops::linear::{Affine, Linear, Matrix};
-use crate::tensor::live::{self, Live};
-use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::live::Live;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
 struct Config {
@@ -198,7 +199,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Ro
     const SIZE: usize = tiling::batch(
         Rows::SIZE,
         <Chunked<In, Out> as M>::SIZE,
-        live::Lanes::<Rows>::SIZE,
+        lanes::Lanes::<Rows>::SIZE,
     );
 }
 
@@ -228,7 +229,7 @@ impl<Rows: AxisName> AxisName for Bands<Rows> {
 type Banded<Rows, Width> = m![{ Symbol<Bands<Rows>> }, { Symbol<Band<Rows>> }, Width];
 
 /// Lane groups in one batch of `B` rows.
-type Count<Rows, B> = m![Rows % B / ({ Symbol<live::Lanes<Rows>> })];
+type Count<Rows, B> = m![Rows % B / ({ Symbol<lanes::Lanes<Rows>> })];
 
 type Lanes<In, Out, Rows, B, X = m![1]> = TrfTensor<
     bf16,
@@ -303,8 +304,8 @@ enum Staged<In: AxisName, Out: AxisName, Rows: AxisName, X: M = m![1]> {
 impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X> {
     const fn route<B: AxisName>() -> Routing {
         match Contraction::<In, Out>::config().routing {
-            Routing::Transposed if B::SIZE > live::Lanes::<Rows>::SIZE => Routing::Ring,
-            Routing::Chunk if live::Lanes::<Rows>::SIZE > 1 => Routing::Ring,
+            Routing::Transposed if B::SIZE > lanes::Lanes::<Rows>::SIZE => Routing::Ring,
+            Routing::Chunk if lanes::Lanes::<Rows>::SIZE > 1 => Routing::Ring,
             routing => routing,
         }
     }
@@ -513,14 +514,14 @@ where
         device: &mut Device,
         (live, input, group): (Live<PhantomData<Rows>, Rows>, V, Group),
     ) -> Self::Output {
-        if live.count::<live::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
+        if live.count::<lanes::Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
             return Contraction::<In, Out>::resident(device, &self.weight, input, |_, _| Rounded);
         }
         let rows = {
-            match const { Staged::<In, Out, Rows>::route::<live::Lanes<Rows>>() } {
+            match const { Staged::<In, Out, Rows>::route::<lanes::Lanes<Rows>>() } {
                 Routing::Replicated => {
                     let mut rows: Replicated<In, Out, Rows> = DmTensor::new();
-                    for at in 0..live.count::<live::Lanes<Rows>>() {
+                    for at in 0..live.count::<lanes::Lanes<Rows>>() {
                         group(at).copy(
                             &mut *device,
                             rows.view_mut().tile::<
@@ -534,7 +535,7 @@ where
                 }
                 Routing::Transposed => {
                     let mut rows: Transposed<In, Out, Rows> = DmTensor::new();
-                    for at in 0..live.count::<live::Lanes<Rows>>() {
+                    for at in 0..live.count::<lanes::Lanes<Rows>>() {
                         group(at).copy(
                             &mut *device,
                             rows.view_mut().tile::<Layout<Rows>::Groups, 1, m![
@@ -548,7 +549,7 @@ where
                 }
                 Routing::Ring => {
                     let mut rows: Ring<In, Out, Rows> = DmTensor::new();
-                    for at in 0..live.count::<live::Lanes<Rows>>() {
+                    for at in 0..live.count::<lanes::Lanes<Rows>>() {
                         group(at).copy(
                             &mut *device,
                             rows.view_mut().tile::<
@@ -562,7 +563,7 @@ where
                 }
                 Routing::Chunk => {
                     let mut rows: ChunkRows<In, Out, Rows> = DmTensor::new();
-                    for at in 0..live.count::<live::Lanes<Rows>>() {
+                    for at in 0..live.count::<lanes::Lanes<Rows>>() {
                         group(at).copy(
                             &mut *device,
                             rows.view_mut().tile::<
@@ -580,8 +581,8 @@ where
         #[unroll]
         for slab in 0..<Passes<In, Out> as M>::SIZE {
             let weight = self.weight.tile::<Contraction<In, Out>>(device, slab);
-            for group in 0..live.count::<live::Lanes<Rows>>() {
-                let lanes = rows.forward(&mut *device, (group, PhantomData::<live::Lanes<Rows>>));
+            for group in 0..live.count::<lanes::Lanes<Rows>>() {
+                let lanes = rows.forward(&mut *device, (group, PhantomData::<lanes::Lanes<Rows>>));
                 Rounded.store(
                     Contraction::<In, Out>::sums(device, &weight, &lanes),
                     &mut result,
@@ -704,7 +705,7 @@ impl<Rows: AxisName, In: AxisName> Stored
     ];
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
-        const { assert!(live::Lanes::<Line>::SIZE == 8) };
+        const { assert!(lanes::Lanes::<Line>::SIZE == 8) };
         // SAFETY: a band's groups of eight rows are consecutive groups; every cell keeps its address.
         unsafe {
             self.view().reshape::<m![1], m![

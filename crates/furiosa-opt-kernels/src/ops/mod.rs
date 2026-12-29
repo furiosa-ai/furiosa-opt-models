@@ -3,6 +3,11 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+pub use lanes::{Lanes, Tile};
+
+// Rows in vector packets.
+pub mod lanes;
+
 // Elementwise functions.
 pub mod pointwise;
 pub(crate) mod vector;

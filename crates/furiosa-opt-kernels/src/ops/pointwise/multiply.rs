@@ -4,9 +4,10 @@ use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
 use crate::Module;
+use crate::ops::lanes::Single;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector;
-use crate::tensor::live::{Live, Single};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;

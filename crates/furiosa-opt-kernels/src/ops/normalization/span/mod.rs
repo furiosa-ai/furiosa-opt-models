@@ -6,7 +6,7 @@ use crate::ops::normalization::{FeatureSlices, Offset, Part, Squares};
 use crate::tensor::live::{Live, Rows};
 use crate::tensor::parallel::Chip;
 
-pub(crate) use residency::Selection;
+pub(crate) use residency::{Fill, Selection, Spill};
 
 pub(crate) mod kernel;
 mod residency;
@@ -269,7 +269,7 @@ mod tests {
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
     use crate::ops::pointwise::add::Add;
     use crate::tensor::Parameter;
-    use crate::tensor::live::{Fill, Spill, tests::count};
+    use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -330,10 +330,10 @@ mod tests {
             for<'t> Module<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
     {
         let live = Live::<(), Span>::read(rows);
-        let tile = live.with(input.fill(&mut *device, live));
+        let tile = live.with(Fill.forward(&mut *device, (input, live)));
         let normalized = Module::forward(norm, &mut *device, &tile);
         let sum = Module::forward(&Add, &mut *device, (&normalized, &tile));
-        output.spill(&mut *device, sum.value(), live);
+        Spill.forward(&mut *device, (output, sum.value(), live));
     }
 
     /// `bf16(bf16(x * gain / sqrt(mean(x²) + epsilon)) + x)` of every row, FP32 statistics.

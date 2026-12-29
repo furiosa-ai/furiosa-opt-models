@@ -18,7 +18,7 @@ use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub use crate::tensor::live::Single;
+pub use crate::ops::lanes::Single;
 
 pub mod pipeline;
 

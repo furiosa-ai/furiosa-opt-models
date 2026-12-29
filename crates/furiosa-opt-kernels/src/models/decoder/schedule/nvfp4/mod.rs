@@ -15,11 +15,11 @@ use crate::ops::embedding;
 use crate::ops::linear::nvfp4::tiled::{heads, mlp, qkv::QkvProjection};
 use crate::ops::normalization::{
     RmsNorm,
-    span::{self, Span, Stage},
+    span::{self, Fill, Span, Spill, Stage},
 };
 use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
-use crate::tensor::live::{Fill, Live, Spill};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -111,7 +111,7 @@ impl<M: Mode> ForCausalLM<M> {
         } = &first;
         for index in 0..spans {
             let tile = live.tile::<Span>(index);
-            let rows = tile.with(hidden.fill(&mut *device, tile));
+            let rows = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
             let (gain, projection) = prefetch::Head::<INVARIANT> {
                 norm: first_norm,
                 qkv: &attention.qkv.projection.projection,
@@ -228,7 +228,7 @@ impl<M: Mode> ForCausalLM<M> {
                         &output_weight,
                         entry,
                     );
-                let residual = tile.with(hidden.fill(&mut *device, tile));
+                let residual = tile.with(Fill.forward(&mut *device, (&*hidden, tile)));
                 let residual = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 let normalized = Module::forward(&gain, &mut *device, &residual);
                 let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
@@ -247,7 +247,7 @@ impl<M: Mode> ForCausalLM<M> {
                     },
                 );
                 let output = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
-                hidden.spill(&mut *device, output.value(), tile);
+                Spill.forward(&mut *device, (&mut *hidden, output.value(), tile));
                 if index + 1 < DEPTH {
                     let rows = Module::forward(&gain, &mut *device, &output);
                     let qkv = &next_attention.qkv.projection.projection;

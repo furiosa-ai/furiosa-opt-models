@@ -1,6 +1,7 @@
 //! Transfer only the live residual rows of the FP8 layer loop.
 use super::{Capacity, Chip, Rows, Shape, Width};
-use crate::ops::normalization::span::{Owned, Span};
+use crate::Module;
+use crate::ops::normalization::span::{Fill, Owned, Span, Spill};
 use crate::ops::normalization::{Offset, Part};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
@@ -90,9 +91,8 @@ pub(super) fn load<Z: Shape>(
     buffer: &Rows<Z>,
     tile: Live<(), Capacity>,
 ) -> Owned<Width<Z>, Span> {
-    use crate::tensor::live::Fill;
     if tile.rows() == Span::SIZE {
-        return buffer.fill(device, tile);
+        return Fill.forward(device, (buffer, tile));
     }
     let mut rows = Owned::new();
     Load::<Z>(buffer, &mut rows, tile.start()).prefix(device, tile.rows());
@@ -105,9 +105,8 @@ pub(super) fn store<Z: Shape>(
     buffer: &mut Rows<Z>,
     tile: Live<(), Capacity>,
 ) {
-    use crate::tensor::live::Spill;
     if tile.rows() == Span::SIZE {
-        buffer.spill(device, rows, tile);
+        Spill.forward(device, (buffer, rows, tile));
     } else {
         Store::<Z>(rows, buffer, tile.start()).prefix(device, tile.rows());
     }

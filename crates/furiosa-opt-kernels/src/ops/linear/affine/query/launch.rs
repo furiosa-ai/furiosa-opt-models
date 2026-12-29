@@ -7,8 +7,8 @@ use super::group::{PairOrTile, TilePair};
 use crate::Module;
 use crate::ops::Begin;
 use crate::ops::linear::Affine;
-use crate::ops::normalization::span::{Owned, Span};
-use crate::tensor::live::{Live, Spill};
+use crate::ops::normalization::span::{Owned, Span, Spill};
+use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -99,18 +99,26 @@ where
 
 /// The span rows a norm leaves, by groups of eight rows; the rows of a launch of at most eight
 /// rows, or of a span's single wave, move alone.
-impl<'r, Hidden: AxisName, Capacity: AxisName>
-    Spill<Device, &'r Owned<Hidden, Span>, (Live<(), Capacity>, usize)>
-    for Normalized<Hidden, Capacity>
+impl<Hidden: AxisName, Capacity: AxisName>
+    Module<(
+        &mut Normalized<Hidden, Capacity>,
+        &Owned<Hidden, Span>,
+        (Live<(), Capacity>, usize),
+    )> for Spill
 {
-    fn spill(
-        &mut self,
+    type Output = ();
+
+    fn forward(
+        &self,
         context: &mut Device,
-        normalized: &'r Owned<Hidden, Span>,
-        (live, rows): (Live<(), Capacity>, usize),
+        (place, normalized, (live, rows)): (
+            &mut Normalized<Hidden, Capacity>,
+            &Owned<Hidden, Span>,
+            (Live<(), Capacity>, usize),
+        ),
     ) {
         const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
-        let span = self.view_mut().tile::<m![Capacity / 8], { Span::SIZE / 8 },
+        let span = place.view_mut().tile::<m![Capacity / 8], { Span::SIZE / 8 },
             m![Capacity / 8 = { Span::SIZE / 8 } #{!} (Capacity / 8), Hidden / 16, Capacity % 8,
                 Hidden % 16]>(live.start() / 8);
         if rows <= 8 {

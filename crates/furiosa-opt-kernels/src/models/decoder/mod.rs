@@ -21,6 +21,7 @@ pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
 use crate::ops::collective::AllGather;
 #[doc(inline)]
 pub use crate::ops::index::table::{BlockIndex, FIELDS};
+use crate::ops::lanes::Single;
 use crate::ops::linear;
 #[doc(inline)]
 pub use crate::ops::linear::affine::{COLUMNS, Columns};
@@ -30,7 +31,7 @@ pub use crate::ops::linear::lora::{RANK, Rank};
 pub use crate::ops::pointwise::multiply::Temperature;
 use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
-use crate::tensor::live::{self, Single};
+use crate::tensor::live;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;

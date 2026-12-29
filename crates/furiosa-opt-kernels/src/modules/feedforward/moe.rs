@@ -8,9 +8,10 @@
 
 use crate::Module;
 use crate::ops::collective::AllReduce;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear::experts::{Indices, Rows};
 use crate::ops::normalization::{Chunk, FeatureSlices};
-use crate::tensor::mapping::{BroadcastClusters as Cluster, RowGroups as Layout};
+use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::{Chip, Parallel, Parallelism};
 use crate::tensor::scalar;
@@ -429,7 +430,7 @@ fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
 mod tests {
     use super::*;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::SixtyFour;
+    use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -439,7 +440,7 @@ mod tests {
 
     axes![Experts = 128, Selected = 8, Hidden = 2048];
 
-    type Rows = SixtyFour;
+    type Rows = live::Rows<64>;
 
     axes![Model = 1024, Wide = 512, Total = 8, Picked = 4, Eight = 8];
 

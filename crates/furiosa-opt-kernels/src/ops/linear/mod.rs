@@ -14,10 +14,11 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::lanes;
+use crate::ops::lanes::Lanes;
 use crate::ops::normalization::Spread;
 use crate::tensor::Parameter;
-use crate::tensor::live::{Lanes, Live};
-use crate::tensor::mapping;
+use crate::tensor::live::Live;
 
 pub mod affine;
 mod decode;
@@ -93,7 +94,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -120,7 +121,7 @@ where
         self.affine.forward(
             device,
             (live.with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -351,7 +352,7 @@ where
         self.affine.forward(
             device,
             (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::RowGroups::<Rows>::group(input.view(), at)
+                lanes::RowGroups::<Rows>::group(input.view(), at)
             }),
         )
     }
@@ -377,7 +378,7 @@ where
             (
                 input.with(PhantomData::<Rows>),
                 input.value().view(),
-                |at| mapping::RowGroups::<Rows>::group(input.value().view(), at),
+                |at| lanes::RowGroups::<Rows>::group(input.value().view(), at),
             ),
         )
         .view()
@@ -392,11 +393,13 @@ pub(crate) mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use crate::ops::attention::geometry;
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::linear::kernel::Input;
     use crate::ops::linear::{self};
     use crate::ops::normalization::RowMajor;
     use crate::ops::normalization::tests::{blocked, random as values};
-    use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
+    use crate::tensor::live;
+    use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{Module, ops::linear::Linear, tensor::Parameter};

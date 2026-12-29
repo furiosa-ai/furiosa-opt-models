@@ -3,13 +3,16 @@
 use crate::Module;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::{ByteOffset, Offset};
+use crate::ops::lanes::Lanes;
+use crate::ops::lanes::{Clusters, Packets, RowGroups as Layout};
 use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
 use crate::tensor::Parameter;
-use crate::tensor::live::{self, Lanes, Live};
-use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
+use crate::tensor::live;
+use crate::tensor::live::Live;
+use crate::tensor::mapping;
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -500,14 +503,15 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use crate::Module;
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::normalization::{Blocked, RowMajor};
     use crate::tensor::Parameter;
-    use crate::tensor::live::{Eight, Live, Single, Sixteen};
+    use crate::tensor::live::Live;
     use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
 
     use super::{Embedding, Ids};
-    use crate::tensor::mapping::Packets;
+    use crate::ops::lanes::Packets;
     use std::io;
     use std::marker::PhantomData;
 

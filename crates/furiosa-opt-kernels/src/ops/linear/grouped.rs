@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use super::Linear;
 use crate::Module;
 use crate::tensor::Parameter;
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -119,7 +119,7 @@ impl<
     Space: Memory,
 >
     Module<(
-        &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+        &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
     )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
@@ -131,7 +131,7 @@ where
         &self,
         device: &mut Device,
         (input, output): (
-            &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+            &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
             &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
         ),
     ) -> Live<(), R> {
@@ -162,7 +162,7 @@ impl<
     B: AxisName,
     Chips: M + 'static,
     Space: Memory,
-> Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
+> Module<&'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
     for Linear<In, Out, Chips, Grouped<In, Out, Chips, Space>>
 where
     Space::Tensor<bf16, Chips, Layout<In, Out>>: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
@@ -172,7 +172,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
+        input: &'r Live<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output)).with(output)
@@ -268,7 +268,7 @@ mod prefix_tests {
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::ops::linear::Linear;
     use crate::tensor::Parameter;
-    use crate::tensor::live::{BlockPrefix, Live, Rows};
+    use crate::tensor::live::{Live, Rows};
     use crate::tensor::memory::Dram;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
@@ -303,13 +303,13 @@ mod prefix_tests {
         blocks: &Value<m![1]>,
         output: &mut Output,
     ) {
-        let prefix = BlockPrefix::<(), R, B>::read(blocks).with(input);
+        let prefix = Live::<(), R, B>::read_blocks(blocks).with(input);
         let _: Live<(), R> = module.forward(device, (&prefix, output));
     }
 
     #[device(chip = 1)]
     fn owned(device: &mut Device, module: &Owned, input: &Input, blocks: &Value<m![1]>) -> Output {
-        let prefix = BlockPrefix::<(), R, B>::read(blocks).with(input);
+        let prefix = Live::<(), R, B>::read_blocks(blocks).with(input);
         let result: Live<Output, R> = module.forward(device, &prefix);
         result.into_value()
     }
@@ -322,7 +322,7 @@ mod prefix_tests {
         blocks: &Value<m![1]>,
         output: &mut FullOutput,
     ) {
-        let prefix = BlockPrefix::<(), FullRows, B>::read(blocks).with(input);
+        let prefix = Live::<(), FullRows, B>::read_blocks(blocks).with(input);
         module.forward(device, (&prefix, output));
     }
 
@@ -381,13 +381,10 @@ mod prefix_tests {
     #[test]
     fn grouped_work_refuses_unaligned_or_oversized_prefixes() {
         for rows in [1, 255, 257, R::SIZE + B::SIZE] {
-            assert!(
-                BlockPrefix::<(), R, B>::try_over(rows).is_none(),
-                "rows {rows}"
-            );
+            assert!(Live::<(), R, B>::try_blocks(rows).is_none(), "rows {rows}");
         }
         for rows in [0, B::SIZE, R::SIZE] {
-            let prefix = BlockPrefix::<(), R, B>::try_over(rows).unwrap();
+            let prefix = Live::<(), R, B>::try_blocks(rows).unwrap();
             assert_eq!(prefix.blocks() * B::SIZE, rows);
         }
     }

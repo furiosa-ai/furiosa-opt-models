@@ -8,7 +8,7 @@ use crate::ops::normalization::{
     panels::{DeferredHeadNorm, ProjectedHeads, blocked_heads, row_heads},
 };
 use crate::ops::vector;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -166,8 +166,8 @@ where
     KNorm: for<'x> Module<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
 {
     type Output = (
-        BlockPrefix<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,
-        BlockPrefix<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
+        Live<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,
+        Live<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T>,
     );
 
     fn forward(

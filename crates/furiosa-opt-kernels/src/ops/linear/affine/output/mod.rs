@@ -32,8 +32,9 @@ mod tests {
     use super::*;
     use crate::ops::attention::geometry::{Hidden, QueryGroups, QueryWidth};
     use crate::ops::normalization::Blocked as Rows;
+    use crate::ops::normalization::span::Spill;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::live::{self, Spill, tests::count};
+    use crate::tensor::live::{self, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -69,7 +70,7 @@ mod tests {
                     let begun = projection.forward(&mut *device, begun);
                     let begun = projection.forward(&mut *device, begun);
                     let rows = projection.forward(&mut *device, (begun, &mut ()));
-                    stored.spill(&mut *device, &rows, tile);
+                    Spill.forward(&mut *device, (&mut stored, &rows, tile));
                 }
                 stored
             }
@@ -99,7 +100,7 @@ mod tests {
             let begun = projection.forward(&mut *device, begun);
             let begun = projection.forward(&mut *device, begun);
             let rows = projection.forward(&mut *device, (begun, &mut ()));
-            stored.spill(&mut *device, &rows, tile);
+            Spill.forward(&mut *device, (&mut stored, &rows, tile));
         }
         stored
     }

@@ -19,12 +19,11 @@ use crate::ops::linear::query::{
     group::{Group, TilePair, Tiles},
     launch::Normalized,
 };
-use crate::ops::normalization::span::{Owned, Span, Stage};
+use crate::ops::normalization::span::{Fill, Owned, Span, Spill, Stage};
 use crate::ops::rotary::{self, group};
 use crate::ops::swiglu::spans::fp8::channel as mlp;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
-use crate::tensor::live::{Fill, Spill};
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
@@ -96,7 +95,7 @@ impl<'l, 'c, 'a, 's>
     ) -> Self::Output {
         let Self(embedded, layer) = *self;
         let front = front::<false>(device, layer);
-        let rows = tile.with(embedded.fill(&mut *device, tile));
+        let rows = tile.with(Fill.forward(&mut *device, (embedded, tile)));
         start(
             device,
             call,
@@ -316,11 +315,7 @@ impl<'m, 'i, 'a, 's, 'b>
                     Tokenwise(&last, norm)
                         .forward(device, (((attended, projecting), input), call, &*panel))
                 },
-                |device, head| {
-                    causal
-                        .lm_head
-                        .read_gathered(device, head, call.context.1, tokens)
-                },
+                |device, head| causal.lm_head.read(device, head, call.context.1, tokens),
             ),
         );
     }
@@ -389,7 +384,7 @@ fn run<P, A>(
         let tile = live.tile::<Span>(span);
         let output = (tile.with(&places.attended), &mut projecting);
         let rows = last(device, output, &input, ahead);
-        head.spill(device, rows.value(), tile);
+        Spill.forward(device, (&mut head, rows.value(), tile));
     }
     read(device, &head);
 }
@@ -438,7 +433,7 @@ fn store_period<G: Group>(
     let qr = Module::forward(&group::Stage, device, coefficients);
     let q = Module::forward(positions, device, (&q, &qr));
     let k = project_key(device);
-    stored.queries.spill(device, &q, start);
+    Spill.forward(device, (&mut stored.queries, &q, start));
     let v = project_value(device);
     let kr = Module::forward(
         &group::Stage,
@@ -446,7 +441,7 @@ fn store_period<G: Group>(
         (coefficients, PhantomData::<KvHeads>),
     );
     let k = Module::forward(positions, device, (&k, &kr));
-    stored.retained.spill(device, (&k, &v), start);
+    Spill.forward(device, (&mut stored.retained, (&k, &v), start));
 }
 
 fn start(
@@ -473,7 +468,7 @@ fn start(
     if tile.rows() > 8 && tile.rows() <= 64 {
         query::launch::spill_half_wave(device, &mut home, normalized.value(), tile.start());
     } else {
-        home.spill(device, normalized.value(), (tile, tile.rows()));
+        Spill.forward(device, (&mut home, normalized.value(), (tile, tile.rows())));
     }
     let rotation = &call.context.0.positions;
     let last_span = tile.start() + tile.rows() == call.live.rows();

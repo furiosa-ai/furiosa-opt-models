@@ -6,7 +6,7 @@ use super::{
     RowBlock, Sink, Source, Weight,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::Live;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -63,7 +63,7 @@ where
         &self,
         device: &mut Device,
         rows: &X,
-        work: BlockPrefix<(), X::Envelope, U>,
+        work: Live<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         D: Rounding,
@@ -89,7 +89,7 @@ where
         &self,
         device: &mut Device,
         rows: &X,
-        work: BlockPrefix<(), X::Envelope, U>,
+        work: Live<(), X::Envelope, U>,
         output: &mut Y,
         mut prepare: impl FnMut(&mut Device, usize) -> State,
         mut block: impl FnMut(
@@ -215,7 +215,7 @@ where
         &self,
         device: &mut Device,
         rows: &'r Tiled<X, R, P, T, K, HEAD>,
-        work: BlockPrefix<(), S, U>,
+        work: Live<(), S, U>,
         output: &mut Y,
     ) where
         D: Rounding,

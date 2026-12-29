@@ -2,8 +2,8 @@
 
 use crate::Module;
 use crate::modules::parallel::Exchanged;
-use crate::ops::collective::{Exchange, Pieces};
-use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live, Rows};
+use crate::ops::collective::{Exchange, Extents, Pieces};
+use crate::tensor::live::{Live, Rows};
 use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -15,7 +15,8 @@ type Local<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 
 /// A borrowed [`Exchanged`] call for the fixed extent list `G` and runtime compact work.
 ///
-/// The checked input's [`BlockPrefix`] describes local work within capacity `R`; its tensor holds `N` compact parts of that work in a `Pieces<R,N>` allocation.
+/// The input's live rows are the local work within capacity `R`, one of the extents `G`; its tensor
+/// holds `N` compact parts of that work in a `Pieces<R, N>` allocation.
 /// The child's returned [`Live`] value cannot borrow the temporary exchange destination.
 pub(super) struct ExchangedPrefix<'a, L, G, const N: usize> {
     operation: &'a L,
@@ -46,18 +47,18 @@ impl<
     L,
     O,
     const N: usize,
-> Module<&'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>>
-    for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
+> Module<&'p Live<&'i Split<R, W, N>, R, Rows<256>>>
+    for ExchangedPrefix<'_, L, Extents<First, Last, Step>, N>
 where
     Parallel<N>: Parallelism,
-    L: for<'x, 'v> Module<&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, Output = Live<O, R>>,
+    L: for<'x, 'v> Module<&'v Live<&'x Local<R, W, N>, R, Rows<256>>, Output = Live<O, R>>,
 {
     type Output = Live<O, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
+        input: &'p Live<&'i Split<R, W, N>, R, Rows<256>>,
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
         Exchange::<Parallel<N>>::default()
@@ -66,8 +67,7 @@ where
                 input,
                 &mut exchanged,
             );
-        self.operation
-            .forward(device, &input.prefix().with(&exchanged))
+        self.operation.forward(device, &input.with(&exchanged))
     }
 }
 
@@ -84,16 +84,12 @@ impl<
     State,
     O,
     const N: usize,
->
-    Module<(
-        &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
-        E,
-        State,
-    )> for ExchangedPrefix<'_, L, ExtentRange<First, Last, Step>, N>
+> Module<(&'p Live<&'i Split<R, W, N>, R, Rows<256>>, E, State)>
+    for ExchangedPrefix<'_, L, Extents<First, Last, Step>, N>
 where
     Parallel<N>: Parallelism,
     L: for<'x, 'v> Module<
-            (&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, E, State),
+            (&'v Live<&'x Local<R, W, N>, R, Rows<256>>, E, State),
             Output = Live<O, R>,
         >,
 {
@@ -102,11 +98,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, env, state): (
-            &'p FixedPrefix<&'i Split<R, W, N>, R, ExtentRange<First, Last, Step>, Rows<256>>,
-            E,
-            State,
-        ),
+        (input, env, state): (&'p Live<&'i Split<R, W, N>, R, Rows<256>>, E, State),
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
         Exchange::<Parallel<N>>::default()
@@ -116,6 +108,6 @@ where
                 &mut exchanged,
             );
         self.operation
-            .forward(device, (&input.prefix().with(&exchanged), env, state))
+            .forward(device, (&input.with(&exchanged), env, state))
     }
 }

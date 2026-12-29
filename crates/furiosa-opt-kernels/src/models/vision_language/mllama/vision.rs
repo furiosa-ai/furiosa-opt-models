@@ -7,6 +7,7 @@ use crate::modules::vision::Patch;
 use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};
 use crate::modules::{attention, feedforward, residual::Scaled, transformer};
 use crate::ops::image::Grid;
+use crate::ops::lanes::Single;
 use crate::ops::{
     index::sequence::Sum,
     linear::Affine,
@@ -17,7 +18,6 @@ use crate::ops::{
         gated,
     },
 };
-use crate::tensor::live::Single;
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 

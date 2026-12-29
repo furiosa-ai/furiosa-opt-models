@@ -3,7 +3,7 @@
 use super::live::{Projection, Slab};
 use super::{B, Nr, Offset, Result, Rows, Sink, Source};
 use crate::ops::swiglu::product_dm;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Chips, ()> {
@@ -13,7 +13,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         device: &mut Device,
         up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
         rows: &X,
-        work: &BlockPrefix<(), X::Envelope, U>,
+        work: &Live<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         LE: M,
@@ -85,7 +85,7 @@ mod tests {
             assert!(Passes::<Width, Expansion, Tile>::SIZE > 1);
             assert!(Passes::<Expansion, Width, Tile>::SIZE > 1);
         }
-        let work = BlockPrefix::<(), Capacity, Tile>::read(count);
+        let work = Live::<(), Capacity, Tile>::read_blocks(count);
         let normalized = normalize(device, norm, rows, &work);
         let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
         super::super::panels::linear_from(device, down, &product, &work)

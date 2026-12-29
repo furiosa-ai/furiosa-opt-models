@@ -7,7 +7,7 @@
 
 use crate::Error;
 use crate::ops::index::packed::{RowPlan, SpanPlan};
-use crate::tensor::live::{BlockPrefix, Rows};
+use crate::tensor::live::{Live, Rows};
 use furiosa_opt_std::prelude::AxisName;
 use std::ops::Range;
 
@@ -67,9 +67,9 @@ impl Packing {
     /// Projection/FFN work for the same local allocation and interval as [`Self::span_layout`].
     /// Derive both from this request before upload; neither text length nor allocation capacity
     /// is a projection block count. No rounding occurs at this boundary.
-    pub fn block_prefix<R: AxisName>(&self) -> Result<BlockPrefix<(), R, Rows<ROW_BLOCK>>, Error> {
+    pub fn block_prefix<R: AxisName>(&self) -> Result<Live<(), R, Rows<ROW_BLOCK>>, Error> {
         self.capacity.check_rows::<R>()?;
-        BlockPrefix::try_over(self.work.computed).ok_or_else(|| {
+        Live::try_blocks(self.work.computed).ok_or_else(|| {
             Error::invalid("block_prefix: work must consist of whole projection blocks")
         })
     }

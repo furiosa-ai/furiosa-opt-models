@@ -350,7 +350,8 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden as Width;
-    use crate::tensor::live::{Eight, Rows};
+    use crate::ops::lanes::Eight;
+    use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

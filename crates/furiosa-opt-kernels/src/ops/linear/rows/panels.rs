@@ -6,7 +6,7 @@ use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::linear::sharded::Sharded;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{live::BlockPrefix, memory::Memory};
+use crate::tensor::{live::Live, memory::Memory};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -181,8 +181,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, Space>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+impl<I, O, WholeI, WholeO, H, R, T, C, Space> Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
     for Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>
 where
     I: AxisName,
@@ -196,12 +195,12 @@ where
     Space: Memory,
     Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
-    type Output = BlockPrefix<PromptRows<R, O, C>, R, T>;
+    type Output = Live<PromptRows<R, O, C>, R, T>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
+        input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
         input.with(linear_from(
             device,
@@ -213,7 +212,7 @@ where
 }
 
 impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, Space>
-    Module<&BlockPrefix<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
+    Module<&Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
     for Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>
 where
     I: AxisName,
@@ -228,12 +227,12 @@ where
     Space: Memory,
     Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
-    type Output = BlockPrefix<PromptRows<R, O, C>, R, T>;
+    type Output = Live<PromptRows<R, O, C>, R, T>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
+        input: &Live<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>,
     ) -> Self::Output {
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
@@ -249,7 +248,7 @@ where
 }
 
 impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, Space>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
     for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>, OutBlock>
 where
     I: AxisName,
@@ -264,12 +263,12 @@ where
     Space: Memory,
     Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
-    type Output = BlockPrefix<FeaturePanels<O, OutBlock, R, T, C>, R, T>;
+    type Output = Live<FeaturePanels<O, OutBlock, R, T, C>, R, T>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
+        input: &Live<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
         input.with(blocked(
             device,
@@ -284,7 +283,7 @@ pub(crate) fn blocked<I, O, H, R, T, C, X>(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
-    work: &BlockPrefix<(), R, T>,
+    work: &Live<(), R, T>,
 ) -> FeaturePanels<O, H, R, T, C>
 where
     I: AxisName,
@@ -311,7 +310,7 @@ pub(super) fn linear_from<
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
-    work: &BlockPrefix<(), R, T>,
+    work: &Live<(), R, T>,
 ) -> PromptRows<R, O, C> {
     let mut output = PromptRows::<R, O, C>::new();
     project(
@@ -328,7 +327,7 @@ fn project<I, O, R, T, C, X, Y>(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
-    work: &BlockPrefix<(), R, T>,
+    work: &Live<(), R, T>,
     output: &mut Y,
 ) where
     I: AxisName,
@@ -359,7 +358,7 @@ pub(crate) fn swiglu<
     gate: &HbmTensor<bf16, C, m![O, I]>,
     up: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
-    work: &BlockPrefix<(), R, T>,
+    work: &Live<(), R, T>,
 ) -> FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C> {
     let mut output = FeaturePanels::new();
     LiveProjection::<I, O, T, C, ()>::new(gate, &()).swiglu_prefix(

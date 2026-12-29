@@ -3,12 +3,12 @@ use super::bert;
 use crate::Module;
 use crate::modules::language;
 use crate::ops::index::gather::Gather;
+use crate::ops::lanes::Single;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::Normalize;
 use crate::ops::pointwise::activation::Relu;
 use crate::ops::pointwise::cast::Convert as Cast;
 use crate::ops::reduction::ScatterMax;
-use crate::tensor::live::Single;
 use furiosa_opt_std::prelude::*;
 
 /// Shared encoder with the requested retrieval heads.

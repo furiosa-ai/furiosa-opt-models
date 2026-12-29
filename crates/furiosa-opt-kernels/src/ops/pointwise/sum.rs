@@ -227,12 +227,12 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
 mod tests {
     use super::{Sum, Total};
     use crate::Module;
+    use crate::ops::lanes::{Eight, Single};
     use crate::ops::pointwise::abs::Abs;
     use crate::ops::pointwise::subtract::Subtract;
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, ReferenceRows, rounding_terms, terms,
     };
-    use crate::tensor::live::{Eight, Single};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 

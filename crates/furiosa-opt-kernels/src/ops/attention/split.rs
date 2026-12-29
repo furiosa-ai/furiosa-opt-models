@@ -1,14 +1,13 @@
 use super::{Chip, HeadSlice, Heads, Single};
 use crate::Module;
+use crate::ops::lanes::RowGroups as Layout;
 use crate::ops::linear;
 use crate::ops::linear::kernel::Tiling;
 use crate::ops::normalization::Spread;
+use crate::tensor::live::Live;
+use crate::tensor::mapping::Reshape;
+use crate::tensor::memory::Memory;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{
-    live::Live,
-    mapping::{Reshape, RowGroups as Layout},
-    memory::Memory,
-};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -201,7 +200,9 @@ mod tests {
 
     use crate::ops::attention::geometry::{ProjectionWidth, QueryGroups};
     use crate::ops::attention::tests::{Head, KvHeads};
-    use crate::tensor::live::{self, Eight, Live, Single, Sixteen};
+    use crate::ops::lanes::{Eight, Single, Sixteen};
+    use crate::tensor::live;
+    use crate::tensor::live::Live;
     use crate::tensor::parallel::Chip;
 
     use super::Split;

@@ -12,8 +12,9 @@ use crate::tensor::memory::Transfer;
 use crate::Module;
 use crate::ops::attention::full::paged;
 use crate::ops::index::scatter;
+use crate::ops::normalization::span::Spill;
 use crate::tensor::cache::{Blocks, Layer};
-use crate::tensor::live::{Live, Spill};
+use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
@@ -150,8 +151,8 @@ impl<'p, 's, 'b, QP, KV, Q, K, V, L: AxisName, C, W, R>
         &'s mut &'b mut C,
     )> for KeyValue<W, R>
 where
-    QP: for<'r> Spill<Device, &'r Q, usize>,
-    KV: for<'r> Spill<Device, (&'r K, &'r V), usize>,
+    Spill: for<'r> Module<(&'p mut QP, &'r Q, usize), Output = ()>
+        + for<'r> Module<(&'p mut KV, (&'r K, &'r V), usize), Output = ()>,
 {
     type Output = ();
 
@@ -165,8 +166,8 @@ where
     ) {
         let start = tile.start();
         let (query, key, value) = tile.into_value();
-        queries.spill(&mut *device, &query, start);
-        retained.spill(device, (&key, &value), start);
+        Spill.forward(&mut *device, (queries, &query, start));
+        Spill.forward(device, (retained, (&key, &value), start));
     }
 }
 

@@ -42,14 +42,14 @@ use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::query::group::{Group, TilePair, Tiles};
 use crate::ops::linear::query::launch::{Launch, Next, Normalized};
 use crate::ops::linear::query::{self, Tile};
-use crate::ops::normalization::span::{Owned, Span, Stage, Tiled};
+use crate::ops::normalization::span::{Fill, Owned, Span, Spill, Stage, Tiled};
 use crate::ops::normalization::{Blocked, RmsNorm};
 use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
 use crate::tensor::cache::{self, Blocks};
-use crate::tensor::live::{self, Fill, Live, Spill};
+use crate::tensor::live::{self, Live};
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
@@ -479,7 +479,10 @@ where
         let normalized = gain.forward(&mut *device, &rows);
         // The rows the periods read lie apart from the launch, which the period loops carry.
         let mut home = Normalized::new();
-        home.spill(&mut *device, normalized.value(), (tile, tile.rows()));
+        Spill.forward(
+            &mut *device,
+            (&mut home, normalized.value(), (tile, tile.rows())),
+        );
         let rotation = &call.context.0.positions;
         type Pair = <TilePair as Group>::Period;
         let pairs = tile.count::<Tile>() / 2;
@@ -518,7 +521,7 @@ where
         // A tile's rows store under its last period's chain, where the DMA queue idles: behind the
         // period's rows and coefficients when it is a single tile, else after the pairs.
         for _ in 0..1 - single {
-            stored.rows.spill(&mut *device, rows.value(), tile);
+            Spill.forward(&mut *device, (&mut stored.rows, rows.value(), tile));
         }
         for _ in 0..single {
             let start = tile.tile::<Tile>(2 * pairs).start();
@@ -529,7 +532,7 @@ where
                 Module::forward(&landing, &mut *device, (rotation, start / Tile::SIZE)),
                 landed,
             );
-            stored.rows.spill(&mut *device, rows.value(), tile);
+            Spill.forward(&mut *device, (&mut stored.rows, rows.value(), tile));
             for _ in 0..last {
                 output.forward(&mut *device, &mut *projecting);
             }
@@ -567,7 +570,7 @@ where
         let begun = output.forward(&mut *device, Begin(Begin((&mut *landed, rows))));
         // The input rows land behind the output projection's rows: the residual reads them only
         // after the projection, and the cross-cluster sync of their store then waits here.
-        let input = tile.with(input.value().fill(&mut *device, tile));
+        let input = tile.with(Fill.forward(&mut *device, (*input.value(), tile)));
         // The first gate/up pair lands behind both, under the projection's passes: the down's
         // first panel landed at the attention's boundary, the projection's weights before it.
         let ahead = gate_up.forward(&mut *device, Begin(()));
@@ -626,7 +629,7 @@ impl<'l, 'c, 'a, 's, Z: Shape, T: States, X: Cut<Z, T, Landed = L>, L>
         (&'s mut Stored<Z>, &'s mut T, (&'s mut L, usize)),
     )> for Tokenwise<&'l Rows<Z>, &'l X>
 where
-    Rows<Z>: Fill<Device, Live<(), Capacity>, Rows = Owned<Width<Z>, Span>>,
+    Fill: for<'p> Module<(&'p Rows<Z>, Live<(), Capacity>), Output = Owned<Width<Z>, Span>>,
 {
     type Output = ();
 
@@ -642,7 +645,7 @@ where
         let Self(embedded, layer) = *self;
         let begun = layer.front(device, tile);
         let front = layer.land(device, tile, begun);
-        let rows = tile.with(embedded.fill(&mut *device, tile));
+        let rows = tile.with(Fill.forward(&mut *device, (embedded, tile)));
         layer.start(device, call, front, rows, (stored, adapters), ahead)
     }
 }
@@ -915,7 +918,7 @@ where
             let tokenwise = Tokenwise(&final_layer, norm);
             let state = (&mut adapters, &panel);
             let rows = tokenwise.forward(&mut *device, ((output, input), call, state));
-            head.spill(&mut *device, rows.value(), tile);
+            Spill.forward(&mut *device, (&mut head, rows.value(), tile));
         }
         (head, call.context.1)
     }
@@ -1029,13 +1032,13 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
     let rotation = Module::forward(&group::Stage, &mut *device, &coefficients);
     let rotated = positions.forward(&mut *device, (&normalized, &rotation));
     let projected = key.forward(&mut *device, (&rows, tile, adapters.key()));
-    queries.spill(&mut *device, &rotated, start);
+    Spill.forward(&mut *device, (&mut *queries, &rotated, start));
     let values = value.forward(&mut *device, (&rows, tile, adapters.value()));
     let normalized = key_norm.forward(&mut *device, (projected, tile));
     let heads = (&coefficients, PhantomData::<KvHeads>);
     let rotation = Module::forward(&group::Stage, &mut *device, heads);
     let rotated = positions.forward(&mut *device, (&normalized, &rotation));
-    retained.spill(&mut *device, (&rotated, &values), start);
+    Spill.forward(&mut *device, (&mut *retained, (&rotated, &values), start));
 }
 
 #[cfg(test)]

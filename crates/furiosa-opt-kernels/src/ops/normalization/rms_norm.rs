@@ -2,8 +2,9 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
+use crate::ops::lanes::Single;
 use crate::tensor::Parameter;
-use crate::tensor::live::{Live, Single};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar;
 use core::borrow::Borrow;
@@ -707,11 +708,12 @@ mod tests {
         Heads,
         tests::{Head, KvHeads},
     };
+    use crate::ops::lanes::{Eight, Single, Sixteen};
     use crate::ops::normalization::{
         RowMajor,
         tests::{random, residual},
     };
-    use crate::tensor::live::{Eight, Live, Single, Sixteen};
+    use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{ops::normalization::RmsNorm, tensor::Parameter};

@@ -13,7 +13,7 @@ use crate::ops::{
     rotary::Rotation,
 };
 use crate::tensor::{
-    live::{BlockPrefix, Live},
+    live::Live,
     mapping::Packet,
     memory::Dram,
     parallel::{Parallel, Parallelism},
@@ -68,7 +68,7 @@ impl Module<&Tokens> for text::Embedding<P, &Dram> {
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
-        let work = Work::read(&tokens.blocks).interval();
+        let work = Work::read_blocks(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
         for panel in 0..work.count::<KeyPanel>() {
             // SAFETY: token packets hold consecutive IDs, and the panel is packet aligned.
@@ -104,7 +104,7 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
             write: (),
             read: mask,
         };
-        let work = Work::read(&tokens.blocks);
+        let work = Work::read_blocks(&tokens.blocks);
         self.forward(device, (work.with(input), &context))
             .into_value()
     }
@@ -115,7 +115,7 @@ type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
 type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];
 type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type Work = BlockPrefix<(), ChunkRows, KeyPanel>;
+type Work = Live<(), ChunkRows, KeyPanel>;
 type P = Parallel<4>;
 type Chips = <P as Parallelism>::Chip;
 type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;

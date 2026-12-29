@@ -8,12 +8,12 @@ use crate::modules::parallel::RowParallel;
 use crate::modules::transformer::PreNorm;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::lanes::Single;
 use crate::ops::linear::fp8;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, normalization::RmsNorm};
-use crate::tensor::live::Single;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 

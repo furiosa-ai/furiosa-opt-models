@@ -9,12 +9,14 @@ use super::key_value::{Weight, load, order, project};
 use super::*;
 use crate::Module;
 use crate::ops::attention::{Split, split};
+use crate::ops::lanes;
+use crate::ops::lanes::{Lanes, Single};
 use crate::ops::linear;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::Spread;
 use crate::ops::rotary::{Rotary, Rotation};
 use crate::tensor::Parameter;
-use crate::tensor::live::{self, Lanes, Live, Single};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Dram;
 use std::borrow::Borrow;
 
@@ -134,21 +136,21 @@ impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Module<&'x Live<Spr
         };
         if live.count::<Lanes<R>>() == <linear::Groups<R> as M>::SIZE {
             #[unroll]
-            for at in 0..<m![R / ({ Symbol<live::Tile<R, 32>> })] as M>::SIZE {
-                projection.queries::<live::Tile<R, 32>>(device, &query, rows.clone(), at);
+            for at in 0..<m![R / ({ Symbol<lanes::Tile<R, 32>> })] as M>::SIZE {
+                projection.queries::<lanes::Tile<R, 32>>(device, &query, rows.clone(), at);
             }
             let (key, value) = (load(device, weights.clone(), 4), load(device, weights, 5));
             #[unroll]
-            for at in 0..<m![R / ({ Symbol<live::Tile<R, 64>> })] as M>::SIZE {
-                projection.pairs::<live::Tile<R, 64>>(device, (&key, &value), rows.clone(), at);
+            for at in 0..<m![R / ({ Symbol<lanes::Tile<R, 64>> })] as M>::SIZE {
+                projection.pairs::<lanes::Tile<R, 64>>(device, (&key, &value), rows.clone(), at);
             }
         } else {
             for group in 0..live.count::<Lanes<R>>() {
-                projection.queries::<live::Tile<R, 8>>(device, &query, rows.clone(), group);
+                projection.queries::<lanes::Tile<R, 8>>(device, &query, rows.clone(), group);
             }
             let (key, value) = (load(device, weights.clone(), 4), load(device, weights, 5));
             for group in 0..live.count::<Lanes<R>>() {
-                projection.pairs::<live::Tile<R, 8>>(device, (&key, &value), rows.clone(), group);
+                projection.pairs::<lanes::Tile<R, 8>>(device, (&key, &value), rows.clone(), group);
             }
         }
         live.with(projection)
