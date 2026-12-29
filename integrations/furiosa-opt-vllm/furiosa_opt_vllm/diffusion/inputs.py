@@ -17,6 +17,10 @@ import furiosa_opt_models as engine
 CHIPS: Final = 4
 COMPONENTS: Final = ("transformer", "text_encoder", "video_vae", "audio_vae")
 REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
+# The one video shape the engine compiles.
+WIDTH: Final = 1344
+HEIGHT: Final = 768
+FRAMES: Final = 124
 
 
 class DLPackObject(Protocol):
@@ -165,7 +169,8 @@ def normalize_metadata(metadata: Metadata) -> NormalizedMetadata:
             raise ValueError("reference video spans are unsupported")
         if grid != [37, 24, 42] or start != video_rows[0]:
             raise ValueError(
-                "video layout must describe 1344x768, 124 frames with no reference spans"
+                f"video layout must describe {WIDTH}x{HEIGHT}, {FRAMES} frames with no reference "
+                "spans"
             )
 
     video_mask, audio_mask = metadata["video_update_mask"], metadata["audio_update_mask"]

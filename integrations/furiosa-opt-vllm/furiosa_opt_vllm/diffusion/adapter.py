@@ -26,9 +26,7 @@ from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion.inputs import transformer_inputs
-
-_MAX_VIDEO_FRAMES = 124
+from furiosa_opt_vllm.diffusion.inputs import FRAMES, transformer_inputs
 
 
 class Component(Protocol):
@@ -112,8 +110,8 @@ class VideoDecoderAdapter(Adapter):
     ) -> object:
         if process_image:
             raise NotImplementedError("image decoding is not supported")
-        if frame_num is not None and not 1 <= frame_num <= _MAX_VIDEO_FRAMES:
-            raise ValueError(f"video frame_num must be in 1..={_MAX_VIDEO_FRAMES}")
+        if frame_num is not None and not 1 <= frame_num <= FRAMES:
+            raise ValueError(f"video frame_num must be in 1..={FRAMES}")
         frames = cast(
             "torch.Tensor", super().forward(engine.Tensor.from_dlpack(z).to_device(self.npu))
         )
