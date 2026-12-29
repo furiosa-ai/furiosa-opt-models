@@ -28,7 +28,7 @@ axes![TileGroup = 4, SingleTile = 1, Span128 = 1];
 axes![TilePair = 8, Halves = 2];
 
 /// A number of query tiles attended together, and the block their own fresh keys form.
-trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName {
+trait Group<KvHeads: AxisName, Groups: AxisName, Head: AxisName>: AxisName + Sized {
     type Fresh: Panel;
     /// The causal mask over the group's own fresh panels: below a tile's diagonal every key
     /// counts, on it the causal tile; a tile reads no panel past its own, so those stay visible.

@@ -13,7 +13,7 @@ impl<const N: usize> AxisName for Tiles<N> {
     const SIZE: usize = N;
 }
 
-pub trait Group: AxisName {
+pub trait Group: AxisName + Sized {
     /// The rows of a period of this group, its tiles in order, as one axis.
     type Period: AxisName;
     type Copies: Count;
