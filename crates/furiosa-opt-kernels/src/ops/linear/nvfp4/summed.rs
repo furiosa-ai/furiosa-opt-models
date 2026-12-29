@@ -324,7 +324,7 @@ mod tests {
         }
     }
 
-    /// Gemma-4 12B's MLP projections: the up and gate projections keep a row's inputs whole in a
+    /// Gemma 4's MLP projections: the up and gate projections keep a row's inputs whole in a
     /// slice, the down projection splits them in four.
     #[tokio::test(flavor = "current_thread")]
     async fn projects_gemma4_mlp_rows() {

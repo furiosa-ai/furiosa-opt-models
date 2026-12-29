@@ -1,4 +1,4 @@
-//! Mistral NeMo's dense decoder of separate query, key and value projections, sized by type data;
+//! Mistral's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
 use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
@@ -16,12 +16,12 @@ use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]
-/// Mistral's decoder: cache scalar `D`, placement `P`, size `G`, projection form `F`, `N`
+/// Mistral's decoder: cache scalar `D`, placement `P`, axes `G`, projection form `F`, `N`
 /// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
 pub type MistralForCausalLM<
     D = bf16,
     P = Parallel<1>,
-    G = Size<"Nemo-12B">,
+    G = Dimensions,
     F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
@@ -53,7 +53,7 @@ pub type MistralForCausalLM<
 pub type Body<
     D = bf16,
     P = Parallel<1>,
-    G = Size<"Nemo-12B">,
+    G = Dimensions,
     F = Quantized,
     const N: usize = LAYERS,
     const EPSILON: usize = NORM_EPSILON,
@@ -137,18 +137,9 @@ axes![Queries = 32, Vocabulary = 131072, Windows = 32];
 /// The served checkpoint's attention group.
 pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, Windows>;
 
-/// A published Mistral checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
-impl Shape for Size<"Nemo-12B"> {
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type Compiled = Vocabulary;
-    type Queries = Queries;
-    type First = Group;
-    type Second = Group;
-}
+/// The served checkpoint's axes.
+pub type Dimensions =
+    decoder::Dimensions<Hidden, Intermediate, Vocabulary, Vocabulary, Queries, Group>;
 
 /// Static per-tensor FP8 projections, as the served checkpoint stores them.
 pub type Quantized = form::TensorScaled;

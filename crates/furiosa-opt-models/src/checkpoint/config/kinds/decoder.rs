@@ -459,7 +459,7 @@ pub(crate) mod mistral {
     /// Compiled projection options and rotary limits parsed from the checkpoint, of a composition
     /// that compiles the placements `T` and whose calls run the rows of `R`.
     pub(crate) struct Config<
-        G: Shape = mistral::Size<"Nemo-12B">,
+        G: Shape = mistral::Dimensions,
         F = Quantized,
         const N: usize = LAYERS,
         const EPSILON: usize = NORM_EPSILON,
@@ -1369,7 +1369,7 @@ pub(crate) mod gemma4 {
     /// Supported context lengths, rotary frequencies and head constants for the two compiled
     /// attention groups of geometry `G` and projection forms `P`.
     pub(crate) struct Config<
-        G: Shape = gemma4::Size<"12B">,
+        G: Shape = gemma4::Dimensions,
         P = Quantized,
         const S: usize = SLIDING,
         const F: usize = FULL,
@@ -1408,7 +1408,7 @@ pub(crate) mod gemma4 {
         text: Language<Text<G>>,
     }
 
-    /// The fields only Gemma 4's language configuration has, and the sizes geometry `G` compiles.
+    /// The fields only Gemma 4's language configuration has, and the axes geometry `G` compiles.
     #[derive(Deserialize)]
     #[serde(bound = "G: Shape")]
     struct Text<G: Shape> {

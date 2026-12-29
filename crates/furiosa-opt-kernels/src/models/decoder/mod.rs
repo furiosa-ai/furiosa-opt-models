@@ -437,8 +437,20 @@ where
     type Windows = Windows;
 }
 
-/// A published size of a decoder of one or two attention groups: its hidden, feed-forward and
-/// vocabulary widths, its query head count and its groups; one group is both `First` and `Second`.
+/// The axes of a decoder of one or two attention groups; one group is both `First` and `Second`.
+pub struct Dimensions<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second = First>(
+    PhantomData<(
+        Hidden,
+        Intermediate,
+        Vocabulary,
+        Compiled,
+        Queries,
+        First,
+        Second,
+    )>,
+);
+
+/// [`Dimensions`] by role.
 pub trait Shape: 'static {
     type Hidden: AxisName;
     type Intermediate: AxisName;
@@ -457,6 +469,26 @@ pub trait Shape: 'static {
             == Self::Queries::SIZE
         && <Self::Second as Attention>::Heads::SIZE * <Self::Second as Attention>::Groups::SIZE
             == Self::Queries::SIZE;
+}
+
+impl<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second> Shape
+    for Dimensions<Hidden, Intermediate, Vocabulary, Compiled, Queries, First, Second>
+where
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Vocabulary: AxisName,
+    Compiled: AxisName,
+    Queries: AxisName,
+    First: Attention,
+    Second: Attention,
+{
+    type Hidden = Hidden;
+    type Intermediate = Intermediate;
+    type Vocabulary = Vocabulary;
+    type Compiled = Compiled;
+    type Queries = Queries;
+    type First = First;
+    type Second = Second;
 }
 
 /// A projection's parameter form: the leaf that projects `In`-wide rows to `Out` features of

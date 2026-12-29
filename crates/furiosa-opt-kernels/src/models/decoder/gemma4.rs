@@ -1,8 +1,8 @@
 //! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
 //! interleaved in checkpoint order, and a softcapped tied vocabulary head.
 //!
-//! - A size's [`Shape`] declares its axes, the sliding group first, and each projection form is a
-//!   [`decoder::Form`]; every default is the served 12B checkpoint.
+//! - Its [`Shape`] declares its axes, the sliding group first, and each projection form is a
+//!   [`decoder::Form`]; every default is the served checkpoint's.
 
 use crate::Module;
 use crate::models::decoder::{self, Attention, Shape, form};
@@ -22,10 +22,10 @@ use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
 /// Scaled embedding, `S` sliding and `F` full attention layers, final norm and softcapped
-/// vocabulary logits, at size `G` with attention projections in form `P` and feed-forward
+/// vocabulary logits, over axes `G` with attention projections in form `P` and feed-forward
 /// projections in form `Q`.
 pub type Model<
-    G = Size<"12B">,
+    G = Dimensions,
     P = AttentionForm,
     Q = FeedForwardForm,
     const S: usize = SLIDING,
@@ -53,7 +53,7 @@ pub type Model<
 
 /// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
 pub type Body<
-    G = Size<"12B">,
+    G = Dimensions,
     P = AttentionForm,
     Q = FeedForwardForm,
     const S: usize = SLIDING,
@@ -151,7 +151,7 @@ pub type Head<Vocabulary, Hidden> =
 pub type Context<
     'a,
     const ALIGNED: bool = true,
-    G = Size<"12B">,
+    G = Dimensions,
     const S: usize = SLIDING,
     const F: usize = FULL,
 > = (
@@ -187,18 +187,16 @@ axes![
     Queries = 16
 ];
 
-/// A published Gemma 4 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
-impl Shape for Size<"12B"> {
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type Compiled = Vocabulary;
-    type Queries = Queries;
-    type First = sliding::Group;
-    type Second = full::Group;
-}
+/// The served checkpoint's axes.
+pub type Dimensions = decoder::Dimensions<
+    Hidden,
+    Intermediate,
+    Vocabulary,
+    Vocabulary,
+    Queries,
+    sliding::Group,
+    full::Group,
+>;
 
 /// FP8 per-channel attention projections, as the served checkpoint stores them.
 pub type AttentionForm = form::ChannelScaled;
