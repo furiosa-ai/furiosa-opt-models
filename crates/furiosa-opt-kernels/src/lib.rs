@@ -20,9 +20,7 @@ pub use error::Error;
 pub use module::Module;
 
 pub mod models;
-#[doc(hidden)]
 pub mod modules;
-#[doc(hidden)]
 pub mod ops;
 pub(crate) mod schedule;
 pub mod tensor;
