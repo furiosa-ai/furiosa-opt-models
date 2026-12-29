@@ -1,136 +1,70 @@
 //! The placed components of one pipeline; each request's state is owned by its caller.
 
+use super::request::{HostRequest, Request};
 use super::{
-    audio, condition, condition::Conditioner, denoiser, memory, request, text, video, weights,
+    AudioRows, HostWeights, Inputs, JointRows, KeySpans, TextRows, VideoRows, audio, condition,
+    denoiser, request, text, video, weights,
 };
 use crate::Error;
-use crate::checkpoint::config::kinds::minimax_h3::Inputs;
 use crate::checkpoint::{View, download, overwrite, replace, upload};
 use crate::tensor::{Dtype, Tensor, device};
-use crate::work::block_on;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, Packing};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio as model_audio, denoiser as model_denoiser, video as model_video,
+    audio as model_audio,
+    denoiser::Denoiser,
+    embeddings::Condition,
+    packing::{Capacity, Packing},
+    request::Envelope,
+    video as model_video,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
 /// HBM denoiser and decoder weights beside the partly streamed encoder.
-pub(super) struct Components<const N: usize, R, K, T: AxisName, A, V> {
-    inputs: Inputs,
-    envelope: Envelope<R, K>,
+pub(super) struct Components {
+    pub(super) denoiser: Denoiser<Dram>,
+    pub(super) video: video::Decoder,
+    pub(super) audio: audio::Decoder,
     encoder: text::Encoder,
-    denoiser_weights: model_denoiser::Denoiser<Dram>,
-    conditioner: Conditioner<N, T>,
-    denoiser: denoiser::Denoiser<R, K, T, A, V>,
-    video: video::Decoder,
-    audio: audio::Decoder,
+    inputs: Inputs,
 }
 
-impl<
-    const N: usize,
-    R: AxisName + Send + Sync,
-    K: AxisName + Send + Sync,
-    T: AxisName + Send + Sync,
-    A: AxisName + Send + Sync,
-    V: AxisName + Send + Sync,
-> Components<N, R, K, T, A, V>
-{
-    /// Uploads prepared weights to `device`, primes entries, measures call workspaces, and sizes
-    /// the text encoder prefix.
-    pub(super) fn from_prepared(
-        prepared: weights::HostWeights,
-        device: &mut Device,
-        limits: text::Limits,
-    ) -> Result<Self, Error> {
-        if prepared.text.capacity() != N {
-            return Err(Error::InvalidInput(
-                "prepared encoder capacity differs from the compiled pipeline".into(),
-            ));
-        }
-        let capacity = Capacity::new(N)?;
-        let envelope = Envelope::<R, K>::new(capacity)?;
-        let maximum = envelope.check_maximum::<T, A, V>()?;
-        let weights::HostWeights {
+impl Components {
+    /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
+    /// layers the memory that calls leave.
+    pub(super) fn place(host: HostWeights, device: &mut Device) -> Result<Self, Error> {
+        Envelope::<JointRows, KeySpans>::new(Capacity::default())?
+            .check_maximum::<TextRows, AudioRows, VideoRows>()?;
+        let HostWeights {
             inputs,
             denoiser: host_denoiser,
             video: host_video,
             audio: host_audio,
             text,
-        } = prepared;
-        let denoiser_weights = upload::<model_denoiser::Denoiser>(&host_denoiser, device)?;
+        } = host;
+        let denoiser = upload::<Denoiser>(&host_denoiser, device)?;
         drop(host_denoiser);
-        let video_weights = upload::<model_video::Decoder>(&host_video, device)?;
+        let video = upload::<model_video::Decoder>(&host_video, device)?;
         drop(host_video);
-        let audio_weights = upload::<model_audio::Decoder>(&host_audio, device)?;
+        let audio = upload::<model_audio::Decoder>(&host_audio, device)?;
         drop(host_audio);
-        let conditioner = Conditioner::new(device)?;
-        let denoiser = denoiser::Denoiser::new(device)?;
-        let video = video::Decoder::new(video_weights, device)?;
-        let audio = audio::Decoder::new(audio_weights, device)?;
-        let reserved = {
-            let prepared = request::Prepared::<R, K, T, A, V>::new(
-                &envelope,
-                maximum,
-                &vec![[0.0; 3]; maximum.key_count()],
-                inputs.transformer().rope_theta(),
-            )?;
-            let request = block_on(request::Request::upload(prepared, device))?;
-            let rows = block_on(
-                HostTensor::<bf16, m![{ Chips }, T, Width]>::zero()
-                    .to_hbm(&mut device.pdma)
-                    .into_future(),
-            )
-            .map_err(Error::device("pipeline"))?;
-            Arc::new(denoiser::State::new(
-                request,
-                condition::Text {
-                    packing: maximum,
-                    rows,
-                },
-            )?)
-        };
-        let memory = memory::Budget {
-            condition: conditioner.workspace_bytes(device)?,
-            denoising: denoiser.workspace_bytes(device, &reserved)?,
-            video: video.workspace_bytes(device)?,
-            audio: audio.workspace_bytes(device)?,
-        };
-        let limits = text::Limits {
-            beside: limits.beside.max(memory.call()),
-            ..limits
-        };
-        let encoder = text::Encoder::from_prepared(text, device, limits)?;
-        drop(reserved);
+        condition::prime(device)?;
+        denoiser::prime(device)?;
+        let video = video::Decoder::new(video, device)?;
+        let audio = audio::Decoder::new(audio, device)?;
+        // One component runs at a time, beside the request kept for the next step.
+        let stage = condition::workspace_bytes(device, &denoiser)
+            .max(denoiser::workspace_bytes(device))
+            .max(video::Decoder::workspace_bytes(device))
+            .max(audio::Decoder::workspace_bytes(device));
+        let encoder = text::Encoder::place(text, device, Request::bytes(device), stage)?;
         Ok(Self {
-            inputs,
-            envelope,
-            encoder,
-            denoiser_weights,
-            conditioner,
             denoiser,
             video,
             audio,
+            encoder,
+            inputs,
         })
-    }
-
-    pub(super) fn denoiser(&self) -> &denoiser::Denoiser<R, K, T, A, V> {
-        &self.denoiser
-    }
-
-    pub(super) fn denoiser_weights(&self) -> &model_denoiser::Denoiser<Dram> {
-        &self.denoiser_weights
-    }
-
-    pub(super) fn video(&self) -> &video::Decoder {
-        &self.video
-    }
-
-    pub(super) fn audio(&self) -> &audio::Decoder {
-        &self.audio
     }
 
     /// Encodes formatted prompt tokens into a `[tokens, Condition::SIZE]` BF16 device tensor.
@@ -156,28 +90,17 @@ impl<
         packing: Packing,
         positions: &[[f64; 3]],
         condition: &Tensor<device::Dram>,
-    ) -> Result<Arc<denoiser::State<R, K, T, A, V>>, Error> {
-        let prepared = request::Prepared::<R, K, T, A, V>::new(
-            &self.envelope,
+    ) -> Result<Arc<Request>, Error> {
+        let envelope = Envelope::new(Capacity::default())?;
+        let theta = self.inputs.transformer().rope_theta();
+        let host = HostRequest::new(&envelope, packing, positions, theta)?;
+        let inputs = request::upload(host, device).await?;
+        let text = condition::refine(&self.denoiser, device, packing, condition).await?;
+        Ok(Arc::new(Request {
             packing,
-            positions,
-            self.inputs.transformer().rope_theta(),
-        )?;
-        let bytes = Condition::SIZE * size_of::<bf16>();
-        let rows = (0..packing.text_tokens())
-            .map(|row| {
-                condition
-                    .buffer()
-                    .alias(row * bytes..(row + 1) * bytes)
-                    .map_err(Error::device("pipeline"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let request = block_on(request::Request::upload(prepared, device))?;
-        let text = self
-            .conditioner
-            .prepare(&self.denoiser_weights, device, packing, rows)
-            .await?;
-        Ok(Arc::new(denoiser::State::new(request, text)?))
+            inputs,
+            text,
+        }))
     }
 
     /// Parses a partial weight update against this pipeline's component prefixes before touching HBM.
@@ -191,21 +114,12 @@ impl<
         device: &mut Device,
         delta: &weights::Delta,
     ) -> Result<Self, Error> {
-        let envelope = Envelope::<R, K>::new(Capacity::new(N)?)?;
-        let denoiser_weights =
-            replace::<model_denoiser::Denoiser>(&self.denoiser_weights, &delta.denoiser, device)?;
-        let video = self.video.replace(&delta.video, device)?;
-        let audio = self.audio.replace(&delta.audio, device)?;
-        let encoder = self.encoder.replace(&delta.text, device)?;
         Ok(Self {
+            denoiser: replace::<Denoiser>(&self.denoiser, &delta.denoiser, device)?,
+            video: self.video.replace(&delta.video, device)?,
+            audio: self.audio.replace(&delta.audio, device)?,
+            encoder: self.encoder.replace(&delta.text, device)?,
             inputs: self.inputs.clone(),
-            envelope,
-            encoder,
-            denoiser_weights,
-            conditioner: self.conditioner,
-            denoiser: self.denoiser,
-            video,
-            audio,
         })
     }
 
@@ -215,17 +129,17 @@ impl<
         device: &mut Device,
         delta: &weights::Delta,
     ) -> Result<(), Error> {
-        overwrite::<model_denoiser::Denoiser>(&mut self.denoiser_weights, &delta.denoiser, device)?;
+        overwrite::<Denoiser>(&mut self.denoiser, &delta.denoiser, device)?;
         self.video.overwrite(&delta.video, device)?;
         self.audio.overwrite(&delta.audio, device)?;
         self.encoder.overwrite(&delta.text, device)
     }
 
     /// Downloads every component's weights into the host form they were placed from.
-    pub(super) fn to_host(&self, device: &mut Device) -> Result<weights::HostWeights, Error> {
-        Ok(weights::HostWeights {
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<HostWeights, Error> {
+        Ok(HostWeights {
             inputs: self.inputs.clone(),
-            denoiser: download::<model_denoiser::Denoiser>(&self.denoiser_weights, device)?,
+            denoiser: download::<Denoiser>(&self.denoiser, device)?,
             video: self.video.to_host(device)?,
             audio: self.audio.to_host(device)?,
             text: self.encoder.to_host(device)?,

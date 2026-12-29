@@ -6,7 +6,6 @@ use crate::checkpoint::{Children, Load, Loader, View, clone_host, replace_host, 
 use crate::tensor::{Lazy, Staged};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::DEFAULT_MAX_TEXT;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
 
 /// Partial weight updates parsed from a tensor map under the pipeline's component prefixes.
@@ -101,8 +100,8 @@ impl HostWeights {
     /// Stages the weights of `source`, whose documents say `inputs`.
     pub(crate) fn from_inputs(source: View<'_>, inputs: Inputs) -> Result<Self, Error> {
         Loader::new(source).strict(|loader| {
-            // Check text capacity first so invalid capacities fail before reading larger trees.
-            let text = super::text::Weights::load(loader, &inputs, DEFAULT_MAX_TEXT)?;
+            // Load the encoder first so a short position limit fails before reading larger trees.
+            let text = super::text::Weights::load(loader, &inputs)?;
             let layout = inputs.layout();
             let mut children = Children::default();
             let denoiser = children.ask(loader.field(

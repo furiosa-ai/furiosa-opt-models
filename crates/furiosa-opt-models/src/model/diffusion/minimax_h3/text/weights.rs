@@ -8,18 +8,12 @@ use crate::tensor::{Lazy, Staged};
 
 pub(crate) type Delta = text::Body<P, crate::tensor::Delta>;
 
-pub(crate) struct Weights {
-    pub(super) body: text::Body<P, Staged>,
-    pub(super) capacity: usize,
-}
+pub(crate) struct Weights(pub(super) text::Body<P, Staged>);
 
 /// Shares every host leaf.
 impl Clone for Weights {
     fn clone(&self) -> Self {
-        Self {
-            body: clone_host::<text::Body<P>>(&self.body),
-            capacity: self.capacity,
-        }
+        Self(clone_host::<text::Body<P>>(&self.0))
     }
 }
 
@@ -38,15 +32,8 @@ fn ignore_unused(loader: &mut Loader<'_>, checkpoint_layers: usize) {
 }
 
 impl Weights {
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub(crate) fn replace(&self, delta: &Delta) -> Result<Self, Error> {
-        Ok(Self {
-            body: replace_host::<text::Body<P>>(&self.body, delta)?,
-            capacity: self.capacity,
-        })
+        replace_host::<text::Body<P>>(&self.0, delta).map(Self)
     }
 
     /// Parses a partial weight update without requiring config documents.
@@ -63,21 +50,12 @@ impl Weights {
 
     /// Called at the pipeline root. The component scope remains strict even when used alone;
     /// in a full traversal its exact exclusions participate in the parent's strict accounting.
-    pub(crate) fn load(
-        loader: &mut Loader<'_>,
-        inputs: &Inputs,
-        capacity: usize,
-    ) -> Result<Self, Error> {
+    pub(crate) fn load(loader: &mut Loader<'_>, inputs: &Inputs) -> Result<Self, Error> {
         let config = inputs.text_encoder();
-        if !(1..=DEFAULT_MAX_TEXT).contains(&capacity)
-            || config
-                .positions()
-                .is_some_and(|positions| positions.get() < capacity)
-        {
+        if (config.positions()).is_some_and(|positions| positions.get() < DEFAULT_MAX_TEXT) {
             return Err(Error::Unsupported {
                 name: "text_encoder.capacity".into(),
-                reason: "text capacity must be in 1..=2048 and fit the checkpoint's position limit"
-                    .into(),
+                reason: format!("the checkpoint's position limit is below {DEFAULT_MAX_TEXT}"),
             });
         }
         let component = inputs.layout().text_encoder();
@@ -93,7 +71,6 @@ impl Weights {
                 })
             })
         })?;
-        let body = to_host::<text::Body<P>>(&staged)?;
-        Ok(Self { body, capacity })
+        to_host::<text::Body<P>>(&staged).map(Self)
     }
 }

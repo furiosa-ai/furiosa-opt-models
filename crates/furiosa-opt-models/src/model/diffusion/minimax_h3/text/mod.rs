@@ -1,15 +1,17 @@
 //! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
-use super::flight::{self, Flight};
+use super::{occupied, replicate};
 use crate::Error;
 use crate::checkpoint::config::kinds::minimax_h3::TextEncoder;
 use crate::checkpoint::{
-    borrow, clone_host, download, overwrite, overwrite_host, replace, replace_host, upload,
+    borrow, clone_host, download, host_to_hbm, overwrite, overwrite_host, replace, replace_host,
+    upload,
 };
 use crate::model::forward;
-use crate::tensor::{Staged, alias};
-use crate::work::block_on;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
+use crate::tensor::Staged;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    embeddings::Chips, packing::DEFAULT_MAX_TEXT, text,
+};
 use furiosa_opt_kernels::modules::language::Backbone;
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -17,13 +19,11 @@ use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::sync::Arc;
 
-use budget::Fit;
-pub(crate) use budget::Limits;
 use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
+use text::request::Prepared as HostPrompt;
 pub(crate) use weights::{Delta, Weights};
 
 mod budget;
-mod request;
 mod weights;
 
 type P = Parallel<4>;
@@ -35,75 +35,58 @@ pub(crate) struct Encoder {
     mask: Arc<DiagonalMask>,
     resident: Vec<text::Layer<P, Dram>>,
     streamed: Vec<text::Layer<P, Staged>>,
-    capacity: usize,
-    fit: Fit,
 }
 
 impl Encoder {
-    /// Primes encoder entries, measures HBM allocations, and uploads the fitting layer prefix.
-    pub(crate) fn from_prepared(
+    /// Primes encoder entries and uploads the layer prefix that fits beside a request of `request`
+    /// bytes a chip and the larger of an encoding and another component's `stage` bytes.
+    pub(crate) fn place(
         weights: Weights,
         device: &mut Device,
-        limits: Limits,
+        request: usize,
+        stage: usize,
     ) -> Result<Self, Error> {
-        let Weights { body, capacity } = weights;
-        let host_embedding = body.embedding;
-        let mut host_layers = Vec::from(body.body);
-        Loadable::<(&mut Device, &text::Embedding<P, &Dram>, &Tokens)>::load(forward, device)
-            .map_err(Error::device("text encoder"))?;
+        Loadable::<(&mut Device, &text::Embedding<P, &Dram>, &Tokens)>::load(forward, device)?;
         Loadable::<(
             &mut Device,
             &text::Layer<P, &Dram>,
             (HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask)),
-        )>::load(forward, device)
-        .map_err(Error::device("text encoder"))?;
-        let start = device.memory().usage().available;
-        let mask = diagonal_mask::<ChunkRows>();
+        )>::load(forward, device)?;
+        let mask = replicate(diagonal_mask::<ChunkRows>());
+        let mask: DiagonalMask = host_to_hbm(&mask, device, "mask")?;
         let [low, high] = ChunkRows::rotation(TextEncoder::ROPE_THETA);
-        let mask = block_on(mask.to_hbm(&mut device.pdma).into_future())
-            .map_err(Error::device("text encoder"))?;
-        let low = block_on(low.to_hbm(&mut device.pdma).into_future())
-            .map_err(Error::device("text encoder"))?;
-        let high = block_on(high.to_hbm(&mut device.pdma).into_future())
-            .map_err(Error::device("text encoder"))?;
-        let embedding = upload::<text::Embedding<P>>(&host_embedding, device)?;
-        drop(host_embedding);
-        let embedded = device.memory().usage().available;
-        let layer0 = upload::<text::Layer<P>>(&host_layers[0], device)?;
-        let layered = device.memory().usage().available;
-        let request_bytes = request::workspace_bytes(device)?;
-        let fixed = start
-            .checked_sub(embedded)
-            .ok_or_else(|| Error::Internal("encoder fixed allocation accounting changed".into()))?;
-        let layer = embedded
-            .checked_sub(layered)
-            .ok_or_else(|| Error::Internal("encoder layer allocation accounting changed".into()))?;
-        let fit = Fit::measured(
-            limits,
-            start,
-            fixed,
+        let rotation: RotationTable = (
+            host_to_hbm(&replicate(low), device, "rotation.low")?,
+            host_to_hbm(&replicate(high), device, "rotation.high")?,
+        );
+        let host = weights.0;
+        let embedding = upload::<text::Embedding<P>>(&host.embedding, device)?;
+        drop(host.embedding);
+        let mut layers = Vec::from(host.body);
+        let layer = budget::footprint::<text::Layer<P>>(&layers[0], device);
+        let prompt = [
+            HostPrompt::IMAGE_BYTES * Chips::SIZE,
+            HiddenChunk::size(),
+            HiddenChunk::size(),
+        ];
+        let encoding = budget::SLOTS * layer + occupied(device, prompt);
+        let resident = budget::resident(
+            device.memory().usage().available,
+            request + encoding.max(stage),
             layer,
-            request_bytes,
-            host_layers.len(),
+            layers.len(),
         )?;
-        let mut resident = Vec::with_capacity(fit.resident);
-        if fit.resident > 0 {
-            resident.push(layer0);
-            for host in &host_layers[1..fit.resident] {
-                resident.push(upload::<text::Layer<P>>(host, device)?);
-            }
-        } else {
-            drop(layer0);
-        }
-        let streamed = host_layers.split_off(fit.resident);
+        let streamed = layers.split_off(resident);
+        let resident = layers
+            .iter()
+            .map(|layer| upload::<text::Layer<P>>(layer, device))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             embedding,
-            rotation: Arc::new((low, high)),
+            rotation: Arc::new(rotation),
             mask: Arc::new(mask),
             resident,
             streamed,
-            capacity,
-            fit,
         })
     }
 
@@ -114,56 +97,28 @@ impl Encoder {
         device: &mut Device,
         tokens: &[i32],
     ) -> Result<HbmBuffer, Error> {
-        let prepared = request::Prepared::new(tokens, self.capacity)?;
-        let request = Arc::new(block_on(request::Request::upload(device, prepared))?);
-        let mut flight = Flight::new(Arc::clone(&request), 1);
-        {
-            let embedding = borrow::<text::Embedding<P>>(&self.embedding);
-            let (output, work) = flight::submit(device, embedding, forward, request.tokens())?;
-            flight.accepted(output.into_buffer(), work);
-        }
-        let mut next = if self.fit.resident == 0 {
-            Some(self.upload_streamed(device, 0)?)
-        } else {
-            None
+        let prompt = upload_prompt(device, tokens).await?;
+        let embedding = borrow::<text::Embedding<P>>(&self.embedding);
+        let work = launch(forward, (&mut *device, &embedding, &prompt)).submit();
+        let mut next = match self.resident.is_empty() {
+            true => Some(self.upload_streamed(device, 0)?),
+            false => None,
         };
-        let mut rows = flight.finish().await?;
+        let mut rows: HiddenChunk = work.await?;
         for at in 0..text::LAYERS {
-            let current = if at < self.resident.len() {
-                None
-            } else {
-                next.take()
-            };
-            let input: HiddenChunk = alias(&rows[0], ..)?;
-            let mut flight = Flight::new((rows, Arc::clone(&request), current), 1);
-            let (output, work) = {
-                let hbm = if at < self.resident.len() {
-                    &self.resident[at]
-                } else {
-                    flight
-                        .held_mut()
-                        .2
-                        .as_ref()
-                        .expect("streamed layer uploaded before launch")
-                };
-                let layer = borrow::<text::Layer<P>>(hbm);
-                flight::submit(
-                    device,
-                    layer,
-                    forward,
-                    (input, request.tokens(), (&*self.rotation, &*self.mask)),
-                )?
-            };
-            flight.accepted(output.into_buffer(), work);
-            if at + 1 >= self.resident.len() && at + 1 < text::LAYERS {
+            let streamed = next.take();
+            let layer = (self.resident.get(at).or(streamed.as_ref()))
+                .expect("a streamed layer is uploaded before its launch");
+            let layer = borrow::<text::Layer<P>>(layer);
+            let args = (rows, &prompt, (&*self.rotation, &*self.mask));
+            let work = launch(forward, (&mut *device, &layer, args)).submit();
+            if (self.resident.len()..text::LAYERS).contains(&(at + 1)) {
                 next = Some(self.upload_streamed(device, at + 1)?);
             }
-            rows = flight.finish().await?;
+            rows = work.await?;
         }
-        let bytes = request.rows() * text::Hidden::SIZE * size_of::<bf16>();
-        rows[0]
-            .alias(0..bytes)
-            .map_err(Error::device("text encoder"))
+        let bytes = tokens.len() * text::Hidden::SIZE * size_of::<bf16>();
+        Ok(rows.into_buffer().alias(..bytes)?)
     }
 
     pub(crate) fn replace(&self, delta: &Delta, device: &mut Device) -> Result<Self, Error> {
@@ -188,8 +143,6 @@ impl Encoder {
             mask: Arc::clone(&self.mask),
             resident,
             streamed,
-            capacity: self.capacity,
-            fit: self.fit,
         })
     }
 
@@ -213,16 +166,13 @@ impl Encoder {
             layers.push(download::<text::Layer<P>>(layer, device)?);
         }
         layers.extend(self.streamed.iter().map(clone_host::<text::Layer<P>>));
-        Ok(Weights {
-            body: Backbone {
-                embedding,
-                body: layers
-                    .try_into()
-                    .ok()
-                    .expect("resident and streamed layers make up the encoder"),
-            },
-            capacity: self.capacity,
-        })
+        Ok(Weights(Backbone {
+            embedding,
+            body: layers
+                .try_into()
+                .ok()
+                .expect("resident and streamed layers make up the encoder"),
+        }))
     }
 
     fn upload_streamed(
@@ -232,4 +182,13 @@ impl Encoder {
     ) -> Result<text::Layer<P, Dram>, Error> {
         upload::<text::Layer<P>>(&self.streamed[at - self.resident.len()], device)
     }
+}
+
+/// Uploads a prompt's checked IDs and panel count to every chip.
+async fn upload_prompt(device: &mut Device, tokens: &[i32]) -> Result<Tokens, Error> {
+    let prompt = HostPrompt::new(tokens, DEFAULT_MAX_TEXT)?;
+    let image = HostBuffer::from_vec(prompt.image().repeat(Chips::SIZE));
+    let storage = image.to_hbm(&mut device.pdma).await?;
+    let (_, tokens) = prompt.bind(&storage)?;
+    Ok(tokens)
 }

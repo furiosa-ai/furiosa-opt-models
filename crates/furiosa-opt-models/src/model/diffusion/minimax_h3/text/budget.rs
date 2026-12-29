@@ -1,101 +1,96 @@
-//! HBM-resident prefix selection from measured per-chip allocations, with a three-layer streaming
-//! window and enough transient space for either encoding or another pipeline stage.
+//! How many encoder layers stay in device memory beside everything a call may allocate.
 
 use crate::Error;
+use crate::tensor::{Staged, StagedTensor};
+use furiosa_opt_kernels::tensor::memory::{Map, Transfer, Visitor};
+use furiosa_opt_std::prelude::*;
+use std::convert::Infallible;
 
-/// A pipeline's encoder memory grant and other stages' maximum transient storage. Persistent
-/// weights and compiled-entry allocations are already placed before free memory is measured.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
-    pub bytes: usize,
-    pub beside: usize,
+/// Streamed layers a call may hold at once.
+pub(super) const SLOTS: usize = 3;
+
+/// Layers of `layer` bytes that fit in `available` bytes beside `reserved` ones, `layers` at most.
+pub(super) fn resident(
+    available: usize,
+    reserved: usize,
+    layer: usize,
+    layers: usize,
+) -> Result<usize, Error> {
+    let spare = available.checked_sub(reserved).ok_or_else(|| {
+        Error::OutOfMemory(format!(
+            "{available} free bytes/chip do not hold the {reserved} bytes that calls allocate"
+        ))
+    })?;
+    Ok(layers.min(spare / layer))
 }
 
-/// HBM-resident prefix selected from measured per-chip allocation costs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Fit {
-    pub resident: usize,
+/// Bytes a chip of `device` gives up for the leaves of `tree`, one allocation each.
+pub(super) fn footprint<T: Transfer>(tree: &T::In<Staged>, device: &Device) -> usize {
+    let mut footprint = Footprint {
+        alignment: device.memory().alignment(),
+        bytes: 0,
+    };
+    let Ok(_) = T::map::<Staged, Staged, _>(tree, &mut footprint);
+    footprint.bytes
 }
 
-impl Fit {
-    pub(super) fn measured(
-        limits: Limits,
-        available: usize,
-        fixed: usize,
-        layer: usize,
-        request: usize,
-        layers: usize,
-    ) -> Result<Self, Error> {
-        let invalid = || Error::InvalidInput("invalid encoder allocation measurements".into());
-        if layer == 0 || layers == 0 {
-            return Err(invalid());
-        }
-        let encoding = layer
-            .checked_mul(SLOTS)
-            .and_then(|n| n.checked_add(request))
-            .ok_or_else(invalid)?;
-        let peak = encoding.max(limits.beside);
-        let memory = available.min(limits.bytes);
-        let spare = memory.checked_sub(fixed).and_then(|n| n.checked_sub(peak)).ok_or_else(|| {
-            Error::OutOfMemory(
-                format!("{memory} bytes/chip do not hold {fixed} fixed encoder bytes beside {SLOTS} streamed layers of {layer} bytes and the request ({request} bytes), or other pipeline requests ({} bytes)", limits.beside))
-        })?;
-        let resident = layers.min(spare / layer);
-        Ok(Self { resident })
+struct Footprint {
+    alignment: usize,
+    bytes: usize,
+}
+
+impl Visitor for Footprint {
+    type Error = Infallible;
+
+    fn enter(&mut self, _: &'static str) {}
+
+    fn enter_element(&mut self, _: usize) {}
+
+    fn leave(&mut self) {}
+}
+
+impl<'a> Map<'a, Staged, Staged> for Footprint {
+    fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
+        &mut self,
+        from: &'a StagedTensor<D, Chip, Element>,
+    ) -> Result<StagedTensor<D, Chip, Element>, Infallible> {
+        let bytes = HbmTensor::<D, Chip, Element>::size() / Chip::SIZE;
+        self.bytes += bytes.next_multiple_of(self.alignment);
+        Ok(from.clone())
     }
 }
-
-const SLOTS: usize = 3;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensor::Image;
 
-    /// Budget boundaries: exact fit, one byte short, the other stage dominating,
-    /// and insufficient space for the streaming window. Values are bytes per chip.
+    /// An exact fit keeps a layer that one byte less does not, no more layers stay than there are,
+    /// and calls that do not fit are refused.
     #[test]
-    fn keeps_the_prefix_that_fits_beside_either_stage() {
-        let (fixed, layer, request) = (30, 10, 19);
-        for (memory, beside, resident) in [(109, 0, 3), (108, 0, 2), (119, 69, 2), (118, 69, 1)] {
-            let fit = Fit::measured(
-                Limits {
-                    bytes: memory,
-                    beside,
-                },
-                memory,
-                fixed,
-                layer,
-                request,
-                6,
-            )
-            .unwrap();
-            assert_eq!(fit.resident, resident);
+    fn keeps_the_layers_that_fit_beside_calls() {
+        for (available, layers) in [(79, 3), (78, 2), (49, 0), (1000, 6)] {
+            assert_eq!(resident(available, 49, 10, 6).unwrap(), layers);
         }
-        let fit = Fit::measured(
-            Limits {
-                bytes: 109,
-                beside: 0,
-            },
-            108,
-            fixed,
-            layer,
-            request,
-            6,
-        )
-        .unwrap();
-        assert_eq!(fit.resident, 2);
-        let error = Fit::measured(
-            Limits {
-                bytes: 78,
-                beside: 0,
-            },
-            78,
-            fixed,
-            layer,
-            request,
-            6,
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::OutOfMemory(_)));
+        assert!(matches!(
+            resident(48, 49, 10, 6),
+            Err(Error::OutOfMemory(_))
+        ));
+    }
+
+    /// A leaf counts what one upload of it takes from every chip.
+    #[test]
+    fn counts_the_bytes_an_upload_takes() -> Result<(), Error> {
+        axes![Out = 3, In = 100];
+        type Leaf = HbmTensor<bf16, m![1], m![Out, In]>;
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let image = Image::new(HostBuffer::zero(Out::SIZE * In::SIZE * 2), 1);
+        let host = StagedTensor::<bf16, m![1], m![Out, In]>::new(vec![image]);
+        let before = device.memory().usage().available;
+        let leaf = crate::checkpoint::upload::<Leaf>(&host, &mut device)?;
+        let taken = before - device.memory().usage().available;
+        assert_eq!(taken, footprint::<Leaf>(&host, &device));
+        drop(leaf);
+        Ok(())
     }
 }
