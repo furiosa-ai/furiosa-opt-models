@@ -15,15 +15,15 @@ import sglang  # noqa: F401
 from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder import speculative as drafting
+from furiosa_opt_sglang.decoder import draft as drafting
 from furiosa_opt_sglang.decoder import step as plugin
-from furiosa_opt_sglang.decoder.speculative import (
+from furiosa_opt_sglang.decoder.draft import (
     DraftRequest,
     DraftSession,
-    resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
+from furiosa_opt_sglang.decoder.speculative import resolve_mask_token
 
 BLOCKS = 32
 VOCABULARY = 5
@@ -188,58 +188,52 @@ def session_of(model: Model, mask: int | None = None) -> DraftSession:
     return DraftSession(model.cache, DEVICE, BLOCKS, VOCABULARY, mask)
 
 
-def propose(
-    session: DraftSession, model: Model, *requests: DraftRequest
-) -> tuple[tuple[int, ...], ...]:
+def propose(session: DraftSession, model: Model, *requests: DraftRequest) -> list[list[int]]:
     """The drafts of `requests` by the recorder."""
     causal = cast("engine.CausalLM[engine.device.Dram]", cast(object, model))
     return session.propose(causal, requests)
 
 
 @pytest.mark.parametrize(
-    ("tokens", "reusable", "count", "reason"),
+    ("tokens", "count", "reason"),
     [
-        ((1,), 0, -1, "draft count must be nonnegative"),
-        ((), 0, 1, "a draft request must contain at least one known token"),
-        ((1,), -1, 1, "reusable prefix length must lie within the known tokens"),
-        ((1,), 2, 1, "reusable prefix length must lie within the known tokens"),
+        ((1,), -1, "draft count must be nonnegative"),
+        ((), 1, "a draft request must contain at least one known token"),
     ],
-    ids=["negative-count", "empty-tokens", "negative-prefix", "long-prefix"],
+    ids=["negative-count", "empty-tokens"],
 )
-def test_refuses_invalid_draft_request(
-    tokens: tuple[int, ...], reusable: int, count: int, reason: str
-) -> None:
+def test_refuses_invalid_draft_request(tokens: tuple[int, ...], count: int, reason: str) -> None:
     """A malformed request is refused before the session plans a call."""
     with pytest.raises(ValueError) as error:
-        _ = DraftRequest("sequence", tokens, reusable, ((0,),), count)
+        _ = DraftRequest("sequence", tokens, ((0,),), count)
     assert str(error.value) == reason
 
 
 def test_drafts_follow_the_previous_draft(model: Model) -> None:
     """Without a mask each draft is the next call's token, whether the calls' rows adjoin or not."""
     requests = (
-        DraftRequest("first", (1, 2), 0, ((3,),), 3),
-        DraftRequest("second", (4,), 0, ((4,),), 1),
-        DraftRequest("third", (3,), 0, ((5,),), 3),
+        DraftRequest("first", (1, 2), ((3,),), 3),
+        DraftRequest("second", (4,), ((4,),), 1),
+        DraftRequest("third", (3,), ((5,),), 3),
     )
 
-    assert propose(session_of(model), model, *requests) == ((3, 4, 0), (0,), (4, 0, 1))
+    assert propose(session_of(model), model, *requests) == [[3, 4, 0], [0], [4, 0, 1]]
 
 
 def test_masked_positions_draft_in_the_calls_that_append_the_tokens(model: Model) -> None:
     """With a mask one call drafts from the last known token and from each mask after it."""
-    request = DraftRequest("sequence", (1, 2), 0, ((3,),), 3)
+    request = DraftRequest("sequence", (1, 2), ((3,),), 3)
 
-    assert propose(session_of(model, mask=3), model, request) == ((3, 4, 4),)
+    assert propose(session_of(model, mask=3), model, request) == [[3, 4, 4]]
     assert len(model.calls) == 1
 
 
 def test_session_rebuilds_prefix_after_block_table_change(model: Model) -> None:
     session = session_of(model)
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), ((3, 4),), 1))
     model.calls.clear()
     session.retire("sequence")
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 4), 3, ((8, 9),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 4), ((8, 9),), 1))
 
     request = model.calls[0][0]
     assert request.past == 0
@@ -250,9 +244,9 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
     """An append-only block-table extension preserves the already written draft prefix."""
     model.cache = cache_layout((2,))
     session = session_of(model, mask=3)
-    _ = propose(session, model, DraftRequest("sequence", (1, 2), 1, ((3,),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2), ((3,),), 1))
     model.calls.clear()
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 0), 2, ((3, 4),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 0), ((3, 4),), 1))
 
     assert model.calls[0][0].past == 2
     assert model.calls[0][0].blocks == ((3, 4),)
@@ -262,30 +256,51 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
 def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bool) -> None:
     """A recycled request ID and block ID cannot reuse the previous owner's draft prefix."""
     session = session_of(model)
-    _ = propose(session, model, DraftRequest("reused", (1, 2, 3), 2, ((7, 8),), 1))
+    _ = propose(session, model, DraftRequest("reused", (1, 2, 3), ((7, 8),), 1))
     if reset:
         session.reset()
     else:
         session.retire("reused")
     model.calls.clear()
-    _ = propose(session, model, DraftRequest("reused", (3, 2, 1, 0), 3, ((7, 8),), 1))
+    _ = propose(session, model, DraftRequest("reused", (3, 2, 1, 0), ((7, 8),), 1))
 
     assert model.calls[0][0].past == 0
 
 
 def test_session_reuses_only_the_known_prefix(model: Model) -> None:
-    """A cold cache replays input; a warm mask cache reuses the prefix the target guarantees."""
+    """A cold cache replays input; a warm mask cache reuses the prefix it wrote."""
     session = session_of(model, mask=3)
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), 2, ((3, 4),), 2))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), ((3, 4),), 2))
     assert model.calls[0][0].past == 0
     model.calls.clear()
 
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0), ((3, 4),), 2))
     assert model.calls[0][0].past == 3
+
+
+def test_session_retains_only_the_active_prefixes(model: Model) -> None:
+    """A request missing from a step's batch rebuilds its prefix when its ID returns."""
+    session = session_of(model)
+    kept = DraftRequest("kept", (1, 2, 3), ((3,),), 1)
+    dropped = DraftRequest("dropped", (1, 2, 3), ((4,),), 1)
+    _ = propose(session, model, kept, dropped)
     model.calls.clear()
 
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0), 0, ((3, 4),), 2))
-    assert model.calls[0][0].past == 0
+    session.retain(["kept"])
+    _ = propose(session, model, kept, dropped)
+
+    assert [row.past for row in model.calls[0]] == [2, 0]
+
+
+def test_session_refuses_a_malformed_batch(model: Model) -> None:
+    """A repeated request, or tables of another number of caches, reach no call."""
+    session = session_of(model)
+    request = DraftRequest("sequence", (1, 2), ((3,),), 1)
+    with pytest.raises(ValueError, match="each sequence at most once"):
+        _ = propose(session, model, request, request)
+    with pytest.raises(ValueError, match="got 2 request tables for 1 draft caches"):
+        _ = propose(session, model, DraftRequest("sequence", (1, 2), ((3,), (4,)), 1))
+    assert model.calls == []
 
 
 def test_session_rebuilds_after_failed_proposal(
@@ -293,7 +308,7 @@ def test_session_rebuilds_after_failed_proposal(
 ) -> None:
     """A failed draft call cannot leave prefix metadata that skips rebuilding its cache."""
     session = session_of(model)
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), ((3, 4),), 1))
 
     def fail(*_args: object) -> Tensor:
         raise RuntimeError("draft forward failed")
@@ -301,10 +316,10 @@ def test_session_rebuilds_after_failed_proposal(
     with monkeypatch.context() as patch:
         patch.setattr(Model, "forward", fail)
         with pytest.raises(RuntimeError, match="draft forward failed"):
-            _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2))
+            _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0), ((3, 4),), 2))
 
     model.calls.clear()
-    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0, 1), 4, ((3, 4),), 1))
+    _ = propose(session, model, DraftRequest("sequence", (1, 2, 3, 0, 1), ((3, 4),), 1))
 
     assert model.calls[0][0].past == 0
 
@@ -315,14 +330,14 @@ def test_session_refuses_a_model_of_another_cache_layout(model: Model) -> None:
     model.cache = cache_layout((32,))
 
     with pytest.raises(ValueError, match="cache layout differs"):
-        _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), 0, ((3,),), 1))
+        _ = propose(session, model, DraftRequest("sequence", (1, 2, 3), ((3,),), 1))
     assert model.calls == []
 
 
 def test_zero_drafts_skip_the_decoder(model: Model) -> None:
-    request = DraftRequest("sequence", (1,), 0, ((0,),), 0)
+    request = DraftRequest("sequence", (1,), ((0,),), 0)
 
-    assert propose(session_of(model), model, request) == ((),)
+    assert propose(session_of(model), model, request) == [[]]
     assert model.calls == []
 
 
@@ -335,14 +350,14 @@ def test_session_refuses_a_recurrent_cache(model: Model) -> None:
 
 def test_session_clips_drafts_to_remaining_context(model: Model) -> None:
     model.window = 5
-    request = DraftRequest("sequence", (1, 2, 3, 0), 0, ((0,),), 3)
+    request = DraftRequest("sequence", (1, 2, 3, 0), ((0,),), 3)
 
     assert len(propose(session_of(model), model, request)[0]) == 2
 
 
 def test_session_clips_drafts_to_every_cache_capacity(model: Model) -> None:
     model.cache = cache_layout((16, 8))
-    request = DraftRequest("sequence", (1, 2, 3, 0, 1), 0, ((10, 11), (20,)), 6)
+    request = DraftRequest("sequence", (1, 2, 3, 0, 1), ((10, 11), (20,)), 6)
 
     assert len(propose(session_of(model), model, request)[0]) == 4
     assert all(seq.blocks == request.blocks for call in model.calls for seq in call)
@@ -352,7 +367,7 @@ def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
     """More multi-row requests than a call's prompt slots take more calls, not a refused one."""
     model.rows, model.prompt_slots = 64, 8
     requests = tuple(
-        DraftRequest(f"sequence-{index}", (1, 2, 0), 0, ((index,),), 2) for index in range(9)
+        DraftRequest(f"sequence-{index}", (1, 2, 0), ((index,),), 2) for index in range(9)
     )
 
     drafts = propose(session_of(model, mask=3), model, *requests)
@@ -370,9 +385,9 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
     # The prompt fills the shared block, as prefix caching shares full blocks only.
     prompt = (*(1, 2, 0, 1) * 4, 1)
     requests = (
-        DraftRequest("first", prompt, 0, ((5, 6),), 2),
-        DraftRequest("second", prompt, 0, ((5, 7),), 2),
-        DraftRequest("other", prompt, 0, ((8, 9),), 2),
+        DraftRequest("first", prompt, ((5, 6),), 2),
+        DraftRequest("second", prompt, ((5, 7),), 2),
+        DraftRequest("other", prompt, ((8, 9),), 2),
     )
 
     drafts = propose(session_of(model, mask), model, *requests)

@@ -120,9 +120,9 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         Decoding("long", prompts[1], (slots - len(prompts[1])) // 2, tuple(range(128, 256))),
     )
 
-    checked: list[tuple[Decoding, tuple[int, ...]]] = []
+    checked: list[tuple[Decoding, list[int]]] = []
 
-    def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:
+    def check(requests: tuple[Decoding, ...], proposals: list[list[int]]) -> None:
         for request, tokens in zip(requests, proposals, strict=True):
             assert len(tokens) == request.drafts, (request.rid, tokens)
             checked.append((request, tokens))
@@ -178,7 +178,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     for request, tokens in checked:
         draft.reset()
-        assert draft.propose((request,)) == (tokens,), (request.rid, tokens)
+        assert draft.propose((request,)) == [tokens], (request.rid, tokens)
 
 
 if __name__ == "__main__":

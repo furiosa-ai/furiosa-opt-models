@@ -3,8 +3,6 @@
 - A proposer drafts each decoding request: a `Corpus` from the requests' own n-grams, a `Draft`
   from a draft model. A draft config with a mask token drafts the later positions in parallel;
   other checkpoints draft each position from the previous draft.
-- `DraftSession` owns a draft model's caches, which the target's block tables address, and the
-  leading tokens of each request it holds there.
 - `Worker` verifies every request's last token and drafts in one engine call, whose rows return the
   target's greedy tokens, and commits the matching drafts and the target's next token.
 """
@@ -12,8 +10,7 @@
 from __future__ import annotations
 
 import json
-from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, final, overload
@@ -34,15 +31,15 @@ import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
 from furiosa_opt_sglang.decoder.admit import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
 from furiosa_opt_sglang.decoder.cache import budget, integers
-from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
-from furiosa_opt_sglang.decoder.step import (
-    Inputs,
-    Sampled,
-    Token,
-    forward,
-    gather,
-    upload,
+from furiosa_opt_sglang.decoder.draft import (
+    DraftRequest,
+    DraftSession,
+    draft_device,
+    validate_draft_decoder,
+    validate_draft_vocabulary,
 )
+from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
+from furiosa_opt_sglang.decoder.step import Inputs, Sampled, forward
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Set
@@ -113,10 +110,6 @@ class Decoding:
     drafts: int
     # The request's cache blocks up to its last draft.
     blocks: tuple[int, ...]
-
-    @property
-    def cached(self) -> int:
-        return len(self.tokens) - 1
 
     @classmethod
     def parse(cls, request: Req, cached: int, room: int, blocks: tuple[int, ...]) -> Decoding:
@@ -451,7 +444,7 @@ class Draft:
             self._mask,
         )
 
-    def propose(self, requests: tuple[Decoding, ...]) -> tuple[tuple[int, ...], ...]:
+    def propose(self, requests: tuple[Decoding, ...]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
         draft, session = self._decoder, self._session
         if draft.loaded is None:
@@ -466,7 +459,6 @@ class Draft:
                 DraftRequest(
                     request.rid,
                     request.tokens,
-                    request.cached,
                     (request.blocks,),
                     request.drafts,
                 )
@@ -486,65 +478,6 @@ class Draft:
             self._session.reset()
 
 
-def draft_device(
-    target: engine.Device, requested: engine.Placement | None, parallelism: int
-) -> engine.Device:
-    """Reuse the target by default; explicit matches reuse it and disjoint chips open another.
-
-    Explicit placements must match `parallelism`; partial chip overlap is refused.
-    """
-    if requested is None:
-        return target
-    if len(requested.chips) != parallelism:
-        raise ValueError(
-            f"draft placement must provide {parallelism} chips; got {len(requested.chips)}"
-        )
-    if requested == target.placement:
-        return target
-    if set(requested.chips) & set(target.placement.chips):
-        raise ValueError(
-            f"draft placement {requested!r} overlaps target placement {target.placement!r}"
-        )
-    return engine.Device(requested)
-
-
-def paged_blocks(caches: Sequence[engine.decoder.cache.Spec], role: str) -> tuple[int, ...]:
-    """The block size of each paged cache, refusing any other kind of cache."""
-    sizes = tuple(
-        cache.block_size for cache in caches if isinstance(cache, engine.decoder.cache.Spec.Paged)
-    )
-    if not sizes or len(sizes) != len(caches):
-        raise ValueError(f"{role} decoder requires paged attention caches")
-    return sizes
-
-
-def validate_draft_decoder(
-    target: engine.decoder.Spec | engine.decoder.ClassifierSpec,
-    draft: engine.decoder.Spec,
-    context: int,
-) -> None:
-    """Require matching paged-cache blocks and a draft window of at least `context` positions."""
-    target_blocks = paged_blocks(target.cache, "target")
-    draft_blocks = paged_blocks(draft.cache, "draft")
-    if draft_blocks != target_blocks:
-        raise ValueError(
-            "target and draft cache block sizes differ "
-            f"(target {target_blocks}, draft {draft_blocks})"
-        )
-    if draft.window < context:
-        raise ValueError(
-            f"draft context window {draft.window} is shorter than required context {context}"
-        )
-
-
-def validate_draft_vocabulary(target: int, draft: int) -> None:
-    """Refuse a draft whose token IDs cannot index the target's vocabulary."""
-    if target != draft:
-        raise ValueError(
-            f"draft vocabulary size {draft} does not match target vocabulary size {target}"
-        )
-
-
 def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
     """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
     present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
@@ -561,272 +494,3 @@ def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | N
     if token is None or (type(token) is int and 0 <= token < vocabulary):
         return token
     raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")
-
-
-@dataclass(frozen=True, slots=True)
-class DraftRequest:
-    """One request's known tokens, maximum reusable prefix, cache tables and desired draft count."""
-
-    sequence: str
-    # Stable during one proposal; may expose CPU storage lazily.
-    tokens: Sequence[int]
-    reusable: int
-    blocks: tuple[tuple[int, ...], ...]
-    drafts: int
-
-    def __post_init__(self) -> None:
-        if self.drafts < 0:
-            raise ValueError("draft count must be nonnegative")
-        if len(self.tokens) < 1:
-            raise ValueError("a draft request must contain at least one known token")
-        if not 0 <= self.reusable <= len(self.tokens):
-            raise ValueError("reusable prefix length must lie within the known tokens")
-
-
-@dataclass(frozen=True, slots=True)
-class _Plan:
-    request: DraftRequest
-    start: int
-    count: int
-
-    @property
-    def end(self) -> int:
-        return len(self.request.tokens)
-
-    def sequence(self, run: _Run, kept: int) -> engine.decoder.Sequence:
-        """`run` of this plan in a call that returns its last `kept` rows."""
-        tables = [engine.decoder.cache.Table.paged(table) for table in self.request.blocks]
-        keep = range(run.length - kept, run.length)
-        return engine.decoder.Sequence(run.length, run.start, tables, keep=keep)
-
-
-@dataclass(frozen=True, slots=True)
-class _Run:
-    """Consecutive positions `start:start + length` of the plan at `index` in one call."""
-
-    index: int
-    start: int
-    length: int
-
-
-@final
-class DraftSession:
-    """The draft caches that framework block tables address, and the known-token prefix each
-    sequence has written into them.
-
-    Callers retire a sequence before replacing its tokens or blocks, and serialize proposals with
-    lifecycle changes. Without a mask each draft feeds the next call; with one, the drafts after the
-    first read the mask in the calls that append the known tokens.
-    """
-
-    def __init__(
-        self,
-        specs: Sequence[engine.decoder.cache.Spec],
-        device: engine.Device,
-        blocks: int,
-        vocabulary: int,
-        mask: int | None = None,
-    ) -> None:
-        """A session of `blocks` blocks of a cache of each of `specs`, for draft models on `device`
-        whose token IDs index `vocabulary`."""
-        self._sizes = paged_blocks(specs, "draft session")
-        self._device = device
-        self._vocabulary = vocabulary
-        self._mask = mask
-        self._specs = list(specs)
-        self._caches = [engine.decoder.Cache(spec, device, blocks) for spec in specs]
-        self._held: dict[str, int] = {}
-
-    def propose(
-        self, model: engine.CausalLM[engine.device.Dram], requests: Sequence[DraftRequest]
-    ) -> tuple[tuple[int, ...], ...]:
-        """Each request's drafts by `model` in input order, bounded by cache and window
-        capacity."""
-        limits = model.spec
-        if limits.cache != self._specs:
-            raise ValueError("the draft model's cache layout differs from the session's")
-        plans = self._plan(requests, limits)
-        # A failed decoder call may leave partial writes; retries must rebuild the prefix.
-        for plan in plans.values():
-            self.retire(plan.request.sequence)
-        drafted = self._append(plans, model, limits)
-        if self._mask is None:
-            self._draft_sequential(plans, drafted, model, limits)
-        return self._read_and_remember(requests, plans, drafted)
-
-    def retire(self, sequence: str) -> None:
-        """Forget a prefix before its request identity, tokens or block mapping are reused."""
-        _ = self._held.pop(sequence, None)
-
-    def retain(self, sequences: Sequence[str]) -> None:
-        """Keep prefixes only for sequence IDs the framework still owns."""
-        active = set(sequences)
-        self._held = {sequence: held for sequence, held in self._held.items() if sequence in active}
-
-    def reset(self) -> None:
-        """Forget all cached prefixes after the framework clears its cache pool."""
-        self._held.clear()
-
-    def _plan(
-        self, requests: Sequence[DraftRequest], limits: engine.decoder.Spec
-    ) -> dict[int, _Plan]:
-        if len({request.sequence for request in requests}) != len(requests):
-            raise ValueError("a drafting batch must contain each sequence at most once")
-        plans: dict[int, _Plan] = {}
-        for index, request in enumerate(requests):
-            if not request.drafts:
-                continue
-            if len(request.blocks) != len(self._sizes):
-                raise ValueError(
-                    f"got {len(request.blocks)} request tables for {len(self._sizes)} draft caches"
-                )
-            tables = zip(request.blocks, self._sizes, strict=True)
-            capacity = min(limits.window, *(len(table) * size for table, size in tables))
-            # The last known row yields draft 1 without another cache slot. If `end == capacity`,
-            # it still fits. Recompute that row because rejection may replace its previous draft.
-            available = max(0, capacity - len(request.tokens) + 1)
-            count = min(request.drafts, available)
-            if not count:
-                continue
-            # Framework cache state bounds reuse but does not populate this session's draft cache.
-            held = self._held.get(request.sequence, 0)
-            start = min(held, request.reusable, len(request.tokens) - 1)
-            plans[index] = _Plan(request, start, count)
-        return plans
-
-    def _calls(
-        self,
-        plans: Mapping[int, _Plan],
-        runs: Sequence[_Run],
-        limits: engine.decoder.Spec,
-    ) -> Iterator[tuple[_Run, ...]]:
-        """`runs` split into the calls the model takes in order: within its rows and prompt slots,
-        and each cache slot written once a call, as requests sharing a prefix block would not."""
-        pending = deque(runs)
-        while pending:
-            rows, prompts = limits.rows, limits.prompt_slots
-            written: set[tuple[int, int]] = set()
-            call: list[_Run] = []
-            later: list[_Run] = []
-            while pending and rows:
-                run = pending.popleft()
-                length = min(run.length, rows)
-                if length > 1 and prompts == 0:
-                    length = 1
-                tables = plans[run.index].request.blocks
-                slots = {
-                    (cache, table[position // size] * size + position % size)
-                    for cache, (table, size) in enumerate(zip(tables, self._sizes, strict=True))
-                    for position in range(run.start, run.start + length)
-                }
-                if not written.isdisjoint(slots):
-                    later.append(run)
-                    continue
-                written |= slots
-                rows -= length
-                if length > 1 and prompts is not None:
-                    prompts -= 1
-                call.append(_Run(run.index, run.start, length))
-                if length < run.length:
-                    later.append(_Run(run.index, run.start + length, run.length - length))
-            pending.extendleft(reversed(later))
-            yield tuple(call)
-
-    def _append(
-        self,
-        plans: Mapping[int, _Plan],
-        model: engine.CausalLM[engine.device.Dram],
-        limits: engine.decoder.Spec,
-    ) -> dict[int, list[Token]]:
-        """Append each plan's unwritten tokens, then its masks, keeping the rows that draft."""
-        drafted: dict[int, list[Token]] = {index: [] for index in plans}
-        runs = tuple(
-            _Run(
-                index,
-                plan.start,
-                plan.end - plan.start + (plan.count - 1 if self._mask is not None else 0),
-            )
-            for index, plan in plans.items()
-        )
-        for call in self._calls(plans, runs, limits):
-            ids: list[int] = []
-            sequences: list[engine.decoder.Sequence] = []
-            owners: list[int] = []
-            for run in call:
-                plan = plans[run.index]
-                stop = run.start + run.length
-                ids.extend(
-                    int(plan.request.tokens[position])
-                    if self._mask is None or position < plan.end
-                    else self._mask
-                    for position in range(run.start, stop)
-                )
-                # The last known token and every mask after it draft one token each.
-                kept = max(0, min(run.length, stop - plan.end + 1))
-                sequences.append(plan.sequence(run, kept))
-                owners.extend([run.index] * kept)
-            tokens = upload(ids, self._vocabulary, self._device)
-            self._forward(model, tokens, sequences, owners, drafted)
-        return drafted
-
-    def _draft_sequential(
-        self,
-        plans: Mapping[int, _Plan],
-        drafted: dict[int, list[Token]],
-        model: engine.CausalLM[engine.device.Dram],
-        limits: engine.decoder.Spec,
-    ) -> None:
-        """Feed each plan's last draft into its next call until every plan has its drafts."""
-        widest = max((plan.count for plan in plans.values()), default=0)
-        for step in range(1, widest):
-            runs = tuple(
-                _Run(index, plan.end + step - 1, 1)
-                for index, plan in plans.items()
-                if plan.count > step
-            )
-            for call in self._calls(plans, runs, limits):
-                tokens = gather([drafted[run.index][-1] for run in call], self._device)
-                sequences = [plans[run.index].sequence(run, 1) for run in call]
-                self._forward(model, tokens, sequences, [run.index for run in call], drafted)
-
-    def _forward(
-        self,
-        model: engine.CausalLM[engine.device.Dram],
-        tokens: engine.Tensor[engine.device.Dram],
-        sequences: Sequence[engine.decoder.Sequence],
-        owners: Sequence[int],
-        drafted: Mapping[int, list[Token]],
-    ) -> None:
-        """Submit one call and append its output rows to the drafts of the plans in `owners`."""
-        batch = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
-        output = model.forward(self._device, self._caches, batch)
-        for row, index in enumerate(owners):
-            drafted[index].append(Token(output, row))
-
-    def _read_and_remember(
-        self,
-        requests: Sequence[DraftRequest],
-        plans: Mapping[int, _Plan],
-        drafted: Mapping[int, list[Token]],
-    ) -> tuple[tuple[int, ...], ...]:
-        # Kept rows from one call share its output tensor; transfer each output only once.
-        outputs = {id(row.output): row.output for rows in drafted.values() for row in rows}
-        hosts = {
-            identity: cast("NDArray[np.int32]", output.to_host(self._device).numpy())
-            for identity, output in outputs.items()
-        }
-        for index, plan in plans.items():
-            if len(drafted[index]) != plan.count:
-                raise RuntimeError(
-                    f"draft decoder returned {len(drafted[index])} rows "
-                    f"for sequence {plan.request.sequence!r}; expected {plan.count}"
-                )
-        proposed = {
-            index: tuple(int(hosts[id(row.output)][row.row]) for row in rows)
-            for index, rows in drafted.items()
-        }
-        for plan in plans.values():
-            # Mask rows occupy the speculative suffix; only known tokens survive the next step.
-            positions = plan.end + plan.count - 1 if self._mask is None else plan.end
-            self._held[plan.request.sequence] = positions
-        return tuple(proposed.get(index, ()) for index in range(len(requests)))

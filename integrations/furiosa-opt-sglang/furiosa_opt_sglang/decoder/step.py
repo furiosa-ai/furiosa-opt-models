@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby, islice
 from operator import itemgetter
-from typing import TYPE_CHECKING, TypeAlias, final
+from typing import TYPE_CHECKING, TypeAlias, TypeVar, final
 
 import numpy as np
 import torch
@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     # One engine call's output rows, with the (request, row) pair each holds.
     Output: TypeAlias = tuple[list[tuple[int, int]], engine.Tensor[engine.device.Dram]]
+
+Identity = TypeVar("Identity")
 
 
 def upload(
@@ -55,8 +57,8 @@ class Token:
 
 
 def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:
-    """The token operand of a call whose rows are `tokens`, already on `device`; consecutive rows
-    of one output are a view of it."""
+    """The selected `tokens` in order as a call's I32 input, without a copy through the host;
+    consecutive rows of one output are a view of it."""
     first = tokens[0]
     if all(
         token.output is first.output and token.row == first.row + offset
@@ -66,6 +68,19 @@ def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engi
     joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
     _ = device.copy([(token.operand(), joined[row : row + 1]) for row, token in enumerate(tokens)])
     return joined
+
+
+def read(
+    tokens: Mapping[Identity, Sequence[Token]], device: engine.Device
+) -> dict[Identity, list[int]]:
+    """Each sequence's `tokens` on `device` read to the host, in order; each call output is copied
+    once."""
+    outputs = {id(token.output): token.output for rows in tokens.values() for token in rows}
+    hosts = {key: output.to_host(device).numpy() for key, output in outputs.items()}
+    return {
+        sequence: [int(hosts[id(token.output)][token.row]) for token in rows]
+        for sequence, rows in tokens.items()
+    }
 
 
 @dataclass(frozen=True, slots=True)

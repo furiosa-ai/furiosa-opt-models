@@ -16,15 +16,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
+from furiosa_opt_sglang.decoder.draft import DraftRequest, DraftSession
 from furiosa_opt_sglang.decoder.model import Decoder
-from furiosa_opt_sglang.decoder.speculative import (
-    Decoding,
-    Draft,
-    DraftRequest,
-    DraftSession,
-    Speculative,
-    pinned,
-)
+from furiosa_opt_sglang.decoder.speculative import Decoding, Draft, Speculative, pinned
 from furiosa_opt_sglang.decoder.speculative import Worker as SpeculativeWorker
 
 
@@ -56,12 +50,10 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
         def retain(self, sequences: tuple[str, ...]) -> None:
             self.retained = sequences
 
-        def propose(
-            self, model: object, requests: tuple[DraftRequest, ...]
-        ) -> tuple[tuple[int, ...], ...]:
+        def propose(self, model: object, requests: tuple[DraftRequest, ...]) -> list[list[int]]:
             assert model is loaded
             self.requests = requests
-            return ((31, 32), (41,))
+            return [[31, 32], [41]]
 
         def retire(self, sequence: str) -> None:
             self.retired.add(sequence)
@@ -79,11 +71,11 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
         Decoding("second", (20,), 1, (7,)),
     )
 
-    assert draft.propose(requests) == ((31, 32), (41,))
+    assert draft.propose(requests) == [[31, 32], [41]]
     assert session.retained == ("first", "second")
     assert session.requests == (
-        DraftRequest("first", (10, 11, 12), 2, ((3, 4),), 2),
-        DraftRequest("second", (20,), 0, ((7,),), 1),
+        DraftRequest("first", (10, 11, 12), ((3, 4),), 2),
+        DraftRequest("second", (20,), ((7,),), 1),
     )
 
     draft.forget({"first"})
