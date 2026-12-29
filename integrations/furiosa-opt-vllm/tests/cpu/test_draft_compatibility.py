@@ -13,8 +13,8 @@ from vllm.engine.arg_utils import EngineArgs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.admit import Draft, Section, speculative
+from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.model import Decoder
-from furiosa_opt_vllm.decoder.speculative import Drafter
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig

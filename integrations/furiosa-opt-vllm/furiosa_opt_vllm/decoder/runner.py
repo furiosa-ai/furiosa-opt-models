@@ -233,8 +233,8 @@ class Runner:
     def synchronize(self) -> None:
         """Wait for the calls of the target and its draft model to end."""
         self.decoder.device.synchronize()
-        if (draft := self.selection.drafter) is not None:
-            draft.decoder.device.synchronize()
+        if (drafter := self.selection.drafter) is not None:
+            drafter.decoder.device.synchronize()
 
     def sleep(self, level: int) -> None:
         """Release the weights and the KV cache; level 1 keeps the weights in host memory."""
@@ -249,7 +249,7 @@ class Runner:
                 "sleeps only with enable_sleep_mode, which keeps the weights in host memory for "
                 "level 1",
             )
-        served, draft = self.decoder, self.selection.drafter
+        served, drafter = self.decoder, self.selection.drafter
         self.synchronize()
         for tag in reversed(TAGS):
             if tag not in tags or tag in self.asleep:
@@ -257,27 +257,27 @@ class Runner:
             match tag:
                 case "weights":
                     self.model = served.released(keep=keep)
-                    if draft is not None:
-                        draft.decoder = draft.decoder.released(keep=keep)
                 case "kv_cache":
                     if not self.caches:
                         raise RuntimeError("initialize_kv_cache must precede sleep mode")
                     self.caches = []
-                    if draft is not None:
-                        draft.session = None
+                case _:
+                    assert_never(tag)
+            if drafter is not None:
+                drafter.release(tag, keep=keep)
             self.asleep.add(tag)
 
     def wake_up(self, tags: Collection[str] | None) -> None:
         """Restore the memory of the sleeping `tags`, or of every sleeping tag."""
-        draft = self.selection.drafter
+        drafter = self.selection.drafter
         for tag in TAGS:
             if tag not in self.asleep or (tags is not None and tag not in tags):
                 continue
             match tag:
                 case "weights":
                     woken = self.decoder.woken()
-                    if draft is not None:
-                        draft.decoder = draft.decoder.woken()
+                    if drafter is not None:
+                        drafter.wake()
                     self.model = woken
                 case "kv_cache":
                     device, specs = self.decoder.device, self.decoder.model.spec.cache
@@ -289,6 +289,8 @@ class Runner:
                     except Exception:
                         self.caches = []
                         raise
+                case _:
+                    assert_never(tag)
             self.asleep.remove(tag)
         self.synchronize()
 
@@ -296,28 +298,23 @@ class Runner:
         """Load the awake weights, a draft model's with the target's, again from the checkpoints'
         files, into the device memory the served ones free first.
 
-        Files that cannot be opened keep the served weights. A failed load leaves none on the
-        device, and the decoders the ones they staged. The draft cache's held prefixes were computed
-        by the replaced weights, so drafting starts over from each request's first token."""
+        Files that cannot be opened keep the served weights. A failed load leaves the target none on
+        the device, and each decoder the ones it staged before."""
         if "weights" in self.asleep:
             raise RuntimeError("reload_weights requires awake weights; wake them up first")
-        served, draft = self.decoder, self.selection.drafter
+        served, drafter = self.decoder, self.selection.drafter
         staged = self.vllm_config.model_config.enable_sleep_mode
         source = served.reopened()
-        draft_source = None if draft is None else draft.decoder.reopened()
+        draft = None if drafter is None else drafter.decoder.reopened()
         # The load takes the served weights' memory: their calls end (vLLM does not pause its steps
         # for reload_weights), then their last reference drops.
         self.synchronize()
         self.model = released = served.released(keep=True)
         del served
-        if draft is not None:
-            draft.decoder = draft.decoder.released(keep=True)
-            if draft.session is not None:
-                draft.session.reset()
         loaded = released.placed(source, staged=staged)
-        if draft is not None and draft_source is not None:
+        if drafter is not None and draft is not None:
             try:
-                draft.decoder = draft.decoder.placed(draft_source, staged=staged)
+                drafter.reload(draft, staged=staged)
             except BaseException:
                 # The target's new weights leave with the draft's.
                 del loaded

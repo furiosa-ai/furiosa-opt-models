@@ -1,5 +1,6 @@
-"""`reload` of a target and its draft model: a failed draft load leaves no new weights on the device
-and every decoder the ones it staged, and a reload forgets the prefixes the draft cache held."""
+"""The memory of a target and its draft model: both sleep and wake by tag, a failed draft reload
+leaves no new weights on the device and every decoder the ones it staged, and a reload forgets the
+prefixes the draft cache held."""
 
 from __future__ import annotations
 
@@ -14,10 +15,10 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm.checkpoint import Location
 from furiosa_opt_vllm.decoder.admit import Draft
 from furiosa_opt_vllm.decoder.draft import DraftSession
+from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.runner import Causal
 from furiosa_opt_vllm.decoder.sampling import RejectionSampler, Speculation
-from furiosa_opt_vllm.decoder.speculative import Drafter
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -140,3 +141,27 @@ def test_forgets_held_prefixes_on_reload() -> None:
     assert drafter.decoder.loaded is not None
     assert drafter.decoder.staged is not draft_staged
     assert session.resets == 1
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["host-copy", "files"])
+def test_sleeps_and_wakes_the_draft_with_the_target(keep: bool) -> None:
+    """A tag moves both models' memory: the draft's weights wake from their staged copy or, without
+    one, its files, and its cache goes with the target's."""
+    run, drafter, *_ = runner(draft_fails=False)
+    for held in (run.decoder, drafter.decoder):
+        model = cast(Model, cast(object, held.model))
+        object.__setattr__(held, "staged", Staged(model))
+    copy = drafter.decoder.staged
+    run.caches = [cast("engine.decoder.Cache", object())]
+
+    run.release(["weights", "kv_cache"], keep=keep)
+
+    assert run.decoder.loaded is None and drafter.decoder.loaded is None
+    assert drafter.decoder.staged is (copy if keep else None)
+    assert drafter.session is None
+
+    run.wake_up(["weights"])
+
+    assert run.decoder.loaded is not None and drafter.decoder.loaded is not None
+    assert drafter.decoder.staged is not None
+    assert drafter.session is None and run.asleep == {"kv_cache"}

@@ -25,7 +25,7 @@ from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
 from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
 
 from furiosa_opt_vllm.decoder.admit import Draft, Method
-from furiosa_opt_vllm.decoder.speculative import Drafter
+from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.step import read
 
 if TYPE_CHECKING:

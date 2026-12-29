@@ -7,7 +7,7 @@ or context window."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, assert_never, cast
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
@@ -29,7 +29,8 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    from furiosa_opt_vllm.decoder.admit import Draft
+    from furiosa_opt_vllm.decoder.admit import Draft, Root
+    from furiosa_opt_vllm.decoder.runner import Tag
 
 
 def tokenizer_vocabulary(config: ModelConfig) -> Mapping[str, int]:
@@ -53,7 +54,6 @@ class Drafter:
     draft: Draft
     # None before the target's cache is sized, and while sleep mode released the draft's.
     session: DraftSession | None = None
-    blocks: int = 0
     # The runner's live requests, so that each proposal reads current block tables.
     requests: Mapping[str, CachedRequestState] = field(default_factory=dict)
 
@@ -118,11 +118,32 @@ class Drafter:
     def allocate(self, blocks: int, requests: Mapping[str, CachedRequestState]) -> None:
         """Give the draft model an empty cache of `blocks` blocks, which the block tables of
         `requests` address."""
-        self.blocks, self.requests = blocks, requests
-        decoder = self.decoder
+        self.requests, decoder = requests, self.decoder
         self.session = DraftSession(
             decoder.model.spec.cache, decoder.device, blocks, decoder.vocabulary, self.draft.mask
         )
+
+    def release(self, tag: Tag, *, keep: bool) -> None:
+        """Drop the device memory `tag` names; `keep` leaves the weights staged in host memory."""
+        match tag:
+            case "weights":
+                self.decoder = self.decoder.released(keep=keep)
+            case "kv_cache":
+                self.session = None
+            case _:
+                assert_never(tag)
+
+    def wake(self) -> None:
+        """Put the released weights back on the device; `allocate` gives them a cache again."""
+        self.decoder = self.decoder.woken()
+
+    def reload(self, source: Root[engine.host.Storage], *, staged: bool) -> None:
+        """Replace the served weights by those of `source`, and forget the prefixes they cached. A
+        failed load leaves none on the device, and the ones staged before in host memory."""
+        self.decoder = self.decoder.released(keep=True)
+        if self.session is not None:
+            self.session.reset()
+        self.decoder = self.decoder.placed(source, staged=staged)
 
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> list[list[int]]:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
