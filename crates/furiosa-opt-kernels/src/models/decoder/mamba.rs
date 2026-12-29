@@ -1,15 +1,13 @@
-//! Mamba, by published size: a size's [`Geometry`] declares its dimensions.
+//! Mamba: a decoder whose layers scan a selective state space.
 //!
-//! - Every size's mixer is twice as wide as its rows, with a 16-feature state, a 4-tap causal
-//!   convolution, and time steps projected through `ceil(hidden_size / 16)` features.
-//! - Every size's head reads its embedding's table, and its residual rows stay in FP32.
+//! - The mixer is twice as wide as its rows, with a 16-feature state, a 4-tap causal convolution,
+//!   and time steps projected through `ceil(hidden_size / 16)` features.
+//! - The head reads the embedding's table, and the residual rows stay in FP32.
 
 use crate::Module;
 use crate::modules::recurrent::Gate;
 use crate::modules::recurrent::{Convolution, InputProjection};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::attention::geometry;
-use crate::ops::normalization::RmsNorm;
 use crate::ops::{
     embedding::Lookup,
     linear::Affine,
@@ -17,43 +15,10 @@ use crate::ops::{
     pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
     recurrent::SelectiveScan,
 };
-use crate::tensor::Weight;
 pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-/// A published size of a recurrent decoder: its axes and the config values its type fixes.
-pub trait Geometry {
-    /// Features of a row: `hidden_size`.
-    type Hidden: AxisName;
-    /// Rows of the embedding and of the head as compiled: `vocab_size` tokens at most.
-    type Vocabulary: AxisName;
-    /// `num_hidden_layers` layers of `L`.
-    type Layers<L>;
-    /// A norm of `W` features of memory `X` with the size's `layer_norm_epsilon`.
-    type Norm<W: AxisName, X: Memory>;
-
-    /// The hub spelling of the size, as `"130m"`.
-    const SIZE: &'static str;
-    /// The model type whose classes the size is of, as `"mamba"`.
-    const MODEL_TYPE: &'static str;
-    /// `num_hidden_layers`.
-    const LAYERS: usize;
-    /// `layer_norm_epsilon`, as the bits of the FP32 nearest to it.
-    const EPSILON: usize;
-    /// `tie_word_embeddings`: the head reads the embedding's table.
-    const TIED_EMBEDDINGS: bool;
-}
-
-/// A causal language model of size `G`: the backbone, then the head that reads its rows.
-#[derive(DeviceSend)]
-pub struct ForCausalLM<G: Geometry, Backbone, Head> {
-    pub size: PhantomData<G>,
-    pub backbone: Backbone,
-    pub lm_head: Head,
-}
 
 pub type Model<
     Vocabulary,
@@ -252,10 +217,7 @@ pub type State<Width, Kernel, Recurrence> = recurrent::Ssm<
     HbmTensor<f32, m![1], m![Width, Recurrence]>,
 >;
 
-/// A published Mamba checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
-/// The axes every Mamba size shares, and those its rows' width fixes.
+/// The mixer's axes, and those its rows' width fixes.
 pub mod axis {
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
@@ -280,75 +242,4 @@ pub mod axis {
         const NAME: Ident = Ident::new("Rank");
         const SIZE: usize = H::SIZE.div_ceil(16);
     }
-}
-
-/// The norm of every Mamba size: `layer_norm_epsilon` 1e-5.
-type MambaNorm<W, X> =
-    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-impl Geometry for Size<"130m"> {
-    const SIZE: &'static str = "130m";
-    const MODEL_TYPE: &'static str = "mamba";
-    type Hidden = geometry::Hidden<768>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
-
-    const LAYERS: usize = 24;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
-}
-
-impl Geometry for Size<"370m"> {
-    const SIZE: &'static str = "370m";
-    const MODEL_TYPE: &'static str = "mamba";
-    type Hidden = geometry::Hidden<1024>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
-
-    const LAYERS: usize = 48;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
-}
-
-impl Geometry for Size<"790m"> {
-    const SIZE: &'static str = "790m";
-    const MODEL_TYPE: &'static str = "mamba";
-    type Hidden = geometry::Hidden<1536>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
-
-    const LAYERS: usize = 48;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
-}
-
-impl Geometry for Size<"1.4b"> {
-    const SIZE: &'static str = "1.4b";
-    const MODEL_TYPE: &'static str = "mamba";
-    type Hidden = geometry::Hidden<2048>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
-
-    const LAYERS: usize = 48;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
-}
-
-impl Geometry for Size<"2.8b"> {
-    const SIZE: &'static str = "2.8b";
-    const MODEL_TYPE: &'static str = "mamba";
-    type Hidden = geometry::Hidden<2560>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MambaNorm<W, X>;
-
-    const LAYERS: usize = 64;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
 }

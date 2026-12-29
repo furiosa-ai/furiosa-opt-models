@@ -1802,13 +1802,16 @@ pub(crate) mod bamba {
 
 pub(crate) mod mamba {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::mamba::{Geometry, Size, axis};
+    use furiosa_opt_kernels::models::decoder::mamba::{Model, axis};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use serde_json::Value;
     use std::io;
 
-    /// What a Mamba checkpoint's config declares that its size fixes, and the features Mamba does
+    /// `layer_norm_epsilon` 1e-5, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+    /// What a Mamba checkpoint's config declares that the model fixes, and the features Mamba does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -1838,20 +1841,27 @@ pub(crate) mod mamba {
         residual_in_fp32: Option<bool>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<W: AxisName, const LAYERS: usize> Family
+        for Model<
+            axis::Vocabulary,
+            W,
+            axis::Intermediate<W>,
+            axis::Kernel,
+            axis::State,
+            axis::Rank<W>,
+            LAYERS,
+        >
     {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows, and none of the features Mamba does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let hidden = <Self as Geometry>::Hidden::SIZE;
-            let rank = axis::Rank::<<Self as Geometry>::Hidden>::SIZE;
+            let hidden = W::SIZE;
+            let rank = axis::Rank::<W>::SIZE;
             let declared_rank = match &config.time_step_rank {
                 Some(Value::String(auto)) if auto == "auto" => Some(rank),
                 Some(declared) => declared
@@ -1861,15 +1871,11 @@ pub(crate) mod mamba {
             };
             let fixed = [
                 ("hidden_size", Some(config.hidden_size), hidden),
-                (
-                    "num_hidden_layers",
-                    Some(config.num_hidden_layers),
-                    Self::LAYERS,
-                ),
+                ("num_hidden_layers", Some(config.num_hidden_layers), LAYERS),
                 (
                     "expand",
                     Some(config.expand.unwrap_or(2)),
-                    axis::Intermediate::<<Self as Geometry>::Hidden>::SIZE / hidden,
+                    axis::Intermediate::<W>::SIZE / hidden,
                 ),
                 (
                     "state_size",
@@ -1889,27 +1895,26 @@ pub(crate) mod mamba {
             {
                 let declared = declared.map_or("not a count".into(), |count| count.to_string());
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = axis::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             let epsilon = config.layer_norm_epsilon.unwrap_or(1e-5);
-            if (epsilon as f32).to_bits() as usize != Self::EPSILON {
+            if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "layer_norm_epsilon: {epsilon}, another than the size's"
+                    "layer_norm_epsilon: {epsilon}, another than the model's"
                 )));
             }
             let tied = config.tie_word_embeddings.unwrap_or(true);
-            if tied != Self::TIED_EMBEDDINGS {
+            if !tied {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {tied}, the size ties: {}",
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {tied}, the model ties: true"
                 )));
             }
             let features = [
@@ -1932,7 +1937,7 @@ pub(crate) mod mamba {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
@@ -1940,13 +1945,15 @@ pub(crate) mod mamba {
 
 pub(crate) mod mamba2 {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::mamba::Geometry;
-    use furiosa_opt_kernels::models::decoder::mamba2::{Size, TIME_STEP_LIMIT, axis};
+    use furiosa_opt_kernels::models::decoder::mamba2::{Model, TIME_STEP_LIMIT, axis};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 
-    /// What a Mamba2 checkpoint's config declares that its size fixes, and the features Mamba2 does
+    /// `layer_norm_epsilon` 1e-5, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+    /// What a Mamba2 checkpoint's config declares that the model fixes, and the features Mamba2 does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -1983,22 +1990,30 @@ pub(crate) mod mamba2 {
         time_step_limit: Option<[serde_json::Number; 2]>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<W: AxisName, const LAYERS: usize> Family
+        for Model<
+            axis::Vocabulary,
+            W,
+            axis::Intermediate,
+            axis::Kernel,
+            axis::State,
+            axis::Groups,
+            axis::Heads,
+            LAYERS,
+        >
     {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows, and none of the features Mamba2 does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let hidden = <Self as Geometry>::Hidden::SIZE;
+            let hidden = W::SIZE;
             let fixed = [
                 ("hidden_size", config.hidden_size, hidden),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 (
                     "expand",
                     config.expand.unwrap_or(2),
@@ -2023,27 +2038,26 @@ pub(crate) mod mamba2 {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = axis::Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             let epsilon = config.layer_norm_epsilon.unwrap_or(1e-5);
-            if (epsilon as f32).to_bits() as usize != Self::EPSILON {
+            if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "layer_norm_epsilon: {epsilon}, another than the size's"
+                    "layer_norm_epsilon: {epsilon}, another than the model's"
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if !config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: true",
+                    config.tie_word_embeddings
                 )));
             }
             let limit = config.time_step_limit.as_ref().map(|bounds| {
@@ -2079,7 +2093,7 @@ pub(crate) mod mamba2 {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }

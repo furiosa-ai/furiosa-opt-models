@@ -1,18 +1,16 @@
-//! Mamba2, by published size: a size's [`Geometry`] declares its dimensions.
+//! Mamba2: a decoder whose layers scan a state space in heads.
 //!
-//! - Every size's mixer is twice as wide as its rows, in heads of 64 features scanned over one
-//!   group's 128-feature state, after a 4-tap causal convolution; no time step is clamped.
-//! - The published size's head reads its embedding's table, and its residual rows stay in FP32.
+//! - The mixer is twice as wide as its rows, in heads of 64 features scanned over one group's
+//!   128-feature state, after a 4-tap causal convolution; no time step is clamped.
+//! - The head reads the embedding's table, and the residual rows stay in FP32.
 
-use super::mamba::{Body, CastEmbedding, Geometry, Head, ResidualBranch};
+use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
 use crate::modules::recurrent::RmsNormGated;
 use crate::modules::recurrent::{
     Channels, Convolution, ConvolutionWindow, InputProjection, Projected,
 };
 use crate::modules::{language, recurrent, residual};
-use crate::ops::attention::geometry;
-use crate::ops::normalization::RmsNorm;
 use crate::ops::{
     embedding::Lookup,
     linear::Affine,
@@ -20,8 +18,6 @@ use crate::ops::{
     pointwise::{add::Add, clamp::Clamp, softplus::Softplus},
     recurrent::SelectiveScan,
 };
-use crate::tensor::Weight;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -193,10 +189,7 @@ pub type State<Intermediate, Kernel, Recurrence, Groups, Heads, Head> = recurren
     HbmTensor<f32, m![1], m![Heads, Head, Recurrence]>,
 >;
 
-/// A published Mamba2 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
-/// The mixer axes of the published size.
+/// The mixer's axes over rows of 768 features.
 pub mod axis {
     use furiosa_opt_std::prelude::*;
 
@@ -209,21 +202,4 @@ pub mod axis {
         Kernel = 4,
         Vocabulary = 50288
     ];
-}
-
-/// `layer_norm_epsilon` 1e-5, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-impl Geometry for Size<"130m"> {
-    const SIZE: &'static str = "130m";
-    const MODEL_TYPE: &'static str = "mamba2";
-    type Hidden = geometry::Hidden<768>;
-    type Vocabulary = axis::Vocabulary;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> =
-        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-    const LAYERS: usize = 24;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = true;
 }

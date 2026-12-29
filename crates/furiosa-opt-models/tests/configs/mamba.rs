@@ -1,9 +1,10 @@
-//! Each Mamba size parses its own published config and refuses another size's and what it does not
+//! Each Mamba model parses its own published config and refuses another's and what it does not
 //! serve.
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::mamba::Size;
+use furiosa_opt_kernels::models::decoder::mamba::{Model, axis};
+use furiosa_opt_kernels::ops::attention::geometry::Hidden;
 use serde_json::json;
 
 use super::{Published, accepts, refuses_by_difference};
@@ -29,105 +30,116 @@ const MAMBA_1_4B: Published = Published::new(
     "6e46eae61c27280517feef46f536d16b91076f08",
 );
 
-/// Each size parses its published checkpoint's config and refuses every other size's by a field
+/// The model of `LAYERS` layers over rows of `W` features.
+type Rows<const W: usize, const LAYERS: usize> = Model<
+    axis::Vocabulary,
+    Hidden<W>,
+    axis::Intermediate<Hidden<W>>,
+    axis::Kernel,
+    axis::State,
+    axis::Rank<Hidden<W>>,
+    LAYERS,
+>;
+
+/// Each model parses its published checkpoint's config and refuses every other's by a field
 /// they differ in, with both values.
 #[test]
-fn sizes_read_their_published_configs() {
-    let sizes = [
-        (accepts::<Size<"130m">> as fn(&_) -> _, MAMBA_130M.config()),
-        (accepts::<Size<"370m">>, MAMBA_370M.config()),
-        (accepts::<Size<"790m">>, MAMBA_790M.config()),
-        (accepts::<Size<"1.4b">>, MAMBA_1_4B.config()),
-        (accepts::<Size<"2.8b">>, MAMBA_2_8B.config()),
+fn models_read_their_published_configs() {
+    let models = [
+        (accepts::<Rows<768, 24>> as fn(&_) -> _, MAMBA_130M.config()),
+        (accepts::<Rows<1024, 48>>, MAMBA_370M.config()),
+        (accepts::<Rows<1536, 48>>, MAMBA_790M.config()),
+        (accepts::<Rows<2048, 48>>, MAMBA_1_4B.config()),
+        (accepts::<Rows<2560, 64>>, MAMBA_2_8B.config()),
     ];
-    for (i, (parse, own)) in sizes.iter().enumerate() {
-        for (j, (_, config)) in sizes.iter().enumerate() {
+    for (i, (parse, own)) in models.iter().enumerate() {
+        for (j, (_, config)) in models.iter().enumerate() {
             match (i == j, parse(config)) {
                 (true, Ok(())) => {}
                 (false, Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
                     refuses_by_difference(&error, config, own);
                 }
-                (own, result) => panic!("size {i}, config {j} (own: {own}): {result:?}"),
+                (own, result) => panic!("model {i}, config {j} (own: {own}): {result:?}"),
             }
         }
     }
 }
 
-/// A config the size does not serve is refused, each case by its kind and reason; a time step
-/// rank spelled `auto` is the size's.
+/// A config the model does not serve is refused, each case by its kind and reason; a time step
+/// rank spelled `auto` is the model's.
 #[test]
-fn size_refuses_what_it_does_not_serve() {
+fn model_refuses_what_it_does_not_serve() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = MAMBA_130M.config();
     let mut auto = published.clone();
     auto["time_step_rank"] = json!("auto");
-    accepts::<Size<"130m">>(&auto).unwrap();
+    accepts::<Rows<768, 24>>(&auto).unwrap();
     let cases = [
         (
             "num_hidden_layers",
             json!(48),
             InvalidData,
-            "num_hidden_layers: 48, the size 130m holds 24",
+            "num_hidden_layers: 48, the model holds 24",
         ),
         (
             "expand",
             json!(4),
             InvalidData,
-            "expand: 4, the size 130m holds 2",
+            "expand: 4, the model holds 2",
         ),
         (
             "state_size",
             json!(64),
             InvalidData,
-            "state_size: 64, the size 130m holds 16",
+            "state_size: 64, the model holds 16",
         ),
         (
             "conv_kernel",
             json!(3),
             InvalidData,
-            "conv_kernel: 3, the size 130m holds 4",
+            "conv_kernel: 3, the model holds 4",
         ),
         (
             "time_step_rank",
             json!(64),
             InvalidData,
-            "time_step_rank: 64, the size 130m holds 48",
+            "time_step_rank: 64, the model holds 48",
         ),
         (
             "time_step_rank",
             json!("wide"),
             InvalidData,
-            "time_step_rank: not a count, the size 130m holds 48",
+            "time_step_rank: not a count, the model holds 48",
         ),
         (
             "hidden_size",
             json!(1024),
             InvalidData,
-            "hidden_size: 1024, the size 130m holds 768",
+            "hidden_size: 1024, the model holds 768",
         ),
         (
             "vocab_size",
             json!(50432),
             InvalidData,
-            "vocab_size: 50432, the size compiles 50280 rows",
+            "vocab_size: 50432, the model compiles 50280 rows",
         ),
         (
             "vocab_size",
             json!(0),
             InvalidData,
-            "vocab_size: 0, the size compiles 50280 rows",
+            "vocab_size: 0, the model compiles 50280 rows",
         ),
         (
             "layer_norm_epsilon",
             json!(1e-6),
             InvalidData,
-            "layer_norm_epsilon: 0.000001, another than the size's",
+            "layer_norm_epsilon: 0.000001, another than the model's",
         ),
         (
             "tie_word_embeddings",
             json!(false),
             InvalidData,
-            "tie_word_embeddings: false, the size ties: true",
+            "tie_word_embeddings: false, the model ties: true",
         ),
         (
             "hidden_act",
@@ -157,7 +169,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = accepts::<Size<"130m">>(&document).unwrap_err();
+        let error = accepts::<Rows<768, 24>>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }
