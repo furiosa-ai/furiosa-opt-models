@@ -3,7 +3,7 @@
 
 use crate::Error;
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
-use crate::models::{Parameters, Tree};
+use crate::models::Parameters;
 use crate::tensor::{Tensor, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
@@ -36,7 +36,7 @@ pub(crate) trait Erased<Args: Arguments, Output>: Send + Sync {
 }
 
 /// A model `M` and the function that runs its calls.
-pub(crate) struct Model<M: Tree, F> {
+pub(crate) struct Model<M: Transfer, F> {
     pub(crate) parameters: Parameters<M>,
     pub(crate) forward: F,
 }

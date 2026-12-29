@@ -25,7 +25,7 @@ pub(crate) use metadata::viewed;
 pub use metadata::{Metadata, Place};
 pub(crate) use model::Lifecycle;
 pub use model::Model;
-pub(crate) use parameters::{Parameters, Tree, Update};
+pub(crate) use parameters::Parameters;
 
 use furiosa_opt_kernels::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend, device};

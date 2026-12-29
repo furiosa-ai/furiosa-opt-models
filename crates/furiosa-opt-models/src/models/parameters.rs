@@ -1,11 +1,3 @@
-//! The parameters of a root in whichever memory they are in.
-//!
-//! - A [`Tree`] is what a device holds of a model, and says how it moves to and from the other
-//!   memories; every weight tree is one, as is the partly streamed H3 pipeline.
-//! - An [`Update`] is a `Tree` that takes new values of some of its leaves.
-//! - [`Parameters`] refuse a write to weights that another root aliases or that a failed write may
-//!   have torn.
-
 use crate::Error;
 use crate::checkpoint::{
     self, Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer, transfer,
@@ -15,46 +7,39 @@ use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::Device;
 use std::sync::Arc;
 
-/// The refusal of an overwrite of weights that another handle shares.
 pub(super) const SHARED: &str =
     "device weights are shared with another handle; use replace instead";
 
-/// The parameters of a model `M` in the memory they are in, and how a checkpoint stores them.
-pub(crate) struct Parameters<M: Tree> {
-    state: State<M>,
-    /// Shared by all parameters that may alias a leaf of these on a device.
+pub(crate) struct Parameters<M: Transfer> {
+    weights: Weights<M>,
     ownership: Arc<()>,
-    /// Whether a failed overwrite may have torn the loaded ones.
     poisoned: bool,
-    /// The prefix a checkpoint stores them under.
     scope: &'static str,
-    /// What a load quantizes the projections of a BF16 checkpoint to.
     quantization: Option<Quantization>,
     read: Read<M>,
 }
 
-enum State<M: Tree> {
-    /// A checkpoint none of them is read from yet.
+enum Weights<M: Transfer> {
     Storage(Arc<Checkpoint>),
-    Host(M::Staged),
+    Host(M::In<Host>),
     Dram(M),
 }
 
-/// Reads every parameter of a model from a checkpoint, under a prefix and quantized as asked.
-type Read<M> =
-    fn(&Checkpoint, &'static str, Option<Quantization>) -> Result<<M as Tree>::Stored, Error>;
+type Read<M> = fn(
+    &Checkpoint,
+    &'static str,
+    Option<Quantization>,
+) -> Result<<M as Transfer>::In<Storage>, Error>;
 
-impl<M> Parameters<M>
-where
-    M: Transfer<In<Dram> = M>,
-    M::In<Storage>: Load,
-{
-    /// The parameters `checkpoint` stores under `scope`, none of them read yet.
+impl<M: Transfer<In<Dram> = M>> Parameters<M> {
     pub(crate) fn new(
         checkpoint: Checkpoint,
         scope: &'static str,
         quantization: Option<Quantization>,
-    ) -> Self {
+    ) -> Self
+    where
+        M::In<Storage>: Load,
+    {
         Self {
             quantization,
             ..Self::read_by(checkpoint, scope, |checkpoint, scope, quantization| {
@@ -64,14 +49,10 @@ where
             })
         }
     }
-}
 
-impl<M: Tree> Parameters<M> {
-    /// The parameters `read` finds under `scope`, for a checkpoint of another form than `new`
-    /// reads.
     pub(crate) fn read_by(checkpoint: Checkpoint, scope: &'static str, read: Read<M>) -> Self {
         Self {
-            state: State::Storage(checkpoint.into()),
+            weights: Weights::Storage(checkpoint.into()),
             ownership: Arc::default(),
             poisoned: false,
             scope,
@@ -80,56 +61,55 @@ impl<M: Tree> Parameters<M> {
         }
     }
 
-    /// Loaded parameters, for tests that read no checkpoint.
     #[cfg(test)]
     pub(crate) fn placed(tree: M) -> Self {
         Self {
-            state: State::Dram(tree),
+            weights: Weights::Dram(tree),
             ..Self::read_by(Checkpoint::default(), "", |_, _, _| {
                 unreachable!("the parameters are loaded")
             })
         }
     }
 
-    /// The loaded parameters, refused once a failed overwrite may have torn them.
     pub(crate) fn loaded(&self) -> Result<&M, Error> {
-        match &self.state {
-            State::Dram(_) if self.poisoned => Err(Error::Device(furiosa_opt_std::Error::Poisoned)),
-            State::Dram(tree) => Ok(tree),
-            State::Storage(_) | State::Host(_) => {
+        match &self.weights {
+            Weights::Dram(_) if self.poisoned => {
+                Err(Error::Device(furiosa_opt_std::Error::Poisoned))
+            }
+            Weights::Dram(tree) => Ok(tree),
+            Weights::Storage(_) | Weights::Host(_) => {
                 unreachable!("a root on a device holds its parameters there")
             }
         }
     }
 
-    /// The parameters staged in host memory: read from the checkpoint, or downloaded from `device`.
     pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
-        let staged = match (&self.state, device) {
-            (State::Storage(checkpoint), None) => M::stage(self.stored(checkpoint)?)?,
-            (State::Dram(_), Some(device)) => self.loaded()?.download(device)?,
-            _ => unreachable!("Storage stages without a device and Dram downloads with one"),
+        let host = match (&self.weights, device) {
+            (Weights::Storage(checkpoint), None) => {
+                transfer::stage::<M>(&self.stored(checkpoint)?)?
+            }
+            (Weights::Dram(_), Some(device)) => transfer::download::<M>(self.loaded()?, device)?,
+            _ => unreachable!("only a download needs a device"),
         };
-        Ok(self.with(State::Host(staged)))
+        Ok(self.with(Weights::Host(host)))
     }
 
-    /// The parameters on `device`: read from the checkpoint, or uploaded.
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
-        let tree = match &self.state {
-            State::Storage(checkpoint) => M::load(self.stored(checkpoint)?, device)?,
-            State::Host(staged) => M::upload(staged, device)?,
-            State::Dram(_) => unreachable!("the parameters are on a device already"),
+        let tree = match &self.weights {
+            Weights::Storage(checkpoint) => transfer::load::<M>(&self.stored(checkpoint)?, device)?,
+            Weights::Host(host) => transfer::upload::<M>(host, device)?,
+            Weights::Dram(_) => unreachable!("the parameters are on a device already"),
         };
-        Ok(self.with(State::Dram(tree)))
+        Ok(self.with(Weights::Dram(tree)))
     }
 
-    fn stored(&self, checkpoint: &Checkpoint) -> Result<M::Stored, Error> {
+    fn stored(&self, checkpoint: &Checkpoint) -> Result<M::In<Storage>, Error> {
         (self.read)(checkpoint, self.scope, self.quantization)
     }
 
-    /// These parameters held as `state`, which aliases no leaf of theirs on a device.
-    fn with(&self, state: State<M>) -> Self {
+    fn with(&self, weights: Weights<M>) -> Self {
         Self {
-            state,
+            weights,
             ownership: Arc::default(),
             poisoned: false,
             scope: self.scope,
@@ -139,158 +119,57 @@ impl<M: Tree> Parameters<M> {
     }
 }
 
-impl<M: Update> Parameters<M> {
-    /// New parameters that hold the leaves of `updates` and share every other leaf.
+impl<M> Parameters<M>
+where
+    M: Transfer<In<Dram> = M>,
+    M::In<Delta>: Load,
+{
     pub(crate) fn replace(
         &self,
         device: Option<&mut Device>,
         updates: HostTensors<'_>,
     ) -> Result<Self, Error> {
-        match (&self.state, device) {
-            (State::Host(staged), None) => {
-                let staged = M::restage(staged, updates, self.scope, self.quantization)?;
-                Ok(self.with(State::Host(staged)))
+        match (&self.weights, device) {
+            (Weights::Host(host), None) => {
+                let host = transfer::replace_host::<M>(host, &self.delta(updates)?)?;
+                Ok(self.with(Weights::Host(host)))
             }
-            (State::Dram(_), Some(device)) => {
-                let tree = self.loaded()?;
-                let delta = tree.delta(updates, self.scope, self.quantization)?;
+            (Weights::Dram(_), Some(device)) => {
+                let tree = transfer::replace::<M>(self.loaded()?, &self.delta(updates)?, device)?;
                 Ok(Self {
                     ownership: Arc::clone(&self.ownership),
-                    ..self.with(State::Dram(tree.replace(&delta, device)?))
+                    ..self.with(Weights::Dram(tree))
                 })
             }
-            _ => unreachable!("Host updates without a device and Dram with one"),
+            _ => unreachable!("only a device update needs a device"),
         }
     }
 
-    /// Writes the leaves of `updates` in place, refused while other parameters may alias these; an
-    /// error or an unwind of a write leaves these poisoned, so torn ones are never served.
     pub(crate) fn overwrite(
         &mut self,
         device: &mut Device,
         updates: HostTensors<'_>,
     ) -> Result<(), Error> {
-        let tree = self.loaded()?;
+        self.loaded()?;
         if Arc::strong_count(&self.ownership) > 1 {
             return Err(Error::InvalidInput(SHARED.into()));
         }
-        let delta = tree.delta(updates, self.scope, self.quantization)?;
-        let State::Dram(tree) = &mut self.state else {
+        let delta = self.delta(updates)?;
+        let Weights::Dram(tree) = &mut self.weights else {
             unreachable!("loaded parameters are on a device")
         };
+        // A rejected delta leaves weights intact, but a failed write or unwind can tear them.
         self.poisoned = true;
-        tree.overwrite(&delta, device)?;
+        transfer::overwrite::<M>(tree, &delta, device)?;
         self.poisoned = false;
         Ok(())
     }
-}
 
-/// What a device holds of a model, and how it moves to and from the other memories.
-pub(crate) trait Tree: Sized {
-    /// What a read of a checkpoint gives.
-    type Stored;
-    /// What host memory holds.
-    type Staged;
-
-    fn stage(stored: Self::Stored) -> Result<Self::Staged, Error>;
-
-    fn load(stored: Self::Stored, device: &mut Device) -> Result<Self, Error>;
-
-    fn upload(staged: &Self::Staged, device: &mut Device) -> Result<Self, Error>;
-
-    fn download(&self, device: &mut Device) -> Result<Self::Staged, Error>;
-}
-
-/// A [`Tree`] that takes the tensors of a part of its checkpoint as new values.
-pub(crate) trait Update: Tree {
-    /// The new values, checked against the tree and not written yet.
-    type Delta;
-
-    /// A staged tree that holds `updates` and shares every other leaf of `staged`.
-    fn restage(
-        staged: &Self::Staged,
-        updates: HostTensors<'_>,
-        scope: &str,
-        quantization: Option<Quantization>,
-    ) -> Result<Self::Staged, Error>;
-
-    fn delta(
-        &self,
-        updates: HostTensors<'_>,
-        scope: &str,
-        quantization: Option<Quantization>,
-    ) -> Result<Self::Delta, Error>;
-
-    /// A tree that holds `delta` and aliases every other leaf of this one.
-    fn replace(&self, delta: &Self::Delta, device: &mut Device) -> Result<Self, Error>;
-
-    fn overwrite(&mut self, delta: &Self::Delta, device: &mut Device) -> Result<(), Error>;
-}
-
-impl<M: Transfer<In<Dram> = M>> Tree for M {
-    type Stored = M::In<Storage>;
-    type Staged = M::In<Host>;
-
-    fn stage(stored: M::In<Storage>) -> Result<M::In<Host>, Error> {
-        transfer::stage::<M>(&stored)
-    }
-
-    fn load(stored: M::In<Storage>, device: &mut Device) -> Result<Self, Error> {
-        transfer::load::<M>(&stored, device)
-    }
-
-    fn upload(staged: &M::In<Host>, device: &mut Device) -> Result<Self, Error> {
-        transfer::upload::<M>(staged, device)
-    }
-
-    fn download(&self, device: &mut Device) -> Result<M::In<Host>, Error> {
-        transfer::download::<M>(self, device)
-    }
-}
-
-impl<M> Update for M
-where
-    M: Transfer<In<Dram> = M>,
-    M::In<Delta>: Load,
-{
-    type Delta = M::In<Delta>;
-
-    fn restage(
-        staged: &M::In<Host>,
-        updates: HostTensors<'_>,
-        scope: &str,
-        quantization: Option<Quantization>,
-    ) -> Result<M::In<Host>, Error> {
-        transfer::replace_host::<M>(staged, &delta(updates, scope, quantization)?)
-    }
-
-    fn delta(
-        &self,
-        updates: HostTensors<'_>,
-        scope: &str,
-        quantization: Option<Quantization>,
-    ) -> Result<M::In<Delta>, Error> {
-        delta(updates, scope, quantization)
-    }
-
-    fn replace(&self, delta: &M::In<Delta>, device: &mut Device) -> Result<Self, Error> {
-        transfer::replace::<M>(self, delta, device)
-    }
-
-    fn overwrite(&mut self, delta: &M::In<Delta>, device: &mut Device) -> Result<(), Error> {
-        transfer::overwrite::<M>(self, delta, device)
-    }
-}
-
-/// The part of a tree that `updates` hold under `scope`, quantized as its load was.
-fn delta<T: Load>(
-    updates: HostTensors<'_>,
-    scope: &str,
-    quantization: Option<Quantization>,
-) -> Result<T, Error> {
-    updates.read(|source| {
-        checkpoint::read_quantized(source, quantization, |source| {
-            checkpoint::load_delta_at(source, scope)
+    fn delta(&self, updates: HostTensors<'_>) -> Result<M::In<Delta>, Error> {
+        updates.read(|source| {
+            checkpoint::read_quantized(source, self.quantization, |source| {
+                checkpoint::load_delta_at(source, self.scope)
+            })
         })
-    })
+    }
 }
