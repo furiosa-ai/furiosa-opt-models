@@ -8,15 +8,15 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
-use crate::models::decoder::{self, Geometry, form::ShardedAffine};
-use crate::models::vision_language::qwen3_vl;
+use crate::models::decoder::{self, form::ShardedAffine};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
-    attention::gqa::causal::Causal,
+    attention::{geometry, gqa::causal::Causal},
     embedding,
     linear::Blocked,
     normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
+    swiglu,
 };
 use crate::tensor::memory::Transfer;
 use crate::tensor::{
@@ -164,18 +164,16 @@ type Heads<Width, Count, P, X> = decoder::Heads<
 
 /// Full-head rotation and grouped-query attention geometry.
 pub type Group = decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::Chunks>;
-type Language = qwen3_vl::Size<"32B">;
-pub type Hidden = <Language as Geometry>::Hidden;
-pub type Intermediate = <Language as Geometry>::Intermediate;
-pub type Groups = <Language as Geometry>::Groups;
-pub type QueryWidth = <Language as Geometry>::Queries;
-pub(crate) type Head = <Language as Geometry>::Head;
-pub(crate) type KvHeads = <Language as Geometry>::KvHeads;
+pub type Hidden = geometry::Hidden<5120>;
+pub type Intermediate = swiglu::Intermediate<25600>;
+pub type Groups = geometry::QueryGroups<8>;
+pub type QueryWidth = geometry::QueryWidth<8192>;
+pub use decoder::{Head, KvHeads};
 
-pub type Queries = decoder::qwen3::QueryHeads<Language>;
-pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
+pub type KvWidth = geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
-axes![Vocabulary = 151936];
+axes![Queries = 64, Vocabulary = 151936];
 pub const LAYERS: usize = 50;
-const EPSILON: usize = <Language as Geometry>::EPSILON;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
+/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
+const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+const SCALE: usize = geometry::scale(Head::SIZE);

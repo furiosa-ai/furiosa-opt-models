@@ -94,8 +94,7 @@ pub(crate) mod gemma4_unified {
 
 pub(crate) mod llava {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::Geometry;
-    use furiosa_opt_kernels::models::vision_language::llava::Size;
+    use furiosa_opt_kernels::models::vision_language::llava::Model;
     use serde::Deserialize;
     use std::io;
 
@@ -112,7 +111,7 @@ pub(crate) mod llava {
 
         const EPSILON: f32 = 1e-5;
 
-        /// What the image tower's `vision_config` declares that the size fixes, and the features
+        /// What the image tower's `vision_config` declares that the model fixes, and the features
         /// the tower does not serve; an absent key holds `CLIPVisionConfig`'s default.
         #[derive(Deserialize)]
         #[serde(default)]
@@ -210,7 +209,7 @@ pub(crate) mod llava {
         const THETA: f64 = 10000.0;
         const POSITIONS: usize = 4096;
 
-        /// What the language model's `text_config` declares that the size fixes, and the features
+        /// What the language model's `text_config` declares that the model fixes, and the features
         /// the decoder does not serve; an absent key holds `LlamaConfig`'s default.
         #[derive(Deserialize)]
         #[serde(default)]
@@ -373,7 +372,7 @@ pub(crate) mod llava {
         }
     }
 
-    /// What a LLaVA checkpoint's config declares that its size fixes, and the features the size
+    /// What a LLaVA checkpoint's config declares that the model fixes, and the features the model
     /// does not serve; an absent key holds `LlavaConfig`'s default.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -388,16 +387,13 @@ pub(crate) mod llava {
         vision_config: vision::Config,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl Family for Model {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when its root, its text half and its image half each declare the
-        /// size's values; a nested key is named by its dotted path.
-        fn narrow(config: Config) -> io::Result<Self> {
+        /// A config is of the model when its root, its text half and its image half each declare
+        /// the model's values; a nested key is named by its dotted path.
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
             let nested = |key: &str, error: io::Error| {
@@ -405,37 +401,37 @@ pub(crate) mod llava {
             };
             if config.model_type != "llava" {
                 return Err(invalid(format!(
-                    "model_type: {}, the size {N} is llava",
+                    "model_type: {}, the model is llava",
                     config.model_type
                 )));
             }
             let image = config.image_token_index.unwrap_or(IMAGE_TOKEN);
             if image != IMAGE_TOKEN {
                 return Err(invalid(format!(
-                    "image_token_index: {image}, the size {N} holds {IMAGE_TOKEN}"
+                    "image_token_index: {image}, the model holds {IMAGE_TOKEN}"
                 )));
             }
             let layer = config.vision_feature_layer.unwrap_or(FEATURE_LAYER);
             if layer != FEATURE_LAYER {
                 return Err(invalid(format!(
-                    "vision_feature_layer: {layer}, the size {N} reads {FEATURE_LAYER}"
+                    "vision_feature_layer: {layer}, the model reads {FEATURE_LAYER}"
                 )));
             }
             if !config.multimodal_projector_bias.unwrap_or(true) {
                 return Err(invalid(
-                    "multimodal_projector_bias: false, the size's projector has biases".into(),
+                    "multimodal_projector_bias: false, the model's projector has biases".into(),
                 ));
             }
             if config.tie_word_embeddings.unwrap_or(false) {
-                return Err(invalid(format!(
-                    "tie_word_embeddings: true, the size {N} ties: false"
-                )));
+                return Err(invalid(
+                    "tie_word_embeddings: true, the model ties: false".into(),
+                ));
             }
             match config.vision_feature_select_strategy.as_deref() {
                 None | Some("default") => {}
                 Some(_) => {
                     return Err(unsupported(
-                        "vision_feature_select_strategy: the size drops the class row",
+                        "vision_feature_select_strategy: the model drops the class row",
                     ));
                 }
             }
@@ -451,7 +447,7 @@ pub(crate) mod llava {
                 .vision_config
                 .check()
                 .map_err(|error| nested("vision_config", error))?;
-            Ok(Size)
+            Ok(())
         }
     }
 }
@@ -459,7 +455,7 @@ pub(crate) mod llava {
 pub(crate) mod mllama {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::vision_language::mllama::{
-        Channels, Head, Heads, Height, Hidden, Intermediate, KvWidth, PatchHeight, Size, Tiles,
+        Channels, Head, Heads, Height, Hidden, Intermediate, KvWidth, Model, PatchHeight, Tiles,
         VisionHeads, VisionIntermediate, VisionWidth, Vocabulary, text, vision,
     };
     use furiosa_opt_std::prelude::AxisName;
@@ -488,7 +484,7 @@ pub(crate) mod mllama {
         [4, 1],
     ];
 
-    /// What an Mllama checkpoint's config declares that its size fixes, and the features the size
+    /// What an Mllama checkpoint's config declares that the model fixes, and the features the model
     /// does not serve; an absent key holds `MllamaConfig`'s default.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -601,7 +597,7 @@ pub(crate) mod mllama {
     }
 
     impl Text {
-        /// Refuses a text config the size does not serve: a value it does not hold is invalid, a
+        /// Refuses a text config the model does not serve: a value it does not hold is invalid, a
         /// feature it does not have unsupported.
         fn check(&self) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
@@ -632,18 +628,20 @@ pub(crate) mod mllama {
                 .into_iter()
                 .find(|(_, declared, held)| declared != held)
             {
-                return Err(invalid(format!("{key}: {declared}, the size holds {held}")));
+                return Err(invalid(format!(
+                    "{key}: {declared}, the model holds {held}"
+                )));
             }
             if self.cross_attention_layers != text::CROSS {
                 return Err(invalid(format!(
-                    "cross_attention_layers: {:?}, the size holds {:?}",
+                    "cross_attention_layers: {:?}, the model holds {:?}",
                     self.cross_attention_layers,
                     text::CROSS
                 )));
             }
             if self.rms_norm_eps as f32 != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, the size holds {EPSILON}",
+                    "rms_norm_eps: {}, the model holds {EPSILON}",
                     self.rms_norm_eps
                 )));
             }
@@ -667,7 +665,7 @@ pub(crate) mod mllama {
                 (None, Some(rope)) => ("rope_scaling", rope),
                 (None, None) => {
                     return Err(invalid(
-                        "rope_scaling: absent, the size rotates with Llama 3's frequencies".into(),
+                        "rope_scaling: absent, the model rotates with Llama 3's frequencies".into(),
                     ));
                 }
             };
@@ -688,7 +686,7 @@ pub(crate) mod mllama {
                 .find(|(_, declared, held)| *declared != Some(*held))
             {
                 return Err(invalid(format!(
-                    "{key}.{name}: {}, the size holds {held}",
+                    "{key}.{name}: {}, the model holds {held}",
                     shown(declared)
                 )));
             }
@@ -696,7 +694,7 @@ pub(crate) mod mllama {
                 Some(ORIGINAL_POSITIONS) => {}
                 original => {
                     return Err(invalid(format!(
-                        "{key}.original_max_position_embeddings: {}, the size holds \
+                        "{key}.original_max_position_embeddings: {}, the model holds \
                          {ORIGINAL_POSITIONS}",
                         original.map_or("absent".into(), |original| original.to_string())
                     )));
@@ -705,7 +703,7 @@ pub(crate) mod mllama {
             match rope.rope_theta.or(self.rope_theta) {
                 Some(THETA) => Ok(()),
                 theta => Err(invalid(format!(
-                    "rope_theta: {}, the size holds {THETA}",
+                    "rope_theta: {}, the model holds {THETA}",
                     shown(theta)
                 ))),
             }
@@ -713,7 +711,7 @@ pub(crate) mod mllama {
     }
 
     impl Vision {
-        /// Refuses a vision config the size does not serve: a value it does not hold is invalid,
+        /// Refuses a vision config the model does not serve: a value it does not hold is invalid,
         /// an activation it does not have unsupported.
         fn check(&self) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
@@ -747,24 +745,26 @@ pub(crate) mod mllama {
                 .into_iter()
                 .find(|(_, declared, held)| declared != held)
             {
-                return Err(invalid(format!("{key}: {declared}, the size holds {held}")));
+                return Err(invalid(format!(
+                    "{key}: {declared}, the model holds {held}"
+                )));
             }
             if self.norm_eps as f32 != EPSILON {
                 return Err(invalid(format!(
-                    "norm_eps: {}, the size holds {EPSILON}",
+                    "norm_eps: {}, the model holds {EPSILON}",
                     self.norm_eps
                 )));
             }
             if self.intermediate_layers_indices != vision::CAPTURES {
                 return Err(invalid(format!(
-                    "intermediate_layers_indices: {:?}, the size holds {:?}",
+                    "intermediate_layers_indices: {:?}, the model holds {:?}",
                     self.intermediate_layers_indices,
                     vision::CAPTURES
                 )));
             }
             if self.supported_aspect_ratios != ASPECT_RATIOS {
                 return Err(invalid(format!(
-                    "supported_aspect_ratios: {:?}, the size holds {ASPECT_RATIOS:?}",
+                    "supported_aspect_ratios: {:?}, the model holds {ASPECT_RATIOS:?}",
                     self.supported_aspect_ratios
                 )));
             }
@@ -778,26 +778,27 @@ pub(crate) mod mllama {
         }
     }
 
-    /// A config is of the size when its root, its text half and its image half each declare the
-    /// size's values; a nested key is named by its dotted path.
-    impl TryFrom<Config> for Size<"11B"> {
-        type Error = io::Error;
+    /// A config is of the model when its root, its text half and its image half each declare the
+    /// model's values; a nested key is named by its dotted path.
+    impl Family for Model {
+        type Hf = Config;
+        type Checked = ();
 
-        fn try_from(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let nested = |key: &str, error: io::Error| {
                 io::Error::new(error.kind(), format!("{key}.{error}"))
             };
             if config.model_type != "mllama" {
                 return Err(invalid(format!(
-                    "model_type: {}, the size 11B is mllama",
+                    "model_type: {}, the model is mllama",
                     config.model_type
                 )));
             }
             let image = config.image_token_index.unwrap_or(IMAGE_TOKEN);
             if image != IMAGE_TOKEN {
                 return Err(invalid(format!(
-                    "image_token_index: {image}, the size 11B holds {IMAGE_TOKEN}"
+                    "image_token_index: {image}, the model holds {IMAGE_TOKEN}"
                 )));
             }
             config
@@ -808,138 +809,7 @@ pub(crate) mod mllama {
                 .vision_config
                 .check()
                 .map_err(|error| nested("vision_config", error))?;
-            Ok(Size)
-        }
-    }
-
-    impl Family for Size<"11B"> {
-        type Hf = Config;
-        type Checked = Self;
-
-        fn narrow(hf: Self::Hf) -> io::Result<Self> {
-            Self::try_from(hf)
-        }
-    }
-}
-
-pub(crate) mod qwen3_vl {
-    use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::Geometry;
-    use furiosa_opt_kernels::models::vision_language::qwen3_vl::Size;
-    use furiosa_opt_std::prelude::AxisName;
-    use serde::Deserialize;
-    use std::io;
-
-    /// What a Qwen3-VL checkpoint's config declares that its size fixes, and the features its text
-    /// model does not serve.
-    #[derive(Deserialize)]
-    pub(crate) struct Config {
-        text_config: Text,
-        #[serde(default)]
-        tie_word_embeddings: bool,
-    }
-
-    /// The text model's part of a Qwen3-VL config.
-    #[derive(Deserialize)]
-    struct Text {
-        hidden_size: usize,
-        intermediate_size: usize,
-        num_hidden_layers: usize,
-        num_attention_heads: usize,
-        num_key_value_heads: usize,
-        head_dim: usize,
-        vocab_size: usize,
-        rms_norm_eps: f64,
-        #[serde(default)]
-        rope_scaling: Option<RopeScaling>,
-        #[serde(default)]
-        attention_bias: bool,
-    }
-
-    /// The rotation's sections, interleaved across the head.
-    #[derive(Deserialize)]
-    struct RopeScaling {
-        #[serde(default)]
-        mrope_interleaved: bool,
-        #[serde(default)]
-        rope_type: Option<String>,
-    }
-
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
-        type Hf = Config;
-        type Checked = Self;
-
-        /// A config is of a size when its text model declares the size's values and at most its
-        /// compiled vocabulary rows, and none of the features the text model does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
-            let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-            let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let text = config.text_config;
-            let heads = <Self as Geometry>::KvHeads::SIZE;
-            let fixed = [
-                (
-                    "hidden_size",
-                    text.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
-                ),
-                (
-                    "intermediate_size",
-                    text.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
-                ),
-                ("num_hidden_layers", text.num_hidden_layers, Self::LAYERS),
-                ("num_key_value_heads", text.num_key_value_heads, heads),
-                (
-                    "num_attention_heads",
-                    text.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
-                ),
-                ("head_dim", text.head_dim, <Self as Geometry>::Head::SIZE),
-            ];
-            if let Some((key, declared, held)) = fixed
-                .into_iter()
-                .find(|(_, declared, held)| declared != held)
-            {
-                return Err(invalid(format!(
-                    "text_config.{key}: {declared}, the size {N} holds {held}"
-                )));
-            }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
-            if !(1..=rows).contains(&text.vocab_size) {
-                return Err(invalid(format!(
-                    "text_config.vocab_size: {}, the size compiles {rows} rows",
-                    text.vocab_size
-                )));
-            }
-            if (text.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-                return Err(invalid(format!(
-                    "text_config.rms_norm_eps: {}, another than the size's",
-                    text.rms_norm_eps
-                )));
-            }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-                return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
-                )));
-            }
-            let interleaved = |rotation: &RopeScaling| {
-                rotation.mrope_interleaved
-                    && rotation.rope_type.as_deref().is_none_or(|t| t == "default")
-            };
-            match (text.rope_scaling, text.attention_bias) {
-                (Some(rotation), _) if !interleaved(&rotation) => Err(unsupported(
-                    "text_config.rope_scaling: the text model rotates its interleaved sections alone",
-                )),
-                (_, true) => Err(unsupported(
-                    "text_config.attention_bias: the text model projects without biases",
-                )),
-                _ => Ok(Size),
-            }
+            Ok(())
         }
     }
 }

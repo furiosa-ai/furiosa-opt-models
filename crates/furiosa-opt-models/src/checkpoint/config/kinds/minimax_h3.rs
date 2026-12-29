@@ -5,11 +5,9 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{self as schema, Constant, Family, Literal, Size};
 use crate::model::diffusion::minimax_h3::video::tiling;
-use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, text, transformer, video,
 };
-use furiosa_opt_kernels::models::vision_language::qwen3_vl;
 use furiosa_opt_kernels::ops::{
     attention::flash,
     convolution::frames::Stereo,
@@ -25,10 +23,6 @@ const FREQUENCIES: usize = 16;
 
 /// The pipeline's own document, which declares its components.
 const INDEX: &str = "model_index.json";
-
-type TextLanguage = qwen3_vl::Size<"32B">;
-type TextKvHeads = <TextLanguage as Geometry>::KvHeads;
-type TextHead = <TextLanguage as Geometry>::Head;
 
 /// Noise schedule shifts read from the pipeline configuration, not a scheduler component.
 #[derive(Clone, Debug, PartialEq)]
@@ -286,9 +280,9 @@ struct LanguageHf {
     #[serde(rename = "num_attention_heads")]
     _num_attention_heads: Size<text::Queries>,
     #[serde(rename = "num_key_value_heads")]
-    _num_key_value_heads: Size<TextKvHeads>,
+    _num_key_value_heads: Size<text::KvHeads>,
     #[serde(rename = "head_dim")]
-    _head_dim: Size<TextHead>,
+    _head_dim: Size<text::Head>,
     #[serde(rename = "intermediate_size")]
     _intermediate_size: Size<text::Intermediate>,
     num_hidden_layers: NonZeroUsize,

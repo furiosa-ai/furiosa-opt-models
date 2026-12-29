@@ -1,11 +1,8 @@
-//! LLaVA, by published size: a [`Size`] fixes what its checkpoint declares, and the
-//! model replaces placeholder embeddings with selected image features before its
-//! causal decoder.
+//! LLaVA: a causal decoder whose placeholder embeddings are replaced with selected image features.
 //!
 //! - Checkpoint scopes follow llava-hf/llava-1.5-7b-hf's model.safetensors.index.json: the image
 //!   tower at `vision_tower`, the projector at `multi_modal_projector`, the causal language model
 //!   at `language_model`.
-//! - The size's language model is an attention decoder: the size is its [`Geometry`].
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
@@ -18,12 +15,7 @@ use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
-use crate::models::decoder::Geometry;
-use crate::ops::attention::geometry::QueryGroups;
-use crate::ops::normalization::RmsNorm;
-use crate::tensor::Weight;
 use crate::tensor::cache::Blocks;
-use crate::tensor::memory::Memory;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
 pub mod language;
@@ -92,31 +84,4 @@ pub struct Context<'a, Images> {
     pub images: Images,
     /// Writable language-layer caches and their attention operands.
     pub states: States<'a>,
-}
-
-/// A published LLaVA checkpoint size, by its hub spelling: `"1.5-7b"` is
-/// llava-hf/llava-1.5-7b-hf.
-pub struct Size<const N: &'static str>;
-
-impl Geometry for Size<"1.5-7b"> {
-    type Hidden = Hidden;
-    type Intermediate = language::Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = Heads;
-    type Groups = QueryGroups<1>;
-    type Head = Head;
-    type Queries = language::QueryWidth;
-    type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> = RmsNorm<
-        W,
-        { language::EPSILON.to_bits() as usize },
-        m![1],
-        Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>,
-    >;
-
-    const SIZE: &'static str = "1.5-7b";
-    const MODEL_TYPE: &'static str = "llava";
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = language::EPSILON.to_bits() as usize;
-    const TIED_EMBEDDINGS: bool = false;
 }

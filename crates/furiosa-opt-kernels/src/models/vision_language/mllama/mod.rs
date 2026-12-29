@@ -1,5 +1,4 @@
-//! Mllama, by published size: a [`Size`] fixes what its checkpoint declares, and the
-//! model encodes image tiles and decodes text whose gated cross-attention layers read them.
+//! Mllama: encodes image tiles and decodes text whose gated cross-attention layers read them.
 //!
 //! - Checkpoint: unsloth/Llama-3.2-11B-Vision-Instruct, 677b0c1b7008230a0fb88708c5550748e72b9a83.
 //!   The text model sits at `language_model`, the tiled image tower at `vision_model`, the
@@ -55,7 +54,3 @@ axes![
     Embeddings = 128264,
     Vocabulary = 128256,
 ];
-
-/// A published Mllama checkpoint size, by its hub spelling: `"11B"` is
-/// Llama-3.2-11B-Vision-Instruct.
-pub struct Size<const N: &'static str>;
