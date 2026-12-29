@@ -12,11 +12,11 @@ from ._native import __all__ as _exports
 # `_checkpoint` imports the native classes from this package, so it comes after them.
 from ._checkpoint import Checkpoint
 
-__all__ = [*_exports, "Checkpoint", "Root"]
+__all__ = [*_exports, "Checkpoint", "Model"]
 
 _M = TypeVar("_M", default=device.Dram)
 
 # Any model root, in the memory `_M`.
-Root: TypeAlias = (
+Model: TypeAlias = (
     Audio[_M] | CausalLM[_M] | Classifier[_M] | Decoder[_M] | Diffusion[_M] | Vision[_M]
 )

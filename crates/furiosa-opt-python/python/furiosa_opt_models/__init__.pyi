@@ -22,9 +22,9 @@ __all__ = [
     "Decoder",
     "Device",
     "Diffusion",
+    "Model",
     "Placement",
     "Quantization",
-    "Root",
     "Submitted",
     "Tensor",
     "Vision",
@@ -38,7 +38,7 @@ __all__ = [
 
 _M = typing_extensions.TypeVar("_M", default=device.Dram)
 
-Root: typing.TypeAlias = (
+Model: typing.TypeAlias = (
     Audio[_M] | CausalLM[_M] | Classifier[_M] | Decoder[_M] | Diffusion[_M] | Vision[_M]
 )
 

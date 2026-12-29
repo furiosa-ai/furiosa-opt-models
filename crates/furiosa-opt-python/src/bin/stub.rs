@@ -3,7 +3,7 @@
 //! - The bindings' metadata takes the types of each memory before it is rendered: overloads,
 //!   parameters, return types and generic bases.
 //! - The rendered text takes only what the metadata cannot hold: annotations of `self`, decorators,
-//!   type variables, the alias `Root`, and the names of modules that a class hides.
+//!   type variables, the alias `Model`, and the names of modules that a class hides.
 
 use pyo3_stub_gen::TypeInfo;
 use pyo3_stub_gen::generate::{
@@ -95,9 +95,9 @@ fn main() -> pyo3_stub_gen::Result<()> {
             None => {
                 let roots = ROOTS.map(|root| format!("{root}[_M]")).join(" | ");
                 let anchor = "\n@typing.final\nclass Adapter(";
-                let root = format!("\nRoot: typing.TypeAlias = {roots}\n{anchor}");
-                text = patch(text, anchor, &root);
-                text = declare_memory(text, "\nRoot: ", "device.Dram");
+                let model = format!("\nModel: typing.TypeAlias = {roots}\n{anchor}");
+                text = patch(text, anchor, &model);
+                text = declare_memory(text, "\nModel: ", "device.Dram");
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
@@ -208,7 +208,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
     const HOST: &str = "host.Dram";
     const DEVICE: &str = "device.Dram";
     // The package defines these two in Python, where no binding describes them.
-    module.verbatim_all_entries.insert("Root".to_owned());
+    module.verbatim_all_entries.insert("Model".to_owned());
     module.module_re_exports.push(ModuleReExport {
         source_module: format!("{}._checkpoint", module.name),
         items: vec!["Checkpoint".to_owned()],
