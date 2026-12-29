@@ -20,11 +20,10 @@ from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.contracts import Section
-from furiosa_opt_vllm.decoder.drafter import Drafter
-from furiosa_opt_vllm.decoder.model import Decoder
-from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.runner import Active, Causal, Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
+from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
     from vllm import RequestOutput
@@ -103,7 +102,7 @@ def _propose_parallel_drafts(
         config.additional_config = {
             "furiosa": {"draft_placement": {"chips": [chips[1]], "pes": [0, 8]}}
         }
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
     assert draft.mask is not None
     # A failed earlier case's models sit in its traceback's reference cycle until a collection,
@@ -114,21 +113,22 @@ def _propose_parallel_drafts(
     (cache,) = target.model.spec.cache
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size
-    # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
-    runner = Causal(config)
-    runner.input_batch = InputBatch(
-        max_num_reqs=2,
-        max_model_len=2048,
-        max_num_batched_tokens=32,
-        device=torch.device("cpu"),
-        vocab_size=VOCABULARY,
-        block_sizes=[block],
-        kernel_block_sizes=[block],
-        max_num_blocks_per_req=[128],
+    # The requests and batch of a runner, which a proposal reads and its sampled tokens extend.
+    state = State(
+        InputBatch(
+            max_num_reqs=2,
+            max_model_len=2048,
+            max_num_batched_tokens=32,
+            device=torch.device("cpu"),
+            vocab_size=VOCABULARY,
+            block_sizes=[block],
+            kernel_block_sizes=[block],
+            max_num_blocks_per_req=[128],
+        )
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.loaded is not None
-    drafter.allocate(256, runner.requests)
+    assert isinstance(drafter.decoder.weights, Active)
+    drafter.allocate(256, state.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
             text = tokenizer.encode(
@@ -143,7 +143,7 @@ def _propose_parallel_drafts(
     }
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
-        runner.requests[req_id] = CachedRequestState(
+        state.requests[req_id] = CachedRequestState(
             req_id=req_id,
             prompt_token_ids=prompt,
             mm_features=[],
@@ -153,7 +153,7 @@ def _propose_parallel_drafts(
             num_computed_tokens=0,
             output_token_ids=[],
         )
-        _ = runner.input_batch.add_request(runner.requests[req_id])
+        _ = state.batch.add_request(state.requests[req_id])
 
     proposed: dict[str, list[int]] = {req_id: [] for req_id in prompts}
     # Later drafts a drafter that ignored the mask would propose and this oracle refuses.
@@ -167,11 +167,11 @@ def _propose_parallel_drafts(
             for req_id in prompts
         }
         for req_id, tokens in sampled.items():
-            runner.extend(runner.requests[req_id], tokens)
-        drafts = drafter.propose(runner.input_batch, list(sampled.values()), count)
+            state.extend(state.requests[req_id], tokens)
+        drafts = drafter.propose(state.batch, list(sampled.values()), count)
         proposed = dict(zip(prompts, drafts, strict=True))
         for req_id, prompt in prompts.items():
-            known = [*prompt, *runner.requests[req_id].output_token_ids]
+            known = [*prompt, *state.requests[req_id].output_token_ids]
             assert len(proposed[req_id]) == count, (req_id, proposed[req_id])
             Reference.verify_drafts(reference, known, proposed[req_id], mask=draft.mask)
             continued = list(known)
@@ -197,14 +197,12 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
     def residency(worker: FuriosaWorker) -> tuple[bool, ...]:
         runner = worker.runner
         assert isinstance(runner, Causal)
-        target_model = runner.model
-        assert isinstance(target_model, Decoder)
-        drafter = runner.selection.drafter
+        drafter = runner.loaded.drafter
         assert drafter is not None
         return (
-            target_model.loaded is None,
-            not runner.caches,
-            drafter.decoder.loaded is None,
+            not isinstance(runner.loaded.decoder.weights, Active),
+            not runner.ready.caches,
+            not isinstance(drafter.decoder.weights, Active),
             drafter.session is None,
         )
 

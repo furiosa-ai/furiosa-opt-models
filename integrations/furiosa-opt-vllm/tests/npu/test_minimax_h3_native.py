@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import numpy as np
@@ -27,7 +27,7 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_vllm.diffusion.inputs import CHIPS, transformer_inputs
+from furiosa_opt_vllm.diffusion.inputs import CHIPS, Step
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -188,7 +188,7 @@ def h3_distributed(
         initialize_model_parallel,
     )
 
-    from furiosa_opt_vllm.diffusion.platform import Platform
+    from furiosa_opt_vllm.diffusion.config import Platform
 
     _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
@@ -229,8 +229,8 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
     import furiosa_opt_models as engine
-    from furiosa_opt_vllm.diffusion.adapter import Adapter, compose, construct
-    from furiosa_opt_vllm.diffusion.pipeline import Runner, directory
+    from furiosa_opt_vllm.diffusion.config import directory
+    from furiosa_opt_vllm.diffusion.runner import Adapter, Runner, compose, construct
 
     del h3_distributed
     checkpoint = resolve_checkpoint(local_checkpoint)
@@ -251,15 +251,15 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     if not isinstance(model, MiniMaxH3Pipeline):
         pytest.fail("Runner did not load the H3 framework pipeline", pytrace=False)
     # Composition replaced the modules described by the upstream pipeline's annotations.
-    views = [
-        cast(Adapter, cast(object, view))
-        for view in (
-            model.transformer,
-            model.text_encoder,
-            model.video_vae.model,
-            model.audio_vae.model,
-        )
-    ]
+    views: list[Adapter] = []
+    for view in (
+        model.transformer,
+        model.text_encoder,
+        model.video_vae.model,
+        model.audio_vae.model,
+    ):
+        assert isinstance(view, Adapter)
+        views.append(view)
     transformer, text, video, audio = (view.component for view in views)
     if not (
         isinstance(transformer, engine.diffusion.Denoiser)
@@ -397,11 +397,16 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
 def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
     import furiosa_opt_models as engine
+    from furiosa_opt_vllm.diffusion.runner import to_device, to_step
 
     native, device = h3_pipeline.transformer, h3_pipeline.device
-    step = transformer_inputs(**h3_forward.kwargs)
-    metadata = native.metadata(step.input(device)).to_device(device)
-    operands = step.to_device(device)
+    step = Step.parse(**h3_forward.kwargs)
+    prompt = engine.diffusion.Input(
+        condition=to_device(step.condition, device),
+        position=engine.Tensor.from_dlpack(step.position),
+    )
+    metadata = native.metadata(prompt).to_device(device)
+    operands = to_step(step, device)
     expected = native.forward(device, operands, metadata)
 
     hidden, time = native.embed().forward(device, operands, metadata)

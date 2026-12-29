@@ -1,4 +1,4 @@
-"""Configure the supported H3 framework profile and checkpoint postprocessing."""
+"""The H3 options and requests the pipeline serves, and its checkpoint postprocessing."""
 
 from __future__ import annotations
 
@@ -9,66 +9,58 @@ from typing import TYPE_CHECKING, Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import MiniMaxH3PipelineConfig
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui_mode
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    resolved_plan,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from typing_extensions import override
 
-from .inputs import COMPONENTS, REVISION
+from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH
 
 if TYPE_CHECKING:
-    from .pipeline import FuriosaMiniMaxH3Pipeline
+    from sglang.multimodal_gen.configs.models.base import ModelConfig
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+
+    from .runner import FuriosaMiniMaxH3Pipeline
 
 
 class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
-    """Keep SGLang attention metadata off the transformer served by the engine."""
+    """SGLang's profile without an attention backend, as the engine runs the transformer's."""
 
-    def uses_subblock_attention(self, server_args: ServerArgs) -> bool:
-        del server_args
-        return False
-
+    @override
     def resolve_transformer_attention_backend(self, server_args: ServerArgs) -> None:
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_global_forced_attn_backend,
         )
 
-        selected = get_global_forced_attn_backend() or server_args.attention_backend
-        component, component_roles = ServerArgs._split_component_attention_backends(
+        components, roles = ServerArgs._split_component_attention_backends(
             server_args.component_attention_backends,
             server_args.component_attention_backend_roles,
         )
-        selected_component = component.get("transformer")
-        selected_roles = component_roles.get("transformer", {})
-
-        def name(value: object) -> str | None:
-            enum_name = getattr(value, "name", None)
-            return str(enum_name or value).strip().lower() if value is not None else None
-
-        if name(selected) not in (None, "fa", "fa2"):
-            raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in the engine; "
-                f"unsupported --attention-backend {selected!r}"
-            )
-        if name(selected_component) not in (None, "fa", "fa2"):
-            raise ValueError(
-                "Furiosa MiniMax H3 runs transformer attention in the engine; "
-                "unsupported transformer component attention backend "
-                f"{selected_component!r}"
-            )
-        incompatible_roles = {
-            role: backend
-            for role, backend in selected_roles.items()
-            if name(backend) not in (None, "fa", "fa2")
+        selected = {
+            "--attention-backend": get_global_forced_attn_backend()
+            or server_args.attention_backend,
+            "transformer": components.get("transformer"),
+        } | {
+            f"transformer.{role}": backend for role, backend in roles.get("transformer", {}).items()
         }
-        if incompatible_roles:
+        # SGLang's own default for the model resolves to one of these.
+        unserved = {
+            option: backend
+            for option, backend in selected.items()
+            if backend is not None
+            and str(getattr(backend, "name", backend)).strip().lower() not in ("fa", "fa2")
+        }
+        if unserved:
             raise ValueError(
                 "Furiosa MiniMax H3 runs transformer attention in the engine; "
-                f"unsupported transformer role attention backends {incompatible_roles!r}"
+                f"unsupported attention backends {unserved}"
             )
-        return None
 
 
 def normalize_and_validate_options(server_args: ServerArgs) -> None:
-    """Normalize H3 startup options, pin their revision, and reject unsupported execution."""
-    engine_components = frozenset(COMPONENTS)
+    """Pin the served revision, and refuse options the engine's pipeline would ignore."""
     if not current_platform.is_cpu():
         raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
     if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
@@ -106,18 +98,15 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
             "component_weights_paths",
             "component_quantizations",
             "component_precisions",
+            "component_direct_gpu_weight_loading",
         )
         for component, value in getattr(server_args, option).items()
-        if component in engine_components and value is not None and value != ""
+        if component in COMPONENTS and value
+    ] + [
+        option
+        for option in ("transformer_weights_path", "quantization")
+        if getattr(server_args, option)
     ]
-    overridden.extend(
-        f"component_direct_gpu_weight_loading.{component}"
-        for component, enabled in server_args.component_direct_gpu_weight_loading.items()
-        if component in engine_components and enabled
-    )
-    for option in ("transformer_weights_path", "quantization"):
-        if getattr(server_args, option):
-            overridden.append(option)
     if overridden:
         raise NotImplementedError(
             "Furiosa MiniMax H3 loads its pinned FL2VA weights through the engine; "
@@ -132,7 +121,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
         or server_args.is_explicit_layerwise_offload_component(name)
         or server_args.should_cpu_offload_component(name)
         or server_args.should_start_component_on_cpu(name)
-        for name in engine_components
+        for name in COMPONENTS
     ):
         raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang component offloading")
     if (
@@ -143,10 +132,37 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
     ):
         raise NotImplementedError("Furiosa MiniMax H3 supports one unsharded SGLang worker")
     for name in ("tp_size", "sp_degree", "ring_degree", "ulysses_degree"):
-        degree = getattr(server_args, name)
-        if degree not in (None, 1):
+        if (degree := getattr(server_args, name)) not in (None, 1):
             raise NotImplementedError(f"Furiosa MiniMax H3 does not support SGLang {name}={degree}")
-    _ = server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
+    server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
+
+
+def admit(batch: Req) -> None:
+    """Refuse a request other than text to video in the one shape the engine compiles."""
+    params = batch.sampling_params
+    if params.task != "t2va":
+        raise NotImplementedError(
+            f"Furiosa MiniMax H3 currently serves only task=t2va; got {params.task!r}"
+        )
+    if params.num_outputs_per_prompt != 1:
+        raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
+    if params.quality == "high":
+        raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
+    if params.enable_cache_dit or params.enable_spectrum:
+        raise NotImplementedError(
+            "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
+        )
+    if params.conditions:
+        raise NotImplementedError("Furiosa MiniMax H3 task=t2va does not accept conditioning media")
+    plan = resolved_plan.minimax_h3_plan_from_batch(batch)
+    if plan is None:
+        raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+    actual = tuple(plan.shape.get(name) for name in ("width", "height", "frame_count", "fps"))
+    if actual != (WIDTH, HEIGHT, FRAMES, FPS):
+        raise NotImplementedError(
+            f"Furiosa MiniMax H3 requires {WIDTH}x{HEIGHT}, {FRAMES} frames at {FPS} FPS; "
+            f"got width, height, frames, FPS={actual}"
+        )
 
 
 def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) -> object:
@@ -184,20 +200,16 @@ def configure_vaes(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs) 
         get_diffusers_component_config,
     )
 
-    video_config: dict[str, Any] = {}
-    for module_name, config_name in (
-        ("video_vae", "vae_config"),
-        ("audio_vae", "audio_vae_config"),
-    ):
-        component_path = pipeline._resolve_component_path(server_args, module_name, module_name)
-        model_config = get_diffusers_component_config(component_path=component_path)
-        if module_name == "video_vae" and model_config.get("source_path"):
-            source_path = str(Path(component_path) / model_config["source_path"])
-            source_config = get_diffusers_component_config(component_path=source_path)
-            model_config = source_config | model_config
-        component_config = getattr(server_args.pipeline_config, config_name)
-        component_config.update_model_arch(model_config)
-        component_config.post_init()
-        if module_name == "video_vae":
-            video_config = model_config
-    return video_processor(server_args, video_config)
+    def configured(component: str, config: ModelConfig) -> dict[str, Any]:
+        path = pipeline._resolve_component_path(server_args, component, component)
+        model = get_diffusers_component_config(component_path=path)
+        if component == "video_vae" and (source := model.get("source_path")):
+            # The component's own values override those of the checkpoint it wraps.
+            model = get_diffusers_component_config(component_path=str(Path(path) / source)) | model
+        config.update_model_arch(model)
+        config.post_init()
+        return model
+
+    video = configured("video_vae", server_args.pipeline_config.vae_config)
+    _ = configured("audio_vae", server_args.pipeline_config.audio_vae_config)
+    return video_processor(server_args, video)

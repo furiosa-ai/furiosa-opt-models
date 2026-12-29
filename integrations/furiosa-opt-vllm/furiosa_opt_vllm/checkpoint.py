@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypeVar
 import huggingface_hub
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm import Refused, refusing
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,14 +46,14 @@ class Location:
     directory: str
     config: dict[str, object]
 
-    def mapped(self) -> engine.Checkpoint:
+    def open(self) -> engine.Checkpoint:
         """The checkpoint's tensors, mapped from its files as they are now."""
         checkpoint = engine.Checkpoint.open(self.directory)
         checkpoint.configs["config.json"] = self.config
         return checkpoint
 
 
-def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
+def read_config(model: ModelConfig, download_dir: str | None) -> engine.Checkpoint:
     """The checkpoint of `model` as its config alone, from its directory or the Hub, with the
     user's Hugging Face overrides: no weight is mapped or downloaded."""
     path = Path(model.model) / "config.json"
@@ -67,7 +67,7 @@ def configured(model: ModelConfig, download_dir: str | None) -> engine.Checkpoin
     return engine.Checkpoint({"config.json": config}, {})
 
 
-def located(model: ModelConfig, download_dir: str | None) -> Location:
+def locate(model: ModelConfig, download_dir: str | None) -> Location:
     """Where the checkpoint of `model` is, in its directory or downloaded into `download_dir`,
     under its own config with the user's Hugging Face overrides."""
     directory = checkout(model.model, model.revision, download_dir)
@@ -104,8 +104,6 @@ def verify(
     """The stored engine model `build` constructs from the checkpoint of `model`, where `load`
     finds it, refused under `option` if it cannot. The config alone decides first, so a refused
     checkpoint downloads no weight."""
-    try:
-        _ = build(configured(model, load.download_dir))
-        return build(located(model, load.download_dir).mapped())
-    except (NotImplementedError, ValueError) as error:
-        raise Refused(option, str(error)) from None
+    with refusing(option):
+        _ = build(read_config(model, load.download_dir))
+        return build(locate(model, load.download_dir).open())

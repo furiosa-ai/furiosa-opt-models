@@ -1,5 +1,7 @@
 """SGLang discovers the platform and worker through package entry points."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import final
 
 from typing_extensions import override
@@ -18,6 +20,17 @@ class Refused(ValueError):
     @override
     def __str__(self) -> str:
         return f"furiosa-opt-sglang {self.requirement}"
+
+
+@contextmanager
+def refusing(option: str) -> Iterator[None]:
+    """Refuse `option` for the reason the engine or a check states in this context."""
+    try:
+        yield
+    except Refused:
+        raise
+    except (NotImplementedError, ValueError) as error:
+        raise Refused(option, str(error)) from None
 
 
 def activate() -> str:

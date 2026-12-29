@@ -35,7 +35,7 @@ test = ["furiosa-opt-vllm[omni,suffix]", "pytest>=8,<9.2", "pytest-timeout>=2", 
 furiosa = "furiosa_opt_vllm:register"
 
 [project.entry-points."vllm_omni.platform_plugins"]
-furiosa = "furiosa_opt_vllm:register_omni"
+furiosa = "furiosa_opt_vllm.diffusion:register"
 # --8<-- [end:entry-points]
 
 [tool.uv.build-backend]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -43,19 +44,21 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Location, checkout
-    from furiosa_opt_sglang.decoder import drafter as drafting
-    from furiosa_opt_sglang.decoder.contracts import DraftPlacement
-    from furiosa_opt_sglang.decoder.drafter import Drafter
-    from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.config import DRAFT_PLACEMENT_ENV, DraftPlacement
+    from furiosa_opt_sglang.decoder.runner import Decoder
     from furiosa_opt_sglang.decoder.speculative import Decoding
+    from furiosa_opt_sglang.decoder.speculative import drafter as drafting
+    from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], range(engine.Placement.PE_COUNT)))
-    target_location = Location(target_directory, None)
+    target_location = Location(
+        target_directory, json.loads((Path(target_directory) / "config.json").read_bytes())
+    )
     target = Decoder.load(
-        engine.CausalLM(target_location.mapped()),
+        engine.CausalLM(target_location.open()),
         target_location,
         device,
         target_config.vocab_size,
@@ -73,15 +76,11 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         speculative_draft_model_path=DRAFT,
         speculative_draft_model_revision=INVENTORY.revisions[DRAFT],
         speculative_draft_kv_cache_dtype=None,
-        draft_placement=(
-            DraftPlacement(
-                chips=tuple(engine.Placement.visible([1], range(engine.Placement.PE_COUNT)).chips),
-                pes=(0, 8),
-            )
-            if disjoint
-            else None
-        ),
     )
+    if disjoint:
+        placement = engine.Placement.visible([1], range(engine.Placement.PE_COUNT))
+        requested = DraftPlacement(chips=tuple(placement.chips), pes=(0, 8))
+        os.environ[DRAFT_PLACEMENT_ENV] = requested.model_dump_json()
     with (
         patch.object(drafting, "get_serving", return_value=serving),
         patch.object(drafting, "get_model", return_value=model_config),

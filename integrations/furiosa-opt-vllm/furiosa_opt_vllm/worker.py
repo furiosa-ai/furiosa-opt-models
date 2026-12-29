@@ -30,7 +30,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.cache import LAYOUTS
 from furiosa_opt_vllm.decoder.runner import Causal, Pooling
-from furiosa_opt_vllm.decoder.sampling import Speculation
+from furiosa_opt_vllm.decoder.speculative import Speculation
 from furiosa_opt_vllm.encoder.runner import Encoder
 
 if TYPE_CHECKING:
@@ -80,11 +80,10 @@ class FuriosaWorker(WorkerBase):
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
         if self.vllm_config.is_mm_encoder_only:
-            self.runner = Encoder(self.vllm_config)
-        elif self.model_config.runner_type == "pooling":
-            self.runner = Pooling(self.vllm_config)
+            runner = Encoder
         else:
-            self.runner = Causal(self.vllm_config)
+            runner = Pooling if self.model_config.runner_type == "pooling" else Causal
+        self.runner = runner(self.vllm_config)
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 
@@ -209,9 +208,12 @@ class FuriosaWorker(WorkerBase):
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         runner = self._runner()
-        if not isinstance(runner, Causal) or not isinstance(runner.selection, Speculation):
+        if not isinstance(runner, Causal):
             return None
-        drafts, runner.selection.drafts = runner.selection.drafts, None
+        selection = runner.loaded.selection
+        if not isinstance(selection, Speculation):
+            return None
+        drafts, selection.drafts = selection.drafts, None
         return drafts
 
     @override
@@ -244,6 +246,6 @@ class FuriosaWorker(WorkerBase):
 
     def _adapters(self) -> Adapters:
         runner = self._runner()
-        if isinstance(runner, Encoder) or runner.adapters is None:
+        if isinstance(runner, Encoder) or (adapters := runner.loaded.adapters) is None:
             raise RuntimeError("LoRA is not enabled; start the server with --enable-lora")
-        return runner.adapters
+        return adapters

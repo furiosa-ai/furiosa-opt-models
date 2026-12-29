@@ -10,7 +10,7 @@ from vllm import SamplingParams
 from vllm.config.model import LogprobsMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.sample.rejection_sampler import RejectionSampler
 from vllm.v1.sample.sampler import Sampler
@@ -20,11 +20,11 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-from furiosa_opt_vllm.decoder.admit import greedy
-from furiosa_opt_vllm.decoder.contracts import Section
-from furiosa_opt_vllm.decoder.runner import Causal, Logits
-from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, accepted, choose
-from furiosa_opt_vllm.decoder.speculative import speculative
+from furiosa_opt_vllm.decoder.config import greedy
+from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.runner import draw
+from furiosa_opt_vllm.decoder.sampling import Sampling
+from furiosa_opt_vllm.decoder.speculative import Speculation, accepted
 
 
 @pytest.mark.parametrize(
@@ -88,6 +88,17 @@ def batch(
     return batch
 
 
+def scheduled(
+    requests: Sequence[CachedRequestState],
+    drafts: Mapping[str, list[int]] | None = None,
+    *,
+    vocabulary: int = 8,
+) -> State:
+    """The host state of a step that schedules `requests` in order."""
+    live = {request.req_id: request for request in requests}
+    return State(batch(requests, drafts, vocabulary=vocabulary), live)
+
+
 def certain(tokens: Sequence[int]) -> torch.Tensor:
     """Logits rows of an 8-token vocabulary, each giving all its probability to its token."""
     logits = torch.full((len(tokens), 8), float("-inf"))
@@ -130,19 +141,10 @@ def test_scores_tokens(speculation: Speculation) -> None:
     assert logprobs.cu_num_generated_tokens == [0, 2, 3]
 
 
-@pytest.mark.usefixtures("platform_env")
-def test_reports_order(served: Path) -> None:
+def test_reports_order() -> None:
     """Step output preserves request order and extends only live requests."""
-    runner = Causal(
-        EngineArgs(
-            model=str(served), dtype="bfloat16", skip_tokenizer_init=True
-        ).create_engine_config()
-    )
-    live = admitted("live", [1, 2], SamplingParams(temperature=0))
-    live.output_token_ids.append(3)
-    runner.input_batch = batch([live], {})
-    runner.requests["live"] = live
-    output = runner.report({"live": [7], "gone": [9], "idle": []}, None, None)
+    live = admitted("live", [1, 2], SamplingParams(temperature=0), generated=[3])
+    output = scheduled([live]).report({"live": [7], "gone": [9], "idle": []})
     assert output.sampled_token_ids == [[7], [9], []]
     assert live.output_token_ids == [3, 7]
 
@@ -165,8 +167,11 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
     ).create_engine_config()
     params = SamplingParams(temperature=1, seed=0 if variant == "plain" else 1)
     requests = [admitted("a", [1], params, generated=[0])]
-    drafted = batch(requests, {})
-    selection = choose(config, speculative(config, Section.parse(config)), None, {"a": requests[0]})
+    selection = (
+        Speculation.over(NgramProposer(config), config)
+        if variant == "rejection"
+        else Sampling.parse(config)
+    )
     logits = (
         torch.empty(8, dtype=torch.float64)
         .exponential_(generator=torch.Generator().manual_seed(0))
@@ -222,7 +227,7 @@ def test_matches_fp64(variant: Literal["plain", "rejection", "dual-key"], served
             reference = reference[:, 0]
             tokens, _ = selection.sample(logits.clone(), [2], drafted)
         case Sampling():
-            tokens, _, _ = selection.sample(logits.clone(), drafted, Replay({}, None))
+            tokens, _, _ = selection.sample(logits.clone(), scheduled(requests), {0})
         case unreachable:
             assert_never(unreachable)
     assert tokens == reference[:, None].tolist(), (tokens, reference.tolist())
@@ -241,45 +246,37 @@ def test_tokens_match_logits() -> None:
     ]
 
 
-def step(
+def drawn_by(
     checkpoint: Path, requests: Sequence[CachedRequestState], mode: LogprobsMode, masks: bool
-) -> Causal:
-    """A pending step scores only its first request, with optional V2 sampling masks."""
-    runner = Causal(
-        EngineArgs(
-            model=str(checkpoint),
-            dtype="bfloat16",
-            skip_tokenizer_init=True,
-            logprobs_mode=mode,
-            return_sampling_mask=masks,
-        ).create_engine_config()
+) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+    """What a step that scores only its first request draws, with optional V2 sampling masks."""
+    config = EngineArgs(
+        model=str(checkpoint),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        logprobs_mode=mode,
+        return_sampling_mask=masks,
+    ).create_engine_config()
+    values = {requests[0].req_id: [torch.arange(8, dtype=torch.float32)]}
+    return draw(
+        Sampling.parse(config), scheduled(requests), values, SchedulerOutput.make_empty(), None
     )
-    runner.selection = Sampling(Sampler(logprobs_mode=mode))
-    runner.input_batch = batch(requests, {})
-    runner.requests = {request.req_id: request for request in requests}
-    scores = torch.full((runner.vllm_config.model_config.get_vocab_size(),), -math.inf)
-    scores[:8] = torch.arange(8)
-    runner.pending = (SchedulerOutput.make_empty(), Logits({requests[0].req_id: [scores]}))
-    return runner
 
 
 @pytest.mark.usefixtures("platform_env")
 def test_scores_trace(served: Path) -> None:
     """Trace replay reports the forced token's logprob and rank at its generated position."""
-    traced = admitted(
-        "traced", [1], SamplingParams(temperature=0, logprobs=1, trace_decode_token_ids=[5, 6])
-    )
-    traced.output_token_ids.append(5)
-    runner = step(served, [traced], "raw_logprobs", masks=False)
+    params = SamplingParams(temperature=0, logprobs=1, trace_decode_token_ids=[5, 6])
+    traced = admitted("traced", [1], params, generated=[5])
 
-    output = runner.sample_tokens(None)
+    drawn, logprobs, _ = drawn_by(served, [traced], "raw_logprobs", masks=False)
 
-    assert isinstance(output, ModelRunnerOutput) and output.logprobs is not None
+    assert logprobs is not None
     distribution = torch.arange(8, dtype=torch.float32).log_softmax(0)
-    assert output.sampled_token_ids == [[6]]
-    assert output.logprobs.logprob_token_ids[0].tolist() == [6, 7]
-    assert output.logprobs.logprobs[0][0] == pytest.approx(float(distribution[6]))
-    assert output.logprobs.sampled_token_ranks[0] == int((distribution >= distribution[6]).sum())
+    assert drawn == {"traced": [6]}
+    assert logprobs.logprob_token_ids[0].tolist() == [6, 7]
+    assert logprobs.logprobs[0][0] == pytest.approx(float(distribution[6]))
+    assert logprobs.sampled_token_ranks[0] == int((distribution >= distribution[6]).sum())
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -288,9 +285,7 @@ def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     params = SamplingParams(temperature=1, top_k=3, seed=1)
     drawing, waiting = admitted("drawing", [1], params), admitted("waiting", [1], params)
-    runner = step(served, [drawing, waiting], "processed_logprobs", masks=True)
 
-    output = runner.sample_tokens(None)
+    _, _, masks = drawn_by(served, [drawing, waiting], "processed_logprobs", masks=True)
 
-    assert isinstance(output, ModelRunnerOutput) and output.sampling_masks is not None
-    assert output.sampling_masks.to_nested_list() == [[5, 6, 7], []]
+    assert masks is not None and masks.to_nested_list() == [[5, 6, 7], []]

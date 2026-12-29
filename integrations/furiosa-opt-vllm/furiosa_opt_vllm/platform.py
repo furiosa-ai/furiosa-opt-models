@@ -8,17 +8,14 @@ from typing import TYPE_CHECKING, final
 
 import psutil
 import torch
-from pydantic import ValidationError
 from typing_extensions import override
 from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder import admit, contracts, options
-from furiosa_opt_vllm.decoder.speculative import speculative
+from furiosa_opt_vllm.decoder import config
 
 if TYPE_CHECKING:
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import VllmConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
@@ -47,7 +44,7 @@ class FuriosaPlatform(Platform):
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
         from vllm.model_executor.models import ModelRegistry
 
-        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.recurrent:Bamba")
+        ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.decoder.cache:Bamba")
 
     @classmethod
     @override
@@ -79,40 +76,38 @@ class FuriosaPlatform(Platform):
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
+        # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive a
+        # fork: a forked engine core would crash in its first parallel region.
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        # Numba, which vLLM's ngram proposer imports, reads its thread count then and resizes that
+        # pool to it; its default of every CPU makes later sampling kernels wait for busy cores.
+        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
-        try:
-            section = contracts.Section.parse(vllm_config)
-        except ValidationError as error:
-            raise Refused(
-                "additional_config.furiosa",
-                "; ".join(
-                    ".".join(map(str, ("additional_config", *detail["loc"]))) + f": {detail['msg']}"
-                    for detail in error.errors()
-                ),
-            ) from None
-        contracts.offload(vllm_config)
-        for contract in contracts.CONTRACTS:
-            if not contract.accepts(vllm_config):
-                raise Refused(contract.option, contract.requirement)
-        _ = speculative(vllm_config, section)
+        _ = config.Section.parse(vllm_config)
+        if (offloading := config.offloading_transfer(vllm_config)) is not None:
+            vllm_config.kv_transfer_config = offloading
+            # vLLM derives its own connector's config after this check, from a size it still sees.
+            vllm_config.cache_config.kv_offloading_size = None
+        config.refuse_unserved(vllm_config)
+        if vllm_config.speculative_config is not None:
+            # Its proposers need the platform that vLLM is resolving as this module loads.
+            from furiosa_opt_vllm.decoder.speculative import speculative
+
+            _ = speculative(vllm_config)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
-        # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
-        # fork: an engine core forked after the parent ran one crashes in its first parallel region.
-        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-        # vLLM's ngram proposer runs numba, whose OpenMP layer resizes that pool to numba's thread
-        # count, every CPU by default, on which each later sampling kernel waits for busy cores.
-        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
-            recurrent_state(model_config, vllm_config.cache_config)
+            if model_config.hf_text_config.model_type in config.RECURRENT:
+                vllm_config.cache_config.mamba_cache_dtype = "float32"
+                vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
             if vllm_config.is_mm_encoder_only:
-                from furiosa_opt_vllm.encoder.admit import verify
+                from furiosa_opt_vllm.encoder.config import verify
 
                 verify(vllm_config)
             else:
-                options.verify(vllm_config)
+                config.verify(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
 
@@ -182,30 +177,7 @@ class FuriosaPlatform(Platform):
 
     @classmethod
     @override
-    def inference_mode(cls) -> torch.autograd.grad_mode.inference_mode:
-        return torch.inference_mode(mode=True)
-
-    @classmethod
-    @override
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        admit.validate_request(processed_inputs, params)
-
-
-def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
-    """Refuse recurrent layouts the engine cannot read and pin its float32 state dtypes."""
-    if model.hf_text_config.model_type not in ("mamba", "mamba2", "bamba"):
-        return
-    if model.hf_text_config.model_type in ("mamba2", "bamba"):
-        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-
-        if is_conv_state_dim_first():
-            raise ValueError("recurrent models require the SD SSM conv state layout")
-    if any(
-        dtype not in ("auto", "float32")
-        for dtype in (cache.mamba_cache_dtype, cache.mamba_ssm_cache_dtype)
-    ):
-        raise ValueError("furiosa-opt-vllm requires float32 recurrent state")
-    cache.mamba_cache_dtype = "float32"
-    cache.mamba_ssm_cache_dtype = "float32"
+        config.validate_request(processed_inputs, params)

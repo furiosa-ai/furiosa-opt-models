@@ -24,8 +24,8 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
-from furiosa_opt_vllm.encoder.adapt import adapter_for
-from furiosa_opt_vllm.encoder.admit import stored
+from furiosa_opt_vllm.encoder.config import stored
+from furiosa_opt_vllm.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import ModelRunnerOutput
 
-    from furiosa_opt_vllm.encoder.adapt import Adapter
+    from furiosa_opt_vllm.encoder.inputs import Positioned
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -46,7 +46,7 @@ class Media:
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
-    adapter: Adapter
+    adapter: Positioned
     # Host rows by hash are both the processed-hash set and the connector's source.
     transfers: dict[str, torch.Tensor] = field(default_factory=dict)
 
@@ -66,8 +66,8 @@ class Encoder:
             raise ValueError("the engine loads only checkpoint weights")
         model = self.vllm_config.model_config
         adapter = adapter_for(model.architectures)
-        located = checkpoint.located(model, self.vllm_config.load_config.download_dir)
-        vision, audio = stored(located.mapped())
+        location = checkpoint.locate(model, self.vllm_config.load_config.download_dir)
+        vision, audio = stored(location.open())
         # Rank 0's chip holds the encoder.
         chips = [current_platform.device_id_to_physical_device_id(0)]
         device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
@@ -128,7 +128,7 @@ def step(
         for items, embed in ((vision, _embed_vision), (audio, _embed_audio)):
             if not items:
                 continue
-            host_rows = _host_rows(embed(model, items), items, model.device)
+            host_rows = to_host(embed(model, items), items, model.device)
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
             # The upstream check above establishes one 2D output per feature.
@@ -145,9 +145,9 @@ def _embed_vision(
 ) -> list[engine.Tensor[engine.device.Dram]]:
     if model.vision is None:
         raise NotImplementedError("the loaded encoder has no vision capability")
-    items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-    metadata = model.vision.metadata(items).to_device(model.device)
-    return model.vision.forward(model.device, metadata)
+    images = [model.adapter.prepare_vision(feature, model.device) for feature in features]
+    metadata = model.vision.metadata(images).to_device(model.device)
+    return model.vision.forward(model.device, images, metadata)
 
 
 def _embed_audio(
@@ -155,12 +155,11 @@ def _embed_audio(
 ) -> list[engine.Tensor[engine.device.Dram]]:
     if model.audio is None:
         raise NotImplementedError("the loaded encoder has no audio capability")
-    items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-    metadata = model.audio.metadata(items).to_device(model.device)
-    return model.audio.forward(model.device, metadata)
+    clips = [model.adapter.prepare_audio(feature, model.device) for feature in features]
+    return model.audio.forward(model.device, clips)
 
 
-def _host_rows(
+def to_host(
     items: Sequence[engine.Tensor[engine.device.Dram]],
     features: Sequence[MultiModalFeatureSpec],
     device: engine.Device,
