@@ -91,7 +91,7 @@ impl<D: MaterializableScalar, Chips: M + 'static, Map: M + 'static, const N: usi
                 .view()
                 .tile::<m![{ Symbol<Depth<N>> }], 1, m![
                     { Symbol<Depth<N>> } = 1 # ({ Symbol<Depth<N>> }),
-                    { S }
+                    { Map }
                 ]>(index)
                 .alias::<Chips, Map>()
         }
