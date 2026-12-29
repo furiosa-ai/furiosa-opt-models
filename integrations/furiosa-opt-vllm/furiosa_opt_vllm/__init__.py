@@ -1,5 +1,7 @@
 """vLLM and vLLM-Omni platform plugin entry points, and the refusal startup and requests raise."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import final
 
 from typing_extensions import override
@@ -18,6 +20,17 @@ class Refused(ValueError):
     @override
     def __str__(self) -> str:
         return f"furiosa-opt-vllm {self.requirement}"
+
+
+@contextmanager
+def refusing(option: str) -> Iterator[None]:
+    """Refuse `option` for the reason the engine or a check states in this context."""
+    try:
+        yield
+    except Refused:
+        raise
+    except (NotImplementedError, ValueError) as error:
+        raise Refused(option, str(error)) from None
 
 
 def register() -> str:

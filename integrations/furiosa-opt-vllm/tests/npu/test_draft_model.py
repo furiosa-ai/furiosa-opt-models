@@ -22,7 +22,6 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.model import Decoder
-from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.state import State
 
@@ -71,7 +70,7 @@ def config() -> VllmConfig:
 
 @pytest.fixture(scope="module")
 def draft(config: VllmConfig) -> Draft:
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
     return draft
 

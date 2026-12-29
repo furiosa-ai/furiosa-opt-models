@@ -16,7 +16,6 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.draft import paged_blocks
 from furiosa_opt_vllm.decoder.drafter import Drafter, draft_placement, validate_draft_decoder
-from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 MODEL = "Qwen/Qwen3-0.6B"
@@ -88,7 +87,7 @@ def test_refuses_tokenless_target() -> None:
         skip_tokenizer_init=True,
         speculative_config={"method": "draft_model", "num_speculative_tokens": 3, **source},
     ).create_engine_config()
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
 
     with pytest.raises(Refused) as error:

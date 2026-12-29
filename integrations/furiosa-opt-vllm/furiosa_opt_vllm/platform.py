@@ -8,14 +8,11 @@ from typing import TYPE_CHECKING, final
 
 import psutil
 import torch
-from pydantic import ValidationError
 from typing_extensions import override
 from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physical_gpu_ids
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder import admit, contracts, options, transfer
-from furiosa_opt_vllm.decoder.section import Section
+from furiosa_opt_vllm.decoder import contracts, options
 from furiosa_opt_vllm.decoder.speculative import speculative
 
 if TYPE_CHECKING:
@@ -83,23 +80,13 @@ class FuriosaPlatform(Platform):
         if vllm_config.speculative_config is not None:
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
-        try:
-            section = Section.parse(vllm_config)
-        except ValidationError as error:
-            raise Refused(
-                "additional_config.furiosa",
-                "; ".join(
-                    ".".join(map(str, ("additional_config", *detail["loc"]))) + f": {detail['msg']}"
-                    for detail in error.errors()
-                ),
-            ) from None
-        if (offloading := transfer.offloading_transfer(vllm_config)) is not None:
+        _ = contracts.Section.parse(vllm_config)
+        if (offloading := contracts.offloading_transfer(vllm_config)) is not None:
             vllm_config.kv_transfer_config = offloading
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
         contracts.refuse_unserved(vllm_config)
-        transfer.refuse_unserved(vllm_config)
-        _ = speculative(vllm_config, section)
+        _ = speculative(vllm_config)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
@@ -185,15 +172,10 @@ class FuriosaPlatform(Platform):
 
     @classmethod
     @override
-    def inference_mode(cls) -> torch.autograd.grad_mode.inference_mode:
-        return torch.inference_mode(mode=True)
-
-    @classmethod
-    @override
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        admit.validate_request(processed_inputs, params)
+        contracts.validate_request(processed_inputs, params)
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:

@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, TypeVar
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm import Refused, checkpoint, refusing
 from furiosa_opt_vllm.encoder.adapt import adapter_for
 
 if TYPE_CHECKING:
@@ -36,8 +36,12 @@ def stored(
     return vision, audio
 
 
-def options(config: VllmConfig) -> None:
-    """Refuse `config`'s load options past the one chip and BF16 weights an encoder runs with."""
+def verify(config: VllmConfig) -> None:
+    """Refuse `config` unless an adapter reads its processor and the engine serves its encoders, on
+    the one chip and with the BF16 weights they run with."""
+    # The architecture decides before verification may access or download weights.
+    with refusing("model"):
+        _ = adapter_for(config.model_config.architectures)
     if config.parallel_config.tensor_parallel_size != 1:
         raise Refused(
             "tensor_parallel_size",
@@ -45,14 +49,4 @@ def options(config: VllmConfig) -> None:
         )
     if checkpoint.online_quantization(config.model_config) is not None:
         raise Refused("quantization", "quantizes no media encoder at load")
-
-
-def verify(config: VllmConfig) -> None:
-    """Refuse `config` unless an adapter reads its processor and the engine serves its encoders."""
-    # The architecture decides before verification may access or download weights.
-    try:
-        _ = adapter_for(config.model_config.architectures)
-    except NotImplementedError as error:
-        raise Refused("model", str(error)) from None
-    options(config)
     _ = checkpoint.verify(config.model_config, config.load_config, "model", stored)

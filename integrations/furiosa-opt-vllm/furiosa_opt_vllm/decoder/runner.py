@@ -22,7 +22,6 @@ from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.rejection import Speculation
 from furiosa_opt_vllm.decoder.sampling import choose
-from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import speculative
 from furiosa_opt_vllm.decoder.state import State
 from furiosa_opt_vllm.decoder.step import Step
@@ -48,7 +47,7 @@ class Runner:
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config: VllmConfig = vllm_config
         # The speculative method the platform admitted before the runner starts.
-        self.speculative: Speculative | None = speculative(vllm_config, Section.parse(vllm_config))
+        self.speculative: Speculative | None = speculative(vllm_config)
         # What `load_model` loads: a draft model with the selection, LoRA adapters if enabled.
         self.model: Decoder | None = None
         self.selection: Sampling | Speculation | None = None

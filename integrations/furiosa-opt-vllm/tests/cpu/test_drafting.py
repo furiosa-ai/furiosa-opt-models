@@ -16,7 +16,6 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 TARGET: Final = "Qwen/Qwen3-0.6B"
@@ -133,7 +132,7 @@ def test_refuses_recurrent_draft(tmp_path: Path, recurrent: PretrainedConfig) ->
 def test_reads_upstream_mask_token(tmp_path: Path, settings: dict[str, object]) -> None:
     """Parallel drafting reads the mask token vLLM's own proposer reads of the draft config."""
     config = parallel_draft(tmp_path, settings).create_engine_config()
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
     assert config.speculative_config is not None
     upstream = SpecDecodeBaseProposer.__new__(SpecDecodeBaseProposer)

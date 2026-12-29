@@ -23,7 +23,6 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder.causal import Causal
 from furiosa_opt_vllm.decoder.drafter import Drafter
 from furiosa_opt_vllm.decoder.model import Decoder
-from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.state import State
 
@@ -104,7 +103,7 @@ def _propose_parallel_drafts(
         config.additional_config = {
             "furiosa": {"draft_placement": {"chips": [chips[1]], "pes": [0, 8]}}
         }
-    draft = speculative(config, Section.parse(config))
+    draft = speculative(config)
     assert isinstance(draft, Draft)
     assert draft.mask is not None
     # A failed earlier case's models sit in its traceback's reference cycle until a collection,

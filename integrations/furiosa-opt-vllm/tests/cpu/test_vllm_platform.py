@@ -37,8 +37,8 @@ from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder import offload
+from furiosa_opt_vllm.decoder.contracts import Placement, Section
 from furiosa_opt_vllm.decoder.options import quantization
-from furiosa_opt_vllm.decoder.section import Placement, Section
 from furiosa_opt_vllm.decoder.speculative import Draft, Method
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
@@ -69,11 +69,12 @@ def test_refuses_bad_placement(placement: dict[str, list[int]]) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_keeps_given_placement() -> None:
+def test_keeps_given_placement(served: Path) -> None:
     """The plugin's section keeps a draft placement's chips in rank order and its PE range."""
-    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
-    config.additional_config = {"furiosa": {"draft_placement": {"chips": [3, 1], "pes": [2, 6]}}}
-    assert Section.parse(config).draft_placement == Placement(chips=(3, 1), pes=(2, 6))
+    arguments = drafting(served, Overrides())
+    arguments.additional_config = {"furiosa": {"draft_placement": {"chips": [3, 1], "pes": [2, 6]}}}
+    placement = Section.parse(arguments.create_engine_config()).draft_placement
+    assert placement == Placement(chips=(3, 1), pes=(2, 6))
 
 
 def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -294,7 +295,7 @@ def test_inherits_settings(
     """A draft model takes its own cache dtype and download directory, else the target's."""
     config = drafting(served, settings).create_engine_config()
     assert config.speculative_config is not None
-    draft = Draft.parse(config, config.speculative_config, Section.parse(config))
+    draft = Draft.parse(config, config.speculative_config)
     assert (draft.cache_dtype, draft.download_dir) == (dtype, directory)
 
 

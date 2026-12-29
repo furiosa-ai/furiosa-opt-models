@@ -11,14 +11,14 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, cast
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder.contracts import CACHE_DTYPES
+from furiosa_opt_vllm.decoder.contracts import CACHE_DTYPES, Section
 from furiosa_opt_vllm.decoder.options import shared
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 
+    from furiosa_opt_vllm.decoder.contracts import Placement
     from furiosa_opt_vllm.decoder.options import Options
-    from furiosa_opt_vllm.decoder.section import Placement, Section
 
 ROLLBACK: Final = (
     "speculative decoding requires an attention-cache rollback path; recurrent-state rollback "
@@ -111,7 +111,7 @@ class Draft:
     mask: int | None
 
     @classmethod
-    def parse(cls, config: VllmConfig, settings: SpeculativeConfig, section: Section) -> Draft:
+    def parse(cls, config: VllmConfig, settings: SpeculativeConfig) -> Draft:
         """The draft model of `config`'s speculative `settings`, whose load config and cache dtype
         default to the target's; refuses a setting the drafter would not honor, naming its
         option."""
@@ -150,7 +150,7 @@ class Draft:
         draft = cls(
             model=drafter,
             parallel=settings.draft_parallel_config,
-            placement=section.draft_placement,
+            placement=Section.parse(config).draft_placement,
             download_dir=load.download_dir,
             cache_dtype=CACHE_DTYPES[dtype],
             max_model_len=config.model_config.max_model_len,
@@ -175,23 +175,13 @@ class Draft:
 Speculative: TypeAlias = Literal[Method.NGRAM, Method.SUFFIX] | Draft
 
 
-def speculative(config: VllmConfig, section: Section) -> Speculative | None:
+def speculative(config: VllmConfig) -> Speculative | None:
     """The speculative method `config` asks for, with the settings it drafts with, or `None`
     without speculation; refuses a setting the plugin would not honor, naming its option."""
     settings = config.speculative_config
     if settings is None:
-        if section.draft_placement is not None:
-            raise Refused(
-                "additional_config.furiosa.draft_placement",
-                "requires speculative_config.method=draft_model",
-            )
         return None
     method = Method.parse(settings.method)
-    if section.draft_placement is not None and method != Method.MODEL:
-        raise Refused(
-            "additional_config.furiosa.draft_placement",
-            "requires speculative_config.method=draft_model",
-        )
     if settings.rejection_sample_method != "standard":
         raise Refused(
             "speculative_config.rejection_sample_method",
@@ -211,6 +201,6 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
                 )
             return method
         case Method.MODEL:
-            return Draft.parse(config, settings, section)
+            return Draft.parse(config, settings)
         case _:
             assert_never(method)

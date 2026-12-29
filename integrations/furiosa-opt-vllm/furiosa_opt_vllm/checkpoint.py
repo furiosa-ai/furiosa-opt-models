@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypeVar
 import huggingface_hub
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm import Refused, refusing
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -104,8 +104,6 @@ def verify(
     """The stored engine model `build` constructs from the checkpoint of `model`, where `load`
     finds it, refused under `option` if it cannot. The config alone decides first, so a refused
     checkpoint downloads no weight."""
-    try:
+    with refusing(option):
         _ = build(read_config(model, load.download_dir))
         return build(locate(model, load.download_dir).open())
-    except (NotImplementedError, ValueError) as error:
-        raise Refused(option, str(error)) from None
