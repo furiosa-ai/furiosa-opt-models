@@ -2,15 +2,15 @@
 //!
 //! - Every size routes each row to 2 of 8 SwiGLU experts, the row's top two router probabilities
 //!   renormalized.
-//! - [`Model`] is over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
+use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::{Geometry, Qwen2ForCausalLM};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
-use crate::modules::{attention, feedforward};
+use crate::modules::transformer::PreNorm;
+use crate::modules::{attention, feedforward, language};
 use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
@@ -32,24 +32,19 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub type Model = DbrxForCausalLM<
+pub type MixtralForCausalLM = language::Decoder<
     embedding::Embedding<Vocabulary, Hidden>,
-    Qkv,
-    Rotary<Head>,
-    Scatter,
-    (),
-    Attend,
-    Linear<QueryWidth, Hidden>,
-    Router,
-    ExpertMlp,
-    Reduce,
+    [PreNorm<
+        attention::Cached<Qkv, Rotary<Head>, Scatter, (), Attend, Linear<QueryWidth, Hidden>>,
+        feedforward::Routed<Router, ExpertMlp, Reduce>,
+        Norm,
+        add::Add,
+    >; LAYERS],
     Norm,
-    add::Add,
     Linear<Hidden, Vocabulary>,
-    LAYERS,
 >;
 
-pub type Body = Model::Body;
+pub type Body = MixtralForCausalLM::Body;
 
 type Qkv = attention::Projection<
     Projection<QueryWidth, Queries>,
@@ -204,34 +199,3 @@ impl Geometry for Size<"8x7B"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
-
-/// Source: vLLM `vllm/model_executor/models/dbrx.py`.
-pub type DbrxForCausalLM<
-    Embedding,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Router,
-    Experts,
-    Weighting,
-    Norm,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = Qwen2ForCausalLM<
-    Embedding,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    feedforward::Routed<Router, Experts, Weighting>,
-    Norm,
-    Add,
-    Head,
-    DEPTH,
->;

@@ -2,15 +2,15 @@
 //!
 //! - Every size normalizes its queries and keys over their whole projection width, and routes each
 //!   row to 8 of 64 SwiGLU experts, weighed by their router probabilities as they are.
-//! - [`Model`] is over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
 use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::mixtral::{DbrxForCausalLM, RowHead, TopKRouter};
+use crate::models::decoder::mixtral::{RowHead, TopKRouter};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
-use crate::modules::{attention, feedforward};
+use crate::modules::transformer::PreNorm;
+use crate::modules::{attention, feedforward, language};
 use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
@@ -31,24 +31,19 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub type Model = DbrxForCausalLM<
+pub type OlmoeForCausalLM = language::Decoder<
     Embedding<Vocabulary, Hidden>,
-    Qkv,
-    Rotary<Head>,
-    Scatter,
-    (),
-    Attend,
-    Linear<QueryWidth, Hidden>,
-    Router,
-    ExpertMlp,
-    Reduce,
+    [PreNorm<
+        attention::Cached<Qkv, Rotary<Head>, Scatter, (), Attend, Linear<QueryWidth, Hidden>>,
+        feedforward::Routed<Router, ExpertMlp, Reduce>,
+        Norm,
+        Add,
+    >; LAYERS],
     Norm,
-    Add,
     HeadProjection,
-    LAYERS,
 >;
 
-pub type Body = Model::Body;
+pub type Body = OlmoeForCausalLM::Body;
 
 type Qkv = attention::Projection<
     NormalizedProjection<QueryWidth, Queries>,

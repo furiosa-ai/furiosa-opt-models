@@ -3,14 +3,14 @@
 //! - Every layer is sparse: a size's `Intermediate` is its experts' width, and every size routes
 //!   each row to 8 of 128 SwiGLU experts, the row's top eight router probabilities renormalized.
 //! - Every size normalizes its queries and keys head by head, over 128-feature heads.
-//! - [`Model`] and [`Body`] are over the [`Qwen3Moe`] template.
 
 use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead};
+use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
-use crate::modules::{attention, feedforward};
+use crate::modules::transformer::PreNorm;
+use crate::modules::{attention, feedforward, language};
 use crate::ops::attention::{Attention, Strategy};
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
@@ -30,7 +30,7 @@ use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub type Model<
+pub type Qwen3MoeForCausalLM<
     H = Hidden,
     I = Intermediate,
     Q = Queries,
@@ -39,23 +39,23 @@ pub type Model<
     const N: usize = LAYERS,
     const E: usize = EXPERTS,
     const S: usize = 8,
-> = Qwen3Moe<
+> = language::Decoder<
     embedding::Embedding<V, H>,
-    Qkv<H, Q, K>,
-    RmsNorm<Head, EPSILON>,
-    RmsNorm<Head, EPSILON>,
-    Rotary<Head>,
-    Scatter,
-    (),
-    Attend<Q, K>,
-    Linear<QueryWidth<Q>, H>,
-    Router<H, E, S>,
-    ExpertMlp<H, I, E>,
-    Reduce,
+    [PreNorm<
+        attention::Cached<
+            attention::NormalizedQkv<Qkv<H, Q, K>, RmsNorm<Head, EPSILON>, RmsNorm<Head, EPSILON>>,
+            Rotary<Head>,
+            Scatter,
+            (),
+            Attend<Q, K>,
+            Linear<QueryWidth<Q>, H>,
+        >,
+        feedforward::Routed<Router<H, E, S>, ExpertMlp<H, I, E>, Reduce>,
+        Norm<H>,
+        add::Add,
+    >; N],
     Norm<H>,
-    add::Add,
     HeadProjection<H, V>,
-    N,
 >;
 
 pub type Body<
@@ -67,7 +67,7 @@ pub type Body<
     const N: usize = LAYERS,
     const E: usize = EXPERTS,
     const S: usize = 8,
-> = Model<H, I, Q, K, V, N, E, S>::Body;
+> = Qwen3MoeForCausalLM<H, I, Q, K, V, N, E, S>::Body;
 
 type Qkv<H, Q, K> = attention::Projection<
     Projection<H, QueryWidth<Q>, Q>,
@@ -217,38 +217,3 @@ impl Geometry for Size<"235B-A22B"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
-
-/// Source: vLLM `vllm/model_executor/models/qwen3_moe.py`.
-pub type Qwen3Moe<
-    Embedding,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Router,
-    Experts,
-    Weighting,
-    Norm,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = DbrxForCausalLM<
-    Embedding,
-    attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Router,
-    Experts,
-    Weighting,
-    Norm,
-    Add,
-    Head,
-    DEPTH,
->;

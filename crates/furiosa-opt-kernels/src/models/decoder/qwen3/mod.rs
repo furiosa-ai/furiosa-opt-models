@@ -21,7 +21,7 @@ use crate::models::decoder::{
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
-use crate::modules::transformer;
+use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::{self, head::Replicated, paged};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
 use crate::ops::embedding::Embedding;
@@ -307,13 +307,15 @@ type Ffn<S, P, X> = swiglu::Mlp<
 >;
 
 /// One layer of the binding, `model.layers.N`: a subtree that loads alone.
-pub type Layer<S, P, C, X> = decoder::Qwen2Layer<
-    Heads<S, P, X>,
-    Rotary<HeadOf<S>, HeadOf<S>, C>,
-    Scatter,
-    Gather,
-    Attend<S>,
-    <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
+pub type Layer<S, P, C, X> = PreNorm<
+    attention::Cached<
+        Heads<S, P, X>,
+        Rotary<HeadOf<S>, HeadOf<S>, C>,
+        Scatter,
+        Gather,
+        Attend<S>,
+        <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
+    >,
     Ffn<S, P, X>,
     Norm<S, Hidden<S>, X>,
     Add,
@@ -403,7 +405,7 @@ where
         P::gate_up::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.gate_up, index),
         P::down::<Hidden<S>, Intermediate<S>, N>(&stack.mlp.down, index),
     );
-    transformer::PreNorm {
+    PreNorm {
         input_layernorm: slice_norm(&stack.input_layernorm),
         self_attn,
         attention_add: Add,

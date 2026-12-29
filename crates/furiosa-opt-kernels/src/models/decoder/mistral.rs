@@ -1,9 +1,10 @@
 //! Mistral NeMo's dense decoder of separate query, key and value projections, sized by type data;
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::models::decoder::Qwen2ForCausalLM;
 use crate::models::decoder::{self, Attention, Envelope, Query, Shape, form};
 use crate::modules::attention;
+use crate::modules::language;
+use crate::modules::transformer::PreNorm;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::pointwise::activation::Silu;
@@ -17,7 +18,7 @@ use furiosa_opt_std::prelude::*;
 // --8<-- [start:composition]
 /// Mistral's decoder: cache scalar `D`, placement `P`, size `G`, projection form `F`, `N`
 /// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.
-pub type Model<
+pub type MistralForCausalLM<
     D = bf16,
     P = Parallel<1>,
     G = Size<"Nemo-12B">,
@@ -27,19 +28,25 @@ pub type Model<
     const SCALE: usize = SCORE_SCALE,
     Q = (),
     R = Single,
-> = Qwen2ForCausalLM<
+> = language::Decoder<
     Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden, <P as Parallelism>::Chip>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, F, D, P, R>,
-    <Q as Query>::Position<decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>>,
-    Scatter,
-    (),
-    decoder::Attend<<G as Shape>::First, SCALE, P>,
-    decoder::Output<F, <G as Shape>::Hidden, <G as Shape>::First, P>,
-    decoder::FeedForward<F, F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
+    [PreNorm<
+        attention::Cached<
+            Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, F, D, P, R>,
+            <Q as Query>::Position<
+                decoder::Position<<G as Shape>::First, D, <P as Parallelism>::Chip>,
+            >,
+            Scatter,
+            (),
+            decoder::Attend<<G as Shape>::First, SCALE, P>,
+            decoder::Output<F, <G as Shape>::Hidden, <G as Shape>::First, P>,
+        >,
+        decoder::FeedForward<F, F, <G as Shape>::Hidden, <G as Shape>::Intermediate, Silu, P>,
+        Norm<<G as Shape>::Hidden, P, EPSILON>,
+        Add,
+    >; N],
     Norm<<G as Shape>::Hidden, P, EPSILON>,
-    Add,
     <R as Envelope>::Head<G, P>,
-    N,
 >;
 
 /// Token embedding and decoder layers followed by final RMS normalization.
@@ -53,7 +60,7 @@ pub type Body<
     const SCALE: usize = SCORE_SCALE,
     Q = (),
     R = Single,
-> = Model<D, P, G, F, N, EPSILON, SCALE, Q, R>::Body;
+> = MistralForCausalLM<D, P, G, F, N, EPSILON, SCALE, Q, R>::Body;
 // --8<-- [end:composition]
 
 type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<

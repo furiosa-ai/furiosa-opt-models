@@ -31,9 +31,9 @@ use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
 use crate::models::decoder::{
     self, Decode, ForCausalLM, ForSequenceClassification, Form, Geometry, Head, HeadMajorForm,
-    KvHeads, Qwen2Layer, SliceForm,
+    KvHeads, SliceForm,
 };
-use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
+use crate::modules::attention::{self, Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::transformer::PreNorm;
@@ -74,13 +74,15 @@ type SizedLayer<P, Z> = qwen3::Layer<Z, P, bf16, Dram>;
 /// A pre-norm layer of the size `Z` over the leaves its form chooses: the query, key and value
 /// projections `Q`, `K`, `V`, their head norms `QN`, `KN`, the attention `A`, the output projection
 /// `O` and the MLP's gate/up and down projections `G`, `D`; the family's layer in every form.
-type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = Qwen2Layer<
-    NormalizedQkv<Projection<Q, K, V>, QN, KN>,
-    Rotary<Head>,
-    Scatter,
-    Gather,
-    A,
-    O,
+type Layer<Z, Q, K, V, QN, KN, A, O, G, D> = PreNorm<
+    attention::Cached<
+        NormalizedQkv<Projection<Q, K, V>, QN, KN>,
+        Rotary<Head>,
+        Scatter,
+        Gather,
+        A,
+        O,
+    >,
     Mlp<Width<Z>, Intermediate<Z>, G, D>,
     Norm<Z>,
     Add,

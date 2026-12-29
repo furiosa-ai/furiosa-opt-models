@@ -8,14 +8,14 @@
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
+use crate::modules::attention;
 #[doc(inline)]
 pub use crate::modules::attention::key_value::HistoryTables;
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::language::{self, Greedy};
+use crate::modules::language::Greedy;
 #[doc(inline)]
 pub use crate::modules::lora::States;
 use crate::modules::parallel::RowParallel;
-use crate::modules::{attention, transformer};
 use crate::ops;
 use crate::ops::attention::Strategy;
 #[doc(inline)]
@@ -225,36 +225,6 @@ impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
             .finish()
     }
 }
-
-/// One Qwen2 decoder layer.
-pub type Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add> =
-    transformer::PreNorm<
-        attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
-        Mlp,
-        Norm,
-        Add,
-    >;
-
-/// Source: vLLM `vllm/model_executor/models/qwen2.py`.
-pub type Qwen2ForCausalLM<
-    Embedding,
-    Qkv,
-    Position,
-    Write,
-    Read,
-    Attend,
-    Project,
-    Mlp,
-    Norm,
-    Add,
-    Head,
-    const DEPTH: usize,
-> = language::Decoder<
-    Embedding,
-    [Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add>; DEPTH],
-    Norm,
-    Head,
->;
 
 /// How a decode call of a model is compiled today, by the model's size: the rows of a call, the
 /// history each row attends, and the envelope one launch of the model is compiled for.

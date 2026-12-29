@@ -2,7 +2,7 @@
 
 use crate::Module;
 use crate::models::decoder::ProjectedHeads;
-use crate::models::decoder::Qwen2Layer;
+use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;
@@ -23,17 +23,19 @@ pub type Model =
     language::Decoder<Embedding<Vocabulary, Hidden>, [Layer; LAYERS], Norm, HeadProjection>;
 
 /// Pre-normalized causal attention followed by a gated feed-forward residual.
-pub(super) type Layer = Qwen2Layer<
-    attention::Projection<
-        Projection<QueryWidth, Queries>,
-        Projection<KvWidth, Heads>,
-        Projection<KvWidth, Heads>,
+pub(super) type Layer = PreNorm<
+    attention::Cached<
+        attention::Projection<
+            Projection<QueryWidth, Queries>,
+            Projection<KvWidth, Heads>,
+            Projection<KvWidth, Heads>,
+        >,
+        Rotary<Head>,
+        Scatter,
+        (),
+        Attend,
+        Linear<QueryWidth, Hidden>,
     >,
-    Rotary<Head>,
-    Scatter,
-    (),
-    Attend,
-    Linear<QueryWidth, Hidden>,
     FeedForward,
     Norm,
     Add,

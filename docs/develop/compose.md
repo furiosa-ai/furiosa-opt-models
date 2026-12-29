@@ -42,7 +42,7 @@ The shape of the API follows from four choices.
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
-| Model definition | `models/` | `mistral::Model`, `qwen3::CatalogBody` |
+| Model definition | `models/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.
@@ -106,7 +106,7 @@ NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
 ```
 
-`Qwen2ForCausalLM` is the decoder family's shared composition of generic modules, which NeMo's alias fills with sized leaves.
+`MistralForCausalLM` composes the generic `language::Decoder` and `transformer::PreNorm` from NeMo's sized leaves.
 It expands to this nesting:
 
 - `Readout`: `Normalized` over `Backbone`, then the head

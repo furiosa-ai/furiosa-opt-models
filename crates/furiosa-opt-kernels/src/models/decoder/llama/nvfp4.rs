@@ -2,7 +2,7 @@
 //! Its layers use resident QKV, tiled MLP and input-partitioned O kernels.
 
 use crate::models::decoder::{self, Decode, Geometry, Head, KvHeads, form, qwen3};
-use crate::modules::attention::{Attention, KeyValue, Positioned, Projection};
+use crate::modules::attention::{self, Attention, KeyValue, Positioned, Projection};
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full;
@@ -72,13 +72,15 @@ type Tree<X> = language::Decoder<
     Norm<X>,
     qwen3::LmHead<Size<"8B">, X>,
 >;
-pub type Layer<X = Dram> = decoder::Qwen2Layer<
-    Qkv<X>,
-    Rotary<Head, Head, bf16>,
-    Scatter,
-    Gather,
-    full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Output<QWidth, Hidden, X>,
+pub type Layer<X = Dram> = PreNorm<
+    attention::Cached<
+        Qkv<X>,
+        Rotary<Head, Head, bf16>,
+        Scatter,
+        Gather,
+        full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
+        Output<QWidth, Hidden, X>,
+    >,
     Mlp<Hidden, Intermediate, X>,
     Norm<X>,
     Add,

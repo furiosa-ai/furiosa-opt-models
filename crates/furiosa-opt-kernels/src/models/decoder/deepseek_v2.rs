@@ -4,15 +4,15 @@
 //!   ([`Latent`]) and a shared rotated key ([`Rotary`]).
 //! - Its first layer's feed-forward is dense; every later one routes each row to 6 of 64 SwiGLU
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
-//! - [`Model`] is over the [`AXK1ForCausalLM`] template.
 
 use crate::Module;
 use crate::models::decoder::Geometry;
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
+use crate::modules::language;
+use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu};
-use crate::modules::{language, transformer};
 use crate::ops::attention::geometry;
 use crate::ops::embedding;
 use crate::ops::index::table::ByteOffset;
@@ -34,27 +34,33 @@ use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub type Model = AXK1ForCausalLM<
+pub type DeepseekV2ForCausalLM = language::Decoder<
     Embedding,
-    Projection,
-    latent::Scatter,
-    Attend,
-    Output,
-    Mlp<DenseWidth>,
-    Router,
-    ExpertMlp,
-    Reduce,
-    Mlp<SharedWidth>,
-    add::Add,
+    Layers<
+        [PreNorm<
+            attention::Latent<Projection, latent::Scatter, Attend, Output>,
+            Mlp<DenseWidth>,
+            Norm,
+            add::Add,
+        >; DENSE_LAYERS],
+        [PreNorm<
+            attention::Latent<Projection, latent::Scatter, Attend, Output>,
+            feedforward::Moe<
+                feedforward::Routed<Router, ExpertMlp, Reduce>,
+                Mlp<SharedWidth>,
+                add::Add,
+            >,
+            Norm,
+            add::Add,
+        >; { LAYERS - DENSE_LAYERS }],
+    >,
     Norm,
     Linear<Hidden, Vocabulary>,
-    DENSE_LAYERS,
-    { LAYERS - DENSE_LAYERS },
 >;
 
-pub type Body = Model::Body;
+pub type Body = DeepseekV2ForCausalLM::Body;
 
-pub type Head = Model::Head;
+pub type Head = DeepseekV2ForCausalLM::Head;
 
 #[derive(DeviceSend)]
 pub struct OffsetEmbedding<Hidden, Table> {
@@ -306,47 +312,3 @@ impl Geometry for Size<"Lite"> {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
-
-type LatentLayer<Projection, Write, Attend, Project, FeedForward, Norm, Add> = transformer::PreNorm<
-    attention::Latent<Projection, Write, Attend, Project>,
-    FeedForward,
-    Norm,
-    Add,
->;
-
-/// Source: vLLM `vllm/model_executor/models/AXK1.py`.
-/// The leading `first_k_dense_replace` layers' feed-forward is dense, that of every later layer
-/// routed: `moe_layer_freq` is one.
-pub type AXK1ForCausalLM<
-    Embedding,
-    Projection,
-    Write,
-    Attend,
-    Project,
-    Mlp,
-    Router,
-    Experts,
-    Weighting,
-    SharedMlp,
-    Add,
-    Norm,
-    Head,
-    const DENSE_LAYERS: usize,
-    const ROUTED_LAYERS: usize,
-> = language::Decoder<
-    Embedding,
-    Layers<
-        [LatentLayer<Projection, Write, Attend, Project, Mlp, Norm, Add>; DENSE_LAYERS],
-        [LatentLayer<
-            Projection,
-            Write,
-            Attend,
-            Project,
-            feedforward::Moe<feedforward::Routed<Router, Experts, Weighting>, SharedMlp, Add>,
-            Norm,
-            Add,
-        >; ROUTED_LAYERS],
-    >,
-    Norm,
-    Head,
->;
