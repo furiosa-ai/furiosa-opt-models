@@ -31,9 +31,6 @@ pub use prefix::Prefix;
 
 mod prefix;
 
-type ChipsOf<P> = <P as Parallelism>::Chip;
-type Local<W> = <Placement as Parallelism>::Local<W>;
-
 /// Joint attention and feed-forward residuals, with exact checkpoint names for all children.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
@@ -262,3 +259,6 @@ impl<W: AxisName> AxisName for Heads<W> {
         W::SIZE / flash::Head::SIZE
     };
 }
+
+type ChipsOf<P> = <P as Parallelism>::Chip;
+type Local<W> = <Placement as Parallelism>::Local<W>;

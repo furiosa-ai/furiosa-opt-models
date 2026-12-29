@@ -110,16 +110,6 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
     }
 }
 
-type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
-
-type PanelCount = Count<ChunkRows, KeyPanel>;
-type Panels = m![PanelCount];
-type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type Work = Live<(), ChunkRows, KeyPanel>;
-type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
-type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
-
 pub struct Prepared {
     image: Vec<u8>,
     rows: usize,
@@ -133,10 +123,6 @@ impl fmt::Debug for Prepared {
             .finish_non_exhaustive()
     }
 }
-
-const WORD: usize = size_of::<i32>();
-const IDS: usize = Packet::<i32>::SIZE * WORD;
-const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
 
 impl Prepared {
     /// The fixed allocation for prompt metadata, including padding for a full panel.
@@ -177,6 +163,20 @@ impl Prepared {
         Ok((self.rows, tokens))
     }
 }
+
+const WORD: usize = size_of::<i32>();
+const IDS: usize = Packet::<i32>::SIZE * WORD;
+const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
+
+type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
+
+type PanelCount = Count<ChunkRows, KeyPanel>;
+type Panels = m![PanelCount];
+type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
+type Work = Live<(), ChunkRows, KeyPanel>;
+type P = Parallel<4>;
+type Chips = <P as Parallelism>::Chip;
+type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
 
 #[cfg(test)]
 mod tests {

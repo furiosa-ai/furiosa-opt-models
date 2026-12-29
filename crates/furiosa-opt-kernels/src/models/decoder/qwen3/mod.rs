@@ -35,57 +35,26 @@ use crate::tensor::quantization::Cancelled;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
-/// The score multiplier of Qwen3's 128-feature heads.
-const SCALE: usize = scale(Head::SIZE);
+/// Qwen3's causal model of dimensions `C` and `N` layers `L`, its head tied when `TIED`.
+pub type Qwen3ForCausalLM<const C: Config, L, const N: usize, const TIED: bool> =
+    decoder::Model<C, L, N, EPSILON, TIED>;
 
-/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
-pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+/// Qwen3's base model of dimensions `C` and `N` layers `L`.
+pub type Qwen3Model<const C: Config, L, const N: usize> = decoder::Base<C, L, N, EPSILON>;
 
-pub const QWEN3_0_6B: Config = Config {
-    hidden: 1024,
-    intermediate: 3072,
-    vocabulary: 151936,
-    compiled_vocabulary: 152064,
-    kv_heads: 8,
-    head_dim: 128,
-    groups: 2,
-    rotated: 128,
-    windows: 256,
-    layers: 28,
-};
+/// Qwen3's sequence classifier of dimensions `C` and `N` layers `L`.
+pub type Qwen3ForSequenceClassification<const C: Config, L, const N: usize> =
+    decoder::Classifier<C, L, N, EPSILON>;
 
-pub const QWEN3_1_7B: Config = Config {
-    hidden: 2048,
-    intermediate: 6144,
-    ..QWEN3_0_6B
-};
-
-pub const QWEN3_4B: Config = Config {
-    hidden: 2560,
-    intermediate: 9728,
-    groups: 4,
-    layers: 36,
-    ..QWEN3_0_6B
-};
-
-pub const QWEN3_8B: Config = Config {
-    hidden: 4096,
-    intermediate: 12288,
-    windows: 80,
-    ..QWEN3_4B
-};
-
-impl<const C: Config> Tiled for Hidden<C> {
-    type Capacity = live::Rows<126>;
-    type Last = live::Rows<4>;
-}
-
-/// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
-/// the first maximum of each row's scores.
-pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
-
-/// The norm of each query and key head, its gain replicated over the slices.
-pub type HeadNorm = full::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
+/// The binding's body of dimensions `C` and `N` layers `L`: the embedding, the layers stacked leaf by
+/// leaf and the final norm.
+pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = language::Normalized<
+    language::Backbone<
+        Embedding<Vocabulary<C>, Hidden<C>, Chip>,
+        <L as Transfer>::In<(Depth<N>, Dram)>,
+    >,
+    RmsNorm<Hidden<C>, E, Chip>,
+>;
 
 /// One layer of the binding, `model.layers.N`, a subtree that loads alone: its query, key, value,
 /// output, packed gate/up and down projections. `H` norms each query and key head, or is `()` where
@@ -154,28 +123,54 @@ pub type BlockScaled<const C: Config> = Layer<
     EPSILON,
 >;
 
-type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
+/// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
+/// the first maximum of each row's scores.
+pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
 
-/// The binding's body of dimensions `C` and `N` layers `L`: the embedding, the layers stacked leaf by
-/// leaf and the final norm.
-pub type CatalogBody<const C: Config, L, const N: usize, const E: usize> = language::Normalized<
-    language::Backbone<
-        Embedding<Vocabulary<C>, Hidden<C>, Chip>,
-        <L as Transfer>::In<(Depth<N>, Dram)>,
-    >,
-    RmsNorm<Hidden<C>, E, Chip>,
->;
+/// The norm of each query and key head, its gain replicated over the slices.
+pub type HeadNorm = full::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
 
-/// Qwen3's causal model of dimensions `C` and `N` layers `L`, its head tied when `TIED`.
-pub type Qwen3ForCausalLM<const C: Config, L, const N: usize, const TIED: bool> =
-    decoder::Model<C, L, N, EPSILON, TIED>;
+pub const QWEN3_0_6B: Config = Config {
+    hidden: 1024,
+    intermediate: 3072,
+    vocabulary: 151936,
+    compiled_vocabulary: 152064,
+    kv_heads: 8,
+    head_dim: 128,
+    groups: 2,
+    rotated: 128,
+    windows: 256,
+    layers: 28,
+};
 
-/// Qwen3's base model of dimensions `C` and `N` layers `L`.
-pub type Qwen3Model<const C: Config, L, const N: usize> = decoder::Base<C, L, N, EPSILON>;
+pub const QWEN3_1_7B: Config = Config {
+    hidden: 2048,
+    intermediate: 6144,
+    ..QWEN3_0_6B
+};
 
-/// Qwen3's sequence classifier of dimensions `C` and `N` layers `L`.
-pub type Qwen3ForSequenceClassification<const C: Config, L, const N: usize> =
-    decoder::Classifier<C, L, N, EPSILON>;
+pub const QWEN3_4B: Config = Config {
+    hidden: 2560,
+    intermediate: 9728,
+    groups: 4,
+    layers: 36,
+    ..QWEN3_0_6B
+};
+
+pub const QWEN3_8B: Config = Config {
+    hidden: 4096,
+    intermediate: 12288,
+    windows: 80,
+    ..QWEN3_4B
+};
+
+impl<const C: Config> Tiled for Hidden<C> {
+    type Capacity = live::Rows<126>;
+    type Last = live::Rows<4>;
+}
+
+/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
+pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 /// The wide tiles of the work of dimensions `C`: as many as a call of its rows takes when every row
 /// attends the whole context `C` is compiled for, so its call's work holds whatever it admits.
@@ -183,6 +178,11 @@ pub(crate) const fn tiles<const C: Config>() -> usize {
     assert!(C.kv_heads == KvHeads::SIZE && C.head_dim == Head::SIZE && C.rotated == C.head_dim);
     paged::Plan::waves::<Groups<C>>(decoder::rows::<Windows<C>>(), decoder::Positions::<C>::SIZE)
 }
+
+type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, ()>;
+
+/// The score multiplier of Qwen3's 128-feature heads.
+const SCALE: usize = scale(Head::SIZE);
 
 #[cfg(test)]
 mod tests {

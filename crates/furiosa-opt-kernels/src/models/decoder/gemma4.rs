@@ -54,6 +54,61 @@ pub type Model<const S: usize = SLIDING, const F: usize = FULL> = Gemma4ForCausa
 /// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
 pub type Body<const S: usize = SLIDING, const F: usize = FULL> = Model<S, F>::Body;
 
+/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
+/// The dense decoder: sliding and full attention layers, each normalized before and after both
+/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
+pub type Gemma4ForCausalLM<
+    Embedding,
+    SlidingQkv,
+    SlidingPosition,
+    SlidingAttend,
+    SlidingProject,
+    FullQkv,
+    FullPosition,
+    FullAttend,
+    FullProject,
+    Write,
+    Read,
+    Mlp,
+    Norm,
+    Add,
+    Scale,
+    Head,
+    const SLIDING_LAYERS: usize,
+    const FULL_LAYERS: usize,
+> = language::Decoder<
+    Embedding,
+    Layers<
+        [ScaledLayer<
+            transformer::SandwichNorm<
+                attention::Cached<
+                    SlidingQkv,
+                    SlidingPosition,
+                    Write,
+                    Read,
+                    SlidingAttend,
+                    SlidingProject,
+                >,
+                Mlp,
+                Norm,
+                Add,
+            >,
+            Scale,
+        >; SLIDING_LAYERS],
+        [ScaledLayer<
+            transformer::SandwichNorm<
+                attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+                Mlp,
+                Norm,
+                Add,
+            >,
+            Scale,
+        >; FULL_LAYERS],
+    >,
+    Norm,
+    Head,
+>;
+
 #[derive(DeviceSend)]
 pub struct ScaledEmbedding<Table, Scale> {
     pub table: Table,
@@ -76,13 +131,6 @@ where
 /// Token lookup scaled by the factor its configuration fixes.
 pub type Embedding<Vocabulary, Hidden> =
     ScaledEmbedding<embedding::Embedding<Vocabulary, Hidden>, Scale>;
-
-type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
-
-type Chip = m![1];
-
-/// Normalized queries and keys make scores need no multiplier.
-const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
 /// An attention's query, key and value projections into heads: queries and keys
 /// normalized by learned gains, values by unit gain.
@@ -141,17 +189,6 @@ pub type Hidden = geometry::Hidden<{ sliding::CONFIG.hidden }>;
 pub type Intermediate = swiglu::Intermediate<{ sliding::CONFIG.intermediate }>;
 pub type Vocabulary = geometry::Vocabulary<{ sliding::CONFIG.vocabulary }>;
 pub type Queries = geometry::QueryHeads<{ sliding::CONFIG.query_heads() }>;
-
-/// An NVFP4 projection, as the served checkpoint stores its feed-forward.
-type Nvfp4<In, Out> = Affine<
-    Scaled<
-        HbmTensor<f4e2m1, Chip, m![Out, In]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
-        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
-        TensorScale,
-    >,
-    (),
->;
 
 /// Sliding attention geometry: 256-wide heads and three cache windows.
 pub mod sliding {
@@ -274,57 +311,20 @@ where
     }
 }
 
-/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
-/// The dense decoder: sliding and full attention layers, each normalized before and after both
-/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
-pub type Gemma4ForCausalLM<
-    Embedding,
-    SlidingQkv,
-    SlidingPosition,
-    SlidingAttend,
-    SlidingProject,
-    FullQkv,
-    FullPosition,
-    FullAttend,
-    FullProject,
-    Write,
-    Read,
-    Mlp,
-    Norm,
-    Add,
-    Scale,
-    Head,
-    const SLIDING_LAYERS: usize,
-    const FULL_LAYERS: usize,
-> = language::Decoder<
-    Embedding,
-    Layers<
-        [ScaledLayer<
-            transformer::SandwichNorm<
-                attention::Cached<
-                    SlidingQkv,
-                    SlidingPosition,
-                    Write,
-                    Read,
-                    SlidingAttend,
-                    SlidingProject,
-                >,
-                Mlp,
-                Norm,
-                Add,
-            >,
-            Scale,
-        >; SLIDING_LAYERS],
-        [ScaledLayer<
-            transformer::SandwichNorm<
-                attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
-                Mlp,
-                Norm,
-                Add,
-            >,
-            Scale,
-        >; FULL_LAYERS],
+/// An NVFP4 projection, as the served checkpoint stores its feed-forward.
+type Nvfp4<In, Out> = Affine<
+    Scaled<
+        HbmTensor<f4e2m1, Chip, m![Out, In]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
+        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
+        TensorScale,
     >,
-    Norm,
-    Head,
+    (),
 >;
+
+type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+
+type Chip = m![1];
+
+/// Normalized queries and keys make scores need no multiplier.
+const UNSCALED: usize = 1.0_f32.to_bits() as usize;

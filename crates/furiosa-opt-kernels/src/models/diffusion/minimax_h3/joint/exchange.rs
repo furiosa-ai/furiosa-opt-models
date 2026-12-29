@@ -8,11 +8,6 @@ use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
-type Split<R, W, const N: usize> =
-    HbmTensor<bf16, ChipMap<N>, m![{ Symbol<Pieces<R, N>> }, { Symbol<Part<W, N>> }]>;
-type Local<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
-
 /// A borrowed [`Exchanged`] call for the fixed extent list `G` and runtime compact work.
 ///
 /// The input's live rows are the local work within capacity `R`, one of the extents `G`; its tensor
@@ -111,3 +106,8 @@ where
             .forward(device, (&input.with(&exchanged), env, state))
     }
 }
+
+type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
+type Split<R, W, const N: usize> =
+    HbmTensor<bf16, ChipMap<N>, m![{ Symbol<Pieces<R, N>> }, { Symbol<Part<W, N>> }]>;
+type Local<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
