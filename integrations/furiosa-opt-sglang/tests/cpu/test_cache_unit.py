@@ -1,8 +1,17 @@
-"""Pure-host hierarchical KV page parsing, coalescing, and Mamba pool slot contracts."""
+"""Pure-host hierarchical KV page parsing, coalescing and copy failures, and Mamba pool slot
+contracts."""
 
+from __future__ import annotations
+
+from collections import deque
 from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from furiosa_opt_sglang.decoder import offload
 
 
 @pytest.mark.parametrize(
@@ -72,6 +81,75 @@ def test_hierarchical_cache_moves_adjacent_pages_in_one_copy(
     from furiosa_opt_sglang.decoder import offload
 
     assert offload.runs(device, host, chips) == moved
+
+
+class Copy:
+    """A submitted copy that a test ends, or fails."""
+
+    def __init__(self) -> None:
+        self.ended = False
+        self.failure: RuntimeError | None = None
+        self.waited = False
+
+    def done(self) -> bool:
+        if self.failure is not None:
+            raise self.failure
+        return self.ended
+
+    def wait(self) -> None:
+        self.waited = True
+        _ = self.done()
+
+
+def host(copies: list[Copy]) -> offload.Host:
+    """A host tier of one layer of four one-token pages, whose device hands out `copies`."""
+    from furiosa_opt_sglang.decoder import offload
+
+    submitted = iter(copies)
+    tier = object.__new__(offload.Host)
+    tier.layers = tier.kv_buffer = [range(4)]
+    tier.chips = tier.page_size = 1
+    tier.pin_memory = False
+    tier.transfers = deque()
+    tier.accelerator = SimpleNamespace(
+        to_host=lambda _pairs: next(submitted), to_device=lambda _pairs: next(submitted)
+    )
+    return tier
+
+
+def test_hierarchical_cache_raises_an_earlier_failed_copy() -> None:
+    """A copy is kept while it runs and dropped once it ended; one that failed raises from every
+    later backup and load, since SGLang never asks how a copy ended."""
+    import torch
+
+    copies = [Copy() for _ in range(3)]
+    tier, slots = host(copies), torch.tensor([0])
+    tier.backup_from_device_all_layer(None, slots, slots, "kernel")
+    tier.backup_from_device_all_layer(None, slots, slots, "kernel")
+    assert list(tier.transfers) == copies[:2]
+    copies[0].ended = True
+    tier.load_to_device_per_layer(None, slots, slots, 0, "kernel")
+    assert list(tier.transfers) == copies[1:]
+
+    copies[1].failure = RuntimeError("the copy failed")
+    with pytest.raises(RuntimeError, match="the copy failed"):
+        tier.backup_from_device_all_layer(None, slots, slots, "kernel")
+    with pytest.raises(RuntimeError, match="the copy failed"):
+        tier.load_to_device_per_layer(None, slots, slots, 0, "kernel")
+
+
+def test_hierarchical_cache_shutdown_waits_for_every_copy() -> None:
+    """A failed copy raises only once the copies after it ended too and the pages are dropped."""
+    copies = [Copy() for _ in range(3)]
+    copies[0].failure, copies[1].failure = RuntimeError("first"), RuntimeError("second")
+    tier = host([])
+    tier.transfers.extend(copies)
+
+    with pytest.raises(RuntimeError, match="first"):
+        tier.destroy()
+
+    assert all(copy.waited for copy in copies)
+    assert not tier.transfers and tier.kv_buffer is None
 
 
 def test_mamba_pool_copies_and_restores_slots() -> None:

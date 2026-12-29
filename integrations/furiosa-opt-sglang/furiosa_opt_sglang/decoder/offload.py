@@ -8,11 +8,13 @@ engine's token pool, whose pages move to and from the engine cache's layers.
   each other on both move in one copy.
 - A backup or load returns once submitted. The device orders each copy after the calls and copies
   that wrote its bytes and before the ones that read or overwrite them, which is all SGLang's
-  completion events stand for here.
+  completion events stand for here. `Host` keeps each copy until it ended, since SGLang asks for no
+  result: one that failed raises from the next transfer, or as the server shuts down.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from itertools import pairwise
 from typing import TYPE_CHECKING, Final, cast, final
 
@@ -123,6 +125,8 @@ class Host(HostKVCache):
         # Bytes one page of each layer takes on each chip.
         self.sizes = [cache.storage.spec.entry_bytes] * len(self.layers)
         self.chips = cache.pages.chips
+        # The copies not yet seen to end, oldest first.
+        self.transfers: deque[engine.Submitted] = deque()
         # SGLang's pool reads these while it allocates the pages.
         self.device_pool = cache
         self.layer_num = self.target_layer_num = cache.layer_num
@@ -158,13 +162,13 @@ class Host(HostKVCache):
         device_indices: torch.Tensor,
         io_backend: str,
     ) -> None:
+        self.settle()
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         moved = runs(device, host, self.chips)
         for layer, held in zip(self.layers, self.buffers, strict=True):
             for block, page, length in moved:
-                _ = self.accelerator.to_host(
-                    [(layer[block : block + length], held[page : page + length])]
-                )
+                copy = [(layer[block : block + length], held[page : page + length])]
+                self.transfers.append(self.accelerator.to_host(copy))
 
     @override
     def load_to_device_per_layer(
@@ -177,12 +181,31 @@ class Host(HostKVCache):
         *,
         is_draft: bool = False,
     ) -> None:
+        self.settle()
         layer, held = self.layers[layer_id], self.buffers[layer_id]
         device, host = pages(device_indices, self.page_size), pages(host_indices, self.page_size)
         for block, page, length in runs(device, host, self.chips):
-            _ = self.accelerator.to_device(
-                [(held[page : page + length], layer[block : block + length])]
-            )
+            copy = [(held[page : page + length], layer[block : block + length])]
+            self.transfers.append(self.accelerator.to_device(copy))
+
+    def settle(self) -> None:
+        """Drop the copies that ended, without waiting. A failed one stays and raises from every
+        later transfer, as it poisoned the pages it touched."""
+        while self.transfers and self.transfers[0].done():
+            _ = self.transfers.popleft()
+
+    @override
+    def destroy(self) -> None:
+        """Wait until every copy ended, then drop the pages and raise the first failure."""
+        failure: RuntimeError | None = None
+        while self.transfers:
+            try:
+                self.transfers.popleft().wait()
+            except RuntimeError as error:
+                failure = failure or error
+        super().destroy()
+        if failure is not None:
+            raise failure
 
     @override
     def get_data_page(self, index: int, flat: bool = True) -> torch.Tensor:
