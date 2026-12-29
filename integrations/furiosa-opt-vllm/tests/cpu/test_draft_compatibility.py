@@ -14,9 +14,9 @@ from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder.contracts import Section
 from furiosa_opt_vllm.decoder.draft import paged_blocks
 from furiosa_opt_vllm.decoder.drafter import Drafter, draft_placement, validate_draft_decoder
+from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 MODEL = "Qwen/Qwen3-0.6B"

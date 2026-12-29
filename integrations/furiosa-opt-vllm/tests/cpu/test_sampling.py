@@ -22,9 +22,9 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from furiosa_opt_vllm.decoder.admit import greedy
 from furiosa_opt_vllm.decoder.causal import Causal
-from furiosa_opt_vllm.decoder.contracts import Section
 from furiosa_opt_vllm.decoder.rejection import Speculation, accepted
 from furiosa_opt_vllm.decoder.sampling import Sampling, choose
+from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import speculative
 from furiosa_opt_vllm.decoder.state import State
 

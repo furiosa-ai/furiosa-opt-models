@@ -17,12 +17,12 @@ from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import cache
-from furiosa_opt_vllm.decoder.contracts import Section
 from furiosa_opt_vllm.decoder.lora import Adapters
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.rejection import Speculation
 from furiosa_opt_vllm.decoder.sampling import choose
+from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import speculative
 from furiosa_opt_vllm.decoder.state import State
 from furiosa_opt_vllm.decoder.step import Step

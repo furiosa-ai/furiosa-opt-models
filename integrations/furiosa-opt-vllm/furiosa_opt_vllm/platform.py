@@ -14,7 +14,8 @@ from vllm.platforms.interface import Platform, PlatformEnum, get_assigned_physic
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder import admit, contracts, options
+from furiosa_opt_vllm.decoder import admit, contracts, options, transfer
+from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import speculative
 
 if TYPE_CHECKING:
@@ -83,7 +84,7 @@ class FuriosaPlatform(Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         try:
-            section = contracts.Section.parse(vllm_config)
+            section = Section.parse(vllm_config)
         except ValidationError as error:
             raise Refused(
                 "additional_config.furiosa",
@@ -92,10 +93,12 @@ class FuriosaPlatform(Platform):
                     for detail in error.errors()
                 ),
             ) from None
-        contracts.offload(vllm_config)
-        for contract in contracts.CONTRACTS:
-            if not contract.accepts(vllm_config):
-                raise Refused(contract.option, contract.requirement)
+        if (offloading := transfer.offloading_transfer(vllm_config)) is not None:
+            vllm_config.kv_transfer_config = offloading
+            # vLLM derives its own connector's config after this check, from a size it still sees.
+            vllm_config.cache_config.kv_offloading_size = None
+        contracts.refuse_unserved(vllm_config)
+        transfer.refuse_unserved(vllm_config)
         _ = speculative(vllm_config, section)
         # One process drives every chip of a replica; vLLM would start a process per rank.
         parallel_config.distributed_executor_backend = "uni"

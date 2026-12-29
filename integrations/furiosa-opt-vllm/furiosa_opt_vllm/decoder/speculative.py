@@ -17,8 +17,8 @@ from furiosa_opt_vllm.decoder.options import shared
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 
-    from furiosa_opt_vllm.decoder.contracts import Placement, Section
     from furiosa_opt_vllm.decoder.options import Options
+    from furiosa_opt_vllm.decoder.section import Placement, Section
 
 ROLLBACK: Final = (
     "speculative decoding requires an attention-cache rollback path; recurrent-state rollback "
@@ -73,6 +73,24 @@ def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | N
     return token
 
 
+def parallel_mask(draft: ModelConfig) -> int:
+    """The mask token `draft` reads at the positions it drafts in parallel. The engine reads no
+    token ID, so one past the vocabulary would read other memory."""
+    vocabulary, reason = draft.get_vocab_size(), "the config names none"
+    try:
+        mask = resolve_mask_token(draft.hf_config.to_dict(), vocabulary)
+    except ValueError as error:
+        mask, reason = None, str(error)
+    if mask is None:
+        raise Refused(
+            "speculative_config.parallel_drafting",
+            "requires a draft config whose mask token (dflash_config.mask_token_id, "
+            + "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies in "
+            + f"the draft vocabulary of {vocabulary} tokens: {reason}",
+        )
+    return mask
+
+
 @dataclass(frozen=True, slots=True)
 class Draft:
     """A draft model beside its target: checkpoint, placement, cache budget and context."""
@@ -99,7 +117,8 @@ class Draft:
         option."""
         # This proposer rewrites attention blocks after rejection; it does not manage recurrent
         # state snapshots. Refuse before the engine reads the draft checkpoint.
-        if recurrent(settings.draft_model_config):
+        drafter = settings.draft_model_config
+        if recurrent(drafter):
             raise Refused("speculative_config.model", ROLLBACK)
         if settings.draft_sample_method != "greedy":
             raise Refused(
@@ -126,35 +145,17 @@ class Draft:
                 "speculative_config.kv_cache_dtype",
                 "names the engine a draft cache dtype only for auto, bfloat16, fp8 or fp8_e4m3",
             )
-        drafter = settings.draft_model_config
         if checkpoint.online_quantization(drafter, "speculative_config.") is not None:
             raise Refused("speculative_config.quantization", "quantizes no draft model at load")
-        mask = None
-        if settings.parallel_drafting:
-            # The engine reads no token ID, so one past the vocabulary would read other memory.
-            vocabulary = settings.draft_model_config.get_vocab_size()
-            try:
-                config_dict = settings.draft_model_config.hf_config.to_dict()
-                mask = resolve_mask_token(config_dict, vocabulary)
-                reason = "the config names none"
-            except ValueError as error:
-                reason = str(error)
-            if mask is None:
-                raise Refused(
-                    "speculative_config.parallel_drafting",
-                    "requires a draft config whose mask token (dflash_config.mask_token_id, "
-                    "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies in "
-                    f"the draft vocabulary of {vocabulary} tokens: {reason}",
-                )
         draft = cls(
-            settings.draft_model_config,
-            settings.draft_parallel_config,
-            section.draft_placement,
-            load.download_dir,
-            CACHE_DTYPES[dtype],
-            config.model_config.max_model_len,
-            config.cache_config.gpu_memory_utilization,
-            mask,
+            model=drafter,
+            parallel=settings.draft_parallel_config,
+            placement=section.draft_placement,
+            download_dir=load.download_dir,
+            cache_dtype=CACHE_DTYPES[dtype],
+            max_model_len=config.model_config.max_model_len,
+            memory_utilization=config.cache_config.gpu_memory_utilization,
+            mask=parallel_mask(drafter) if settings.parallel_drafting else None,
         )
         _ = checkpoint.verify(
             draft.model,

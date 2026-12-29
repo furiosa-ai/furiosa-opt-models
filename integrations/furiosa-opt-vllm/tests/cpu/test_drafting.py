@@ -16,7 +16,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.spec_decode.llm_base_proposer import SpecDecodeBaseProposer
 
 from furiosa_opt_vllm import Refused
-from furiosa_opt_vllm.decoder.contracts import Section
+from furiosa_opt_vllm.decoder.section import Section
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 
 TARGET: Final = "Qwen/Qwen3-0.6B"
