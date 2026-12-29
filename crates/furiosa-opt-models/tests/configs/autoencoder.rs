@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 
-use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Sample, Width};
+use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Pixels, Width};
 
 use super::{Published, accepts};
 
@@ -12,7 +12,7 @@ const SD_VAE_FT_MSE: Published = Published::new(
 );
 
 /// Square images of `N` rows.
-type Images<const N: usize> = Sample<Height<N>, Width<N>>;
+type Images<const N: usize> = Pixels<Height<N>, Width<N>>;
 
 /// Images of the published sample size read the config; images of another refuse it.
 #[test]

@@ -1,6 +1,6 @@
 //! Spatial KL autoencoders compose encoding, a diagonal posterior, and decoding.
 //!
-//! - The weights hold for a [`Sample`] of any extent; the defaults are the encoder and decoder of
+//! - The weights hold for [`Pixels`] of any extent; the defaults are the encoder and decoder of
 //!   RGB pixels and four latent channels.
 
 use crate::Module;
@@ -37,7 +37,7 @@ pub enum Model<
 }
 
 /// An image the autoencoder encodes, or decodes to.
-pub type Sample<Height, Width> = Image<Channels<PIXELS>, Height, Width>;
+pub type Pixels<Height, Width> = Image<Channels<PIXELS>, Height, Width>;
 
 /// Autoencoder with `quant_conv` and `post_quant_conv` around the latent posterior.
 pub type Projected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, const D: usize> =

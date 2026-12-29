@@ -3,7 +3,7 @@
 
 pub(crate) mod autoencoder {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Sample, Width};
+    use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Pixels, Width};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
@@ -36,7 +36,7 @@ pub(crate) mod autoencoder {
         use_post_quant_conv: Option<bool>,
     }
 
-    impl<const N: usize> Family for Sample<Height<N>, Width<N>> {
+    impl<const N: usize> Family for Pixels<Height<N>, Width<N>> {
         type Hf = Config;
         type Checked = ();
 
