@@ -16,6 +16,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative import (
     Decoding,
     Draft,
@@ -25,7 +26,6 @@ from furiosa_opt_sglang.decoder.speculative import (
     pinned,
 )
 from furiosa_opt_sglang.decoder.speculative import Worker as SpeculativeWorker
-from furiosa_opt_sglang.decoder.step import Decoder
 
 
 @pytest.mark.parametrize("room", [0, -1])

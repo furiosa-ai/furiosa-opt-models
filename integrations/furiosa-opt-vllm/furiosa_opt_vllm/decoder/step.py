@@ -1,8 +1,5 @@
-"""One scheduled step on a decoder: its weights, its requests' tokens, and the calls it splits into.
+"""One scheduled step on a decoder: its requests' tokens, and the calls it splits into.
 
-- `Decoder` holds an engine root in each memory its weights are in: `host.Storage` always, to reopen
-  and to read limits from; `host.Dram` under sleep mode, from which level 1 wakes whatever later
-  happens to the files; and `device.Dram` while awake.
 - `update` applies the scheduler's step to the runner's request state and vLLM's batch.
 - `Step` splits the scheduled rows into calls. A call's rows take their tokens from one operand on
   the device, except that a decoding run's last row may take the token an uncollected call selects
@@ -12,26 +9,22 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import groupby
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 import numpy as np
 import torch
-from vllm.platforms import current_platform
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.decoder import admit
+from furiosa_opt_vllm.decoder.model import RELEASED
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import ModelConfig
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
-    from furiosa_opt_vllm.checkpoint import Location
-    from furiosa_opt_vllm.decoder.admit import Options, Root
     from furiosa_opt_vllm.decoder.runner import Runner
 
     # The output of the call that selects a token, and the token's row there.
@@ -39,66 +32,8 @@ if TYPE_CHECKING:
 
 Identity = TypeVar("Identity")
 
-RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
-
 # vLLM's draft at a scheduled position it has no draft for, which rejection refuses.
 PLACEHOLDER: Final = -1
-
-
-@dataclass(frozen=True, slots=True)
-class Decoder:
-    """An engine root in each memory that holds its weights, the options and checkpoint it opens
-    from, the device it runs on and the vocabulary its token IDs index."""
-
-    model: Root[engine.host.Storage]
-    # None while sleep mode, or a reload that failed, left the weights off the device.
-    loaded: Root[engine.device.Dram] | None
-    # Under sleep mode, the weights last loaded; None without it, and once level 2 drops them.
-    staged: Root[engine.host.Dram] | None
-    options: Options
-    checkpoint: Location
-    device: engine.Device
-    vocabulary: int
-
-    @classmethod
-    def load(cls, config: VllmConfig) -> Decoder:
-        """The checkpoint of `config` on the chips vLLM assigns its local ranks, every PE of each,
-        with the options the platform checked at startup. Refuses a resolved `max_model_len` past
-        the decoder's window."""
-        settings = config.model_config
-        options = admit.options(config)
-        located = checkpoint.located(settings, config.load_config.download_dir)
-        model = admit.root(located.mapped(), options)
-        window = model.spec.window
-        if settings.max_model_len > window:
-            raise Refused("max_model_len", f"requires max_model_len at most {window}")
-        ranks = range(config.parallel_config.tensor_parallel_size)
-        chips = [current_platform.device_id_to_physical_device_id(rank) for rank in ranks]
-        device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
-        released = cls(model, None, None, options, located, device, settings.get_vocab_size())
-        return released.placed(model, staged=settings.enable_sleep_mode)
-
-    def reopened(self) -> Root[engine.host.Storage]:
-        """This decoder's root on its checkpoint's files as they are now."""
-        return type(self.model)(self.checkpoint.mapped(), **self.options)
-
-    def placed(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
-        """This decoder awake with the weights of `source`, by way of host memory that keeps them
-        if `staged`."""
-        if not staged:
-            return replace(self, loaded=source.to_device(self.device), staged=None)
-        host = source.to_host()
-        return replace(self, loaded=host.to_device(self.device), staged=host)
-
-    def released(self, *, keep: bool) -> Decoder:
-        """This decoder without weights on the device, and without its staged ones unless `keep`."""
-        return replace(self, loaded=None, staged=self.staged if keep else None)
-
-    def woken(self) -> Decoder:
-        """This decoder awake with its staged weights, or its files' when it keeps none."""
-        if self.staged is None:
-            return self.placed(self.reopened(), staged=True)
-        return replace(self, loaded=self.staged.to_device(self.device))
 
 
 def upload(

@@ -34,9 +34,10 @@ import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder import cache, lora
 from furiosa_opt_vllm.decoder.admit import Section, greedy, speculative
+from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, choose
-from furiosa_opt_vllm.decoder.step import Decoder, Step, read, update
+from furiosa_opt_vllm.decoder.step import Step, read, update
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence

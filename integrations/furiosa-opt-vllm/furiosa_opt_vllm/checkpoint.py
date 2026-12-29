@@ -81,6 +81,20 @@ def overrides(model: ModelConfig) -> dict[str, object]:
     return {} if callable(model.hf_overrides) else model.hf_overrides
 
 
+def online_quantization(model: ModelConfig, scope: str = "") -> str | None:
+    """The method vLLM's options ask a load to quantize the checkpoint of `model` by, or none; a
+    quantized checkpoint refuses one, naming the option within `scope`."""
+    if model.model_arch_config.quantization_config is None:
+        return model.quantization
+    # vLLM itself refuses a --quantization other than the checkpoint's own method.
+    if model.quantization_config is not None:
+        raise Refused(
+            f"{scope}quantization_config",
+            "quantizes no layer a quantized checkpoint leaves unquantized",
+        )
+    return None
+
+
 def verify(
     model: ModelConfig,
     load: LoadConfig,

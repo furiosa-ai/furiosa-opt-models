@@ -7,9 +7,8 @@ run, as a line of `allocations.jsonl` beside this file.
 from __future__ import annotations
 
 import json
-from itertools import cycle
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, final
+from typing import TYPE_CHECKING, Final, TypeAlias, final
 
 import furiosa_opt_models as engine
 
@@ -20,23 +19,47 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang.decoder.cache import Cache
 
+    # Each view of host pages, kept so that its key, its identity, names no other, and its pages.
+    Views: TypeAlias = dict[int, tuple[engine.Tensor[engine.host.Dram], range]]
+
 SCRATCH: Final = 1 << 30
 
 
 @final
-class Recorder:
-    """A device whose copies to host pages record their transfers, in submission order."""
+class Buffer:
+    """A layer's host pages, which note in `views` the pages of each view taken of them."""
 
-    def __init__(self, device: engine.Device) -> None:
+    def __init__(self, held: engine.Tensor[engine.host.Dram], views: Views) -> None:
+        self.held = held
+        self.views = views
+
+    def __getitem__(self, pages: slice) -> engine.Tensor[engine.host.Dram]:
+        view = self.held[pages]
+        self.views[id(view)] = view, range(*pages.indices(self.held.shape[0]))
+        return view
+
+
+@final
+class Recorder:
+    """A device whose copies into `views` record their transfers in `written`, under the pages each
+    writes."""
+
+    def __init__(
+        self, device: engine.Device, views: Views, written: dict[int, list[engine.Submitted]]
+    ) -> None:
         self.device = device
-        self.transfers: list[engine.Submitted] = []
+        self.views = views
+        self.written = written
 
     def to_host(
         self,
         pairs: Sequence[tuple[engine.Tensor[engine.device.Dram], engine.Tensor[engine.host.Dram]]],
     ) -> engine.Submitted:
         transfer = self.device.to_host(pairs)
-        self.transfers.append(transfer)
+        for _, target in pairs:
+            _, pages = self.views[id(target)]
+            for page in pages:
+                self.written.setdefault(page, []).append(transfer)
         return transfer
 
 
@@ -67,27 +90,20 @@ def register() -> None:
         # The device runs copies in submission order, so this backup's pages wait behind it.
         device = self.accelerator
         _ = device.to_host(scratch[:1])
-        recorder = Recorder(device)
-        self.accelerator = recorder  # pyright: ignore[reportAttributeAccessIssue]
+        held = self.kv_buffer
+        views: Views = {}
+        self.accelerator = Recorder(device, views, written)  # pyright: ignore[reportAttributeAccessIssue]
+        self.kv_buffer = [Buffer(layer, views) for layer in held]
         try:
             backup(self, device_pool, host_indices, device_indices, io_backend)
         finally:
-            self.accelerator = device
-        # The backup copies the same runs of pages for each layer in turn.
-        moved = offload.runs(
-            offload.pages(device_indices, self.page_size),
-            offload.pages(host_indices, self.page_size),
-            self.chips,
-        )
-        assert len(recorder.transfers) == len(moved) * len(self.layers)
-        for (_, first, length), transfer in zip(cycle(moved), recorder.transfers, strict=False):
-            for page in range(first, first + length):
-                written.setdefault(page, []).append(transfer)
+            self.accelerator, self.kv_buffer = device, held
 
     def allocate(self: offload.Host, need_size: int) -> torch.Tensor | None:
         indices = alloc(self, need_size)
         if indices is not None:
-            earlier = [written.pop(page, []) for page in offload.pages(indices, self.page_size)]
+            pages = {slot // self.page_size for slot in indices.tolist()}
+            earlier = [written.pop(page, []) for page in pages]
             allocation = {
                 "reused": sum(1 for transfers in earlier if transfers),
                 "running": sum(1 for transfers in earlier if not all(t.done() for t in transfers)),

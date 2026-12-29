@@ -470,53 +470,46 @@ QUANTIZATION: Final = (
 )
 
 
-def quantization(config: ModelConfig, scope: str = "") -> engine.Quantization | None:
+def quantization(config: ModelConfig) -> engine.Quantization | None:
     """The quantization vLLM's `--quantization` and `--quantization-config` ask a load of
     `config`'s BF16 checkpoint for, or none to load the checkpoint's own weights; refuses what the
-    engine does not apply, naming the option within `scope`."""
+    engine does not apply."""
     from vllm.config.quantization import ONLINE_QUANT_SHORTHAND_NAMES, resolve_quantization_config
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8StaticChannelSym,
         kFp8StaticTensorSym,
     )
 
-    if config.model_arch_config.quantization_config is not None:
-        # vLLM itself refuses a --quantization other than the checkpoint's own method.
-        if config.quantization_config is not None:
-            raise Refused(
-                f"{scope}quantization_config",
-                "quantizes no layer a quantized checkpoint leaves unquantized",
-            )
+    method = checkpoint.online_quantization(config)
+    if method is None:
         return None
-    if config.quantization is None:
-        return None
-    if config.quantization not in ONLINE_QUANT_SHORTHAND_NAMES:
-        raise Refused(f"{scope}quantization", QUANTIZATION)
-    settings = resolve_quantization_config(config.quantization, config.quantization_config)
+    if method not in ONLINE_QUANT_SHORTHAND_NAMES:
+        raise Refused("quantization", QUANTIZATION)
+    settings = resolve_quantization_config(method, config.quantization_config)
     if settings is not None and settings.ignore:
-        raise Refused(f"{scope}quantization_config.ignore", "quantizes every projection at load")
+        raise Refused("quantization_config.ignore", "quantizes every projection at load")
     if settings is not None and settings.targets is not None:
-        raise Refused(f"{scope}quantization_config.targets", "quantizes every projection at load")
+        raise Refused("quantization_config.targets", "quantizes every projection at load")
     weight = None if settings is None or settings.linear is None else settings.linear.weight
     if weight == kFp8StaticChannelSym:
         # vLLM serves per-channel FP8 only with activations quantized per token (no BF16 inputs).
         raise Refused(
-            f"{scope}quantization",
+            "quantization",
             (
                 "keeps activations in BF16, which vLLM's fp8_per_channel quantizes per token; "
                 "use --quantization fp8_per_tensor"
             ),
         )
     if settings is None or settings.linear is None or weight != kFp8StaticTensorSym:
-        raise Refused(f"{scope}quantization", QUANTIZATION)
+        raise Refused("quantization", QUANTIZATION)
     # vLLM picks each online method's activation quantization itself; an override asks for FP8 ones.
     if settings.linear.activation is not None:
         raise Refused(
-            f"{scope}quantization_config.linear.activation",
+            "quantization_config.linear.activation",
             "takes no activation quantization; the projections take BF16 activations",
         )
     if config.is_moe and settings.moe is not None:
-        raise Refused(f"{scope}quantization", "quantizes no routed experts at load")
+        raise Refused("quantization", "quantizes no routed experts at load")
     return engine.Quantization.FP8_PER_TENSOR
 
 
@@ -626,7 +619,8 @@ class Draft:
                 "speculative_config.kv_cache_dtype",
                 "names the engine a draft cache dtype only for auto, bfloat16, fp8 or fp8_e4m3",
             )
-        if quantization(settings.draft_model_config, "speculative_config.") is not None:
+        drafter = settings.draft_model_config
+        if checkpoint.online_quantization(drafter, "speculative_config.") is not None:
             raise Refused("speculative_config.quantization", "quantizes no draft model at load")
         mask = None
         if settings.parallel_drafting:

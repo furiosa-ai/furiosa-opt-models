@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, cast, final
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
-from furiosa_opt_vllm.decoder.step import RELEASED, Decoder, gather, read, upload
+from furiosa_opt_vllm.decoder.model import RELEASED, Decoder
+from furiosa_opt_vllm.decoder.step import gather, read, upload
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence

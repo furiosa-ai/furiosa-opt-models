@@ -113,3 +113,37 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
     assert captured["device"] is device
     assert captured["frames"] is uploaded
     assert result is built
+
+
+@pytest.mark.parametrize(
+    ("stored", "asked", "settings", "option"),
+    [
+        (None, None, None, None),
+        ({"quant_method": "fp8"}, "fp8", None, None),
+        (None, "fp8_per_tensor", None, "quantization"),
+        (None, "online", {"ignore": ["lm_head"]}, "quantization"),
+        ({"quant_method": "fp8"}, "fp8", {"linear": "fp8_per_tensor"}, "quantization_config"),
+    ],
+    ids=["bf16", "stored", "shorthand", "settings", "stored-settings"],
+)
+def test_refuses_online_quantization(
+    stored: object, asked: str | None, settings: object, option: str | None
+) -> None:
+    """An encoder loads its checkpoint's own weights, and refuses to quantize any of them."""
+    from furiosa_opt_vllm import Refused
+    from furiosa_opt_vllm.encoder import admit
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        model_config=SimpleNamespace(
+            model_arch_config=SimpleNamespace(quantization_config=stored),
+            quantization=asked,
+            quantization_config=settings,
+        ),
+    )
+    try:
+        admit.options(config)
+    except Refused as refused:
+        assert refused.option == option
+    else:
+        assert option is None

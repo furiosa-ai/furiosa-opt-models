@@ -1,7 +1,7 @@
 import inspect
 
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.runner import Module
-from furiosa_opt_sglang.decoder.step import Decoder
 
 
 def test_model_forward_is_inspectable() -> None:
