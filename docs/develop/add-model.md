@@ -34,16 +34,16 @@ Create the model type's file in its kind's directory of `models/`, declare it in
 ```
 
 The config lives apart from the composition, in [`checkpoint/config/kinds/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
-A model type that `furiosa-opt-models` serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) does:
+A model type that `furiosa-opt-models` serves is an alias over its dimensions, as [`qwen3/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/mod.rs) declares:
 
-- `Size<const N: &'static str>` names each published size by its hub spelling, such as `Size<"0.6B">`, and its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
-- Each size implements `Geometry`, the values its checkpoints declare, and `Decode`, how a call of it compiles.
-- Converting the parsed `Config` to a size checks every value the size fixes, and refuses a feature the model type does not serve as `Unsupported`.
+- `qwen3::Dimensions` names the axes a checkpoint declares and the windows of history a row attends, and `Qwen3ForCausalLM` takes them with the form of its projections, its layer count and whether its head is tied.
+- The kernels name no checkpoint. The registry entry in [`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) pairs the hub's spelling of a size with the model type at that size's dimensions.
+- The config check compares every value the model type fixes, and refuses a feature it does not serve as `Unsupported`.
 
 Keep these conventions in model files:
 
 - Every directory directly under `models/` is a kind of model. A block that several models share belongs in `modules/`, and an operation in `ops/`.
-- A model's file is named after its checkpoints' `model_type`. Its sizes and weight formats are types inside it, never part of the name.
+- A model's file is named after its checkpoints' `model_type`. Its weight formats are types inside it, never part of the name.
 - Declare items top-down, in this order:
     1. The model type the file defines, with its doc.
     2. Its parts, in the order the model uses them (embedding, layers, norm, head), each below its first use.

@@ -143,3 +143,25 @@ pub type Dimensions =
 
 /// Static per-tensor FP8 projections, as the served checkpoint stores them.
 pub type Quantized = form::TensorScaled;
+
+/// The Mistral a launch serves over the paged cache: Llama's binding over a 32768-token vocabulary.
+pub mod paged {
+    use crate::models::decoder::{self, llama};
+    use crate::ops::attention::geometry::QueryHeads;
+    use furiosa_opt_std::prelude::*;
+
+    axes![Vocabulary = 32768];
+
+    /// The model's axes, Llama's but for the vocabulary.
+    pub type Dimensions = decoder::Dimensions<
+        llama::Hidden,
+        llama::Intermediate,
+        Vocabulary,
+        Vocabulary,
+        QueryHeads<32>,
+        llama::Group,
+    >;
+
+    /// The causal model of `N` layers over `S`'s axes in form `P`, whose tree is Llama's.
+    pub type MistralForCausalLM<S, P, const N: usize> = llama::LlamaForCausalLM<S, P, N>;
+}

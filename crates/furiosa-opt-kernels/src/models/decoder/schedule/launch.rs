@@ -1,4 +1,4 @@
-//! One launch of a size's step: the causal model it runs in form `P`, the input, operands and
+//! One launch of a decoder's step: the causal model it runs in form `P`, the input, operands and
 //! state a launch passes it, and the context its rotary table prepares from them once.
 //!
 //! - The model's rotary table prepares a launch's [`Context`] from its [`Operands`] once (the
@@ -10,7 +10,7 @@
 
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::models::decoder::{
-    BaseModel, Chunks, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
+    Attention, BaseModel, Chunks, ForCausalLM, ForSequenceClassification, Head, KvHeads, Shape,
 };
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
@@ -47,27 +47,33 @@ pub type Reach = live::Rows<2048>;
 /// The prompt chunks of a launch.
 pub type Sequences = live::Rows<8>;
 
-/// The positions a launch of size `S` covers: the context its size is compiled for, the keys of
+/// The positions a launch over axes `S` covers: the context they are compiled for, the keys of
 /// its windows.
 pub struct Positions<S>(PhantomData<fn() -> S>);
 
-impl<S: Geometry + 'static> AxisName for Positions<S> {
+impl<S: Shape> AxisName for Positions<S> {
     const NAME: Ident = Ident::new("Positions");
-    const SIZE: usize = <S as Geometry>::Windows::SIZE * Cache::SIZE;
+    const SIZE: usize = <<S as Shape>::First as Attention>::Windows::SIZE * Cache::SIZE;
 }
 
-/// The wide waves of a launch of size `S`: those its size's rows take when each attends the whole
+/// The wide waves of a launch over axes `S`: those its rows take when each attends the whole
 /// context under either tiling.
 pub struct Waves<S>(PhantomData<fn() -> S>);
 
-impl<S: Geometry + 'static> AxisName for Waves<S> {
+impl<S: Shape> AxisName for Waves<S> {
     const NAME: Ident = Ident::new("Waves");
     const SIZE: usize = tiles::<S>();
 }
 
 /// A launch's attention work: what the host packs and stages for its rows.
-pub type Work<S> =
-    paged::Work<Sequences, KvHeads, Groups<S>, Head, Waves<S>, <S as Geometry>::Windows>;
+pub type Work<S> = paged::Work<
+    Sequences,
+    KvHeads,
+    Groups<S>,
+    Head,
+    Waves<S>,
+    <<S as Shape>::First as Attention>::Windows,
+>;
 
 /// A launch's token IDs, one for each of its rows.
 pub type Ids = embedding::Ids<Capacity>;
@@ -96,7 +102,7 @@ pub type Operands<S> = key_value::Operands<
     Groups<S>,
     Head,
     Waves<S>,
-    <S as Geometry>::Windows,
+    <<S as Shape>::First as Attention>::Windows,
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
@@ -104,12 +110,12 @@ type Position<S, X = Dram> = SplitHalf<Head, TableIn<Positions<S>, rotary::Row<H
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
-pub type Over<S, B, P, const N: usize, X = Dram> = BaseModel<S, B, Position<S, X>, N, P>;
+pub type Over<S, B, P, H, const N: usize, X = Dram> = BaseModel<S, B, Position<S, X>, N, P, H>;
 
-/// The base model of size `S` and `N` layers in form `P`, its query and key heads normed by `H` and
+/// The base model of axes `S` and `N` layers in form `P`, its query and key heads normed by `H` and
 /// its rows by an RMS norm of epsilon `E`.
 pub type Base<S, P, H, const N: usize, const E: usize> =
-    Over<S, CatalogBody<S, P, bf16, H, N, E, Dram>, P, N>;
+    Over<S, CatalogBody<S, P, bf16, H, N, E, Dram>, P, H, N>;
 
 /// The causal model over a [`Base`] and the greedy head, tied to the embedding when `TIED`.
 pub type Model<S, P, H, const N: usize, const E: usize, const TIED: bool = false> =
@@ -142,7 +148,7 @@ pub type State<'s, S, L, O = Tokens> = &'s mut (
     O,
 );
 
-/// A LoRA adapter of the size `S` over memory `X`: each layer's [`Terms`].
+/// A LoRA adapter of axes `S` over memory `X`: each layer's [`Terms`].
 pub type Adapter<S, const LAYERS: usize, X> = [Terms<S, X>; LAYERS];
 
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
@@ -151,7 +157,7 @@ pub type Terms<S, X> = Projections<
     Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>,
     Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
     Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
-    Factors<Rank<1>, <S as Geometry>::Queries, Hidden<S>, X>,
+    Factors<Rank<1>, <<S as Shape>::First as Attention>::QueryWidth, Hidden<S>, X>,
     lora::GateUp<Factors<Rank<2>, Hidden<S>, GateUp<Intermediate<S>>, X>>,
     Factors<Rank<1>, Intermediate<S>, Hidden<S>, X>,
 >;
@@ -162,9 +168,9 @@ type Factors<K, In, Out, X> = lora::Term<
     <X as Memory>::Tensor<bf16, Chip, m![Out, K]>,
 >;
 
-type Intermediate<S> = <S as Geometry>::Intermediate;
-type Hidden<S> = <S as Geometry>::Hidden;
-type Groups<S> = <S as Geometry>::Groups;
+type Intermediate<S> = <S as Shape>::Intermediate;
+type Hidden<S> = <S as Shape>::Hidden;
+type Groups<S> = <<S as Shape>::First as Attention>::Groups;
 
 /// A selection of a launch's rows over `K` rank columns: one on the rows that run with its
 /// adapter, zero on every other.
@@ -174,13 +180,13 @@ pub type Selection<K> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, K]>;
 /// gate/up term's.
 pub type Selections<const N: usize> = ([Selection<Rank<1>>; N], [Selection<Rank<2>>; N]);
 
-/// What each layer's projections run with in a call of `N` adapters of the size `S`: each
+/// What each layer's projections run with in a call of `N` adapters of axes `S`: each
 /// adapter's term of the projection, and its selection of the launch's rows.
 pub type Adapted<'t, S, const N: usize> = Projections<
     Projected<'t, Width<QueryHeads<S>, Head>, Hidden<S>, Rank<1>, N>,
     Projected<'t, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
     Projected<'t, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
-    Projected<'t, Hidden<S>, <S as Geometry>::Queries, Rank<1>, N>,
+    Projected<'t, Hidden<S>, <<S as Shape>::First as Attention>::QueryWidth, Rank<1>, N>,
     Projected<'t, GateUp<Intermediate<S>>, Hidden<S>, Rank<2>, N>,
     Projected<'t, Hidden<S>, Intermediate<S>, Rank<1>, N>,
 >;
@@ -201,7 +207,7 @@ pub type Context<'a, Capacity, Reach, Sequences, Slots, Groups, Waves, W> = (
 );
 
 /// Layer `layer`'s adapters of `held`, a call's adapters, with their `selections`.
-pub fn adapted<'t, S: Geometry + 'static, const LAYERS: usize, const N: usize>(
+pub fn adapted<'t, S: Shape, const LAYERS: usize, const N: usize>(
     held: [&'t Adapter<S, LAYERS, Dram>; N],
     layer: usize,
     (one, two): &'t Selections<N>,

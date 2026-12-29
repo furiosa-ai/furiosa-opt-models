@@ -2,7 +2,7 @@
 
 pub(crate) mod qwen3 {
     use crate::checkpoint::config::{self, Family, scaling::Spectrum};
-    use furiosa_opt_kernels::models::decoder::{Geometry, qwen3};
+    use furiosa_opt_kernels::models::decoder::{Attention, Shape, qwen3};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::{io, marker::PhantomData};
@@ -31,41 +31,48 @@ pub(crate) mod qwen3 {
         quantization_config: Option<serde_json::Value>,
     }
 
+    /// The features of a head of axes `S`.
+    type HeadOf<S> = <<S as Shape>::First as Attention>::Head;
+
     /// The Qwen3 models of `LAYERS` layers over axes `S`, whose head reads the embedding's table
     /// when `TIED`.
     pub(crate) struct Served<S, const LAYERS: usize, const TIED: bool>(PhantomData<S>);
 
-    impl<S: Geometry, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
+    impl<S: Shape, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
         type Hf = Config;
         type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows, a spectrum the rotary op holds and none of the features Qwen3 does not
         /// serve. A longer declared context is served up to the compiled one, the window the
         /// paging constants hold.
         fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <S as Geometry>::KvHeads::SIZE;
+            let heads = <<S as Shape>::First as Attention>::Heads::SIZE;
             let fixed = [
                 (
                     "hidden_size",
                     config.hidden_size,
-                    <S as Geometry>::Hidden::SIZE,
+                    <S as Shape>::Hidden::SIZE,
                 ),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <S as Geometry>::Intermediate::SIZE,
+                    <S as Shape>::Intermediate::SIZE,
                 ),
                 ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <S as Geometry>::Groups::SIZE,
+                    heads * <<S as Shape>::First as Attention>::Groups::SIZE,
                 ),
-                ("head_dim", config.head_dim, <S as Geometry>::Head::SIZE),
+                (
+                    "head_dim",
+                    config.head_dim,
+                    <<S as Shape>::First as Attention>::Head::SIZE,
+                ),
             ];
             if let Some((key, declared, held)) = fixed
                 .into_iter()
@@ -75,7 +82,7 @@ pub(crate) mod qwen3 {
                     "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <S as Geometry>::Vocabulary::SIZE;
+            let rows = <S as Shape>::Compiled::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
                     "vocab_size: {}, the model compiles {rows} rows",
@@ -96,14 +103,12 @@ pub(crate) mod qwen3 {
             }
             if config.quantization_config.is_some() {
                 return Err(unsupported(
-                    "quantization_config: the size's lines here read BF16 checkpoints",
+                    "quantization_config: the model's lines here read BF16 checkpoints",
                 ));
             }
             // The load binds this spectrum, so one it cannot bind is refused before a weight is
             // read.
-            config
-                .rope
-                .bind::<<S as Geometry>::Head, <S as Geometry>::Head>()?;
+            config.rope.bind::<HeadOf<S>, HeadOf<S>>()?;
             match (config.use_sliding_window, config.attention_bias) {
                 (true, _) => Err(unsupported(
                     "use_sliding_window: Qwen3 attends the whole history",
@@ -121,7 +126,7 @@ pub(crate) mod qwen3 {
         };
         use furiosa_opt_kernels::models::decoder::{
             Positions,
-            qwen3::{Size, fp8::DEPTH},
+            qwen3::fp8::{DEPTH, Dimensions},
         };
         use furiosa_opt_std::prelude::AxisName;
         use std::io;
@@ -177,7 +182,7 @@ pub(crate) mod qwen3 {
                 Ok(Self {
                     theta: theta.get(),
                     tied: config.tie_word_embeddings.unwrap_or(false),
-                    window: config.capacity(Positions::<Size<"8B">>::SIZE),
+                    window: config.capacity(Positions::<Dimensions>::SIZE),
                 })
             }
         }
@@ -195,7 +200,7 @@ pub(crate) mod qwen3 {
 
 pub(crate) mod llama {
     use crate::checkpoint::config::{self, Family};
-    use furiosa_opt_kernels::models::decoder::{Geometry, llama};
+    use furiosa_opt_kernels::models::decoder::{Attention, Shape, llama};
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::{io, marker::PhantomData};
@@ -228,17 +233,17 @@ pub(crate) mod llama {
     /// when `TIED`.
     pub(crate) struct Served<S, const LAYERS: usize, const TIED: bool>(PhantomData<S>);
 
-    impl<S: Geometry, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
+    impl<S: Shape, const LAYERS: usize, const TIED: bool> Family for Served<S, LAYERS, TIED> {
         type Hf = Config;
         type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows, and none of the features the size does not serve. A longer declared
         /// context is served up to the compiled one, the window the paging constants hold.
         fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <S as Geometry>::KvHeads::SIZE;
+            let heads = <<S as Shape>::First as Attention>::Heads::SIZE;
             // Transformers derives an absent `head_dim` from the hidden width.
             let head =
                 (config.head_dim).unwrap_or(config.hidden_size / config.num_attention_heads.max(1));
@@ -246,21 +251,25 @@ pub(crate) mod llama {
                 (
                     "hidden_size",
                     config.hidden_size,
-                    <S as Geometry>::Hidden::SIZE,
+                    <S as Shape>::Hidden::SIZE,
                 ),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <S as Geometry>::Intermediate::SIZE,
+                    <S as Shape>::Intermediate::SIZE,
                 ),
                 ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <S as Geometry>::Groups::SIZE,
+                    heads * <<S as Shape>::First as Attention>::Groups::SIZE,
                 ),
-                ("head_dim", head, <S as Geometry>::Head::SIZE),
+                (
+                    "head_dim",
+                    head,
+                    <<S as Shape>::First as Attention>::Head::SIZE,
+                ),
             ];
             if let Some((key, declared, held)) = fixed
                 .into_iter()
@@ -270,7 +279,7 @@ pub(crate) mod llama {
                     "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <S as Geometry>::Vocabulary::SIZE;
+            let rows = <S as Shape>::Compiled::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
                     "vocab_size: {}, the model compiles {rows} rows",
@@ -308,10 +317,7 @@ pub(crate) mod llama {
         use crate::checkpoint::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::{
-            Head,
-            llama::fp8::{DEPTH, Size},
-        };
+        use furiosa_opt_kernels::models::decoder::{Head, llama::DEPTH};
         use serde::Deserialize;
         use std::io;
 
@@ -319,11 +325,11 @@ pub(crate) mod llama {
         #[serde(transparent)]
         pub(crate) struct Config(decoder::Config<Spectrum>);
 
-        impl Family for Size<"8B"> {
-            type Hf = Config;
-            type Checked = Self;
+        impl Family for Config {
+            type Hf = Self;
+            type Checked = ();
 
-            fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
+            fn narrow(Self(config): Self) -> io::Result<()> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -364,7 +370,7 @@ pub(crate) mod llama {
                 )?;
                 compiled("sliding_window", config.sliding_window, None)?;
                 config.rotary.bind::<Head, Head>()?;
-                Ok(Self)
+                Ok(())
             }
         }
     }
@@ -373,10 +379,7 @@ pub(crate) mod llama {
         use crate::checkpoint::config::{
             Exclusion, Exclusions, Family, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::{
-            Head,
-            llama::nvfp4::{DEPTH, Size},
-        };
+        use furiosa_opt_kernels::models::decoder::{Head, llama::DEPTH};
         use serde::Deserialize;
         use std::io;
 
@@ -384,11 +387,11 @@ pub(crate) mod llama {
         #[serde(transparent)]
         pub(crate) struct Config(decoder::Config<Spectrum>);
 
-        impl Family for Size<"8B"> {
-            type Hf = Config;
-            type Checked = Self;
+        impl Family for Config {
+            type Hf = Self;
+            type Checked = ();
 
-            fn narrow(Config(config): Self::Hf) -> io::Result<Self> {
+            fn narrow(Self(config): Self) -> io::Result<()> {
                 let quantization = config.quantization_config.as_ref().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -429,7 +432,7 @@ pub(crate) mod llama {
                 )?;
                 compiled("sliding_window", config.sliding_window, None)?;
                 config.rotary.bind::<Head, Head>()?;
-                Ok(Self)
+                Ok(())
             }
         }
     }

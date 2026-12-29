@@ -11,8 +11,8 @@ use crate::checkpoint::{Checkpoint, Load, Transfer};
 use crate::model::forward;
 use crate::tensor::{Lazy, Rows, Staged, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::models::decoder::Geometry;
-use furiosa_opt_kernels::models::decoder::qwen3::{self, LmHead, fp8};
+use furiosa_opt_kernels::models::decoder::Shape;
+use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::{
     self, BlockIndex, Columns, ForCausalLM, ForSequenceClassification, Head, KvHeads, Masks, RANK,
     Rank, States, Tiling, form, llama,
@@ -30,10 +30,10 @@ use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
 
-/// A root of the decoder family, which a call launches once: of the size `Size`, writing
+/// A root of the decoder family, which a call launches once: of the axes `Size`, writing
 /// each selected row's output in order, its projections running with the adapters `Adapting` gives.
 pub(crate) trait Root: Send + Sync {
-    type Size: Geometry + 'static;
+    type Size: Shape;
     /// A slot `L` for each layer.
     type Slots<L>;
     /// The element type of a row's output.
@@ -102,8 +102,8 @@ macro_rules! launches {
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
-impl<S: Geometry + 'static, B, P: Adapting<S, [(); N]>, const N: usize, const TIED: bool> Root
-    for ForCausalLM<S, decoder::Over<S, B, P, N>, LmHead<S, Dram>, P, TIED>
+impl<S: Shape, B, P: Adapting<S, [(); N]>, H, const N: usize, const TIED: bool> Root
+    for ForCausalLM<S, decoder::Over<S, B, P, H, N>, LmHead<S, Dram>, P, TIED>
 where
     Self: DeviceSend + Send + Sync,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
@@ -129,8 +129,7 @@ where
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
-impl<S: Geometry + 'static, B, P: Adapting<S, [(); N]>, const N: usize> Root
-    for decoder::Over<S, B, P, N>
+impl<S: Shape, B, P: Adapting<S, [(); N]>, H, const N: usize> Root for decoder::Over<S, B, P, H, N>
 where
     Self: DeviceSend + Send + Sync,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
@@ -146,8 +145,8 @@ where
     type Size = S;
     type Slots<L> = [L; N];
     type Scalar = bf16;
-    type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
-    type Selected = m![{ Symbol<decoder::Capacity> }, { Symbol<<S as Geometry>::Hidden> }];
+    type Row = m![{ Symbol<<S as Shape>::Hidden> }];
+    type Selected = m![{ Symbol<decoder::Capacity> }, { Symbol<<S as Shape>::Hidden> }];
     type Adapting = P;
     const LAYERS: usize = N;
     const OUTPUT: Output = Output::Hidden;
@@ -156,11 +155,11 @@ where
 
 /// The sequence classifier writes the selected rows' scores, label columns first; it runs no
 /// adapter.
-impl<S: Geometry + 'static, B, P, const N: usize> Root
+impl<S: Shape, B, P, H, const N: usize> Root
     for ForSequenceClassification<
         S,
-        decoder::Over<S, B, P, N>,
-        LanguageClassifier<<S as Geometry>::Hidden>,
+        decoder::Over<S, B, P, H, N>,
+        LanguageClassifier<<S as Shape>::Hidden>,
         P,
     >
 where
@@ -182,7 +181,7 @@ where
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
 impl Root for fp8::ForCausalLM {
-    type Size = Size8B;
+    type Size = fp8::Dimensions;
     type Slots<L> = [L; fp8::DEPTH];
     type Scalar = i32;
     type Row = m![1];
@@ -203,42 +202,40 @@ where
                 'a,
                 's,
                 'b,
-                llama::nvfp4::Size<"8B">,
-                [decoder::Layer; llama::nvfp4::DEPTH],
+                llama::Dimensions,
+                [decoder::Layer; llama::DEPTH],
                 decoder::Tokens,
             >,
             Output = (),
         >,
 {
-    type Size = llama::nvfp4::Size<"8B">;
-    type Slots<L> = [L; llama::nvfp4::DEPTH];
+    type Size = llama::Dimensions;
+    type Slots<L> = [L; llama::DEPTH];
     type Scalar = i32;
     type Row = m![1];
     type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = Infallible;
-    const LAYERS: usize = llama::nvfp4::DEPTH;
+    const LAYERS: usize = llama::DEPTH;
     const OUTPUT: Output = Output::Tokens;
     launches!();
 }
 
 /// FP8 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
 impl Root for llama::fp8::ForCausalLM {
-    type Size = llama::fp8::Size<"8B">;
-    type Slots<L> = [L; llama::fp8::DEPTH];
+    type Size = llama::Dimensions;
+    type Slots<L> = [L; llama::DEPTH];
     type Scalar = i32;
     type Row = m![1];
     type Selected = m![{ Symbol<decoder::Capacity> }];
     type Adapting = Infallible;
-    const LAYERS: usize = llama::fp8::DEPTH;
+    const LAYERS: usize = llama::DEPTH;
     const OUTPUT: Output = Output::Tokens;
     launches!();
 }
 
-type Size8B = qwen3::Size<"8B">;
-
-/// The adapters a call of a root of the size `S` and layer slots `Slots` may run its rows with:
+/// The adapters a call of a root of axes `S` and layer slots `Slots` may run its rows with:
 /// LoRA terms of every dense BF16 projection, or none.
-pub(crate) trait Adapting<S: Geometry + 'static, Slots> {
+pub(crate) trait Adapting<S: Shape, Slots> {
     /// An adapter: a PEFT checkpoint loaded as the root's adapter tree, or `Infallible`.
     type Adapter: Send + Sync + 'static;
     /// Each layer's projections' states in a call that runs [`SLOTS`] adapters.
@@ -258,7 +255,7 @@ pub(crate) trait Adapting<S: Geometry + 'static, Slots> {
 }
 
 /// Dense BF16 projections add each adapter's update of the rows it selects.
-impl<S: Geometry + 'static, const N: usize> Adapting<S, [(); N]> for form::Affine
+impl<S: Shape, const N: usize> Adapting<S, [(); N]> for form::Affine
 where
     decoder::Adapter<S, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<S, N, Dram>> + Send + Sync + 'static,
@@ -283,7 +280,7 @@ where
 }
 
 /// Channel-scaled projections add no update: their roots run no adapter.
-impl<S: Geometry + 'static, Slots> Adapting<S, Slots> for form::ChannelScaled {
+impl<S: Shape, Slots> Adapting<S, Slots> for form::ChannelScaled {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;
@@ -302,7 +299,7 @@ impl<S: Geometry + 'static, Slots> Adapting<S, Slots> for form::ChannelScaled {
 }
 
 /// A root that runs no adapter refuses a load of one; no call holds one.
-impl<S: Geometry + 'static, Slots> Adapting<S, Slots> for Infallible {
+impl<S: Shape, Slots> Adapting<S, Slots> for Infallible {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;
@@ -363,23 +360,25 @@ where
                 decoder::Reach,
                 decoder::Sequences,
                 KvHeads,
-                <R::Size as Geometry>::Groups,
+                <<R::Size as Shape>::First as decoder::Attention>::Groups,
                 Head,
                 decoder::Waves<R::Size>,
-                <R::Size as Geometry>::Windows,
+                <<R::Size as Shape>::First as decoder::Attention>::Windows,
             >(0, tiling)?;
         if let Some(binding) = batch.adapters() {
             reads.extend(binding.selections::<decoder::Capacity, Rank<1>>());
             reads.extend(binding.selections::<decoder::Capacity, Rank<2>>());
         }
-        let masks = Masks::<<R::Size as Geometry>::Windows>::new(device).await?;
-        // Staged last, so nothing of the size's axes is held across an await.
-        let (staged, views) = batch
-                .stage::<
+        let masks =
+            Masks::<<<R::Size as Shape>::First as decoder::Attention>::Windows>::new(device)
+                .await?;
+        // Staged last, so nothing of the root's axes is held across an await.
+        let (staged, views) =
+            batch
+                .stage::<decoder::Capacity, Tables<
                     decoder::Capacity,
-                    Tables<decoder::Capacity, <R::Size as Geometry>::Windows>,
-                    Chip,
-                >(device, &reads, 0)
+                    <<R::Size as Shape>::First as decoder::Attention>::Windows,
+                >, Chip>(device, &reads, 0)
                 .await?;
         let mut views = views.into_iter();
         let mut next = || -> io::Result<_> {
@@ -431,17 +430,13 @@ where
     }
 }
 
-/// What a launch of the size `S` holds, its rows tiled as `tiling` says: the context its size is
+/// What a launch over axes `S` holds, its rows tiled as `tiling` says: the context they are
 /// compiled for, one paged cache of `layers` layers' blocks, `adapters` adapters, and the launch's
-/// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
+/// rows; a fixed tiling attends every row as a work item, so it holds the call rows, which
 /// its items hold over the whole context.
-pub(super) fn limits<S: Geometry + 'static>(
-    layers: usize,
-    adapters: usize,
-    tiling: Tiling,
-) -> Limits {
+pub(super) fn limits<S: Shape>(layers: usize, adapters: usize, tiling: Tiling) -> Limits {
     let rows = match tiling {
-        Tiling::Fixed => decoder::rows::<S::Windows>(),
+        Tiling::Fixed => decoder::rows::<<S::First as decoder::Attention>::Windows>(),
         Tiling::Adaptive => decoder::Capacity::SIZE,
     };
     Limits {
@@ -498,6 +493,7 @@ mod tests {
     use super::*;
     use crate::model::decoder::{Batch, Cache, Input, Keep, Mask, Position, Sequence};
     use crate::tensor::{Dtype, Tensor, device};
+    use furiosa_opt_kernels::models::decoder::qwen3;
     use std::num::NonZeroUsize;
 
     /// A launch of Qwen3-4B admits and packs a call past the 40960 positions a Qwen3 checkpoint
@@ -505,7 +501,7 @@ mod tests {
     /// its last position, under a fixed tiling as many as the launch admits.
     #[test]
     fn launches_pack_the_compiled_context() -> Result<(), Error> {
-        type S = qwen3::Size<"4B">;
+        type S = qwen3::Dimensions<2560, 9728, 32, 4, 4096, decoder::Windows<256>>;
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         // A sequence of `rows` rows ending at position `end`: its history reads block 0, and its
         // rows write their own blocks from `first`.
@@ -529,7 +525,9 @@ mod tests {
             let context = limits.window;
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.
-            let rows = limits.rows.min(decoder::rows::<<S as Geometry>::Windows>());
+            let rows = limits.rows.min(decoder::rows::<
+                <<S as Shape>::First as decoder::Attention>::Windows,
+            >());
             let cache = Cache::new(&device, &limits.cache[0], 2 + rows)?;
             let mut sequences = vec![sequence(rows / 2, context, 0)];
             for row in 0..rows / 2 {
@@ -551,10 +549,10 @@ mod tests {
                 decoder::Reach,
                 decoder::Sequences,
                 KvHeads,
-                <S as Geometry>::Groups,
+                <<S as Shape>::First as decoder::Attention>::Groups,
                 Head,
                 decoder::Waves<S>,
-                <S as Geometry>::Windows,
+                <<S as Shape>::First as decoder::Attention>::Windows,
             >(0, tiling)?;
         }
         Ok(())

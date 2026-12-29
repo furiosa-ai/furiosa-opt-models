@@ -7,7 +7,7 @@ use crate::models::decoder;
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::llama::{self, fp8};
 use crate::models::decoder::qwen3::QueryHeads;
-use crate::models::decoder::{Geometry, Head, KvHeads};
+use crate::models::decoder::{Head, KvHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;
@@ -30,12 +30,12 @@ use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
-type S = fp8::Size<"8B">;
+type S = llama::Dimensions;
 type Width = super::Width<S>;
-type Queries = <S as Geometry>::Queries;
-type Intermediate = <S as Geometry>::Intermediate;
+type Queries = llama::QWidth;
+type Intermediate = llama::Intermediate;
 type Capacity = super::Capacity;
-type Layer = super::SizedLayer<TokenScaled, S, (), { fp8::EPSILON }>;
+type Layer = super::SizedLayer<TokenScaled, S, (), { llama::EPSILON }>;
 type Rows = super::Rows<S>;
 struct Stored {
     queries: super::QueryRows<S>,
@@ -45,7 +45,7 @@ struct Places {
     stored: Stored,
     attended: super::Attended<S>,
 }
-type FinalNorm = super::FinalNorm<S, { fp8::EPSILON }>;
+type FinalNorm = super::FinalNorm<S, { llama::EPSILON }>;
 #[derive(Clone, Copy)]
 struct Launched<'c, 'a> {
     call: super::Launched<'c, 'a, S>,
@@ -64,7 +64,7 @@ type AttentionReady = (FullPanel, RawRow);
 type Output<'p> = super::Output<'p, S, Projecting>;
 
 struct Front {
-    gain: super::Gain<S, { fp8::EPSILON }>,
+    gain: super::Gain<S, { llama::EPSILON }>,
     value: qkv::Prepared<Width, KvHeads, Head>,
     key: qkv::Prepared<Width, KvHeads, Head>,
     query: qkv::Prepared<Width, QueryHeads<S>, Head>,
@@ -187,8 +187,8 @@ impl<'l, 'c, 'a, 'p, 's> Module<((Output<'p>, &'s Rows), Launched<'c, 'a>, &'s A
 impl<'m, 'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
-        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
-    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled, { fp8::DEPTH }>>
+        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
+    )> for Decoder<&'m llama::LlamaForCausalLM<S, TokenScaled, { llama::DEPTH }>>
 {
     type Output = ();
 
@@ -197,10 +197,10 @@ impl<'m, 'i, 'a, 's, 'b>
         device: &mut Device,
         (input, state): (
             &'i mut decoder::Input<'a, S>,
-            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
+            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
         ),
     ) {
-        const LAYERS: usize = fp8::DEPTH;
+        const LAYERS: usize = llama::DEPTH;
         let causal = self.0;
         let live = Live::<(), Capacity>::read(&input.count);
         let context = Module::forward(&causal.model.rotary_emb, device, (live, &mut input.cache));
@@ -331,7 +331,7 @@ impl<'m, 'i, 'a, 's, 'b>
 impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
-        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
+        decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
     )> for fp8::ForCausalLM
 {
     type Output = ();
@@ -341,7 +341,7 @@ impl<'i, 'a, 's, 'b>
         device: &mut Device,
         (input, state): (
             &'i mut decoder::Input<'a, S>,
-            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; fp8::DEPTH]>>,
+            decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
         ),
     ) {
         Decoder(&self.model).forward(device, (input, state))

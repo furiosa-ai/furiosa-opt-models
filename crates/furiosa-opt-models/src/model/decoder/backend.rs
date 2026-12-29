@@ -201,7 +201,7 @@ mod tests {
 
     /// A decoder of one weight, which no test calls.
     impl Root for Weight {
-        type Size = qwen3::Size<"8B">;
+        type Size = qwen3::fp8::Dimensions;
         type Slots<L> = [L; 1];
         type Scalar = i32;
         type Row = m![1];

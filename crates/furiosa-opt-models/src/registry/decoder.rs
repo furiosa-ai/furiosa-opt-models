@@ -10,9 +10,16 @@ use crate::checkpoint::config::{
 use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
-use furiosa_opt_kernels::models::decoder::{Tiling, form, llama, qwen3};
+use furiosa_opt_kernels::models::decoder::{Chunks, Tiling, Windows, form, llama, mistral, qwen3};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
+
+type Qwen3_0_6B = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
+type Qwen3_1_7B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
+type Qwen3_4B = qwen3::Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
+/// The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
+/// windows a row, and more windows take more tiles, a kernel change to measure.
+type Qwen3_8B = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
@@ -20,90 +27,86 @@ pub(super) const LLAMA: &[Implementation] = &[
         llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
     >("8B", llama_nvfp4),
     Implementation::of::<llama::fp8::ForCausalLM>("8B", llama_fp8),
-    Implementation::of::<llama::LlamaForCausalLM<llama::Size<"8B">, form::Affine, 32>>(
+    Implementation::of::<llama::LlamaForCausalLM<llama::Dimensions, form::Affine, 32>>(
         "8B",
-        root::<kinds::decoder::llama::Served<llama::Size<"8B">, 32, false>, form::Affine>,
+        root::<kinds::decoder::llama::Served<llama::Dimensions, 32, false>, form::Affine>,
     ),
 ];
 
 pub(super) const MISTRAL: &[Implementation] = &[Implementation::of::<
-    llama::LlamaForCausalLM<llama::Size<"Mistral-7B">, form::Affine, 32>,
+    mistral::paged::MistralForCausalLM<mistral::paged::Dimensions, form::Affine, 32>,
 >(
     "Mistral-7B",
-    root::<kinds::decoder::llama::Served<llama::Size<"Mistral-7B">, 32, false>, form::Affine>,
+    root::<kinds::decoder::llama::Served<mistral::paged::Dimensions, 32, false>, form::Affine>,
 )];
 
 pub(super) const QWEN3: &[Implementation] = &[
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"0.6B">, form::Affine, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, form::Affine, 28, true>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"0.6B">, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"1.7B">, form::Affine, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, form::Affine, 28, true>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"1.7B">, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"4B">, form::Affine, 36, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, form::Affine, 36, true>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"4B">, 36, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"8B">, form::Affine, 36, false>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_8B, form::Affine, 36, false>>(
         "8B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"8B">, 36, false>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
     ),
     Implementation::of::<qwen3::fp8::ForCausalLM>("8B", qwen3_fp8),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"0.6B">, form::ChannelScaled, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, form::ChannelScaled, 28, true>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"0.6B">, 28, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::ChannelScaled>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"1.7B">, form::ChannelScaled, 28, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, form::ChannelScaled, 28, true>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"1.7B">, 28, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::ChannelScaled>,
     ),
-    Implementation::of::<qwen3::Qwen3ForCausalLM<qwen3::Size<"4B">, form::ChannelScaled, 36, true>>(
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_4B, form::ChannelScaled, 36, true>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"4B">, 36, true>, form::ChannelScaled>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::ChannelScaled>,
     ),
 ];
 
 pub(super) const QWEN3_BASE: &[Implementation] = &[
-    Implementation::of::<qwen3::Qwen3Model<qwen3::Size<"0.6B">, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_0_6B, form::Affine, 28>>(
         "0.6B",
-        base::<kinds::decoder::qwen3::Served<qwen3::Size<"0.6B">, 28, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<qwen3::Size<"1.7B">, form::Affine, 28>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_1_7B, form::Affine, 28>>(
         "1.7B",
-        base::<kinds::decoder::qwen3::Served<qwen3::Size<"1.7B">, 28, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<qwen3::Size<"4B">, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_4B, form::Affine, 36>>(
         "4B",
-        base::<kinds::decoder::qwen3::Served<qwen3::Size<"4B">, 36, true>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3Model<qwen3::Size<"8B">, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3Model<Qwen3_8B, form::Affine, 36>>(
         "8B",
-        base::<kinds::decoder::qwen3::Served<qwen3::Size<"8B">, 36, false>, form::Affine>,
+        base::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
     ),
 ];
 
 pub(super) const QWEN3_CLASSIFIER: &[Implementation] = &[
-    Implementation::of::<
-        qwen3::Qwen3ForSequenceClassification<qwen3::Size<"0.6B">, form::Affine, 28>,
-    >(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_0_6B, form::Affine, 28>>(
         "0.6B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"0.6B">, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<
-        qwen3::Qwen3ForSequenceClassification<qwen3::Size<"1.7B">, form::Affine, 28>,
-    >(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_1_7B, form::Affine, 28>>(
         "1.7B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"1.7B">, 28, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_1_7B, 28, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<qwen3::Size<"4B">, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_4B, form::Affine, 36>>(
         "4B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"4B">, 36, true>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_4B, 36, true>, form::Affine>,
     ),
-    Implementation::of::<qwen3::Qwen3ForSequenceClassification<qwen3::Size<"8B">, form::Affine, 36>>(
+    Implementation::of::<qwen3::Qwen3ForSequenceClassification<Qwen3_8B, form::Affine, 36>>(
         "8B",
-        root::<kinds::decoder::qwen3::Served<qwen3::Size<"8B">, 36, false>, form::Affine>,
+        root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, form::Affine>,
     ),
 ];
 
@@ -231,11 +234,11 @@ fn qwen3_fp8(source: View<'_>) -> Result<&'static str, Error> {
 }
 
 fn llama_fp8(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::fp8::Size<"8B">, form::TokenScaled>(source)
+    root::<kinds::decoder::llama::fp8::Config, form::TokenScaled>(source)
 }
 
 fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
-    root::<llama::nvfp4::Size<"8B">, form::Nvfp4BlockScaled<W4A16>>(source)
+    root::<kinds::decoder::llama::nvfp4::Config, form::Nvfp4BlockScaled<W4A16>>(source)
 }
 
 fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
@@ -244,7 +247,7 @@ fn check<G: Family>(config: &serde_json::Value) -> Result<(), Error> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{Implementation, base, llama_nvfp4};
+    use super::{Implementation, Qwen3_0_6B, base, llama_nvfp4};
     use crate::checkpoint::config::kinds;
     use crate::checkpoint::{Checkpoint, Load, Loader, View};
     use crate::model::decoder::{Output, Packed, Root};
@@ -302,7 +305,7 @@ pub(super) mod tests {
     }
 
     impl<const LARGE: bool> Root for Fixture<LARGE> {
-        type Size = qwen3::Size<"0.6B">;
+        type Size = qwen3::fp8::Dimensions;
         type Slots<L> = [L; 1];
         type Scalar = i32;
         type Row = m![1];
@@ -438,9 +441,7 @@ pub(super) mod tests {
                 configs: [("config.json".into(), config)].into(),
                 tensors: tensors.collect(),
             };
-            base::<kinds::decoder::qwen3::Served<qwen3::Size<"0.6B">, 28, true>, form::Affine>(
-                source.view(),
-            )
+            base::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, form::Affine>(source.view())
         };
         let root = "embed_tokens.weight";
         let nested = "model.embed_tokens.weight";

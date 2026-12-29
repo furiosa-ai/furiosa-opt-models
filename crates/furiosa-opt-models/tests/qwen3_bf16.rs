@@ -4,8 +4,6 @@
 //! each embedding checkpoint's last row; a batch-invariant load's rows; and the choices refused
 //! before any weight is read.
 
-#![feature(adt_const_params, unsized_const_params)]
-
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

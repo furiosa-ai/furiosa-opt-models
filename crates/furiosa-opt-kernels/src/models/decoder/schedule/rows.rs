@@ -1,5 +1,5 @@
 //! Transfer only the live residual rows of the FP8 layer loop.
-use super::{Capacity, Chip, Geometry, Rows, Width};
+use super::{Capacity, Chip, Rows, Shape, Width};
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::normalization::{Offset, Part};
 use crate::tensor::live::Live;
@@ -43,10 +43,10 @@ trait Transfer {
     }
 }
 
-struct Load<'a, Z: Geometry>(&'a Rows<Z>, &'a mut Owned<Width<Z>, Span>, usize);
-struct Store<'a, Z: Geometry>(&'a Owned<Width<Z>, Span>, &'a mut Rows<Z>, usize);
+struct Load<'a, Z: Shape>(&'a Rows<Z>, &'a mut Owned<Width<Z>, Span>, usize);
+struct Store<'a, Z: Shape>(&'a Owned<Width<Z>, Span>, &'a mut Rows<Z>, usize);
 
-impl<Z: Geometry> Transfer for Load<'_, Z> {
+impl<Z: Shape> Transfer for Load<'_, Z> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
         let src = self.0.view().tile::<m![{Cap}], N,
@@ -66,7 +66,7 @@ impl<Z: Geometry> Transfer for Load<'_, Z> {
     }
 }
 
-impl<Z: Geometry> Transfer for Store<'_, Z> {
+impl<Z: Shape> Transfer for Store<'_, Z> {
     fn window<const OWNER: usize, const N: usize>(&mut self, device: &mut Device, at: usize) {
         let start = self.2 + OWNER * Half::SIZE + at;
         let dst = self.1.view_mut().tile::<m![{Cap}], N,
@@ -85,7 +85,7 @@ impl<Z: Geometry> Transfer for Store<'_, Z> {
     }
 }
 
-pub(super) fn load<Z: Geometry>(
+pub(super) fn load<Z: Shape>(
     device: &mut Device,
     buffer: &Rows<Z>,
     tile: Live<(), Capacity>,
@@ -99,7 +99,7 @@ pub(super) fn load<Z: Geometry>(
     rows
 }
 
-pub(super) fn store<Z: Geometry>(
+pub(super) fn store<Z: Shape>(
     device: &mut Device,
     rows: &Owned<Width<Z>, Span>,
     buffer: &mut Rows<Z>,

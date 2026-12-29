@@ -1,6 +1,6 @@
 //! LLaVA: a causal decoder whose placeholder embeddings are replaced with selected image features.
 //!
-//! - Checkpoint scopes follow llava-hf/llava-1.5-7b-hf's model.safetensors.index.json: the image
+//! - Checkpoint scopes follow the published model.safetensors.index.json: the image
 //!   tower at `vision_tower`, the projector at `multi_modal_projector`, the causal language model
 //!   at `language_model`.
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.

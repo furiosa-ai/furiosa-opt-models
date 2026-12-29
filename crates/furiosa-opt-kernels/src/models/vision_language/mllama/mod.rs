@@ -1,7 +1,6 @@
 //! Mllama: encodes image tiles and decodes text whose gated cross-attention layers read them.
 //!
-//! - Checkpoint: unsloth/Llama-3.2-11B-Vision-Instruct, 677b0c1b7008230a0fb88708c5550748e72b9a83.
-//!   The text model sits at `language_model`, the tiled image tower at `vision_model`, the
+//! - The text model sits at `language_model`, the tiled image tower at `vision_model`, the
 //!   projector at `multi_modal_projector`.
 //! - The text model's token table has eight rows past its vocabulary, one an image token.
 

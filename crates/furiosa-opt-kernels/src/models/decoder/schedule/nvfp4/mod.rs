@@ -27,8 +27,8 @@ type Slots = super::launch::Slots;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(
-        &'i mut decoder::Input<'a, Size<"8B">>,
-        decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        &'i mut decoder::Input<'a, Dimensions>,
+        decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
     )> for ForCausalLM<M>
 {
     type Output = ();
@@ -36,8 +36,8 @@ impl<'i, 'a, 's, 'b, M: Mode>
         &self,
         device: &mut Device,
         (input, state): (
-            &'i mut decoder::Input<'a, Size<"8B">>,
-            decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+            &'i mut decoder::Input<'a, Dimensions>,
+            decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
         ),
     ) {
         if const { M::INVARIANT } {
@@ -52,8 +52,8 @@ impl<M: Mode> ForCausalLM<M> {
     fn run<'i, 'a, 's, 'b, const INVARIANT: bool>(
         &self,
         device: &mut Device,
-        state: decoder::State<'s, Size<"8B">, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
-        input: &'i mut decoder::Input<'a, Size<"8B">>,
+        state: decoder::State<'s, Dimensions, decoder::Stack<'b, [decoder::Layer; DEPTH]>>,
+        input: &'i mut decoder::Input<'a, Dimensions>,
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);

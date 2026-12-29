@@ -1,26 +1,23 @@
-//! Qwen3, by published size: the [`CatalogBody`] binding over a [`Size`] and the
-//! [`HeadMajorForm`] of the projections, whose roots a launch runs, e.g.
-//! `Qwen3ForCausalLM<Size<"0.6B">, form::Affine, 28, true>`.
+//! Qwen3: the [`CatalogBody`] binding over a model's [`Dimensions`] and the [`HeadMajorForm`] of
+//! its projections, whose roots a launch runs.
 //!
-//! - A size's [`Geometry`] is what its checkpoints declare, and the context it is compiled for.
-//! - [`CatalogBody`] is the one body of `Qwen3ForCausalLM` every projection form instantiates: a
+//! - [`CatalogBody`] is the one body of [`Qwen3ForCausalLM`] every projection form instantiates: a
 //!   [`HeadMajorForm`] chooses only the six projection weights, BF16 dense matrices, channel-scaled
 //!   E4M3 or block-scaled E4M3.
 //! - Its layers normalize each query and key head by [`HeadNorm`]; Llama's take them as projected.
-//! - Every size has eight key and value heads of 128 features, and its vocabulary compiles as
+//! - Every model has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
-use std::fmt;
 use std::marker::PhantomData;
 
 use crate::models::decoder::{
-    self, Chunks, Geometry, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Windows,
+    self, Attention, Head, HeadMajorForm, KvHeads, PaddedVocabulary, Shape,
 };
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::language::{self, Greedy};
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::{self, head::Replicated, paged};
-use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
+use crate::ops::attention::geometry::{self, KvWidth, QueryGroups, QueryWidth, scale};
 use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::scatter::Scatter;
@@ -39,9 +36,6 @@ use furiosa_opt_std::prelude::*;
 
 pub mod fp8;
 
-/// A published Qwen3 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
 pub type LmHead<S, X> = Greedy<
@@ -54,11 +48,11 @@ pub type LmHead<S, X> = Greedy<
     Argmax<Vocabulary<S>, Chip, <X as Memory>::Tensor<i32, Chip, m![{ Symbol<Vocabulary<S>> }]>>,
 >;
 
-type Hidden<S> = <S as Geometry>::Hidden;
-type Vocabulary<S> = <S as Geometry>::Vocabulary;
-type Groups<S> = <S as Geometry>::Groups;
+type Hidden<S> = <S as Shape>::Hidden;
+type Vocabulary<S> = <S as Shape>::Compiled;
+type Groups<S> = <<S as Shape>::First as Attention>::Groups;
 
-type Intermediate<S> = <S as Geometry>::Intermediate;
+type Intermediate<S> = <S as Shape>::Intermediate;
 
 /// The score multiplier of Qwen3's 128-feature heads.
 const SCALE: usize = scale(Head::SIZE);
@@ -70,51 +64,24 @@ type Norm<W, const E: usize, X> =
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-impl Geometry for Size<"0.6B"> {
-    type Queries = QueryWidth<2048>;
-    type Hidden = geometry::Hidden<1024>;
-    type Intermediate = swiglu::Intermediate<3072>;
-    type Vocabulary = PaddedVocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<2>;
-    type Head = Head;
-    type Windows = Windows<256>;
-}
-
-impl Geometry for Size<"1.7B"> {
-    type Queries = QueryWidth<2048>;
-    type Hidden = geometry::Hidden<2048>;
-    type Intermediate = swiglu::Intermediate<6144>;
-    type Vocabulary = PaddedVocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<2>;
-    type Head = Head;
-    type Windows = Windows<256>;
-}
-
-impl Geometry for Size<"4B"> {
-    type Queries = QueryWidth<4096>;
-    type Hidden = geometry::Hidden<2560>;
-    type Intermediate = swiglu::Intermediate<9728>;
-    type Vocabulary = PaddedVocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<4>;
-    type Head = Head;
-    type Windows = Windows<256>;
-}
-
-impl Geometry for Size<"8B"> {
-    type Queries = QueryWidth<4096>;
-    type Hidden = geometry::Hidden<4096>;
-    type Intermediate = swiglu::Intermediate<12288>;
-    type Vocabulary = PaddedVocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<4>;
-    type Head = Head;
-    // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
-    // windows a row, and more windows take more tiles, a kernel change to measure.
-    type Windows = Chunks;
-}
+/// Qwen3's axes: `HIDDEN` features of a row, `INTERMEDIATE` of its feed-forward, and `QUERIES`
+/// query heads of `WIDTH` features together, `GROUPS` for each key and value head, each row
+/// attending at most `W` windows of history.
+pub type Dimensions<
+    const HIDDEN: usize,
+    const INTERMEDIATE: usize,
+    const QUERIES: usize,
+    const GROUPS: usize,
+    const WIDTH: usize,
+    W,
+> = decoder::Dimensions<
+    geometry::Hidden<HIDDEN>,
+    swiglu::Intermediate<INTERMEDIATE>,
+    PaddedVocabulary,
+    PaddedVocabulary,
+    geometry::QueryHeads<QUERIES>,
+    decoder::Group<KvHeads, Head, QueryGroups<GROUPS>, QueryWidth<WIDTH>, KvWidth<1024>, Head, W>,
+>;
 
 impl Tiled for geometry::Hidden<1024> {
     type Capacity = live::Rows<126>;
@@ -136,34 +103,17 @@ impl Tiled for geometry::Hidden<4096> {
     type Last = live::Rows<4>;
 }
 
-/// The query heads of a size `S`: `num_attention_heads`, its key and value heads' groups.
-pub struct QueryHeads<S>(PhantomData<fn() -> S>);
+/// The query heads of a row of axes `S`.
+pub type QueryHeads<S> = <S as Shape>::Queries;
 
-impl<S> Clone for QueryHeads<S> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<S> fmt::Debug for QueryHeads<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("QueryHeads")
-    }
-}
-
-impl<S: Geometry + 'static> AxisName for QueryHeads<S> {
-    const NAME: Ident = Ident::new("QueryHeads");
-    const SIZE: usize = S::KvHeads::SIZE * S::Groups::SIZE;
-}
-
-type HeadOf<S> = <S as Geometry>::Head;
-type KvHeadsOf<S> = <S as Geometry>::KvHeads;
+type HeadOf<S> = <<S as Shape>::First as Attention>::Head;
+type KvHeadsOf<S> = <<S as Shape>::First as Attention>::Heads;
 
 /// The norm of each query and key head, its gain replicated over the slices.
 pub type HeadNorm<S> = full::HeadNorm<
-    <S as Geometry>::Head,
+    <<S as Shape>::First as Attention>::Head,
     Chip,
-    Weight<Replicated<<S as Geometry>::Head>, Chip>,
+    Weight<Replicated<<<S as Shape>::First as Attention>::Head>, Chip>,
     F32<EPSILON>,
 >;
 
@@ -190,7 +140,11 @@ type Qkv<S, P, X> = attention::Projection<
 >;
 
 type Attend<S> = full::Attention<
-    PhantomData<(<S as Geometry>::KvHeads, Groups<S>, <S as Geometry>::Head)>,
+    PhantomData<(
+        <<S as Shape>::First as Attention>::Heads,
+        Groups<S>,
+        <<S as Shape>::First as Attention>::Head,
+    )>,
     F32<SCALE>,
 >;
 
@@ -210,7 +164,7 @@ pub type Layer<S, P, C, H, const E: usize, X> = PreNorm<
         Scatter,
         Gather,
         Attend<S>,
-        <P as HeadMajorForm>::Output<<S as Geometry>::Queries, Hidden<S>, X>,
+        <P as HeadMajorForm>::Output<<<S as Shape>::First as Attention>::QueryWidth, Hidden<S>, X>,
     >,
     Ffn<S, P, X>,
     Norm<Hidden<S>, E, X>,
@@ -235,39 +189,46 @@ pub type Qwen3Model<S, P, const N: usize> = decoder::Base<S, P, HeadNorm<S>, N, 
 pub type Qwen3ForSequenceClassification<S, P, const N: usize> =
     decoder::Classifier<S, P, HeadNorm<S>, N, EPSILON>;
 
-/// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
+/// The wide tiles of the work over axes `S`: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
-pub(crate) const fn tiles<S: Geometry + 'static>() -> usize {
-    paged::Plan::waves::<S::Groups>(decoder::rows::<S::Windows>(), decoder::Positions::<S>::SIZE)
+pub(crate) const fn tiles<S: Shape>() -> usize {
+    assert!(S::CONSISTENT);
+    paged::Plan::waves::<<S::First as Attention>::Groups>(
+        decoder::rows::<<S::First as Attention>::Windows>(),
+        decoder::Positions::<S>::SIZE,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::decoder::{Chunks, Windows};
     use crate::ops::index::table::FIELDS;
 
-    /// A call of a size's rows, each attending its whole compiled context, plans within the tiles
-    /// the size's launch work is compiled for, under either tiling.
+    /// A call of a model's rows, each attending its whole compiled context, plans within the tiles
+    /// the model's launch work is compiled for, under either tiling.
     #[test]
     fn plans_every_row_over_the_whole_context() {
-        fn rows<S: Geometry>(keys: usize) -> Vec<[i32; FIELDS]> {
+        fn rows<S: Shape>(keys: usize) -> Vec<[i32; FIELDS]> {
             let row = |at: usize| [at, 1, keys - 1, 0, keys.div_ceil(16)].map(|f| f as i32);
-            (0..decoder::rows::<S::Windows>()).map(row).collect()
+            (0..decoder::rows::<<S::First as Attention>::Windows>())
+                .map(row)
+                .collect()
         }
-        fn context<S: Geometry + 'static>() -> usize {
+        fn context<S: Shape>() -> usize {
             decoder::Positions::<S>::SIZE
         }
         let ids = vec![1; 1 << 18];
-        let small = rows::<Size<"0.6B">>(context::<Size<"0.6B">>());
-        let grouped = rows::<Size<"4B">>(context::<Size<"4B">>());
-        let large = rows::<Size<"8B">>(context::<Size<"8B">>());
+        type Pairs = Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
+        type Quads = Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
+        type Short = Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
+        let small = rows::<Pairs>(context::<Pairs>());
+        let grouped = rows::<Quads>(context::<Quads>());
+        let large = rows::<Short>(context::<Short>());
         for tiling in [paged::Tiling::Adaptive, paged::Tiling::Fixed] {
-            decoder::Work::<Size<"0.6B">>::sequential::<live::Rows<16>>(&small, &ids, tiling)
-                .unwrap();
-            decoder::Work::<Size<"4B">>::sequential::<live::Rows<16>>(&grouped, &ids, tiling)
-                .unwrap();
-            decoder::Work::<Size<"8B">>::sequential::<live::Rows<64>>(&large, &ids, tiling)
-                .unwrap();
+            decoder::Work::<Pairs>::sequential::<live::Rows<16>>(&small, &ids, tiling).unwrap();
+            decoder::Work::<Quads>::sequential::<live::Rows<16>>(&grouped, &ids, tiling).unwrap();
+            decoder::Work::<Short>::sequential::<live::Rows<64>>(&large, &ids, tiling).unwrap();
         }
     }
 }

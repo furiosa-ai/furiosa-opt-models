@@ -212,6 +212,15 @@ pub mod geometry {
         const SIZE: usize = N;
     }
 
+    /// Query heads of a row: `num_attention_heads`.
+    #[derive(Clone, Debug)]
+    pub struct QueryHeads<const N: usize>;
+
+    impl<const N: usize> AxisName for QueryHeads<N> {
+        const NAME: Ident = Ident::new("QueryHeads");
+        const SIZE: usize = N;
+    }
+
     /// Query heads sharing one key/value head.
     #[derive(Clone, Debug)]
     pub struct QueryGroups<const N: usize>;

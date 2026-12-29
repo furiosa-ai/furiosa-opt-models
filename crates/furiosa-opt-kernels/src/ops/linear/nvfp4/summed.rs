@@ -346,8 +346,8 @@ mod tests {
         assert_eq!(tiling(2560, 9728), (1, 64));
     }
 
-    /// Qwen3 8B's and 4B's up projections: a block in every slice, and blocks that leave three of a
-    /// cluster's four slices idle.
+    /// Up projections of 12288 and 9728 features: a block in every slice, and blocks that leave
+    /// three of a cluster's four slices idle.
     #[tokio::test(flavor = "current_thread")]
     async fn projects_rows_over_each_derived_tiling() {
         let mut device = crate::tests::open(projected.topology());

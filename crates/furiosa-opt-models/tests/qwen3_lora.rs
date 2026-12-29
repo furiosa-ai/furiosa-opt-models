@@ -2,8 +2,6 @@
 //! adapters and run beside rows without one, against the base model with each adapter merged into
 //! its weights; and a load for adapters of a line that runs none, refused from its config.
 
-#![feature(adt_const_params, unsized_const_params)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

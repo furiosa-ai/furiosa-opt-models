@@ -1,7 +1,8 @@
-//! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
+//! Llama 3.1 with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the layers are the decoder family's.
 
-use crate::models::decoder::{Geometry, Head, KvHeads, form::TokenScaled};
+use super::{DEPTH, Dimensions, LlamaForCausalLM};
+use crate::models::decoder::form::TokenScaled;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
@@ -9,28 +10,6 @@ use furiosa_opt_std::prelude::*;
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
 #[derive(DeviceSend, Transfer)]
 #[transfer(flatten)]
-pub struct ForCausalLM<Model = super::LlamaForCausalLM<Size<"8B">, TokenScaled, DEPTH>> {
+pub struct ForCausalLM<Model = LlamaForCausalLM<Dimensions, TokenScaled, DEPTH>> {
     pub model: Model,
-}
-
-/// A published channel-scaled FP8 Llama 3.1 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-impl Geometry for Size<"8B"> {
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Windows = <Original as Geometry>::Windows;
 }

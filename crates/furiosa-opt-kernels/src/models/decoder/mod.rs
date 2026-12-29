@@ -1,7 +1,7 @@
 //! A compiled decoder's geometry and cache support.
 //!
-//! - A family's published sizes implement [`Geometry`] or, with their attention groups as types,
-//!   [`Shape`]; [`Projections`] holds each projection's parameter [`Form`].
+//! - A model's axes are its [`Dimensions`], read by role through [`Shape`]; [`Projections`] holds
+//!   each projection's parameter [`Form`].
 //! - A [`Group`]'s `Rotated` axis is the leading coordinates of each head its positions turn.
 //! - [`ForCausalLM`], [`ForSequenceClassification`] and [`BaseModel`] are the roots every size
 //!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
@@ -77,37 +77,10 @@ impl<const N: usize> AxisName for Windows<N> {
     const SIZE: usize = N;
 }
 
-/// A published size of an attention decoder: its axes.
-pub trait Geometry {
-    /// Features of a row: `hidden_size`.
-    type Hidden: AxisName;
-
-    /// Features of the feed-forward: `intermediate_size`.
-    type Intermediate: AxisName;
-
-    /// Rows of the embedding and of the head as compiled: `vocab_size` tokens at most.
-    type Vocabulary: AxisName;
-
-    /// Key and value heads: `num_key_value_heads`.
-    type KvHeads: AxisName;
-
-    /// Query heads each key and value head serves: `num_attention_heads / num_key_value_heads`.
-    type Groups: AxisName;
-
-    /// Features of a head: `head_dim`.
-    type Head: AxisName;
-
-    /// The 512-key windows of history a row attends at most: the context the model is compiled for.
-    type Windows: AxisName;
-
-    /// Features of every query head together: `num_attention_heads * head_dim`.
-    type Queries: AxisName;
-}
-
-/// A causal language model of size `G` whose projections hold form `P`: the base model, then the
+/// A causal language model of axes `G` whose projections hold form `P`: the base model, then the
 /// head that reads its rows. `TIED` is `tie_word_embeddings`: the head reads the embedding's table.
 #[derive(DeviceSend, Transfer)]
-pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine, const TIED: bool = false> {
+pub struct ForCausalLM<G: Shape, Model, Head, P = form::Affine, const TIED: bool = false> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
@@ -115,7 +88,7 @@ pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine, const TIED: b
     pub lm_head: Head,
 }
 
-impl<G: Geometry, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, P, TIED> {
+impl<G: Shape, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, P, TIED> {
     pub const fn new(model: Model, lm_head: Head) -> Self {
         Self {
             size: PhantomData,
@@ -126,7 +99,7 @@ impl<G: Geometry, Model, Head, P, const TIED: bool> ForCausalLM<G, Model, Head, 
     }
 }
 
-impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::Debug
+impl<G: Shape, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt::Debug
     for ForCausalLM<G, Model, Head, P, TIED>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -138,31 +111,34 @@ impl<G: Geometry, Model: fmt::Debug, Head: fmt::Debug, P, const TIED: bool> fmt:
     }
 }
 
-/// The base model of size `G` and `LAYERS` layers whose projections hold form `P`: the body, and
-/// the constants that prepare each call's attention context.
+/// The base model of axes `G` and `LAYERS` layers whose projections hold form `P` and whose query
+/// and key heads `H` norms: the body, and the constants that prepare each call's attention context.
 #[derive(DeviceSend, Transfer)]
-pub struct BaseModel<G: Geometry, Body, Rotary, const LAYERS: usize, P = form::Affine> {
+pub struct BaseModel<G: Shape, Body, Rotary, const LAYERS: usize, P = form::Affine, H = ()> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
+    /// The norm of the body's heads, which its type names only in the memory of its leaves.
+    head_norm: PhantomData<H>,
     #[transfer(flatten)]
     pub body: Body,
     pub rotary_emb: Rotary,
 }
 
-impl<G: Geometry, Body, Rotary, const LAYERS: usize, P> BaseModel<G, Body, Rotary, LAYERS, P> {
+impl<G: Shape, Body, Rotary, const LAYERS: usize, P, H> BaseModel<G, Body, Rotary, LAYERS, P, H> {
     pub const fn new(body: Body, rotary_emb: Rotary) -> Self {
         Self {
             size: PhantomData,
             form: PhantomData,
+            head_norm: PhantomData,
             body,
             rotary_emb,
         }
     }
 }
 
-impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P> fmt::Debug
-    for BaseModel<G, Body, Rotary, LAYERS, P>
+impl<G: Shape, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P, H> fmt::Debug
+    for BaseModel<G, Body, Rotary, LAYERS, P, H>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -173,10 +149,10 @@ impl<G: Geometry, Body: fmt::Debug, Rotary: fmt::Debug, const LAYERS: usize, P> 
     }
 }
 
-/// A sequence classifier of size `G` whose projections hold form `P`: the base model, then the
+/// A sequence classifier of axes `G` whose projections hold form `P`: the base model, then the
 /// scores of its last row.
 #[derive(DeviceSend, Transfer)]
-pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine> {
+pub struct ForSequenceClassification<G: Shape, Model, Score, P = form::Affine> {
     size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     form: PhantomData<P>,
@@ -184,7 +160,7 @@ pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine
     pub score: Score,
 }
 
-impl<G: Geometry, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
+impl<G: Shape, Model, Score, P> ForSequenceClassification<G, Model, Score, P> {
     pub const fn new(model: Model, score: Score) -> Self {
         Self {
             size: PhantomData,
@@ -195,7 +171,7 @@ impl<G: Geometry, Model, Score, P> ForSequenceClassification<G, Model, Score, P>
     }
 }
 
-impl<G: Geometry, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
+impl<G: Shape, Model: fmt::Debug, Score: fmt::Debug, P> fmt::Debug
     for ForSequenceClassification<G, Model, Score, P>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

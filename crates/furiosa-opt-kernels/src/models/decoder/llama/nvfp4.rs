@@ -1,7 +1,10 @@
-//! Llama 3.1 8B with NVFP4 weights, BF16 activations and BF16 KV cache.
+//! Llama 3.1 with NVFP4 weights, BF16 activations and BF16 KV cache.
 //! Its layers use resident QKV, tiled MLP and input-partitioned O kernels.
 
-use crate::models::decoder::{self, Geometry, Head, KvHeads, form, qwen3};
+pub use super::{
+    DEPTH, Dimensions, EPSILON, Groups, Hidden, Intermediate, KvWidth, QWidth, Vocabulary,
+};
+use crate::models::decoder::{self, Head, KvHeads, form, qwen3};
 use crate::modules::attention::{self, Projection};
 use crate::modules::language;
 use crate::modules::transformer::PreNorm;
@@ -48,9 +51,9 @@ pub struct ForCausalLM<M: Mode = Adaptive, Model = Causal<Dram>> {
 
 /// The causal model whose leaves lie in memory `X`.
 pub type Causal<X> = decoder::ForCausalLM<
-    Size<"8B">,
-    decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, DEPTH, X>,
-    qwen3::LmHead<Size<"8B">, X>,
+    Dimensions,
+    decoder::Over<Dimensions, Body<X>, form::Nvfp4BlockScaled<W4A16>, (), DEPTH, X>,
+    qwen3::LmHead<Dimensions, X>,
     form::Nvfp4BlockScaled<W4A16>,
 >;
 
@@ -96,29 +99,8 @@ pub type Norm<X = Dram> = RmsNorm<
     Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
-/// A published NVFP4 Llama 3.1 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
-axes![KvWidth = 1024, QueryHeads = 32];
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+axes![QueryHeads = 32];
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
-
-impl Geometry for Size<"8B"> {
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Windows = <Original as Geometry>::Windows;
-}
 
 /// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
