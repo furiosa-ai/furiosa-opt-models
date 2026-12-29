@@ -49,7 +49,7 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
             >,
             Norm,
             add::Add,
-        >; { LAYERS - DENSE_LAYERS }],
+        >; LAYERS - DENSE_LAYERS],
     >,
     Norm,
     Linear<Hidden, Vocabulary>,

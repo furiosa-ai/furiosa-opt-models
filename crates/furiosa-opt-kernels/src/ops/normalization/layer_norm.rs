@@ -3,7 +3,6 @@
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
 use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.

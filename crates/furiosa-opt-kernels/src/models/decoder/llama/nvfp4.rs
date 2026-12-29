@@ -38,17 +38,21 @@ impl Mode for Invariant {
 }
 
 /// The served causal model: a native weight tree and validated, unused cache calibration.
-#[derive(DeviceSend)]
-pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Dram> {
-    pub model: decoder::ForCausalLM<
-        Size<"8B">,
-        decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-        qwen3::LmHead<Size<"8B">, X>,
-        form::Nvfp4BlockScaled<W4A16>,
-    >,
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct ForCausalLM<M: Mode = Adaptive, Model = Causal<Dram>> {
+    pub model: Model,
     pub calibration: Calibration,
     pub mode: PhantomData<fn() -> M>,
 }
+
+/// The causal model whose leaves lie in memory `X`.
+pub type Causal<X> = decoder::ForCausalLM<
+    Size<"8B">,
+    decoder::Over<Size<"8B">, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+    qwen3::LmHead<Size<"8B">, X>,
+    form::Nvfp4BlockScaled<W4A16>,
+>;
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
 type Tree<X> = language::Decoder<

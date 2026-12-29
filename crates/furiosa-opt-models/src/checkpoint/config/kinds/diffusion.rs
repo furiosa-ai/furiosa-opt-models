@@ -4,7 +4,6 @@
 pub(crate) mod autoencoder {
     use crate::checkpoint::config::Family;
     use furiosa_opt_kernels::models::diffusion::autoencoder_kl::{Height, Pixels, Width};
-    use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 

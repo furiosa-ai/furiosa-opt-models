@@ -17,8 +17,8 @@ use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Dram>,
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Dram>,
+        llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
+        llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
     >(<llama::nvfp4::Size<"8B">>::SIZE, llama_nvfp4),
     Implementation::of::<llama::fp8::ForCausalLM>(<llama::fp8::Size<"8B">>::SIZE, llama_fp8),
     Implementation::of::<Model<llama::Size<"8B">, form::Affine, Dram>>(

@@ -4,16 +4,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
-    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm, Over,
-    ProjectedHeads, Scaled, form, llama, qwen3,
+    BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, Geometry, HeadNorm,
+    ProjectedHeads, Scaled, llama, qwen3,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::parallel::Chip;
-use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 
 use super::load_raw_const;
@@ -106,13 +104,6 @@ impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
 
 // llama::nvfp4::Calibration & ForCausalLM
 
-type Nvfp4Inner<X> = ForCausalLM<
-    llama::nvfp4::Size<"8B">,
-    Over<llama::nvfp4::Size<"8B">, llama::nvfp4::Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
-    qwen3::LmHead<llama::nvfp4::Size<"8B">, X>,
-    form::Nvfp4BlockScaled<W4A16>,
->;
-
 fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
@@ -137,24 +128,9 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
-where
-    Nvfp4Inner<X>: Load,
-{
+impl<Mode: llama::nvfp4::Mode, Inner: Load> Load for llama::nvfp4::ForCausalLM<Mode, Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let model = children.ask(l.field("model", "", Nvfp4Inner::<X>::load))?;
-            let calibration =
-                children.ask(l.field("calibration", "", llama::nvfp4::Calibration::load))?;
-            children
-                .node(model.zip(calibration))
-                .map(|(model, calibration)| Self {
-                    model,
-                    calibration,
-                    mode: PhantomData,
-                })
-        })
+        loader.tree(Self::build)
     }
 }
 
