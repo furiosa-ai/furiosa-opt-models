@@ -275,7 +275,7 @@ where
         layer: usize,
         selections: &'t decoder::Selections<SLOTS>,
     ) -> Self::States<'t> {
-        decoder::adapted(held, layer, selections)
+        decoder::adapted::<S, N, SLOTS>(held, layer, selections)
     }
 }
 
