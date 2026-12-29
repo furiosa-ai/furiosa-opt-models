@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -12,7 +11,7 @@ import pytest
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint
 from furiosa_opt_sglang.checkpoint import Location
-from furiosa_opt_sglang.decoder import speculative
+from furiosa_opt_sglang.decoder import drafter as drafting
 from furiosa_opt_sglang.decoder.admit import (
     DRAFT_PLACEMENT_ENV,
     DraftPlacement,
@@ -20,8 +19,8 @@ from furiosa_opt_sglang.decoder.admit import (
     Standalone,
 )
 from furiosa_opt_sglang.decoder.cache import budget
+from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.model import Decoder
-from furiosa_opt_sglang.decoder.speculative import Draft
 
 
 def decoder(
@@ -41,22 +40,15 @@ def decoder(
     )
 
 
-def draft_for(decoder: Decoder) -> Draft:
-    """A draft wrapper around a decoder without loading an NPU model."""
-    draft = object.__new__(Draft)
-    draft._decoder = decoder
-    return draft
-
-
 def causal_model() -> SimpleNamespace:
     """Model metadata the compatibility check reads before the draft loads."""
     cache = [engine.decoder.cache.Spec.paged([0], 16, 64)]
     return SimpleNamespace(spec=SimpleNamespace(chips=2, window=2048, cache=cache))
 
 
-def test_backup_stages_the_model_and_keeps_its_options() -> None:
-    """A load with a backup reaches the device by way of host memory, which a resume loads from
-    again; without one, a resume opens the model's class on its files with the same options."""
+def test_wakes_from_host_memory_or_the_files() -> None:
+    """A staged load reaches the device by way of host memory, which waking loads from again;
+    otherwise waking opens the model's class on its files with the same options."""
     opened: list[tuple[object, dict[str, object]]] = []
 
     class Root:
@@ -81,34 +73,34 @@ def test_backup_stages_the_model_and_keeps_its_options() -> None:
     options: Options = {"architecture": "Qwen3Model", "batch_invariant": True}
     location = SimpleNamespace(mapped=lambda: "files again")
 
-    def load(*, backup: bool) -> Decoder:
+    def load(*, staged: bool) -> Decoder:
         return Decoder.load(
             cast("engine.CausalLM[engine.host.Storage]", cast(object, Root("files", **options))),
             cast(Location, cast(object, location)),
             cast(engine.Device, object()),
             16,
             options=options,
-            backup=backup,
+            staged=staged,
         )
 
     def source(root: object) -> str:
         return cast(Root, root).source
 
-    kept = load(backup=True)
+    kept = load(staged=True)
     assert source(kept.loaded) == "files host device"
     assert source(kept.staged) == "files host"
-    resumed = replace(kept, loaded=None).resumed()
-    assert source(resumed.loaded) == "files host device"
-    assert resumed.staged is kept.staged
+    woken = kept.released().woken()
+    assert source(woken.loaded) == "files host device"
+    assert woken.staged is kept.staged
     assert opened == [("files", options)]
 
     opened.clear()
-    dropped = load(backup=False)
+    dropped = load(staged=False)
     assert (source(dropped.loaded), dropped.staged) == ("files device", None)
-    resumed = replace(dropped, loaded=None).resumed()
-    assert source(resumed.loaded) == "files again device"
+    woken = dropped.released().woken()
+    assert source(woken.loaded) == "files again device"
     assert opened == [("files", options), ("files again", options)]
-    assert resumed.options == options
+    assert woken.options == options
 
 
 def test_sizes_shared_draft_against_target_device() -> None:
@@ -118,7 +110,7 @@ def test_sizes_shared_draft_against_target_device() -> None:
     calls: list[tuple[int, tuple[Decoder, ...]]] = []
     target = decoder(device, 7, calls)
     draft_decoder = decoder(device, 5, [])
-    draft = draft_for(draft_decoder)
+    draft = Drafter(draft_decoder, None)
 
     count = draft.capacity(target, 600, 0.8)
 
@@ -142,7 +134,7 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
     )
     draft_calls: list[tuple[int, tuple[Decoder, ...]]] = []
     draft_decoder = decoder(draft_device, 7, draft_calls)
-    draft = draft_for(draft_decoder)
+    draft = Drafter(draft_decoder, None)
 
     count = draft.capacity(target, 800, 0.8)
 
@@ -241,24 +233,24 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
 
     monkeypatch.setattr(checkpoint, "checkout", checkout)
     monkeypatch.setattr(
-        speculative,
+        drafting,
         "get_serving",
         lambda: SimpleNamespace(
             tokenizer_mode="auto", tokenizer_backend="auto", tokenizer_path="target"
         ),
     )
     monkeypatch.setattr(
-        speculative,
+        drafting,
         "get_model",
         lambda: SimpleNamespace(trust_remote_code=False, revision=None, kv_cache_dtype="auto"),
     )
     monkeypatch.setattr(
-        speculative,
+        drafting,
         "get_tokenizer",
         get_tokenizer,
     )
     monkeypatch.setattr(
-        speculative,
+        drafting,
         "get_exec",
         lambda: SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False)
@@ -300,13 +292,13 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
     if tokenizer_mismatch:
         vocabularies["draft"] = {"a": 0, "c": 1, "b": 2}
         with pytest.raises(Refused, match="target's token-to-id mapping"):
-            _ = Draft(options, target, context=1024)
+            _ = Drafter.load(options, target, context=1024)
         assert not opened_placements
         assert not mapped_calls
         return
     if draft_vocabulary != target.vocabulary:
         with pytest.raises(Refused, match="does not match target vocabulary size"):
-            _ = Draft(options, target, context=1024)
+            _ = Drafter.load(options, target, context=1024)
         assert not opened_placements
         assert not mapped_calls
         return
@@ -340,13 +332,13 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
 
     if overlap:
         with pytest.raises(Refused) as error:
-            _ = Draft(options, target, context=1024)
+            _ = Drafter.load(options, target, context=1024)
         assert error.value.option == DRAFT_PLACEMENT_ENV
         assert not opened_placements
         assert not loads
         return
 
-    _ = Draft(options, target, context=1024)
+    _ = Drafter.load(options, target, context=1024)
 
     assert len(selected) == 1
     assert len(loads) == 1

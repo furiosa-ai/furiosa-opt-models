@@ -1,18 +1,15 @@
 """SGLang's synchronous speculative schedule with one chain of drafts a request.
 
-- A proposer drafts each decoding request: a `Corpus` from the requests' own n-grams, a `Draft`
-  from a draft model. A draft config with a mask token drafts the later positions in parallel;
-  other checkpoints draft each position from the previous draft.
+- A proposer drafts each decoding request: a `Corpus` from the requests' own n-grams, a `Drafter`
+  from a draft model.
 - `Worker` verifies every request's last token and drafts in one engine call, whose rows return the
   target's greedy tokens, and commits the matching drafts and the target's next token.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, cast, final, overload
 
 import numpy as np
@@ -20,25 +17,13 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
-from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 from typing_extensions import override
 
-import furiosa_opt_models as engine
-from furiosa_opt_sglang import Refused, checkpoint
-from furiosa_opt_sglang.decoder.admit import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
-from furiosa_opt_sglang.decoder.cache import budget, integers
-from furiosa_opt_sglang.decoder.draft import (
-    DraftRequest,
-    DraftSession,
-    draft_device,
-    validate_draft_decoder,
-    validate_draft_vocabulary,
-)
-from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
+from furiosa_opt_sglang.decoder.cache import integers
+from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.step import Inputs, Sampled, forward
 
 if TYPE_CHECKING:
@@ -52,7 +37,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang import worker
-    from furiosa_opt_sglang.decoder.admit import CacheDtype, Ngram, Options, Standalone
+    from furiosa_opt_sglang.decoder.admit import Ngram
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,14 +45,14 @@ class Speculative:
     """A proposer and the dimensions of the target's verification calls."""
 
     block: int
-    proposer: Corpus | Draft
+    proposer: Corpus | Drafter
     # How many tokens a verification holds a request: its last token and the drafts after it.
     width: int
 
     @property
-    def draft(self) -> Draft | None:
-        """The draft model, whose cache shares the target's memory and block tables."""
-        return self.proposer if isinstance(self.proposer, Draft) else None
+    def drafter(self) -> Drafter | None:
+        """The draft model, whose weights and cache follow the target's."""
+        return self.proposer if isinstance(self.proposer, Drafter) else None
 
 
 @final
@@ -348,149 +333,3 @@ def pinned(handle: Callable[[ServerArgs], None], arguments: ServerArgs) -> None:
         handle(arguments)
     finally:
         setattr(speculative_hook, name, resolve)
-
-
-@final
-class Draft:
-    """A draft model on the selected device, cached beside the target's token pool."""
-
-    def __init__(self, options: Standalone, target: Decoder, context: int) -> None:
-        serving, model = get_serving(), get_model()
-        path = options.speculative_draft_model_path
-        revision = options.speculative_draft_model_revision
-
-        def tokens(name: str, **revisions: str | None) -> Mapping[str, int]:
-            return get_tokenizer(
-                name,
-                tokenizer_mode=serving.tokenizer_mode,
-                trust_remote_code=model.trust_remote_code,
-                tokenizer_backend=serving.tokenizer_backend,
-                **revisions,
-            ).get_vocab()
-
-        drafted = tokens(path, tokenizer_revision=revision, revision=revision)
-        if tokens(serving.tokenizer_path, tokenizer_revision=model.revision) != drafted:
-            raise Refused(
-                "speculative_draft_model_path",
-                "speculative_draft_model_path requires the target's token-to-id mapping",
-            )
-        directory = checkpoint.checkout(path, revision)
-        config: dict[str, object] = json.loads((Path(directory) / "config.json").read_bytes())
-        vocabulary = config.get("vocab_size")
-
-        def refused(reason: object) -> Refused:
-            return Refused("speculative_draft_model_path", str(reason))
-
-        if not isinstance(vocabulary, int):
-            raise refused("requires a draft config that names its vocab_size")
-        try:
-            validate_draft_vocabulary(target.vocabulary, vocabulary)
-            mask = resolve_mask_token(config, vocabulary)
-        except ValueError as error:
-            raise refused(error) from None
-        location = checkpoint.Location(directory, None)
-        try:
-            mapped = location.mapped()
-        except (NotImplementedError, ValueError) as error:
-            raise refused(f"could not map the draft checkpoint: {error}") from error
-        cache_dtype = options.speculative_draft_kv_cache_dtype or cast(
-            "CacheDtype", model.kv_cache_dtype
-        )
-        target_spec = target.model.spec
-        loads: Options = {
-            "chips": target_spec.chips,
-            "kv_cache": CACHE_DTYPES[cache_dtype],
-            # As the target's load is under deterministic inference.
-            "batch_invariant": cast(
-                "bool", get_exec().deterministic.enable_deterministic_inference
-            ),
-        }
-        # The stored root is selected from the config alone, so a draft model whose cache cannot
-        # follow the target's is refused before a device opens or a weight is read.
-        try:
-            stored = engine.CausalLM(mapped, **loads)
-            validate_draft_decoder(target_spec, stored.spec, context)
-        except (NotImplementedError, ValueError) as error:
-            raise refused(error) from None
-        requested = options.draft_placement
-        placement = None if requested is None else requested.engine()
-        try:
-            device = draft_device(target.device, placement, target_spec.chips)
-        except ValueError as error:
-            raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None
-        try:
-            self._decoder: Decoder = Decoder.load(
-                stored, location, device, vocabulary, options=loads
-            )
-        except (NotImplementedError, ValueError) as error:
-            raise refused(error) from None
-        self._mask: int | None = mask
-        self._session: DraftSession | None = None
-
-    def capacity(self, target: Decoder, target_memory: int, utilization: float) -> int:
-        """Target blocks that fit this draft cache under colocated or disjoint placement."""
-        draft = self._decoder
-        if draft.device.placement == target.device.placement:
-            return target.blocks(target_memory, draft)
-        return min(target.blocks(target_memory), draft.blocks(budget(draft.device, utilization)))
-
-    def allocate(self, blocks: int) -> None:
-        """Allocate a shared draft session with the target token pool's block capacity."""
-        self._session = DraftSession(
-            self._decoder.model.spec.cache,
-            self._decoder.device,
-            blocks,
-            self._decoder.vocabulary,
-            self._mask,
-        )
-
-    def propose(self, requests: tuple[Decoding, ...]) -> list[list[int]]:
-        """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        draft, session = self._decoder, self._session
-        if draft.loaded is None:
-            raise RuntimeError(RELEASED)
-        if session is None:
-            raise RuntimeError("the target's token pool must be sized before drafting")
-        session.retain(tuple(request.rid for request in requests))
-        return session.propose(
-            # A draft loads as a causal language model only.
-            cast("engine.CausalLM[engine.device.Dram]", draft.loaded),
-            tuple(
-                DraftRequest(
-                    request.rid,
-                    request.tokens,
-                    (request.blocks,),
-                    request.drafts,
-                )
-                for request in requests
-            ),
-        )
-
-    def forget(self, rids: Set[str]) -> None:
-        """Drop the cached tokens of `rids`."""
-        if self._session is not None:
-            for rid in rids:
-                self._session.retire(rid)
-
-    def reset(self) -> None:
-        """Forget every cached request prefix."""
-        if self._session is not None:
-            self._session.reset()
-
-
-def resolve_mask_token(config: Mapping[str, object], vocabulary: int) -> int | None:
-    """The mask token a parallel draft model's config names: `dflash_config.mask_token_id` if
-    present, a set `mask_token_id`, else the first present of `dspark_noise_token_id`, `pard_token`
-    and `ptd_token_id`; none if that names none, and refused unless in `vocabulary`."""
-    dflash = config.get("dflash_config")
-    if isinstance(dflash, Mapping) and "mask_token_id" in dflash:
-        token = cast("Mapping[str, object]", dflash)["mask_token_id"]
-    elif config.get("mask_token_id") is not None:
-        token = config["mask_token_id"]
-    else:
-        names = ("dspark_noise_token_id", "pard_token", "ptd_token_id")
-        token = next((config[name] for name in names if name in config), None)
-    # A JSON boolean is an `int` too, and names no token.
-    if token is None or (type(token) is int and 0 <= token < vocabulary):
-        return token
-    raise ValueError(f"mask token ID {token!r} must lie in the vocabulary of {vocabulary} tokens")

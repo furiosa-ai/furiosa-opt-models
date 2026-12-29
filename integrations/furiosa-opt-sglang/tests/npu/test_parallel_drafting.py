@@ -43,10 +43,11 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Location, checkout
-    from furiosa_opt_sglang.decoder import speculative
+    from furiosa_opt_sglang.decoder import drafter as drafting
     from furiosa_opt_sglang.decoder.admit import DraftPlacement
+    from furiosa_opt_sglang.decoder.drafter import Drafter
     from furiosa_opt_sglang.decoder.model import Decoder
-    from furiosa_opt_sglang.decoder.speculative import Decoding, Draft
+    from furiosa_opt_sglang.decoder.speculative import Decoding
 
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)
@@ -82,28 +83,27 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         ),
     )
     with (
-        patch.object(speculative, "get_serving", return_value=serving),
-        patch.object(speculative, "get_model", return_value=model_config),
+        patch.object(drafting, "get_serving", return_value=serving),
+        patch.object(drafting, "get_model", return_value=model_config),
         patch.object(
-            speculative,
+            drafting,
             "get_exec",
             return_value=SimpleNamespace(
                 deterministic=SimpleNamespace(enable_deterministic_inference=True)
             ),
         ),
         patch.object(
-            speculative,
+            drafting,
             "get_tokenizer",
             side_effect=lambda name, **_kwargs: AutoTokenizer.from_pretrained(
                 name, revision=INVENTORY.revisions.get(name)
             ),
         ),
     ):
-        draft = Draft(options, target, context=2048)
-    mask = draft._mask
-    assert mask is not None
-    draft.allocate(256)
-    rows = draft._decoder.rows
+        drafter = Drafter.load(options, target, context=2048)
+    assert drafter.mask is not None
+    drafter.allocate(256)
+    rows = drafter.decoder.rows
 
     repeated = target_tokenizer.encode(
         "Repeat this exactly: the quick brown fox jumps over the lazy dog.\n",
@@ -114,7 +114,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         tuple((repeated * (rows // len(repeated) + 2))[: rows + 3]),
     )
     # The long request's drafts are the most whose two steps fit its blocks, accepting every draft.
-    slots = 128 * draft._decoder.cache.block_size
+    slots = 128 * drafter.decoder.cache.block_size
     requests = (
         Decoding("short", prompts[0], 4, tuple(range(128))),
         Decoding("long", prompts[1], (slots - len(prompts[1])) // 2, tuple(range(128, 256))),
@@ -127,58 +127,58 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
             assert len(tokens) == request.drafts, (request.rid, tokens)
             checked.append((request, tokens))
 
-    proposals = draft.propose(requests)
+    proposals = drafter.propose(requests)
     check(requests, proposals)
 
     # The short request accepts its first draft and rejects its second; the long one accepts all.
     committed = (
-        (proposals[0][0], (proposals[0][1] + 1) % draft._decoder.vocabulary),
+        (proposals[0][0], (proposals[0][1] + 1) % drafter.decoder.vocabulary),
         (*proposals[1], 13),
     )
     requests = tuple(
         Decoding(request.rid, (*request.tokens, *added), request.drafts, request.blocks)
         for request, added in zip(requests, committed, strict=True)
     )
-    check(requests, draft.propose(requests))
+    check(requests, drafter.propose(requests))
 
     # A request ID can return with different blocks; forget must force a full cache rebuild.
     short = Decoding("short", (*requests[0].tokens, 23), requests[0].drafts, requests[1].blocks)
-    draft.forget({short.rid})
-    check((short,), draft.propose((short,)))
+    drafter.forget({short.rid})
+    check((short,), drafter.propose((short,)))
 
     # Reset before a reused ID changes both tokens and block tables.
     reset = Decoding("short", (17, 19, 23), short.drafts, requests[0].blocks)
-    draft.reset()
-    check((reset,), draft.propose((reset,)))
+    drafter.reset()
+    check((reset,), drafter.propose((reset,)))
 
     # Near a request's last block, the shared session clips drafts to the slots that remain.
-    block_capacity = 2 * draft._decoder.cache.block_size
+    block_capacity = 2 * drafter.decoder.cache.block_size
     edge_tokens = tuple((repeated * (block_capacity // len(repeated) + 1))[: block_capacity - 1])
     edge_blocks = tuple(range(2))
     edge = Decoding("edge", edge_tokens, 3, edge_blocks)
-    proposals = draft.propose((edge,))
+    proposals = drafter.propose((edge,))
     assert len(proposals[0]) == 2, proposals
     check((Decoding(edge.rid, edge.tokens, 2, edge.blocks),), proposals)
 
-    draft.reset()
+    drafter.reset()
     full = Decoding("full", (*edge_tokens, repeated[0]), 3, edge_blocks)
-    proposals = draft.propose((full,))
+    proposals = drafter.propose((full,))
     assert len(proposals[0]) == 1, proposals
     check((Decoding(full.rid, full.tokens, 1, full.blocks),), proposals)
 
     # Prefix caching gives two cold requests the same block for a shared prefix.
-    draft.reset()
-    block = draft._decoder.cache.block_size
+    drafter.reset()
+    block = drafter.decoder.cache.block_size
     prefix = tuple((repeated * (block // len(repeated) + 1))[:block])
     shared = (
         Decoding("first", (*prefix, *repeated[:3]), 4, (2, 3)),
         Decoding("second", (*prefix, *repeated[3:6]), 4, (2, 4)),
     )
-    check(shared, draft.propose(shared))
+    check(shared, drafter.propose(shared))
 
     for request, tokens in checked:
-        draft.reset()
-        assert draft.propose((request,)) == [tokens], (request.rid, tokens)
+        drafter.reset()
+        assert drafter.propose((request,)) == [tokens], (request.rid, tokens)
 
 
 if __name__ == "__main__":

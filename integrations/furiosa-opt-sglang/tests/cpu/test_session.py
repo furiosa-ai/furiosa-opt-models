@@ -23,7 +23,7 @@ from furiosa_opt_sglang.decoder.draft import (
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
-from furiosa_opt_sglang.decoder.speculative import resolve_mask_token
+from furiosa_opt_sglang.decoder.drafter import resolve_mask_token
 
 BLOCKS = 32
 VOCABULARY = 5

@@ -1,8 +1,8 @@
 """SGLang's model runner over a decoder: `Causal` generates with its greedy tokens, `Pooling` pools
 the hidden rows or label scores its calls return.
 
-- SGLang's memory saver on the engine: releasing memory by tag drops what holds it, and resuming
-  loads or allocates it again. With `--enable-weights-cpu-backup`, released weights stay staged in
+- SGLang's memory saver on the engine: releasing memory by tag drops what holds it, and waking loads
+  or allocates it again. With `--enable-weights-cpu-backup`, released weights stay staged in
   host memory as the server loaded them. Without it, resuming reads the checkpoint's files as they
   are then, so releasing the weights also flushes the cache SGLang keeps of them, as its own weight
   updates do.
@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -75,8 +75,9 @@ from furiosa_opt_sglang.decoder.cache import (
     budget,
     integers,
 )
+from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.model import Decoder
-from furiosa_opt_sglang.decoder.speculative import Corpus, Draft, Speculative
+from furiosa_opt_sglang.decoder.speculative import Corpus, Speculative
 from furiosa_opt_sglang.decoder.step import (
     Inputs,
     Sampled,
@@ -148,11 +149,11 @@ def load(model_config: ModelConfig, first: int) -> Decoder:
     device = engine.Device(
         engine.Placement.visible(range(first, first + tensor), range(engine.Placement.PE_COUNT))
     )
-    # Only the memory saver releases the weights, so only it keeps the backup they resume from.
-    backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
+    # Only the memory saver releases the weights, so only it keeps the copy they wake from.
+    staged = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
     try:
         return Decoder.load(
-            model, location, device, model_config.vocab_size, options=loads, backup=backup
+            model, location, device, model_config.vocab_size, options=loads, staged=staged
         )
     except NotImplementedError as error:
         raise Refused("model_path", str(error)) from None
@@ -160,14 +161,18 @@ def load(model_config: ModelConfig, first: int) -> Decoder:
 
 @final
 class Module(torch.nn.Module):
-    """SGLang's model object: the decoder the worker runs scheduled batches on and the token pool
-    that holds its cache storage, whose memory SGLang's memory saver releases and restores."""
+    """SGLang's model object: the decoder the worker runs scheduled batches on, the token pool that
+    holds its cache storage, and the draft model beside it. SGLang's memory saver releases and
+    restores a decoder's memory, and a weight update reloads both models."""
 
-    def __init__(self, decoder: Decoder, pool: Cache | None = None) -> None:
+    def __init__(
+        self, decoder: Decoder, pool: Cache | None = None, drafter: Drafter | None = None
+    ) -> None:
         super().__init__()
         self.decoder = decoder
         self.pool = pool
-        # The memory the memory saver released and has not resumed.
+        self.drafter = drafter
+        # The memory the memory saver released and has not restored.
         self.asleep: set[Tag] = set()
 
     @override
@@ -185,15 +190,15 @@ class Module(torch.nn.Module):
                 self.pool.storage = None
                 self.asleep.add(tag)
             case "weights":
-                self.decoder = replace(self.decoder, loaded=None)
+                self.decoder = self.decoder.released()
                 self.asleep.add(tag)
-                # Resumed from the files, the weights may no longer be those the cached rows hold.
+                # Woken from the files, the weights may no longer be those the cached rows hold.
                 if self.decoder.staged is None and "kv_cache" not in self.asleep and not flush():
                     raise RuntimeError("SGLang kept requests while releasing the weights")
             case _:
                 assert_never(tag)
 
-    def resume(self, tag: Tag) -> None:
+    def wake(self, tag: Tag) -> None:
         """Restore the released memory `tag` names, awake once restored."""
         if tag not in self.asleep:
             return
@@ -202,24 +207,37 @@ class Module(torch.nn.Module):
                 assert self.pool is not None, "SGLang builds its pools before releasing them"
                 self.pool.allocate()
             case "weights":
-                self.decoder = self.decoder.resumed()
+                self.decoder = self.decoder.woken()
             case _:
                 assert_never(tag)
         self.asleep.remove(tag)
 
     def reload(self) -> None:
-        """Load the checkpoint's files again. Files that cannot be read keep the served weights, and
-        a failed load keeps the ones staged before."""
+        """Load the awake weights, a draft model's with the target's, again from the checkpoints'
+        files, into the device memory the served ones free first.
+
+        Files that cannot be opened keep the served weights. A failed load leaves the target none on
+        the device, and each decoder the ones it staged before."""
         if "weights" in self.asleep:
             raise RuntimeError("resume the weights first")
+        drafter, staged = self.drafter, self.decoder.staged is not None
         source = self.decoder.reopened()
-        staged = None if self.decoder.staged is None else source.to_host()
+        draft = None if drafter is None else drafter.decoder.reopened()
         # The load takes the served weights' memory: their calls end, then their last reference
         # drops.
         self.decoder.device.synchronize()
-        self.decoder = released = replace(self.decoder, loaded=None)
-        loaded = (source if staged is None else staged).to_device(released.device)
-        self.decoder = replace(released, loaded=loaded, staged=staged)
+        if drafter is not None:
+            drafter.decoder.device.synchronize()
+        self.decoder = released = self.decoder.released()
+        loaded = released.placed(source, staged=staged)
+        if drafter is not None and draft is not None:
+            try:
+                drafter.reload(draft, staged=staged)
+            except BaseException:
+                # The target's new weights leave with the draft's.
+                del loaded
+                raise
+        self.decoder = loaded
 
 
 class Saver(_TorchMemorySaverAdapterNoop):
@@ -249,7 +267,7 @@ class Saver(_TorchMemorySaverAdapterNoop):
         assert self.binding is not None, "the scheduler binds memory before restoring it"
         module, _ = self.binding
         if tag == "weights" or tag == "kv_cache":
-            module.resume(tag)
+            module.wake(tag)
 
 
 @final
@@ -318,11 +336,12 @@ class Runner(ModelRunner):
                 case Ngram():
                     proposer = Corpus(speculation, width)
                 case Standalone():
-                    proposer = Draft(speculation, decoder, self.model_config.context_len)
+                    proposer = Drafter.load(speculation, decoder, self.model_config.context_len)
                 case _:
                     assert_never(speculation)
             self.speculative = Speculative(decoder.cache.block_size, proposer, width)
-        self.model = Module(decoder, self.allocate_pools(decoder))
+        drafter = self.speculative.drafter if self.speculative is not None else None
+        self.model = Module(decoder, self.allocate_pools(decoder, drafter), drafter)
         self.sampler = create_sampler()
         self.maybe_init_watermark_state()
         self.init_kv_index_translator()
@@ -330,8 +349,9 @@ class Runner(ModelRunner):
         self.init_cuda_graphs()
         self.init_ngram_embedding_manager()
 
-    def allocate_pools(self, decoder: Decoder) -> Cache:
-        """Size SGLang's token and request pools for `decoder`, and lend them its storage."""
+    def allocate_pools(self, decoder: Decoder, drafter: Drafter | None) -> Cache:
+        """Size SGLang's token and request pools for `decoder` beside `drafter`, whose cache is
+        allocated with them, and lend them the decoder's storage."""
         from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_extra_context_len
 
         # SGLang's runtime namespace bags and model config erase their declared field types.
@@ -359,8 +379,9 @@ class Runner(ModelRunner):
         self.kv_cache_dtype_str = "fp8_e4m3" if pages.dtype == torch.float8_e4m3fn else "auto"
         fraction = self.mem_fraction_static
         free = budget(decoder.device, fraction)
-        draft = self.speculative.draft if self.speculative is not None else None
-        count = decoder.blocks(free) if draft is None else draft.capacity(decoder, free, fraction)
+        count = (
+            decoder.blocks(free) if drafter is None else drafter.capacity(decoder, free, fraction)
+        )
         # The token pool keeps one dummy block.
         capacity = max(0, count - 1) * block
         if limit is not None and not 0 < limit <= capacity:
@@ -369,10 +390,10 @@ class Runner(ModelRunner):
         requests = cast("int | None", schedule.max_running_requests)
         self.max_running_requests = requests or decoder.rows
         pool = Cache(decoder.device, pages, self.max_total_num_tokens)
-        if draft is not None:
+        if drafter is not None:
             assert pool.storage is not None, "a new token pool holds its storage"
             # The draft caches each request in the blocks the target's table names.
-            draft.allocate(pool.storage.count)
+            drafter.allocate(pool.storage.count)
         self.token_to_kv_pool = pool
         # SGLang reserves table entries past the context for a speculative step's draft slots.
         self.req_to_token_pool = Requests(

@@ -17,8 +17,9 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
 from furiosa_opt_sglang.decoder.draft import DraftRequest, DraftSession
+from furiosa_opt_sglang.decoder.drafter import Drafter
 from furiosa_opt_sglang.decoder.model import Decoder
-from furiosa_opt_sglang.decoder.speculative import Decoding, Draft, Speculative, pinned
+from furiosa_opt_sglang.decoder.speculative import Decoding, Speculative, pinned
 from furiosa_opt_sglang.decoder.speculative import Worker as SpeculativeWorker
 
 
@@ -63,23 +64,23 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
 
     session = Session()
     loaded = object()
-    draft = Draft.__new__(Draft)
-    draft._decoder = cast(Decoder, SimpleNamespace(loaded=loaded))
-    draft._session = cast(DraftSession, session)
+    drafter = Drafter(
+        cast(Decoder, SimpleNamespace(loaded=loaded)), None, cast(DraftSession, session)
+    )
     requests = (
         Decoding("first", (10, 11, 12), 2, (3, 4)),
         Decoding("second", (20,), 1, (7,)),
     )
 
-    assert draft.propose(requests) == [[31, 32], [41]]
+    assert drafter.propose(requests) == [[31, 32], [41]]
     assert session.retained == ("first", "second")
     assert session.requests == (
         DraftRequest("first", (10, 11, 12), ((3, 4),), 2),
         DraftRequest("second", (20,), ((7,),), 1),
     )
 
-    draft.forget({"first"})
-    draft.reset()
+    drafter.forget({"first"})
+    drafter.reset()
     assert session.retired == {"first"}
     assert session.resets == 1
 

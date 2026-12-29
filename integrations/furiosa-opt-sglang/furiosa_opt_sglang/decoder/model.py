@@ -1,9 +1,8 @@
-"""A decoder's weights, in every memory that holds them while SGLang releases, resumes and reloads.
+"""A decoder's weights, in every memory that holds them while the server sleeps, wakes and reloads.
 
 - `Decoder` holds an engine root in each memory its weights are in: `host.Storage` always, to reopen
-  and to read limits from; `host.Dram` with a backup, from which the weights come back as the server
-  loaded them whatever happens to the files; and `device.Dram` until SGLang's memory saver releases
-  it.
+  and to read limits from; `host.Dram` under `--enable-weights-cpu-backup`, from which the decoder
+  wakes whatever later happens to the files; and `device.Dram` while awake.
 - A served decoder caches every layer in one paged group of full-history attention, which SGLang's
   token pool pages as one pool.
 """
@@ -23,7 +22,10 @@ if TYPE_CHECKING:
     # The engine's decoder roots, which differ in what their calls return.
     Root: TypeAlias = engine.CausalLM[M] | engine.Decoder[M] | engine.Classifier[M]
 
-RELEASED: Final = "SGLang's memory saver released the device memory this call reads: resume it"
+RELEASED: Final = (
+    "the device memory this call reads is released: resume it, or reload the weights after a "
+    "failed reload"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,9 +35,9 @@ class Decoder:
     cache."""
 
     model: Root[engine.host.Storage]
-    # None while SGLang's memory saver released the weights.
+    # None while the memory saver, or a reload that failed, left the weights off the device.
     loaded: Root[engine.device.Dram] | None
-    # The weights last loaded, with a backup; None without one.
+    # The weights last loaded, when the server keeps them in host memory; None otherwise.
     staged: Root[engine.host.Dram] | None
     options: Options
     checkpoint: Location
@@ -52,11 +54,11 @@ class Decoder:
         vocabulary: int,
         *,
         options: Options,
-        backup: bool = False,
+        staged: bool = False,
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
-        with `backup`, by way of host memory that keeps the weights. `options` are those `model` was
-        opened with, which a resume and a reload open it again with. Refuses caches other than one
+        by way of host memory that keeps the weights if `staged`. `options` are those `model` was
+        opened with, which waking and a reload open it again with. Refuses caches other than one
         paged full-history one."""
         match model.spec.cache:
             case [
@@ -66,24 +68,29 @@ class Decoder:
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
         released = cls(model, None, None, options, checkpoint, device, vocabulary, cache)
-        return released.placed(model, backup=backup)
+        return released.placed(model, staged=staged)
 
     def reopened(self) -> Root[engine.host.Storage]:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.checkpoint.mapped(), **self.options)
 
-    def placed(self, source: Root[engine.host.Storage], *, backup: bool) -> Decoder:
-        """This decoder with the weights of `source` on the device, by way of host memory that keeps
-        them with `backup`."""
-        if not backup:
+    def placed(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
+        """This decoder awake with the weights of `source`, by way of host memory that keeps them
+        if `staged`."""
+        if not staged:
             return replace(self, loaded=source.to_device(self.device), staged=None)
-        staged = source.to_host()
-        return replace(self, loaded=staged.to_device(self.device), staged=staged)
+        host = source.to_host()
+        return replace(self, loaded=host.to_device(self.device), staged=host)
 
-    def resumed(self) -> Decoder:
-        """This decoder with its staged weights on the device, or its files' when it keeps none."""
-        source = self.reopened() if self.staged is None else self.staged
-        return replace(self, loaded=source.to_device(self.device))
+    def released(self) -> Decoder:
+        """This decoder without weights on the device; its staged ones stay."""
+        return replace(self, loaded=None)
+
+    def woken(self) -> Decoder:
+        """This decoder awake with its staged weights, or its files' when it keeps none."""
+        if self.staged is None:
+            return self.placed(self.reopened(), staged=False)
+        return replace(self, loaded=self.staged.to_device(self.device))
 
     @property
     def rows(self) -> int:
