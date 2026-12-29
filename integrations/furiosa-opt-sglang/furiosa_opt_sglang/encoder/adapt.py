@@ -102,6 +102,8 @@ def adapter_for(architectures: Sequence[str]) -> Positioned:
 
 def split(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
     """The positioned processor output `inputs` as one item for each entry of its first axis."""
+    from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
+
     match modality:
         case Modality.IMAGE:
             feature, grid = "pixel_values", "image_grid_thw"
@@ -114,7 +116,21 @@ def split(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
             items = _audio(inputs, feature)
         case _:
             raise ValueError(f"a positioned processor returns no {modality} items")
-    return _result(inputs, modality, feature, grid, items)
+    # SGLang refuses an empty item list here, before any item tensors join.
+    output = EncoderPreprocessOutput(
+        inputs,
+        mm_items=[
+            MultimodalDataItem(
+                modality=modality,
+                feature=item.rows,
+                model_specific_data=item.fields | {grid: item.grid},
+            )
+            for item in items
+        ],
+    )
+    output[feature] = torch.cat([item.rows for item in items])
+    output[grid] = grids = torch.cat([item.grid for item in items])
+    return EncoderResult(output, grids, [item.live for item in items])
 
 
 def _visual(
@@ -152,32 +168,6 @@ def _audio(inputs: Mapping[str, object], feature: str) -> list[Item]:
         Item(rows, {name: mask}, live, torch.tensor([live]))
         for rows, mask, live in zip(features, masks, masks.sum(dim=-1).tolist(), strict=True)
     ]
-
-
-def _result(
-    inputs: Mapping[str, object],
-    modality: Modality,
-    feature: str,
-    grid: str,
-    items: list[Item],
-) -> EncoderResult:
-    from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
-
-    # SGLang refuses an empty item list here, before any item tensors join.
-    output = EncoderPreprocessOutput(
-        inputs,
-        mm_items=[
-            MultimodalDataItem(
-                modality=modality,
-                feature=item.rows,
-                model_specific_data=item.fields | {grid: item.grid},
-            )
-            for item in items
-        ],
-    )
-    output[feature] = torch.cat([item.rows for item in items])
-    output[grid] = grids = torch.cat([item.grid for item in items])
-    return EncoderResult(output, grids, [item.live for item in items])
 
 
 async def _process_videos(
