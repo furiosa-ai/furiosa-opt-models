@@ -3,12 +3,12 @@
 //! rows a band at a time, through HBM, where their SwiGLU runs over rows.
 
 use crate::Module;
-use crate::modules::lora;
+use crate::ops::Begin;
+use crate::ops::linear::lora;
 use crate::ops::linear::{Affine, Linear, Matrix};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
-use crate::schedule::Begin;
 use crate::tensor::live::{Fill, Live};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;

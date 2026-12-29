@@ -1,8 +1,16 @@
 //! The gated MLP: `down(activation(gate(x)) * up(x))`, three linears around an activation and a
 //! product.
 
+use core::borrow::Borrow;
+
 use crate::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::ops::index::panels::FeaturePanels;
+use crate::ops::linear::Affine;
+use crate::ops::linear::rows::{KeptOutputs, panels};
+use crate::ops::linear::sharded::Sharded;
+use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
+use crate::tensor::{live::BlockPrefix, memory::Memory};
+use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
@@ -35,20 +43,69 @@ where
     }
 }
 
+/// The gated features of sharded projections over prompt panels, one pass a panel.
+impl<I, O, WholeI, WholeO, H, R, T, C, Space, Down, Out>
+    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    for Glu<
+        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
+        Silu,
+        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
+        Multiply,
+        Down,
+    >
+where
+    I: AxisName,
+    O: AxisName,
+    WholeI: AxisName,
+    WholeO: AxisName,
+    H: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M + 'static,
+    Space: Memory,
+    Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    Down: for<'x> Module<
+            &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
+            Output = Out,
+        >,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
+    ) -> Self::Output {
+        let Glu {
+            gate_proj: gate,
+            activation: Silu,
+            up_proj: up,
+            multiply: Multiply,
+            down_proj: down,
+        } = self;
+        let gated = input.with(panels::swiglu::<I, O, R, T, C, _>(
+            device,
+            gate.weight.tensor(),
+            up.weight.tensor(),
+            input.value(),
+            &input.with(()),
+        ));
+        down.forward(device, &gated)
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::Module;
     use crate::ops::attention::geometry::Hidden;
-    use crate::ops::linear::{Affine, Groups};
+    use crate::ops::linear::Groups;
     use crate::ops::normalization::Spread;
-    use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
     use crate::ops::swiglu::Intermediate;
+    use crate::ops::swiglu::tests::{inputs, oracle, weights};
     use crate::tensor::axis::{Lanes, Rows, Sixteen};
     use crate::tensor::live::{Live, tests::count};
     use crate::tensor::{parallel::Chip, scalar::Value};
     use crate::tests::DEVICE;
-    use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
     /// BF16 gate, up and down projections around SiLU and the product.
@@ -59,96 +116,6 @@ pub(crate) mod tests {
         Multiply,
         Affine<HbmTensor<bf16, Chip, m![H, I]>, ()>,
     >;
-
-    /// Each down row reads one channel in each of this many equal ranges of the intermediate width.
-    const PARTS: usize = 8;
-
-    fn coefficient(term: usize, row: usize, column: usize) -> bf16 {
-        bf16::from_f32(((row * 31 + column * 13 + term * 47) % 37) as f32 / 16.0 - 1.125)
-    }
-
-    /// The hidden columns every gate and up row reads.
-    fn columns(hidden: usize) -> [usize; 6] {
-        [
-            0,
-            129,
-            hidden / 4 - 1,
-            hidden / 2,
-            3 * hidden / 4 + 1,
-            hidden - 1,
-        ]
-    }
-
-    fn channel(intermediate: usize, row: usize, part: usize) -> usize {
-        let range = intermediate / PARTS;
-        part * range + (row * 17 + part * 131) % range
-    }
-
-    pub(crate) fn inputs(rows: usize, hidden: usize) -> Vec<bf16> {
-        (0..rows)
-            .flat_map(|row| {
-                (0..hidden).map(move |column| {
-                    bf16::from_f32(
-                        ((row * 19 + column * 29 + row * column % 17) % 113) as f32 / 64.0 - 0.875,
-                    )
-                })
-            })
-            .collect()
-    }
-
-    /// `down(silu(gate x) * up x)` of every row: the gate, up, SiLU and product each round to
-    /// BF16 and the down projection sums in FP32, within one BF16 ulp of every summed term.
-    pub(crate) fn oracle(inputs: &[bf16], hidden: usize, intermediate: usize) -> Vec<(f32, f32)> {
-        let rounded = |value: f32| bf16::from_f32(value).to_f32();
-        inputs
-            .chunks_exact(hidden)
-            .flat_map(|row| {
-                let activated = move |channel: usize| {
-                    let term = |term: usize| {
-                        columns(hidden)
-                            .iter()
-                            .enumerate()
-                            .map(|(index, &column)| {
-                                row[column].to_f32() * coefficient(term, channel, index).to_f32()
-                            })
-                            .sum::<f32>()
-                    };
-                    let gate = rounded(term(0));
-                    rounded(rounded(gate / (1.0 + (-gate).exp())) * rounded(term(1)))
-                };
-                (0..hidden).map(move |output| {
-                    (0..PARTS)
-                        .map(|part| {
-                            let term = activated(channel(intermediate, output, part))
-                                * coefficient(2, output, part).to_f32();
-                            (term, term.abs() / 128.0)
-                        })
-                        .fold((0.0, 0.0), |(sum, ulps), (term, ulp)| {
-                            (sum + term, ulps + ulp)
-                        })
-                })
-            })
-            .collect()
-    }
-
-    /// The gate, up and down coefficients `oracle` reads, every other coefficient zero.
-    pub(crate) fn weights(hidden: usize, intermediate: usize) -> [Vec<bf16>; 3] {
-        let [mut gate, mut up] = [0, 1].map(|_| vec![bf16::from_f32(0.0); intermediate * hidden]);
-        for channel in 0..intermediate {
-            for (index, column) in columns(hidden).into_iter().enumerate() {
-                gate[channel * hidden + column] = coefficient(0, channel, index);
-                up[channel * hidden + column] = coefficient(1, channel, index);
-            }
-        }
-        let mut down = vec![bf16::from_f32(0.0); hidden * intermediate];
-        for row in 0..hidden {
-            for part in 0..PARTS {
-                down[row * intermediate + channel(intermediate, row, part)] =
-                    coefficient(2, row, part);
-            }
-        }
-        [gate, up, down]
-    }
 
     async fn projection<Out: AxisName, In: AxisName>(
         device: &mut Device,

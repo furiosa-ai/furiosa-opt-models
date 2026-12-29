@@ -1,6 +1,6 @@
 use super::*;
 use crate::Module;
-use crate::schedule::Begin;
+use crate::ops::Begin;
 
 /// Seeds a group's state from its own fresh keys under the block's causal mask.
 pub(super) struct CausalBlock<T>(pub(super) PhantomData<T>);

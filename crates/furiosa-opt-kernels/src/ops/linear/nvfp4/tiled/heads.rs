@@ -2,8 +2,6 @@
 //! The current layer writes its live K/V rows through the native cache stage.
 use super::qkv::{self as qkv_resident, QkvProjection, Weight};
 use crate::Module;
-#[cfg(test)]
-use crate::models::decoder::{Head, KvHeads, llama::nvfp4::QueryHeads};
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::rotary::{
     self as rope, SplitHalf,
@@ -146,6 +144,7 @@ pub fn inspect_qkv_heads<H: AxisName, Q: AxisName, K: AxisName, R: AxisName>(
     HbmTensor<bf16, Chip, m![R, K]>,
     HbmTensor<bf16, Chip, m![R, K]>,
 ) {
+    axes![QueryHeads = 32, KvHeads = 8, Head = 128];
     let (mut qo, mut ko, mut vo) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
     let mut store = |device: &mut Device,
                      q: Heads<QueryHeads, Head>,

@@ -9,10 +9,10 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::Begin;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::vector;
-use crate::schedule::Begin;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -212,7 +212,7 @@ pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::Module;
     use furiosa_opt_std::runtime::launch;
 
@@ -355,7 +355,6 @@ mod tests {
         where
             Down<I>: AxisName,
         {
-            use crate::modules::feedforward::glu::tests::{inputs, oracle, weights};
             let _lease = DEVICE.lock().await;
             let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
             let [gate, up, down] = weights(H::SIZE, I::SIZE);
@@ -393,6 +392,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each down row reads one channel in each of this many equal ranges of the intermediate width.
+    const PARTS: usize = 8;
+
+    fn coefficient(term: usize, row: usize, column: usize) -> bf16 {
+        bf16::from_f32(((row * 31 + column * 13 + term * 47) % 37) as f32 / 16.0 - 1.125)
+    }
+
+    /// The hidden columns every gate and up row reads.
+    fn columns(hidden: usize) -> [usize; 6] {
+        [
+            0,
+            129,
+            hidden / 4 - 1,
+            hidden / 2,
+            3 * hidden / 4 + 1,
+            hidden - 1,
+        ]
+    }
+
+    fn channel(intermediate: usize, row: usize, part: usize) -> usize {
+        let range = intermediate / PARTS;
+        part * range + (row * 17 + part * 131) % range
+    }
+
+    pub(crate) fn inputs(rows: usize, hidden: usize) -> Vec<bf16> {
+        (0..rows)
+            .flat_map(|row| {
+                (0..hidden).map(move |column| {
+                    bf16::from_f32(
+                        ((row * 19 + column * 29 + row * column % 17) % 113) as f32 / 64.0 - 0.875,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// `down(silu(gate x) * up x)` of every row: the gate, up, SiLU and product each round to
+    /// BF16 and the down projection sums in FP32, within one BF16 ulp of every summed term.
+    pub(crate) fn oracle(inputs: &[bf16], hidden: usize, intermediate: usize) -> Vec<(f32, f32)> {
+        let rounded = |value: f32| bf16::from_f32(value).to_f32();
+        inputs
+            .chunks_exact(hidden)
+            .flat_map(|row| {
+                let activated = move |channel: usize| {
+                    let term = |term: usize| {
+                        columns(hidden)
+                            .iter()
+                            .enumerate()
+                            .map(|(index, &column)| {
+                                row[column].to_f32() * coefficient(term, channel, index).to_f32()
+                            })
+                            .sum::<f32>()
+                    };
+                    let gate = rounded(term(0));
+                    rounded(rounded(gate / (1.0 + (-gate).exp())) * rounded(term(1)))
+                };
+                (0..hidden).map(move |output| {
+                    (0..PARTS)
+                        .map(|part| {
+                            let term = activated(channel(intermediate, output, part))
+                                * coefficient(2, output, part).to_f32();
+                            (term, term.abs() / 128.0)
+                        })
+                        .fold((0.0, 0.0), |(sum, ulps), (term, ulp)| {
+                            (sum + term, ulps + ulp)
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// The gate, up and down coefficients `oracle` reads, every other coefficient zero.
+    pub(crate) fn weights(hidden: usize, intermediate: usize) -> [Vec<bf16>; 3] {
+        let [mut gate, mut up] = [0, 1].map(|_| vec![bf16::from_f32(0.0); intermediate * hidden]);
+        for channel in 0..intermediate {
+            for (index, column) in columns(hidden).into_iter().enumerate() {
+                gate[channel * hidden + column] = coefficient(0, channel, index);
+                up[channel * hidden + column] = coefficient(1, channel, index);
+            }
+        }
+        let mut down = vec![bf16::from_f32(0.0); hidden * intermediate];
+        for row in 0..hidden {
+            for part in 0..PARTS {
+                down[row * intermediate + channel(intermediate, row, part)] =
+                    coefficient(2, row, part);
+            }
+        }
+        [gate, up, down]
     }
 
     #[device(chip = 1)]

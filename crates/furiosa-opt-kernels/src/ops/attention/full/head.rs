@@ -1,10 +1,10 @@
 use super::HeadNorm;
 use crate::Module;
+use crate::ops::Begin;
 use crate::ops::linear::query::group::PairOrTile;
 use crate::ops::normalization::span::kernel;
 use crate::ops::normalization::tiling::whole;
 use crate::ops::normalization::{self, Root, Scaled};
-use crate::schedule::Begin;
 use crate::tensor::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;

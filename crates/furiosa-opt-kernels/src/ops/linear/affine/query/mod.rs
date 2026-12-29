@@ -60,7 +60,7 @@ mod tests {
     use super::matrix::Dense;
     use super::*;
     use crate::Module;
-    use crate::modules::attention::{KeyValue, Projection};
+    use crate::ops::Begin;
     use crate::ops::attention::full::head;
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::linear::Affine;
@@ -68,7 +68,6 @@ mod tests {
     use crate::ops::normalization::{Blocked, Scaled, span::Span};
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
-    use crate::schedule::Begin;
     use crate::tensor::Weight;
     use crate::tensor::live::{self, Fill, Live, Spill};
     use crate::tensor::quant::fp8::Cancelled;
@@ -78,6 +77,14 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     axes![QueryHeads = 32, KvHeads = 8, Head = 128];
+
+    /// The three projections of one input.
+    #[derive(DeviceSend)]
+    struct Projection<Query, Key, Value> {
+        query: Query,
+        key: Key,
+        value: Value,
+    }
 
     type H = Hidden<4096>;
     type All = axis::Rows<1024>;
@@ -538,10 +545,6 @@ mod tests {
         let query = query.forward(&mut *device, (begun, live));
         let query_norm = norms.0.forward(&mut *device, (Begin(()), live));
         let key_norm = norms.1.forward(&mut *device, (Begin(()), live));
-        let stage = KeyValue {
-            write: (),
-            read: (),
-        };
         let mut retained = (KeyRows::new(), KeyRows::new());
         let mut store = |device: &mut Device, period: Live<Period, All>| {
             let at = period.with(());
@@ -557,9 +560,8 @@ mod tests {
             );
             let positioned = (normalized, &(rotations, at));
             let (query, key) = Rotary::<Head>::new().forward(&mut *device, positioned);
-            let heads = at.with((query, key, projected.2));
-            let places = (&mut *queries, &mut retained);
-            stage.forward(device, ((places, heads), &mut &mut ()));
+            queries.spill(&mut *device, &query, at.start());
+            retained.spill(device, (&key, &projected.2), at.start());
         };
         type Pair = <TilePair as Group>::Period;
         let pairs = live.count::<Tile>() / 2;

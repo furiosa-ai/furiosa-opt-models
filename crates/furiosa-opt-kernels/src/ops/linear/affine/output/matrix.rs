@@ -3,7 +3,7 @@
 //! live attended rows where they are stored, whose projection lands as the span's rows.
 
 use super::*;
-use crate::modules::lora;
+use crate::ops::linear::lora;
 use crate::ops::linear::{Matrix, fp8};
 use crate::tensor::Weight;
 use crate::tensor::live::Fill;

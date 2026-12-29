@@ -29,6 +29,10 @@ pub mod embedding;
 pub mod gaussian;
 pub mod image;
 
+/// A module's input taken up to its first boundary, where it returns its state; given back, the
+/// state runs the next step, and the state types refuse any other order at compile time.
+pub(crate) struct Begin<T>(pub(crate) T);
+
 /// Slices of a cluster.
 pub(crate) const SLICES: usize = 256;
 

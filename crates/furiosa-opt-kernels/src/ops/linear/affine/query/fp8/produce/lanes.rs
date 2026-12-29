@@ -1,5 +1,5 @@
 use super::*;
-use crate::schedule::Begin;
+use crate::ops::Begin;
 
 /// The launch's rows spread over the slices, before their quantization for the pairs: `rows`
 /// live rows from tile `base`.

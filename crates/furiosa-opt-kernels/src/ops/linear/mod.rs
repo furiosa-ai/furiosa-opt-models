@@ -24,6 +24,7 @@ pub(crate) mod experts;
 pub mod fp8;
 pub mod grouped;
 pub(crate) mod kernel;
+pub mod lora;
 pub mod modulation;
 pub mod nvfp4;
 mod projection;

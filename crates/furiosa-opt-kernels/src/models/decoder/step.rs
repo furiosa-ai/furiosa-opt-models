@@ -10,13 +10,14 @@
 
 use super::{BaseModel, Decode, ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
+use crate::modules::Projections;
 use crate::modules::attention::{self, key_value};
 use crate::modules::language::{self, Selected};
-use crate::modules::lora::{self, Rank};
 use crate::ops::attention::full::paged;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;
 use crate::ops::linear::affine::Columns;
+use crate::ops::linear::lora::{self, Rank};
 use crate::ops::linear::query::matrix::Width;
 use crate::ops::normalization::Blocked;
 use crate::ops::rotary::{
@@ -142,7 +143,7 @@ pub type Adapter<S, X> = <S as Geometry>::Layers<Terms<S, X>>;
 
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
 /// and of its feed-forward's packed gate/up and down projections.
-pub type Terms<S, X> = lora::Layer<
+pub type Terms<S, X> = Projections<
     Factors<Rank<1>, Hidden<S>, Width<QueryHeads<S>, Head>, X>,
     Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
     Factors<Rank<1>, Hidden<S>, Width<KvHeads, Head>, X>,
@@ -171,7 +172,7 @@ pub type Selections<S, const N: usize> = ([Selection<S, Rank<1>>; N], [Selection
 
 /// What each layer's projections run with in a call of `N` adapters of the size `S`: each
 /// adapter's term of the projection, and its selection of the launch's rows.
-pub type Adapted<'t, S, const N: usize> = lora::Layer<
+pub type Adapted<'t, S, const N: usize> = Projections<
     Projected<'t, S, Width<QueryHeads<S>, Head>, Hidden<S>, Rank<1>, N>,
     Projected<'t, S, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
     Projected<'t, S, Width<KvHeads, Head>, Hidden<S>, Rank<1>, N>,
@@ -205,7 +206,7 @@ where
     <S as Geometry>::Layers<Terms<S, Dram>>: AsRef<[Terms<S, Dram>]>,
 {
     let terms = held.map(|adapter| &adapter.as_ref()[layer]);
-    lora::Layer {
+    Projections {
         query: lora::Adapters {
             terms: terms.map(|t| &t.query),
             selections: one,

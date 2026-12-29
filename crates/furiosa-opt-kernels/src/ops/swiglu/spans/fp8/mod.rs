@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::Module;
+use crate::ops::Begin;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu::Mlp;
-use crate::schedule::Begin;
 use crate::tensor::mapping;
 use crate::tensor::memory::{Dram, Memory};
 use activation::*;

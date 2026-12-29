@@ -31,7 +31,7 @@ pub struct Scales<Space: Memory = Dram> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Scalar oracle and transfers shared by the child projection tests.
     use crate::{
         ops::linear::nvfp4::tiled::Scales,
@@ -47,7 +47,7 @@ mod tests {
     ];
 
     /// Keep test setup explicit while sharing the repeated transfer/error handling.
-    pub(super) async fn upload<D: MaterializableScalar, Shape: M>(
+    pub(crate) async fn upload<D: MaterializableScalar, Shape: M>(
         pdma: &mut DmaContext<{ Dma::Pcie }>,
         values: impl IntoIterator<Item = D>,
     ) -> HbmTensor<D, m![1], Shape> {
@@ -99,7 +99,7 @@ mod tests {
     fn value(row: usize, feature: usize) -> f32 {
         base_value(row, feature) * amplitude(row, feature)
     }
-    pub(super) async fn weights<I: AxisName, O: AxisName, W: M, B: M>(
+    pub(crate) async fn weights<I: AxisName, O: AxisName, W: M, B: M>(
         device: &mut Device,
         pack_weight: impl FnOnce(&[f4e2m1]) -> Vec<f4e2m1>,
         pack_scale: impl FnOnce(&[f8e4m3]) -> Vec<f8e4m3>,
@@ -111,7 +111,7 @@ mod tests {
         weights_with::<I, O, W, B>(device, pack_weight, pack_scale, feature::<I>).await
     }
 
-    pub(super) async fn weights_with<I: AxisName, O: AxisName, W: M, B: M>(
+    pub(crate) async fn weights_with<I: AxisName, O: AxisName, W: M, B: M>(
         device: &mut Device,
         pack_weight: impl FnOnce(&[f4e2m1]) -> Vec<f4e2m1>,
         pack_scale: impl FnOnce(&[f8e4m3]) -> Vec<f8e4m3>,
@@ -161,7 +161,7 @@ mod tests {
         .await
     }
 
-    pub(super) async fn count(device: &mut Device, rows: usize) -> Count {
+    pub(crate) async fn count(device: &mut Device, rows: usize) -> Count {
         upload::<i32, m![1]>(&mut device.pdma, vec![rows as i32]).await
     }
 

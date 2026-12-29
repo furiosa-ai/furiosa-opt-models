@@ -5,9 +5,9 @@
 use super::Tile;
 use super::group::{PairOrTile, TilePair};
 use crate::Module;
+use crate::ops::Begin;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::span::{Owned, Span};
-use crate::schedule::Begin;
 use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;

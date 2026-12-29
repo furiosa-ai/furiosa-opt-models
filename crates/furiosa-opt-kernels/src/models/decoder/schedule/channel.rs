@@ -11,6 +11,7 @@ use crate::models::decoder::{Geometry, Head, KvHeads};
 use crate::modules::attention::{Attention, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call};
 use crate::modules::transformer::PreNorm;
+use crate::ops::Begin;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
 use crate::ops::linear::query::{
@@ -22,7 +23,6 @@ use crate::ops::linear::query::{
 use crate::ops::normalization::span::{Owned, Span, Stage};
 use crate::ops::rotary::{self, group};
 use crate::ops::swiglu::spans::fp8::channel as mlp;
-use crate::schedule::Begin;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::live::{Fill, Spill};

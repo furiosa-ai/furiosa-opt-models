@@ -2,11 +2,9 @@
 
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
 use crate::Module;
-use crate::modules::feedforward::glu::Glu;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::linear::sharded::Sharded;
-use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
 use crate::tensor::{live::BlockPrefix, memory::Memory};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -280,56 +278,6 @@ where
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, Space, Down, Out>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
-    for Glu<
-        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
-        Silu,
-        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
-        Multiply,
-        Down,
-    >
-where
-    I: AxisName,
-    O: AxisName,
-    WholeI: AxisName,
-    WholeO: AxisName,
-    H: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M + 'static,
-    Space: Memory,
-    Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
-    Down: for<'x> Module<
-            &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
-            Output = Out,
-        >,
-{
-    type Output = Out;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
-    ) -> Self::Output {
-        let Glu {
-            gate_proj: gate,
-            activation: Silu,
-            up_proj: up,
-            multiply: Multiply,
-            down_proj: down,
-        } = self;
-        let gated = input.with(swiglu::<I, O, R, T, C, _>(
-            device,
-            gate.weight.tensor(),
-            up.weight.tensor(),
-            input.value(),
-            &input.with(()),
-        ));
-        down.forward(device, &gated)
-    }
-}
-
 pub(crate) fn blocked<I, O, H, R, T, C, X>(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
@@ -397,7 +345,7 @@ fn project<I, O, R, T, C, X, Y>(
     );
 }
 
-pub(super) fn swiglu<
+pub(crate) fn swiglu<
     I: AxisName,
     O: AxisName,
     R: AxisName,

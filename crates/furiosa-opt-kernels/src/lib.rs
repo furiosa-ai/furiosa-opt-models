@@ -22,7 +22,6 @@ pub use module::Module;
 pub mod models;
 pub mod modules;
 pub mod ops;
-pub(crate) mod schedule;
 pub mod tensor;
 
 #[cfg(any(test, feature = "test-support"))]

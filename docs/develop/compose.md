@@ -146,7 +146,7 @@ A tree in `Lazy`, `Staged` or `Dram` is what a model root in `host::Storage`, `h
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder runs instead in the order its family's schedule writes, kept in [`schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/schedule/decoder/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
+A decoder runs instead in the order its family's schedule writes, kept in [`models/decoder/schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
 
 Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
 `Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.

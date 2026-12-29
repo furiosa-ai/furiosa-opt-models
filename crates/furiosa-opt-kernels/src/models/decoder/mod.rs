@@ -13,7 +13,7 @@ pub use crate::modules::attention::key_value::HistoryTables;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::{self, Greedy};
 #[doc(inline)]
-pub use crate::modules::lora::{RANK, Rank, States};
+pub use crate::modules::lora::States;
 use crate::modules::parallel::RowParallel;
 use crate::modules::{attention, transformer};
 use crate::ops;
@@ -25,6 +25,8 @@ use crate::ops::collective::AllGather;
 pub use crate::ops::index::table::{BlockIndex, FIELDS};
 #[doc(inline)]
 pub use crate::ops::linear::affine::{COLUMNS, Columns};
+#[doc(inline)]
+pub use crate::ops::linear::lora::{RANK, Rank};
 use crate::ops::linear::{self, fp8};
 #[doc(inline)]
 pub use crate::ops::pointwise::multiply::Temperature;
@@ -60,6 +62,7 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub(crate) mod schedule;
 mod step;
 
 axes![

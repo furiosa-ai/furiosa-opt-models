@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::modules::feedforward::moe::{Normalize, Reduce, TopK};
 use furiosa_opt_kernels::modules::language::{Classifier, Greedy};
-use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
+use furiosa_opt_kernels::modules::lora::Layer;
 use furiosa_opt_kernels::ops::linear::Affine;
 use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
+use furiosa_opt_kernels::ops::linear::lora::{GateUp, RANK, Term};
 use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
