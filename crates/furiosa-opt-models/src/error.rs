@@ -7,8 +7,7 @@ use std::fmt;
 use std::io;
 
 /// Why a load, a transfer or a call fails. Checkpoint variants name checkpoint entries
-/// (`config.json:key` for a config value); the device variant names a leaf's tree path, or the
-/// part of the engine whose device work failed.
+/// (`config.json:key` for a config value).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -24,11 +23,8 @@ pub enum Error {
         name: String,
         reason: String,
     },
-    /// The device refused or failed an allocation, a transfer or a launch of `path`.
-    Device {
-        path: String,
-        source: furiosa_opt_std::Error,
-    },
+    /// The device refused or failed an allocation, a transfer or a launch.
+    Device(furiosa_opt_std::Error),
     /// The caller passed an invalid shape, index, range, or option.
     InvalidInput(String),
     /// Host memory ran out, or a request exceeds its allocation budget.
@@ -44,10 +40,7 @@ pub enum Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         match error.downcast() {
-            Ok(source) => Self::Device {
-                path: "kernel".into(),
-                source,
-            },
+            Ok(source) => Self::Device(source),
             Err(error) => match error.kind() {
                 io::ErrorKind::OutOfMemory => Self::OutOfMemory(error.to_string()),
                 _ => Self::Io(error),
@@ -63,13 +56,9 @@ impl From<Infallible> for Error {
     }
 }
 
-/// A failed transfer or launch awaited outside any named part of the engine.
 impl From<furiosa_opt_std::Error> for Error {
     fn from(source: furiosa_opt_std::Error) -> Self {
-        Self::Device {
-            path: "device".into(),
-            source,
-        }
+        Self::Device(source)
     }
 }
 
@@ -83,10 +72,7 @@ impl From<furiosa_opt_kernels::Error> for Error {
                 name: "kernel".into(),
                 reason,
             },
-            furiosa_opt_kernels::Error::Device(source) => Self::Device {
-                path: "kernel".into(),
-                source,
-            },
+            furiosa_opt_kernels::Error::Device(source) => Self::Device(source),
             furiosa_opt_kernels::Error::OutOfMemory(source) => {
                 Self::OutOfMemory(source.to_string())
             }
@@ -96,16 +82,8 @@ impl From<furiosa_opt_kernels::Error> for Error {
 }
 
 impl Error {
-    /// Names `path` as the part whose device work failed, for `map_err`.
-    pub(crate) fn device(path: &'static str) -> impl FnOnce(furiosa_opt_std::Error) -> Self {
-        move |source| Self::Device {
-            path: path.into(),
-            source,
-        }
-    }
-
     /// `Missing` of `names`, each once, in the order they were first missed.
-    pub fn missing(names: impl IntoIterator<Item = String>) -> Self {
+    pub(crate) fn missing(names: impl IntoIterator<Item = String>) -> Self {
         let mut seen = BTreeSet::new();
         Self::Missing(
             names
@@ -129,7 +107,7 @@ impl fmt::Display for Error {
             Self::Unsupported { name, reason } => {
                 write!(formatter, "{name}: unsupported, {reason}")
             }
-            Self::Device { path, source } => write!(formatter, "{path}: {source}"),
+            Self::Device(source) => write!(formatter, "device: {source}"),
             Self::InvalidInput(reason) | Self::OutOfMemory(reason) | Self::Internal(reason) => {
                 formatter.write_str(reason)
             }
@@ -141,7 +119,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Device { source, .. } => Some(source),
+            Self::Device(source) => Some(source),
             Self::Io(source) => Some(source),
             Self::Missing(_)
             | Self::Unexpected(_)
@@ -166,10 +144,7 @@ mod tests {
         let carried = io::Error::other(furiosa_opt_std::Error::Poisoned);
         assert!(matches!(
             Error::from(carried),
-            Error::Device {
-                source: furiosa_opt_std::Error::Poisoned,
-                ..
-            }
+            Error::Device(furiosa_opt_std::Error::Poisoned)
         ));
         let exhausted = Error::from(io::Error::from(io::ErrorKind::OutOfMemory));
         assert!(matches!(exhausted, Error::OutOfMemory(_)));
