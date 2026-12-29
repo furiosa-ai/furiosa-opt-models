@@ -128,7 +128,7 @@ def step(
         for items, embed in ((vision, _embed_vision), (audio, _embed_audio)):
             if not items:
                 continue
-            host_rows = _host_rows(embed(model, items), items, model.device)
+            host_rows = to_host(embed(model, items), items, model.device)
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(items))
             # The upstream check above establishes one 2D output per feature.
@@ -145,9 +145,9 @@ def _embed_vision(
 ) -> list[engine.Tensor[engine.device.Dram]]:
     if model.vision is None:
         raise NotImplementedError("the loaded encoder has no vision capability")
-    items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-    metadata = model.vision.metadata(items).to_device(model.device)
-    return model.vision.forward(model.device, metadata)
+    images = [model.adapter.prepare_vision(feature, model.device) for feature in features]
+    metadata = model.vision.metadata(images).to_device(model.device)
+    return model.vision.forward(model.device, images, metadata)
 
 
 def _embed_audio(
@@ -155,12 +155,11 @@ def _embed_audio(
 ) -> list[engine.Tensor[engine.device.Dram]]:
     if model.audio is None:
         raise NotImplementedError("the loaded encoder has no audio capability")
-    items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-    metadata = model.audio.metadata(items).to_device(model.device)
-    return model.audio.forward(model.device, metadata)
+    clips = [model.adapter.prepare_audio(feature, model.device) for feature in features]
+    return model.audio.forward(model.device, clips)
 
 
-def _host_rows(
+def to_host(
     items: Sequence[engine.Tensor[engine.device.Dram]],
     features: Sequence[MultiModalFeatureSpec],
     device: engine.Device,

@@ -52,7 +52,7 @@ class Media:
             raise NotImplementedError("the loaded encoder has no audio capability")
         spec = self.audio.spec
         clips = [self.adapter.prepare_audio(item, spec.input, self.device) for item in items]
-        return host(self.device, self.audio.forward(self.device, clips), spec.output)
+        return to_host(self.device, self.audio.forward(self.device, clips), spec.output)
 
     def embed(
         self, items: list[MultimodalDataItem], modality: Literal["image", "video"]
@@ -66,10 +66,10 @@ class Media:
         # The engine returns one tensor per item; SGLang checks the flattened row count against the
         # preprocessing token counts.
         metadata = self.vision.metadata(images).to_device(self.device)
-        return host(self.device, self.vision.forward(self.device, images, metadata), spec.output)
+        return to_host(self.device, self.vision.forward(self.device, images, metadata), spec.output)
 
 
-def host(
+def to_host(
     device: engine.Device, rows: Sequence[engine.Tensor[engine.device.Dram]], width: int
 ) -> torch.Tensor:
     # Vision and Audio encoders guarantee BF16 [rows, width] tensors.

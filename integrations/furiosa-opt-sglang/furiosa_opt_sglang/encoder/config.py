@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
 
-Stored = TypeVar("Stored")
+T = TypeVar("T")
 
 UNCACHED: Final = "uses no KV cache in --encoder-only mode"
 
@@ -28,9 +28,9 @@ def stored(
     """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
     refusals: list[NotImplementedError] = []
 
-    def served(root: Callable[..., Stored]) -> Stored | None:
+    def served(model: Callable[..., T]) -> T | None:
         try:
-            return root(checkpoint, chips=1)
+            return model(checkpoint, chips=1)
         except NotImplementedError as error:
             refusals.append(error)
             return None
