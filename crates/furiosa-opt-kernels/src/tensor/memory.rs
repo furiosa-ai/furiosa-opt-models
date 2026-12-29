@@ -6,12 +6,9 @@
 //! - `(Depth<N>, X)` holds `N` layers of a tree as one: each leaf is one tensor of `X` with
 //!   [`Depth`] as its outermost axis, and [`Depth::layer`] is one layer of it.
 
-use std::io;
-use std::ops::RangeBounds;
-
 use furiosa_opt_std::prelude::{
-    AxisName, Broadcast, HbmBuffer, HbmTensor, Ident, M, MaterializableScalar, Padding,
-    PaddingKind, Pair, Resize, Scalar, Symbol, m,
+    AxisName, Broadcast, HbmTensor, Ident, M, MaterializableScalar, Padding, PaddingKind, Pair,
+    Resize, Symbol, m,
 };
 
 /// One signed token, position or segment index per row of `Count`.
@@ -71,36 +68,4 @@ impl<const N: usize> Depth<N> {
 impl<const N: usize, X: Memory> Memory for (Depth<N>, X) {
     type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
         X::Tensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>;
-}
-
-pub(crate) fn alias<D: Scalar, Chip: M, Element: M>(
-    buffer: &HbmBuffer,
-    range: impl RangeBounds<usize>,
-) -> io::Result<HbmTensor<D, Chip, Element>> {
-    HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
-}
-
-pub(crate) fn blocks<T>(buffer: HbmBuffer, bytes: usize) -> Result<Vec<T>, crate::Error>
-where
-    T: TryFrom<HbmBuffer, Error = furiosa_opt_std::Error>,
-{
-    if bytes == 0
-        || !bytes.is_multiple_of(8)
-        || !buffer.addr().is_multiple_of(8)
-        || !buffer.size().is_multiple_of(bytes)
-    {
-        return Err(crate::Error::invalid(
-            "storage does not contain complete aligned blocks",
-        ));
-    }
-    let count = buffer.size() / bytes;
-    let (blocks, _) = (0..count).try_fold(
-        (Vec::with_capacity(count), buffer),
-        |(mut blocks, rest), _| {
-            let (block, rest) = rest.split_at(bytes)?;
-            blocks.push(T::try_from(block)?);
-            Ok::<_, crate::Error>((blocks, rest))
-        },
-    )?;
-    Ok(blocks)
 }

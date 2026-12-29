@@ -139,7 +139,7 @@ pub fn rotation_table(theta: f32) -> [HostRotation; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{Weight, memory::alias};
+    use crate::tensor::Weight;
     use furiosa_opt_std::runtime::launch;
     use text::{Hidden as Width, request::Prepared};
 
@@ -181,7 +181,7 @@ mod tests {
             .await
             .unwrap();
 
-        let table = alias(&table, ..).unwrap();
+        let table = table.alias(..).unwrap().try_into().unwrap();
         let embedding = text::Embedding::<P, &Dram>::new(Weight::new(&table));
         for count in [1, KeyPanel::SIZE, KeyPanel::SIZE + 1, ChunkRows::SIZE] {
             let ids: Vec<i32> = (0..count)

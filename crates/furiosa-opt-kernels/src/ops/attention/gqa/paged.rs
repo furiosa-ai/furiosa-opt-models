@@ -185,7 +185,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::memory;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -242,9 +241,7 @@ mod tests {
             .await
             .unwrap();
         let stride = Block::SIZE * 2 * H::SIZE * D::SIZE * 2;
-        let cache = Blocks {
-            tokens: memory::blocks(storage, stride).unwrap().into(),
-        };
+        let cache = Blocks::from_buffers([storage]).unwrap();
         let query =
             HostTensor::<bf16, m![Queries, D]>::from_vec((0..Queries::SIZE * D::SIZE).map(|at| {
                 bf16::from_f32(match at % D::SIZE {

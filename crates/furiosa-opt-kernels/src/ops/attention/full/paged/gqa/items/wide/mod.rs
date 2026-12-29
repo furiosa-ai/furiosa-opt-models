@@ -111,26 +111,27 @@ pub(crate) struct Jobs<Decodes: AxisName, Input: AxisName> {
 impl<KvHeads: AxisName, Head: AxisName, Waves: AxisName> Wide<KvHeads, Head, Waves> {
     /// The items whose arrays [`plan::Plan::reads`] lists, as `next` names each in turn.
     pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
+        let mut next = Arrays(next);
         Ok(Self {
-            waves: alias(&next()?, ..)?,
-            depth: alias(&next()?, ..)?,
-            units: alias(&next()?, ..)?,
-            merges: alias(&next()?, ..)?,
+            waves: next.tensor()?,
+            depth: next.tensor()?,
+            units: next.tensor()?,
+            merges: next.tensor()?,
             tables: Tables {
-                entries: alias(&next()?, ..)?,
-                lengths: alias(&next()?, ..)?,
-                queries: alias(&next()?, ..)?,
-                outputs: alias(&next()?, ..)?,
-                partials: alias(&next()?, ..)?,
-                scales: alias(&next()?, ..)?,
+                entries: next.tensor()?,
+                lengths: next.tensor()?,
+                queries: next.tensor()?,
+                outputs: next.tensor()?,
+                partials: next.tensor()?,
+                scales: next.tensor()?,
             },
-            limits: alias(&next()?, ..)?,
-            keys: alias(&next()?, ..)?,
+            limits: next.tensor()?,
+            keys: next.tensor()?,
             jobs: Jobs {
-                firsts: alias(&next()?, ..)?,
-                counts: alias(&next()?, ..)?,
-                rows: alias(&next()?, ..)?,
-                inputs: alias(&next()?, ..)?,
+                firsts: next.tensor()?,
+                counts: next.tensor()?,
+                rows: next.tensor()?,
+                inputs: next.tensor()?,
             },
             geometry: PhantomData,
         })

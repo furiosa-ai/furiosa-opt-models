@@ -411,7 +411,6 @@ mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden;
     use crate::tensor::live::{Eight, Single, Sixteen};
-    use crate::tensor::memory::alias;
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]
@@ -439,11 +438,8 @@ mod tests {
             .unwrap();
         let source: RowStorage<Width, D> = (0..values.len() / Width::SIZE)
             .map(|row| {
-                alias(
-                    &source,
-                    row * Width::SIZE * D::BITS / 8..(row + 1) * Width::SIZE * D::BITS / 8,
-                )
-                .unwrap()
+                let bytes = row * Width::SIZE * D::BITS / 8..(row + 1) * Width::SIZE * D::BITS / 8;
+                source.alias(bytes).unwrap().try_into().unwrap()
             })
             .collect();
         let bytes = rows
@@ -457,7 +453,8 @@ mod tests {
             .unwrap();
         let offsets: HbmTensor<i32, m![1], m![Rows]> = indices.try_into().unwrap();
         let buffer = HbmBuffer::alloc(&device, Rows::SIZE * Width::SIZE * D::BITS / 8).unwrap();
-        let mut output: HbmTensor<D, m![1], m![Rows, Width]> = alias(&buffer, ..).unwrap();
+        let mut output: HbmTensor<D, m![1], m![Rows, Width]> =
+            buffer.alias(..).unwrap().try_into().unwrap();
         let model = Gather;
         let input = (source, offsets);
         launch(selected, (&mut device, &model, &input))

@@ -1,5 +1,5 @@
-use super::Attention;
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
+use super::{Arrays, Attention};
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::{Blocks, Layer};
@@ -388,20 +388,17 @@ impl<W: AxisName> Masks<W> {
 
 impl<Sequences: AxisName, W: AxisName> Invocation<Sequences, W> {
     /// The chunks whose arrays [`Plan::reads`] lists, as `next` names each in turn, with `masks`.
-    pub fn bind(
-        mut next: impl FnMut() -> io::Result<HbmBuffer>,
-        masks: &Masks<W>,
-    ) -> io::Result<Self> {
-        use crate::tensor::memory::alias;
+    pub fn bind(next: impl FnMut() -> io::Result<HbmBuffer>, masks: &Masks<W>) -> io::Result<Self> {
+        let mut next = Arrays(next);
         Ok(Self {
-            live: alias(&next()?, ..)?,
-            h: alias(&next()?, ..)?,
-            lanes: alias(&next()?, ..)?,
-            start: alias(&next()?, ..)?,
-            tables: alias(&next()?, ..)?,
-            work: alias(&next()?, ..)?,
-            slots: alias(&masks.slots, ..)?,
-            causal: alias(&masks.causal, ..)?,
+            live: next.tensor()?,
+            h: next.tensor()?,
+            lanes: next.tensor()?,
+            start: next.tensor()?,
+            tables: next.tensor()?,
+            work: next.tensor()?,
+            slots: Arrays(|| masks.slots.alias(..).map_err(io::Error::other)).tensor()?,
+            causal: Arrays(|| masks.causal.alias(..).map_err(io::Error::other)).tensor()?,
         })
     }
 }

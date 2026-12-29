@@ -13,7 +13,6 @@
 use super::*;
 use crate::Module;
 use crate::ops::attention;
-use crate::tensor::memory::alias;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::runtime::HbmBuffer;
 
@@ -96,7 +95,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     /// The items whose arrays [`Plan::reads`] lists, as `next` names each in turn.
     pub fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
         Ok(Self {
-            rows: alias(&next()?, ..)?,
+            rows: Arrays(&mut next).tensor()?,
             packed: packed::Packed::bind(&mut next)?,
             wide: wide::Wide::bind(&mut next)?,
             groups: PhantomData,

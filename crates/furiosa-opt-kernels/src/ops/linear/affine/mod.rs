@@ -261,7 +261,6 @@ mod tests {
     use super::*;
     use crate::ops::index::gather::{RowStorage, Rows};
     use crate::tensor::live::SixtyFour;
-    use crate::tensor::memory::{alias, blocks};
     use crate::tests::DEVICE;
     use crate::tests::forward;
     use furiosa_opt_std::runtime::{HbmBuffer, HostBufferSlice, launch};
@@ -321,7 +320,13 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        blocks(buffer, E::SIZE * size_of::<D>()).unwrap().into()
+        let bytes = E::SIZE * size_of::<D>();
+        (0..buffer.size() / bytes)
+            .map(|at| {
+                let block = buffer.alias(at * bytes..(at + 1) * bytes).unwrap();
+                block.try_into().unwrap()
+            })
+            .collect()
     }
 
     async fn check<X: Exact>(
@@ -347,7 +352,7 @@ mod tests {
             HbmBuffer::alloc(device, SixtyFour::SIZE * COLUMNS * size_of::<f32>()).unwrap();
         let mut context = Context::<X, Width, SixtyFour> {
             input: Rows::new(device, &source).await.unwrap(),
-            output: alias(&output, ..).unwrap(),
+            output: output.alias(..).unwrap().try_into().unwrap(),
         };
         launch(forward, (&mut *device, &head, &mut context))
             .await

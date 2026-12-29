@@ -2,7 +2,6 @@
 //! bytes they span, and one layer's range of a cache that holds several.
 
 use super::parallel::Chip;
-use crate::tensor::memory::blocks;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 use std::fmt;
@@ -38,7 +37,7 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
     /// reach.
     pub fn from_buffers(layers: impl IntoIterator<Item = Buffer>) -> Result<Self, crate::Error> {
         let layers = (layers.into_iter())
-            .map(|layer| blocks(layer, Self::BLOCK_STRIDE as usize))
+            .map(Self::split)
             .collect::<Result<Vec<Vec<_>>, _>>()?;
         let entries = layers.first().map_or(0, Vec::len);
         if layers.iter().any(|layer| layer.len() != entries) {
@@ -52,6 +51,28 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M> Blocks<Heads, Di
         Ok(Self {
             tokens: layers.into_iter().flatten().collect(),
         })
+    }
+
+    /// The blocks of one layer's storage, in order.
+    fn split(
+        buffer: Buffer,
+    ) -> Result<Vec<HbmTensor<D, Chips, m![Block, KeyValue, Heads, Dimension]>>, crate::Error> {
+        let bytes = Self::BLOCK_STRIDE as usize;
+        if !buffer.addr().is_multiple_of(8) || !buffer.size().is_multiple_of(bytes) {
+            return Err(crate::Error::invalid(
+                "storage does not contain complete aligned blocks",
+            ));
+        }
+        let count = buffer.size() / bytes;
+        let (blocks, _) = (0..count).try_fold(
+            (Vec::with_capacity(count), buffer),
+            |(mut blocks, rest), _| {
+                let (block, rest) = rest.split_at(bytes)?;
+                blocks.push(HbmTensor::try_from(block)?);
+                Ok::<_, crate::Error>((blocks, rest))
+            },
+        )?;
+        Ok(blocks)
     }
 }
 

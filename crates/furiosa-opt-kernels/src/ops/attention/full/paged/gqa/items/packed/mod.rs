@@ -72,19 +72,19 @@ pub(crate) struct Tables<Waves: AxisName> {
 impl<KvHeads: AxisName, Head: AxisName> Packed<KvHeads, Head> {
     /// The items whose arrays [`plan::Plan::reads`] lists, as `next` names each in turn.
     pub(super) fn bind(next: &mut impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
-        use crate::tensor::memory::alias;
+        let mut next = Arrays(next);
         Ok(Self {
-            waves: alias(&next()?, ..)?,
-            depth: alias(&next()?, ..)?,
-            units: alias(&next()?, ..)?,
+            waves: next.tensor()?,
+            depth: next.tensor()?,
+            units: next.tensor()?,
             tables: Tables {
-                entries: alias(&next()?, ..)?,
-                lengths: alias(&next()?, ..)?,
-                queries: alias(&next()?, ..)?,
-                outputs: alias(&next()?, ..)?,
+                entries: next.tensor()?,
+                lengths: next.tensor()?,
+                queries: next.tensor()?,
+                outputs: next.tensor()?,
             },
-            limits: alias(&next()?, ..)?,
-            keys: alias(&next()?, ..)?,
+            limits: next.tensor()?,
+            keys: next.tensor()?,
             geometry: PhantomData,
         })
     }

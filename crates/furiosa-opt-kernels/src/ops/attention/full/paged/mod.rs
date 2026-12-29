@@ -42,6 +42,16 @@ mod gqa {
 
 type Attention<Heads, Groups, Head> = attention::Attention<PhantomData<(Heads, Groups, Head)>, f32>;
 
+/// The staged arrays of a launch, which the closure names one at a time.
+struct Arrays<F>(F);
+
+impl<F: FnMut() -> io::Result<HbmBuffer>> Arrays<F> {
+    /// The next array, as the tensor that fills it.
+    fn tensor<D: Scalar, E: M>(&mut self) -> io::Result<HbmTensor<D, Chip, E>> {
+        HbmTensor::try_from((self.0)()?).map_err(io::Error::other)
+    }
+}
+
 /// A launch's attention work as its host planned it: heads of `Head` channels, `G` to each of
 /// `KvHeads`, items within `Waves` wide waves and at most `Sequences` prompt chunks, each over at
 /// most `W` 512-key windows of history.
