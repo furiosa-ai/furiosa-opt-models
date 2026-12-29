@@ -143,10 +143,10 @@ mod tests {
         unreachable!("no call is launched")
     }
 
-    /// A delta refused before any transfer leaves the loaded parameters readable and writable, from
-    /// tensors of either host memory.
+    /// An overwrite refused for its delta, or while a replaced model aliases the weights, leaves them
+    /// readable and writable, from tensors of either host memory.
     #[test]
-    fn a_refused_delta_does_not_poison_loaded_parameters() -> Result<(), Error> {
+    fn a_refused_overwrite_leaves_loaded_parameters() -> Result<(), Error> {
         let tensors = |tensors: &[(&str, usize)]| {
             let tensors = tensors.iter().map(|&(name, len)| {
                 let bytes = vec![0; len * size_of::<f32>()];
@@ -185,6 +185,12 @@ mod tests {
         let staged = (valid.iter())
             .map(|(name, stored)| Ok((name.clone(), stored.to_host()?)))
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let next = model.replace(Some(&mut device), (&staged).into())?;
+        assert!(matches!(
+            model.overwrite(&mut device, (&staged).into()),
+            Err(Error::InvalidInput(_))
+        ));
+        drop(next);
         model.overwrite(&mut device, (&staged).into())
     }
 }

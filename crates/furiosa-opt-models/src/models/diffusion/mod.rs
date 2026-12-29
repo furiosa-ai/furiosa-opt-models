@@ -11,7 +11,7 @@
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::Parameters;
+use crate::models::{Lifecycle, Model, Parameters};
 use crate::registry::{self, erased::HostTensors};
 use crate::{Tensor, device, host};
 use furiosa_opt_std::prelude::Device;
@@ -80,15 +80,6 @@ pub enum Output {
 struct Shared<X> {
     parameters: Arc<Parameters<minimax_h3::Model>>,
     _memory: PhantomData<X>,
-}
-
-impl<X> Shared<X> {
-    fn new(parameters: Parameters<minimax_h3::Model>) -> Self {
-        Self {
-            parameters: Arc::new(parameters),
-            _memory: PhantomData,
-        }
-    }
 }
 
 impl<X> Clone for Shared<X> {
@@ -185,42 +176,24 @@ impl Metadata<device::Dram> {
 }
 
 /// Diffusion pipeline root in memory `X`.
-pub struct Diffusion<X = device::Dram> {
-    spec: Spec,
-    shared: Shared<X>,
-}
-
-impl<X> fmt::Debug for Diffusion<X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Diffusion")
-            .field("memory", &self.shared._memory)
-            .field("spec", &self.spec)
-            .finish_non_exhaustive()
-    }
-}
+pub type Diffusion<X = device::Dram> = Model<Pipeline, X>;
 
 impl<X> Diffusion<X> {
-    /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
-    pub fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
     /// Text encoder view retaining this pipeline.
     pub fn text(&self) -> Text<X> {
-        Text(self.shared.clone())
+        Text(self.shared())
     }
 
     /// Named denoiser expert views retaining this pipeline.
     pub fn experts(&self) -> BTreeMap<String, Denoiser<X>> {
-        let denoiser = Denoiser::new(self.shared.clone());
+        let denoiser = Denoiser::new(self.shared());
         BTreeMap::from([("default".to_owned(), denoiser)])
     }
 
     /// Video VAE decoder view retaining this pipeline.
     pub fn video(&self) -> Vae<X> {
         Vae {
-            shared: self.shared.clone(),
+            shared: self.shared(),
             media: Media::Video,
         }
     }
@@ -228,22 +201,16 @@ impl<X> Diffusion<X> {
     /// Optional audio VAE decoder view retaining this pipeline.
     pub fn audio(&self) -> Option<Vae<X>> {
         Some(Vae {
-            shared: self.shared.clone(),
+            shared: self.shared(),
             media: Media::Audio,
         })
     }
 
-    fn with<N>(&self, parameters: Parameters<minimax_h3::Model>) -> Diffusion<N> {
-        Diffusion {
-            spec: self.spec,
-            shared: Shared::new(parameters),
+    fn shared(&self) -> Shared<X> {
+        Shared {
+            parameters: Arc::clone(&self.state.parameters),
+            _memory: PhantomData,
         }
-    }
-
-    /// This pipeline on `device`, whose topology is checked before a weight is read.
-    fn placed(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
-        minimax_h3::Model::check_placement(device.placement())?;
-        Ok(self.with(self.shared.parameters.to_device(device)?))
     }
 }
 
@@ -254,7 +221,7 @@ impl Diffusion<host::Storage> {
         let source = checkpoint.view();
         let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
         minimax_h3::Inputs::read(source)?;
-        Ok(Self {
+        Ok(Self::from_state(Pipeline {
             spec: Spec {
                 architecture: listed.architecture,
                 size: listed.size,
@@ -262,7 +229,7 @@ impl Diffusion<host::Storage> {
                 max_num_seqs: 1,
                 boundary: None,
             },
-            shared: Shared::new(Parameters::read_by(
+            parameters: Arc::new(Parameters::read_by(
                 checkpoint.clone(),
                 listed.scope,
                 |checkpoint, _, _| {
@@ -273,72 +240,61 @@ impl Diffusion<host::Storage> {
                     )
                 },
             )),
-        })
-    }
-
-    /// Load and validate all pipeline weights into host memory without opening a device.
-    pub fn to_host(&self) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(self.with(self.shared.parameters.to_host(None)?))
-    }
-
-    /// Validate placement, load weights into host memory, and place the pipeline on `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
-        self.placed(device)
-    }
-}
-
-impl Diffusion<host::Dram> {
-    /// Validate placement and upload this pipeline's host-staged weights onto `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Diffusion<device::Dram>, Error> {
-        self.placed(device)
-    }
-
-    /// Build a new host pipeline from the tensors of `updates`, by their checkpoint names, sharing
-    /// every other leaf zero-copy.
-    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
-        Ok(self.with(self.shared.parameters.replace(None, updates.into())?))
-    }
-
-    /// Overwrite this host pipeline atomically with the tensors of `updates`.
-    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        *self = self.replace(updates)?;
-        Ok(())
+        }))
     }
 }
 
 impl Diffusion<device::Dram> {
-    /// Download this pipeline's weights from `device` into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Diffusion<host::Dram>, Error> {
-        Ok(self.with(self.shared.parameters.to_host(Some(device))?))
-    }
-
-    /// Build a new device pipeline from the tensors of `updates`, by their checkpoint names,
-    /// aliasing every other leaf zero-copy.
-    pub fn replace<'a>(
-        &self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<Self, Error> {
-        let next = (self.shared.parameters).replace(Some(device), updates.into())?;
-        Ok(self.with(next))
-    }
-
     /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
     pub fn metadata(&self, input: &Input) -> Result<Metadata<host::Dram>, Error> {
-        Metadata::pack(&self.shared, input)
+        Metadata::pack(&self.shared(), input)
+    }
+}
+
+/// What a diffusion pipeline root holds, whose component views share its parameters.
+pub struct Pipeline {
+    spec: Spec,
+    parameters: Arc<Parameters<minimax_h3::Model>>,
+}
+
+impl Pipeline {
+    fn with(&self, parameters: Parameters<minimax_h3::Model>) -> Self {
+        Self {
+            spec: self.spec,
+            parameters: Arc::new(parameters),
+        }
+    }
+}
+
+impl Lifecycle for Pipeline {
+    type Spec = Spec;
+
+    fn spec(&self) -> &Spec {
+        &self.spec
     }
 
-    /// Overwrite this device pipeline in place with the tensors of `updates`, refusing shared
-    /// aliases, component views and metadata.
-    pub fn overwrite<'a>(
-        &mut self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<(), Error> {
-        let Some(parameters) = Arc::get_mut(&mut self.shared.parameters) else {
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        Ok(self.with(self.parameters.to_host(device)?))
+    }
+
+    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        minimax_h3::Model::check_placement(device.placement())?;
+        Ok(self.with(self.parameters.to_device(device)?))
+    }
+
+    fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        Ok(self.with(self.parameters.replace(device, updates)?))
+    }
+
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
+        let Some(parameters) = Arc::get_mut(&mut self.parameters) else {
             return Err(Error::InvalidInput(super::SHARED.into()));
         };
-        parameters.overwrite(device, updates.into())
+        parameters.overwrite(device, updates)
     }
 }
 

@@ -7,6 +7,8 @@
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
 //! - Nothing loads an entry before a call, so loading a tree compiles and binds none; a binary that
 //!   opens roots through the registry contains the kernels of every listed model.
+//! - A [`Model`] is a root of any kind: it moves between memories and takes updates of its weights,
+//!   and each kind adds `new` and the calls it serves.
 //! - [`Parameters`] are a root's, wherever they lie; they move between memories and refuse writes
 //!   to shared or torn ones. [`Options`] is what every root takes when it opens.
 //! - [`Metadata`] is what a call reads beside its input: a root packs it on the host without the
@@ -16,10 +18,13 @@ pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 mod metadata;
+mod model;
 mod parameters;
 
 pub(crate) use metadata::viewed;
 pub use metadata::{Metadata, Place};
+pub(crate) use model::Lifecycle;
+pub use model::Model;
 pub(crate) use parameters::{Parameters, Tree, Update};
 
 use furiosa_opt_kernels::Module;

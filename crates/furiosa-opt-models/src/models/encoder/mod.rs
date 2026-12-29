@@ -22,21 +22,15 @@ pub use metadata::{Layout, Metadata};
 
 use crate::Error;
 use crate::checkpoint::Checkpoint;
+use crate::models::{Lifecycle, Model};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
 use launch::{Pack, Root};
-use std::fmt;
-use std::marker::PhantomData;
 
 /// Media encoder root of `Input` media in memory `X`.
-pub struct Encoder<Input, X = device::Dram> {
-    spec: Spec,
-    pack: Pack<Input>,
-    root: Root,
-    _memory: PhantomData<X>,
-}
+pub type Encoder<Input, X = device::Dram> = Model<Encoding<Input>, X>;
 
 /// Vision encoder root, which embeds each [`Image`].
 pub type Vision<X = device::Dram> = Encoder<Image, X>;
@@ -44,35 +38,11 @@ pub type Vision<X = device::Dram> = Encoder<Image, X>;
 /// Audio encoder root, which embeds each [`Clip`].
 pub type Audio<X = device::Dram> = Encoder<Clip, X>;
 
-impl<Input, X> fmt::Debug for Encoder<Input, X> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Encoder")
-            .field("memory", &self._memory)
-            .field("spec", &self.spec)
-            .finish_non_exhaustive()
-    }
-}
-
 impl<Input, X> Encoder<Input, X> {
-    /// Capabilities, topology and tensor widths of this encoder.
-    pub fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
     /// Pack the call that embeds `inputs` on the host alone: the launches that take their rows, and
     /// each patch's place in the position table. It refuses rows of another width.
     pub fn metadata(&self, inputs: &[Input]) -> Result<Metadata<host::Dram>, Error> {
-        (self.pack)(inputs)
-    }
-
-    fn with<N>(&self, root: Root) -> Encoder<Input, N> {
-        Encoder {
-            spec: self.spec,
-            pack: self.pack,
-            root,
-            _memory: PhantomData,
-        }
+        (self.state.pack)(inputs)
     }
 }
 
@@ -90,67 +60,56 @@ impl Encoder<Clip, host::Storage> {
     }
 }
 
-impl<Input> Encoder<Input, host::Storage> {
-    /// Stage this encoder's weights into host memory.
-    pub fn to_host(&self) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with(self.root.to_host(None)?))
-    }
-
-    /// Load this encoder's weights into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with(self.root.to_device(device)?))
-    }
-}
-
-impl<Input> Encoder<Input, host::Dram> {
-    /// Upload this encoder's host weights into the memory of `device`.
-    pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with(self.root.to_device(device)?))
-    }
-
-    /// Build a new host encoder from the tensors of `updates`, by their checkpoint names, sharing
-    /// every other leaf zero-copy.
-    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
-        Ok(self.with(self.root.replace(None, updates.into())?))
-    }
-
-    /// Overwrite this host encoder atomically with the tensors of `updates`.
-    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
-        *self = self.replace(updates)?;
-        Ok(())
-    }
-}
-
 impl<Input> Encoder<Input, device::Dram> {
-    /// Download this encoder's weights into host memory.
-    pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with(self.root.to_host(Some(device))?))
-    }
-
-    /// Build a new device encoder from the tensors of `updates`, by their checkpoint names,
-    /// aliasing every other leaf zero-copy.
-    pub fn replace<'a>(
-        &self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<Self, Error> {
-        Ok(self.with(self.root.replace(Some(device), updates.into())?))
-    }
-
-    /// Overwrite this device encoder in place with the tensors of `updates`, refusing shared
-    /// aliases.
-    pub fn overwrite<'a>(
-        &mut self,
-        device: &mut Device,
-        updates: impl Into<HostTensors<'a>>,
-    ) -> Result<(), Error> {
-        self.root.overwrite(device, updates.into())
-    }
-
     /// Embed the inputs `metadata` holds into rows of the language model's width, a tensor each in
     /// their order, returned once the device accepted the launches; it waits for no transfer.
     pub fn forward(&self, device: &mut Device, metadata: &Metadata) -> Result<Vec<Tensor>, Error> {
-        self.root.forward(device, metadata)
+        self.state.root.forward(device, metadata)
+    }
+}
+
+/// What a media encoder root holds.
+pub struct Encoding<Input> {
+    spec: Spec,
+    pack: Pack<Input>,
+    root: Root,
+}
+
+impl<Input> Encoding<Input> {
+    fn with(&self, root: Root) -> Self {
+        Self {
+            spec: self.spec,
+            pack: self.pack,
+            root,
+        }
+    }
+}
+
+impl<Input> Lifecycle for Encoding<Input> {
+    type Spec = Spec;
+
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
+        Ok(self.with(self.root.to_host(device)?))
+    }
+
+    fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
+        Ok(self.with(self.root.to_device(device)?))
+    }
+
+    fn replace(
+        &self,
+        device: Option<&mut Device>,
+        updates: HostTensors<'_>,
+    ) -> Result<Self, Error> {
+        Ok(self.with(self.root.replace(device, updates)?))
+    }
+
+    fn overwrite(&mut self, device: &mut Device, updates: HostTensors<'_>) -> Result<(), Error> {
+        self.root.overwrite(device, updates)
     }
 }
 
@@ -202,7 +161,7 @@ fn open<Input>(
     options: &Options,
 ) -> Result<Encoder<Input, host::Storage>, Error> {
     let listed = registry::select(candidates, checkpoint.view(), options)?;
-    Ok(Encoder {
+    Ok(Encoder::from_state(Encoding {
         spec: Spec {
             architecture: listed.architecture,
             size: listed.size,
@@ -213,8 +172,7 @@ fn open<Input>(
         },
         pack: listed.calls.pack,
         root: (listed.calls.open)(checkpoint.clone(), listed.scope),
-        _memory: PhantomData,
-    })
+    }))
 }
 
 /// Capabilities, topology and tensor widths of a [`Vision`] or an [`Audio`].

@@ -12,8 +12,8 @@
 //!   device opened, and `spec` describes what the root serves.
 //! - The first three share one engine and differ in what a call returns: hidden values, token IDs
 //!   or scores. Each refuses a checkpoint of another.
-//! - `to_device` loads a root's weights onto a device and returns a root whose `forward` calls
-//!   run compiled device work over [`device::Dram`] tensors.
+//! - Every root is a [`Model`] of its kind. Its `to_device` loads the weights onto a device and
+//!   returns a root whose `forward` calls run compiled device work over [`device::Dram`] tensors.
 //! - A [`Tensor`]'s `to_device`, and its `to_host` from a device, return [`Prepared`] work:
 //!   `.await` runs it, `.submit()` starts it and returns [`Submitted`], and
 //!   [`output`](Prepared::output) writes it into an existing tensor.
@@ -60,7 +60,7 @@ pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use models::diffusion::Diffusion;
 pub use models::encoder::{Audio, Vision};
-pub use models::{Metadata, Place, decoder, diffusion, encoder};
+pub use models::{Metadata, Model, Place, decoder, diffusion, encoder};
 pub use registry::erased::HostTensors;
 pub use tensor::{
     Dtype, Memory, Tensor, ToDevice, ToHost, VisibleChips, copy, device, host, to_device, to_host,
