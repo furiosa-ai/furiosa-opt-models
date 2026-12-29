@@ -56,7 +56,8 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             calls["device"] = self
 
     class Vision:
-        def __init__(self, checkpoint_value: object) -> None:
+        def __init__(self, checkpoint_value: object, *, chips: int) -> None:
+            assert chips == 1
             calls["vision"] = self
             calls["vision_checkpoint"] = checkpoint_value
 
@@ -65,7 +66,8 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             return loaded_vision
 
     class Audio:
-        def __init__(self, checkpoint_value: object) -> None:
+        def __init__(self, checkpoint_value: object, *, chips: int) -> None:
+            assert chips == 1
             calls["audio"] = self
             calls["audio_checkpoint"] = checkpoint_value
 

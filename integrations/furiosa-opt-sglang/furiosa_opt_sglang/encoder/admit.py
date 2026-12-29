@@ -1,13 +1,14 @@
-"""Refuse an encoder-only server the engine cannot serve, before a scheduler starts."""
+"""Refuse an encoder-only server the engine cannot serve, before a scheduler starts, and
+open the encoders of one it can."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
+import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused
 from furiosa_opt_sglang.checkpoint import configured
 from furiosa_opt_sglang.encoder.adapt import adapter_for
-from furiosa_opt_sglang.encoder.runner import stored
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -16,6 +17,27 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.platform import Resolved
+
+Stored = TypeVar("Stored")
+
+
+def stored(
+    checkpoint: engine.Checkpoint,
+) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
+    """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
+    refusals: list[NotImplementedError] = []
+
+    def served(root: Callable[..., Stored]) -> Stored | None:
+        try:
+            return root(checkpoint, chips=1)
+        except NotImplementedError as error:
+            refusals.append(error)
+            return None
+
+    vision, audio = served(engine.Vision), served(engine.Audio)
+    if vision is None and audio is None:
+        raise refusals[0]
+    return vision, audio
 
 
 def options(resolved: Resolved, tensor: int, *, speculative: bool) -> None:

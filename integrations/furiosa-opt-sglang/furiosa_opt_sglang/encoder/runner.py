@@ -5,13 +5,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, TypeVar, final
+from typing import TYPE_CHECKING, Literal, final
 
 import torch
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import checkpoint
 from furiosa_opt_sglang.encoder.adapt import MODEL_TYPES, adapter_for
+from furiosa_opt_sglang.encoder.admit import stored
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -21,27 +22,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
     from furiosa_opt_sglang.encoder.adapt import Adapter, EncoderPreprocessor, PreprocessResult
-
-Stored = TypeVar("Stored")
-
-
-def stored(
-    checkpoint: engine.Checkpoint,
-) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
-    """The vision and audio encoders `checkpoint` serves, reading no weight."""
-    refusals: list[NotImplementedError] = []
-
-    def served(root: Callable[[engine.Checkpoint], Stored]) -> Stored | None:
-        try:
-            return root(checkpoint)
-        except NotImplementedError as error:
-            refusals.append(error)
-            return None
-
-    vision, audio = served(engine.Vision), served(engine.Audio)
-    if vision is None and audio is None:
-        raise refusals[0]
-    return vision, audio
 
 
 @final
