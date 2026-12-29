@@ -13,8 +13,8 @@ import pytest
 from numpy.typing import NDArray
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder import speculative, step
-from furiosa_opt_vllm.decoder.speculative import (
+from furiosa_opt_vllm.decoder import draft, step
+from furiosa_opt_vllm.decoder.draft import (
     DraftRequest,
     DraftSession,
     validate_draft_decoder,
@@ -25,7 +25,6 @@ VOCABULARY = 5
 MASK = 4
 
 CausalLM: TypeAlias = engine.CausalLM[engine.device.Dram]
-Stored: TypeAlias = engine.CausalLM[engine.host.Storage]
 
 
 class Device:
@@ -162,7 +161,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
             Keep=engine.decoder.Keep,
         ),
     )
-    monkeypatch.setattr(speculative, "engine", fake)
+    monkeypatch.setattr(draft, "engine", fake)
     monkeypatch.setattr(step, "engine", fake)
     return Model()
 
@@ -247,8 +246,30 @@ def test_refuses_another_cache(model: Model) -> None:
     """A model whose cache differs from the session's cannot write into it."""
     drafting = session(model)
     model.cache = layout(32)
-    with pytest.raises(ValueError, match="caches differ"):
+    with pytest.raises(ValueError, match="cache layout differs"):
         _ = propose(drafting, model, request("a", (1,), ((3,),), 1))
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tokens", "drafts", "reason"),
+    [((1,), -1, "count must be nonnegative"), ((), 1, "at least one known token")],
+    ids=["negative-count", "empty-tokens"],
+)
+def test_refuses_an_invalid_request(tokens: tuple[int, ...], drafts: int, reason: str) -> None:
+    """A malformed request is refused before the session plans a call."""
+    with pytest.raises(ValueError, match=reason):
+        _ = request("a", tokens, ((0,),), drafts)
+
+
+def test_refuses_a_malformed_batch(model: Model) -> None:
+    """A repeated request, or tables of another number of caches, reach no call."""
+    drafting = session(model)
+    once = request("a", (1, 2), ((3,),), 1)
+    with pytest.raises(ValueError, match="each sequence at most once"):
+        _ = propose(drafting, model, once, once)
+    with pytest.raises(ValueError, match="got 2 request tables for 1 draft caches"):
+        _ = propose(drafting, model, request("a", (1, 2), ((3,), (4,)), 1))
     assert model.calls == []
 
 
@@ -302,12 +323,13 @@ def test_refuses_an_id_outside_the_vocabulary(token: int) -> None:
 
 
 def test_requires_matching_blocks_and_context() -> None:
-    def stored(*block_sizes: int, window: int = 2048) -> Stored:
-        return cast(Stored, cast(object, Model(window=window, cache=layout(*block_sizes))))
+    def limits(*block_sizes: int, window: int = 2048) -> engine.decoder.Spec:
+        model = Model(window=window, cache=layout(*block_sizes))
+        return cast(engine.decoder.Spec, cast(object, model))
 
-    target = stored(16, 32)
-    validate_draft_decoder(target, stored(16, 32), 2048)
+    target = limits(16, 32)
+    validate_draft_decoder(target, limits(16, 32), 2048)
     with pytest.raises(ValueError, match="block sizes differ"):
-        validate_draft_decoder(target, stored(16, 16), 2048)
+        validate_draft_decoder(target, limits(16, 16), 2048)
     with pytest.raises(ValueError, match="shorter than required context"):
-        validate_draft_decoder(target, stored(16, 32, window=1024), 2048)
+        validate_draft_decoder(target, limits(16, 32, window=1024), 2048)

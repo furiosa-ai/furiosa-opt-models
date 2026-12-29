@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby
-from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, TypeVar
 
 import numpy as np
 import torch
@@ -26,9 +26,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
     from furiosa_opt_vllm.decoder.runner import Runner
-
-    # The output of the call that selects a token, and the token's row there.
-    Token: TypeAlias = tuple[engine.Tensor[engine.device.Dram], int]
 
 Identity = TypeVar("Identity")
 
@@ -46,19 +43,28 @@ def upload(
     return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
 
 
+@dataclass(frozen=True, slots=True)
+class Token:
+    """A selected token: row `row` of a call's output on the device."""
+
+    output: engine.Tensor[engine.device.Dram]
+    row: int
+
+    def operand(self) -> engine.Tensor[engine.device.Dram]:
+        return self.output[self.row : self.row + 1]
+
+
 def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:
     """The selected `tokens` in order as a call's I32 input, without a copy through the host;
     consecutive rows of one output are a view of it."""
-    output, first = tokens[0]
-    if all(other is output and row == first + offset for offset, (other, row) in enumerate(tokens)):
-        return output[first : first + len(tokens)]
+    first = tokens[0]
+    if all(
+        token.output is first.output and token.row == first.row + offset
+        for offset, token in enumerate(tokens)
+    ):
+        return first.output[first.row : first.row + len(tokens)]
     joined = engine.Tensor.empty([len(tokens)], "int32", device=device)
-    _ = device.copy(
-        [
-            (other[row : row + 1], joined[offset : offset + 1])
-            for offset, (other, row) in enumerate(tokens)
-        ]
-    )
+    _ = device.copy([(token.operand(), joined[row : row + 1]) for row, token in enumerate(tokens)])
     return joined
 
 
@@ -67,10 +73,10 @@ def read(
 ) -> dict[Identity, list[int]]:
     """Each sequence's `tokens` on `device` read to the host, in order; each call output is copied
     once."""
-    outputs = {id(output): output for rows in tokens.values() for output, _ in rows}
+    outputs = {id(token.output): token.output for rows in tokens.values() for token in rows}
     hosts = {key: output.to_host(device).numpy() for key, output in outputs.items()}
     return {
-        sequence: [int(hosts[id(output)][row]) for output, row in rows]
+        sequence: [int(hosts[id(token.output)][token.row]) for token in rows]
         for sequence, rows in tokens.items()
     }
 
@@ -322,9 +328,6 @@ class Step:
         known = upload(ids, decoder.vocabulary, decoder.device)
         if fed:
             _ = decoder.device.copy(
-                [
-                    (output[index : index + 1], known[row : row + 1])
-                    for row, (output, index) in fed.items()
-                ]
+                [(token.operand(), known[row : row + 1]) for row, token in fed.items()]
             )
         return known

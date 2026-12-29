@@ -13,10 +13,11 @@ import pytest
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.checkpoint import Location
 from furiosa_opt_vllm.decoder.admit import Draft
+from furiosa_opt_vllm.decoder.draft import DraftSession
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.runner import Causal
 from furiosa_opt_vllm.decoder.sampling import RejectionSampler, Speculation
-from furiosa_opt_vllm.decoder.speculative import Drafter, DraftSession
+from furiosa_opt_vllm.decoder.speculative import Drafter
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

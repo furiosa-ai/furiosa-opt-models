@@ -37,7 +37,7 @@ from furiosa_opt_vllm.decoder.admit import Section, greedy, speculative
 from furiosa_opt_vllm.decoder.model import Decoder
 from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.sampling import Replay, Sampling, Speculation, choose
-from furiosa_opt_vllm.decoder.step import Step, read, update
+from furiosa_opt_vllm.decoder.step import Step, Token, read, update
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
     from furiosa_opt_vllm.decoder.admit import Speculative
-    from furiosa_opt_vllm.decoder.step import Token, TokenScores
+    from furiosa_opt_vllm.decoder.step import TokenScores
 
 # The memory vLLM's sleep mode releases, by the tag vLLM names it with.
 Tag: TypeAlias = Literal["weights", "kv_cache"]
@@ -428,7 +428,7 @@ class Causal(Runner):
             selecting = (req_id for req_id, last in zip(rows.ids, complete, strict=True) if last)
             # Every completed row's token stays on the device.
             for index, req_id in enumerate(selecting):
-                sampled.setdefault(req_id, []).append((tokens, index))
+                sampled.setdefault(req_id, []).append(Token(tokens, index))
         self.pending = scheduler, Argmax(sampled) if unmodified else Logits({})
 
     @override
