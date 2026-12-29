@@ -46,7 +46,7 @@ impl Vision {
     /// weights and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The config names no listed architecture, no listed encoder serves the
+    ///     ValueError: The config names no architecture, no listed encoder serves the
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The registry refuses the architecture, the encoder has no vision
     ///         path, or a requested option is unsupported.
@@ -187,7 +187,7 @@ impl Audio {
     /// weights and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The config names no listed architecture, no listed encoder serves the
+    ///     ValueError: The config names no architecture, no listed encoder serves the
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The registry refuses the architecture, the encoder has no audio
     ///         path, or a requested option is unsupported.

@@ -46,7 +46,7 @@ impl Diffusion {
     /// reading no weights and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The checkpoint names no listed architecture, a document is missing or
+    ///     ValueError: The checkpoint names no architecture, a document is missing or
     ///         malformed, or an option value is invalid.
     ///     NotImplementedError: The registry refuses the architecture, it is no diffusion pipeline,
     ///         or a requested option is unsupported.

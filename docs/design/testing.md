@@ -109,7 +109,7 @@ Tolerances are chosen for each comparison, not fitted to past runs:
 
 Each way to be refused gets its own case asserting the kind and the reason.
 
-- `refusals_read_no_weight` checks the kind of each refused load choice: `InvalidData` for an unknown architecture, `Unsupported` for a refused one or a choice that no model in the registry serves.
+- `refusals_read_no_weight` checks the kind of each refused load choice: `Unsupported` for an architecture the registry does not list or an option its model does not serve, `InvalidData` for a config that no listed size serves.
 - `test_refuses_parallelism_at_startup` matches each refused option by name.
 
 ## Checklist

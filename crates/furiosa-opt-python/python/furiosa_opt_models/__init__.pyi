@@ -103,7 +103,7 @@ class Audio(typing.Generic[_M]):
         weights and opening no device.
 
         Raises:
-            ValueError: The config names no listed architecture, no listed encoder serves the
+            ValueError: The config names no architecture, no listed encoder serves the
                 checkpoint, or an option value is invalid.
             NotImplementedError: The registry refuses the architecture, the encoder has no audio
                 path, or a requested option is unsupported.
@@ -238,7 +238,7 @@ class CausalLM(typing.Generic[_M]):
         no weights and opening no device.
 
         Raises:
-            ValueError: The config names no listed architecture, no listed model serves the
+            ValueError: The config names no architecture, no listed model serves the
                 checkpoint, or an option value is invalid.
             NotImplementedError: The checkpoint does not serve a causal language model, or the
                 registry refuses the architecture or a requested option.
@@ -392,7 +392,7 @@ class Classifier(typing.Generic[_M]):
         weights and opening no device.
 
         Raises:
-            ValueError: The config names no listed architecture, no listed model serves the
+            ValueError: The config names no architecture, no listed model serves the
                 checkpoint, or an option value is invalid.
             NotImplementedError: The checkpoint does not serve a sequence classifier, or the
                 registry refuses the architecture or a requested option.
@@ -546,7 +546,7 @@ class Decoder(typing.Generic[_M]):
         and opening no device.
 
         Raises:
-            ValueError: The config names no listed architecture, no listed model serves the
+            ValueError: The config names no architecture, no listed model serves the
                 checkpoint, or an option value is invalid.
             NotImplementedError: The checkpoint does not serve hidden states, or the registry
                 refuses the architecture or a requested option.
@@ -780,7 +780,7 @@ class Diffusion(typing.Generic[_M]):
         reading no weights and opening no device.
 
         Raises:
-            ValueError: The checkpoint names no listed architecture, a document is missing or
+            ValueError: The checkpoint names no architecture, a document is missing or
                 malformed, or an option value is invalid.
             NotImplementedError: The registry refuses the architecture, it is no diffusion pipeline,
                 or a requested option is unsupported.
@@ -1194,7 +1194,7 @@ class Vision(typing.Generic[_M]):
         weights and opening no device.
 
         Raises:
-            ValueError: The config names no listed architecture, no listed encoder serves the
+            ValueError: The config names no architecture, no listed encoder serves the
                 checkpoint, or an option value is invalid.
             NotImplementedError: The registry refuses the architecture, the encoder has no vision
                 path, or a requested option is unsupported.

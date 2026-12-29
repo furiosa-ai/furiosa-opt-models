@@ -419,7 +419,7 @@ for root, width in ((Vision, 6912), (Audio, 640)):
 pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})
 refuses(lambda: Diffusion(pipeline, chips=0), ValueError)
 refuses(lambda: Diffusion(pipeline, chips=1), NotImplementedError)
-refuses(lambda: Diffusion(pipeline, architecture='Unknown'), ValueError)
+refuses(lambda: Diffusion(pipeline, architecture='Unknown'), NotImplementedError)
 refuses(
     lambda: Diffusion(pipeline, chips=4, architecture='MiniMaxH3Pipeline'),
     ValueError,

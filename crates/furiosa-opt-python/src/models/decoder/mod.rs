@@ -92,7 +92,7 @@ impl Decoder {
     /// and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///     ValueError: The config names no architecture, no listed model serves the
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The checkpoint does not serve hidden states, or the registry
     ///         refuses the architecture or a requested option.
@@ -269,7 +269,7 @@ impl CausalLM {
     /// no weights and opening no device.
     ///
     /// Raises:
-    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///     ValueError: The config names no architecture, no listed model serves the
     ///         checkpoint, or an option value is invalid.
     ///     NotImplementedError: The checkpoint does not serve a causal language model, or the
     ///         registry refuses the architecture or a requested option.
