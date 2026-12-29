@@ -9,7 +9,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::transfer::{Source, depth, layer};
+use crate::checkpoint::transfer::{Source, layer};
 use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
@@ -21,20 +21,20 @@ struct Run {
     len: usize,
 }
 
+/// The image of a layer whose axes the checkpoint stores as `Element` orders them.
+fn image<D: MaterializableScalar, Chip: M, Element: M>(
+    loader: &mut Loader<'_>,
+) -> Result<Reader<HostBuffer>, Error> {
+    let element = layer::<Element>();
+    let layout = Chip::to_value().pair(element.clone());
+    loader.image::<D>(element, layout)
+}
+
 impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     for Source<D, Chip, Element>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.leaf_source(|l| {
-                let element = layer::<Element>();
-                let layout = Chip::to_value().pair(element.clone());
-                let layers = l.layers(depth::<Element>(), |l| {
-                    l.image::<D>(element.clone(), layout.clone())
-                })?;
-                Ok(Self::new(layers))
-            })
-        })
+        loader.leaf(image::<D, Chip, Element>)
     }
 }
 
@@ -43,7 +43,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     for Option<Source<D, Chip, Element>>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| l.optional(Source::<D, Chip, Element>::load))
+        loader.leaf(image::<D, Chip, Element>)
     }
 }
 

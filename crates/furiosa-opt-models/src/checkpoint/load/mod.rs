@@ -60,170 +60,178 @@ impl<D: MaterializableScalar, E: M + 'static> HostReader<D, E> {
     }
 }
 
-/// Where the values of a leaf come from.
-#[derive(Clone, Copy)]
-enum Origin {
-    /// The tensor at the leaf's name, which tied leaves share.
-    Stored,
-    /// A parse that several leaves take a part of each.
-    Part,
-    /// No tensor: every layer holds one derived value, and an update holds none.
-    Constant,
+/// What the parse of a leaf returned for each of its layers, `None` for one an update lacks.
+pub(super) struct Layers<V> {
+    parsed: Vec<Option<V>>,
+    /// The tie of the leaf, if fields tied to it share its weight.
+    tie: Option<u64>,
 }
 
-/// The parse of one layer of a leaf, for a [`Target`] to run for each layer it holds.
-pub(super) struct Layers<'a, V> {
-    parse: Box<dyn FnMut(&mut Loader<'_>) -> Result<V, Error> + 'a>,
-    origin: Origin,
-}
-
-impl<'a, V: 'static> Layers<'a, V> {
-    /// These layers with `change` applied to what each parse returns.
-    fn map<U>(self, change: impl Fn(V) -> U + 'a) -> Layers<'a, U> {
-        let Self { mut parse, origin } = self;
+impl<V> Layers<V> {
+    /// These layers with `change` applied to what each parse returned.
+    fn map<U>(self, change: impl Fn(V) -> U) -> Layers<U> {
+        let parsed = self.parsed.into_iter();
         Layers {
-            parse: Box::new(move |l: &mut Loader<'_>| parse(l).map(&change)),
-            origin,
-        }
-    }
-
-    /// These layers for several leaves, each of which parses again: a parse reads headers alone.
-    fn shared(self) -> Self {
-        let origin = match self.origin {
-            Origin::Stored | Origin::Part => Origin::Part,
-            Origin::Constant => Origin::Constant,
-        };
-        Self { origin, ..self }
-    }
-}
-
-impl Layers<'_, Reader<HostBuffer>> {
-    fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        self,
-        loader: &mut Loader<'_>,
-    ) -> Result<Source<D, C, S>, Error> {
-        let Self { mut parse, origin } = self;
-        let depth = depth::<S>();
-        match origin {
-            Origin::Stored => loader.leaf_source(|l| Ok(Source::new(l.layers(depth, parse)?))),
-            Origin::Part => Ok(Source::new(loader.layers(depth, parse)?)),
-            Origin::Constant => {
-                let image = parse(loader)?;
-                Ok(Source::new(vec![Some(image); depth.unwrap_or(1)]))
-            }
+            parsed: parsed.map(|layer| layer.map(&change)).collect(),
+            tie: self.tie,
         }
     }
 }
 
 /// A leaf of any memory, or a tree that wraps leaves, that takes layers parsed as `V`.
-pub(super) trait Target<V: 'static>: Sized {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, V>) -> Result<Self, Error>;
+pub(super) trait Target<V>: Sized {
+    /// The layers each leaf holds, if it is a stack's.
+    fn depth() -> Option<usize>;
+
+    fn fill(layers: Layers<V>) -> Self;
 }
 
 impl Loader<'_> {
     /// The leaf at the current name, each of whose layers `parse` reads.
-    fn leaf<V: 'static, T: Target<V>>(
+    fn leaf<V, T: Target<V>>(
         &mut self,
         parse: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<T, Error> {
-        let layers = Layers {
-            parse: Box::new(parse),
-            origin: Origin::Stored,
-        };
-        self.strict(|l| T::fill(l, layers))
+        self.strict(|l| {
+            l.compare()?;
+            let parsed = l.layers(T::depth(), parse)?;
+            let tie = l.tie();
+            Ok(T::fill(Layers { parsed, tie }))
+        })
     }
 
     /// A leaf the checkpoint does not store, which `build` derives; an update leaves it out.
-    fn constant<V: 'static, T: Target<V>>(
+    fn constant<V: Clone, T: Target<V>>(
         &mut self,
-        build: impl FnMut(&mut Loader<'_>) -> Result<V, Error>,
+        build: impl FnOnce(&mut Loader<'_>) -> Result<V, Error>,
     ) -> Result<T, Error> {
-        let layers = Layers {
-            parse: Box::new(build),
-            origin: Origin::Constant,
-        };
-        self.strict(|l| T::fill(l, layers))
+        self.strict(|l| {
+            let value = match l.is_optional() {
+                true => None,
+                false => Some(build(l)?),
+            };
+            let parsed = vec![value; T::depth().unwrap_or(1)];
+            Ok(T::fill(Layers { parsed, tie: None }))
+        })
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<Reader<HostBuffer>>
+    for Source<D, C, S>
+{
+    fn depth() -> Option<usize> {
+        depth::<S>()
+    }
+
+    fn fill(layers: Layers<Reader<HostBuffer>>) -> Self {
+        Self::new(layers.parsed).tied(layers.tie)
     }
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Target<RawReader<D>>
     for Source<D, C, S>
 {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, RawReader<D>>) -> Result<Self, Error> {
-        layers.map(|values| values.bytes()).source(loader)
+    fn depth() -> Option<usize> {
+        depth::<S>()
+    }
+
+    fn fill(layers: Layers<RawReader<D>>) -> Self {
+        Self::fill(layers.map(|values| values.bytes()))
     }
 }
 
 impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static>
     Target<HostReader<D, E>> for Source<D, C, S>
 {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, HostReader<D, E>>) -> Result<Self, Error> {
-        layers.map(|host| host.image::<C, S>()).source(loader)
+    fn depth() -> Option<usize> {
+        depth::<S>()
+    }
+
+    fn fill(layers: Layers<HostReader<D, E>>) -> Self {
+        Self::fill(layers.map(|host| host.image::<C, S>()))
     }
 }
 
-impl<V: 'static, T: Target<V>> Target<V> for Option<T> {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, V>) -> Result<Self, Error> {
-        match layers.origin {
-            Origin::Constant => Ok(None),
-            Origin::Stored | Origin::Part => loader.optional(|l| T::fill(l, layers)),
-        }
+impl<V, T: Target<V>> Target<V> for Option<T> {
+    fn depth() -> Option<usize> {
+        T::depth()
+    }
+
+    fn fill(layers: Layers<V>) -> Self {
+        let held = layers.parsed.iter().any(Option::is_some);
+        held.then(|| T::fill(layers))
     }
 }
 
-impl<V: 'static, W: 'static, A: Target<V>, B: Target<W>> Target<(V, W)> for (A, B) {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, (V, W)>) -> Result<Self, Error> {
-        let Layers { mut parse, origin } = layers.shared();
+/// Leaves that each take a part of one parse, so none of them is tied by its name.
+impl<V, W, A: Target<V>, B: Target<W>> Target<(V, W)> for (A, B) {
+    fn depth() -> Option<usize> {
+        A::depth()
+    }
+
+    fn fill(layers: Layers<(V, W)>) -> Self {
+        let parts = layers.parsed.into_iter().map(Option::unzip);
+        let (first, second) = parts.unzip();
         let first = Layers {
-            parse: Box::new(|l: &mut Loader<'_>| Ok(parse(l)?.0)),
-            origin,
+            parsed: first,
+            tie: None,
         };
-        let first = A::fill(loader, first)?;
         let second = Layers {
-            parse: Box::new(|l: &mut Loader<'_>| Ok(parse(l)?.1)),
-            origin,
+            parsed: second,
+            tie: None,
         };
-        Ok((first, B::fill(loader, second)?))
+        (A::fill(first), B::fill(second))
     }
 }
 
-impl<U: 'static, V: 'static, W: 'static, A: Target<U>, B: Target<V>, C: Target<W>> Target<(U, V, W)>
-    for (A, B, C)
-{
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, (U, V, W)>) -> Result<Self, Error> {
+impl<U, V, W, A: Target<U>, B: Target<V>, C: Target<W>> Target<(U, V, W)> for (A, B, C) {
+    fn depth() -> Option<usize> {
+        A::depth()
+    }
+
+    fn fill(layers: Layers<(U, V, W)>) -> Self {
         let nested = layers.map(|(first, second, third)| ((first, second), third));
-        let ((first, second), third) = <((A, B), C)>::fill(loader, nested)?;
-        Ok((first, second, third))
+        let ((first, second), third) = <((A, B), C)>::fill(nested);
+        (first, second, third)
     }
 }
 
 impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>>
     for Parameter<S, Chips, T>
 {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, RawReader<bf16>>) -> Result<Self, Error> {
-        T::fill(loader, layers).map(Self::new)
+    fn depth() -> Option<usize> {
+        T::depth()
+    }
+
+    fn fill(layers: Layers<RawReader<bf16>>) -> Self {
+        Self::new(T::fill(layers))
     }
 }
 
 impl<S: M, Chips: M, E: M + 'static, T: Target<HostReader<bf16, E>>> Target<HostReader<bf16, E>>
     for Parameter<S, Chips, T>
 {
-    fn fill(
-        loader: &mut Loader<'_>,
-        layers: Layers<'_, HostReader<bf16, E>>,
-    ) -> Result<Self, Error> {
-        T::fill(loader, layers).map(Self::new)
+    fn depth() -> Option<usize> {
+        T::depth()
+    }
+
+    fn fill(layers: Layers<HostReader<bf16, E>>) -> Self {
+        Self::new(T::fill(layers))
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M, V: 'static, T: Target<V>> Target<V>
+impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
     for Linear<In, Out, Chips, T>
 {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, V>) -> Result<Self, Error> {
-        T::fill(loader, layers).map(|weight| Self {
-            affine: Affine::new(weight, ()),
+    fn depth() -> Option<usize> {
+        T::depth()
+    }
+
+    fn fill(layers: Layers<V>) -> Self {
+        Self {
+            affine: Affine::new(T::fill(layers), ()),
             shape: PhantomData,
-        })
+        }
     }
 }
 
@@ -232,11 +240,17 @@ impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<RawReader
 where
     X::Tensor<f32, C, E>: Target<RawReader<f32>>,
 {
-    fn fill(loader: &mut Loader<'_>, layers: Layers<'_, RawReader<f32>>) -> Result<Self, Error> {
+    fn depth() -> Option<usize> {
+        <X::Tensor<f32, C, E> as Target<RawReader<f32>>>::depth()
+    }
+
+    fn fill(layers: Layers<RawReader<f32>>) -> Self {
         let rounded = layers.map(|values| {
             values.map(|values| values.into_iter().map(quantization::round_f32).collect())
         });
-        <X::Tensor<f32, C, E> as Target<RawReader<f32>>>::fill(loader, rounded).map(Self::new)
+        Self::new(<X::Tensor<f32, C, E> as Target<RawReader<f32>>>::fill(
+            rounded,
+        ))
     }
 }
 
@@ -245,17 +259,24 @@ impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
 where
     X::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
 {
-    fn fill(
-        loader: &mut Loader<'_>,
-        layers: Layers<'_, HostReader<f32, L>>,
-    ) -> Result<Self, Error> {
+    fn depth() -> Option<usize> {
+        <X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::depth()
+    }
+
+    fn fill(layers: Layers<HostReader<f32, L>>) -> Self {
         let rounded = layers.map(|host| host.map(quantization::round_host::<L>));
-        <X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::fill(loader, rounded).map(Self::new)
+        Self::new(<X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::fill(
+            rounded,
+        ))
     }
 }
 
 impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS> {
-    fn fill(_: &mut Loader<'_>, _: Layers<'_, HostReader<f32, E>>) -> Result<Self, Error> {
-        Ok(Self)
+    fn depth() -> Option<usize> {
+        None
+    }
+
+    fn fill(_: Layers<HostReader<f32, E>>) -> Self {
+        Self
     }
 }

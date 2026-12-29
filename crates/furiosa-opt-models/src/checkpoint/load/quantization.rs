@@ -469,17 +469,18 @@ where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
         Target<HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
 {
-    fn fill(
-        loader: &mut Loader<'_>,
-        layers: Layers<'_, HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
-    ) -> Result<Self, Error> {
+    fn depth() -> Option<usize> {
+        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
+            HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>,
+        >>::depth()
+    }
+
+    fn fill(layers: Layers<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>) -> Self {
         let packed = layers.map(|host| host.map(pack_grouped::<In, Out, Chips>));
-        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(loader, packed).map(
-            |weight| Self {
-                weight,
-                shape: PhantomData,
-            },
-        )
+        Self {
+            weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
+            shape: PhantomData,
+        }
     }
 }
 
@@ -489,17 +490,18 @@ where
     X::Tensor<bf16, Chips, grouped::Layout<In, Out>>:
         Target<HostReader<bf16, grouped::Layout<In, Out>>>,
 {
-    fn fill(
-        loader: &mut Loader<'_>,
-        layers: Layers<'_, HostReader<bf16, m![Out, In]>>,
-    ) -> Result<Self, Error> {
+    fn depth() -> Option<usize> {
+        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<
+            HostReader<bf16, grouped::Layout<In, Out>>,
+        >>::depth()
+    }
+
+    fn fill(layers: Layers<HostReader<bf16, m![Out, In]>>) -> Self {
         let packed = layers.map(|host| host.map(pack_replicated::<In, Out>));
-        <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(loader, packed).map(
-            |weight| Self {
-                weight,
-                shape: PhantomData,
-            },
-        )
+        Self {
+            weight: <X::Tensor<bf16, Chips, grouped::Layout<In, Out>> as Target<_>>::fill(packed),
+            shape: PhantomData,
+        }
     }
 }
 
@@ -516,10 +518,7 @@ where
                     reason: "grouped checkpoint load cannot split Out or In across chips".into(),
                 });
             }
-            let weight = l.leaf(|l| {
-                l.compare()?;
-                l.host::<bf16, m![Out, In], grouped::Layout<In, Out>>()
-            })?;
+            let weight = l.leaf(|l| l.host::<bf16, m![Out, In], grouped::Layout<In, Out>>())?;
             Ok(Self {
                 weight,
                 shape: PhantomData,
@@ -579,7 +578,6 @@ where
         }
         loader.strict(|l| {
             let tensor = l.leaf::<HostReader<bf16, m![{ C }, { m![Out, In] }]>, _>(|l| {
-                l.compare()?;
                 let name = l.name();
                 let layout = if const { WI::SIZE == In::SIZE } {
                     type ByOutput<WO, Out, WI> =

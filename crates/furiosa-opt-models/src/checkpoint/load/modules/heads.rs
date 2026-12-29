@@ -25,7 +25,6 @@ const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
 fn vocab_table<V: AxisName, H: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![V, H]>, Error> {
-    loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, V::SIZE)?;
     TensorView::admit_bf16(dtype, &name)?;

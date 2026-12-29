@@ -1,18 +1,16 @@
 //! The checkpoint parser: host-only path cursor, strict consumed-key tracking, config lookup,
 //! tie resolution, and optional delta mode, with no device coupling.
 
-use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::Build;
-use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
-use super::transfer::{Source, next_tie};
-use super::{Checkpoint, Children, Load, Stored, View};
+use super::transfer::next_tie;
+use super::{Checkpoint, Children, Load, View};
 use crate::Error;
-use crate::tensor::{Dtype, TensorView};
+use crate::tensor::{Dtype, Tensor, TensorView, host};
 
 /// What a parse returns in place of a tensor's values once it checked the header: a read of them
 /// that a transfer runs, which owns a handle to the stored bytes and no copy.
@@ -80,7 +78,8 @@ struct Cursor {
 #[derive(Default)]
 struct Ties {
     targets: Vec<String>,
-    shared: BTreeMap<(String, TypeId), Box<dyn Any>>,
+    /// The tie of each leaf under a target, by its name.
+    shared: BTreeMap<String, u64>,
 }
 
 struct Strict {
@@ -192,32 +191,25 @@ impl<'a> Loader<'a> {
         result
     }
 
-    /// Runs `read` once for a leaf, or at each of the `depth` layers of a stack's; an update leaves
-    /// out the layers it lacks, and is `Missing` all of them when it holds none.
+    /// What `read` returns for a leaf, or at each of the `depth` layers of a stack's; `None` for one
+    /// an update lacks.
     pub(crate) fn layers<T>(
         &mut self,
         depth: Option<usize>,
         mut read: impl FnMut(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<Option<T>>, Error> {
-        let Some(depth) = depth else {
-            return Ok(vec![Some(read(self)?)]);
+        let mut layer = |l: &mut Self| match l.optional {
+            true => l.optional(&mut read),
+            false => read(l).map(Some),
         };
-        let start = self.read.len();
+        let Some(depth) = depth else {
+            return Ok(vec![layer(self)?]);
+        };
         let mut children = Children::default();
         let layers = (0..depth)
-            .map(|index| {
-                let layer = self.at_layer(index, |l| match l.optional {
-                    true => l.optional(&mut read),
-                    false => read(l).map(Some),
-                });
-                children.ask(layer)
-            })
+            .map(|index| children.ask(self.at_layer(index, &mut layer)))
             .collect::<Result<Vec<_>, _>>()?;
-        let layers = children.node(layers.into_iter().collect::<Option<Vec<_>>>())?;
-        match layers.iter().all(Option::is_none) {
-            true => Err(Error::missing(self.read[start..].iter().cloned())),
-            false => Ok(layers),
-        }
+        children.node(layers.into_iter().collect::<Option<Vec<_>>>())
     }
 
     /// Runs `visit` with `index` inserted at the stack's segment.
@@ -281,8 +273,8 @@ impl<'a> Loader<'a> {
         result
     }
 
-    /// Runs `visit` with `targets` (relative to the current name) recording their [`Source`] leaves
-    /// so tied fields read later share the same tie group.
+    /// Runs `visit` with a [`Self::tie`] for each leaf under `targets` (relative to the current
+    /// name), which the fields tied to them share.
     pub(crate) fn ties<R>(&mut self, targets: &[&str], visit: impl FnOnce(&mut Self) -> R) -> R {
         let base = self.name();
         let count = self.ties.targets.len();
@@ -295,7 +287,7 @@ impl<'a> Loader<'a> {
         let added = self.ties.targets.split_off(count);
         self.ties
             .shared
-            .retain(|(name, _), _| !added.iter().any(|target| Self::under(name, target)));
+            .retain(|name, _| !added.iter().any(|target| Self::under(name, target)));
         result
     }
 
@@ -408,7 +400,7 @@ impl<'a> Loader<'a> {
     }
 
     /// A handle to `name`, whose header this loader found, for a leaf that reads its values later.
-    pub(crate) fn stored(&self, name: &str) -> Stored {
+    pub(crate) fn stored(&self, name: &str) -> Tensor<host::Storage> {
         let stored = self.source.stored(name);
         stored.expect("header found this tensor")
     }
@@ -557,48 +549,16 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// Builds a [`Source`] leaf through the tie protocol: tied fields of the target's leaf type
-    /// reuse the target's [`Source`] and tie group, and tie targets record theirs for later reuse.
-    pub(crate) fn leaf_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, Error>,
-    ) -> Result<Source<D, C, S>, Error> {
-        self.compare()?;
-        self.share_source(build)
-    }
-
-    /// Shares a [`Source`] leaf through the tie cache after any stored tied copy was compared.
-    fn share_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        &mut self,
-        build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, Error>,
-    ) -> Result<Source<D, C, S>, Error> {
-        let key = (self.name(), TypeId::of::<Source<D, C, S>>());
-        if self.cursor.tied.is_some() {
-            if let Some(cached) = self.ties.shared.get(&key) {
-                let source = cached
-                    .downcast_ref::<Source<D, C, S>>()
-                    .expect("kept under its type");
-                return Ok(source.clone());
-            }
-            return build(self);
-        }
-        let source = build(self)?;
-        if !self.targets_here() {
-            return Ok(source);
-        }
-        let source = source.with_tie(next_tie());
-        self.ties.shared.insert(key, Box::new(source.clone()));
-        Ok(source)
-    }
-
-    fn targets_here(&self) -> bool {
+    /// The tie of the leaf at the current name: a tied field's is its target's, and a leaf no field
+    /// may be tied to has none.
+    pub(crate) fn tie(&mut self) -> Option<u64> {
         let name = self.name();
-        self.cursor.tied.is_none()
-            && self
-                .ties
-                .targets
-                .iter()
-                .any(|target| Self::under(&name, target))
+        if self.cursor.tied.is_some() {
+            return self.ties.shared.get(&name).copied();
+        }
+        let mut targets = self.ties.targets.iter();
+        let target = targets.any(|target| Self::under(&name, target));
+        target.then(|| *self.ties.shared.entry(name).or_insert_with(next_tie))
     }
 
     fn below<R>(&mut self, visit: impl FnOnce(&mut Self) -> R) -> R {

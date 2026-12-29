@@ -70,7 +70,6 @@ where
 fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, Error> {
-    loader.compare()?;
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (name, (dtype, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
@@ -145,19 +144,19 @@ impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips },
 where
     T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
-    fn fill(
-        loader: &mut Loader<'_>,
-        layers: Layers<'_, HostReader<f32, m![{ Chips }, { m![Head] }]>>,
-    ) -> Result<Self, Error> {
+    fn depth() -> Option<usize> {
+        T::depth()
+    }
+
+    fn fill(layers: Layers<HostReader<f32, m![{ Chips }, { m![Head] }]>>) -> Self {
         let gains = layers.map(|gain| gain.map(replicate_gain::<Head, Chips>));
-        T::fill(loader, gains).map(Self::new)
+        Self::new(T::fill(gains))
     }
 }
 
 fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error> {
-    loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
     let invalid = |reason| Error::InvalidData {
         name: name.clone(),
@@ -228,7 +227,6 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
     heads: Heads,
 ) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, Error> {
     const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
-    loader.compare()?;
     let (name, (dtype, shape)) = loader.header()?;
     let invalid = |reason: String| Error::InvalidData {
         name: name.clone(),

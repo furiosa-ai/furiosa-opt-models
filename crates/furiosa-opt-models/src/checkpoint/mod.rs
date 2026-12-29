@@ -324,9 +324,6 @@ static NO_CONFIG: Value = Value::Null;
 
 static NO_CONFIGS: BTreeMap<String, Value> = BTreeMap::new();
 
-/// Another handle to a stored tensor's values, for a leaf that reads them after the parse.
-pub(crate) type Stored = Tensor<host::Storage>;
-
 /// The documents and tensors one load borrows, with the quantization that load applies.
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
@@ -444,7 +441,7 @@ impl<'a> View<'a> {
     }
 
     /// Another handle to tensor `name`.
-    pub(crate) fn stored(self, name: &str) -> Option<Stored> {
+    pub(crate) fn stored(self, name: &str) -> Option<Tensor<host::Storage>> {
         self.tensors.get(name).cloned()
     }
 

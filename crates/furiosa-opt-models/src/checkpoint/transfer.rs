@@ -89,9 +89,8 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Source<D,
         &self.layers
     }
 
-    pub(crate) fn with_tie(mut self, group: u64) -> Self {
-        self.tie = Some(group);
-        self
+    pub(crate) fn tied(self, tie: Option<u64>) -> Self {
+        Self { tie, ..self }
     }
 
     pub(crate) fn tie(&self) -> Option<u64> {
