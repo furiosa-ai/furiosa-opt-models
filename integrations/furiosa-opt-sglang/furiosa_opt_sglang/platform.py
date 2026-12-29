@@ -134,7 +134,8 @@ class Platform(SRTPlatform):
 
         from furiosa_opt_sglang.encoder import admit as encoder
 
-        raw = requested(server_args)
+        # Resolution snapshots every option the operator passed before its first rule runs.
+        raw: dict[str, Any] = server_args._raw_input
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
         speculation = Speculations.parse(server_args)
@@ -182,7 +183,7 @@ class Platform(SRTPlatform):
                 "disable_radix_cache",
                 "requires --disable-radix-cache for Llama 3.1 FP8 dynamic",
             )
-        state = recurrent(model_type)
+        state = model_type in ("mamba", "mamba2", "bamba")
         if state:
             _ = Recurrent.parse(server_args)
         if resolved.enable_hierarchical_cache:
@@ -204,14 +205,3 @@ class Platform(SRTPlatform):
         server_args.disable_cuda_graph = True
         server_args.disable_piecewise_cuda_graph = True
         server_args.sampling_backend = "pytorch"
-
-
-def requested(server_args: ServerArgs) -> dict[str, Any]:
-    """The options the operator passed, before resolution rules declared their defaults."""
-    # Resolution snapshots every operator field on the record before its first rule runs.
-    return server_args._raw_input
-
-
-def recurrent(model_type: str) -> bool:
-    """Whether `model_type` keeps recurrent state."""
-    return model_type in ("mamba", "mamba2", "bamba")
