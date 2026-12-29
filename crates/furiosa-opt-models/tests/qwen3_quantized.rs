@@ -98,12 +98,15 @@ fn continues_the_prompt_quantized_at_load() {
         .to_device(&mut device)
         .unwrap();
         runtime().block_on(async {
-            let cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
+            let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
                 let call = batch(&mut device, input, position).await;
-                let tokens = model.forward(&mut device, &[&cache], &call).await.unwrap();
+                let tokens = model
+                    .forward(&mut device, &mut [&mut cache], &call)
+                    .await
+                    .unwrap();
                 selected = token(&mut device, tokens).await;
                 if position + 1 >= QWEN.len() {
                     continued.push(selected);

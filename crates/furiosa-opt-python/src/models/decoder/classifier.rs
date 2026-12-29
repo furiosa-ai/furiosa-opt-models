@@ -168,10 +168,10 @@ impl Classifier {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        mut caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        forward_with(py, self.0.placed()?, device, &caches, batch)
+        forward_with(py, self.0.placed()?, device, &mut caches, batch)
     }
 
     /// Alias for `forward(device, caches, batch)`.
@@ -181,7 +181,7 @@ impl Classifier {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
         self.forward(py, device, caches, batch)

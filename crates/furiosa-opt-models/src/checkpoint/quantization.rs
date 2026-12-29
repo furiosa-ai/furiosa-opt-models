@@ -7,7 +7,7 @@
 //! - Native FP8 and NVFP4 helpers parse codes, channel scales, block-scale grids, and tensor
 //!   scales through [`Loader`].
 //! - Each helper checks headers and returns a [`Reader`], which converts the values and refuses
-//!   those that are not finite or positive when Stage 2 runs it.
+//!   those that are not finite or positive when a transfer runs it.
 
 use std::fmt;
 use std::iter;
@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::quantization::fp8::{Blocks, GROUP};
 use furiosa_opt_std::prelude::*;
-use serde_json::Value;
 
+use super::config::{self, quantization::Scheme};
 use super::{Checkpoint, Children, Loader, Reader, View};
 use crate::Error;
 use crate::tensor::{Dtype, TensorView};
@@ -61,13 +61,14 @@ impl FromStr for Quantization {
 const FUSED: [&[&str]; 2] = [&["q_proj", "k_proj", "v_proj"], &["gate_proj", "up_proj"]];
 
 /// Accepted weight-scale spellings, canonical first: both multiply the E4M3 weight.
-const SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
+pub(crate) const SCALE_SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
+
+/// The largest finite E4M3 value.
+fn largest_code() -> f32 {
+    f8e4m3::from_f32(f32::MAX).to_f32()
+}
 
 const NOT_FINITE: &str = "holds a value that is not finite, so it has no scale";
-
-/// The E4M3 codes of a channel-scaled weight on every chip, and its FP32 row scales on every chip,
-/// each in lane 0 of 8.
-pub(crate) type Quantized = (Vec<f8e4m3>, Vec<f32>);
 
 /// A weight's finite FP32 values in whole rows of `inputs`.
 pub(crate) struct Finite {
@@ -93,6 +94,19 @@ impl Finite {
         Self::magnitude(&self.values)
     }
 
+    /// The E4M3 codes of the rows under `scales`: each value times the reciprocal of its row's scale,
+    /// saturated, to nearest even; a row of scale zero has zero codes.
+    pub(crate) fn codes(&self, scales: &[f32]) -> Vec<f8e4m3> {
+        let largest = largest_code();
+        let rows = self.values.chunks_exact(self.inputs).zip(scales);
+        rows.flat_map(|(row, &scale)| {
+            let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+            row.iter()
+                .map(move |value| f8e4m3::from_f32((value * reciprocal).min(largest).max(-largest)))
+        })
+        .collect()
+    }
+
     fn magnitude(values: &[f32]) -> f32 {
         values
             .iter()
@@ -101,30 +115,16 @@ impl Finite {
 }
 
 impl Quantization {
-    /// The E4M3 codes of `weight` and each row's FP32 scale, as frameworks quantize online: a
-    /// part's scale is its largest magnitude over 448, a tensor's part also covering `fused`, the
-    /// largest magnitude of the weights fused with it. A code is its value times the reciprocal of
-    /// its scale, saturated, to nearest even; a part of zeros has scale zero and zero codes.
-    pub(crate) fn quantize(self, weight: &Finite, fused: f32) -> (Vec<f8e4m3>, Vec<f32>) {
-        let largest = f32::from(f8e4m3::from_f32(f32::MAX));
+    /// Each row's FP32 scale, as frameworks quantize online: a part's largest magnitude over 448, a
+    /// tensor's part also covering `fused`, the largest magnitude of the weights fused with it.
+    pub(crate) fn scales(self, weight: &Finite, fused: f32) -> Vec<f32> {
         let rows = weight.values.chunks_exact(weight.inputs);
-        let scales: Vec<f32> = match self {
-            Self::Fp8PerTensor => vec![weight.largest().max(fused) / largest; rows.len()],
+        match self {
+            Self::Fp8PerTensor => vec![weight.largest().max(fused) / largest_code(); rows.len()],
             Self::Fp8PerChannel => rows
-                .clone()
-                .map(|row| Finite::magnitude(row) / largest)
+                .map(|row| Finite::magnitude(row) / largest_code())
                 .collect(),
-        };
-        let codes = rows
-            .zip(&scales)
-            .flat_map(|(row, &scale)| {
-                let reciprocal = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-                row.iter().map(move |value| {
-                    f8e4m3::from_f32((value * reciprocal).min(largest).max(-largest))
-                })
-            })
-            .collect();
-        (codes, scales)
+        }
     }
 }
 
@@ -139,6 +139,101 @@ pub(crate) fn fp8_block_layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec
             false => 0.0,
         })
         .collect()
+}
+
+/// Where the E4M3 codes and FP32 row scales of a channel-scaled projection come from.
+pub(crate) enum QuantizedSource {
+    /// The checkpoint stores both.
+    Stored {
+        codes: Reader<Vec<f8e4m3>>,
+        scales: Reader<Vec<f32>>,
+    },
+    /// The load computes both from the BF16 weight the checkpoint stores.
+    Online(OnlineQuantizer),
+}
+
+/// A BF16 weight, how a load quantizes it, and the largest magnitudes of the weights fused with it.
+#[derive(Clone)]
+pub(crate) struct OnlineQuantizer {
+    quantization: Quantization,
+    weight: Reader<Finite>,
+    fused: Arc<[Reader<f32>]>,
+}
+
+impl OnlineQuantizer {
+    fn read(&self) -> Result<(Finite, Vec<f32>), Error> {
+        // One sibling's values at a time, and none while the weight's own are held.
+        let mut largest = 0.0f32;
+        for sibling in &*self.fused {
+            largest = largest.max(sibling()?);
+        }
+        let weight = (self.weight)()?;
+        let scales = self.quantization.scales(&weight, largest);
+        Ok((weight, scales))
+    }
+}
+
+impl QuantizedSource {
+    /// The `[Out, In]` projection at `loader`'s current position.
+    pub(crate) fn load<In: AxisName, Out: AxisName>(
+        loader: &mut Loader<'_>,
+    ) -> Result<Self, Error> {
+        let source = loader.source();
+        if let Some(quantization) = source.quantization() {
+            return loader
+                .field("weight", "weight", |l| {
+                    let weight = source.unquantized::<In, Out>(l)?;
+                    Ok(Self::Online(OnlineQuantizer {
+                        quantization,
+                        weight,
+                        fused: Vec::new().into(),
+                    }))
+                })
+                .and_then(|online| online.fused(loader));
+        }
+        let mut children = Children::default();
+        let codes = children.ask(loader.field("weight", "weight", |l| {
+            source.host::<f8e4m3, m![Out, In], m![Out, In]>(l)
+        }))?;
+        let scales = children.ask(loader.field("weight_scale", "weight_scale", |l| {
+            source.host::<f32, m![Out], m![Out]>(l)
+        }))?;
+        let (codes, scales) = children.node(codes.zip(scales))?;
+        Ok(Self::Stored {
+            codes: Arc::new(move || Ok(codes()?.into_vec())),
+            scales: Arc::new(move || Ok(scales()?.into_vec())),
+        })
+    }
+
+    /// This source with the weights fused with the one `loader` is at.
+    fn fused(self, loader: &mut Loader<'_>) -> Result<Self, Error> {
+        Ok(match self {
+            Self::Online(online) if online.quantization == Quantization::Fp8PerTensor => {
+                Self::Online(OnlineQuantizer {
+                    fused: loader.source().fused(loader)?.into(),
+                    ..online
+                })
+            }
+            source => source,
+        })
+    }
+
+    /// Readers of the codes and of the row scales, neither of which holds the other's values.
+    pub(crate) fn readers(self) -> (Reader<Vec<f8e4m3>>, Reader<Vec<f32>>) {
+        match self {
+            Self::Stored { codes, scales } => (codes, scales),
+            Self::Online(online) => {
+                let scaled = online.clone();
+                (
+                    Arc::new(move || {
+                        let (weight, scales) = online.read()?;
+                        Ok(weight.codes(&scales))
+                    }),
+                    Arc::new(move || Ok(scaled.read()?.1)),
+                )
+            }
+        }
+    }
 }
 
 impl View<'_> {
@@ -160,43 +255,6 @@ impl View<'_> {
                 name: name.clone(),
                 reason: NOT_FINITE.into(),
             })
-        }))
-    }
-
-    /// A reader that quantizes `weight` into E4M3 codes and row scales on every chip of `C` as this
-    /// load's quantization says, folding fused sibling projections when tensor-scaled.
-    pub(crate) fn channel_scaled<In: AxisName, Out: AxisName, C: M + 'static>(
-        &self,
-        loader: &mut Loader<'_>,
-        weight: Reader<Finite>,
-    ) -> Result<Reader<Quantized>, Error> {
-        let quantization = self
-            .quantization()
-            .expect("a load quantizes this checkpoint");
-        let fused = match quantization {
-            Quantization::Fp8PerTensor => self.fused(loader)?,
-            Quantization::Fp8PerChannel => Vec::new(),
-        };
-        let name = loader.name();
-        Ok(Arc::new(move || {
-            // One sibling's values at a time, and none while the weight's own are held.
-            let mut largest = 0.0f32;
-            for sibling in &fused {
-                largest = largest.max(sibling()?);
-            }
-            let (codes, scales) = quantization.quantize(&weight()?, largest);
-            let codes = f8e4m3::to_buf(&codes);
-            let codes = TensorView::new(Dtype::F8E4M3, vec![Out::SIZE, In::SIZE], &codes);
-            let scales: Vec<u8> = scales
-                .iter()
-                .flat_map(|scale| scale.to_le_bytes())
-                .collect();
-            let scales = TensorView::new(Dtype::F32, vec![Out::SIZE], &scales);
-            let codes: HostTensor<f8e4m3, m![{ C }, { m![Out, In] }]> =
-                Checkpoint::value::<_, m![Out, In], _>(&codes.expect("a code an element"), &name)?;
-            let scales: HostTensor<f32, m![{ C }, { m![Out, 1 # 8] }]> =
-                Checkpoint::value::<_, m![Out, 1 # 8], _>(&scales.expect("a scale a row"), &name)?;
-            Ok((codes.into_vec(), scales.into_vec()))
         }))
     }
 
@@ -455,24 +513,21 @@ pub(crate) fn read_quantized<R>(
     }
 }
 
-/// Projection weight dtype for `source`: BF16 for encoders and unquantized checkpoints, U8 for
-/// packed NVFP4 codes (W4A4 or W4A16), and F8_E4M3 for all other quantized checkpoints. A decoder
-/// checkpoint that declares its quantization only where the engine does not read it is refused
-/// rather than taken for BF16; the encoder reads no weight the language model's quantization covers.
-pub(crate) fn precision(source: View<'_>, is_encoder: bool) -> Result<Dtype, Error> {
-    if is_encoder {
-        return Ok(Dtype::Bf16);
-    }
-    let declaration = source.declaration()?;
-    if declaration.is_none() && source.quantization().is_none() {
-        return Ok(Dtype::Bf16);
-    }
-    let algo = declaration
-        .and_then(|declared| declared.get("quant_algo"))
-        .and_then(Value::as_str);
-    Ok(match algo {
-        Some("NVFP4" | "W4A16_NVFP4") => Dtype::U8,
-        _ => Dtype::F8E4M3,
+/// The dtype of `source`'s projection weights: that of the scheme its config declares, or E4M3 where
+/// the load quantizes them, else BF16.
+pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
+    let declared = source
+        .declaration()?
+        .map(config::quantization::Quantization::read)
+        .transpose()
+        .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
+    Ok(match (declared, source.quantization()) {
+        (Some(declared), _) => match declared.scheme {
+            Scheme::Nvfp4 => Dtype::U8,
+            Scheme::Block | Scheme::ChannelToken => Dtype::F8E4M3,
+        },
+        (None, Some(_)) => Dtype::F8E4M3,
+        (None, None) => Dtype::Bf16,
     })
 }
 
@@ -513,6 +568,16 @@ mod tests {
         Finite::new(values.collect(), 8).unwrap()
     }
 
+    fn quantize(
+        quantization: Quantization,
+        rows: &[[u16; 8]],
+        fused: f32,
+    ) -> (Vec<f8e4m3>, Vec<f32>) {
+        let weight = weight(rows);
+        let scales = quantization.scales(&weight, fused);
+        (weight.codes(&scales), scales)
+    }
+
     fn bits(scales: &[f32]) -> Vec<u32> {
         scales.iter().map(|scale| scale.to_bits()).collect()
     }
@@ -521,14 +586,14 @@ mod tests {
     /// midpoint rounds as the reciprocal puts it: `0.3046875` under the scale of `1.625` is 88.
     #[test]
     fn quantizes_as_the_frameworks_quantizers() {
-        let (codes, scales) = Quantization::Fp8PerTensor.quantize(&weight(&WEIGHT), 0.0);
+        let (codes, scales) = quantize(Quantization::Fp8PerTensor, &WEIGHT, 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), TENSOR.0.as_flattened());
         assert_eq!(bits(&scales), [TENSOR.1; 4]);
-        let (codes, scales) = Quantization::Fp8PerChannel.quantize(&weight(&WEIGHT), 0.0);
+        let (codes, scales) = quantize(Quantization::Fp8PerChannel, &WEIGHT, 0.0);
         assert_eq!(f8e4m3::to_buf(&codes), CHANNEL.0.as_flattened());
         assert_eq!(bits(&scales), CHANNEL.1);
         let pair = Finite::new(vec![1.625, 0.3046875], 2).unwrap();
-        let (codes, _) = Quantization::Fp8PerTensor.quantize(&pair, 0.0);
+        let codes = pair.codes(&Quantization::Fp8PerTensor.scales(&pair, 0.0));
         assert_eq!(
             f8e4m3::to_buf(&codes),
             f8e4m3::to_buf(&[448.0, 88.0].map(f8e4m3::from_f32))
@@ -538,7 +603,7 @@ mod tests {
     /// A tensor scale covers the weights fused with it; a part of zeros keeps zero codes.
     #[test]
     fn shares_a_tensor_scale_with_fused_weights() {
-        let (codes, scales) = Quantization::Fp8PerTensor.quantize(&weight(&WEIGHT[..1]), 448.0);
+        let (codes, scales) = quantize(Quantization::Fp8PerTensor, &WEIGHT[..1], 448.0);
         assert_eq!(scales, [1.0]);
         let expected: Vec<f8e4m3> = WEIGHT[0]
             .iter()
@@ -547,7 +612,8 @@ mod tests {
         assert_eq!(f8e4m3::to_buf(&codes), f8e4m3::to_buf(&expected));
         let zeros = Finite::new(vec![0.0; 8], 4).unwrap();
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-            let (codes, scales) = quantization.quantize(&zeros, 0.0);
+            let scales = quantization.scales(&zeros, 0.0);
+            let codes = zeros.codes(&scales);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
     }

@@ -1,547 +1,226 @@
-//! The decoder schema that the transformer decoder families share: geometry, rotary part, the
-//! flags their compositions hold fixed, and projection quantization requirements.
+//! What each served decoder's config must declare.
+//!
+//! A size fixes its widths, its norm epsilon and its tying; a feature its kernels do not compute is
+//! refused. A longer declared context is served up to the compiled one.
 
-use super::scaling::{Kind, Spectrum};
-use super::{
-    Disabled, Literal, PerLayer, Positive, Quantization, Scheme, flattened, parse, refuse,
-};
+use super::quantization::{Quantization, Scheme};
+use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
 use crate::checkpoint::View;
-use furiosa_opt_kernels::ops::rotary::PairFrequencies;
+use furiosa_opt_kernels::models::decoder::{Attention, Shape, llama, qwen3};
 use furiosa_opt_std::prelude::AxisName;
-use serde::{Deserialize, de};
-use std::{collections::BTreeMap, io, marker::ConstParamTy, num::NonZeroUsize};
+use serde::Deserialize;
+use serde_json::Value;
 
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct Geometry {
-    pub(crate) hidden_size: NonZeroUsize,
-    #[serde(default)]
-    pub(crate) intermediate_size: usize,
-    pub(crate) num_hidden_layers: NonZeroUsize,
-    pub(crate) num_attention_heads: NonZeroUsize,
-    pub(crate) num_key_value_heads: NonZeroUsize,
-    pub(crate) vocab_size: NonZeroUsize,
-    pub(crate) head_dim: Option<NonZeroUsize>,
-    pub(crate) rms_norm_eps: Option<f32>,
-}
-
-impl Geometry {
-    pub(crate) fn head_dim(&self) -> usize {
-        self.head_dim.map_or_else(
-            || self.hidden_size.get() / self.num_attention_heads.get(),
-            NonZeroUsize::get,
-        )
-    }
-}
-
-/// A decoder's configuration as Transformers' decoder configurations share it, with the fields
-/// only its architecture has in `X`: the geometry every layer has, and each layer type's own.
-#[derive(Debug, Deserialize)]
-#[serde(
-    try_from = "Written<X>",
-    bound(deserialize = "X: de::DeserializeOwned")
-)]
-pub(crate) struct Language<X> {
-    pub(crate) geometry: Geometry,
-    /// Each layer's type, in layer order; empty for a decoder of one layer type.
-    layer_types: Vec<String>,
-    groups: BTreeMap<String, Group>,
-    pub(crate) extra: X,
-}
-
-/// The attention geometry of one type of layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Group {
-    pub(crate) num_key_value_heads: usize,
-    pub(crate) head_dim: usize,
-}
-
-impl<X> Language<X> {
-    /// Each layer's type, in layer order; empty for a decoder of one layer type.
-    pub(crate) fn layer_types(&self) -> &[String] {
-        &self.layer_types
-    }
-
-    /// The geometry of the layers of type `kind`: their own fields over the document's.
-    pub(crate) fn group(&self, kind: &str) -> Group {
-        self.groups.get(kind).copied().unwrap_or(Group {
-            num_key_value_heads: self.geometry.num_key_value_heads.get(),
-            head_dim: self.geometry.head_dim(),
-        })
-    }
-}
-
-/// A decoder configuration as a checkpoint writes it, in either spelling of a layer type's own
-/// geometry.
+/// The fields every served decoder reads.
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "X: de::DeserializeOwned"))]
-struct Written<X> {
-    #[serde(flatten, deserialize_with = "flattened")]
-    geometry: Geometry,
-    #[serde(default)]
-    layer_types: Vec<String>,
-    #[serde(default)]
-    per_layer_config: PerLayer,
-    /// The full attention layers' own geometry as Gemma configurations wrote it before
-    /// Transformers 5.15, which writes it per layer instead.
-    num_global_key_value_heads: Option<usize>,
-    global_head_dim: Option<usize>,
-    #[serde(flatten, deserialize_with = "flattened")]
-    extra: X,
-}
-
-/// The fields a type of layer may set for itself.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Own {
-    num_key_value_heads: Option<usize>,
+struct Config {
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
     head_dim: Option<usize>,
-}
-
-/// The layer type the `global_*` fields describe.
-const GLOBAL: &str = "full_attention";
-
-impl<X> TryFrom<Written<X>> for Language<X> {
-    type Error = String;
-
-    fn try_from(written: Written<X>) -> Result<Self, Self::Error> {
-        if written.layer_types.is_empty() && !written.per_layer_config.is_empty() {
-            return Err(refuse(
-                "per_layer_config without layer_types",
-                "one geometry for every layer",
-            ));
-        }
-        let mut kinds = written.layer_types.clone();
-        kinds.sort();
-        kinds.dedup();
-        let base = (
-            written.geometry.num_key_value_heads.get(),
-            written.geometry.head_dim(),
-        );
-        let mut groups = BTreeMap::new();
-        for kind in kinds {
-            let own = written
-                .per_layer_config
-                .of::<Own>(&written.layer_types, &kind)
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::Unsupported => format!("{}{error}", super::UNSUPPORTED),
-                    _ => error.to_string(),
-                })?;
-            let global = (kind == GLOBAL)
-                .then_some((written.num_global_key_value_heads, written.global_head_dim));
-            let pick =
-                |(name, field): (&str, &str), global: Option<usize>, own, base| match (global, own)
-                {
-                    (Some(global), Some(own)) if global != own => Err(format!(
-                        "{name}: found {global}, but the {kind} layers' {field} is {own}"
-                    )),
-                    (global, own) => Ok(global.or(own).unwrap_or(base)),
-                };
-            let group = Group {
-                num_key_value_heads: pick(
-                    ("num_global_key_value_heads", "num_key_value_heads"),
-                    global.and_then(|global| global.0),
-                    own.as_ref().and_then(|own| own.num_key_value_heads),
-                    base.0,
-                )?,
-                head_dim: pick(
-                    ("global_head_dim", "head_dim"),
-                    global.and_then(|global| global.1),
-                    own.as_ref().and_then(|own| own.head_dim),
-                    base.1,
-                )?,
-            };
-            groups.insert(kind, group);
-        }
-        Ok(Self {
-            geometry: written.geometry,
-            layer_types: written.layer_types,
-            groups,
-            extra: written.extra,
-        })
-    }
-}
-
-/// A checkpoint's unscaled rotary base, for a family whose kernels hold no rescaling of its
-/// frequencies: any other spectrum is refused as unsupported.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(try_from = "Spectrum")]
-pub(crate) struct Rotary(pub(crate) Positive);
-
-impl TryFrom<Spectrum> for Rotary {
-    type Error = String;
-
-    fn try_from(spectrum: Spectrum) -> Result<Self, Self::Error> {
-        match spectrum.kind() == Kind::Default && spectrum.fraction() == 1.0 {
-            true => Ok(Self(spectrum.theta())),
-            false => Err(refuse(
-                format_args!(
-                    "{:?} rotating {} of each head",
-                    spectrum.kind(),
-                    spectrum.fraction()
-                ),
-                "the unscaled spectrum over the whole head",
-            )),
-        }
-    }
-}
-
-/// The feed-forward activation, which the compiled composition fixes to `S`, under either name
-/// Transformers configurations give it.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(from = "Names<S>")]
-pub(crate) struct Activation<const S: &'static str>;
-
-/// The two names of a configuration's activation, each fixed to `S` when given.
-#[derive(Deserialize)]
-struct Names<const S: &'static str> {
-    #[serde(rename = "hidden_act")]
-    _act: Option<Literal<S>>,
-    #[serde(rename = "hidden_activation")]
-    _activation: Option<Literal<S>>,
-}
-
-impl<const S: &'static str> From<Names<S>> for Activation<S> {
-    fn from(_: Names<S>) -> Self {
-        Self
-    }
-}
-
-/// A decoder's schema, with `R` the rotary part its kernels hold: [`Rotary`] for an unscaled
-/// base, or a [`Spectrum`].
-#[derive(Clone, Debug, Deserialize)]
-#[serde(bound(deserialize = "R: de::DeserializeOwned"))]
-pub(crate) struct Config<R = Rotary> {
-    #[serde(flatten, deserialize_with = "flattened")]
-    pub(crate) geometry: Geometry,
-    #[serde(flatten, deserialize_with = "flattened")]
-    pub(crate) rotary: R,
-    #[serde(flatten, deserialize_with = "super::declared")]
-    pub(crate) max_position_embeddings: NonZeroUsize,
-    #[serde(flatten, deserialize_with = "flattened")]
-    pub(crate) activation: Activation<"silu">,
+    vocab_size: usize,
+    rms_norm_eps: f64,
+    hidden_act: String,
     #[serde(default)]
-    pub(crate) attention_bias: Disabled,
+    tie_word_embeddings: bool,
     #[serde(default)]
-    pub(crate) mlp_bias: Disabled,
-    pub(crate) tie_word_embeddings: Option<bool>,
-    pub(crate) sliding_window: Option<NonZeroUsize>,
-    pub(crate) quantization_config: Option<super::Quantization>,
+    attention_bias: bool,
+    #[serde(default)]
+    mlp_bias: bool,
+    #[serde(default)]
+    use_sliding_window: bool,
+    sliding_window: Option<usize>,
 }
 
-/// What a checkpoint declares about the weights its projections store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
-pub(crate) enum Requirement {
-    /// BF16 weights, which no quantization declares.
-    Unquantized,
-    /// Quantized weights whose projections read their scales from their tensors alone.
-    Undeclared,
-    /// Quantized weights that the checkpoint's `quantization_config` declares this way.
-    Declared(Scheme),
+impl Config {
+    /// Checks the fields that `N` layers over axes `S` fix, whose norms add the epsilon of bits
+    /// `epsilon` and whose head reads the embedding's table when `tied`.
+    fn check<S: Shape, const N: usize>(&self, epsilon: usize, tied: bool) -> Result<(), Refusal> {
+        let heads = <S::First as Attention>::Heads::SIZE;
+        // Transformers derives an absent `head_dim` from the hidden width.
+        let head = self
+            .head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads.max(1));
+        for (field, found, compiled) in [
+            ("hidden_size", self.hidden_size, S::Hidden::SIZE),
+            (
+                "intermediate_size",
+                self.intermediate_size,
+                S::Intermediate::SIZE,
+            ),
+            ("num_hidden_layers", self.num_hidden_layers, N),
+            ("num_key_value_heads", self.num_key_value_heads, heads),
+            (
+                "num_attention_heads",
+                self.num_attention_heads,
+                S::Queries::SIZE,
+            ),
+            ("head_dim", head, <S::First as Attention>::Head::SIZE),
+        ] {
+            fixed(field, found, compiled)?;
+        }
+        let rows = S::Compiled::SIZE;
+        if !(1..=rows).contains(&self.vocab_size) {
+            return Err(Refusal::Unsupported(format!(
+                "vocab_size: found {}, compiled {rows} rows at most",
+                self.vocab_size
+            )));
+        }
+        let epsilon = f32::from_bits(epsilon as u32);
+        fixed("rms_norm_eps", self.rms_norm_eps as f32, epsilon)?;
+        fixed("hidden_act", self.hidden_act.as_str(), "silu")?;
+        fixed("tie_word_embeddings", self.tie_word_embeddings, tied)?;
+        fixed("attention_bias", self.attention_bias, false)?;
+        fixed("mlp_bias", self.mlp_bias, false)
+    }
 }
 
-impl Requirement {
-    /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it
-    /// declares no quantization, quantized ones only if a load quantizes them, else the ones it
-    /// declares.
+/// Checks the config of a Qwen3 of `N` layers over axes `S`. Its `sliding_window` applies only
+/// where `use_sliding_window` turns it on.
+pub(crate) fn qwen3<S: Shape, const N: usize, const TIED: bool>(
+    config: &Value,
+) -> Result<(), Refusal> {
+    let read: Config = parse(config)?;
+    read.check::<S, N>(qwen3::EPSILON, TIED)?;
+    fixed("use_sliding_window", read.use_sliding_window, false)?;
+    // The load binds this spectrum, so one it cannot bind is refused before a weight is read.
+    let spectrum = Rotary::read(config)?;
+    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
+}
+
+/// Checks the config of a model of Llama's tree, of `N` layers over axes `S`.
+pub(crate) fn llama<S: Shape, const N: usize>(config: &Value) -> Result<(), Refusal> {
+    let read: Config = parse(config)?;
+    read.check::<S, N>(llama::EPSILON, false)?;
+    fixed("sliding_window", read.sliding_window, None)?;
+    let spectrum = Rotary::read(config)?;
+    spectrum.bind::<<S::First as Attention>::Head>().map(drop)
+}
+
+/// Refuses a rescaled rotary spectrum, which a model whose rotary table is unscaled cannot hold.
+pub(crate) fn unscaled(config: &Value) -> Result<(), Refusal> {
+    Rotary::read(config)?.unscaled().map(drop)
+}
+
+/// The weights a decoder's projections read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projections {
+    /// BF16 weights as stored.
+    Dense,
+    /// BF16 weights that the load quantizes.
+    AtLoad,
+    /// Weights the checkpoint stores quantized by a scheme.
+    Stored(Scheme),
+}
+
+impl Projections {
+    /// Refuses `source` unless it holds these weights and its load quantizes them as they need.
     pub(crate) fn admits(self, source: View<'_>) -> Result<(), Error> {
         const DECLARED: &str = "config.json:quantization_config";
-        let declared = (source.declaration()?)
-            .map(parse::<Quantization>)
+        let declared = source
+            .declaration()?
+            .map(Quantization::read)
             .transpose()
-            .map_err(|error| {
-                let (name, reason) = (DECLARED.into(), error.to_string());
-                match error.kind() {
-                    io::ErrorKind::Unsupported => Error::Unsupported { name, reason },
-                    _ => Error::InvalidData { name, reason },
-                }
-            })?;
-        let refused = |name: &str, reason: String| {
+            .map_err(|refusal| refusal.at(DECLARED))?;
+        let unsupported = |name: &str, reason: String| {
             Err(Error::Unsupported {
                 name: name.into(),
                 reason,
             })
         };
-        let held = match self {
-            Self::Unquantized => "BF16 projections".to_owned(),
-            Self::Undeclared => "projections a load quantizes from BF16".to_owned(),
-            Self::Declared(scheme) => format!("{scheme:?} projections"),
-        };
-        match (
-            self,
-            declared.map(|declared| declared.scheme),
-            source.quantization(),
-        ) {
-            (Self::Unquantized, None, None) | (Self::Undeclared, None, Some(_)) => Ok(()),
-            (Self::Declared(expected), Some(scheme), None) if expected == scheme => Ok(()),
-            (Self::Declared(_), None, None) => {
-                refused(DECLARED, format!("missing, the line holds {held}"))
+        let scheme = declared.as_ref().map(|declared| declared.scheme);
+        match (self, scheme, source.quantization()) {
+            (Self::Dense, None, None) | (Self::AtLoad, None, Some(_)) => return Ok(()),
+            (Self::Stored(compiled), Some(found), None) if compiled == found => {}
+            (_, Some(found), _) => {
+                return unsupported(DECLARED, format!("found {found:?}, compiled {self:?}"));
             }
-            (_, Some(scheme), _) => refused(DECLARED, format!("{scheme:?}, the line holds {held}")),
-            (_, None, Some(_)) => refused(
-                "quantization",
-                format!("a load quantizes the checkpoint, the line holds {held}"),
-            ),
-            (Self::Undeclared, None, None) => refused(
-                "quantization",
-                format!("the checkpoint is read as stored, the line holds {held}"),
-            ),
+            (Self::Stored(_), None, None) => {
+                return unsupported(DECLARED, format!("found none, compiled {self:?}"));
+            }
+            (_, None, Some(_)) => {
+                return unsupported(
+                    "quantization",
+                    format!("the load quantizes the checkpoint, compiled {self:?}"),
+                );
+            }
+            (Self::AtLoad, None, None) => {
+                return unsupported(
+                    "quantization",
+                    format!("the load reads the checkpoint as stored, compiled {self:?}"),
+                );
+            }
         }
+        let Some(declared) = declared else {
+            return Ok(());
+        };
+        // A block-scaled head is quantized too; the other schemes leave it in BF16.
+        let (excluded, kv_cache): (&[&str], _) = match declared.scheme {
+            Scheme::Block => (&[], false),
+            Scheme::ChannelToken => (&["lm_head"], false),
+            Scheme::Nvfp4 => (&["lm_head"], true),
+        };
+        let found: Vec<_> = declared.excluded.iter().map(String::as_str).collect();
+        fixed("excluded modules", found.as_slice(), excluded)
+            .and_then(|()| fixed("kv_cache_scheme", declared.kv_cache, kv_cache))
+            .map_err(|refusal| refusal.at(DECLARED))
     }
-}
-
-/// Binds a checkpoint rotary spectrum to a group's rotated coordinates, refusing layers that
-/// rotate nothing or a spectrum this rotation does not hold.
-pub(crate) fn bind_spectrum<Head: AxisName, R: AxisName>(
-    spectrum: Option<Spectrum>,
-) -> io::Result<PairFrequencies<R>> {
-    let spectrum = spectrum.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "found layers that rotate nothing, compiled {} rotated",
-                R::SIZE
-            ),
-        )
-    })?;
-    spectrum.bind::<Head, R>()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse;
     use super::*;
-    use crate::checkpoint::Checkpoint;
+    use furiosa_opt_kernels::models::decoder::llama::{DEPTH, Dimensions};
     use serde_json::json;
 
-    fn configured(config: serde_json::Value) -> Checkpoint {
-        Checkpoint {
-            configs: [("config.json".into(), config)].into(),
-            ..Default::default()
-        }
+    fn published() -> Value {
+        json!({
+            "model_type": "llama", "hidden_size": 4096, "intermediate_size": 14336,
+            "num_hidden_layers": 32, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "vocab_size": 128256, "hidden_act": "silu", "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 8192, "rope_theta": 500000.0, "rope_scaling": null,
+            "tie_word_embeddings": false, "attention_bias": false, "mlp_bias": false,
+        })
     }
 
-    /// Each layer type's geometry is its own per-layer fields over the document's, with the full
-    /// layers' `global_*` spelling read as theirs; per-layer fields without layer types are refused.
+    /// The published config of a size, whose head width the hidden one implies, is served, and one
+    /// whose value the size fixes otherwise is unsupported by that field.
     #[test]
-    fn reads_each_layer_type_geometry() {
-        #[derive(Debug, Deserialize)]
-        struct Nothing {}
-        let document = |extra: serde_json::Value| {
-            let mut document = json!({
-                "hidden_size": 1024, "num_hidden_layers": 2, "num_attention_heads": 8,
-                "num_key_value_heads": 4, "head_dim": 128, "vocab_size": 8,
-                "layer_types": ["sliding_attention", "full_attention"],
-            });
-            document
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            document
-        };
-        let group = |heads, head_dim| Group {
-            num_key_value_heads: heads,
-            head_dim,
-        };
-        for extra in [
-            json!({"per_layer_config": {"1": {"num_key_value_heads": 2, "head_dim": 256}}}),
-            json!({"num_global_key_value_heads": 2, "global_head_dim": 256}),
+    fn refuses_each_value_the_size_fixes() {
+        llama::<Dimensions, DEPTH>(&published()).unwrap();
+        for (field, value) in [
+            ("hidden_size", json!(2048)),
+            ("intermediate_size", json!(12288)),
+            ("num_hidden_layers", json!(31)),
+            ("num_attention_heads", json!(16)),
+            ("num_key_value_heads", json!(4)),
+            ("head_dim", json!(64)),
+            ("vocab_size", json!(1 << 20)),
+            ("rms_norm_eps", json!(1e-6)),
+            ("hidden_act", json!("gelu")),
+            ("tie_word_embeddings", json!(true)),
+            ("attention_bias", json!(true)),
+            ("mlp_bias", json!(true)),
+            ("sliding_window", json!(4096)),
         ] {
-            let language: Language<Nothing> = parse(&document(extra)).unwrap();
-            assert_eq!(language.group("sliding_attention"), group(4, 128));
-            assert_eq!(language.group("full_attention"), group(2, 256));
-        }
-        let mut lone = document(json!({"per_layer_config": {"1": {"head_dim": 256}}}));
-        lone.as_object_mut().unwrap().remove("layer_types");
-        let error = parse::<Language<Nothing>>(&lone).unwrap_err();
-        assert_eq!(
-            (error.kind(), error.to_string()),
-            (
-                io::ErrorKind::Unsupported,
-                "found per_layer_config without layer_types, compiled one geometry for every layer"
-                    .into()
-            )
-        );
-    }
-
-    /// A decoder config with floating-point fields, as published checkpoints ship it, parses: the
-    /// workspace's `arbitrary_precision` JSON numbers must survive the flattened parts.
-    #[test]
-    fn parses_published_float_fields() {
-        let document = serde_json::from_str::<serde_json::Value>(
-            r#"{"hidden_size": 5120, "intermediate_size": 14336, "num_hidden_layers": 40,
-                "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
-                "vocab_size": 131072, "rms_norm_eps": 1e-05, "rope_theta": 1000000.0,
-                "max_position_embeddings": 1024000, "hidden_act": "silu"}"#,
-        )
-        .unwrap();
-        let decoder: Config = parse(&document).unwrap();
-        assert_eq!(decoder.geometry.rms_norm_eps, Some(1e-5));
-        assert_eq!(decoder.rotary.0.get(), 1e6);
-    }
-
-    /// The activation reads under either name; another activation is unsupported under either,
-    /// named by its key with the compiled one.
-    #[test]
-    fn reads_either_activation_name() {
-        for names in [
-            json!({}),
-            json!({"hidden_act": "silu"}),
-            json!({"hidden_activation": "silu"}),
-            json!({"hidden_act": "silu", "hidden_activation": "silu"}),
-        ] {
-            super::super::parse::<Activation<"silu">>(&names).unwrap();
-        }
-        for (names, reason) in [
-            (
-                json!({"hidden_activation": "gelu_pytorch_tanh"}),
-                r#"hidden_activation: found "gelu_pytorch_tanh", compiled "silu""#,
-            ),
-            (
-                json!({"hidden_act": "gelu", "hidden_activation": "silu"}),
-                r#"hidden_act: found "gelu", compiled "silu""#,
-            ),
-            (
-                json!({"hidden_act": "silu", "hidden_activation": "gelu"}),
-                r#"hidden_activation: found "gelu", compiled "silu""#,
-            ),
-        ] {
-            let error = parse::<Activation<"silu">>(&names).unwrap_err();
-            let refusal = (error.kind(), error.to_string());
-            assert_eq!(
-                refusal,
-                (io::ErrorKind::Unsupported, reason.into()),
-                "{names}"
-            );
-        }
-    }
-
-    /// A family that holds an unscaled base refuses a rescaled or partial spectrum as unsupported,
-    /// in either spelling, naming the spectrum it found.
-    #[test]
-    fn refuses_rescaled_spectra() {
-        let llama3 = json!({
-            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
-            "high_freq_factor": 4.0, "original_max_position_embeddings": 8192,
-        });
-        let mut nested = llama3.clone();
-        nested["rope_theta"] = json!(5e5);
-        let rescaled = "Llama3(Config { factor: Positive(8.0), low: Positive(1.0), \
-                        high: Positive(4.0), original: 8192 }) rotating 1";
-        for (document, found) in [
-            (json!({"rope_theta": 5e5, "rope_scaling": llama3}), rescaled),
-            (json!({"rope_parameters": nested}), rescaled),
-            (
-                json!({"rope_theta": 5e5, "partial_rotary_factor": 0.5}),
-                "Default rotating 0.5",
-            ),
-        ] {
-            let error = parse::<Rotary>(&document).unwrap_err();
-            let reason = format!(
-                "found {found} of each head, compiled the unscaled spectrum over the whole head"
-            );
-            assert_eq!(
-                (error.kind(), error.to_string()),
-                (io::ErrorKind::Unsupported, reason),
-                "{document}"
-            );
-        }
-    }
-
-    /// An absent or null `quantization_config` declares BF16 weights, which BF16 projections read
-    /// as stored and quantized ones only quantized at load; a declared one admits only its own
-    /// forms.
-    #[test]
-    fn admits_absent_and_null_declarations_alike() {
-        use crate::checkpoint::Quantization;
-        let source = |declared: Option<serde_json::Value>| {
-            let mut config = json!({});
-            if let Some(declared) = declared {
-                config["quantization_config"] = declared;
-            }
-            configured(config)
-        };
-        let refused = |result: Result<(), Error>| match result {
-            Err(Error::Unsupported { name, .. }) => name,
-            other => panic!("{other:?} is not `Unsupported`"),
-        };
-        for stored in [source(None), source(Some(serde_json::Value::Null))] {
-            let stored = stored.view();
-            let quantized = stored.quantized(Quantization::Fp8PerChannel).unwrap();
-            assert!(Requirement::Unquantized.admits(stored).is_ok());
-            assert!(Requirement::Undeclared.admits(quantized).is_ok());
-            assert_eq!(
-                refused(Requirement::Unquantized.admits(quantized)),
-                "quantization"
-            );
-            assert_eq!(
-                refused(Requirement::Undeclared.admits(stored)),
-                "quantization"
-            );
-        }
-        let blocks = source(Some(json!({
-            "quant_method": "fp8", "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128], "ignored_layers": ["lm_head"],
-        })));
-        let blocks = blocks.view();
-        let declared = "config.json:quantization_config";
-        for requirement in [Requirement::Unquantized, Requirement::Undeclared] {
-            assert_eq!(refused(requirement.admits(blocks)), declared);
-        }
-        let block = Requirement::Declared(Scheme::Block);
-        assert!(block.admits(blocks).is_ok());
-        match blocks.quantized(Quantization::Fp8PerChannel).err() {
-            Some(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
-            other => panic!("{other:?} is not `InvalidData`"),
-        }
-        match Requirement::Unquantized.admits(source(Some(json!(5))).view()) {
-            Err(Error::InvalidData { name, .. }) => assert_eq!(name, declared),
-            other => panic!("{other:?} is not `InvalidData`"),
-        }
-    }
-
-    /// NVFP4 projections admit only the inputs they read: W4A4 ones quantized, W4A16 ones in BF16.
-    #[test]
-    fn admits_nvfp4_inputs_only_as_declared() {
-        let values = json!({"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16});
-        let source = |algorithm: &str, inputs: serde_json::Value| {
-            let config = json!({"quantization_config": {
-                "quant_method": "modelopt", "quant_algo": algorithm, "ignore": ["lm_head"],
-                "config_groups": {"group_0": {
-                    "targets": ["Linear"], "weights": values, "input_activations": inputs,
-                }},
-            }});
-            configured(config)
-        };
-        let w4a4 = source("NVFP4", values.clone());
-        let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
-        let quantized = Requirement::Declared(Scheme::Nvfp4);
-        let bf16 = Requirement::Declared(Scheme::Nvfp4Bf16);
-        assert!(quantized.admits(w4a4.view()).is_ok());
-        assert!(bf16.admits(w4a16.view()).is_ok());
-        for (requirement, source) in [(quantized, w4a16.view()), (bf16, w4a4.view())] {
-            match requirement.admits(source) {
-                Err(Error::Unsupported { name, .. }) => {
-                    assert_eq!(name, "config.json:quantization_config");
+            let mut config = published();
+            config[field] = value;
+            match llama::<Dimensions, DEPTH>(&config) {
+                Err(Refusal::Unsupported(reason)) => {
+                    assert!(reason.starts_with(field), "{field}: {reason}")
                 }
-                other => panic!("{other:?} is not `Unsupported`"),
+                other => panic!("{field}: {other:?}"),
             }
         }
-    }
-
-    /// An NVFP4 line refuses a checkpoint that declares no quantization, naming its scheme alone.
-    #[test]
-    fn refuses_undeclared_nvfp4() {
-        let source = configured(json!({}));
-        match Requirement::Declared(Scheme::Nvfp4).admits(source.view()) {
-            Err(Error::Unsupported { name, reason }) => assert_eq!(
-                (name.as_str(), reason.as_str()),
-                (
-                    "config.json:quantization_config",
-                    "missing, the line holds Nvfp4 projections"
-                )
-            ),
-            other => panic!("{other:?} is not `Unsupported`"),
-        }
+        let mut config = published();
+        config["rope_theta"] = json!("500000");
+        let malformed = llama::<Dimensions, DEPTH>(&config);
+        assert!(
+            matches!(malformed, Err(Refusal::Invalid(_))),
+            "{malformed:?}"
+        );
     }
 }

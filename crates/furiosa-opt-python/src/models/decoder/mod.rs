@@ -14,7 +14,6 @@ use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Element, Tensor, describe};
 use cache::Table;
 use furiosa_opt_models::{self as models, Dtype, decoder};
-use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyModule, PyRange, PyRangeMethods};
@@ -232,10 +231,10 @@ impl Decoder {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        mut caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        forward_with(py, self.0.placed()?, device, &caches, batch)
+        forward_with(py, self.0.placed()?, device, &mut caches, batch)
     }
 
     /// Alias for `forward(device, caches, batch)`.
@@ -245,7 +244,7 @@ impl Decoder {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
         self.forward(py, device, caches, batch)
@@ -410,10 +409,10 @@ impl CausalLM {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        mut caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
-        forward_with(py, self.0.placed()?, device, &caches, batch)
+        forward_with(py, self.0.placed()?, device, &mut caches, batch)
     }
 
     /// Alias for `forward(device, caches, batch)`.
@@ -423,7 +422,7 @@ impl CausalLM {
         py: Python<'_>,
         device: &Device,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
-        caches: Vec<PyRef<'_, Cache>>,
+        caches: Vec<PyRefMut<'_, Cache>>,
         batch: &Batch,
     ) -> Result<Tensor, Error> {
         self.forward(py, device, caches, batch)
@@ -460,39 +459,12 @@ fn decoder_options(
     opts
 }
 
-/// A model root on a device whose calls run batches on caches.
-trait Run: Send + Sync {
-    async fn run(
-        &self,
-        device: &mut NpuDevice,
-        caches: &[&decoder::Cache],
-        batch: &decoder::Batch,
-    ) -> Result<models::Tensor, models::Error>;
-}
-
-macro_rules! impl_run {
-    ($($root:ident),+) => {$(
-        impl Run for models::$root {
-            async fn run(
-                &self,
-                device: &mut NpuDevice,
-                caches: &[&decoder::Cache],
-                batch: &decoder::Batch,
-            ) -> Result<models::Tensor, models::Error> {
-                self.forward(device, caches, batch).await
-            }
-        }
-    )+};
-}
-
-impl_run!(Decoder, CausalLM, Classifier);
-
 /// Runs `batch` on `caches` with `model`, which lies on `device`.
-fn forward_with<M: Run>(
+fn forward_with<const K: decoder::Kind>(
     py: Python<'_>,
-    model: &RwLock<M>,
+    model: &RwLock<decoder::Model<K>>,
     device: &Device,
-    caches: &[PyRef<'_, Cache>],
+    caches: &mut [PyRefMut<'_, Cache>],
     batch: &Batch,
 ) -> Result<Tensor, Error> {
     let sequences = batch
@@ -505,9 +477,9 @@ fn forward_with<M: Run>(
         batch.position.get().0.clone(),
         sequences,
     )?;
-    let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
+    let mut caches: Vec<_> = caches.iter_mut().map(|cache| &mut cache.0).collect();
     let rows = device.run(py, |Context { device, runtime }| {
-        runtime.block_on(shared(model).run(device, &caches, &batch))
+        runtime.block_on(shared(model).forward(device, &mut caches, &batch))
     })?;
     Ok(Tensor::from_device(rows))
 }

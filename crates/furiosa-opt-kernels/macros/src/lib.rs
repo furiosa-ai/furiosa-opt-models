@@ -16,8 +16,8 @@ use syn::{
 ///
 /// - A type parameter without bounds that a field holds is a child of the tree. One bound by
 ///   `Memory` is the memory of the tree's leaves: `Dram`, or `(Depth<N>, Dram)` for a stack.
-/// - A child is visited under its field's name. `#[transfer(flatten)]` on a field, or on the struct
-///   for all of them, visits it under its parent's; so are the fields of a tuple struct.
+/// - `build` asks for a child under its field's name. `#[transfer(flatten)]` on a field, or on the
+///   struct for all of them, asks for it under its parent's; so are the fields of a tuple struct.
 /// - A `PhantomData` holds nothing, nor does a field marked `#[transfer(skip)]`, which is rebuilt
 ///   by `Default`.
 #[proc_macro_derive(Transfer, attributes(transfer))]
@@ -187,11 +187,7 @@ impl<'a> Tree<'a> {
         let canonical = self.ty(ToTokens::to_token_stream, own);
         let held = self.ty(|child| quote!(#child::In<__X>), held);
         let name = self.name;
-        let (members, segments): (Vec<_>, Vec<_>) = self
-            .children
-            .iter()
-            .map(|child| (&child.member, &child.name))
-            .unzip();
+        let members: Vec<_> = self.children.iter().map(|child| &child.member).collect();
         let types: Vec<_> = self
             .children
             .iter()
@@ -217,15 +213,10 @@ impl<'a> Tree<'a> {
                     visitor: &mut __V,
                 ) -> ::core::result::Result<Self::In<__New>, __V::Error> {
                     ::core::result::Result::Ok(#name {
-                        #(#members: {
-                            #memory::Visitor::enter(visitor, #segments);
-                            let child = <#types as #memory::Transfer>::map::<__Old, __New, __V>(
-                                &from.#members,
-                                visitor,
-                            )?;
-                            #memory::Visitor::leave(visitor);
-                            child
-                        },)*
+                        #(#members: <#types as #memory::Transfer>::map::<__Old, __New, __V>(
+                            &from.#members,
+                            visitor,
+                        )?,)*
                         #(#empty: #values,)*
                     })
                 }
@@ -242,13 +233,11 @@ impl<'a> Tree<'a> {
                     visitor: &mut __V,
                 ) -> ::core::result::Result<(), __V::Error> {
                     #(
-                        #memory::Visitor::enter(visitor, #segments);
                         <#types as #memory::Transfer>::patch::<__Old, __New, __V>(
                             &mut target.#members,
                             &update.#members,
                             visitor,
                         )?;
-                        #memory::Visitor::leave(visitor);
                     )*
                     ::core::result::Result::Ok(())
                 }

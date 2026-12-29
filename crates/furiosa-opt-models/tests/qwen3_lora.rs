@@ -275,22 +275,22 @@ fn adapted_rows_match_merged_weights() {
         .map(|peft| base(&peft.merged(&checkpoint), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
+        let mut cache = Cache::new(&mut device, &model.spec().cache[0], 4).unwrap();
         let call = batch(
             &mut device,
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
         )
         .await;
-        let rows = model.forward(&mut device, &[&cache], &call).await.unwrap();
+        let rows = model.forward(&mut device, &mut [&mut cache], &call).await.unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
                            model: &Decoder<device::Dram>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.spec().cache[0], 4).unwrap();
+            let mut cache = Cache::new(device, &model.spec().cache[0], 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
-            let rows = model.forward(device, &[&cache], &call).await.unwrap();
+            let rows = model.forward(device, &mut [&mut cache], &call).await.unwrap();
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.

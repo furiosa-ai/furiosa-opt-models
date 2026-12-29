@@ -96,7 +96,7 @@ fn measure((repo, revision): (&str, &str)) {
     // Profiling attaches to functions as they load, at their first call.
     let _trace = trace(repo);
     runtime.block_on(async {
-        let cache = Cache::new(&device, spec, blocks * rows).unwrap();
+        let mut cache = Cache::new(&device, spec, blocks * rows).unwrap();
         let zeros = Tensor::<host::Dram>::empty(vec![chunk], Dtype::I32).unwrap();
         let ids = zeros.to_device(&mut device).await.unwrap();
         for (case, cached, tokens, count) in cases {
@@ -123,13 +123,12 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &[&cache], &batch).await?;
+                    let _rows = model
+                        .forward(&mut device, &mut [&mut cache], &batch)
+                        .await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
-                    (device.synchronize().await).map_err(|source| Error::Device {
-                        path: "device".into(),
-                        source,
-                    })
+                    device.synchronize().await.map_err(Error::from)
                 }
                 .instrument(span)
                 .await

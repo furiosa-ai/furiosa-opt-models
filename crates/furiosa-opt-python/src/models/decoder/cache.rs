@@ -223,7 +223,7 @@ impl Window {
 /// The storage of one `Spec`: `count` entries of every layer it lists, on a `Device`. The
 /// framework assigns the entries to sequences.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "furiosa_opt_models.decoder.cache")]
+#[pyclass(module = "furiosa_opt_models.decoder.cache")]
 pub(crate) struct Cache(pub(super) cache::Cache);
 
 #[gen_stub_pymethods]

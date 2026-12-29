@@ -22,7 +22,7 @@ fn dit_is_refused_until_its_root_exists() {
     match Decoder::<host::Storage>::new(&DIT_XL_2_256.checkpoint(), decoder::Options::new()) {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, "Transformer2DModel");
-            assert_eq!(reason, "no model type is implemented");
+            assert_eq!(reason, "no model of this kind is implemented");
         }
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("expected unsupported architecture"),

@@ -1,0 +1,44 @@
+//! H3 execution on the pipeline's original four-chip device context.
+
+pub(crate) use crate::checkpoint::config::minimax_h3::Inputs;
+
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    embeddings::Chips, packing::DEFAULT_GATHER_ROWS,
+};
+use furiosa_opt_kernels::tensor::live::Rows;
+use furiosa_opt_std::prelude::*;
+
+mod audio;
+mod components;
+mod condition;
+mod denoiser;
+mod layout;
+pub(crate) mod model;
+mod request;
+mod text;
+pub(crate) mod video;
+mod weights;
+
+pub(crate) use model::Model;
+pub(crate) use weights::HostWeights;
+
+/// Joined text, audio and video rows of one chip.
+type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
+type KeySpans = Rows<20>;
+type TextRows = Rows<512>;
+type AudioRows = Rows<128>;
+type VideoRows = Rows<9344>;
+
+/// Bytes a chip of `device` gives up for one allocation of each of `sizes`, which count every chip.
+fn occupied(device: &Device, sizes: impl IntoIterator<Item = usize>) -> usize {
+    let alignment = device.memory().alignment();
+    let chip = |size: usize| (size / Chips::SIZE).next_multiple_of(alignment);
+    sizes.into_iter().map(chip).sum()
+}
+
+/// `host` once for each chip.
+fn replicate<D: MaterializableScalar, E: M>(
+    host: HostTensor<D, E>,
+) -> HostTensor<D, m![{ Chips }, { E }]> {
+    HostTensor::from_vec(host.into_vec().repeat(Chips::SIZE))
+}

@@ -1,0 +1,129 @@
+//! The element types of tensors.
+
+use std::any::TypeId;
+use std::{fmt, io};
+
+use furiosa_opt_std::prelude::{Scalar, bf16, f8e4m3};
+
+/// The type of a tensor's elements, displayed as a safetensors header spells it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    Bool,
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    U64,
+    I64,
+    F8E4M3,
+    F8E5M2,
+    F16,
+    Bf16,
+    F32,
+    F64,
+}
+
+impl Dtype {
+    /// Bytes one element spans.
+    pub const fn size(self) -> usize {
+        match self {
+            Self::Bool | Self::U8 | Self::I8 | Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::U16 | Self::I16 | Self::F16 | Self::Bf16 => 2,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::U64 | Self::I64 | Self::F64 => 8,
+        }
+    }
+
+    /// Whether a load converts elements of this type to and from FP32.
+    pub(crate) const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::Bf16 | Self::F16)
+    }
+
+    /// The element type a safetensors header declares; one this crate does not name is refused.
+    pub(crate) fn from_safetensors(dtype: safetensors::Dtype) -> io::Result<Self> {
+        Ok(match dtype {
+            safetensors::Dtype::BOOL => Self::Bool,
+            safetensors::Dtype::U8 => Self::U8,
+            safetensors::Dtype::I8 => Self::I8,
+            safetensors::Dtype::U16 => Self::U16,
+            safetensors::Dtype::I16 => Self::I16,
+            safetensors::Dtype::U32 => Self::U32,
+            safetensors::Dtype::I32 => Self::I32,
+            safetensors::Dtype::U64 => Self::U64,
+            safetensors::Dtype::I64 => Self::I64,
+            safetensors::Dtype::F8_E4M3 => Self::F8E4M3,
+            safetensors::Dtype::F8_E5M2 => Self::F8E5M2,
+            safetensors::Dtype::F16 => Self::F16,
+            safetensors::Dtype::BF16 => Self::Bf16,
+            safetensors::Dtype::F32 => Self::F32,
+            safetensors::Dtype::F64 => Self::F64,
+            dtype => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported dtype {dtype:?}"),
+                ));
+            }
+        })
+    }
+}
+
+impl fmt::Display for Dtype {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Bool => "BOOL",
+            Self::U8 => "U8",
+            Self::I8 => "I8",
+            Self::U16 => "U16",
+            Self::I16 => "I16",
+            Self::U32 => "U32",
+            Self::I32 => "I32",
+            Self::U64 => "U64",
+            Self::I64 => "I64",
+            Self::F8E4M3 => "F8_E4M3",
+            Self::F8E5M2 => "F8_E5M2",
+            Self::F16 => "F16",
+            Self::Bf16 => "BF16",
+            Self::F32 => "F32",
+            Self::F64 => "F64",
+        })
+    }
+}
+
+/// Return the storage dtype for supported device scalar types; refuse unsupported scalars.
+pub(crate) fn dtype<D: Scalar>() -> io::Result<Dtype> {
+    [
+        (Dtype::Bf16, TypeId::of::<bf16>()),
+        (Dtype::F16, TypeId::of::<half::f16>()),
+        (Dtype::F32, TypeId::of::<f32>()),
+        (Dtype::I32, TypeId::of::<i32>()),
+        (Dtype::I64, TypeId::of::<i64>()),
+        (Dtype::U8, TypeId::of::<u8>()),
+        (Dtype::F8E4M3, TypeId::of::<f8e4m3>()),
+    ]
+    .into_iter()
+    .find_map(|(dtype, scalar)| (scalar == TypeId::of::<D>()).then_some(dtype))
+    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported tensor scalar"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dtype;
+    use std::io;
+
+    /// Every element type a safetensors header declares keeps its spelling and its width.
+    #[test]
+    fn reads_every_safetensors_dtype() -> io::Result<()> {
+        use safetensors::Dtype::*;
+        for stored in [
+            BOOL, U8, I8, U16, I16, U32, I32, U64, I64, F8_E4M3, F8_E5M2, F16, BF16, F32, F64,
+        ] {
+            let dtype = Dtype::from_safetensors(stored)?;
+            assert_eq!(dtype.to_string(), format!("{stored:?}"));
+            assert_eq!(dtype.size(), stored.size());
+        }
+        Ok(())
+    }
+}

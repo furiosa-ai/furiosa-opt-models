@@ -44,17 +44,19 @@ pub type Text<In = Condition, Out = Width, C = Chips, X = Dram> = split::Biased<
 
 /// FP32 input and coefficient values split into BF16 parts; the result rounds once to BF16.
 /// Its stored matrix is `[Out, In]`; its prepared image is `[2*Out, 2*In]`.
-pub type Input<In, Out = Width, C = Chips, X = Dram> = split::ResidentEmbedding<
-    In,
-    Out,
-    C,
-    Linear<
-        Sides<In>,
-        Stacked<Out>,
+pub type Input<In, Out = Width, C = Chips, X = Dram> = split::Resident<
+    split::Embedding<
+        In,
+        Out,
         C,
-        <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        Linear<
+            Sides<In>,
+            Stacked<Out>,
+            C,
+            <X as Memory>::Tensor<bf16, C, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        >,
+        <X as Memory>::Tensor<f32, C, m![Out]>,
     >,
-    <X as Memory>::Tensor<f32, C, m![Out]>,
 >;
 
 /// Cosines then sines, an FP32 projection, FP32 SiLU, and an FP32 projection. The two projections

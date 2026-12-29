@@ -1,4 +1,4 @@
-//! Stage-1 checkpoint parser: host-only path cursor, strict consumed-key tracking, config lookup,
+//! The checkpoint parser: host-only path cursor, strict consumed-key tracking, config lookup,
 //! tie resolution, and optional delta mode, with no device coupling.
 
 use std::any::{Any, TypeId};
@@ -9,13 +9,13 @@ use std::sync::Arc;
 use furiosa_opt_kernels::tensor::memory::Build;
 use furiosa_opt_std::prelude::{M, MaterializableScalar};
 
-use super::view::Stored;
-use super::{Checkpoint, Children, Load, View};
+use super::transfer::{Source, next_tie};
+use super::{Checkpoint, Children, Load, Stored, View};
 use crate::Error;
-use crate::tensor::{Dtype, Source, TensorView};
+use crate::tensor::{Dtype, TensorView};
 
-/// What Stage 1 returns in place of a tensor's values once it checked the header: a read of them
-/// that Stage 2 runs, which owns a handle to the stored bytes and no copy.
+/// What a parse returns in place of a tensor's values once it checked the header: a read of them
+/// that a transfer runs, which owns a handle to the stored bytes and no copy.
 pub(crate) type Reader<T> = Arc<dyn Fn() -> Result<T, Error> + Send + Sync>;
 
 /// One host-only traversal of a checkpoint's [`View`]: where it is, what it read, which keys are
@@ -29,8 +29,13 @@ pub(crate) struct Loader<'a> {
     optional: bool,
     /// The tree being built: what its children read, and the names some load under.
     children: Children,
-    renames: &'static [(&'static str, &'static str)],
+    renames: Renames,
+    /// The names a model's checkpoint gives the fields of modules several families share.
+    family: Renames,
 }
+
+/// Fields and the checkpoint names they load under.
+type Renames = &'static [(&'static str, &'static str)];
 
 #[derive(Default)]
 struct Cursor {
@@ -46,15 +51,6 @@ struct Cursor {
 struct Ties {
     targets: Vec<String>,
     shared: BTreeMap<(String, TypeId), Box<dyn Any>>,
-    next_group: u64,
-}
-
-impl Ties {
-    fn next_group(&mut self) -> u64 {
-        let group = self.next_group;
-        self.next_group += 1;
-        group
-    }
 }
 
 struct Strict {
@@ -90,6 +86,7 @@ impl<'a> Loader<'a> {
             optional: false,
             children: Children::default(),
             renames: &[],
+            family: &[],
         }
     }
 
@@ -296,13 +293,13 @@ impl<'a> Loader<'a> {
         &mut self,
         build: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Result<T, Error> {
-        self.renamed(&[], build)
+        self.rename(&[], build)
     }
 
     /// [`Self::tree`] whose checkpoint stores each field of `renames` under the name beside it.
-    pub(crate) fn renamed<T>(
+    pub(crate) fn rename<T>(
         &mut self,
-        renames: &'static [(&'static str, &'static str)],
+        renames: Renames,
         build: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Result<T, Error> {
         self.strict(|loader| {
@@ -312,6 +309,15 @@ impl<'a> Loader<'a> {
             loader.renames = outer;
             mem::replace(&mut loader.children, parent).node(tree)
         })
+    }
+
+    /// Runs `visit` where a field of `family` that its module renames loads under the name beside it
+    /// instead.
+    pub(crate) fn family<R>(&mut self, family: Renames, visit: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = mem::replace(&mut self.family, family);
+        let result = visit(self);
+        self.family = outer;
+        result
     }
 
     /// Runs `visit` under strict unused-key accounting when outermost; nested calls just run it.
@@ -550,8 +556,7 @@ impl<'a> Loader<'a> {
         if !self.targets_here() {
             return Ok(source);
         }
-        let group = self.ties.next_group();
-        let source = source.with_tie(group);
+        let source = source.with_tie(next_tie());
         self.ties.shared.insert(key, Box::new(source.clone()));
         Ok(source)
     }
@@ -608,7 +613,13 @@ impl<T: Load> Build<T> for Loader<'_> {
         if self.children.failed.is_some() {
             return None;
         }
-        let rename = self.renames.iter().find(|(field, _)| *field == name);
+        let own = self.renames.iter().find(|(field, _)| *field == name);
+        let rename = own.map(|own| {
+            self.family
+                .iter()
+                .find(|(field, _)| *field == name)
+                .unwrap_or(own)
+        });
         let stored = rename.map_or(name, |(_, stored)| *stored);
         let read = self.field(name, stored, T::load);
         self.children.ask(read).unwrap_or_else(|error| {
@@ -622,19 +633,21 @@ impl<T: Load> Build<T> for Loader<'_> {
 mod tests {
     use super::Loader;
     use crate::Error;
+    use crate::checkpoint::transfer::Source;
     use crate::checkpoint::{Load, View};
-    use crate::tensor::{Dtype, Source, Tensor, host};
+    use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_std::prelude::*;
     use std::collections::BTreeMap;
 
     axes![Head = 4];
     type Leaf = Source<bf16, m![1], m![Head]>;
 
-    /// Stage 1 refuses a tensor of a non-float dtype or of another shape.
+    /// A parse refuses a tensor of a non-float dtype or of another shape.
     #[test]
     fn rejects_invalid_headers() -> Result<(), Error> {
         for (dtype, shape) in [(Dtype::U8, vec![4]), (Dtype::Bf16, vec![2, 2])] {
-            let weight = Tensor::<host::Dram>::empty(shape, dtype)?;
+            let bytes = vec![0; 4 * dtype.size()];
+            let weight = Tensor::<host::Storage>::from_bytes(bytes, shape, dtype)?;
             let tensors = BTreeMap::from([("weight".to_owned(), weight)]);
             let loaded = Loader::new(View::from_tensors(&tensors))
                 .strict(|l| l.field("weight", "weight", Leaf::load));
@@ -650,7 +663,7 @@ mod tests {
     /// leaf's; one of a whole checkpoint needs the config's count.
     #[test]
     fn counts_the_vocabulary_rows_of_an_update() {
-        let tensors = BTreeMap::<String, Tensor<host::Dram>>::new();
+        let tensors = BTreeMap::new();
         let source = View::from_tensors(&tensors);
         let rows = |mut loader: Loader<'_>, rows| loader.vocab_rows(&[rows, Head::SIZE], 8);
         assert_eq!(rows(Loader::delta(source), 6).unwrap(), 6);

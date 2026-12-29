@@ -27,7 +27,7 @@ fn assert_refused(parsed: Result<Decoder<host::Storage>, Error>, architecture: &
     match parsed {
         Err(Error::Unsupported { name, reason }) => {
             assert_eq!(name, architecture);
-            assert_eq!(reason, "no model type is implemented");
+            assert_eq!(reason, "no model of this kind is implemented");
         }
         Err(other) => panic!("{other:?}"),
         Ok(_) => panic!("expected unsupported architecture"),

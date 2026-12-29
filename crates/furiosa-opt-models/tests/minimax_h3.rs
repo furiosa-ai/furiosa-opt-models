@@ -18,15 +18,15 @@ fn refuses_h3_checkpoint() {
     };
     assert!(matches!(
         Decoder::<host::Storage>::new(&source, decoder::Options::new()),
-        Err(Error::Unsupported { name, .. }) if name == "pipeline"
+        Err(Error::Unsupported { name, .. }) if name == "MiniMaxH3Pipeline"
     ));
     assert!(matches!(
         Vision::<host::Storage>::new(&source, encoder::Options::new()),
-        Err(Error::Unsupported { name, .. }) if name == "encoder"
+        Err(Error::Unsupported { name, .. }) if name == "MiniMaxH3Pipeline"
     ));
     assert!(matches!(
         Audio::<host::Storage>::new(&source, encoder::Options::new()),
-        Err(Error::Unsupported { name, .. }) if name == "encoder"
+        Err(Error::Unsupported { name, .. }) if name == "MiniMaxH3Pipeline"
     ));
 }
 

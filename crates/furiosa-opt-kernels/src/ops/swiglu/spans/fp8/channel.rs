@@ -204,31 +204,24 @@ type Region<R, const Q: usize> =
     m![ScratchQuarter = {Q} #{!} 4, R % (R / 8), {Symbol<Inputs<32>>} % 32];
 type Codes<R, const B: usize> = m![1 #{!} (128 / {B}), R % (R / 8), {Symbol<Inputs<B>>} % {B}];
 
-/// Checkpoint output-major codes, reordered without rounding into contiguous DMA panels.
-fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
+/// The codes [`Stored`] holds, output-major as a checkpoint stores them.
+pub type Panelled<H, const B: usize, const N: usize> =
+    m![H, {Symbol<Inputs<B>>} / {B}, Panels = {N}, {Symbol<Inputs<B>>} % {B}];
+
+/// The `N` panels of `B` inputs from `offset` of each owner's 224 in output-major `codes`.
+pub fn panels<H: AxisName, I: AxisName, const B: usize, const N: usize>(
     codes: &[f8e4m3],
     offset: usize,
-) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
+) -> HostTensor<f8e4m3, Panelled<H, B, N>> {
+    const OWNED: usize = 224;
     const {
-        assert!(I::SIZE == 64 * 224 && H::SIZE.is_multiple_of(8));
+        assert!(I::SIZE == 64 * OWNED && H::SIZE.is_multiple_of(8));
     }
-    let mut packed = Vec::with_capacity(N * 64 * H::SIZE * B);
-    for panel in 0..N {
-        for cluster in 0..2 {
-            for output_owner in 0..8 {
-                for input_owner in 0..32 {
-                    for output in 0..H::SIZE / 8 {
-                        let row = output_owner * (H::SIZE / 8) + output;
-                        let input = (cluster * 32 + input_owner) * 224 + offset + panel * B;
-                        packed.extend_from_slice(
-                            &codes[row * I::SIZE + input..row * I::SIZE + input + B],
-                        );
-                    }
-                }
-            }
-        }
-    }
-    HostTensor::from_vec(packed.repeat(Chip::SIZE))
+    HostTensor::from_vec(
+        codes
+            .chunks_exact(OWNED)
+            .flat_map(|owned| owned[offset..][..N * B].iter().copied()),
+    )
 }
 
 /// Queue token scales before packing the normalized rows, and issue the next weight DMA
@@ -632,6 +625,14 @@ mod tests {
     type Input = HbmTensor<f8e4m3, Chip, m![R, I]>;
     type Output = HbmTensor<bf16, Chip, m![{Cluster<I>}, R, H]>;
 
+    fn stored<const B: usize, const N: usize>(
+        codes: &[f8e4m3],
+        offset: usize,
+    ) -> HostTensor<f8e4m3, m![{Chip}, {Stored<H, B, N>}]> {
+        let panels = panels::<H, I, B, N>(codes, offset).into_inner();
+        HostTensor::from(panels.transpose::<m![{Chip}, {Stored<H, B, N>}]>(true))
+    }
+
     #[device(chip = 1)]
     fn staged_products(
         device: &mut Device,
@@ -697,11 +698,11 @@ mod tests {
             H::SIZE * I::SIZE
         ])
         .into_vec();
-        let full = packed_down::<H, I, 64, 3>(&codes, 0)
+        let full = stored::<64, 3>(&codes, 0)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let tail = packed_down::<H, I, 32, 1>(&codes, 192)
+        let tail = stored::<32, 1>(&codes, 192)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
@@ -854,11 +855,11 @@ mod tests {
                 .map(|at| f8e4m3::from_f32(coefficient(at / I::SIZE, at % I::SIZE))),
         )
         .into_vec();
-        let full = packed_down::<H, I, 64, 3>(&codes, 0)
+        let full = stored::<64, 3>(&codes, 0)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let tail = packed_down::<H, I, 32, 1>(&codes, 192)
+        let tail = stored::<32, 1>(&codes, 192)
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();

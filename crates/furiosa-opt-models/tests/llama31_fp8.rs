@@ -64,7 +64,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
             ] {
                 let count = (prompt.len() + expected.len()).div_ceil(16);
                 let blocks: Vec<u32> = (0..count as u32).rev().collect();
-                let cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
+                let mut cache = Cache::new(&device, &model.spec().cache[0], count).unwrap();
                 let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
                 for _ in expected {
                     let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
@@ -81,7 +81,10 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                         adapter: None,
                     };
                     let batch = Batch::new(input, Position::Sequential, vec![sequence]).unwrap();
-                    let output = model.forward(&mut device, &[&cache], &batch).await.unwrap();
+                    let output = model
+                        .forward(&mut device, &mut [&mut cache], &batch)
+                        .await
+                        .unwrap();
                     let output = output.to_host(&mut device).await.unwrap();
                     let selected = i32::from_le_bytes(output.bytes().unwrap().try_into().unwrap());
                     cached += ids.len();

@@ -17,8 +17,8 @@ use furiosa_opt_std::prelude::{
     Resize, Slice, Symbol, m,
 };
 
-/// One signed token, position or segment index per row of `Count`.
-pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
+/// One signed token, position or segment index per row of `Count`, a copy on each chip of `Chip`.
+pub type Ids<Count, Chip = m![1]> = HbmTensor<i32, Chip, m![Count]>;
 
 /// `Count` rows of `Width` features, a copy on each chip of `Chip`.
 pub type Rows<D, Count, Width, Chip = m![1]> = HbmTensor<D, Chip, m![Count, Width]>;
@@ -76,22 +76,10 @@ impl<const N: usize, X: Memory> Memory for (Depth<N>, X) {
         X::Tensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>;
 }
 
-/// What walks a weight tree, told of each node it enters and leaves.
-pub trait Visitor {
+/// Makes the leaves of a tree in `New` from those in `Old`.
+pub trait Map<'a, Old: Memory, New: Memory> {
     type Error;
 
-    /// Enters the child `name`, empty for one that stands for its parent.
-    fn enter(&mut self, name: &'static str);
-
-    /// Enters element `index` of an array.
-    fn enter_element(&mut self, index: usize);
-
-    /// Leaves the node entered last.
-    fn leave(&mut self);
-}
-
-/// Makes the leaves of a tree in `New` from those in `Old`.
-pub trait Map<'a, Old: Memory, New: Memory>: Visitor {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a Old::Tensor<D, Chip, Element>,
@@ -99,14 +87,16 @@ pub trait Map<'a, Old: Memory, New: Memory>: Visitor {
 }
 
 /// Updates the leaves of a tree in `Old` in place with those in `New`.
-pub trait Patch<'a, Old: Memory, New: Memory>: Visitor {
+pub trait Patch<'a, Old: Memory, New: Memory> {
+    type Error;
+
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         target: &mut Old::Tensor<D, Chip, Element>,
         update: &'a New::Tensor<D, Chip, Element>,
     ) -> Result<(), Self::Error>;
 
-    /// The error of an update whose current node holds `update` parts where the tree holds `target`.
+    /// The error of an update that holds `update` parts where the tree holds `target`.
     fn mismatch(&mut self, target: usize, update: usize) -> Self::Error;
 }
 
@@ -179,12 +169,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
-        let items = from.iter().enumerate().map(|(index, item)| {
-            visitor.enter_element(index);
-            let item = T::map::<Old, New, V>(item, visitor)?;
-            visitor.leave();
-            Ok(item)
-        });
+        let items = from.iter().map(|item| T::map::<Old, New, V>(item, visitor));
         let items = items.collect::<Result<Vec<_>, V::Error>>()?;
         Ok(items.try_into().ok().expect("one item per element"))
     }
@@ -194,13 +179,8 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
         update: &'a Self::In<New>,
         visitor: &mut V,
     ) -> Result<(), V::Error> {
-        let mut items = target.iter_mut().zip(update).enumerate();
-        items.try_for_each(|(index, (target, update))| {
-            visitor.enter_element(index);
-            T::patch::<Old, New, V>(target, update, visitor)?;
-            visitor.leave();
-            Ok(())
-        })
+        let mut items = target.iter_mut().zip(update);
+        items.try_for_each(|(target, update)| T::patch::<Old, New, V>(target, update, visitor))
     }
 }
 
@@ -212,12 +192,7 @@ impl<T: Transfer> Transfer for Slice<T> {
         from: &'a Self::In<Old>,
         visitor: &mut V,
     ) -> Result<Self::In<New>, V::Error> {
-        let items = from.iter().enumerate().map(|(index, item)| {
-            visitor.enter_element(index);
-            let item = T::map::<Old, New, V>(item, visitor)?;
-            visitor.leave();
-            Ok(item)
-        });
+        let items = from.iter().map(|item| T::map::<Old, New, V>(item, visitor));
         items.collect()
     }
 
@@ -232,13 +207,8 @@ impl<T: Transfer> Transfer for Slice<T> {
         if target.len() != update.len() {
             return Err(visitor.mismatch(target.len(), update.len()));
         }
-        let mut items = target.iter_mut().zip(update.iter()).enumerate();
-        items.try_for_each(|(index, (target, update))| {
-            visitor.enter_element(index);
-            T::patch::<Old, New, V>(target, update, visitor)?;
-            visitor.leave();
-            Ok(())
-        })
+        let mut items = target.iter_mut().zip(update.iter());
+        items.try_for_each(|(target, update)| T::patch::<Old, New, V>(target, update, visitor))
     }
 }
 
@@ -270,17 +240,9 @@ impl<T: Transfer> Transfer for Option<T> {
 /// Takes one layer, by its index, of every leaf of a stack, sharing the stack's storage.
 pub(crate) struct SliceLayer(pub(crate) usize);
 
-impl Visitor for SliceLayer {
+impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     type Error = Infallible;
 
-    fn enter(&mut self, _: &'static str) {}
-
-    fn enter_element(&mut self, _: usize) {}
-
-    fn leave(&mut self) {}
-}
-
-impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
         &mut self,
         from: &'a HbmTensor<D, Chip, m![{ Symbol<Depth<N>> }, { Element }]>,
@@ -289,7 +251,7 @@ impl<'a, const N: usize> Map<'a, (Depth<N>, Dram), Dram> for SliceLayer {
     }
 }
 
-/// Implements [`Transfer`] for tuples, whose elements are visited under their positions.
+/// Implements [`Transfer`] for tuples, whose elements are visited in order.
 macro_rules! tuples {
     ($(($($T:ident $at:tt),*))+) => {$(
         impl<$($T: Transfer),*> Transfer for ($($T,)*) {
@@ -300,12 +262,7 @@ macro_rules! tuples {
                 from: &'a Self::In<Old>,
                 visitor: &mut Via,
             ) -> Result<Self::In<New>, Via::Error> {
-                Ok(($({
-                    visitor.enter(stringify!($at));
-                    let item = $T::map::<Old, New, Via>(&from.$at, visitor)?;
-                    visitor.leave();
-                    item
-                },)*))
+                Ok(($($T::map::<Old, New, Via>(&from.$at, visitor)?,)*))
             }
 
             #[allow(unused_variables)]
@@ -314,11 +271,7 @@ macro_rules! tuples {
                 update: &'a Self::In<New>,
                 visitor: &mut Via,
             ) -> Result<(), Via::Error> {
-                $(
-                    visitor.enter(stringify!($at));
-                    $T::patch::<Old, New, Via>(&mut target.$at, &update.$at, visitor)?;
-                    visitor.leave();
-                )*
+                $($T::patch::<Old, New, Via>(&mut target.$at, &update.$at, visitor)?;)*
                 Ok(())
             }
         }

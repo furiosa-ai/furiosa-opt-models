@@ -471,25 +471,14 @@ where
     }
 }
 
-/// FP32 rows projected with coefficient chunks retained in DM for the whole launch.
-/// Input and coefficient values split into BF16 high/low parts; the offset is added before
-/// the result rounds once to BF16, within 2^-17 of each term.
+/// An [`Embedding`] whose coefficient chunks stay in data memory for the whole launch. The offset
+/// is added before the result rounds once to BF16, within 2^-17 of each term.
 #[derive(DeviceSend, Transfer)]
-pub struct ResidentEmbedding<
-    In: AxisName,
-    Out: AxisName,
-    X: M = m![1],
-    Matrix = Linear<Sides<In>, Stacked<Out>, X>,
-    Offset = HbmTensor<f32, X, m![Out]>,
-> {
-    pub weight: Matrix,
-    pub bias: Offset,
-    pub shape: PhantomData<fn() -> (In, Out, X)>,
-}
+pub struct Resident<Embedding>(pub Embedding);
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Coefficients, Offset>
     Module<&'x HbmTensor<f32, X, m![R, In]>>
-    for ResidentEmbedding<In, Out, X, Linear<Sides<In>, Stacked<Out>, X, Coefficients>, Offset>
+    for Resident<Embedding<In, Out, X, Linear<Sides<In>, Stacked<Out>, X, Coefficients>, Offset>>
 where
     Coefficients: Borrow<HbmTensor<bf16, X, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
     Offset: Borrow<HbmTensor<f32, X, m![Out]>>,
@@ -509,7 +498,8 @@ where
             TrfTensor<bf16, X, Half, Slices<Out>, m![Strip % 8], m![{ S<In> }]>;
         // SAFETY: a stacked output is its sum's part, then its output.
         let stacked = unsafe {
-            self.weight
+            self.0
+                .weight
                 .tensor()
                 .view()
                 .reshape::<X, m![Part, Out, { S<In> }]>()
@@ -521,7 +511,7 @@ where
                     .to_dm(&mut device.tdma)
             };
         let (first, second) = (coefficients(device, 0), coefficients(device, 1));
-        let bias: &HbmTensor<f32, X, m![Out]> = self.bias.borrow();
+        let bias: &HbmTensor<f32, X, m![Out]> = self.0.bias.borrow();
         let bias: Feature<f32, Out, X> = bias.view().to_dm(&mut device.tdma);
         let bias: Operand<Out, X> = device
             .sub

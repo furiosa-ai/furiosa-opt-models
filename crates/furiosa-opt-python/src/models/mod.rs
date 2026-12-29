@@ -52,21 +52,15 @@ pub(crate) use decoder::{Adapter, CausalLM, Classifier, Decoder, Quantization};
 pub(crate) use diffusion::Diffusion;
 pub(crate) use encoder::{Audio, Vision};
 
-/// The tensors of a `replace` or `overwrite` by their checkpoint names, all in one memory: stored
-/// ones as they are, or, once one lies in `host.Dram`, a snapshot of each there.
-enum Updates {
-    Storage(BTreeMap<String, models::Tensor<models::host::Storage>>),
-    Dram(BTreeMap<String, models::Tensor<models::host::Dram>>),
-}
+/// The tensors of a `replace` or `overwrite` by their checkpoint names: stored ones as they are, and
+/// a snapshot of each in `host.Dram`.
+struct Updates(BTreeMap<String, models::Tensor<models::host::Storage>>);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Updates {
     type Error = PyErr;
 
     fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        if let Ok(stored) = named_tensors(&object, |tensor| tensor.as_storage().cloned()) {
-            return Ok(Self::Storage(stored));
-        }
-        named_tensors(&object, |tensor| Ok(tensor.snapshot(object.py())?)).map(Self::Dram)
+        named_tensors(&object, |tensor| Ok(tensor.snapshot(object.py())?)).map(Self)
     }
 }
 
@@ -215,21 +209,13 @@ macro_rules! updates {
                     Tier::Storage(_) => return Err(unloaded(Self::KIND)),
                     Tier::Host(model) => {
                         Device::refuse(device, Self::KIND)?;
-                        let next = py.detach(|| match updates {
-                            Updates::Storage(updates) => shared(model).replace(updates),
-                            Updates::Dram(updates) => shared(model).replace(updates),
-                        })?;
+                        let next = py.detach(|| shared(model).replace(&updates.0))?;
                         Tier::Host(RwLock::new(next))
                     }
                     Tier::Device(model) => {
                         let device = Device::require(device, Self::KIND)?;
-                        let next = device.run(py, |context| match updates {
-                            Updates::Storage(updates) => {
-                                shared(model).replace(&mut context.device, updates)
-                            }
-                            Updates::Dram(updates) => {
-                                shared(model).replace(&mut context.device, updates)
-                            }
+                        let next = device.run(py, |context| {
+                            shared(model).replace(&mut context.device, &updates.0)
                         })?;
                         Tier::Device(RwLock::new(next))
                     }
@@ -249,20 +235,13 @@ macro_rules! updates {
                         Device::refuse(device, Self::KIND)?;
                         py.detach(|| {
                             let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                            match updates {
-                                Updates::Storage(updates) => model.overwrite(updates),
-                                Updates::Dram(updates) => model.overwrite(updates),
-                            }
+                            model.overwrite(&updates.0)
                         })?;
                     }
                     Tier::Device(model) => {
                         Device::require(device, Self::KIND)?.run(py, |context| {
                             let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                            let device = &mut context.device;
-                            match updates {
-                                Updates::Storage(updates) => model.overwrite(device, updates),
-                                Updates::Dram(updates) => model.overwrite(device, updates),
-                            }
+                            model.overwrite(&mut context.device, &updates.0)
                         })?;
                     }
                 }
@@ -301,21 +280,17 @@ mod tests {
                 (py.eval(code, Some(&scope), None).unwrap()).extract::<Updates>()
             };
             let stored = c"{'w': Tensor.from_bytes('uint8', [2], b'ab')}";
-            let Updates::Storage(updates) = read(stored).unwrap() else {
-                panic!("stored tensors stay stored");
-            };
+            let Updates(updates) = read(stored).unwrap();
             let tensor = &updates["w"];
             assert_eq!((tensor.shape(), tensor.bytes()), (&[2][..], &b"ab"[..]));
             for code in [
                 c"{'w': Tensor([97, 98], dtype='uint8')}",
                 c"{'w': Tensor([97, 98], dtype='uint8'), 'v': Tensor.from_bytes('uint8', [1], b'a')}",
             ] {
-                let Updates::Dram(updates) = read(code).unwrap() else {
-                    panic!("a host tensor is read in host memory");
-                };
+                let Updates(updates) = read(code).unwrap();
                 let tensor = &updates["w"];
                 assert_eq!(tensor.shape(), [2]);
-                assert_eq!(tensor.bytes().unwrap(), b"ab");
+                assert_eq!(tensor.bytes(), b"ab");
             }
             for refused in [
                 c"None",

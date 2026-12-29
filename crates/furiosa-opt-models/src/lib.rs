@@ -38,26 +38,23 @@
 //!   `furiosa_opt_models` wheel.
 //! - Scheduling, cache block assignment and sampling stay in the framework.
 
-#![feature(adt_const_params, register_tool, unsized_const_params)]
+#![feature(adt_const_params, register_tool)]
 #![register_tool(furiosa_opt)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]
 
 pub mod checkpoint;
 mod error;
-pub(crate) mod model;
+pub(crate) mod models;
 pub(crate) mod registry;
 pub(crate) mod tensor;
-pub(crate) mod work;
 
 pub use checkpoint::{Checkpoint, quantization::Quantization};
 pub use error::Error;
 pub use furiosa_opt_std::prelude::Mapping;
 pub use furiosa_opt_std::runtime::{Prepared, Submitted};
-pub use model::decoder::{Adapter, CausalLM, Classifier, Decoder};
-pub use model::diffusion::Diffusion;
-pub use model::encoder::{Audio, Vision};
-pub use model::{decoder, diffusion, encoder};
-pub use tensor::{
-    Dtype, HostMemory, Memory, Tensor, ToDevice, ToHost, copy, device, host, to_device, to_host,
-};
+pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};
+pub use models::diffusion::Diffusion;
+pub use models::encoder::{Audio, Vision};
+pub use models::{decoder, diffusion, encoder};
+pub use tensor::{Dtype, Memory, Tensor, ToDevice, ToHost, copy, device, host, to_device, to_host};

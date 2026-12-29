@@ -1,6 +1,6 @@
 //! Typed views of the rows a device tensor stores.
 
-use super::{DeviceBuffer, Tensor, axis, device_error, dtype, share};
+use super::{DeviceBuffer, Tensor, axis, dtype, share};
 use crate::Error;
 use furiosa_opt_std::prelude::*;
 use std::{marker::PhantomData, ops::Range, sync::Arc};
@@ -39,9 +39,7 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
             .filter(|&end| end <= buffer.size())
             .ok_or_else(|| invalid("rows exceed device storage"))?;
         Ok(Self {
-            buffer: buffer
-                .alias(rows.start * Self::bytes()..end)
-                .map_err(device_error)?,
+            buffer: buffer.alias(rows.start * Self::bytes()..end)?,
             row: PhantomData,
         })
     }
@@ -86,7 +84,7 @@ mod tests {
     fn refuses_rows_past_their_storage() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let bytes = 4 * Rows::<i32, m![1]>::bytes();
-        let buffer = HbmBuffer::alloc(&device, bytes).map_err(device_error)?;
+        let buffer = HbmBuffer::alloc(&device, bytes)?;
         assert_eq!(Rows::<i32, m![1]>::new(&buffer, 1..4)?.len(), 3);
         for (rows, reason) in [
             (2..5, "rows exceed device storage"),
@@ -109,7 +107,7 @@ mod tests {
     #[test]
     fn maps_rows_of_a_tensor() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let buffer = HbmBuffer::alloc(&device, 32).map_err(device_error)?;
+        let buffer = HbmBuffer::alloc(&device, 32)?;
         let wide = Rows::<i32, m![Width]>::new(&buffer, 0..2)?.into_tensor::<m![1]>()?;
         assert_eq!((wide.shape(), wide.dtype()), (&[2, 4][..], Dtype::I32));
         let element = axis(0, 2).pair(<m![Width]>::to_value());
