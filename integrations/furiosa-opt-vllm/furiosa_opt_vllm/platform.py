@@ -103,7 +103,7 @@ class FuriosaPlatform(Platform):
                 vllm_config.cache_config.mamba_cache_dtype = "float32"
                 vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
             if vllm_config.is_mm_encoder_only:
-                from furiosa_opt_vllm.encoder.admit import verify
+                from furiosa_opt_vllm.encoder.config import verify
 
                 verify(vllm_config)
             else:

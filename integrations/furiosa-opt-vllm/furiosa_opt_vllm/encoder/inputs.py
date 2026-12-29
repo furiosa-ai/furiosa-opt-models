@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 
 import torch
 
@@ -11,18 +11,6 @@ import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
-
-
-class Adapter(Protocol):
-    """A model's processor contract at the vLLM boundary."""
-
-    def prepare_vision(
-        self, feature: MultiModalFeatureSpec, device: engine.Device
-    ) -> engine.encoder.Image: ...
-
-    def prepare_audio(
-        self, feature: MultiModalFeatureSpec, device: engine.Device
-    ) -> engine.encoder.Clip: ...
 
 
 class Positioned:
@@ -56,10 +44,10 @@ class Positioned:
         return engine.encoder.Clip(engine.Tensor.from_dlpack(rows).to_device(device))
 
 
-ADAPTERS: Final[Mapping[str, type[Adapter]]] = {"Gemma4UnifiedForConditionalGeneration": Positioned}
+ADAPTERS: Final = {"Gemma4UnifiedForConditionalGeneration": Positioned}
 
 
-def adapter_for(architectures: Sequence[str]) -> Adapter:
+def adapter_for(architectures: Sequence[str]) -> Positioned:
     """The processor adapter of one of the checkpoint's `architectures`."""
     for architecture in architectures:
         if (adapter := ADAPTERS.get(architecture)) is not None:

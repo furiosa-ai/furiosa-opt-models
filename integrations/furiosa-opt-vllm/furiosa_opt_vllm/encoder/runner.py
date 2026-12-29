@@ -24,8 +24,8 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
-from furiosa_opt_vllm.encoder.adapt import adapter_for
-from furiosa_opt_vllm.encoder.admit import stored
+from furiosa_opt_vllm.encoder.config import stored
+from furiosa_opt_vllm.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
     from vllm.v1.outputs import ModelRunnerOutput
 
-    from furiosa_opt_vllm.encoder.adapt import Adapter
+    from furiosa_opt_vllm.encoder.inputs import Positioned
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -46,7 +46,7 @@ class Media:
     vision: engine.Vision[engine.device.Dram] | None
     audio: engine.Audio[engine.device.Dram] | None
     device: engine.Device
-    adapter: Adapter
+    adapter: Positioned
     # Host rows by hash are both the processed-hash set and the connector's source.
     transfers: dict[str, torch.Tensor] = field(default_factory=dict)
 

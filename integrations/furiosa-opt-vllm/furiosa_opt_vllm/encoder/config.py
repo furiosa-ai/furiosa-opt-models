@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, TypeVar
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint, refusing
-from furiosa_opt_vllm.encoder.adapt import adapter_for
+from furiosa_opt_vllm.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
 
-Stored = TypeVar("Stored")
+T = TypeVar("T")
 
 
 def stored(
@@ -23,9 +23,9 @@ def stored(
     """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
     refusals: list[NotImplementedError] = []
 
-    def served(root: Callable[..., Stored]) -> Stored | None:
+    def served(model: Callable[..., T]) -> T | None:
         try:
-            return root(checkpoint, chips=1)
+            return model(checkpoint, chips=1)
         except NotImplementedError as error:
             refusals.append(error)
             return None
