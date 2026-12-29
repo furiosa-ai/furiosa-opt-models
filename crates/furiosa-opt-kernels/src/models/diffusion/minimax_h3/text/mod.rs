@@ -9,6 +9,7 @@
 
 use crate::Module;
 use crate::models::decoder::{self, form::ShardedAffine};
+pub use crate::models::decoder::{Head, KvHeads};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::{geometry, gqa::causal::Causal},
@@ -168,8 +169,6 @@ pub type Hidden = geometry::Hidden<5120>;
 pub type Intermediate = swiglu::Intermediate<25600>;
 pub type Groups = geometry::QueryGroups<8>;
 pub type QueryWidth = geometry::QueryWidth<8192>;
-pub use decoder::{Head, KvHeads};
-
 pub type KvWidth = geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
 axes![Queries = 64, Vocabulary = 151936];
