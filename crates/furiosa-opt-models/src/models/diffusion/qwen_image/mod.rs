@@ -5,6 +5,8 @@
 //!   order the rotation pairs them.
 //! - [`host`] prepares what depends on the request alone: rotation tables and the modulation of
 //!   every block at every step.
+//! - [`block`] computes the input projections, one block and the velocity head on the device.
+//! - [`denoiser`] places a request on the device and runs the steps over it.
 //!
 //! Source: <https://github.com/huggingface/diffusers/blob/v0.35.1/src/diffusers/models/transformers/transformer_qwenimage.py>
 
@@ -13,7 +15,9 @@ use furiosa_opt_std::prelude::*;
 
 pub use config::{Config, Geometry, Size};
 
+pub mod block;
 pub mod config;
+pub mod denoiser;
 pub mod host;
 pub mod weights;
 
