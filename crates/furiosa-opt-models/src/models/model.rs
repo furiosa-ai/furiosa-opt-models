@@ -99,7 +99,6 @@ impl<State: Lifecycle, X> fmt::Debug for Model<State, X> {
 }
 
 /// What a root of one kind holds in every memory, and how it moves between them and takes updates.
-///
 /// [`Model`] knows the memory, so it passes a device exactly when the root lies on one.
 pub trait Lifecycle: Sized {
     type Spec: fmt::Debug;

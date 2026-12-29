@@ -163,11 +163,8 @@ impl<M: Update> Parameters<M> {
         }
     }
 
-    /// Writes the leaves of `updates` into the loaded parameters in place, refused before a read of
-    /// them while other parameters may alias these.
-    ///
-    /// These stay poisoned unless every write succeeds, so an error or an unwind leaves none to
-    /// serve torn.
+    /// Writes the leaves of `updates` in place, refused while other parameters may alias these; an
+    /// error or an unwind of a write leaves these poisoned, so torn ones are never served.
     pub(crate) fn overwrite(
         &mut self,
         device: &mut Device,
