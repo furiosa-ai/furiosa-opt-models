@@ -15,12 +15,12 @@ use crate::tensor::{Context, Device, Element, Tensor};
 use cache::Table;
 use furiosa_opt_models::{self as models, Dtype, decoder};
 use furiosa_opt_std::prelude::Device as NpuDevice;
-use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyModule, PyRange, PyRangeMethods};
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
-use pyo3_stub_gen::{PyStubType, TypeInfo};
+use pyo3_stub_gen::derive::{
+    gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
+};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::RwLock;
@@ -772,7 +772,7 @@ pub(crate) struct Sequence {
     mask: Py<Mask>,
     /// The appended rows the call returns.
     #[pyo3(get)]
-    keep: Kept,
+    keep: Keep,
     /// Optional LoRA adapter this sequence runs with.
     #[pyo3(get)]
     adapter: Option<Py<Adapter>>,
@@ -782,24 +782,20 @@ pub(crate) struct Sequence {
 #[pymethods]
 impl Sequence {
     /// Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
-    /// the entries `cache` names, a `Table` for each cache of the call. `mask` is causal unless
-    /// given.
+    /// the entries `cache` names, a `Table` for each cache of the call. `mask` is causal and `keep`
+    /// the last row unless given.
     ///
     /// Raises:
     ///     TypeError: `adapter` is not in `device.Dram`.
-    ///     ValueError: `keep` is a range with a step other than 1 or a negative bound.
     #[new]
-    #[pyo3(
-        signature = (len, past, cache, *, mask=None, keep=Kept(decoder::Keep::Last), adapter=None),
-        text_signature = "(len, past, cache, *, mask=None, keep=..., adapter=None)"
-    )]
+    #[pyo3(signature = (len, past, cache, *, mask=None, keep=Keep::Last {}, adapter=None))]
     fn new(
         py: Python<'_>,
         len: usize,
         past: usize,
         cache: Vec<Py<Table>>,
         mask: Option<Py<Mask>>,
-        keep: Kept,
+        keep: Keep,
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None", imports = ("furiosa_opt_models",)))]
         adapter: Option<Py<Adapter>>,
     ) -> PyResult<Self> {
@@ -830,7 +826,7 @@ impl Sequence {
             self.past,
             tables.join(", "),
             self.mask.get().__repr__(),
-            self.keep.describe(),
+            self.keep.__repr__(),
             optional(self.adapter.as_ref().map(|_| "<Adapter>"))
         )
     }
@@ -847,7 +843,7 @@ impl Sequence {
                 .map(|table| table.get().into())
                 .collect(),
             mask: self.mask.get().0.clone(),
-            keep: self.keep.0.clone(),
+            keep: (&self.keep).into(),
             adapter: (self.adapter.as_ref())
                 .map(|adapter| adapter.get().as_device())
                 .transpose()?,
@@ -906,81 +902,42 @@ impl Batch {
     }
 }
 
-/// The appended rows of a request that a call returns; `range(a, b)` returns rows `a` to `b - 1`.
-#[gen_stub_pyclass_enum]
-#[pyclass(
-    frozen,
-    eq,
-    eq_int,
-    rename_all = "SCREAMING_SNAKE_CASE",
-    module = "furiosa_opt_models.decoder"
-)]
-#[derive(Clone, Copy, PartialEq)]
+/// The appended rows of a request that a call returns.
+#[gen_stub_pyclass_complex_enum]
+#[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Keep {
     /// None of them; the call only writes their keys and values.
-    None,
+    Nothing {},
     /// The last one.
-    Last,
+    Last {},
     /// All of them, in position order.
-    All,
+    All {},
+    /// Those from `start` to `stop - 1`, in position order.
+    Range { start: usize, stop: usize },
 }
 
-/// A `Keep`, or the `range` of the rows a request keeps.
-#[derive(Clone, PartialEq)]
-struct Kept(decoder::Keep);
-
-impl Kept {
-    fn describe(&self) -> String {
-        match &self.0 {
-            decoder::Keep::None => "Keep.NONE".to_owned(),
-            decoder::Keep::Last => "Keep.LAST".to_owned(),
-            decoder::Keep::All => "Keep.ALL".to_owned(),
-            decoder::Keep::Range(rows) => format!("range({}, {})", rows.start, rows.end),
+#[gen_stub_pymethods]
+#[pymethods]
+impl Keep {
+    fn __repr__(&self) -> String {
+        match self {
+            Self::Nothing {} => "Keep.Nothing()".to_owned(),
+            Self::Last {} => "Keep.Last()".to_owned(),
+            Self::All {} => "Keep.All()".to_owned(),
+            Self::Range { start, stop } => format!("Keep.Range({start}, {stop})"),
         }
     }
 }
 
-impl<'a, 'py> FromPyObject<'a, 'py> for Kept {
-    type Error = PyErr;
-
-    fn extract(object: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        let Ok(rows) = object.cast::<PyRange>() else {
-            return Ok(Self(match *object.extract::<PyRef<'py, Keep>>()? {
-                Keep::None => decoder::Keep::None,
-                Keep::Last => decoder::Keep::Last,
-                Keep::All => decoder::Keep::All,
-            }));
-        };
-        let row = |bound: isize| usize::try_from(bound).ok();
-        match (rows.step()?, row(rows.start()?), row(rows.stop()?)) {
-            (1, Some(start), Some(stop)) => Ok(Self(decoder::Keep::Range(start..stop))),
-            _ => Err(PyValueError::new_err(
-                "kept rows are a range of consecutive rows",
-            )),
+impl From<&Keep> for decoder::Keep {
+    fn from(keep: &Keep) -> Self {
+        match *keep {
+            Keep::Nothing {} => Self::None,
+            Keep::Last {} => Self::Last,
+            Keep::All {} => Self::All,
+            Keep::Range { start, stop } => Self::Range(start..stop),
         }
-    }
-}
-
-impl<'py> IntoPyObject<'py> for Kept {
-    type Target = PyAny;
-    type Output = Bound<'py, PyAny>;
-    type Error = PyErr;
-
-    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        match self.0 {
-            decoder::Keep::None => Keep::None.into_bound_py_any(py),
-            decoder::Keep::Last => Keep::Last.into_bound_py_any(py),
-            decoder::Keep::All => Keep::All.into_bound_py_any(py),
-            decoder::Keep::Range(rows) => {
-                PyRange::new(py, rows.start.try_into()?, rows.end.try_into()?).map(Bound::into_any)
-            }
-        }
-    }
-}
-
-impl PyStubType for Kept {
-    fn type_output() -> TypeInfo {
-        TypeInfo::unqualified("Keep | range")
     }
 }
 
@@ -1199,34 +1156,28 @@ impl AdapterLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::exceptions::PyTypeError;
     use pyo3::types::PyDict;
 
-    /// Kept rows read as a `Keep` or as a range of consecutive rows; a range with another step or
-    /// a negative bound is refused with `ValueError`, and another value with `TypeError`.
+    /// Kept rows compare by content, match as the variants they are and print as the calls that
+    /// build them.
     #[test]
-    fn reads_kept_rows_as_a_keep_or_a_range() {
+    fn matches_kept_rows() {
         Python::initialize();
         Python::attach(|py| {
             let scope = PyDict::new(py);
             scope.set_item("Keep", py.get_type::<Keep>()).unwrap();
-            let keep = |code: &std::ffi::CStr| {
-                (py.eval(code, Some(&scope), None).unwrap())
-                    .extract::<Kept>()
-                    .map(|Kept(keep)| keep)
-            };
-            assert_eq!(keep(c"Keep.LAST").unwrap(), decoder::Keep::Last);
-            assert_eq!(keep(c"range(1, 3)").unwrap(), decoder::Keep::Range(1..3));
-            for refused in [c"range(0, 4, 2)", c"range(-1, 2)", c"range(0, -1)"] {
-                let error = keep(refused).unwrap_err();
-                assert!(error.is_instance_of::<PyValueError>(py), "{refused:?}");
-                let reason = error.value(py).to_string();
-                assert_eq!(reason, "kept rows are a range of consecutive rows");
-            }
-            let error = keep(c"5").unwrap_err();
-            assert!(error.is_instance_of::<PyTypeError>(py), "{error}");
-            let reason = error.value(py).to_string();
-            assert_eq!(reason, "'int' object cannot be cast as 'Keep'");
+            let code = c"
+values = [Keep.Nothing(), Keep.Last(), Keep.All(), Keep.Range(1, 3), Keep.Range(1, 4)]
+for index, value in enumerate(values):
+    assert [value == other for other in values] == [index == at for at in range(len(values))]
+    assert eval(repr(value)) == value, value
+match values[3]:
+    case Keep.Range(start, stop):
+        assert (start, stop) == (1, 3)
+    case _:
+        raise AssertionError(values[3])
+";
+            py.run(code, Some(&scope), None).unwrap();
         });
     }
 
@@ -1240,7 +1191,7 @@ mod tests {
 decoder = engine.decoder
 tensor = lambda shape, dtype: engine.Tensor.empty(shape, dtype, device=device)
 ids = tensor([2], 'int32')
-sequence = decoder.Sequence(2, 0, [decoder.cache.Table.paged([0])])
+sequence = decoder.Sequence(2, 0, [decoder.cache.Table.Paged([0])])
 decoder.Batch(decoder.Input.ids(tensor([2], 'int32')), [sequence])
 mixed = decoder.Input.mixed(ids, [(1, tensor([1, 4], 'bfloat16'))])
 assert repr(mixed) == 'Input.mixed(<I32 [2]>, [(1, <BF16 [1, 4]>)])', mixed
@@ -1285,7 +1236,7 @@ for take, shape, dtype, reason in (
             c"
 decoder = engine.decoder
 ids = engine.Tensor.empty([2], 'int32', device=device)
-sequence = decoder.Sequence(2, 3, [decoder.cache.Table.paged([0, 1])])
+sequence = decoder.Sequence(2, 3, [decoder.cache.Table.Paged([0, 1])])
 batch = decoder.Batch(decoder.Input.ids(ids), [sequence])
 for one, other in (
     (batch, decoder.Batch(batch.input, [sequence])),
@@ -1296,7 +1247,7 @@ for one, other in (
     assert one == one and one != other, one
 assert repr(batch) == (
     'Batch(input=Input.ids(<I32 [2]>), sequences=[Sequence(len=2, '
-    'past=3, cache=[Table.paged([0, 1])], mask=Mask.causal(), keep=Keep.LAST, '
+    'past=3, cache=[Table.Paged([0, 1])], mask=Mask.causal(), keep=Keep.Last(), '
     'adapter=None)], position=Position.sequential())'
 ), batch
 ",

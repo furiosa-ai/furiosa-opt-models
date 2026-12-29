@@ -103,22 +103,6 @@ class Spec:
         Entries a `Cache` of this spec holds at most, whatever its memory: every layer addresses its
         entries by I32 byte offsets.
         """
-    @staticmethod
-    def paged(
-        layers: typing.Sequence[builtins.int],
-        block_size: builtins.int,
-        block_bytes: builtins.int,
-        window: Window | None = None,
-    ) -> Spec:
-        r"""
-        Keys and values of `layers` in blocks of `block_size` positions, `block_bytes` in one layer,
-        of which each row attends to those in `window`, all of them unless given.
-        """
-    @staticmethod
-    def recurrent(layers: typing.Sequence[builtins.int], state_bytes: builtins.int) -> Spec:
-        r"""
-        Recurrent states of `layers`, `state_bytes` in one layer.
-        """
     def fit(self, bytes_per_chip: builtins.int) -> builtins.int:
         r"""
         Entries whose layers fit `bytes_per_chip` together, `capacity` at most.
@@ -127,7 +111,8 @@ class Spec:
     @typing.final
     class Paged(Spec):
         r"""
-        Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
+        Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer,
+        and a row attends to the positions in `window`, all of them unless given.
         """
 
         __match_args__ = (
@@ -149,7 +134,7 @@ class Spec:
             layers: typing.Sequence[builtins.int],
             block_size: builtins.int,
             block_bytes: builtins.int,
-            window: Window,
+            window: Window = ...,
         ) -> Spec.Paged: ...
 
     @typing.final
@@ -175,19 +160,6 @@ class Table:
     r"""
     The entries of one `Cache` that a sequence reads and writes.
     """
-    @staticmethod
-    def paged(blocks: typing.Sequence[builtins.int]) -> Table:
-        r"""
-        The `blocks` of a paged cache that hold the sequence's positions, in position order.
-        """
-    @staticmethod
-    def recurrent(
-        write: typing.Sequence[builtins.int], *, read: builtins.int | None = None
-    ) -> Table:
-        r"""
-        The states of a recurrent cache that the appended tokens `write`, one after the last token
-        or one after each token, starting from the state `read`, or from a zero state.
-        """
     def __repr__(self) -> builtins.str: ...
     @typing.final
     class Paged(Table):
@@ -203,20 +175,20 @@ class Table:
     @typing.final
     class Recurrent(Table):
         r"""
-        The state the appended tokens start from, a zero state for `None`, and the states they
-        write: one after the last token, or one after each token.
+        The states the appended tokens `write`, one after the last token or one after each token,
+        and the state `read` they start from, a zero state for `None`.
         """
 
         __match_args__ = (
-            "read",
             "write",
+            "read",
         )
         @property
-        def read(self) -> builtins.int | None: ...
-        @property
         def write(self) -> builtins.list[builtins.int]: ...
+        @property
+        def read(self) -> builtins.int | None: ...
         def __new__(
-            cls, read: builtins.int | None, write: typing.Sequence[builtins.int]
+            cls, write: typing.Sequence[builtins.int], *, read: builtins.int | None = None
         ) -> Table.Recurrent: ...
 
 @typing_extensions.disjoint_base

@@ -30,33 +30,20 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 pub(crate) enum Table {
     /// The blocks that hold the sequence's positions, in position order.
     Paged { blocks: Vec<u32> },
-    /// The state the appended tokens start from, a zero state for `None`, and the states they
-    /// write: one after the last token, or one after each token.
-    Recurrent { read: Option<u32>, write: Vec<u32> },
+    /// The states the appended tokens `write`, one after the last token or one after each token,
+    /// and the state `read` they start from, a zero state for `None`.
+    #[pyo3(constructor = (write, *, read=None))]
+    Recurrent { write: Vec<u32>, read: Option<u32> },
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Table {
-    /// The `blocks` of a paged cache that hold the sequence's positions, in position order.
-    #[staticmethod]
-    fn paged(blocks: Vec<u32>) -> Self {
-        Self::Paged { blocks }
-    }
-
-    /// The states of a recurrent cache that the appended tokens `write`, one after the last token
-    /// or one after each token, starting from the state `read`, or from a zero state.
-    #[staticmethod]
-    #[pyo3(signature = (write, *, read=None))]
-    fn recurrent(write: Vec<u32>, read: Option<u32>) -> Self {
-        Self::Recurrent { read, write }
-    }
-
     pub(super) fn __repr__(&self) -> String {
         match self {
-            Self::Paged { blocks } => format!("Table.paged({blocks:?})"),
-            Self::Recurrent { read, write } => {
-                format!("Table.recurrent({write:?}, read={})", optional(*read))
+            Self::Paged { blocks } => format!("Table.Paged({blocks:?})"),
+            Self::Recurrent { write, read } => {
+                format!("Table.Recurrent({write:?}, read={})", optional(*read))
             }
         }
     }
@@ -66,7 +53,7 @@ impl From<&Table> for cache::Table {
     fn from(table: &Table) -> Self {
         match table {
             Table::Paged { blocks } => Self::Paged(blocks.clone()),
-            Table::Recurrent { read, write } => Self::Recurrent {
+            Table::Recurrent { write, read } => Self::Recurrent {
                 read: *read,
                 write: write.clone(),
             },
@@ -80,7 +67,9 @@ impl From<&Table> for cache::Table {
 #[pyclass(frozen, eq, module = "furiosa_opt_models.decoder.cache")]
 #[derive(PartialEq)]
 pub(crate) enum Spec {
-    /// Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer.
+    /// Keys and values: an entry is a block of `block_size` positions, `block_bytes` in one layer,
+    /// and a row attends to the positions in `window`, all of them unless given.
+    #[pyo3(constructor = (layers, block_size, block_bytes, window=Window::Full {}))]
     Paged {
         layers: Vec<usize>,
         block_size: usize,
@@ -122,33 +111,6 @@ impl Spec {
         cache::Spec::from(self).capacity()
     }
 
-    /// Keys and values of `layers` in blocks of `block_size` positions, `block_bytes` in one layer,
-    /// of which each row attends to those in `window`, all of them unless given.
-    #[staticmethod]
-    #[pyo3(signature = (layers, block_size, block_bytes, window=None))]
-    fn paged(
-        layers: Vec<usize>,
-        block_size: usize,
-        block_bytes: usize,
-        window: Option<Window>,
-    ) -> Self {
-        Self::Paged {
-            layers,
-            block_size,
-            block_bytes,
-            window: window.unwrap_or(Window::Full {}),
-        }
-    }
-
-    /// Recurrent states of `layers`, `state_bytes` in one layer.
-    #[staticmethod]
-    fn recurrent(layers: Vec<usize>, state_bytes: usize) -> Self {
-        Self::Recurrent {
-            layers,
-            state_bytes,
-        }
-    }
-
     /// Entries whose layers fit `bytes_per_chip` together, `capacity` at most.
     fn fit(&self, bytes_per_chip: usize) -> usize {
         cache::Spec::from(self).fit(bytes_per_chip)
@@ -162,14 +124,14 @@ impl Spec {
                 block_bytes,
                 window,
             } => format!(
-                "Spec.paged({layers:?}, block_size={block_size}, block_bytes={block_bytes}, \
+                "Spec.Paged({layers:?}, block_size={block_size}, block_bytes={block_bytes}, \
                  window={})",
                 window.__repr__()
             ),
             Self::Recurrent {
                 layers,
                 state_bytes,
-            } => format!("Spec.recurrent({layers:?}, state_bytes={state_bytes})"),
+            } => format!("Spec.Recurrent({layers:?}, state_bytes={state_bytes})"),
         }
     }
 }
@@ -354,21 +316,21 @@ mod tests {
             let module = PyModule::new(py, "cache").unwrap();
             register(&module).unwrap();
             let code = c"
-tables = [Table.paged([1]), Table.recurrent([1]), Table.recurrent([1, 2], read=0)]
+tables = [Table.Paged([1]), Table.Recurrent([1]), Table.Recurrent([1, 2], read=0)]
 specs = [
-    Spec.paged([0, 1], 16, 64),
-    Spec.paged([0, 1], 16, 64, Window.Sliding(8)),
-    Spec.recurrent([2], 32),
+    Spec.Paged([0, 1], 16, 64),
+    Spec.Paged([0, 1], 16, 64, Window.Sliding(8)),
+    Spec.Recurrent([2], 32),
 ]
 windows = [Window.Full(), Window.Sliding(8), Window.Sliding(4), Window.Chunked(8)]
 for values in (tables, specs, windows):
     for index, value in enumerate(values):
         assert [value == other for other in values] == [index == at for at in range(len(values))]
         assert eval(repr(value)) == value, value
-assert repr(tables[2]) == 'Table.recurrent([1, 2], read=0)'
+assert repr(tables[2]) == 'Table.Recurrent([1, 2], read=0)'
 match tables[2]:
-    case Table.Recurrent(read, write):
-        assert (read, write) == (0, [1, 2])
+    case Table.Recurrent(write, read):
+        assert (write, read) == ([1, 2], 0)
     case _:
         raise AssertionError(tables[2])
 match specs[1]:
@@ -377,7 +339,7 @@ match specs[1]:
     case _:
         raise AssertionError(specs[1])
 assert specs[0] == Spec.Paged([0, 1], 16, 64, Window.Full())
-assert specs[2] == Spec.Recurrent([2], 32) and specs[2].layers == [2]
+assert specs[2].layers == [2]
 assert (specs[0].entry_bytes, specs[0].total_entry_bytes, specs[0].fit(300)) == (64, 128, 2)
 assert specs[0].capacity == 2**25
 ";
@@ -392,7 +354,7 @@ assert specs[0].capacity == 2**25
         crate::tensor::tests::run_on_device(
             c"
 cache = engine.decoder.cache
-spec = cache.Spec.paged([3, 5], 16, 64)
+spec = cache.Spec.Paged([3, 5], 16, 64)
 pool = engine.Tensor.empty([6, 64], 'uint8', device=device)
 held = cache.Cache.from_layers(spec, [pool[:3], pool[3:]])
 assert (held.spec, len(held), held.count, held.bytes) == (spec, 3, 3, 384)

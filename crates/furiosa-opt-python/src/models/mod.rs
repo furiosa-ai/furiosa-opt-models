@@ -414,7 +414,7 @@ spec = opened[CausalLM].spec
 assert spec == CausalLM(causal).spec != opened[Decoder].spec
 (cache,) = spec.cache
 assert cache.layers == list(range(28))
-assert repr(cache).startswith('Spec.paged([0, 1, '), cache
+assert repr(cache).startswith('Spec.Paged([0, 1, '), cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
 assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
 assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity

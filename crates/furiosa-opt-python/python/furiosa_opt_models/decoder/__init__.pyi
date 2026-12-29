@@ -3,8 +3,9 @@
 
 import builtins
 import collections.abc
-import enum
 import typing
+
+import typing_extensions
 
 import furiosa_opt_models
 from furiosa_opt_models.decoder.cache import Cache
@@ -178,6 +179,55 @@ class Input:
         """
     def __repr__(self) -> builtins.str: ...
 
+@typing_extensions.disjoint_base
+class Keep:
+    r"""
+    The appended rows of a request that a call returns.
+    """
+    def __repr__(self) -> builtins.str: ...
+    @typing.final
+    class Nothing(Keep):
+        r"""
+        None of them; the call only writes their keys and values.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> Keep.Nothing: ...
+
+    @typing.final
+    class Last(Keep):
+        r"""
+        The last one.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> Keep.Last: ...
+
+    @typing.final
+    class All(Keep):
+        r"""
+        All of them, in position order.
+        """
+
+        __match_args__ = ()
+        def __new__(cls) -> Keep.All: ...
+
+    @typing.final
+    class Range(Keep):
+        r"""
+        Those from `start` to `stop - 1`, in position order.
+        """
+
+        __match_args__ = (
+            "start",
+            "stop",
+        )
+        @property
+        def start(self) -> builtins.int: ...
+        @property
+        def stop(self) -> builtins.int: ...
+        def __new__(cls, start: builtins.int, stop: builtins.int) -> Keep.Range: ...
+
 @typing.final
 class Mask:
     r"""
@@ -226,25 +276,6 @@ class Position:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
-class Keep(enum.Enum):
-    r"""
-    The appended rows of a request that a call returns; `range(a, b)` returns rows `a` to `b - 1`.
-    """
-
-    NONE = ...
-    r"""
-    None of them; the call only writes their keys and values.
-    """
-    LAST = ...
-    r"""
-    The last one.
-    """
-    ALL = ...
-    r"""
-    All of them, in position order.
-    """
-
-@typing.final
 class Sequence:
     r"""
     One sequence's slice of a flat `Batch`.
@@ -270,7 +301,7 @@ class Sequence:
         In-step attention visibility mask for this sequence's appended rows.
         """
     @property
-    def keep(self) -> Keep | range:
+    def keep(self) -> Keep:
         r"""
         The appended rows the call returns.
         """
@@ -286,17 +317,16 @@ class Sequence:
         cache: typing.Sequence[furiosa_opt_models.decoder.cache.Table],
         *,
         mask: Mask | None = None,
-        keep: Keep | range = Keep.LAST,
+        keep: Keep = ...,
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
     ) -> Sequence:
         r"""
         Build one sequence slice of `len` tokens after `past` cached ones, which reads and writes
-        the entries `cache` names, a `Table` for each cache of the call. `mask` is causal unless
-        given.
+        the entries `cache` names, a `Table` for each cache of the call. `mask` is causal and `keep`
+        the last row unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
-            ValueError: `keep` is a range with a step other than 1 or a negative bound.
         """
     def __repr__(self) -> builtins.str: ...
 

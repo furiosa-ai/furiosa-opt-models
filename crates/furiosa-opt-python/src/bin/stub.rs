@@ -3,7 +3,7 @@
 //! - The bindings' metadata takes the types of each memory before it is rendered: overloads,
 //!   parameters, return types and generic bases.
 //! - The rendered text takes only what the metadata cannot hold: annotations of `self`, decorators,
-//!   type variables, and the generator's own order and module names.
+//!   type variables, and the names of modules that a class hides.
 
 use pyo3_stub_gen::TypeInfo;
 use pyo3_stub_gen::generate::{
@@ -131,16 +131,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
             text = text.replace("decoder.Sequence", "Sequence");
             // A property `cache` hides the submodule from the annotations of its class.
             text = text.replace("[cache.", "[furiosa_opt_models.decoder.cache.");
-            // The stub writes enums last, but a sequence's default `keep` names one.
-            let start = text
-                .find("\n@typing.final\nclass Keep(")
-                .ok_or_else(|| io::Error::other("missing Keep enum"))?;
-            let enums = text.split_off(start);
-            text = patch(
-                text,
-                "\n@typing.final\nclass Sequence:",
-                &format!("{enums}\n@typing.final\nclass Sequence:"),
-            );
         }
         if submodule == Some("diffusion") {
             text = declare_memory(text, "Denoiser", PLACED);
