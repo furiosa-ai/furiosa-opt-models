@@ -1,20 +1,24 @@
-//! Qwen-Image, text to image: sixty dual-stream blocks over a [`Size`] on two chips.
+//! Qwen-Image, text to image: sixty dual-stream blocks over a [`Size`] on two chips, and the
+//! decoder of its latents.
 //!
-//! - [`config`] checks what a published transformer declares against the size.
+//! - [`config`] checks what a published transformer declares against the size, and what the
+//!   autoencoder does.
 //! - [`weights`] holds the checkpoint's tensors, each chip its share, the head features in the
 //!   order the rotation pairs them.
 //! - [`host`] prepares what depends on the request alone: rotation tables and the modulation of
 //!   every block at every step.
 //! - [`block`] computes the input projections, one block and the velocity head on the device.
 //! - [`denoiser`] places a request on the device and runs the steps over it.
+//! - [`autoencoder`] decodes the last latents to an image.
 //!
 //! Source: <https://github.com/huggingface/diffusers/blob/v0.35.1/src/diffusers/models/transformers/transformer_qwenimage.py>
 
 use crate::tensor::parallel::{Parallel, Parallelism, Part};
 use furiosa_opt_std::prelude::*;
 
-pub use config::{Config, Geometry, Size};
+pub use config::{Autoencoder, Config, Geometry, Size};
 
+pub mod autoencoder;
 pub mod block;
 pub mod config;
 pub mod denoiser;

@@ -1,4 +1,5 @@
-//! What a published Qwen-Image transformer declares, checked against the size that serves it.
+//! What a published Qwen-Image transformer and autoencoder declare, checked against what serves
+//! them.
 
 use super::{AXES, BLOCKS, Caption, HEAD, HEADS, Latent};
 use crate::models::Family;
@@ -111,4 +112,56 @@ where
     Self: Geometry,
 {
     type Hf = Config;
+}
+
+/// The published autoencoder.
+pub struct Autoencoder;
+
+/// What the autoencoder's config declares about its decoder. The means and deviations of the
+/// latents are the pipeline's to apply.
+#[derive(Deserialize)]
+pub struct AutoencoderConfig {
+    base_dim: usize,
+    z_dim: usize,
+    dim_mult: Vec<usize>,
+    num_res_blocks: usize,
+    attn_scales: Vec<f32>,
+    temperal_downsample: Vec<bool>,
+}
+
+impl TryFrom<AutoencoderConfig> for Autoencoder {
+    type Error = io::Error;
+
+    fn try_from(config: AutoencoderConfig) -> io::Result<Self> {
+        let refuse = |key: &str, declared: String, held: &str| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{key}: {declared}, the autoencoder holds {held}"),
+            ))
+        };
+        for (key, declared, held) in [
+            ("base_dim", config.base_dim, 96),
+            ("z_dim", config.z_dim, 16),
+            ("num_res_blocks", config.num_res_blocks, 2),
+        ] {
+            if declared != held {
+                return refuse(key, declared.to_string(), &held.to_string());
+            }
+        }
+        if config.dim_mult != [1, 2, 4, 4] {
+            return refuse("dim_mult", format!("{:?}", config.dim_mult), "[1, 2, 4, 4]");
+        }
+        if !config.attn_scales.is_empty() {
+            return refuse("attn_scales", format!("{:?}", config.attn_scales), "none");
+        }
+        if config.temperal_downsample != [false, true, true] {
+            let declared = format!("{:?}", config.temperal_downsample);
+            return refuse("temperal_downsample", declared, "[false, true, true]");
+        }
+        Ok(Self)
+    }
+}
+
+impl Family for Autoencoder {
+    type Hf = AutoencoderConfig;
 }
