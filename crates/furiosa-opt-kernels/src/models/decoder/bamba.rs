@@ -1,17 +1,15 @@
-//! Bamba, by published size: a size's [`Geometry`] declares its dimensions.
+//! Bamba: a decoder of attention layers and Mamba2 mixers.
 //!
-//! - Every size's layers are attention at [`ATTENTION_LAYERS`] and Mamba2 mixers at every other;
-//!   its attention rotates the first half of each head's features.
+//! - Layers are attention at [`ATTENTION_LAYERS`] and Mamba2 mixers at every other; the attention
+//!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
-use crate::models::decoder::Geometry;
 use crate::models::decoder::mamba::{self, Ids};
 use crate::models::decoder::mamba2;
 use crate::modules::attention;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::{
     self,
-    attention::geometry::{QueryGroups, QueryWidth},
     embedding::Lookup,
     index::{
         gather::{Gather, RowStorage},
@@ -19,13 +17,11 @@ use crate::ops::{
         table::KeyValue,
     },
     linear::Affine,
-    normalization::{Rms, RmsNorm},
+    normalization::Rms,
     pointwise::{activation::Silu, add::Add, multiply::Multiply},
     recurrent::Length,
     rotary::prefix,
 };
-use crate::tensor::Weight;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -112,7 +108,7 @@ pub struct Input<Queries: AxisName, Keys: AxisName, Storage = Cache> {
 pub const ATTENTION_LAYERS: [usize; 3] = [9, 18, 27];
 
 /// `num_hidden_layers`.
-const LAYERS: usize = 32;
+pub const LAYERS: usize = 32;
 
 axes![
     Vocabulary = 128256,
@@ -131,28 +127,5 @@ axes![
     Rotated = 64
 ];
 
-/// A published Bamba checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-/// The attention layers' geometry, which the size's attention decoder template holds.
-impl Geometry for Size<"9B"> {
-    const SIZE: &'static str = "9B";
-    const MODEL_TYPE: &'static str = "bamba";
-    type Queries = QueryWidth<{ AttentionHeads::SIZE * AttentionHead::SIZE }>;
-    type Hidden = Width;
-    type Intermediate = FeedForward;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = QueryGroups<{ AttentionHeads::SIZE / KvHeads::SIZE }>;
-    type Head = AttentionHead;
-    type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> =
-        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}

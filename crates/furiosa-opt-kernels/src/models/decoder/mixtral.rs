@@ -1,10 +1,8 @@
-//! Mixtral, by published size: a size's [`Geometry`] declares its dimensions.
+//! Mixtral: a decoder whose feed-forward routes each row to experts.
 //!
-//! - Every size routes each row to 2 of 8 SwiGLU experts, the row's top two router probabilities
-//!   renormalized.
+//! - Each row goes to 2 of 8 SwiGLU experts, its top two router probabilities renormalized.
 
 use crate::Module;
-use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
@@ -24,10 +22,8 @@ use crate::ops::{
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
-use crate::tensor::Weight;
 use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -175,27 +171,5 @@ impl AxisName for ExpertCount {
 
 axes![Selected = 2];
 
-/// A published Mixtral checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-impl Geometry for Size<"8x7B"> {
-    const SIZE: &'static str = "8x7B";
-    const MODEL_TYPE: &'static str = "mixtral";
-    type Queries = QueryWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> =
-        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}

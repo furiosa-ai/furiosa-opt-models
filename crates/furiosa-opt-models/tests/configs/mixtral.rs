@@ -1,8 +1,8 @@
-//! Mixtral's size parses its published config and refuses what it does not serve.
+//! Mixtral parses its published config and refuses what it does not serve.
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::mixtral::Size;
+use furiosa_opt_kernels::models::decoder::mixtral::MixtralForCausalLM;
 use serde_json::json;
 
 use super::{Published, accepts};
@@ -12,15 +12,15 @@ const MIXTRAL_8X7B: Published = Published::new(
     "fc7ac94680e38d7348cfa806e51218e6273104b0",
 );
 
-/// The size parses its published checkpoint's config.
+/// The model parses its published checkpoint's config.
 #[test]
-fn size_reads_its_published_config() {
-    accepts::<Size<"8x7B">>(&MIXTRAL_8X7B.config()).unwrap();
+fn model_reads_its_published_config() {
+    accepts::<MixtralForCausalLM>(&MIXTRAL_8X7B.config()).unwrap();
 }
 
-/// A config the size does not serve is refused, each case by its kind and reason.
+/// A config the model does not serve is refused, each case by its kind and reason.
 #[test]
-fn size_refuses_what_it_does_not_serve() {
+fn model_refuses_what_it_does_not_serve() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = MIXTRAL_8X7B.config();
     let cases = [
@@ -28,73 +28,73 @@ fn size_refuses_what_it_does_not_serve() {
             "hidden_size",
             json!(6144),
             InvalidData,
-            "hidden_size: 6144, the size 8x7B holds 4096",
+            "hidden_size: 6144, the model holds 4096",
         ),
         (
             "intermediate_size",
             json!(16384),
             InvalidData,
-            "intermediate_size: 16384, the size 8x7B holds 14336",
+            "intermediate_size: 16384, the model holds 14336",
         ),
         (
             "num_hidden_layers",
             json!(56),
             InvalidData,
-            "num_hidden_layers: 56, the size 8x7B holds 32",
+            "num_hidden_layers: 56, the model holds 32",
         ),
         (
             "num_key_value_heads",
             json!(4),
             InvalidData,
-            "num_key_value_heads: 4, the size 8x7B holds 8",
+            "num_key_value_heads: 4, the model holds 8",
         ),
         (
             "num_attention_heads",
             json!(48),
             InvalidData,
-            "num_attention_heads: 48, the size 8x7B holds 32",
+            "num_attention_heads: 48, the model holds 32",
         ),
         (
             "head_dim",
             json!(64),
             InvalidData,
-            "head_dim: 64, the size 8x7B holds 128",
+            "head_dim: 64, the model holds 128",
         ),
         (
             "num_local_experts",
             json!(16),
             InvalidData,
-            "num_local_experts: 16, the size 8x7B holds 8",
+            "num_local_experts: 16, the model holds 8",
         ),
         (
             "num_experts_per_tok",
             json!(1),
             InvalidData,
-            "num_experts_per_tok: 1, the size 8x7B holds 2",
+            "num_experts_per_tok: 1, the model holds 2",
         ),
         (
             "vocab_size",
             json!(32768),
             InvalidData,
-            "vocab_size: 32768, the size compiles 32000 rows",
+            "vocab_size: 32768, the model compiles 32000 rows",
         ),
         (
             "vocab_size",
             json!(0),
             InvalidData,
-            "vocab_size: 0, the size compiles 32000 rows",
+            "vocab_size: 0, the model compiles 32000 rows",
         ),
         (
             "rms_norm_eps",
             json!(1e-6),
             InvalidData,
-            "rms_norm_eps: 0.000001, another than the size's",
+            "rms_norm_eps: 0.000001, another than the model's",
         ),
         (
             "tie_word_embeddings",
             json!(true),
             InvalidData,
-            "tie_word_embeddings: true, the size ties: false",
+            "tie_word_embeddings: true, the model ties: false",
         ),
         (
             "max_position_embeddings",
@@ -124,7 +124,7 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = accepts::<Size<"8x7B">>(&document).unwrap_err();
+        let error = accepts::<MixtralForCausalLM>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }

@@ -1,10 +1,9 @@
-//! OLMoE, by published size: a size's [`Geometry`] declares its dimensions.
+//! OLMoE: a decoder whose feed-forward routes each row to experts.
 //!
-//! - Every size normalizes its queries and keys over their whole projection width, and routes each
-//!   row to 8 of 64 SwiGLU experts, weighed by their router probabilities as they are.
+//! - Queries and keys are normalized over their whole projection width, and each row goes to 8 of
+//!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
 use crate::Module;
-use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
 use crate::modules::feedforward::moe::Reduce;
@@ -24,9 +23,7 @@ use crate::ops::{
     linear::{Affine, Experts},
     normalization::RmsNorm,
 };
-use crate::tensor::Weight;
 use crate::tensor::mapping::Reshape;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -142,27 +139,5 @@ impl AxisName for ExpertCount {
 
 axes![Selected = 8];
 
-/// A published OLMoE checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
 /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-
-impl Geometry for Size<"1B-7B"> {
-    const SIZE: &'static str = "1B-7B";
-    const MODEL_TYPE: &'static str = "olmoe";
-    type Queries = QueryWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = Heads;
-    type Groups = Groups;
-    type Head = Head;
-    type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> =
-        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}

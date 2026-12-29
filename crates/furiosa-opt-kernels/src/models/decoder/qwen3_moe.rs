@@ -1,10 +1,9 @@
-//! Qwen3 MoE, by published size: a size's [`Geometry`] declares its dimensions.
+//! Qwen3 MoE: a decoder whose feed-forward routes each row to experts.
 //!
-//! - Every layer is sparse: a size's `Intermediate` is its experts' width, and every size routes
-//!   each row to 8 of 128 SwiGLU experts, the row's top eight router probabilities renormalized.
-//! - Every size normalizes its queries and keys head by head, over 128-feature heads.
+//! - Every layer is sparse: `Intermediate` is the experts' width, and each row goes to 8 of 128
+//!   SwiGLU experts, its top eight router probabilities renormalized.
+//! - Queries and keys are normalized head by head, over 128-feature heads.
 
-use crate::models::decoder::Geometry;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
 use crate::modules::feedforward::moe::Reduce;
@@ -24,8 +23,6 @@ use crate::ops::{
     normalization::RmsNorm,
     swiglu,
 };
-use crate::tensor::Weight;
-use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -173,47 +170,5 @@ impl<const N: usize> AxisName for Selected<N> {
     const SIZE: usize = N;
 }
 
-/// A published Qwen3 MoE checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
-/// The norm of every Qwen3 MoE size: `rms_norm_eps` 1e-6.
-type MoeNorm<W, X> =
-    RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
+/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-
-impl Geometry for Size<"30B-A3B"> {
-    const SIZE: &'static str = "30B-A3B";
-    const MODEL_TYPE: &'static str = "qwen3_moe";
-    type Queries = QueryWidth<Queries<32>>;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = Heads;
-    type Groups = Groups<Queries<32>, Heads>;
-    type Head = Head;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MoeNorm<W, X>;
-
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Geometry for Size<"235B-A22B"> {
-    const SIZE: &'static str = "235B-A22B";
-    const MODEL_TYPE: &'static str = "qwen3_moe";
-    type Queries = QueryWidth<Queries<64>>;
-    type Hidden = geometry::Hidden<4096>;
-    type Intermediate = swiglu::Intermediate<1536>;
-    type Vocabulary = Vocabulary;
-    type KvHeads = Heads;
-    type Groups = Groups<Queries<64>, Heads>;
-    type Head = Head;
-    type Layers<L> = [L; Self::LAYERS];
-    type Norm<W: AxisName, X: Memory> = MoeNorm<W, X>;
-
-    const LAYERS: usize = 94;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}

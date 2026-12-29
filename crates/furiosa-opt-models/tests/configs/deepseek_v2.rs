@@ -1,8 +1,8 @@
-//! DeepSeek-V2's size parses its published config and refuses what it does not serve.
+//! DeepSeek-V2 parses its published config and refuses what it does not serve.
 
 use std::io;
 
-use furiosa_opt_kernels::models::decoder::deepseek_v2::Size;
+use furiosa_opt_kernels::models::decoder::deepseek_v2::DeepseekV2ForCausalLM;
 use serde_json::json;
 
 use super::{Published, accepts};
@@ -12,23 +12,23 @@ const DEEPSEEK_V2_LITE: Published = Published::new(
     "604d5664dddd88a0433dbae533b7fe9472482de0",
 );
 
-/// The size parses its published checkpoint's config, and the same rotation in Transformers 5's
+/// The model parses its published checkpoint's config, and the same rotation in Transformers 5's
 /// spelling.
 #[test]
-fn size_reads_its_published_config() {
+fn model_reads_its_published_config() {
     let published = DEEPSEEK_V2_LITE.config();
-    accepts::<Size<"Lite">>(&published).unwrap();
+    accepts::<DeepseekV2ForCausalLM>(&published).unwrap();
     let mut respelled = published.clone();
     let mut rope = respelled["rope_scaling"].take();
     rope["rope_type"] = rope["type"].take();
     rope["rope_theta"] = respelled["rope_theta"].take();
     respelled["rope_parameters"] = rope;
-    accepts::<Size<"Lite">>(&respelled).unwrap();
+    accepts::<DeepseekV2ForCausalLM>(&respelled).unwrap();
 }
 
-/// A config the size does not serve is refused, each case by its kind and reason.
+/// A config the model does not serve is refused, each case by its kind and reason.
 #[test]
-fn size_refuses_what_it_does_not_serve() {
+fn model_refuses_what_it_does_not_serve() {
     use io::ErrorKind::{InvalidData, Unsupported};
     let published = DEEPSEEK_V2_LITE.config();
     let cases = [
@@ -36,109 +36,109 @@ fn size_refuses_what_it_does_not_serve() {
             "hidden_size",
             json!(5120),
             InvalidData,
-            "hidden_size: 5120, the size Lite holds 2048",
+            "hidden_size: 5120, the model holds 2048",
         ),
         (
             "intermediate_size",
             json!(12288),
             InvalidData,
-            "intermediate_size: 12288, the size Lite holds 10944",
+            "intermediate_size: 12288, the model holds 10944",
         ),
         (
             "moe_intermediate_size",
             json!(1536),
             InvalidData,
-            "moe_intermediate_size: 1536, the size Lite holds 1408",
+            "moe_intermediate_size: 1536, the model holds 1408",
         ),
         (
             "num_hidden_layers",
             json!(60),
             InvalidData,
-            "num_hidden_layers: 60, the size Lite holds 27",
+            "num_hidden_layers: 60, the model holds 27",
         ),
         (
             "num_key_value_heads",
             json!(128),
             InvalidData,
-            "num_key_value_heads: 128, the size Lite holds 16",
+            "num_key_value_heads: 128, the model holds 16",
         ),
         (
             "num_attention_heads",
             json!(128),
             InvalidData,
-            "num_attention_heads: 128, the size Lite holds 16",
+            "num_attention_heads: 128, the model holds 16",
         ),
         (
             "kv_lora_rank",
             json!(256),
             InvalidData,
-            "kv_lora_rank: 256, the size Lite holds 512",
+            "kv_lora_rank: 256, the model holds 512",
         ),
         (
             "qk_nope_head_dim",
             json!(64),
             InvalidData,
-            "qk_nope_head_dim: 64, the size Lite holds 128",
+            "qk_nope_head_dim: 64, the model holds 128",
         ),
         (
             "qk_rope_head_dim",
             json!(32),
             InvalidData,
-            "qk_rope_head_dim: 32, the size Lite holds 64",
+            "qk_rope_head_dim: 32, the model holds 64",
         ),
         (
             "v_head_dim",
             json!(64),
             InvalidData,
-            "v_head_dim: 64, the size Lite holds 128",
+            "v_head_dim: 64, the model holds 128",
         ),
         (
             "n_routed_experts",
             json!(160),
             InvalidData,
-            "n_routed_experts: 160, the size Lite holds 64",
+            "n_routed_experts: 160, the model holds 64",
         ),
         (
             "n_shared_experts",
             json!(1),
             InvalidData,
-            "n_shared_experts: 1, the size Lite holds 2",
+            "n_shared_experts: 1, the model holds 2",
         ),
         (
             "num_experts_per_tok",
             json!(8),
             InvalidData,
-            "num_experts_per_tok: 8, the size Lite holds 6",
+            "num_experts_per_tok: 8, the model holds 6",
         ),
         (
             "first_k_dense_replace",
             json!(3),
             InvalidData,
-            "first_k_dense_replace: 3, the size Lite holds 1",
+            "first_k_dense_replace: 3, the model holds 1",
         ),
         (
             "vocab_size",
             json!(129280),
             InvalidData,
-            "vocab_size: 129280, the size compiles 102400 rows",
+            "vocab_size: 129280, the model compiles 102400 rows",
         ),
         (
             "vocab_size",
             json!(0),
             InvalidData,
-            "vocab_size: 0, the size compiles 102400 rows",
+            "vocab_size: 0, the model compiles 102400 rows",
         ),
         (
             "rms_norm_eps",
             json!(1e-5),
             InvalidData,
-            "rms_norm_eps: 0.00001, another than the size's",
+            "rms_norm_eps: 0.00001, another than the model's",
         ),
         (
             "tie_word_embeddings",
             json!(true),
             InvalidData,
-            "tie_word_embeddings: true, the size ties: false",
+            "tie_word_embeddings: true, the model ties: false",
         ),
         (
             "max_position_embeddings",
@@ -228,12 +228,12 @@ fn size_refuses_what_it_does_not_serve() {
     for (field, value, kind, reason) in cases {
         let mut document = published.clone();
         document[field] = value;
-        let error = accepts::<Size<"Lite">>(&document).unwrap_err();
+        let error = accepts::<DeepseekV2ForCausalLM>(&document).unwrap_err();
         let refusal = (error.kind(), error.to_string());
         assert_eq!(refusal, (kind, reason.to_string()), "{field}");
     }
     let refused = |document: &serde_json::Value| {
-        let error = accepts::<Size<"Lite">>(document).unwrap_err();
+        let error = accepts::<DeepseekV2ForCausalLM>(document).unwrap_err();
         (error.kind(), error.to_string())
     };
     let yarn = "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN".to_owned();

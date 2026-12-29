@@ -1,12 +1,11 @@
-//! DeepSeek-V2, by published size: a size's [`Geometry`] declares its dimensions.
+//! DeepSeek-V2: a decoder of latent attention and routed experts.
 //!
-//! - Every size's attention is latent: keys and values are read from one compressed row a token
-//!   ([`Latent`]) and a shared rotated key ([`Rotary`]).
-//! - Its first layer's feed-forward is dense; every later one routes each row to 6 of 64 SwiGLU
+//! - Attention is latent: keys and values are read from one compressed row a token ([`Latent`])
+//!   and a shared rotated key ([`Rotary`]).
+//! - The first layer's feed-forward is dense; every later one routes each row to 6 of 64 SwiGLU
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 
 use crate::Module;
-use crate::models::decoder::Geometry;
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -21,16 +20,14 @@ use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::swiglu;
 use crate::ops::{
-    attention::{geometry::QueryGroups, latent},
+    attention::geometry::latent,
     linear::{Affine, Experts},
     normalization::RmsNorm,
     rotary,
 };
-use crate::tensor::Weight;
 use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
-use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -286,29 +283,5 @@ axes![
     Selected = 6
 ];
 
-/// A published DeepSeek-V2 checkpoint size, by its hub spelling.
-pub struct Size<const N: &'static str>;
-
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-
-/// A head's features are its value's (`v_head_dim`), so its heads' together are the output
-/// projection's input; its queries and keys add the rotated features.
-impl Geometry for Size<"Lite"> {
-    const SIZE: &'static str = "Lite";
-    const MODEL_TYPE: &'static str = "deepseek_v2";
-    type Queries = OutputWidth;
-    type Hidden = Hidden;
-    type Intermediate = DenseWidth;
-    type Vocabulary = Vocabulary;
-    type KvHeads = Heads;
-    type Groups = QueryGroups<1>;
-    type Head = Value;
-    type Layers<L> = [L; LAYERS];
-    type Norm<W: AxisName, X: Memory> =
-        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
-
-    const LAYERS: usize = LAYERS;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}

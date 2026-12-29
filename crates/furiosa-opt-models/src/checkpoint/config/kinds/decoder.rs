@@ -672,15 +672,21 @@ pub(crate) mod mistral {
 pub(crate) mod mixtral {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks, Geometry,
-        mixtral::{ExpertCount, Selected, Size},
+        Chunks,
+        mixtral::{
+            ExpertCount, Head, Hidden, Intermediate, KvHeads, LAYERS, MixtralForCausalLM, Queries,
+            Selected, Vocabulary,
+        },
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 
-    /// What a Mixtral checkpoint's config declares that its size fixes, and the features Mixtral
+    /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+    /// What a Mixtral checkpoint's config declares that the model fixes, and the features Mixtral
     /// does not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -706,37 +712,30 @@ pub(crate) mod mixtral {
         _rotary: config::decoder::Rotary,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl Family for MixtralForCausalLM {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows and context, and none of the features Mixtral does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
-            let head = <Self as Geometry>::Head::SIZE;
+            let heads = KvHeads::SIZE;
+            let head = Head::SIZE;
             let fixed = [
-                (
-                    "hidden_size",
-                    config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
-                ),
+                ("hidden_size", config.hidden_size, Hidden::SIZE),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    Queries::SIZE,
                 ),
                 ("head_dim", config.head_dim.unwrap_or(head), head),
                 (
@@ -755,27 +754,26 @@ pub(crate) mod mixtral {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, another than the size's",
+                    "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: false",
+                    config.tie_word_embeddings
                 )));
             }
             let context = Chunks::SIZE * Cache::SIZE;
@@ -788,7 +786,7 @@ pub(crate) mod mixtral {
                 config.hidden_act.as_deref().unwrap_or("silu"),
                 config.sliding_window,
             ) {
-                ("silu", None) => Ok(Size),
+                ("silu", None) => Ok(()),
                 ("silu", Some(_)) => Err(unsupported(
                     "sliding_window: Mixtral attends the whole history",
                 )),
@@ -801,15 +799,21 @@ pub(crate) mod mixtral {
 pub(crate) mod olmoe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks, Geometry,
-        olmoe::{ExpertCount, Selected, Size},
+        Chunks,
+        olmoe::{
+            ExpertCount, Head, Heads, Hidden, Intermediate, LAYERS, OlmoeForCausalLM, Queries,
+            Selected, Vocabulary,
+        },
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 
-    /// What an OLMoE checkpoint's config declares that its size fixes, and the features OLMoE does
+    /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+    /// What an OLMoE checkpoint's config declares that the model fixes, and the features OLMoE does
     /// not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -841,37 +845,30 @@ pub(crate) mod olmoe {
         _rotary: config::decoder::Rotary,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl Family for OlmoeForCausalLM {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows and context, and none of the features OLMoE does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
-            let head = <Self as Geometry>::Head::SIZE;
+            let heads = Heads::SIZE;
+            let head = Head::SIZE;
             let fixed = [
-                (
-                    "hidden_size",
-                    config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
-                ),
+                ("hidden_size", config.hidden_size, Hidden::SIZE),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    Intermediate::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    Queries::SIZE,
                 ),
                 ("head_dim", config.head_dim.unwrap_or(head), head),
                 ("num_experts", config.num_experts, ExpertCount::SIZE),
@@ -886,27 +883,26 @@ pub(crate) mod olmoe {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             let epsilon = config.rms_norm_eps.unwrap_or(1e-5);
-            if (epsilon as f32).to_bits() as usize != Self::EPSILON {
+            if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {epsilon}, another than the size's"
+                    "rms_norm_eps: {epsilon}, another than the model's"
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: false",
+                    config.tie_word_embeddings
                 )));
             }
             let context = Chunks::SIZE * Cache::SIZE;
@@ -938,7 +934,7 @@ pub(crate) mod olmoe {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
@@ -947,15 +943,18 @@ pub(crate) mod olmoe {
 pub(crate) mod qwen3_moe {
     use crate::checkpoint::config::{self, Family};
     use furiosa_opt_kernels::models::decoder::{
-        Chunks, Geometry,
-        qwen3_moe::{EXPERTS, ExpertCount, Selected, Size},
+        Chunks,
+        qwen3_moe::{EXPERTS, ExpertCount, Head, Qwen3MoeForCausalLM, Selected, Vocabulary},
     };
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
 
-    /// What a Qwen3 MoE checkpoint's config declares that its size fixes, and the features Qwen3
+    /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+
+    /// What a Qwen3 MoE checkpoint's config declares that the model fixes, and the features Qwen3
     /// MoE does not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -989,38 +988,29 @@ pub(crate) mod qwen3_moe {
         attention_bias: bool,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
+    impl<H: AxisName, I: AxisName, Q: AxisName, K: AxisName, const N: usize> Family
+        for Qwen3MoeForCausalLM<H, I, Q, K, Vocabulary, N>
     {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows and context, and none of the features Qwen3 MoE does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
+            let heads = K::SIZE;
             let fixed = [
-                (
-                    "hidden_size",
-                    config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
-                ),
+                ("hidden_size", config.hidden_size, H::SIZE),
                 (
                     "moe_intermediate_size",
                     config.moe_intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    I::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, N),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
-                (
-                    "num_attention_heads",
-                    config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
-                ),
-                ("head_dim", config.head_dim, <Self as Geometry>::Head::SIZE),
+                ("num_attention_heads", config.num_attention_heads, Q::SIZE),
+                ("head_dim", config.head_dim, Head::SIZE),
                 (
                     "num_experts",
                     config.num_experts,
@@ -1037,27 +1027,26 @@ pub(crate) mod qwen3_moe {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, another than the size's",
+                    "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: false",
+                    config.tie_word_embeddings
                 )));
             }
             let context = Chunks::SIZE * Cache::SIZE;
@@ -1097,7 +1086,7 @@ pub(crate) mod qwen3_moe {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
@@ -1105,16 +1094,16 @@ pub(crate) mod qwen3_moe {
 
 pub(crate) mod deepseek_v2 {
     use crate::checkpoint::config::Family;
-    use furiosa_opt_kernels::models::decoder::{
-        Geometry,
-        deepseek_v2::{
-            Content, DENSE_LAYERS, ExpertCount, ExpertWidth, Latent, Rotary, Selected, SharedWidth,
-            Size, Tokens,
-        },
+    use furiosa_opt_kernels::models::decoder::deepseek_v2::{
+        Content, DENSE_LAYERS, DeepseekV2ForCausalLM, DenseWidth, ExpertCount, ExpertWidth, Heads,
+        Hidden, LAYERS, Latent, Rotary, Selected, SharedWidth, Tokens, Value, Vocabulary,
     };
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::io;
+
+    /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
     const YARN_POSITIONS: usize = 4096;
     const YARN_THETA: f32 = 10000.0;
@@ -1123,7 +1112,7 @@ pub(crate) mod deepseek_v2 {
     const YARN_BETA_SLOW: f64 = 1.0;
     const YARN_MSCALE: f64 = 0.707;
 
-    /// What a DeepSeek-V2 checkpoint's config declares that its size fixes, and the features
+    /// What a DeepSeek-V2 checkpoint's config declares that the model fixes, and the features
     /// DeepSeek-V2 does not serve.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -1177,51 +1166,40 @@ pub(crate) mod deepseek_v2 {
         rope_scaling: Option<serde_json::Value>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl Family for DeepseekV2ForCausalLM {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values, at most its compiled
+        /// A config is of the model when it declares the model's values, at most its compiled
         /// vocabulary rows and context, its compiled rotation, and none of the features
         /// DeepSeek-V2 does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
+            let heads = Heads::SIZE;
             let fixed = [
-                (
-                    "hidden_size",
-                    config.hidden_size,
-                    <Self as Geometry>::Hidden::SIZE,
-                ),
+                ("hidden_size", config.hidden_size, Hidden::SIZE),
                 (
                     "intermediate_size",
                     config.intermediate_size,
-                    <Self as Geometry>::Intermediate::SIZE,
+                    DenseWidth::SIZE,
                 ),
                 (
                     "moe_intermediate_size",
                     config.moe_intermediate_size,
                     ExpertWidth::SIZE,
                 ),
-                ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
+                ("num_hidden_layers", config.num_hidden_layers, LAYERS),
                 ("num_key_value_heads", config.num_key_value_heads, heads),
                 (
                     "num_attention_heads",
                     config.num_attention_heads,
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    Heads::SIZE,
                 ),
                 ("kv_lora_rank", config.kv_lora_rank, Latent::SIZE),
                 ("qk_nope_head_dim", config.qk_nope_head_dim, Content::SIZE),
                 ("qk_rope_head_dim", config.qk_rope_head_dim, Rotary::SIZE),
-                (
-                    "v_head_dim",
-                    config.v_head_dim,
-                    <Self as Geometry>::Head::SIZE,
-                ),
+                ("v_head_dim", config.v_head_dim, Value::SIZE),
                 (
                     "n_routed_experts",
                     config.n_routed_experts,
@@ -1248,27 +1226,26 @@ pub(crate) mod deepseek_v2 {
                 .find(|(_, declared, held)| declared != held)
             {
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
-            if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
+            if (config.rms_norm_eps as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {}, another than the size's",
+                    "rms_norm_eps: {}, another than the model's",
                     config.rms_norm_eps
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: false",
+                    config.tie_word_embeddings
                 )));
             }
             if config.max_position_embeddings > Tokens::SIZE {
@@ -1358,7 +1335,7 @@ pub(crate) mod deepseek_v2 {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
@@ -1605,17 +1582,21 @@ pub(crate) mod gemma4 {
 
 pub(crate) mod bamba {
     use crate::checkpoint::config::Family;
+    use furiosa_opt_kernels::models::decoder::Chunks;
     use furiosa_opt_kernels::models::decoder::bamba::{
-        ATTENTION_LAYERS, Groups, Head, Heads, Intermediate, Kernel, Rotated, Size, State,
+        ATTENTION_LAYERS, AttentionHeads, FeedForward, Groups, Head, Heads, Intermediate, Kernel,
+        KvHeads, LAYERS, Model, Rotated, State, Vocabulary, Width,
     };
-    use furiosa_opt_kernels::models::decoder::{Chunks, Geometry};
     use furiosa_opt_kernels::ops::attention::gqa;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use serde_json::Value;
     use std::io;
 
-    /// What a Bamba checkpoint's config declares that its size fixes, and the features Bamba does
+    /// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
+    const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+
+    /// What a Bamba checkpoint's config declares that the model fixes, and the features Bamba does
     /// not serve; an absent key reads as Transformers reads it.
     #[derive(Deserialize)]
     pub(crate) struct Config {
@@ -1657,20 +1638,17 @@ pub(crate) mod bamba {
         rope_scaling: Option<Value>,
     }
 
-    impl<const N: &'static str> Family for Size<N>
-    where
-        Self: Geometry,
-    {
+    impl Family for Model {
         type Hf = Config;
-        type Checked = Self;
+        type Checked = ();
 
-        /// A config is of a size when it declares the size's values and layer order, at most its
-        /// compiled vocabulary rows and context, and none of the features Bamba does not serve.
-        fn narrow(config: Config) -> io::Result<Self> {
+        /// A config is of the model when it declares the model's values and layer order, at most
+        /// its compiled vocabulary rows and context, and none of the features Bamba does not serve.
+        fn narrow(config: Config) -> io::Result<()> {
             let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
             let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-            let heads = <Self as Geometry>::KvHeads::SIZE;
-            let hidden = <Self as Geometry>::Hidden::SIZE;
+            let heads = KvHeads::SIZE;
+            let hidden = Width::SIZE;
             let head = match &config.mamba_d_head {
                 Some(Value::String(auto)) if auto == "auto" => {
                     Some(Intermediate::SIZE / config.mamba_n_heads.max(1))
@@ -1685,13 +1663,9 @@ pub(crate) mod bamba {
                 (
                     "intermediate_size",
                     Some(config.intermediate_size),
-                    <Self as Geometry>::Intermediate::SIZE,
+                    FeedForward::SIZE,
                 ),
-                (
-                    "num_hidden_layers",
-                    Some(config.num_hidden_layers),
-                    Self::LAYERS,
-                ),
+                ("num_hidden_layers", Some(config.num_hidden_layers), LAYERS),
                 (
                     "num_key_value_heads",
                     Some(config.num_key_value_heads),
@@ -1700,7 +1674,7 @@ pub(crate) mod bamba {
                 (
                     "num_attention_heads",
                     Some(config.num_attention_heads),
-                    heads * <Self as Geometry>::Groups::SIZE,
+                    AttentionHeads::SIZE,
                 ),
                 (
                     "attn_rotary_emb",
@@ -1736,33 +1710,32 @@ pub(crate) mod bamba {
             {
                 let declared = declared.map_or("not a count".into(), |count| count.to_string());
                 return Err(invalid(format!(
-                    "{key}: {declared}, the size {N} holds {held}"
+                    "{key}: {declared}, the model holds {held}"
                 )));
             }
             if config.attn_layer_indices != ATTENTION_LAYERS {
                 return Err(invalid(format!(
-                    "attn_layer_indices: {:?}, the size {N} holds {ATTENTION_LAYERS:?}",
+                    "attn_layer_indices: {:?}, the model holds {ATTENTION_LAYERS:?}",
                     config.attn_layer_indices
                 )));
             }
-            let rows = <Self as Geometry>::Vocabulary::SIZE;
+            let rows = Vocabulary::SIZE;
             if !(1..=rows).contains(&config.vocab_size) {
                 return Err(invalid(format!(
-                    "vocab_size: {}, the size compiles {rows} rows",
+                    "vocab_size: {}, the model compiles {rows} rows",
                     config.vocab_size
                 )));
             }
             let epsilon = config.rms_norm_eps.unwrap_or(1e-5);
-            if (epsilon as f32).to_bits() as usize != Self::EPSILON {
+            if (epsilon as f32).to_bits() as usize != EPSILON {
                 return Err(invalid(format!(
-                    "rms_norm_eps: {epsilon}, another than the size's"
+                    "rms_norm_eps: {epsilon}, another than the model's"
                 )));
             }
-            if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
+            if config.tie_word_embeddings {
                 return Err(invalid(format!(
-                    "tie_word_embeddings: {}, the size ties: {}",
-                    config.tie_word_embeddings,
-                    Self::TIED_EMBEDDINGS
+                    "tie_word_embeddings: {}, the model ties: false",
+                    config.tie_word_embeddings
                 )));
             }
             let context = Chunks::SIZE * gqa::Cache::SIZE;
@@ -1794,7 +1767,7 @@ pub(crate) mod bamba {
             ];
             match features.into_iter().find(|(declared, _)| *declared) {
                 Some((_, reason)) => Err(unsupported(reason)),
-                None => Ok(Size),
+                None => Ok(()),
             }
         }
     }
