@@ -125,7 +125,7 @@ def cache_layout(block_sizes: tuple[int, ...]) -> list[engine.decoder.cache.Spec
 
 def recurrent_layout() -> list[engine.decoder.cache.Spec]:
     """A cache no block table addresses."""
-    return [engine.decoder.cache.Spec.recurrent([0], 64)]
+    return [engine.decoder.cache.Spec.Recurrent([0], 64)]
 
 
 @dataclass(slots=True)
@@ -177,7 +177,12 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     fake = SimpleNamespace(
         Tensor=Tensor,
         decoder=SimpleNamespace(
-            Batch=Batch, Sequence=Seq, Input=Input, Cache=Cache, cache=engine.decoder.cache
+            Batch=Batch,
+            Sequence=Seq,
+            Input=Input,
+            Cache=Cache,
+            cache=engine.decoder.cache,
+            Keep=engine.decoder.Keep,
         ),
     )
     monkeypatch.setattr(drafting, "engine", fake)

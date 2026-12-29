@@ -41,7 +41,7 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
         revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint.open(tmp_path)
-    with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
+    with pytest.raises(NotImplementedError, match="no model of this kind is implemented"):
         _ = engine.CausalLM(checkpoint)
     _ = engine.Vision(checkpoint)
     _ = engine.Audio(checkpoint)

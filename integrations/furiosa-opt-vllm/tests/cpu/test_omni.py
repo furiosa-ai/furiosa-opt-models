@@ -144,7 +144,7 @@ def test_preserves_remote_architecture_refusal(
     )
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
     assert transferred
 
 
@@ -155,7 +155,7 @@ def test_refuses_pipelines(tmp_path: Path) -> None:
     config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="FluxPipeline")
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "FluxPipeline: unsupported, no model of this kind is implemented"
 
 
 @pytest.fixture

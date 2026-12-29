@@ -654,7 +654,7 @@ def test_refuses_scored_requests(
                 "revision": INVENTORY.revisions["hf-internal-testing/tiny-random-MambaForCausalLM"],
                 "task": "text",
             },
-            "MambaForCausalLM: unsupported, no model type is implemented",
+            "MambaForCausalLM: unsupported, no model of this kind is implemented",
             id="recurrent",
         ),
     ],

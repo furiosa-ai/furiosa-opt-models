@@ -589,7 +589,7 @@ def test_refuses_extension() -> None:
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
-    with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
+    with pytest.raises(ValueError, match='rope_type: found "dynamic"'):
         _ = engine.CausalLM(engine.Checkpoint({"config.json": config}, {}))
 
 

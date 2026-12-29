@@ -279,7 +279,7 @@ def test_refuses_a_malformed_batch(model: Model) -> None:
 
 
 def test_refuses_recurrent_state(model: Model) -> None:
-    model.cache.append(engine.decoder.cache.Spec.recurrent([1], 64))
+    model.cache.append(engine.decoder.cache.Spec.Recurrent([1], 64))
     with pytest.raises(ValueError, match="requires paged attention caches"):
         _ = session(model)
 

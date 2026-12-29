@@ -745,7 +745,7 @@ def test_refuses_an_unquantizable_checkpoint_before_its_download(
     refused = error.value.errors()[0].get("ctx", {}).get("error")
     assert isinstance(refused, Refused)
     assert refused.option == "model"
-    assert "a load quantizes the checkpoint" in refused.requirement
+    assert "the load quantizes the checkpoint" in refused.requirement
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -930,7 +930,7 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
     (architecture,) = config.architectures
     assert (refused.option, refused.requirement) == (
         "model",
-        f"{architecture}: unsupported, no model type is implemented",
+        f"{architecture}: unsupported, no model of this kind is implemented",
     )
 
 
