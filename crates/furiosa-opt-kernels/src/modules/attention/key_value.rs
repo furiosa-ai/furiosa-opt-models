@@ -5,37 +5,11 @@ use super::Context;
 use crate::Module;
 use crate::modules::language::Selected;
 use crate::ops::attention::full::paged;
-use crate::ops::index::table::Fields;
 use crate::ops::linear::query::Tile;
 use crate::ops::rotary::{self, SplitHalf, group};
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
-use std::fmt;
 use std::marker::PhantomData;
-
-/// Logical history operands, a copy on each chip of `Chips`; extents name segments, stored blocks
-/// and selected rows, not live rows.
-#[derive(DeviceSend)]
-pub struct HistoryTables<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M = Chip>
-{
-    pub segments: HbmTensor<i32, Chips, m![Segments, Fields]>,
-    pub blocks: HbmTensor<i32, Chips, m![Blocks]>,
-    pub selected: HbmTensor<i32, Chips, m![Selected]>,
-    pub extents: HbmTensor<i32, Chips, m![3]>,
-}
-
-impl<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chips: M> fmt::Debug
-    for HistoryTables<Segments, Blocks, Selected, Chips>
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HistoryTables")
-            .field("segments", &self.segments)
-            .field("blocks", &self.blocks)
-            .field("selected", &self.selected)
-            .field("extents", &self.extents)
-            .finish()
-    }
-}
 
 #[derive(DeviceSend)]
 pub struct Batch<Capacity: AxisName, Reach: AxisName, Chips: M + 'static = Chip> {
