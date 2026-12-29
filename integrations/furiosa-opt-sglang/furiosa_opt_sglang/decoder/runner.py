@@ -1,8 +1,7 @@
 """SGLang's model runner over a decoder, and SGLang's controls of the decoder's weights.
 
-- `Decoder` holds an engine root in each memory its weights are in: `host.Storage` always, to reopen
-  and to read limits from; `host.Dram` under `--enable-weights-cpu-backup`, from which the decoder
-  wakes whatever later happens to the files; and `device.Dram` while awake.
+- `Decoder` keeps its weights in one state: `Active` on the device, or asleep, `Staged` in host
+  memory under `--enable-weights-cpu-backup` and `Stored` in the checkpoint's files otherwise.
 - A served decoder caches every layer in one paged group of full-history attention, which SGLang's
   token pool pages as one pool.
 - `Module` is SGLang's model object over a `Decoder`. `Causal` generates with its greedy tokens, and
@@ -60,6 +59,7 @@ from typing_extensions import override
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint, refusing
 from furiosa_opt_sglang.decoder.cache import (
+    RELEASED,
     Allocator,
     Attention,
     Cache,
@@ -101,16 +101,33 @@ READ_UNSUPPORTED: Final = "the engine has no API to read device weights"
 
 
 @dataclass(frozen=True, slots=True)
+class Stored:
+    """Weights in the checkpoint's files alone."""
+
+
+@dataclass(frozen=True, slots=True)
+class Staged:
+    """Weights that host memory keeps, whatever later happens to the files."""
+
+    model: Root[engine.host.Dram]
+
+
+@dataclass(frozen=True, slots=True)
+class Active:
+    """Weights on the device, and the state that sleeping leaves them in."""
+
+    model: Root[engine.device.Dram]
+    beneath: Stored | Staged
+
+
+@dataclass(frozen=True, slots=True)
 class Decoder:
-    """An engine root in each memory that holds its weights, the options and checkpoint it opens
-    from, the device it runs on, the vocabulary its token IDs index, and the spec of its one paged
-    cache."""
+    """The engine root on a checkpoint's files, where its weights are, the options and checkpoint
+    it opens from, the device it runs on, the vocabulary its token IDs index, and the spec of its
+    one paged cache."""
 
     model: Root[engine.host.Storage]
-    # None while the memory saver, or a reload that failed, left the weights off the device.
-    loaded: Root[engine.device.Dram] | None
-    # The weights last loaded, when the server keeps them in host memory; None otherwise.
-    staged: Root[engine.host.Dram] | None
+    weights: Stored | Staged | Active
     options: Options
     checkpoint: Location
     device: engine.Device
@@ -136,8 +153,9 @@ class Decoder:
             case [
                 engine.decoder.cache.Spec.Paged(window=engine.decoder.cache.Window.Full()) as cache
             ]:
-                decoder = cls(model, None, None, options, checkpoint, device, vocabulary, cache)
-                return decoder.place(model, staged=staged)
+                weights = Staged(model.to_host()) if staged else Stored()
+                decoder = cls(model, weights, options, checkpoint, device, vocabulary, cache)
+                return decoder.wake() if staged else decoder.reload(model)
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention cache")
 
@@ -145,23 +163,40 @@ class Decoder:
         """This decoder's root on its checkpoint's files as they are now."""
         return type(self.model)(self.checkpoint.open(), **self.options)
 
-    def place(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
-        """This decoder awake with the weights of `source`, by way of host memory that keeps them
-        if `staged`."""
-        if not staged:
-            return replace(self, loaded=source.to_device(self.device), staged=None)
-        host = source.to_host()
-        return replace(self, loaded=host.to_device(self.device), staged=host)
+    @property
+    def beneath(self) -> Stored | Staged:
+        """Where the weights are once they leave the device."""
+        return self.weights.beneath if isinstance(self.weights, Active) else self.weights
 
-    def release(self) -> Decoder:
-        """This decoder without weights on the device; its staged ones stay."""
-        return replace(self, loaded=None)
+    def sleep(self) -> Decoder:
+        """This decoder without weights on the device; those host memory keeps stay."""
+        return replace(self, weights=self.beneath)
 
     def wake(self) -> Decoder:
-        """This decoder awake with its staged weights, or its files' when it keeps none."""
-        if self.staged is None:
-            return self.place(self.reopen(), staged=False)
-        return replace(self, loaded=self.staged.to_device(self.device))
+        """This decoder with the weights host memory keeps, else its files', on the device."""
+        match self.weights:
+            case Stored():
+                return self.reload(self.reopen())
+            case Staged(model) as staged:
+                return replace(self, weights=Active(model.to_device(self.device), staged))
+            case Active():
+                return self
+
+    def reload(self, source: Root[engine.host.Storage]) -> Decoder:
+        """This decoder with the weights of `source` on the device, by way of host memory where it
+        keeps weights there. The caller drops an active one first, whose memory the load takes."""
+        match self.beneath:
+            case Staged():
+                return replace(self, weights=Staged(source.to_host())).wake()
+            case Stored() as stored:
+                return replace(self, weights=Active(source.to_device(self.device), stored))
+
+    @property
+    def active(self) -> Root[engine.device.Dram]:
+        """The root on the device, which a decoder without weights there refuses."""
+        if not isinstance(self.weights, Active):
+            raise RuntimeError(RELEASED)
+        return self.weights.model
 
     @property
     def rows(self) -> int:
@@ -205,10 +240,10 @@ class Module(torch.nn.Module):
             case "kv_cache":
                 self.pool.storage = None
             case "weights" if not self.asleep:
-                self.decoder = self.decoder.release()
+                self.decoder = self.decoder.sleep()
                 self.asleep = True
                 # Woken from the files, the weights may no longer be those the cached rows hold.
-                stale = self.decoder.staged is None and self.pool.storage is not None
+                stale = isinstance(self.decoder.weights, Stored) and self.pool.storage is not None
                 if stale and not flush():
                     raise RuntimeError("SGLang kept requests while releasing the weights")
             case _:
@@ -234,7 +269,7 @@ class Module(torch.nn.Module):
         the device, and each decoder the ones it staged before."""
         if self.asleep:
             raise RuntimeError("resume the weights first")
-        drafter, staged = self.drafter, self.decoder.staged is not None
+        drafter = self.drafter
         source = self.decoder.reopen()
         draft = None if drafter is None else drafter.decoder.reopen()
         # The load takes the served weights' memory: their calls end, then their last reference
@@ -242,11 +277,11 @@ class Module(torch.nn.Module):
         self.decoder.device.synchronize()
         if drafter is not None:
             drafter.decoder.device.synchronize()
-        self.decoder = released = self.decoder.release()
-        loaded = released.place(source, staged=staged)
+        self.decoder = asleep = self.decoder.sleep()
+        loaded = asleep.reload(source)
         if drafter is not None and draft is not None:
             try:
-                drafter.reload(draft, staged=staged)
+                drafter.reload(draft)
             except BaseException:
                 # The target's new weights leave with the draft's.
                 del loaded

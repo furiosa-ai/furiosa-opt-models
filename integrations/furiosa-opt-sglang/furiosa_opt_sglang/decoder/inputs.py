@@ -159,8 +159,8 @@ def forward(
     values, sequence scores or a causal decoder's greedy token. A request in `feed` takes its one
     row's token on the device."""
     decoder, pool = runner.model.decoder, runner.req_to_token_pool
-    storage, loaded = runner.model.pool.storage, decoder.loaded
-    if storage is None or loaded is None:
+    storage, loaded = runner.model.pool.storage, decoder.active
+    if storage is None:
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]

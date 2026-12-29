@@ -88,7 +88,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     decoder = Decoder.load(
         model, location, device, config.vocab_size, options={"architecture": "Qwen3Model"}
     )
-    block, loaded = decoder.cache.block_size, decoder.loaded
+    block, loaded = decoder.cache.block_size, decoder.active
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
     cache = Cache(device, pages, 9 * block)
     storage = cache.storage

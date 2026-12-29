@@ -17,7 +17,7 @@ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint, refusing
-from furiosa_opt_sglang.decoder.cache import RELEASED, budget
+from furiosa_opt_sglang.decoder.cache import budget
 from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV, DraftPlacement
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
@@ -140,19 +140,17 @@ class Drafter:
             self.mask,
         )
 
-    def reload(self, source: Root[engine.host.Storage], *, staged: bool) -> None:
+    def reload(self, source: Root[engine.host.Storage]) -> None:
         """Replace the served weights by those of `source`, and forget the prefixes they cached. A
         failed load leaves none on the device, and the ones staged before in host memory."""
-        self.decoder = self.decoder.release()
+        self.decoder = self.decoder.sleep()
         self.reset()
-        self.decoder = self.decoder.place(source, staged=staged)
+        self.decoder = self.decoder.reload(source)
 
     def propose(self, requests: Sequence[Decoding]) -> list[list[int]]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        model = self.decoder.loaded
-        # A draft loads as a causal language model only, so any other root is a released one.
-        if not isinstance(model, engine.CausalLM):
-            raise RuntimeError(RELEASED)
+        model = self.decoder.active
+        assert isinstance(model, engine.CausalLM), "a draft loads as a causal language model"
         self.session.retain([request.rid for request in requests])
         return self.session.propose(
             model,
