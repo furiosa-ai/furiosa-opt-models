@@ -23,7 +23,8 @@ struct Config {
     head_dim: Option<usize>,
     vocab_size: usize,
     rms_norm_eps: f64,
-    hidden_act: String,
+    hidden_act: Option<String>,
+    hidden_activation: Option<String>,
     #[serde(default)]
     tie_word_embeddings: bool,
     #[serde(default)]
@@ -71,7 +72,13 @@ impl Config {
         }
         let epsilon = f32::from_bits(epsilon as u32);
         fixed("rms_norm_eps", self.rms_norm_eps as f32, epsilon)?;
-        fixed("hidden_act", self.hidden_act.as_str(), "silu")?;
+        // Transformers names the activation either way, and defaults an absent one to SiLU.
+        for (field, found) in [
+            ("hidden_act", &self.hidden_act),
+            ("hidden_activation", &self.hidden_activation),
+        ] {
+            fixed(field, found.as_deref().unwrap_or("silu"), "silu")?;
+        }
         fixed("tie_word_embeddings", self.tie_word_embeddings, tied)?;
         fixed("attention_bias", self.attention_bias, false)?;
         fixed("mlp_bias", self.mlp_bias, false)
@@ -201,6 +208,7 @@ mod tests {
             ("vocab_size", json!(1 << 20)),
             ("rms_norm_eps", json!(1e-6)),
             ("hidden_act", json!("gelu")),
+            ("hidden_activation", json!("gelu")),
             ("tie_word_embeddings", json!(true)),
             ("attention_bias", json!(true)),
             ("mlp_bias", json!(true)),
