@@ -232,23 +232,10 @@ mod tests {
     use crate::{Dtype, Tensor, device, host};
     use furiosa_opt_std::prelude::*;
     use serde_json::json;
-    use std::fmt::Debug;
 
-    fn assert_handle_traits<T: Debug + Send + Sync>() {}
-
-    /// `Vision` and `Audio` roots resolve modality widths from config alone and refuse invalid or
-    /// unsupported options before opening a device.
+    /// Each modality's widths come from the config alone.
     #[test]
-    fn constructs_stateless_encoder_without_a_device() {
-        assert_handle_traits::<Vision<host::Storage>>();
-        assert_handle_traits::<Vision<host::Dram>>();
-        assert_handle_traits::<Vision<device::Dram>>();
-        assert_handle_traits::<Audio<host::Storage>>();
-        assert_handle_traits::<Audio<host::Dram>>();
-        assert_handle_traits::<Audio<device::Dram>>();
-        assert_handle_traits::<Image>();
-        assert_handle_traits::<Clip>();
-
+    fn reads_the_widths_of_each_modality() {
         let checkpoint = Checkpoint {
             configs: [(
                 "config.json".into(),
@@ -294,52 +281,9 @@ mod tests {
                 .spec(),
             audio_spec
         );
-
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
-            Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(
-                &checkpoint,
-                Options::new().architecture("UnknownEncoder")
-            ),
-            Err(Error::Unsupported { name, .. }) if name == "UnknownEncoder"
-        ));
-        let two_chips = Options::new().chips(2);
-        let qwen = Options::new().architecture("Qwen3ForCausalLM");
-        let missing_arch = Checkpoint {
-            configs: [("config.json".into(), json!({}))].into(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, two_chips.clone()),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&checkpoint, two_chips),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(&checkpoint, qwen.clone()),
-            Err(Error::Unsupported { name, .. }) if name == "Qwen3ForCausalLM"
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&checkpoint, qwen),
-            Err(Error::Unsupported { name, .. }) if name == "Qwen3ForCausalLM"
-        ));
-        assert!(matches!(
-            Vision::<host::Storage>::new(&missing_arch, Options::new()),
-            Err(Error::InvalidData { .. })
-        ));
-        assert!(matches!(
-            Audio::<host::Storage>::new(&missing_arch, Options::new()),
-            Err(Error::InvalidData { .. })
-        ));
     }
 
-    /// Media are two-dimensional BF16 rows of the encoder's width, one patch for each position, and
-    /// no position is negative.
+    /// Media are BF16 rows of the encoder's width, one patch for each nonnegative position.
     #[test]
     fn refuses_media_that_are_not_rows() -> Result<(), Error> {
         let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });

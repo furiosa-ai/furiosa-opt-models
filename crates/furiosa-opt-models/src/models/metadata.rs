@@ -212,9 +212,7 @@ mod tests {
             .collect())
     }
 
-    /// On every chip each view leads with its array's values and spans its words, whether the copy
-    /// is awaited, only submitted, or written into memory placed before; one without room for it is
-    /// refused.
+    /// Each view leads with its array's values on every chip, however the copy is driven.
     #[tokio::test]
     async fn places_every_array_in_one_copy() -> Result<(), Error> {
         for chips in [1, 2] {
@@ -238,16 +236,9 @@ mod tests {
             let mut short = Metadata::empty(&device, &packed)?;
             let refused = long.to_device(&mut device).output(&mut short).await;
             assert!(matches!(refused, Err(prelude::Error::Invalid(_))));
+            let none = Metadata::pack(&[], ())?.to_device(&mut device).await?;
+            assert!(none.views()?.is_empty());
         }
-        Ok(())
-    }
-
-    /// Metadata of no array, as a call of no image packs, places an empty buffer.
-    #[tokio::test]
-    async fn places_no_array() -> Result<(), Error> {
-        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let packed = Metadata::pack(&[], ())?;
-        assert!(packed.to_device(&mut device).await?.views()?.is_empty());
         Ok(())
     }
 }

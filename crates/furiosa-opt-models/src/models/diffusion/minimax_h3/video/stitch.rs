@@ -262,7 +262,7 @@ fn zeroed<T: bytemuck::Zeroable>(length: usize) -> Result<Vec<T>, Error> {
 mod tests {
     use super::*;
 
-    /// Pins the decoder's channel/frame/spatial patch order, without a full-video allocation.
+    /// The decoder's patches unpack to the pixels its reference order names.
     #[test]
     fn preserves_pixel_order() {
         let mut source: Vec<f32> = (0..1792 * 3072).map(|index| index as f32).collect();
@@ -287,13 +287,10 @@ mod tests {
         }
     }
 
-    /// Checks above-then-before linear blending: `a * (1 - w) + b * w`.
-    /// Input pixels are `tile * 100 + 4 * y + x`. The two-pixel overlap gives weights
-    /// 0 and 1/2: expected entries select the original neighbor or average the two inputs.
-    /// At the shared corner, the horizontal blend uses the original left tile after the
-    /// vertical blend, so its nested average is derived directly from those input pixels.
+    /// Tiles blend linearly with the original pixels above, then with those before.
     #[test]
     fn stitches_from_original_neighbors() {
+        // A pixel is `tile * 100 + 4 * y + x`, and an overlap of two weighs the later tile 0, then 1/2.
         let grid = (0..4)
             .map(|tile| Pixels {
                 values: (0..16).map(|pixel| (tile * 100 + pixel) as f32).collect(),
@@ -357,7 +354,7 @@ mod tests {
         );
     }
 
-    /// Pins the original causal fade and trim to the last frames on single-pixel frame planes.
+    /// Clips fade into the next one, and the last frames are kept.
     #[test]
     fn fades_clips_and_keeps_the_last_frames() {
         let clip = |values: [f32; 4]| {

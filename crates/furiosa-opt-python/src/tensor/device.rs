@@ -496,8 +496,7 @@ pub(super) mod tests {
         });
     }
 
-    /// A batch copies rows between device tensors in place and its handle ends with the copies; no
-    /// pairs end at once, and unequal lengths are refused with `ValueError`.
+    /// A batch copies rows between device tensors; unequal lengths raise `ValueError`.
     #[test]
     fn copies_rows_on_the_device() {
         run_on_device(
@@ -522,8 +521,7 @@ else:
         );
     }
 
-    /// A thread that holds the device is refused it again with `RuntimeError`, however it took it,
-    /// until its call ends; another thread waits for its turn.
+    /// A thread that holds the device cannot take it again; another waits for its turn.
     #[test]
     fn refuses_reentry_until_call_ends() {
         Python::initialize();
@@ -561,8 +559,7 @@ assert engine.Placement.PE_COUNT == 8 and whole == device.placement
         );
     }
 
-    /// A placement takes distinct chips and a nonempty range of consecutive PEs within a chip, and
-    /// refuses others with `ValueError`.
+    /// A placement is distinct chips and consecutive PEs of a chip; others raise `ValueError`.
     #[test]
     fn refuses_strided_pes() {
         Python::initialize();

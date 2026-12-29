@@ -280,7 +280,7 @@ impl AsRef<models::Options> for Options {
 mod tests {
     use super::*;
 
-    /// Options match a decoder that meets each of them, asked or not, and none that misses one.
+    /// Options match a decoder that meets each of them and none that misses one.
     #[test]
     fn matches_the_spec_that_meets_every_option() {
         let spec = Spec {

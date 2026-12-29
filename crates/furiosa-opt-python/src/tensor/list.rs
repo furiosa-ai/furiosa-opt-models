@@ -96,8 +96,7 @@ fn walk<'py>(
 mod tests {
     use super::super::tests::run;
 
-    /// Nested lists take their shape from the nesting; integers default to int32, other numbers
-    /// to float32, and bfloat16 snapshots read as float32.
+    /// Nested lists give their shape, with int32 for integers and float32 for other numbers.
     #[test]
     fn infers_list_shape_and_dtype() {
         run(c"
@@ -111,8 +110,7 @@ np.testing.assert_array_equal(halves, [1.0, -2.0])
 ");
     }
 
-    /// Ragged nesting, values outside the dtype and a dtype a list cannot spell are refused with
-    /// `ValueError`, each with its reason.
+    /// Ragged lists, and values or a dtype a list cannot hold, raise `ValueError` and why.
     #[test]
     fn refuses_ragged_and_overflowing_lists() {
         run(c"

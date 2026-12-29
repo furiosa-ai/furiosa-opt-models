@@ -143,8 +143,7 @@ def Checkpoint(configs, tensors=None):
         scope
     }
 
-    /// A checkpoint is documents that JSON spells, infinite floats included, and stored tensors, both
-    /// by name; a `NaN` is refused with `ValueError`, and other values or names with `TypeError`.
+    /// A checkpoint is JSON documents and stored tensors by name; others are refused.
     #[test]
     fn reads_documents_and_stored_tensors() {
         Python::initialize();
@@ -184,8 +183,7 @@ def Checkpoint(configs, tensors=None):
         });
     }
 
-    /// A directory gives its documents without opening a weight file, and its tensors by name
-    /// without parsing a document.
+    /// Documents open without a weight file, and tensors without a document.
     #[test]
     fn maps_a_directory() {
         Python::initialize();

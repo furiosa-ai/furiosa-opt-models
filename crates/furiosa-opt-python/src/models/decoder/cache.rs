@@ -311,8 +311,7 @@ impl Cache {
 mod tests {
     use super::*;
 
-    /// Tables, cache specs and windows compare by content, match as the variants they are and
-    /// print as the calls that build them.
+    /// Tables, specs and windows compare by content, match as variants and print as their calls.
     #[test]
     fn matches_cache_variants() {
         Python::initialize();
@@ -351,8 +350,7 @@ assert specs[0].capacity == 2**25
         });
     }
 
-    /// A cache on the caller's tensors shares their bytes, finds a layer by its model index and is
-    /// as long as its entries; tensors that are not its layers are refused.
+    /// A cache on the caller's tensors shares them; tensors that are not its layers are refused.
     #[test]
     fn holds_the_callers_layers() {
         crate::tensor::tests::run_on_device(

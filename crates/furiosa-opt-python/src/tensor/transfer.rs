@@ -74,8 +74,7 @@ impl Tensor {
 mod tests {
     use super::super::tests::run_on_device;
 
-    /// A copy between storage of unequal lengths is refused with `ValueError` and why, and leaves
-    /// the tensor unchanged.
+    /// A copy of unequal lengths raises `ValueError` and leaves the tensor unchanged.
     #[test]
     fn refuses_transfers_of_unequal_length() {
         run_on_device(
@@ -101,8 +100,7 @@ assert short.numpy().tolist() == [1, 2]
         );
     }
 
-    /// A tensor moves through all three memories with its values; a transfer refuses with `TypeError`
-    /// a device or a tensor its memory does not call for.
+    /// A tensor keeps its values through all three memories; a wrong operand raises `TypeError`.
     #[test]
     fn moves_through_each_memory() {
         run_on_device(

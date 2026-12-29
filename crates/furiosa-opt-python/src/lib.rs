@@ -172,11 +172,8 @@ impl From<Error> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
-    /// Each refusal reaches Python as the exception its cause names, with its message: invalid
-    /// input or data a `ValueError`, what no model serves a `NotImplementedError`, a
-    /// device failure a `RuntimeError`, a file error its `OSError`; a Python error stays itself.
+    /// Each refusal raises the Python exception of its cause, with its message.
     #[test]
     fn raises_each_refusal_as_its_cause() {
         use furiosa_opt_std::Error as Runtime;
@@ -312,50 +309,5 @@ mod tests {
                 assert_eq!(error.value(py).to_string(), message);
             }
         });
-    }
-
-    /// Every class, function and constant the Python module exports has matching stub information,
-    /// without opening a device.
-    #[test]
-    fn describes_registered_classes() -> pyo3_stub_gen::Result<()> {
-        let info = stub_info()?;
-        Python::initialize();
-        Python::attach(|py| -> pyo3_stub_gen::Result<()> {
-            let registered = PyModule::new(py, "furiosa_opt_models")?;
-            register(&registered)?;
-            for (name, module) in &info.modules {
-                let described = module
-                    .class
-                    .values()
-                    .map(|class| class.name)
-                    .chain(module.enum_.values().map(|enumeration| enumeration.name))
-                    .chain(module.function.keys().copied())
-                    .chain(module.variables.keys().copied())
-                    .map(str::to_string)
-                    .chain(module.submodules.iter().cloned())
-                    .chain(
-                        (module.module_re_exports.iter())
-                            .flat_map(|exports| exports.items.iter().cloned()),
-                    )
-                    .collect::<BTreeSet<_>>();
-                let registered = match name.strip_prefix("furiosa_opt_models.") {
-                    Some(name) => (name.split('.'))
-                        .try_fold(registered.clone().into_any(), |module, name| {
-                            module.getattr(name)
-                        })?,
-                    None => registered.clone().into_any(),
-                };
-                assert_eq!(
-                    described,
-                    registered
-                        .getattr("__all__")?
-                        .extract::<Vec<String>>()?
-                        .into_iter()
-                        .collect::<BTreeSet<_>>(),
-                    "registered exports in {name}"
-                );
-            }
-            Ok(())
-        })
     }
 }

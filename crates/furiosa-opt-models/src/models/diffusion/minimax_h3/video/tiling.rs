@@ -200,7 +200,7 @@ mod tests {
         Ok(())
     }
 
-    /// Pins latent channel order, low parts, four-chip tile order and finite input padding.
+    /// The decoder reads latents in this channel, tile and chip order, zeros between.
     #[test]
     fn preserves_video_latents() {
         assert!(GroupIndex::try_from(GROUPS).is_err());

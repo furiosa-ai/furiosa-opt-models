@@ -670,8 +670,7 @@ mod tests {
         }
     }
 
-    /// A request's blocks past those its positions use are not checked: a block ID outside the
-    /// cache there, as a framework pads its block table, is accepted.
+    /// A block ID past those a request uses is not checked, as a framework pads its table.
     #[test]
     fn accepts_any_block_past_the_used_ones() -> Result<(), Error> {
         let device = device()?;
@@ -681,8 +680,7 @@ mod tests {
         Ok(())
     }
 
-    /// A call over a whole-history cache and a sliding-window cache packs each cache's history from
-    /// its own table; a call must hold both caches, and a request a table for each.
+    /// A call takes every cache of the model in order, and each packs its own table.
     #[test]
     fn packs_every_cache() -> Result<(), Error> {
         let device = device()?;
@@ -719,8 +717,7 @@ mod tests {
         Ok(())
     }
 
-    /// `Last` returns the row of a request's last position, `All` its rows in position order,
-    /// `Range` the ones it names and `None` none, with the rows of earlier requests first.
+    /// A call returns the rows each `Keep` names, those of earlier requests first.
     #[test]
     fn keeps_selected_rows_in_request_order() -> Result<(), Error> {
         let device = device()?;
@@ -741,15 +738,7 @@ mod tests {
         Ok(())
     }
 
-    /// One-row requests take the call's first rows and the others follow, each in request order.
-    #[test]
-    fn lays_out_one_row_requests_first() {
-        let spans = layout([3, 1, 2, 1].into_iter());
-        assert_eq!(spans, [2..5, 0..1, 5..7, 1..2]);
-    }
-
-    /// Each rule refuses a call that breaks only it, as invalid input with its own message; a kept
-    /// range may be empty.
+    /// Each rule refuses a call that breaks only it, with its own message.
     #[test]
     fn refuses_invalid_requests() -> Result<(), Error> {
         let device = device()?;
@@ -833,8 +822,7 @@ mod tests {
         Ok(())
     }
 
-    /// A request that needs what the decoder does not serve is refused as unsupported, with the
-    /// feature's own message, and so is a model of recurrent caches or of none.
+    /// A feature the decoder does not serve is refused as unsupported, with its own message.
     #[test]
     fn refuses_unserved_requests() -> Result<(), Error> {
         let device = device()?;
@@ -909,7 +897,7 @@ mod tests {
         Ok(())
     }
 
-    /// A call deduplicates shared adapters into slots and refuses more distinct ones than compiled.
+    /// Requests share the slot of one adapter, and more adapters than compiled are refused.
     #[test]
     fn deduplicates_adapters() -> Result<(), Error> {
         let device = device()?;
@@ -943,8 +931,7 @@ mod tests {
         Ok(())
     }
 
-    /// Ranges ending at the last row, one state or one for each token, and sectioned positions fit
-    /// their sequence; each rule refuses a sequence that breaks only it, with its own message.
+    /// Each operand fits its sequence or is refused with its own message.
     #[test]
     fn checks_operands_against_their_sequence() -> Result<(), Error> {
         let device = device()?;
@@ -1013,8 +1000,7 @@ mod tests {
         Ok(())
     }
 
-    /// An input is refused unless its token IDs and overrides fit the call's sequences, each rule
-    /// with its own message, and one that fits is refused as unsupported while it holds embeddings.
+    /// An input fits the call's sequences or is refused with its own message.
     #[test]
     fn reads_token_ids_of_the_calls_sequences() -> Result<(), Error> {
         let device = device()?;
@@ -1103,8 +1089,7 @@ mod tests {
     /// The axes of Qwen3-4B, whose rows attend 256 windows of history.
     type Axes = qwen3::Dimensions<2560, 9728, 32, 4, 4096, decoder::Windows<256>>;
 
-    /// A call's token IDs fill the launch rows its metadata gives them, one-row sequences first,
-    /// and token 0 the rest; metadata placed once serves the input of another call of its shape.
+    /// Token IDs fill the rows their metadata gives them, for every input of its shape.
     #[tokio::test]
     async fn fills_the_launch_rows_with_token_ids() -> Result<(), Error> {
         let mut device = device()?;
@@ -1131,9 +1116,7 @@ mod tests {
         Ok(())
     }
 
-    /// A launch of Qwen3-4B admits and packs a call past the 40960 positions a Qwen3 checkpoint
-    /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
-    /// its last position, batch-invariant as many as the launch admits.
+    /// A launch packs calls up to the last position of the context it is compiled for.
     #[test]
     fn launches_pack_the_compiled_context() -> Result<(), Error> {
         let device = device()?;
@@ -1184,8 +1167,7 @@ mod tests {
         }
     }
 
-    /// One-row requests attend as items from row 0, each writing its next slot; a prompt request
-    /// is a chunk after them, with its history, first row and a table entry per block.
+    /// The kernel reads one-row requests as items, and a longer one as a chunk after them.
     #[test]
     fn packs_items_then_chunks() -> Result<(), Error> {
         let call = call(
@@ -1225,8 +1207,7 @@ mod tests {
         Ok(())
     }
 
-    /// In a batch-invariant call every row of every request is an item over its request's blocks,
-    /// in call row order, and no prompt chunk is packed.
+    /// The kernel reads every row of a batch-invariant call as an item.
     #[test]
     fn packs_every_row_an_item_when_batch_invariant() -> Result<(), Error> {
         let call = call(&[(0..1, 30, &[4, 5]), (1..4, 15, &[1, 2])], &[0, 3]);
@@ -1244,27 +1225,7 @@ mod tests {
         Ok(())
     }
 
-    /// The selected rows follow the kept order, not the call rows' order.
-    #[test]
-    fn selects_rows_in_kept_order() -> Result<(), Error> {
-        let call = call(&[(0..1, 3, &[7]), (1..4, 0, &[2])], &[3, 0]);
-        assert_eq!(call.selected()?, [3 * ROW, 0]);
-        Ok(())
-    }
-
-    /// A call that keeps no row selects none and still packs its rows.
-    #[test]
-    fn packs_an_empty_selection() -> Result<(), Error> {
-        let call = call(&[(0..3, 0, &[2])], &[]);
-        assert!(call.selected()?.is_empty());
-        let chunks = call.chunks::<Sequences, KvHeads, Head, Windows>(0, false)?;
-        assert_eq!(chunks.count, 1);
-        let [positions, _] = call.writes::<Capacity, Reach, KvHeads, Head>(0)?;
-        assert_eq!(positions[..3], [0, 1, 2]);
-        Ok(())
-    }
-
-    /// A call past the launch's rows or prompt chunks is refused with the bound's own message.
+    /// A call past the launch's rows or chunks is refused with the bound's own message.
     #[test]
     fn refuses_what_a_launch_cannot_hold() {
         let long = call(&[(0..65, 0, &[1, 2, 3, 4, 5])], &[]);

@@ -296,8 +296,7 @@ mod tests {
     use crate::checkpoint;
     use crate::tensor::memory::{device, host};
 
-    /// A weight update is a `dict` of stored tensors, which it shares, or one with host tensors, of
-    /// which it takes a snapshot; anything else is refused with `TypeError`.
+    /// Updates are a `dict` of host or stored tensors by name; anything else raises `TypeError`.
     #[test]
     fn reads_updates_from_named_tensors() {
         Python::initialize();
@@ -332,8 +331,7 @@ mod tests {
         });
     }
 
-    /// Each root opens the checkpoints of its own output alone and describes them in `spec`, and one
-    /// in `host.Storage` refuses every call that needs weights with `TypeError`.
+    /// A root opens its own checkpoints, and in `host.Storage` refuses calls that need weights.
     #[test]
     fn opens_each_root_in_storage() {
         Python::initialize();

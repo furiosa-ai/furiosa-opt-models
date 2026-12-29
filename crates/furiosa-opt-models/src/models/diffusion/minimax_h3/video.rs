@@ -230,7 +230,7 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
 mod tests {
     use super::*;
 
-    /// Rounding the power and then its reciprocal gives these FP32 bits.
+    /// Rounding the power and then its reciprocal gives the reference FP32 bits.
     #[test]
     fn derives_the_reference_frequencies() {
         let bits = [

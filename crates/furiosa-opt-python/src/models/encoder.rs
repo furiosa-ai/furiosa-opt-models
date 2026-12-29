@@ -546,8 +546,7 @@ impl Clip {
 
 #[cfg(test)]
 mod tests {
-    /// Media are two-dimensional BF16 rows on a device, one patch for each position; others are
-    /// refused with `ValueError`, and a host tensor with `TypeError`.
+    /// Rows of media lie on a device; other shapes raise `ValueError` and host tensors `TypeError`.
     #[test]
     fn takes_rows_of_media() {
         crate::tensor::tests::run_on_device(

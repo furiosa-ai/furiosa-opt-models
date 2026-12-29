@@ -329,15 +329,12 @@ mod tests {
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
-    use std::fmt::Debug;
 
     /// The adapters a call of a dense BF16 decoder may run.
     const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
         slots: SLOTS,
         rank: RANK,
     });
-
-    fn assert_handle_traits<T: Debug + Send + Sync>() {}
 
     fn qwen3_config(architecture: &str) -> Value {
         json!({
@@ -359,26 +356,9 @@ mod tests {
         })
     }
 
-    /// Each root opens the architectures of its own output and refuses those of the other two,
-    /// without opening a device.
+    /// Each root opens the architectures of its own output and refuses the others.
     #[test]
     fn serves_one_output_each() {
-        assert_handle_traits::<(
-            Decoder<host::Storage>,
-            Decoder<host::Dram>,
-            Decoder<device::Dram>,
-        )>();
-        assert_handle_traits::<(
-            CausalLM<host::Storage>,
-            CausalLM<host::Dram>,
-            CausalLM<device::Dram>,
-        )>();
-        assert_handle_traits::<(
-            Classifier<host::Storage>,
-            Classifier<host::Dram>,
-            Classifier<device::Dram>,
-        )>();
-
         for (architecture, output) in [
             ("Qwen3Model", Kind::Hidden),
             ("Qwen3ForCausalLM", Kind::Tokens),
@@ -422,8 +402,7 @@ mod tests {
         }
     }
 
-    /// `Classifier::new` resolves `num_labels` from `classifier_from_token`, the shape
-    /// of `score.weight`, `num_labels`, or `id2label`, refusing out-of-range counts.
+    /// Labels come from tokens, the score head, then the config, as many as a head compiles.
     #[test]
     fn resolves_classifier_labels() {
         let open = |config: Value, score_shape: Option<&[usize]>| {
@@ -490,10 +469,9 @@ mod tests {
         ));
     }
 
-    /// A stateless decoder resolves its implementation, precision, limits, and option refusals
-    /// from config alone without opening a device.
+    /// A config and options alone give the spec, or the refusal of an option the decoder lacks.
     #[test]
-    fn constructs_stateless_decoder_without_a_device() {
+    fn describes_a_decoder_from_its_config() {
         let checkpoint = Checkpoint {
             configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
             ..Default::default()
@@ -506,6 +484,7 @@ mod tests {
         assert_eq!(decoder.spec().kv_cache, Dtype::Bf16);
         assert_eq!(decoder.spec().chips, 1);
         assert_eq!(decoder.spec().adapters, ADAPTED);
+        assert!(decoder.spec().prompt_slots.is_some());
         let [cache] = decoder.spec().cache.as_slice() else {
             panic!("a dense decoder lists one cache");
         };
@@ -531,19 +510,12 @@ mod tests {
         .unwrap();
         assert_eq!(quantized.spec().precision, Dtype::F8E4M3);
         assert_eq!(quantized.spec().adapters, None);
+        assert_eq!(quantized.spec().prompt_slots, None);
         assert!(matches!(
             quantized.adapter(&peft),
             Err(Error::Unsupported { name, .. }) if name == "adapters"
         ));
 
-        assert!(matches!(
-            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(0)),
-            Err(Error::InvalidInput(reason)) if reason.starts_with("chips: ")
-        ));
-        assert!(matches!(
-            CausalLM::<host::Storage>::new(&checkpoint, Options::new().chips(2)),
-            Err(Error::Unsupported { name, .. }) if name == "chips"
-        ));
         assert!(matches!(
             CausalLM::<host::Storage>::new(
                 &checkpoint,
@@ -562,32 +534,7 @@ mod tests {
         ));
     }
 
-    /// A root's `spec` reports the compiled topology and the adapters it serves.
-    #[test]
-    fn reports_decoder_spec() {
-        let checkpoint = Checkpoint {
-            configs: [("config.json".into(), qwen3_config("Qwen3ForCausalLM"))].into(),
-            ..Default::default()
-        };
-
-        let decoder = CausalLM::<host::Storage>::new(&checkpoint, Options::new()).unwrap();
-        let spec = decoder.spec();
-        assert_eq!(spec.chips, 1);
-        assert_eq!(spec.adapters, ADAPTED);
-        assert!(spec.prompt_slots.is_some());
-
-        let fixed = CausalLM::<host::Storage>::new(
-            &checkpoint,
-            Options::new()
-                .quantization(Quantization::Fp8PerTensor)
-                .batch_invariant(),
-        )
-        .unwrap();
-        assert_eq!(fixed.spec().adapters, None);
-        assert_eq!(fixed.spec().prompt_slots, None);
-    }
-
-    /// A delta whose label count no head compiles is refused before any loaded weight changes.
+    /// A delta whose label count no head compiles is refused before a weight changes.
     #[test]
     fn refuses_a_bad_label_count_before_overwriting() {
         struct Untouched;

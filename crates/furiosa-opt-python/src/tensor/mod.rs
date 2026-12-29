@@ -629,8 +629,7 @@ pub(super) mod tests {
         });
     }
 
-    /// An empty host tensor holds zeros of its shape, and a shape whose bytes overflow the address
-    /// space is refused with `ValueError`.
+    /// An empty host tensor is zeros; a shape past the address space raises `ValueError`.
     #[test]
     fn refuses_shapes_whose_size_overflows() {
         run(c"
@@ -647,8 +646,7 @@ for rows in (2**62, 2**61):
 ");
     }
 
-    /// A device tensor names its axes in row-major order on its one chip, also when a copy made it
-    /// or it is a slice of another; a scalar has none.
+    /// A device tensor names its axes in row-major order, also as a copy or a slice.
     #[test]
     fn names_the_axes_of_a_device_tensor() {
         run_on_device(
@@ -663,8 +661,7 @@ assert engine.Tensor(7).to_device(device).mapping == ('1', '1')
         );
     }
 
-    /// A slice of a tensor's leading axis holds those rows and shares their memory; a tensor without
-    /// axes and a slice stepping by other than one row are refused with `ValueError` and why.
+    /// A slice shares its rows; one that skips rows, or of a scalar, raises `ValueError`.
     #[test]
     fn slices_consecutive_rows() {
         run_on_device(

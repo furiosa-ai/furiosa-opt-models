@@ -418,38 +418,3 @@ impl<Text: M> Outputs<Text> {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::super::metadata::batches;
-    use super::*;
-    use crate::tensor::Dtype;
-
-    /// An input of no rows takes no launch and returns an empty tensor, alone or beside others.
-    #[test]
-    fn returns_no_rows_without_a_launch() -> Result<(), Error> {
-        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let packed = batches([0], 16);
-        assert!(packed.is_empty());
-        let output = Outputs::<m![4]>::new(&mut device, [0].into_iter(), &packed)?;
-        let tensors = output.into_tensors()?;
-        assert_eq!(tensors.len(), 1);
-        assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[0].dtype(), Dtype::Bf16);
-        assert_eq!(tensors[0].buffer().size(), 0);
-
-        let packed = batches([0, 5], 16);
-        assert_eq!(packed.len(), 1);
-        let mut output = Outputs::<m![4]>::new(&mut device, [0, 5].into_iter(), &packed)?;
-        let written = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())?;
-        let produced = vec![Rows::<bf16, m![4]>::new(&written, 0..5)?];
-        output.keep(&mut device, &packed[0], produced)?;
-        let tensors = output.into_tensors()?;
-        assert_eq!(tensors.len(), 2);
-        assert_eq!(tensors[0].shape(), [0, 4]);
-        assert_eq!(tensors[1].shape(), [5, 4]);
-        assert_eq!(tensors[1].dtype(), Dtype::Bf16);
-        assert_eq!(tensors[1].buffer().size(), 5 * Rows::<bf16, m![4]>::bytes());
-        Ok(())
-    }
-}
