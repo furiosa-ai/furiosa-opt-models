@@ -267,21 +267,14 @@ impl Model {
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
         let core = self.core.check()?;
-        if !latents.is_replicated()
-            || latents.dtype() != Dtype::F32
-            || latents.shape() != video::tiling::LATENT_SHAPE
-        {
-            return Err(invalid(
-                "video decoding requires float32 [1,24,37,48,84] latents",
-            ));
-        }
+        check_replicated(latents, "latents")?;
         let host = latents
             .to_host(device)
             .await
             .map_err(Error::device("video decoder"))?;
-        let input = video::Input::new(&host)?;
-        let shape = input.output_shape();
-        let frames = core.video().decode(device, input).await?;
+        let latents = video::tiling::Latents::new(&host)?;
+        let shape = video::tiling::OUTPUT_SHAPE;
+        let frames = core.video().decode(device, &latents).await?;
         let host = host_tensor(frames, &shape, Dtype::F32)?;
         // A whole copy a chip does not fit beside the encoder, so split the channel frames.
         let mut output = Tensor::<device::Dram>::sharded(device, shape.to_vec(), 3, Dtype::F32)?;
@@ -299,14 +292,7 @@ impl Model {
         latents: &Tensor,
     ) -> Result<Tensor, Error> {
         let core = self.core.check()?;
-        if !latents.is_replicated()
-            || latents.dtype() != Dtype::F32
-            || latents.shape() != audio::INPUT_SHAPE
-        {
-            return Err(invalid(
-                "audio decode requires contiguous float32 [2,32,207]",
-            ));
-        }
+        check_replicated(latents, "latents")?;
         let host = latents
             .to_host(device)
             .await

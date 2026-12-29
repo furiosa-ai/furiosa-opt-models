@@ -6,13 +6,13 @@
 mod stitch;
 pub(crate) mod tiling;
 
-use stitch::{FrameCount, Stitch};
+use stitch::Stitch;
 
 use super::flight::{self, Flight};
 use crate::Error;
 use crate::checkpoint::{borrow, download, host_to_hbm, overwrite, replace};
 use crate::model::forward;
-use crate::tensor::{Delta, Dtype, Staged, Tensor, alias, host};
+use crate::tensor::{Delta, Staged, alias};
 use crate::work::block_on;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
@@ -24,34 +24,6 @@ use furiosa_opt_std::prelude::*;
 use half::f16;
 use std::array;
 use std::sync::Arc;
-
-/// Checked framework video input owning one fixed-profile latent payload.
-pub(super) struct Input {
-    latents: tiling::Latents,
-    frames: FrameCount,
-}
-
-impl Input {
-    /// Validate raw layout and payload before device work.
-    pub(super) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
-        let invalid = || {
-            Error::InvalidInput("video decoding requires float32 [1,24,37,48,84] latents".into())
-        };
-        if latents.dtype() != Dtype::F32 || latents.shape() != tiling::LATENT_SHAPE {
-            return Err(invalid());
-        }
-        Ok(Self {
-            latents: tiling::Latents::new(bytemuck::pod_collect_to_vec(latents.bytes()?))
-                .map_err(|_| invalid())?,
-            frames: FrameCount::try_from(tiling::OUTPUT_SHAPE[2])
-                .expect("compiled video output frame count is valid"),
-        })
-    }
-
-    pub(super) fn output_shape(&self) -> [usize; 5] {
-        tiling::OUTPUT_SHAPE
-    }
-}
 
 type DecoderState = [video::LayerState; video::DEPTH];
 
@@ -80,7 +52,11 @@ impl Decoder {
     /// Decode every tile group through two reusable slots and stitch the checked frames. Each
     /// group is submitted before its predecessor is downloaded, so the device stays busy. Returns
     /// the frames' FP32 values as bytes.
-    pub(super) async fn decode(&self, device: &mut Device, input: Input) -> Result<Vec<u8>, Error> {
+    pub(super) async fn decode(
+        &self,
+        device: &mut Device,
+        latents: &tiling::Latents,
+    ) -> Result<Vec<u8>, Error> {
         self.context
             .rotation
             .low
@@ -99,7 +75,7 @@ impl Decoder {
             .await
             .map_err(Error::device("video decoder"))?;
         let workspace = Arc::new(Workspace::allocate(device, Arc::clone(&self.context))?);
-        let mut stitch = Stitch::with_frames(input.frames)?;
+        let mut stitch = Stitch::new()?;
         // Reuse one host pixel-group target for the complete decode.
         let mut host = HostBuffer::zero(
             Chips::SIZE * TileRows::SIZE * PixelChannels::SIZE * std::mem::size_of::<f32>(),
@@ -109,7 +85,7 @@ impl Decoder {
             let group = tiling::GroupIndex::try_from(index)?;
             let slot = index % 2;
             {
-                let source = input.latents.pack(group).into_buffer();
+                let source = latents.pack(group).into_buffer();
                 let mut target = workspace.inputs[slot]
                     .alias(..)
                     .map_err(Error::device("video decoder"))?;
@@ -338,29 +314,6 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn validates_video_decode_input_before_device_work() {
-        let latents = |shape: [usize; 5], dtype: Dtype| {
-            let bytes = vec![0; shape.into_iter().product::<usize>() * dtype.size()];
-            Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)
-                .and_then(|latents| latents.to_host())
-                .unwrap()
-        };
-        let valid = latents(tiling::LATENT_SHAPE, Dtype::F32);
-        let input = Input::new(&valid).unwrap();
-        assert_eq!(input.output_shape(), [1, 3, 124, 768, 1344]);
-        let transposed = latents([1, 24, 37, 84, 48], Dtype::F32);
-        let narrow = latents(tiling::LATENT_SHAPE, Dtype::Bf16);
-        for bad in [&transposed, &narrow] {
-            let error = Input::new(bad).err().unwrap();
-            assert!(matches!(error, Error::InvalidInput(_)));
-            assert_eq!(
-                error.to_string(),
-                "video decoding requires float32 [1,24,37,48,84] latents"
-            );
-        }
-    }
 
     /// Rounding the power and then its reciprocal gives these FP32 bits.
     #[test]

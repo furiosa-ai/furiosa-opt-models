@@ -17,7 +17,7 @@ use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
 /// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
-pub(super) const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
+const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
 
 /// Contiguous FP32 waveform layout returned by `decode`, with allocation padding removed.
 pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SAMPLES];

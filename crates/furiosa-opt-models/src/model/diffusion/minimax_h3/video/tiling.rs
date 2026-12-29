@@ -2,24 +2,26 @@
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
+use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
 use video::{Parts, TOKENS};
 
 /// The fixed request's owned latent values in channel, time, row, column order.
-pub(super) struct Latents {
+pub(crate) struct Latents {
     values: Vec<f32>,
 }
 
 impl Latents {
-    /// Check the exact element count of contiguous FP32 `[1,24,37,48,84]` storage.
-    pub(super) fn new(values: Vec<f32>) -> Result<Self, Error> {
-        if values.len() != LATENT_VALUES {
-            return Err(Error::InvalidInput(format!(
-                "video latents require {LATENT_SHAPE:?} ({LATENT_VALUES} FP32 values), got {} values",
-                values.len()
-            )));
+    /// Parses contiguous FP32 `[1,24,37,48,84]` latents.
+    pub(crate) fn new(latents: &Tensor<host::Dram>) -> Result<Self, Error> {
+        if latents.dtype() != Dtype::F32 || latents.shape() != LATENT_SHAPE {
+            return Err(Error::InvalidInput(
+                "video decoding requires float32 [1,24,37,48,84] latents".into(),
+            ));
         }
-        Ok(Self { values })
+        Ok(Self {
+            values: bytemuck::pod_collect_to_vec(latents.bytes()?),
+        })
     }
 
     /// Pack four spatial tiles of a clip, retaining the decoder's chip and row strides.
@@ -96,7 +98,7 @@ impl TryFrom<usize> for GroupIndex {
 type Packed = HostTensor<bf16, m![{ Chips }, { m![Rows, Parts] }]>;
 
 pub(crate) const LATENT_SHAPE: [usize; 5] = [1, CHANNELS, LATENT_TIME, LATENT_HEIGHT, LATENT_WIDTH];
-pub(super) const OUTPUT_SHAPE: [usize; 5] = [
+pub(crate) const OUTPUT_SHAPE: [usize; 5] = [
     1,
     3,
     CLIPS * CLIP_FRAMES + FADE_FRAMES.end - FADE_FRAMES.start,
@@ -129,7 +131,6 @@ const LATENT_HEIGHT: usize = 48;
 const LATENT_WIDTH: usize = 84;
 const HEIGHT: usize = LATENT_HEIGHT * SPATIAL_RATIO;
 const WIDTH: usize = LATENT_WIDTH * SPATIAL_RATIO;
-const LATENT_VALUES: usize = CHANNELS * LATENT_TIME * LATENT_HEIGHT * LATENT_WIDTH;
 const CLIP_STRIDE: usize = CLIP_FRAMES.div_ceil(TEMPORAL_RATIO);
 const PRE_PADDING: usize = CLIP_STRIDE * TEMPORAL_RATIO - CLIP_FRAMES;
 const TILE_LATENTS: usize = TILE_SIZE / SPATIAL_RATIO;
@@ -180,10 +181,28 @@ const _: () = {
 mod tests {
     use super::*;
 
+    fn latents(values: &[f32], shape: [usize; 5]) -> Result<Latents, Error> {
+        let bytes = f32::to_buf(values);
+        let latents = Tensor::<host::Dram>::from_bytes(&bytes, shape.to_vec(), Dtype::F32)?;
+        Latents::new(&latents)
+    }
+
+    /// Another shape of as many values, and another dtype of the same shape, are refused.
+    #[test]
+    fn refuses_other_latent_layouts() -> Result<(), Error> {
+        let values = vec![0.0; 24 * 37 * 48 * 84];
+        assert!(latents(&values, [1, 24, 37, 48, 84]).is_ok());
+        let transposed = latents(&values, [1, 24, 37, 84, 48]);
+        let narrow = Tensor::<host::Dram>::empty(LATENT_SHAPE.to_vec(), Dtype::Bf16)?;
+        for refused in [transposed, Latents::new(&narrow)] {
+            assert!(matches!(refused, Err(Error::InvalidInput(_))));
+        }
+        Ok(())
+    }
+
     /// Pins latent channel order, low parts, four-chip tile order and finite input padding.
     #[test]
     fn preserves_video_latents() {
-        assert!(Latents::new(vec![0.0; 24 * 37 * 48 * 84 - 1]).is_err());
         assert!(GroupIndex::try_from(GROUPS).is_err());
         // Chip, channel, local [time, y, x], and exact binary high/residual values.
         // Each marker lies outside the other three tiles, so all other lanes stay zero.
@@ -213,7 +232,7 @@ mod tests {
                 expected[destination + 24] = bf16::from_f32(residual);
                 expected[destination + 48] = bf16::from_f32(high);
             }
-            let rows = Latents::new(latent)
+            let rows = latents(&latent, LATENT_SHAPE)
                 .unwrap()
                 .pack(GroupIndex::try_from(group).unwrap())
                 .into_vec();

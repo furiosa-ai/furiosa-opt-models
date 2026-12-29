@@ -10,30 +10,6 @@ use furiosa_opt_std::prelude::{AxisName, M};
 use std::ops::Range;
 use video::TOKENS;
 
-/// Number of tail frames returned by the fixed video profile, checked before allocation.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FrameCount(usize);
-
-impl FrameCount {
-    /// The checked count in `1..=124`.
-    pub(super) const fn get(self) -> usize {
-        self.0
-    }
-}
-
-impl TryFrom<usize> for FrameCount {
-    type Error = Error;
-
-    fn try_from(frames: usize) -> Result<Self, Error> {
-        if !(1..=OUTPUT_SHAPE[2]).contains(&frames) {
-            return Err(Error::InvalidInput(
-                "video frame_num must be in 1..=124".into(),
-            ));
-        }
-        Ok(Self(frames))
-    }
-}
-
 /// Bounded host state for one request; construction allocates all retained pixel buffers.
 /// Large buffers use fallible reservations. Accepted groups do not allocate another video,
 /// clip image, tile or fading buffer, and the original tile pixels are never blended in place.
@@ -44,8 +20,7 @@ pub(super) struct Stitch {
 }
 
 impl Stitch {
-    /// Allocate stitching buffers that retain the checked number of tail frames.
-    pub(super) fn with_frames(frames: FrameCount) -> Result<Self, Error> {
+    pub(super) fn new() -> Result<Self, Error> {
         let mut tiles = Vec::new();
         tiles
             .try_reserve_exact(TILES)
@@ -61,7 +36,7 @@ impl Stitch {
                 fade: FADE_FRAMES,
             },
             CLIPS,
-            frames.get(),
+            OUTPUT_SHAPE[2],
             TILE_SHAPE,
         )?;
         Ok(Self {
@@ -406,10 +381,6 @@ mod tests {
                 *bytemuck::cast_slice::<u8, f32>(&video.values),
                 expected[expected.len() - frames..]
             );
-        }
-        for frames in [0, OUTPUT_SHAPE[2] + 1] {
-            let error = FrameCount::try_from(frames).err().unwrap();
-            assert!(matches!(error, Error::InvalidInput(_)));
         }
     }
 }
