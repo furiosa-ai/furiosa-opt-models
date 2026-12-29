@@ -104,10 +104,7 @@ mod tests {
     use super::super::super::{Batch, Cache, Input, Keep, Limits, Mask, Position, Sequence};
     use super::*;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::tensor::{
-        Chip,
-        parallel::{Parallel, Parallelism},
-    };
+    use furiosa_opt_kernels::tensor::Chip;
     use std::num::NonZeroUsize;
 
     axes![Envelope = 8];
@@ -186,6 +183,6 @@ mod tests {
             Ok(())
         }
         stage::<Chip>(1).await?;
-        stage::<<Parallel<2> as Parallelism>::Chip>(2).await
+        stage::<m![2]>(2).await
     }
 }

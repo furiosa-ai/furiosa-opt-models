@@ -669,7 +669,6 @@ mod tests {
     use crate::checkpoint::{self, Children, Load, Loader, View, load_delta_at};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};
-    use furiosa_opt_kernels::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use std::collections::BTreeMap;
 
@@ -870,7 +869,7 @@ mod tests {
         let mut stored = stored();
         stored.retain(|name, _| name == "table");
         let expected = stored["table"].bytes();
-        for replicated in moved::<m![{ Symbol<Shard<4>> }], Table>(&stored, &mut device)? {
+        for replicated in moved::<m![4], Table>(&stored, &mut device)? {
             assert!(matches!(
                 replicated.layers(),
                 [Image::Replicated(image)] if ***image == *expected

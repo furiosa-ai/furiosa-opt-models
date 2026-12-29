@@ -505,7 +505,6 @@ mod tests {
     use crate::ops::normalization::{Blocked, RowMajor};
     use crate::tensor::Weight;
     use crate::tensor::live::{Eight, Live, Single, Sixteen};
-    use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
 
     use super::{Embedding, Ids};
@@ -517,7 +516,7 @@ mod tests {
 
     type Chip = m![1];
 
-    type Two = <Parallel<2> as Parallelism>::Chip;
+    type Two = m![2];
 
     axes![Model = 4096];
 

@@ -394,12 +394,11 @@ pub(crate) mod row_tests {
 
     use crate::Module;
     use crate::ops::index::packed::{Join, RowInputs, RowPlan, Rows};
-    use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::ops::Range;
 
-    type Chips = m![{ Symbol<Shard<4>> }];
+    type Chips = m![4];
     axes![Width = 128];
     type Media<A, V> = (Rows<V, Width, Chips>, Rows<A, Width, Chips>);
     type Header<R, T, A, V> = RowInputs<R, T, A, V, Chips>;

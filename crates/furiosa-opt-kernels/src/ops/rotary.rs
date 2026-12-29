@@ -606,7 +606,6 @@ mod tests {
         use crate::ops::attention::full::HeadNorm;
         use crate::ops::rotary::{Rotary, Rotation};
         use crate::tensor::live::{Live, Rows};
-        use crate::tensor::parallel::Shard;
         use crate::tensor::scalar::Value;
         use crate::tests::DEVICE;
         use furiosa_opt_std::prelude::*;
@@ -615,7 +614,7 @@ mod tests {
 
         axes![Head = 128, Rotated = 96, Width = 1792];
         type Count = Rows<41984>;
-        type Chips = m![{ Symbol<Shard<4>> }];
+        type Chips = m![4];
         type Data = HbmTensor<bf16, Chips, m![Count, Width]>;
         type Gain = HbmTensor<f32, Chips, m![Head]>;
         type Epsilon = HbmTensor<f32, Chips, m![1]>;

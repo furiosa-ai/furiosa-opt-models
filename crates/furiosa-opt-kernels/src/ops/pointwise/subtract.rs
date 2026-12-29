@@ -67,16 +67,15 @@ pub(super) mod tests {
     use super::Subtract;
     use crate::Module;
     use crate::tensor::live::{Eight, Single};
-    use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     // Preserve the original numerical test geometry: three windows of 224 slices x 512 elements.
     axes![Rows = 64, Features = 5_376, Tail = 520];
     pub(crate) type ReferenceRows = Rows;
     pub(crate) type ReferenceFeatures = Features;
-    pub(crate) type Chips = m![{ Symbol<Shard<4>> }];
+    pub(crate) type Chips = m![4];
     pub(crate) type Part<R = Rows, F = Features> = HbmTensor<bf16, Chips, m![R, F]>;
-    pub(crate) type Host<R = Rows, F = Features> = HostTensor<bf16, m![{ Symbol<Shard<4>> }, R, F]>;
+    pub(crate) type Host<R = Rows, F = Features> = HostTensor<bf16, m![4, R, F]>;
 
     /// Seeded BF16 operands include controlled equal and opposite values.
     pub(crate) fn terms(elements: usize) -> (Vec<bf16>, Vec<bf16>) {
@@ -152,7 +151,7 @@ pub(super) mod tests {
         let got = launch(difference, (&mut device, &left, &right))
             .await
             .unwrap()
-            .to_host::<m![{ Symbol<Shard<4>> }, R, F]>(&mut device.pdma)
+            .to_host::<m![4, R, F]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();

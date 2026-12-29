@@ -416,11 +416,10 @@ pub(crate) mod tests {
     use crate::ops::attention::flash::{Duo, Head, HeadPairs, Span, Tokens};
     use crate::ops::attention::full::{PackInputs, PackKeys, PackPlan};
     use crate::tensor::live::Rows;
-    use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::{HbmBuffer, launch};
 
-    type Chips = m![{ Symbol<Shard<4>> }];
+    type Chips = m![4];
     type Source<R, W> = HbmTensor<bf16, Chips, m![R, W]>;
     type Output<S, W> = Tokens<S, HeadPairs<W>, Chips>;
     type Outputs<S, W> = (Output<S, W>, Output<S, W>);

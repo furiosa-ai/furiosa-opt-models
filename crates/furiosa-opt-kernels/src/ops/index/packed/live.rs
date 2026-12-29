@@ -356,7 +356,6 @@ mod tests {
         fn device_send<T: furiosa_opt_std::runtime::DeviceSend>() {}
         device_send::<SpanInputs<Rows<10496>, crate::tensor::Chip, 16>>();
         device_send::<SpanInputs<Rows<1536>, crate::tensor::Chip, 64>>();
-        device_send::<SpanInputs<Rows<10496>, m![{ Symbol<crate::tensor::parallel::Shard<4>> }], 16>>(
-        );
+        device_send::<SpanInputs<Rows<10496>, m![4], 16>>();
     }
 }

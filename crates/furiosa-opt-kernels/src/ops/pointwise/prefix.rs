@@ -115,7 +115,6 @@ mod tests {
         Chips, Host, Part, ReferenceFeatures, rounding_terms,
     };
     use crate::tensor::live::BlockPrefix;
-    use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -213,7 +212,7 @@ mod tests {
             .unwrap();
             let read = async |device: &mut Device, total: Total<Chips>| {
                 total
-                    .to_host::<m![{ Symbol<Shard<4>> }, 1 # 8]>(&mut device.pdma)
+                    .to_host::<m![4, 1 # 8]>(&mut device.pdma)
                     .await
                     .unwrap()
                     .into_vec()

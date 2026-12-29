@@ -233,7 +233,6 @@ mod tests {
         Chips, Host, Part, ReferenceFeatures, ReferenceRows, rounding_terms, terms,
     };
     use crate::tensor::live::{Eight, Single};
-    use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     #[derive(DeviceSend)]
@@ -298,7 +297,7 @@ mod tests {
             .unwrap();
         let read = async |device: &mut Device, total: Total<Chips>| {
             total
-                .to_host::<m![{ Symbol<Shard<4>> }, 1 # 8]>(&mut device.pdma)
+                .to_host::<m![4, 1 # 8]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_vec()
