@@ -23,8 +23,8 @@ use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use std::marker::PhantomData;
 
+pub(crate) mod across;
 mod half;
 
 axes![Channel = 136];
@@ -324,7 +324,7 @@ impl<
             Live<(), R>,
         ),
     ) {
-        let (key, value, visible) = (self.key, self.value, self.visible);
+        let (key, value) = (self.key, self.value);
         const {
             assert!(
                 R::SIZE >= Rows::SIZE,
@@ -346,43 +346,17 @@ impl<
         };
         let pairs = const { Pairs::SIZE };
         let first_row = |tile: usize| start + (tile * Rows::SIZE).min(rows - Rows::SIZE);
-        let mut transposed = Transposed::<Chips>::new();
-        transposed
-            .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE)
-            .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
+        let mut transposed = ones(device);
         let landed = Landing::<Whole>(core::marker::PhantomData)
             .forward(device, ((query, key, value), start, 0));
-        let mut ready = {
-            let Landed {
-                rows,
-                keys,
-                first,
-                later,
-                values,
-            } = landed;
-            let scored = {
-                let score = LoadScore.forward(&mut device.main, keys);
-                Calculate.forward(device, (score, &rows))
-            };
-            {
-                let first = first;
-                visible.stage(device, &first, 0, &mut transposed);
-            }
-            Ready {
-                rows,
-                scored,
-                later,
-                values,
-            }
-        };
+        let mut ready = self.start(device, landed, &mut transposed);
         // Every tile but the last: its last pair lands the next tile's first.
         for tile in 0..tiles - 1 {
             let (from, next) = (first_row(tile), first_row(tile + 1));
             #[unroll]
             for pair in 0..pairs {
                 let wraps = (pair + 1) / pairs;
-                ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+                (ready, ()) = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
                     device,
                     (
                         (ready, &mut transposed),
@@ -396,8 +370,8 @@ impl<
                                 ),
                             )
                         }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(device, attended, (&mut *output, from), pair)
+                        |device: &mut Device, attended: Attended<Chips>| {
+                            Whole::store(device, &attended, (&mut *output, from), pair)
                         },
                     ),
                 );
@@ -406,7 +380,7 @@ impl<
         let from = first_row(tiles - 1);
         #[unroll]
         for pair in 0..pairs - 1 {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            (ready, ()) = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -414,19 +388,19 @@ impl<
                         Landing::<Whole>(core::marker::PhantomData)
                             .forward(device, ((query, key, value), from, pair + 1))
                     }),
-                    |device: &mut Device, attended: &Attended<Chips>| {
-                        Whole::store(device, attended, (&mut *output, from), pair)
+                    |device: &mut Device, attended: Attended<Chips>| {
+                        Whole::store(device, &attended, (&mut *output, from), pair)
                     },
                 ),
             );
         }
         let last = pairs - 1;
-        let store_last = |device: &mut Device, attended: &Attended<Chips>| {
-            Whole::store(device, attended, (&mut *output, from), last)
+        let store_last = |device: &mut Device, attended: Attended<Chips>| {
+            Whole::store(device, &attended, (&mut *output, from), last)
         };
         if tail {
             let at = start + rows - TailRows::SIZE;
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            (ready, ()) = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -441,7 +415,7 @@ impl<
             #[unroll]
             for unit in 0..units {
                 let next = (unit + 1).min(units - 1);
-                ready = UnitSweep::<Tail, _>(core::marker::PhantomData, self).forward(
+                (ready, ()) = UnitSweep::<Tail, _>(core::marker::PhantomData, self).forward(
                     device,
                     (
                         (ready, &mut transposed),
@@ -449,14 +423,14 @@ impl<
                             Landing::<Tail>(core::marker::PhantomData)
                                 .forward(device, ((query, key, value), at, next))
                         }),
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Tail::store(device, attended, (&mut *output, at), unit)
+                        |device: &mut Device, attended: Attended<Chips>| {
+                            Tail::store(device, &attended, (&mut *output, at), unit)
                         },
                     ),
                 );
             }
         } else {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            (ready, ()) = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -490,6 +464,46 @@ struct Sweep<
     live: usize,
 }
 
+impl<
+    Spans: AxisName,
+    Pairs: AxisName,
+    V: Visibility<Spans, Chips>,
+    Chips: M,
+    const SCALE: usize,
+    const HALF: bool,
+> Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+{
+    /// The call's first unit, landed, ready for its first trip.
+    fn start(
+        &self,
+        device: &mut Device,
+        landed: Landed<Chips>,
+        transposed: &mut Transposed<Chips>,
+    ) -> Ready<Chips> {
+        let Landed {
+            rows,
+            keys,
+            first,
+            later,
+            values,
+        } = landed;
+        let scored = {
+            let score = LoadScore.forward(&mut device.main, keys);
+            Calculate.forward(device, (score, &rows))
+        };
+        {
+            let first = first;
+            self.visible.stage(device, &first, 0, transposed);
+        }
+        Ready {
+            rows,
+            scored,
+            later,
+            values,
+        }
+    }
+}
+
 struct UnitSweep<'a, U, S>(core::marker::PhantomData<U>, &'a S);
 
 impl<
@@ -501,14 +515,16 @@ impl<
     const HALF: bool,
     U: half::Halves<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
-    S: FnOnce(&mut Device, &Attended<Chips>),
+    S: FnOnce(&mut Device, Attended<Chips>) -> Kept,
+    Kept,
 > Op<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
     for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
 {
-    type Output = Ready<Chips>;
+    type Output = (Ready<Chips>, Kept);
 
     /// Unit `unit` of kind `U` from `ready`: its last span runs while `following` lands the next
-    /// unit and Main scores that unit's first span; `store` takes the rows, the next unit returns.
+    /// unit and Main scores that unit's first span; `store` takes the rows, and the next unit
+    /// returns with what it keeps of them.
     fn forward(
         &self,
         device: &mut Device,
@@ -517,7 +533,7 @@ impl<
             (usize, F),
             S,
         ),
-    ) -> Ready<Chips> {
+    ) -> (Ready<Chips>, Kept) {
         let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
         let scale = const { f32::from_bits(SCALE as u32) };
         let Ready {
@@ -661,14 +677,14 @@ impl<
         };
         // Retired sums keep their original allocation lifetimes through the unit's store.
         let _sums = (sum, retired);
-        let attended = finished;
-        store(device, &attended);
-        Ready {
+        let kept = store(device, finished);
+        let ready = Ready {
             rows,
             scored: next,
             later,
             values,
-        }
+        };
+        (ready, kept)
     }
 }
 
@@ -1357,4 +1373,14 @@ impl<
         }
         interval.with(output)
     }
+}
+
+/// Room for a span's transposed values, its channels of ones filled.
+fn ones<Chips: M>(device: &mut Device) -> Transposed<Chips> {
+    let mut transposed = Transposed::<Chips>::new();
+    transposed
+        .view_mut()
+        .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE)
+        .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
+    transposed
 }

@@ -432,7 +432,8 @@ impl<
     const HALF: bool,
     U: Halves<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
-    S: FnOnce(&mut Device, &Attended<Chips>),
+    S: FnOnce(&mut Device, Attended<Chips>) -> Kept,
+    Kept,
 >
     Op<(
         (Trip<Chips>, Query<Chips>, &mut super::Transposed<Chips>),
@@ -440,7 +441,7 @@ impl<
         S,
     )> for Finish<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
 {
-    type Output = Ready<Chips>;
+    type Output = (Ready<Chips>, Kept);
 
     fn forward(
         &self,
@@ -450,7 +451,7 @@ impl<
             (usize, F),
             S,
         ),
-    ) -> Ready<Chips> {
+    ) -> (Ready<Chips>, Kept) {
         let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
         let scale = const { f32::from_bits(SCALE as u32) };
         // Trip live - 3: span live - 2's scores and span live - 3's values, landing the half.
@@ -573,12 +574,13 @@ impl<
         };
         // Retired sums keep their original allocation lifetimes through the unit's store.
         let _sums = (sum, retired);
-        store(device, &finished);
-        Ready {
+        let kept = store(device, finished);
+        let ready = Ready {
             rows,
             scored: next,
             later,
             values,
-        }
+        };
+        (ready, kept)
     }
 }

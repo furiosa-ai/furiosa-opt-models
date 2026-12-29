@@ -23,7 +23,7 @@ use crate::tensor::scalar;
 use core::marker::PhantomData;
 use std::io;
 
-mod single_pass;
+pub(crate) mod single_pass;
 
 axes![
     Rows = 4096,
