@@ -17,7 +17,7 @@ from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search.space.choices import Choices
-from furiosa_opt_scheduler.search.space.legality import Limits
+from furiosa_opt_scheduler.search.space.legality import Limits, Placement
 from furiosa_opt_scheduler.search.space.period import cycle_of
 from furiosa_opt_scheduler.search.space.pipeline import Pipeline
 
@@ -176,3 +176,24 @@ def test_lane_order() -> None:
     layout = Limits(Machine()).partition(axes, Partition(slice={"_": 8, "k": 32}, lane={"k": 8}))
     assert layout and mp.to_factors(layout.lane, axes) == (mp.Factor("k", 1, 8),)
     assert mp.to_factors(layout.element, axes) == (mp.Factor("k", 8, 10), mp.Factor("d", 1, 128))
+
+
+def test_chip_padding_rejected_and_broadcast_accepted() -> None:
+    axes = {"a": 128, "b": 64}
+    limits = Limits(Machine(chips=4))
+    tensor = Tensor[Undecided](
+        id="w", axes=axes, dtype=mp.Scalar.BF16, memory=MemorySpace.HBM, space=None
+    )
+    one = mp.Broadcast(size=1)
+    elem = mp.factors_to_mapping([mp.Factor("a", 1, 128), mp.Factor("b", 1, 64)], axes)
+    padded_chip = Layout(
+        chip=mp.Padding(inner=one, padding=4), cluster=one, slice=one, lane=one, element=elem
+    )
+    assert not limits.is_legal(Placement(tensor, MemorySpace.HBM, padded_chip))
+    replicated = limits.partition(axes, Partition(chip={"_": 4}))
+    assert replicated and replicated.chip == mp.Broadcast(size=4)
+    assert limits.is_legal(Placement(tensor, MemorySpace.HBM, replicated))
+    sharded = limits.partition(axes, Partition(chip={"a": 4}))
+    assert sharded and sharded.chip == mp.Stride(inner=mp.Symbol(symbol="a", size=128), stride=32)
+    assert mp.to_factors(sharded.element, axes) == (mp.Factor("a", 1, 32), mp.Factor("b", 1, 64))
+    assert limits.is_legal(Placement(tensor, MemorySpace.HBM, sharded))

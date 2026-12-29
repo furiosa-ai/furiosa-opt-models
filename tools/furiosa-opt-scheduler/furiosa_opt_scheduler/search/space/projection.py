@@ -66,7 +66,9 @@ def splits(
 def project(p: Placement, local: Tensor[Undecided], limits: Limits) -> Placement | None:
     space = p.space
     chip = space.chip
-    split = {a: chip.allocated(p.tensor.axes) for a in chip.axes()}
+    split = {a: chip.allocated(p.tensor.axes) for a in chip.axes()} or (
+        {"_": n} if (n := chip.allocated(p.tensor.axes)) > 1 else {}
+    )
     part = Partition(chip=split)
     if space == limits.partition(p.tensor.axes, part):
         mapped = limits.partition(local.axes, part)
@@ -144,7 +146,9 @@ class Projection:
             if t.space:
                 continue
             shape = {a: sizes[a] for a in t.axes}
-            split = {a: n for a, n in self.split.items() if a in shape}
+            split = {a: n for a, n in self.split.items() if a in shape} or (
+                {"_": plan.chips} if plan.chips > 1 else {}
+            )
             if t.id in scattered:
                 dim = next((a for a, n in reversed(t.axes.items()) if n % plan.chips == 0), None)
                 if not dim or shape[dim] % plan.chips:

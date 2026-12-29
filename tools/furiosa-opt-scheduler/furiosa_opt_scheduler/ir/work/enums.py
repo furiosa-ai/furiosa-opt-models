@@ -35,6 +35,12 @@ class MemorySpace(StrEnum):
             return Ok(hit)
         return Err(f"unknown memory space: {text!r}")
 
+    @classmethod
+    def coerce(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().lower() == "dram":
+            return cls.HBM
+        return value
+
 
 class HbmCliff(StrEnum):
     """Physical HBM access cliff determined algebraically from source/destination mappings."""

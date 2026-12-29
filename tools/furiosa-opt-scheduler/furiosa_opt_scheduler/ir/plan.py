@@ -4,7 +4,14 @@ import math
 from enum import StrEnum
 from typing import Annotated, Generic, Literal, Self, TypeAlias, TypeVar
 
-from pydantic import AfterValidator, Field, NonNegativeInt, PositiveInt, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+    model_validator,
+)
 
 from ..structures.cycle import Clock, PlanError
 from . import mapping as mp
@@ -130,7 +137,7 @@ class Tensor(StrictModel, Generic[State]):
     id: Name
     dtype: mp.Scalar
     axes: dict[Name, PositiveInt] = Field(min_length=1)
-    memory: Slot[MemorySpace, State]
+    memory: Slot[Annotated[MemorySpace, BeforeValidator(MemorySpace.coerce)], State]
     space: Slot[Layout, State]
     partitions: tuple[Partition, ...] = ()
 

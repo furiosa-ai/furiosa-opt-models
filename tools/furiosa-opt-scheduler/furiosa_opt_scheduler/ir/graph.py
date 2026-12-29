@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, PositiveInt, model_validator
+from pydantic import BeforeValidator, Field, PositiveInt, model_validator
 
 from .algebra import Mask, Monoid, Pricing, Stage
 from .plan import Factors, Kind, Layout, Method, Name, Op, Plan, PlanError, Tensor, Undecided
@@ -21,7 +21,7 @@ class Value(StrictModel):
     id: Name
     axes: tuple[Name, ...] | Factors = Field(min_length=1)
     dtype: Scalar
-    memory: MemorySpace | None = None
+    memory: Annotated[MemorySpace, BeforeValidator(MemorySpace.coerce)] | None = None
     space: Layout | None = None
 
 

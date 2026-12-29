@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
 from furiosa_opt_scheduler.ir.graph import Graph
+from furiosa_opt_scheduler.ir.mapping import Broadcast
 from furiosa_opt_scheduler.ir.plan import Method, Partition, Plan, PlanError, Undecided
 from furiosa_opt_scheduler.ir.work import MemorySpace
 from furiosa_opt_scheduler.optimization.csp.benders import SearchError
@@ -235,3 +236,22 @@ def test_integer_crossings() -> None:
     for point in points.values():
         fixed = Plan[Undecided].model_validate_json(point.plan.model_dump_json())
         assert solve(fixed).proof.upper_us == point.proof.upper_us
+
+
+def test_multichip_replicated_broadcast_and_dram_depth() -> None:
+    data = json.loads(diamond())
+    data["chips"] = 2
+    data["axes"]["rows"] = 512
+    data["axes"]["Depth"] = 2
+    data["tensors"][0]["memory"] = "Dram"
+    for t in data["tensors"]:
+        t["axes"] = ["Depth", "rows", "width"]
+    graph = Graph.model_validate_json(json.dumps(data))
+    assert graph.tensors[0].memory == MemorySpace.HBM
+    result = solve(graph)
+    assert isinstance(result, Certificate)
+    result.verify(graph)
+    for t in result.plan.tensors:
+        assert t.space is not None
+        if not t.space.chip.axes():
+            assert t.space.chip == Broadcast(size=2)

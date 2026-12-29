@@ -46,7 +46,7 @@ class Geometry:
             copies, chips = 1, plan.chips if self.shard in axes else 1
             for part in t.partitions:
                 copies = part.cluster.get("_", 1) * part.slice.get("_", 1)
-                chips = prod(part.chip.values())
+                chips = prod(v for a, v in part.chip.items() if a != "_")
             used[t.memory] += t.dtype.byte_size(prod(axes.values()) * copies // chips)
         return (
             self.region.limits.fits(used[Mem.DM])

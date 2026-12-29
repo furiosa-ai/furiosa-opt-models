@@ -29,3 +29,9 @@ For a curve, pass `--points` a JSON array such as `[{"M":128,"L":0,"param":["16=
 M and L label each point; bindings select the actual work. Supply one duration per point in order.
 The dump floor uses issued work at peak rates, including padding. Command and loop times overlap.
 Use completion times, not queued trace markers, when checking individual commands.
+
+Storage accepts `"Dram"` as an alias for device DRAM (`"Hbm"`). Rolled layer weights use a plain
+axis (such as `Depth`) on a single tensor. On multi-chip plans, replicated tensors map `chip` to
+`Broadcast(N)` (`Padding` on `chip` is illegal) and sharded axes split as `A / (A / N)` across
+`chip` with `A % (A / N)` in `element`; decided plans target `impl Module for Scheduled<Model>` in
+`models/<kind>/<model_type>/schedule.rs`.

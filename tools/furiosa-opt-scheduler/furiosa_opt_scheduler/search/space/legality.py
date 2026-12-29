@@ -128,8 +128,9 @@ class Limits:
                 if layout := self.partition(axes, part):
                     yield layout
             return
+        rep = {"_": self.machine.chips} if self.machine.chips > 1 else {}
         if tensor.memory in (None, MemorySpace.HBM) and (
-            layout := self.partition(axes, Partition())
+            layout := self.partition(axes, Partition(chip=rep))
         ):
             yield layout
         if tensor.memory == MemorySpace.HBM:
@@ -146,7 +147,9 @@ class Limits:
                     for split in product(*ranges):
                         if prod(split) == count:
                             sl = {a: n for a, n in zip(axes, split, strict=True) if n > 1}
-                            if layout := self.partition(axes, Partition(cluster=cl, slice=sl)):
+                            if layout := self.partition(
+                                axes, Partition(chip=rep, cluster=cl, slice=sl)
+                            ):
                                 yield layout
 
     def partition(self, axes: dict[str, int], part: Partition) -> Layout | None:
@@ -215,7 +218,7 @@ class Limits:
                     return False
                 continue
             factors = mp.to_factors(level, t.axes)
-            if factors is None:
+            if factors is None or (i == 0 and any(f.kind == mp.FactorKind.PAD for f in factors)):
                 return False
             for factor in factors:
                 if factor.kind == mp.FactorKind.AXIS:
