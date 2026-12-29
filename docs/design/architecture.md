@@ -105,14 +105,14 @@ A call packs its inputs into the kernel's signature, stages them on the device, 
 - **Transitions:** `to_host` and `to_device` are inherent methods that move already kernel-laid-out values losslessly between `host::Dram` and `device::Dram`.
 - **Weight updates:** `replace` and `overwrite` take tensors by checkpoint name, without a config. `replace` builds a new handle and aliases untouched leaves zero-copy, so in-flight models never mutate.
   `overwrite` changes existing backings in place with zero extra HBM.
-- **Runtime memory:** a `Tensor<Space>` is a runtime dtype and shape over bytes in the memory `Space` names. Cloning one shares its bytes, and so does slicing its leading axis on a device; Python slices host tensors too.
+- **Runtime memory:** a `Tensor<X>` is a runtime dtype and shape over bytes in the memory `X` names. Cloning one shares its bytes, and so does slicing its leading axis on a device; Python slices host tensors too.
   A page-locked host tensor slices without re-registration for offload and RDMA.
 
 #### Execution contracts
 
 - **Roots** describe their serving limits in `spec`, a classifier its label count too. A component view shares its root's backing storage zero-copy.
   Each root exposes an inherent `forward` that takes the device and self-contained call inputs and launches a compiled `#[device]` entry.
-- **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors and, per sequence, its cached positions, a `cache::Table` for each cache, and its LoRA adapter (`Adapter<Space>`).
+- **Batch:** a decoder call takes a flat `Batch` of `device::Dram` tensors and, per sequence, its cached positions, a `cache::Table` for each cache, and its LoRA adapter (`Adapter<X>`).
   Batch rules are checked on the host, and only compact request metadata is uploaded, so one launch derives per-layer attention context on device.
 - **Async execution:** buffer dependencies order later launches without host stalls. A Rust `Tensor` copy between a host and a device is `Prepared` work: `.await` runs it, `.submit()` starts it as `Submitted`, and `.output(&mut target)` writes into an existing tensor.
   A Python copy starts at once. An allocating one returns its result, and in-place `out=` and batched ones return `Submitted`. `wait` and `done` of a handle or a `Dram` tensor observe the same work.
@@ -157,7 +157,7 @@ This layer has no checkpoint I/O, weight loading, host staging, serving, or Pyth
 ### Public surface and contracts
 
 - **`Module<Args>`:** the only public device trait. Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chip and PE topology it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
-- **`Memory`:** implemented by `Hbm` (device tensors), by borrowed `&X` (kernel execution), and by `Layered<N, X>`, which stacks `N` layers in one tensor for each leaf.
+- **`Memory`:** implemented by `Dram` (device tensors), by borrowed `&X` (kernel execution), and by `(Depth<N>, X)`, which holds `N` layers in one tensor for each leaf.
 - **Module hierarchy:** `ops/` holds leaf operations, the scheduler's targets. `modules/` holds domain blocks such as `Attention`, `Residual`, and `Backbone`. `models/` holds only the implemented models: sized definitions that fix constants and compose modules. An upstream architecture without one is listed in the registry alone.
 - **Execution order:** `schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
 - **Offline scheduling:** `tools/furiosa-opt-scheduler` generates schedules below `Module::forward`, so a schedule change never alters a serving signature.

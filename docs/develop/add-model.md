@@ -40,8 +40,10 @@ A model type that `furiosa-opt-models` serves also declares each published size,
 - Each size implements `Geometry`, the values its checkpoints declare, and `Decode`, how a call of it compiles.
 - Converting the parsed `Config` to a size checks every value the size fixes, and refuses a feature the model type does not serve as `Unsupported`.
 
-Keep two conventions in model files:
+Keep these conventions in model files:
 
+- Every directory directly under `models/` is a kind of model. A block that several models share belongs in `modules/`, and an operation in `ops/`.
+- A model's file is named after its checkpoints' `model_type`. Its sizes and weight formats are types inside it, never part of the name.
 - Declare items top-down, in this order:
     1. The model type the file defines, with its doc.
     2. Its parts, in the order the model uses them (embedding, layers, norm, head), each below its first use.

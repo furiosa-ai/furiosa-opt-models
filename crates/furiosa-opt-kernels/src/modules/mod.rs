@@ -1,5 +1,6 @@
 #![deny(clippy::all)]
-//! Reusable model structures composed from ops: attention, feed-forward, layers and heads.
+//! Reusable model structures composed from ops: attention, feed-forward, layers and heads. They own
+//! their weights and take every size as a type parameter.
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 

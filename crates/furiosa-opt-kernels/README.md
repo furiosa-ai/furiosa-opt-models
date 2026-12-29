@@ -9,4 +9,3 @@ Parameters belong to a module, and each call supplies operands and writable stat
 - [Model composition](https://developer.furiosa.ai/furiosa-opt-models/develop/compose/)
 - [Testing and benchmarking](https://developer.furiosa.ai/furiosa-opt-models/develop/testing/)
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#3-device-kernels)
-

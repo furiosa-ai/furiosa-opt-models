@@ -1,4 +1,5 @@
-//! Numerical operations and their device layouts.
+//! Numerical operations and their device layouts; they own the hardware passes that every module and
+//! model runs.
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 

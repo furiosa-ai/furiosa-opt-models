@@ -1,5 +1,6 @@
 //! Sized models of upstream architectures.
 //!
+//! - A directory is a kind of model, and a file a `model_type`; sizes and weight formats are types.
 //! - An item's `Source:` names a file of its project at the revision linked below.
 //!
 //! - [vLLM registry](https://github.com/vllm-project/vllm/blob/153242a314153637999eb6ebe8dd830e63433bb6/vllm/model_executor/models/registry.py)
