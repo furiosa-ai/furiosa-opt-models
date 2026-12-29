@@ -74,7 +74,7 @@ def test_refuses_extension_at_startup(
         },
     )
     refusals = [line for line in log.splitlines() if "furiosa-opt-sglang " in line]
-    assert any('rope_type "dynamic"' in line for line in refusals), refusals
+    assert any('rope_type: found "dynamic"' in line for line in refusals), refusals
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
