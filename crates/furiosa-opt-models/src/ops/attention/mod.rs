@@ -28,6 +28,7 @@ mod softmax {
     pub(super) mod merge;
 }
 mod split;
+pub mod whole;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.

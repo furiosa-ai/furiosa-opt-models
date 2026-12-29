@@ -38,6 +38,8 @@ pub mod activation;
 pub mod frames;
 pub mod input;
 pub mod output;
+pub mod pixels;
+pub mod planar;
 pub mod residual;
 pub mod transpose;
 
