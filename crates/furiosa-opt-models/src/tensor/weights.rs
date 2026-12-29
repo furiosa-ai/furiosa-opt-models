@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory;
-use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, MaterializableScalar, m};
+use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, MaterializableScalar, Pair, m};
 
 use crate::Error;
 

@@ -29,7 +29,7 @@ use std::task::{Context, Poll, Waker};
 
 use furiosa_opt_std::prelude::{
     self, Chips, Device, HbmBuffer, HbmTensor, HostBuffer, HostBufferSlice, HostBufferSliceMut,
-    Ident, M, Mapping, Pair, Scalar, bf16, f8e4m3,
+    Ident, M, Mapping, Scalar, bf16, f8e4m3,
 };
 use furiosa_opt_std::runtime::{IntoOutput, Prepared, Returned, Submitted, Work};
 
