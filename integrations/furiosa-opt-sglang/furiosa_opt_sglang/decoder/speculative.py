@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice, takewhile
-from typing import TYPE_CHECKING, final, overload
+from typing import TYPE_CHECKING, final
 
 import numpy as np
 import torch
@@ -24,7 +24,6 @@ from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.cache import integers
 from furiosa_opt_sglang.decoder.step import Inputs, forward
 
 if TYPE_CHECKING:
@@ -40,36 +39,12 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.decoder.drafter import Drafter
 
 
-@final
-@dataclass(frozen=True, slots=True)
-class _Tokens(Sequence[int]):
-    """An indexable view of SGLang's prompt and generated tokens, without copying their prefix."""
-
-    prompt: Sequence[int]
-    output: Sequence[int]
-
-    def __len__(self) -> int:
-        return len(self.prompt) + len(self.output)
-
-    @overload
-    def __getitem__(self, index: int, /) -> int: ...
-
-    @overload
-    def __getitem__(self, index: slice, /) -> tuple[int, ...]: ...
-
-    def __getitem__(self, index: int | slice, /) -> int | tuple[int, ...]:
-        positions, prompt = range(len(self))[index], len(self.prompt)
-        if isinstance(positions, range):
-            return tuple(self[position] for position in positions)
-        return self.prompt[positions] if positions < prompt else self.output[positions - prompt]
-
-
 @dataclass(frozen=True, slots=True)
 class Decoding:
-    """A decoding request as a proposer reads it, with a live token view through its call."""
+    """A decoding request as a proposer reads it."""
 
     rid: str
-    # The target caches every token but the last; source lists stay stable through propose.
+    # The prompt and what it generated; the target caches every token but the last.
     tokens: Sequence[int]
     # The most drafts the request's context leaves room for.
     drafts: int
@@ -125,7 +100,7 @@ class Worker(BaseSpecWorker):
                 self.proposer.forget({request.rid for request in batch.reqs})
                 result = self.target_worker.forward_batch_generation(batch)
                 result.collect()
-                committed = [[token] for token in integers(result.next_token_ids)]
+                committed = [[token] for token in result.next_token_ids.tolist()]
                 # SGLang keeps a prompt step's sequence lengths as they are.
                 ends = batch.seq_lens
             case ForwardMode.DECODE:
@@ -157,7 +132,7 @@ class Worker(BaseSpecWorker):
     def verify(self, batch: ScheduleBatch) -> list[Sequence[int]]:
         """Draft each request's chain, and return the tokens the target commits of it."""
         runner = self.target_worker.runner
-        cached = integers(batch.seq_lens)
+        cached = batch.seq_lens.tolist()
         requests = tuple(map(self.decoding, batch.reqs, cached))
         chains = tuple(
             (request.tokens[-1], *drafts)
@@ -181,13 +156,13 @@ class Worker(BaseSpecWorker):
         """`request`, of which SGLang caches `cached` tokens, with the blocks its drafts reach."""
         runner = self.target_worker.runner
         block = runner.model.decoder.cache.block_size
-        tokens = _Tokens(request.origin_input_ids, request.output_ids)
+        tokens = request.origin_input_ids + request.output_ids
         if cached != len(tokens) - 1:
             raise ValueError(f"SGLang caches {cached} of a decoding request's {len(tokens)} tokens")
         end = min(cached + self.width, self.target_worker.model_config.context_len)
         # A block's first slot names the block.
         slots = runner.req_to_token_pool.req_to_token[request.kv.req_pool_idx, :end:block]
-        return Decoding(request.rid, tokens, end - len(tokens), tuple(integers(slots // block)))
+        return Decoding(request.rid, tokens, end - len(tokens), tuple((slots // block).tolist()))
 
     @override
     def clear_cache_pool(self) -> None:

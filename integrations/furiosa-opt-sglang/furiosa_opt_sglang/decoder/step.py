@@ -22,7 +22,6 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.cache import integers
 from furiosa_opt_sglang.decoder.contracts import verify_ids
 from furiosa_opt_sglang.decoder.model import RELEASED
 
@@ -95,7 +94,7 @@ class Inputs:
     def scheduled(cls, batch: ScheduleBatch) -> Self:
         """The prompt tokens `batch` appends, or each decoding request's one token."""
         lengths = batch.extend_lens if batch.forward_mode.is_extend() else [1] * len(batch.reqs)
-        return cls.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
+        return cls.parse(batch.input_ids.tolist(), lengths, batch.seq_lens.tolist())
 
     @classmethod
     def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> Self:
@@ -182,7 +181,7 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(integers(blocks))
+            table = engine.decoder.cache.Table.Paged(blocks.tolist())
             sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):

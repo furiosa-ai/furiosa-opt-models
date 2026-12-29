@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Self, final
+from typing import TYPE_CHECKING, ClassVar, Final, Self, final
 
 import torch
 from sglang.srt.configs.mamba_utils import (
@@ -34,10 +34,6 @@ if TYPE_CHECKING:
 
     from furiosa_opt_sglang.decoder.model import Decoder
     from furiosa_opt_sglang.decoder.step import Token
-
-
-def integers(values: torch.Tensor) -> list[int]:
-    return values.tolist()
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +222,7 @@ def copy(
     if cache.storage is None:
         raise RuntimeError(RELEASED)
     storage = cache.storage.layers[layer]
-    windows = [storage[block : block + 1] for block in integers(blocks)]
+    windows = [storage[block : block + 1] for block in blocks.tolist()]
 
     # The batched copies refuse a cache on several chips, whose first chip alone is no snapshot.
     def read(window: engine.Tensor[engine.device.Dram]) -> torch.Tensor:
@@ -290,8 +286,8 @@ class Attentionless:
     """The attention SGLang reads of a configuration none of whose layers attend."""
 
     # SGLang reads attention dimensions even when the attention layer list is empty.
-    num_attention_heads = 1
-    num_key_value_heads = 1
+    num_attention_heads: ClassVar[int] = 1
+    num_key_value_heads: ClassVar[int] = 1
 
     @property
     def full_attention_layer_ids(self) -> list[int]:

@@ -36,7 +36,6 @@ from furiosa_opt_sglang.decoder.cache import (
     Pages,
     Requests,
     budget,
-    integers,
 )
 from furiosa_opt_sglang.decoder.contracts import Ngram, Speculations, Standalone
 from furiosa_opt_sglang.decoder.drafter import Drafter
@@ -233,7 +232,7 @@ class Causal(Runner):
             raise NotImplementedError(
                 "sampling and scoring read scores the engine's calls do not return"
             )
-        slots = integers(batch.req_pool_indices)
+        slots = batch.req_pool_indices.tolist()
         # A decoding request's one row is the token its last step selected.
         decode, running = batch.forward_mode.is_decode(), set(batch.decoding_reqs or ())
         feed = {

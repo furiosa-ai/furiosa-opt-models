@@ -20,9 +20,6 @@ from furiosa_opt_sglang.decoder.step import Token, gather, read, upload
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
-    import numpy as np
-    from numpy.typing import NDArray
-
 
 def draft_placement(
     target: engine.Placement, requested: engine.Placement | None, parallelism: int
@@ -80,8 +77,7 @@ class DraftRequest:
     """A request's known tokens, its block table of each cache, and how many drafts it asks for."""
 
     sequence: str
-    # A view of the framework's tokens, which stay as they are during one proposal.
-    tokens: Sequence[int] | NDArray[np.int32]
+    tokens: Sequence[int]
     blocks: tuple[tuple[int, ...], ...]
     drafts: int
 
