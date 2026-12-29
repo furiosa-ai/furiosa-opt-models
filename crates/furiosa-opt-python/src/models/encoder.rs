@@ -11,7 +11,7 @@
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
 //! needs its own typed API; these classes are not a universal media container.
 
-use super::{ModelMemory, Tier, Updates, place, shared};
+use super::{InMemory, ModelMemory, Updates, place, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Element, Tensor, describe};
@@ -62,13 +62,13 @@ impl Vision {
     ) -> Result<Self, Error> {
         let options = encoder_options(chips, architecture);
         let model = models::Vision::<models::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored(model)))
+        Ok(Self(ModelMemory::stored("vision encoder", model)))
     }
 
     /// Capabilities, topology, and input and output widths of this vision encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        each_tier!(self.0.read(py), model => Spec(*model.spec()))
+        match_memory!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this vision encoder's weights from its checkpoint, or download them from `device`,
@@ -152,8 +152,8 @@ impl Vision {
         inputs: Vec<PyRef<'_, Image>>,
     ) -> Result<Metadata, Error> {
         let images: Vec<_> = inputs.iter().map(|input| input.image.clone()).collect();
-        let packed = each_tier!(self.0.read(py), model => model.metadata(&images))?;
-        Ok(Metadata(Tier::Host(Media::Images(images, packed))))
+        let packed = match_memory!(self.0.read(py), model => model.metadata(&images))?;
+        Ok(Metadata(InMemory::Host(Media::Images(images, packed))))
     }
 
     /// The rows of each image `metadata` packs, `[patches, width]` BF16 in order, returned once the
@@ -224,13 +224,13 @@ impl Audio {
     ) -> Result<Self, Error> {
         let options = encoder_options(chips, architecture);
         let model = models::Audio::<models::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored(model)))
+        Ok(Self(ModelMemory::stored("audio encoder", model)))
     }
 
     /// Capabilities, topology, and input and output widths of this audio encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        each_tier!(self.0.read(py), model => Spec(*model.spec()))
+        match_memory!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this audio encoder's weights from its checkpoint, or download them from `device`,
@@ -308,7 +308,7 @@ impl Audio {
         inputs: Vec<PyRef<'_, Clip>>,
     ) -> Metadata {
         let clips = inputs.iter().map(|input| input.clip.clone()).collect();
-        Metadata(Tier::Host(Media::Clips(clips)))
+        Metadata(InMemory::Host(Media::Clips(clips)))
     }
 
     /// The rows of each clip `metadata` holds, `[frames, width]` BF16 in order, returned once the
@@ -361,7 +361,7 @@ fn encoder_options(chips: Option<usize>, architecture: Option<String>) -> encode
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.encoder")]
 pub(crate) struct Metadata(
-    Tier<Infallible, Media<models::host::Dram>, Media<models::device::Dram>>,
+    InMemory<Infallible, Media<models::host::Dram>, Media<models::device::Dram>>,
 );
 
 /// The media of one call, images beside what the call reads of them in memory `X`.
@@ -392,7 +392,7 @@ impl Metadata {
             }
             Media::Clips(clips) => Media::Clips(clips.clone()),
         };
-        Ok(Self(Tier::Device(placed)))
+        Ok(Self(InMemory::Device(placed)))
     }
 }
 

@@ -132,13 +132,13 @@ impl Decoder {
             adapters,
         );
         let model = models::Decoder::<models::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored(model)))
+        Ok(Self(ModelMemory::stored("decoder", model)))
     }
 
     /// Capabilities and compiled limits of this decoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        each_tier!(self.0.read(py), model => Spec(model.spec().clone()))
+        match_memory!(self.0.read(py), model => Spec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
@@ -151,7 +151,7 @@ impl Decoder {
     ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
-        let adapter = each_tier!(self.0.read(py), model => model.adapter(&checkpoint.0));
+        let adapter = match_memory!(self.0.read(py), model => model.adapter(&checkpoint.0));
         Ok(Adapter::stored(adapter?))
     }
 

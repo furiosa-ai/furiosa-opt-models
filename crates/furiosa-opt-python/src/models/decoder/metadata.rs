@@ -3,7 +3,7 @@
 
 use super::{Cache, Input, Sequence};
 use crate::Error;
-use crate::models::{Tier, place, shared};
+use crate::models::{InMemory, place, shared};
 use crate::tensor::{Context, Device, Tensor};
 use furiosa_opt_models::{self as models, decoder};
 use pyo3::prelude::*;
@@ -17,7 +17,7 @@ use std::sync::RwLock;
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.decoder")]
 pub(crate) struct Metadata(
-    Tier<Infallible, decoder::Metadata<models::host::Dram>, decoder::Metadata>,
+    InMemory<Infallible, decoder::Metadata<models::host::Dram>, decoder::Metadata>,
 );
 
 #[gen_stub_pymethods]
@@ -36,7 +36,7 @@ impl Metadata {
         #[gen_stub(override_type(type_repr = "furiosa_opt_models.Device", imports = ("furiosa_opt_models",)))]
         device: &Device,
     ) -> Result<Self, Error> {
-        Ok(Self(Tier::Device(place(
+        Ok(Self(InMemory::Device(place(
             py,
             self.0.staged("metadata")?,
             device,
@@ -57,7 +57,7 @@ impl Metadata {
             .collect::<Result<Vec<_>, _>>()?;
         let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
         let packed = py.detach(|| shared(model).metadata(&sequences, &caches))?;
-        Ok(Self(Tier::Host(packed)))
+        Ok(Self(InMemory::Host(packed)))
     }
 
     /// Runs the call on `input` and `caches` with `model`, which lies on `device`.

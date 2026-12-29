@@ -10,34 +10,35 @@ use crate::Error;
 use crate::checkpoint::named_tensors;
 use crate::tensor::{Device, Submitted};
 use furiosa_opt_models as models;
+use furiosa_opt_std::prelude;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 
-/// Evaluates `$use` with the value of `$tier`, whichever memory holds it, bound to `$model`; the
-/// second form also binds `$held` to that memory's variant of [`Tier`].
-macro_rules! each_tier {
-    ($tier:expr, $model:ident => $use:expr) => {
-        match $tier {
-            $crate::models::Tier::Storage($model) => $use,
-            $crate::models::Tier::Host($model) => $use,
-            $crate::models::Tier::Device($model) => $use,
+/// Evaluates `$use` with the value of `$held`, an [`InMemory`], bound to `$model` whichever memory
+/// holds it; the second form also binds `$memory` to that memory's variant.
+macro_rules! match_memory {
+    ($held:expr, $model:ident => $use:expr) => {
+        match $held {
+            $crate::models::InMemory::Storage($model) => $use,
+            $crate::models::InMemory::Host($model) => $use,
+            $crate::models::InMemory::Device($model) => $use,
         }
     };
-    ($tier:expr, $held:ident($model:ident) => $use:expr) => {
-        match $tier {
-            $crate::models::Tier::Storage($model) => {
-                use $crate::models::Tier::Storage as $held;
+    ($held:expr, $memory:ident($model:ident) => $use:expr) => {
+        match $held {
+            $crate::models::InMemory::Storage($model) => {
+                use $crate::models::InMemory::Storage as $memory;
                 $use
             }
-            $crate::models::Tier::Host($model) => {
-                use $crate::models::Tier::Host as $held;
+            $crate::models::InMemory::Host($model) => {
+                use $crate::models::InMemory::Host as $memory;
                 $use
             }
-            $crate::models::Tier::Device($model) => {
-                use $crate::models::Tier::Device as $held;
+            $crate::models::InMemory::Device($model) => {
+                use $crate::models::InMemory::Device as $memory;
                 $use
             }
         }
@@ -75,20 +76,21 @@ impl PyStubType for Updates {
 }
 
 /// A value in the memory it lies in: stored, on the host, or on a device.
-enum Tier<S, H, D> {
+enum InMemory<S, H, D> {
     Storage(S),
     Host(H),
     Device(D),
 }
 
-impl<S, H, D> Tier<S, H, D> {
-    /// The value in host memory, refused once it lies on a device.
+impl<S, H, D> InMemory<S, H, D> {
+    /// The value, refused unless it lies in host memory.
     fn staged(&self, kind: &str) -> PyResult<&H> {
         match self {
             Self::Host(value) => Ok(value),
-            Self::Storage(_) | Self::Device(_) => Err(PyTypeError::new_err(format!(
-                "{kind} is already in device.Dram"
+            Self::Storage(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is in host.Storage; call to_host() first"
             ))),
+            Self::Device(_) => Err(already(kind, "device.Dram")),
         }
     }
 
@@ -104,16 +106,73 @@ impl<S, H, D> Tier<S, H, D> {
 }
 
 /// A root or an adapter in any memory, which another thread may overwrite outside `host.Storage`.
-struct ModelMemory<S, H, D>(Tier<S, RwLock<H>, RwLock<D>>);
+struct ModelMemory<S, H, D> {
+    /// What messages call the model.
+    kind: &'static str,
+    held: InMemory<S, RwLock<H>, RwLock<D>>,
+}
 
-impl<S, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
-    fn stored(model: S) -> Self {
-        Self(Tier::Storage(model))
+impl<S: Sync, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
+    fn stored(kind: &'static str, model: S) -> Self {
+        let held = InMemory::Storage(model);
+        Self { kind, held }
+    }
+
+    /// The model, refused unless it lies on a device.
+    fn placed(&self) -> PyResult<&RwLock<D>> {
+        self.held.placed(self.kind)
+    }
+
+    /// The model in host memory, as `stage` reads it from its checkpoint or `download` from the
+    /// device that holds it.
+    fn move_to_host(
+        &self,
+        py: Python<'_>,
+        device: Option<&Device>,
+        stage: impl FnOnce(&S) -> Result<H, models::Error> + Send,
+        download: impl FnOnce(&D, &mut prelude::Device) -> Result<H, models::Error> + Send,
+    ) -> Result<Self, Error> {
+        let host = match &self.held {
+            InMemory::Storage(model) => {
+                Device::refuse(device, self.kind)?;
+                py.detach(|| stage(model))?
+            }
+            InMemory::Host(_) => return Err(already(self.kind, "host.Dram").into()),
+            InMemory::Device(model) => Device::require(device, self.kind)?
+                .run(py, |context| download(&shared(model), &mut context.device))?,
+        };
+        Ok(Self {
+            kind: self.kind,
+            held: InMemory::Host(RwLock::new(host)),
+        })
+    }
+
+    /// The model on `device`, as `load` reads it from its checkpoint or `upload` from host memory.
+    fn move_to_device(
+        &self,
+        py: Python<'_>,
+        device: &Device,
+        load: impl FnOnce(&S, &mut prelude::Device) -> Result<D, models::Error> + Send,
+        upload: impl FnOnce(&H, &mut prelude::Device) -> Result<D, models::Error> + Send,
+    ) -> Result<Self, Error> {
+        let placed = match &self.held {
+            InMemory::Storage(model) => {
+                device.run(py, |context| load(model, &mut context.device))?
+            }
+            InMemory::Host(model) => {
+                device.run(py, |context| upload(&shared(model), &mut context.device))?
+            }
+            InMemory::Device(_) => return Err(already(self.kind, "device.Dram").into()),
+        };
+        Ok(Self {
+            kind: self.kind,
+            held: InMemory::Device(RwLock::new(placed)),
+        })
     }
 
     /// The model, for a thread that holds the GIL: while another thread overwrites it, this one
     /// waits for it without the GIL.
-    fn read(&self, py: Python<'_>) -> Tier<&S, RwLockReadGuard<'_, H>, RwLockReadGuard<'_, D>> {
+    fn read(&self, py: Python<'_>) -> InMemory<&S, RwLockReadGuard<'_, H>, RwLockReadGuard<'_, D>> {
         fn read<'a, M: Send + Sync>(
             model: &'a RwLock<M>,
             py: Python<'_>,
@@ -126,11 +185,89 @@ impl<S, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
                 }
             }
         }
-        match &self.0 {
-            Tier::Storage(model) => Tier::Storage(model),
-            Tier::Host(model) => Tier::Host(read(model, py)),
-            Tier::Device(model) => Tier::Device(read(model, py)),
+        match &self.held {
+            InMemory::Storage(model) => InMemory::Storage(model),
+            InMemory::Host(model) => InMemory::Host(read(model, py)),
+            InMemory::Device(model) => InMemory::Device(read(model, py)),
         }
+    }
+}
+
+impl<K: Send + Sync>
+    ModelMemory<
+        models::Model<K, models::host::Storage>,
+        models::Model<K, models::host::Dram>,
+        models::Model<K, models::device::Dram>,
+    >
+{
+    fn to_host(&self, py: Python<'_>, device: Option<&Device>) -> Result<Self, Error> {
+        self.move_to_host(
+            py,
+            device,
+            |model| model.to_host(),
+            |model, device| model.to_host(device),
+        )
+    }
+
+    fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.move_to_device(
+            py,
+            device,
+            |model, device| model.to_device(device),
+            |model, device| model.to_device(device),
+        )
+    }
+
+    fn replace(
+        &self,
+        py: Python<'_>,
+        updates: &Updates,
+        device: Option<&Device>,
+    ) -> Result<Self, Error> {
+        let held = match &self.held {
+            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Host(model) => {
+                Device::refuse(device, self.kind)?;
+                let next = py.detach(|| shared(model).replace(&updates.0))?;
+                InMemory::Host(RwLock::new(next))
+            }
+            InMemory::Device(model) => {
+                let device = Device::require(device, self.kind)?;
+                let next = device.run(py, |context| {
+                    shared(model).replace(&mut context.device, &updates.0)
+                })?;
+                InMemory::Device(RwLock::new(next))
+            }
+        };
+        Ok(Self {
+            kind: self.kind,
+            held,
+        })
+    }
+
+    fn overwrite(
+        &self,
+        py: Python<'_>,
+        updates: &Updates,
+        device: Option<&Device>,
+    ) -> Result<(), Error> {
+        match &self.held {
+            InMemory::Storage(_) => return Err(unloaded(self.kind)),
+            InMemory::Host(model) => {
+                Device::refuse(device, self.kind)?;
+                py.detach(|| {
+                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    model.overwrite(&updates.0)
+                })?;
+            }
+            InMemory::Device(model) => {
+                Device::require(device, self.kind)?.run(py, |context| {
+                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    model.overwrite(&mut context.device, &updates.0)
+                })?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -157,8 +294,8 @@ fn place<L: Send + Sync + 'static>(
 }
 
 /// The refusal to move a `kind` into `memory`, where it already lies.
-fn already(kind: &str, memory: &str) -> Error {
-    PyTypeError::new_err(format!("{kind} is already in {memory}")).into()
+fn already(kind: &str, memory: &str) -> PyErr {
+    PyTypeError::new_err(format!("{kind} is already in {memory}"))
 }
 
 /// The refusal to update the weights of a `kind` that has loaded none.
@@ -168,127 +305,6 @@ fn unloaded(kind: &str) -> Error {
     ))
     .into()
 }
-
-/// Moves each `$root` of the models crate, which messages call `$kind`, between its memories. The
-/// crate types a root by its memory, so these methods are the same text for each, not one generic.
-macro_rules! transfers {
-    ($($root:ident: $kind:literal),+ $(,)?) => {$(
-        impl
-            ModelMemory<
-                models::$root<models::host::Storage>,
-                models::$root<models::host::Dram>,
-                models::$root<models::device::Dram>,
-            >
-        {
-            const KIND: &'static str = $kind;
-
-            fn to_host(&self, py: Python<'_>, device: Option<&Device>) -> Result<Self, Error> {
-                let host = match &self.0 {
-                    Tier::Storage(model) => {
-                        Device::refuse(device, Self::KIND)?;
-                        py.detach(|| model.to_host())?
-                    }
-                    Tier::Host(_) => return Err(already(Self::KIND, "host.Dram")),
-                    Tier::Device(model) => Device::require(device, Self::KIND)?
-                        .run(py, |context| shared(model).to_host(&mut context.device))?,
-                };
-                Ok(Self(Tier::Host(RwLock::new(host))))
-            }
-
-            fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-                let placed = match &self.0 {
-                    Tier::Storage(model) => {
-                        device.run(py, |context| model.to_device(&mut context.device))?
-                    }
-                    Tier::Host(model) => {
-                        device.run(py, |context| shared(model).to_device(&mut context.device))?
-                    }
-                    Tier::Device(_) => return Err(already(Self::KIND, "device.Dram")),
-                };
-                Ok(Self(Tier::Device(RwLock::new(placed))))
-            }
-
-            /// The model, refused unless it lies on a device.
-            fn placed(&self) -> PyResult<&RwLock<models::$root<models::device::Dram>>> {
-                self.0.placed(Self::KIND)
-            }
-        }
-    )+};
-}
-
-/// Updates the weights of each `$root` that `transfers` moves.
-macro_rules! updates {
-    ($($root:ident),+ $(,)?) => {$(
-        impl
-            ModelMemory<
-                models::$root<models::host::Storage>,
-                models::$root<models::host::Dram>,
-                models::$root<models::device::Dram>,
-            >
-        {
-            fn replace(
-                &self,
-                py: Python<'_>,
-                updates: &Updates,
-                device: Option<&Device>,
-            ) -> Result<Self, Error> {
-                let tier = match &self.0 {
-                    Tier::Storage(_) => return Err(unloaded(Self::KIND)),
-                    Tier::Host(model) => {
-                        Device::refuse(device, Self::KIND)?;
-                        let next = py.detach(|| shared(model).replace(&updates.0))?;
-                        Tier::Host(RwLock::new(next))
-                    }
-                    Tier::Device(model) => {
-                        let device = Device::require(device, Self::KIND)?;
-                        let next = device.run(py, |context| {
-                            shared(model).replace(&mut context.device, &updates.0)
-                        })?;
-                        Tier::Device(RwLock::new(next))
-                    }
-                };
-                Ok(Self(tier))
-            }
-
-            fn overwrite(
-                &self,
-                py: Python<'_>,
-                updates: &Updates,
-                device: Option<&Device>,
-            ) -> Result<(), Error> {
-                match &self.0 {
-                    Tier::Storage(_) => return Err(unloaded(Self::KIND)),
-                    Tier::Host(model) => {
-                        Device::refuse(device, Self::KIND)?;
-                        py.detach(|| {
-                            let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                            model.overwrite(&updates.0)
-                        })?;
-                    }
-                    Tier::Device(model) => {
-                        Device::require(device, Self::KIND)?.run(py, |context| {
-                            let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
-                            model.overwrite(&mut context.device, &updates.0)
-                        })?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    )+};
-}
-
-transfers! {
-    Adapter: "adapter",
-    Audio: "audio encoder",
-    CausalLM: "causal language model",
-    Classifier: "sequence classifier",
-    Decoder: "decoder",
-    Diffusion: "diffusion pipeline",
-    Vision: "vision encoder",
-}
-
-updates!(Audio, CausalLM, Classifier, Decoder, Diffusion, Vision);
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +343,25 @@ mod tests {
             ] {
                 let error = read(refused).err().unwrap();
                 assert!(error.is_instance_of::<PyTypeError>(py), "{refused:?}");
+            }
+        });
+    }
+
+    /// A value that is not in host memory is refused by the memory it lies in.
+    #[test]
+    fn names_the_memory_of_a_value_not_staged() {
+        Python::initialize();
+        Python::attach(|py| {
+            for (held, reason) in [
+                (
+                    InMemory::Storage(()),
+                    "metadata is in host.Storage; call to_host() first",
+                ),
+                (InMemory::Device(()), "metadata is already in device.Dram"),
+            ] {
+                let held: InMemory<(), (), ()> = held;
+                let error = held.staged("metadata").unwrap_err();
+                assert_eq!(error.value(py).to_string(), reason);
             }
         });
     }
@@ -437,7 +472,7 @@ for root, width in ((Vision, 6912), (Audio, 640)):
         f\"precision='bfloat16', chips=1, input={width}, output=3840)\"
     ), model.spec
     assert model.spec == root(media).spec
-    refuses(lambda: model(None, None), TypeError)
+    refuses(lambda: model(None, []), TypeError)
     refuses(lambda: model.replace({}), TypeError)
     refuses(lambda: model.overwrite({}), TypeError)
 pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})

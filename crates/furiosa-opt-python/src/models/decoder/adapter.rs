@@ -22,7 +22,7 @@ pub(crate) struct Adapter(
 
 impl Adapter {
     pub(super) fn stored(adapter: models::Adapter<models::host::Storage>) -> Self {
-        Self(ModelMemory::stored(adapter))
+        Self(ModelMemory::stored("adapter", adapter))
     }
 
     /// The adapter a call binds, refused unless it lies on a device.
@@ -50,7 +50,13 @@ impl Adapter {
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.to_host(py, device).map(Self)
+        let staged = self.0.move_to_host(
+            py,
+            device,
+            |adapter| adapter.to_host(),
+            |adapter, device| adapter.to_host(device),
+        );
+        staged.map(Self)
     }
 
     /// Load this adapter's terms from its checkpoint or host memory into the memory of `device`.
@@ -62,6 +68,12 @@ impl Adapter {
     ///     RuntimeError: The device fails.
     #[gen_stub(override_return_type(type_repr = "Adapter[device.Dram]"))]
     fn to_device(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
-        self.0.to_device(py, device).map(Self)
+        let placed = self.0.move_to_device(
+            py,
+            device,
+            |adapter, device| adapter.to_device(device),
+            |adapter, device| adapter.to_device(device),
+        );
+        placed.map(Self)
     }
 }

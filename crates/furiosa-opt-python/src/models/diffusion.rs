@@ -6,7 +6,7 @@
 //!   the host alone, `to_device(device)` copies it, and every `Step` runs beside it. The first step
 //!   refines the prompt, once for all of them.
 
-use super::{ModelMemory, Tier, Updates, shared};
+use super::{InMemory, ModelMemory, Updates, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Tensor, describe};
@@ -71,13 +71,13 @@ impl Diffusion {
             options = options.architecture(architecture);
         }
         let model = root::Diffusion::<root::host::Storage>::new(&checkpoint.0, options)?;
-        Ok(Self(ModelMemory::stored(model)))
+        Ok(Self(ModelMemory::stored("diffusion pipeline", model)))
     }
 
     /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        each_tier!(self.0.read(py), model => Spec(*model.spec()))
+        match_memory!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this diffusion pipeline's weights from its checkpoint, or download them from `device`,
@@ -157,19 +157,19 @@ impl Diffusion {
     fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
         let model = self.0.placed()?;
         let packed = py.detach(|| shared(model).metadata(&input.0))?;
-        Ok(Metadata(Tier::Host(packed)))
+        Ok(Metadata(InMemory::Host(packed)))
     }
 
     /// Text encoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Text[_M]"))]
     fn text(&self, py: Python<'_>) -> Text {
-        Text(each_tier!(self.0.read(py), Held(model) => Held(model.text())))
+        Text(match_memory!(self.0.read(py), Held(model) => Held(model.text())))
     }
 
     /// Named denoiser expert views retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "dict[str, diffusion.Denoiser[_M]]"))]
     fn experts(&self, py: Python<'_>) -> BTreeMap<String, Denoiser> {
-        each_tier!(self.0.read(py), Held(model) => model
+        match_memory!(self.0.read(py), Held(model) => model
             .experts()
             .into_iter()
             .map(|(name, denoiser)| (name, Denoiser(Held(denoiser))))
@@ -179,13 +179,13 @@ impl Diffusion {
     /// Video VAE decoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Vae[_M]"))]
     fn video(&self, py: Python<'_>) -> Vae {
-        Vae(each_tier!(self.0.read(py), Held(model) => Held(model.video())))
+        Vae(match_memory!(self.0.read(py), Held(model) => Held(model.video())))
     }
 
     /// Optional audio VAE decoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Vae[_M] | None"))]
     fn audio(&self, py: Python<'_>) -> Option<Vae> {
-        each_tier!(self.0.read(py), Held(model) => model.audio().map(|audio| Vae(Held(audio))))
+        match_memory!(self.0.read(py), Held(model) => model.audio().map(|audio| Vae(Held(audio))))
     }
 }
 
@@ -442,7 +442,7 @@ impl Output {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Metadata(
-    Tier<Infallible, diffusion::Metadata<root::host::Dram>, diffusion::Metadata>,
+    InMemory<Infallible, diffusion::Metadata<root::host::Dram>, diffusion::Metadata>,
 );
 
 #[gen_stub_pymethods]
@@ -466,7 +466,7 @@ impl Metadata {
         let placed = device.run(py, |Context { device, runtime }| {
             runtime.block_on(packed.to_device(device))
         })?;
-        Ok(Self(Tier::Device(placed)))
+        Ok(Self(InMemory::Device(placed)))
     }
 }
 
@@ -475,7 +475,7 @@ impl Metadata {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Denoiser(
-    Tier<
+    InMemory<
         diffusion::Denoiser<root::host::Storage>,
         diffusion::Denoiser<root::host::Dram>,
         diffusion::Denoiser,
@@ -488,13 +488,13 @@ impl Denoiser {
     /// Embedding stage view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "Embedder[_M]"))]
     fn embed(&self) -> Embedder {
-        Embedder(each_tier!(&self.0, Held(model) => Held(model.embed())))
+        Embedder(match_memory!(&self.0, Held(model) => Held(model.embed())))
     }
 
     /// Ordered transformer block views retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "builtins.list[Layer[_M]]", imports = ("builtins",)))]
     fn blocks(&self) -> Vec<Layer> {
-        each_tier!(&self.0, Held(model) => model
+        match_memory!(&self.0, Held(model) => model
             .blocks()
             .iter()
             .cloned()
@@ -505,7 +505,7 @@ impl Denoiser {
     /// Output head stage view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "Head[_M]"))]
     fn head(&self) -> Head {
-        Head(each_tier!(&self.0, Held(model) => Held(model.head())))
+        Head(match_memory!(&self.0, Held(model) => Held(model.head())))
     }
 
     /// Check `input`, what every denoising step of a request shares, and pack it on the host alone.
@@ -517,7 +517,7 @@ impl Denoiser {
     fn metadata(&self, py: Python<'_>, input: &Input) -> Result<Metadata, Error> {
         let model = self.0.placed("denoiser")?;
         let packed = py.detach(|| model.metadata(&input.0))?;
-        Ok(Metadata(Tier::Host(packed)))
+        Ok(Metadata(InMemory::Host(packed)))
     }
 
     /// Evaluate `step` of the request of `metadata` on `device`, computing every block.
@@ -563,7 +563,7 @@ impl Denoiser {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Embedder(
-    Tier<
+    InMemory<
         diffusion::Embedder<root::host::Storage>,
         diffusion::Embedder<root::host::Dram>,
         diffusion::Embedder,
@@ -618,7 +618,7 @@ impl Embedder {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Layer(
-    Tier<
+    InMemory<
         diffusion::Layer<root::host::Storage>,
         diffusion::Layer<root::host::Dram>,
         diffusion::Layer,
@@ -679,7 +679,11 @@ impl Layer {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Head(
-    Tier<diffusion::Head<root::host::Storage>, diffusion::Head<root::host::Dram>, diffusion::Head>,
+    InMemory<
+        diffusion::Head<root::host::Storage>,
+        diffusion::Head<root::host::Dram>,
+        diffusion::Head,
+    >,
 );
 
 #[gen_stub_pymethods]
@@ -735,7 +739,11 @@ impl Head {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Text(
-    Tier<diffusion::Text<root::host::Storage>, diffusion::Text<root::host::Dram>, diffusion::Text>,
+    InMemory<
+        diffusion::Text<root::host::Storage>,
+        diffusion::Text<root::host::Dram>,
+        diffusion::Text,
+    >,
 );
 
 #[gen_stub_pymethods]
@@ -782,7 +790,7 @@ impl Text {
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Vae(
-    Tier<diffusion::Vae<root::host::Storage>, diffusion::Vae<root::host::Dram>, diffusion::Vae>,
+    InMemory<diffusion::Vae<root::host::Storage>, diffusion::Vae<root::host::Dram>, diffusion::Vae>,
 );
 
 #[gen_stub_pymethods]
