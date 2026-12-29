@@ -632,25 +632,21 @@ impl Tensor {
         }
     }
 
-    /// A stored tensor of these values: a stored tensor itself, or a copy of a host one.
-    pub(super) fn to_storage(
+    /// These values in host memory no one else writes: a stored tensor's staged, or a copy of a
+    /// host one's, once no transfer writes them.
+    pub(super) fn snapshot(
         &self,
         py: Python<'_>,
-    ) -> PyResult<models::Tensor<models::host::Storage>> {
+    ) -> Result<models::Tensor<models::host::Dram>, Error> {
         match &self.0 {
-            TensorMemory::Storage(tensor) => Ok(tensor.clone()),
-            TensorMemory::Host { shape, dtype, .. } => {
-                let bytes = self.read_host_bytes(py)?;
-                Ok(models::Tensor::<models::host::Storage>::from_bytes(
-                    bytes,
-                    shape.clone(),
-                    *dtype,
-                )
-                .map_err(Error::from)?)
-            }
+            TensorMemory::Storage(stored) => Ok(py.detach(|| stored.to_host())?),
+            TensorMemory::Host { view, shape, dtype } => Ok(view.read(py, |bytes| {
+                models::Tensor::<models::host::Dram>::from_bytes(bytes, shape.clone(), *dtype)
+            })??),
             TensorMemory::Device(_) => Err(PyTypeError::new_err(
                 "expected a Tensor[host.Storage] or a Tensor[host.Dram]",
-            )),
+            )
+            .into()),
         }
     }
 

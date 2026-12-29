@@ -8,7 +8,7 @@
 //! - A root's `forward(device, caches, batch)` takes the caches sequences append to and the flat
 //!   batch, and returns the rows they keep.
 
-use super::{CausalModel, DecoderModel, ModelMemory};
+use super::{ModelMemory, Updates, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Element, Tensor};
@@ -18,12 +18,12 @@ use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule, PyRange, PyRangeMethods, PyTuple};
+use pyo3::types::{PyModule, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyclass_enum, gen_stub_pymethods};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 
 mod adapter;
 pub(crate) mod cache;
@@ -80,7 +80,13 @@ impl From<Quantization> for models::Quantization {
 /// Base model root in the memory its type names, whose calls return hidden values.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Decoder(ModelMemory<DecoderModel>);
+pub(crate) struct Decoder(
+    ModelMemory<
+        models::Decoder<models::host::Storage>,
+        models::Decoder<models::host::Dram>,
+        models::Decoder<models::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -136,7 +142,7 @@ impl Decoder {
     /// Capabilities and compiled limits of this decoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(model.spec().clone()))
+        each_tier!(self.0.read(py), model => Spec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
@@ -149,7 +155,7 @@ impl Decoder {
     ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
-        let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
+        let adapter = each_tier!(self.0.read(py), model => model.adapter(&checkpoint.0));
         Ok(Adapter::stored(adapter?))
     }
 
@@ -190,15 +196,15 @@ impl Decoder {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this decoder's weights in place with the tensors of `updates`, by their checkpoint
@@ -209,14 +215,14 @@ impl Decoder {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
@@ -258,7 +264,13 @@ impl Decoder {
 /// Causal language model root in the memory its type names, whose calls return greedy token IDs.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct CausalLM(ModelMemory<CausalModel>);
+pub(crate) struct CausalLM(
+    ModelMemory<
+        models::CausalLM<models::host::Storage>,
+        models::CausalLM<models::host::Dram>,
+        models::CausalLM<models::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -314,7 +326,7 @@ impl CausalLM {
     /// Capabilities and compiled limits of this causal language model.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(model.spec().clone()))
+        each_tier!(self.0.read(py), model => Spec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
@@ -327,7 +339,7 @@ impl CausalLM {
     ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
-        let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
+        let adapter = each_tier!(self.0.read(py), model => model.adapter(&checkpoint.0));
         Ok(Adapter::stored(adapter?))
     }
 
@@ -369,15 +381,15 @@ impl CausalLM {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this causal language model's weights in place with the tensors of `updates`, by
@@ -388,14 +400,14 @@ impl CausalLM {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
@@ -529,8 +541,7 @@ fn forward_with<M: Run>(
     )?;
     let caches: Vec<&decoder::Cache> = caches.iter().map(|cache| &cache.0).collect();
     let rows = device.run(py, |Context { device, runtime }| {
-        let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        runtime.block_on(model.run(device, &caches, &batch))
+        runtime.block_on(shared(model).run(device, &caches, &batch))
     })?;
     Ok(Tensor::from_device(rows))
 }
@@ -838,7 +849,7 @@ impl Sequence {
             mask: self.mask.get().0.clone(),
             keep: self.keep.0.clone(),
             adapter: (self.adapter.as_ref())
-                .map(|adapter| adapter.get().as_device().cloned())
+                .map(|adapter| adapter.get().as_device())
                 .transpose()?,
         })
     }

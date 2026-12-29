@@ -4,17 +4,23 @@ use super::cache::Cache;
 use super::{Adapter, Batch, ClassifierSpec, Quantization, decoder_options, forward_with};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
-use crate::models::{ClassifierModel, ModelMemory};
+use crate::models::{ModelMemory, Updates};
 use crate::tensor::{Device, Element, Tensor};
 use furiosa_opt_models as models;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyRange, PyTuple};
+use pyo3::types::PyRange;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// Sequence classifier root in the memory its type names, whose calls return scores.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Classifier(ModelMemory<ClassifierModel>);
+pub(crate) struct Classifier(
+    ModelMemory<
+        models::Classifier<models::host::Storage>,
+        models::Classifier<models::host::Dram>,
+        models::Classifier<models::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -70,7 +76,7 @@ impl Classifier {
     /// Capabilities, compiled limits and labels of this sequence classifier.
     #[getter]
     fn spec(&self, py: Python<'_>) -> ClassifierSpec {
-        with_model!(self.0, py, model => ClassifierSpec(model.spec().clone()))
+        each_tier!(self.0.read(py), model => ClassifierSpec(model.spec().clone()))
     }
 
     /// Validate `checkpoint`, a PEFT LoRA checkpoint whose config is its `adapter_config.json`, as
@@ -83,7 +89,7 @@ impl Classifier {
     ///         `spec.adapters.rank`.
     #[gen_stub(override_return_type(type_repr = "Adapter[host.Storage]"))]
     fn adapter(&self, py: Python<'_>, checkpoint: Checkpoint) -> Result<Adapter, Error> {
-        let adapter = with_model!(self.0, py, model => model.adapter(&checkpoint.0));
+        let adapter = each_tier!(self.0.read(py), model => model.adapter(&checkpoint.0));
         Ok(Adapter::stored(adapter?))
     }
 
@@ -125,15 +131,15 @@ impl Classifier {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "Classifier[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this sequence classifier's weights in place with the tensors of `updates`, by
@@ -144,14 +150,14 @@ impl Classifier {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning

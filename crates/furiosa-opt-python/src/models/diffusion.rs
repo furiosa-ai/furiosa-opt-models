@@ -3,13 +3,12 @@
 //! Every component's `forward` runs strictly from `Tensor[device.Dram]` to `Tensor[device.Dram]`
 //! on the device without the GIL.
 
-use super::{DiffusionModel, ModelMemory, Tier, read_model};
+use super::{ModelMemory, Tier, Updates};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context as DeviceContext, Device, Tensor};
 use furiosa_opt_models::{self as root, diffusion};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::BTreeMap;
 
@@ -28,55 +27,17 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Evaluates `$use` with the value of `$tier` bound to `$model`, and `$held` to the `Tier` variant
-/// of its memory.
-macro_rules! each_tier {
-    ($tier:expr, $held:ident($model:ident) => $use:expr) => {
-        match $tier {
-            Tier::Storage($model) => {
-                use Tier::Storage as $held;
-                $use
-            }
-            Tier::Host($model) => {
-                use Tier::Host as $held;
-                $use
-            }
-            Tier::Device($model) => {
-                use Tier::Device as $held;
-                $use
-            }
-        }
-    };
-}
-
-/// Evaluates `$use` with the root in `$memory`, whichever memory holds it, bound to `$model`, and
-/// `$held` to the `Tier` variant of its memory.
-macro_rules! each_model_tier {
-    ($memory:expr, $py:expr, $held:ident($model:ident) => $use:expr) => {
-        match &$memory.0 {
-            Tier::Storage($model) => {
-                use Tier::Storage as $held;
-                $use
-            }
-            Tier::Host(inner) => {
-                let $model = read_model(inner, $py);
-                use Tier::Host as $held;
-                $use
-            }
-            Tier::Device(inner) => {
-                let $model = read_model(inner, $py);
-                use Tier::Device as $held;
-                $use
-            }
-        }
-    };
-}
-
 /// Diffusion pipeline root in the memory its type names, which lends each of its components as a
 /// view in that memory.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Diffusion(ModelMemory<DiffusionModel>);
+pub(crate) struct Diffusion(
+    ModelMemory<
+        root::Diffusion<root::host::Storage>,
+        root::Diffusion<root::host::Dram>,
+        root::Diffusion<root::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -111,7 +72,7 @@ impl Diffusion {
     /// Capabilities, topology, concurrency, and noise-schedule boundary of this pipeline.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(*model.spec()))
+        each_tier!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this diffusion pipeline's weights from its checkpoint, or download them from `device`,
@@ -153,15 +114,15 @@ impl Diffusion {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "Diffusion[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this diffusion pipeline's weights in place with the tensors of `updates`, by their
@@ -172,26 +133,26 @@ impl Diffusion {
     ///         one in `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// Text encoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Text[_M]"))]
     fn text(&self, py: Python<'_>) -> Text {
-        Text(each_model_tier!(self.0, py, Held(model) => Held(model.text())))
+        Text(each_tier!(self.0.read(py), Held(model) => Held(model.text())))
     }
 
     /// Named denoiser expert views retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "dict[str, diffusion.Denoiser[_M]]"))]
     fn experts(&self, py: Python<'_>) -> BTreeMap<String, Denoiser> {
-        each_model_tier!(self.0, py, Held(model) => model
+        each_tier!(self.0.read(py), Held(model) => model
             .experts()
             .into_iter()
             .map(|(name, denoiser)| (name, Denoiser(Held(denoiser))))
@@ -201,13 +162,13 @@ impl Diffusion {
     /// Video VAE decoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Vae[_M]"))]
     fn video(&self, py: Python<'_>) -> Vae {
-        Vae(each_model_tier!(self.0, py, Held(model) => Held(model.video())))
+        Vae(each_tier!(self.0.read(py), Held(model) => Held(model.video())))
     }
 
     /// Optional audio VAE decoder view retaining this pipeline.
     #[gen_stub(override_return_type(type_repr = "diffusion.Vae[_M] | None"))]
     fn audio(&self, py: Python<'_>) -> Option<Vae> {
-        each_model_tier!(self.0, py, Held(model) => model.audio().map(|audio| Vae(Held(audio))))
+        each_tier!(self.0.read(py), Held(model) => model.audio().map(|audio| Vae(Held(audio))))
     }
 }
 

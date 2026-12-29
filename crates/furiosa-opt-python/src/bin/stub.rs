@@ -26,10 +26,6 @@ const ROOTS: [&str; 6] = [
 /// The memory of a device, as a submodule's stub names it.
 const PLACED: &str = "furiosa_opt_models.device.Dram";
 
-/// `dict` is invariant, so one of mixed memories is a type of its own.
-const UPDATES: &str = "dict[str, Tensor[host.Storage]] | dict[str, Tensor[host.Dram]] \
-    | dict[str, Tensor[host.Storage] | Tensor[host.Dram]]";
-
 const CHECKPOINT: &str = r#"
 @dataclasses.dataclass
 class Checkpoint:
@@ -303,19 +299,15 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
     for name in ROOTS {
         let root = class(module, name);
         for update in ["replace", "overwrite"] {
-            let mut staged = method(root, update).clone();
-            staged.parameters = Parameters {
-                positional_or_keyword: vec![parameter("updates", UPDATES)],
-                ..Parameters::new()
-            };
-            let mut loaded = staged.clone();
-            let parameters = &mut loaded.parameters.positional_or_keyword;
-            parameters.insert(0, parameter("device", "Device"));
-            if update == "replace" {
-                staged.r#return = TypeInfo::unqualified(&format!("{name}[{HOST}]"));
-                loaded.r#return = TypeInfo::unqualified(&format!("{name}[{DEVICE}]"));
-            }
-            overload(root, [staged, loaded]);
+            let bound = method(root, update).clone();
+            let forms = [("None", HOST), ("Device", DEVICE)].map(|(device, memory)| {
+                let output = match update {
+                    "replace" => format!("{name}[{memory}]"),
+                    _ => "None".to_owned(),
+                };
+                specialize(&bound, &[("device", device)], &output)
+            });
+            overload(root, forms);
             receivers.push(Receivers::new(name, update, &[&[HOST], &[DEVICE]]));
         }
         if name != "Diffusion" {

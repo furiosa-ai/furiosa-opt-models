@@ -86,13 +86,11 @@ fn tensors(py: Python<'_>, directory: PathBuf) -> Result<Bound<'_, PyDict>, Erro
     Ok(tensors)
 }
 
-type Stored = models::Tensor<models::host::Storage>;
-
-/// The tensors of the `dict` `tensors` by name, each as `read` stores it.
-pub(crate) fn named_tensors(
+/// The tensors of the `dict` `tensors` by name, each as `read` takes it.
+pub(crate) fn named_tensors<T>(
     tensors: &Bound<'_, PyAny>,
-    read: impl Fn(&Tensor) -> PyResult<Stored>,
-) -> PyResult<BTreeMap<String, Stored>> {
+    read: impl Fn(&Tensor) -> PyResult<T>,
+) -> PyResult<BTreeMap<String, T>> {
     tensors
         .cast::<PyDict>()?
         .iter()

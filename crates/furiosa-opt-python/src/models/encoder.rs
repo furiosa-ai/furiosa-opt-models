@@ -10,15 +10,15 @@
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
 //! needs its own typed API; these classes are not a universal media container.
 
-use super::{AudioModel, ModelMemory, VisionModel};
+use super::{ModelMemory, Updates, shared};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::tensor::{Context, Device, Element, Tensor};
 use furiosa_opt_models::{self as models, encoder};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule, PyTuple};
+use pyo3::types::PyModule;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 
 /// Adds the encoder spec and the media classes to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -31,7 +31,13 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Vision encoder root in the memory its type names, which embeds images.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Vision(ModelMemory<VisionModel>);
+pub(crate) struct Vision(
+    ModelMemory<
+        models::Vision<models::host::Storage>,
+        models::Vision<models::host::Dram>,
+        models::Vision<models::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -60,7 +66,7 @@ impl Vision {
     /// Capabilities, topology, and input and output widths of this vision encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(*model.spec()))
+        each_tier!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this vision encoder's weights from its checkpoint, or download them from `device`,
@@ -101,15 +107,15 @@ impl Vision {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "Vision[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this vision encoder's weights in place with the tensors of `updates`, by their
@@ -120,14 +126,14 @@ impl Vision {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// The rows of each image of `inputs`, `[patches, width]` BF16 in order, returned once the
@@ -166,7 +172,13 @@ impl Vision {
 /// Audio encoder root in the memory its type names, which embeds audio clips.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
-pub(crate) struct Audio(ModelMemory<AudioModel>);
+pub(crate) struct Audio(
+    ModelMemory<
+        models::Audio<models::host::Storage>,
+        models::Audio<models::host::Dram>,
+        models::Audio<models::device::Dram>,
+    >,
+);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -195,7 +207,7 @@ impl Audio {
     /// Capabilities, topology, and input and output widths of this audio encoder.
     #[getter]
     fn spec(&self, py: Python<'_>) -> Spec {
-        with_model!(self.0, py, model => Spec(*model.spec()))
+        each_tier!(self.0.read(py), model => Spec(*model.spec()))
     }
 
     /// Stage this audio encoder's weights from its checkpoint, or download them from `device`,
@@ -236,15 +248,15 @@ impl Audio {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed or incomplete.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     #[gen_stub(override_return_type(type_repr = "Audio[_M]"))]
     fn replace(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<Self, Error> {
-        self.0.replace(py, args, kwargs).map(Self)
+        self.0.replace(py, &updates, device).map(Self)
     }
 
     /// Overwrite this audio encoder's weights in place with the tensors of `updates`, by their
@@ -255,14 +267,14 @@ impl Audio {
     ///         `device.Dram` or missing with one.
     ///     ValueError: An update is malformed, incomplete, or shared with another handle.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (*args, **kwargs))]
+    #[pyo3(signature = (updates, *, device=None))]
     fn overwrite(
         &self,
         py: Python<'_>,
-        args: &Bound<'_, PyTuple>,
-        kwargs: Option<&Bound<'_, PyDict>>,
+        updates: Updates,
+        #[gen_stub(override_type(type_repr = "Device | None"))] device: Option<&Device>,
     ) -> Result<(), Error> {
-        self.0.overwrite(py, args, kwargs)
+        self.0.overwrite(py, &updates, device)
     }
 
     /// The rows of each clip of `inputs`, `[frames, width]` BF16 in order, returned once the device
@@ -316,8 +328,7 @@ fn embed<I: Send + Sync>(
     inputs: &[I],
 ) -> Result<Vec<Tensor>, Error> {
     let rows = device.run(py, |Context { device, runtime }| {
-        let model = model.read().unwrap_or_else(PoisonError::into_inner);
-        runtime.block_on(model.forward(device, inputs))
+        runtime.block_on(shared(model).forward(device, inputs))
     })?;
     Ok(rows.into_iter().map(Tensor::from_device).collect())
 }
