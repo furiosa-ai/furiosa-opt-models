@@ -156,7 +156,12 @@ class Joint:
             fixed.minimize(sum(self.starts.values()))
             for lit in self.master.decision_lits(choice):
                 fixed.add(lit == 1)
+            # The first optimum starts the search, so only its bound remains to be proved.
+            for var in (*self.starts.values(), *self.duration.values()):
+                fixed.add_hint(var, solver.value(var))
             tie = configure_solver(1, float("inf"))
+            # The sum of starts is a linear objective, so cuts close its bound.
+            tie.parameters.linearization_level = 2
             if tie.solve(fixed) != cp.OPTIMAL:
                 raise Unresolved("joint issue delay")
             solver = tie
