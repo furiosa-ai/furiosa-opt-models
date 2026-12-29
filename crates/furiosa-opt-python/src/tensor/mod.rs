@@ -224,7 +224,7 @@ impl Tensor {
             let host = models::Tensor::<models::host::Dram>::empty(shape, dtype)?;
             return Ok(Self::from_host(host));
         };
-        let context = device.lock(py);
+        let context = device.lock(py)?;
         let placed = models::Tensor::<models::device::Dram>::empty(&context.device, shape, dtype)?;
         Ok(Self::from_device(placed))
     }
@@ -511,7 +511,7 @@ impl Tensor {
         }
         let (_, shape, dtype) = host.as_host()?;
         let placed = models::Tensor::<models::device::Dram>::empty(
-            &device.lock(py).device,
+            &device.lock(py)?.device,
             shape.to_vec(),
             dtype,
         )

@@ -677,6 +677,9 @@ class Device:
     r"""
     An opened device, which every transfer and call on it takes; its memory sizes are bytes per
     chip. No tensor or model keeps it, so its chips close once nothing refers to it.
+
+    Its transfers and calls run one at a time. Another thread's wait their turn, while one that this
+    thread starts within another, as a logging handler may, is refused with `RuntimeError`.
     """
     @property
     def placement(self) -> Placement:

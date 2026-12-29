@@ -65,7 +65,7 @@ class Denoiser(typing.Generic[_M]):
             TypeError: This denoiser is not in `device.Dram`.
             ValueError: The pipeline refuses an operand of `input`, or lies on another device.
             NotImplementedError: The pipeline does not serve `input.latent`.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Denoiser[furiosa_opt_models.device.Dram],
@@ -95,7 +95,7 @@ class Embedder(typing.Generic[_M]):
             TypeError: This embedder is not in `device.Dram`.
             ValueError: The pipeline refuses an operand of `input`, or lies on another device.
             NotImplementedError: The pipeline does not serve `input.latent`.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Embedder[furiosa_opt_models.device.Dram],
@@ -125,7 +125,7 @@ class Head(typing.Generic[_M]):
         Raises:
             TypeError: This head is not in `device.Dram`, or `hidden` is not in `device.Dram`.
             ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Head[furiosa_opt_models.device.Dram],
@@ -229,7 +229,7 @@ class Layer(typing.Generic[_M]):
         Raises:
             TypeError: This layer is not in `device.Dram`, or `hidden` is not in `device.Dram`.
             ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Layer[furiosa_opt_models.device.Dram],
@@ -310,7 +310,7 @@ class Text(typing.Generic[_M]):
         Raises:
             TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
             ValueError: The pipeline refuses `tokens`, or lies on another device.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Text[furiosa_opt_models.device.Dram],
@@ -339,7 +339,7 @@ class Vae(typing.Generic[_M]):
         Raises:
             TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
             ValueError: The pipeline refuses `latents`, or lies on another device.
-            RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Vae[furiosa_opt_models.device.Dram],

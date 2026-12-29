@@ -11,7 +11,7 @@ use pyo3::types::{PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::collections::HashSet;
 use std::env::{self, VarError};
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{self, ThreadId};
 use tokio::runtime::Runtime;
@@ -166,13 +166,16 @@ pub(crate) struct Context {
 
 /// An opened device, which every transfer and call on it takes; its memory sizes are bytes per
 /// chip. No tensor or model keeps it, so its chips close once nothing refers to it.
+///
+/// Its transfers and calls run one at a time. Another thread's wait their turn, while one that this
+/// thread starts within another, as a logging handler may, is refused with `RuntimeError`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "furiosa_opt_models")]
 pub(crate) struct Device {
     // Lock order: this, then a model, then the GIL; a GIL holder only try-locks it (`lock`).
     context: Mutex<Context>,
-    /// The threads that run a diffusion call on the device.
-    callers: Mutex<HashSet<ThreadId>>,
+    /// The thread that holds `context`.
+    holder: Mutex<Option<ThreadId>>,
     placement: Placement,
 }
 
@@ -183,7 +186,7 @@ impl Device {
             .build()?;
         Ok(Self {
             context: Mutex::new(Context { device, runtime }),
-            callers: Mutex::default(),
+            holder: Mutex::default(),
             placement,
         })
     }
@@ -205,29 +208,45 @@ impl Device {
         }
     }
 
+    /// Refuses a thread that already holds the device, which would wait for itself.
+    fn refuse_reentry(&self) -> PyResult<()> {
+        let holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if *holder == Some(thread::current().id()) {
+            return Err(PyRuntimeError::new_err(
+                "cannot reenter a device while this thread runs a call on it",
+            ));
+        }
+        Ok(())
+    }
+
     /// The device for a thread that holds the GIL: while another thread holds the device, this one
     /// waits for it without the GIL.
-    pub(crate) fn lock(&self, py: Python<'_>) -> MutexGuard<'_, Context> {
+    pub(crate) fn lock(&self, py: Python<'_>) -> PyResult<Held<'_>> {
+        self.refuse_reentry()?;
         loop {
             match self.context.try_lock() {
-                Ok(context) => return context,
+                Ok(context) => return Ok(Held::new(context, &self.holder)),
                 // A panicked call leaves the device and runtime usable, so later calls still run.
-                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
+                Err(TryLockError::Poisoned(context)) => {
+                    return Ok(Held::new(context.into_inner(), &self.holder));
+                }
                 Err(TryLockError::WouldBlock) => py.detach(|| drop(self.context.lock())),
             }
         }
     }
 
     /// Runs `task` on the device without the GIL.
-    pub(crate) fn run<T: Send>(
+    pub(crate) fn run<T: Send, E: Into<Error> + Send>(
         &self,
         py: Python<'_>,
-        task: impl FnOnce(&mut Context) -> T + Send,
-    ) -> T {
-        py.detach(|| {
-            let mut context = self.context.lock().unwrap_or_else(PoisonError::into_inner);
-            task(&mut context)
-        })
+        task: impl FnOnce(&mut Context) -> Result<T, E> + Send,
+    ) -> Result<T, Error> {
+        self.refuse_reentry()?;
+        let outcome = py.detach(|| {
+            let context = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            task(&mut Held::new(context, &self.holder))
+        });
+        outcome.map_err(Into::into)
     }
 
     /// Runs `task`, a host copy or a wait for the device, to completion without the GIL.
@@ -240,35 +259,39 @@ impl Device {
             context.runtime.block_on(task(&mut context.device))
         })
     }
+}
 
-    /// Admits this thread's one diffusion call on the device until the admission drops. A nested
-    /// call would wait for the device its own caller holds; other threads queue on it instead.
-    pub(crate) fn admit(&self) -> PyResult<Admission<'_>> {
-        let thread = thread::current().id();
-        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !callers.insert(thread) {
-            return Err(PyRuntimeError::new_err(
-                "cannot reenter a device while this thread runs a diffusion call on it",
-            ));
-        }
-        Ok(Admission {
-            callers: &self.callers,
-            thread,
-        })
+/// The device while one thread holds it, which `Device::refuse_reentry` knows by its ID.
+pub(crate) struct Held<'a> {
+    context: MutexGuard<'a, Context>,
+    holder: &'a Mutex<Option<ThreadId>>,
+}
+
+impl<'a> Held<'a> {
+    fn new(context: MutexGuard<'a, Context>, holder: &'a Mutex<Option<ThreadId>>) -> Self {
+        *holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread::current().id());
+        Self { context, holder }
     }
 }
 
-pub(crate) struct Admission<'a> {
-    callers: &'a Mutex<HashSet<ThreadId>>,
-    thread: ThreadId,
+impl Deref for Held<'_> {
+    type Target = Context;
+
+    fn deref(&self) -> &Context {
+        &self.context
+    }
 }
 
-impl Drop for Admission<'_> {
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Context {
+        &mut self.context
+    }
+}
+
+/// Clears the holder while the context is still locked, so no later holder's ID is lost.
+impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.callers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.thread);
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -294,14 +317,14 @@ impl Device {
 
     /// Total device memory in bytes per chip.
     #[getter]
-    fn capacity(&self, py: Python<'_>) -> usize {
-        self.lock(py).device.memory().capacity()
+    fn capacity(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.lock(py)?.device.memory().capacity())
     }
 
     /// Unallocated device memory in bytes per chip.
     #[getter]
-    fn available(&self, py: Python<'_>) -> usize {
-        self.lock(py).device.memory().usage().available
+    fn available(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.lock(py)?.device.memory().usage().available)
     }
 
     /// Wait until every call submitted on the device before this one has ended.
@@ -450,12 +473,10 @@ impl Device {
         if items.is_empty() {
             return Ok(Submitted::ended());
         }
-        let copy = self
-            .run(py, |context| {
-                let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
-                models::copy(&mut context.device, pairs)
-            })
-            .map_err(Error::from)?;
+        let copy = self.run(py, |context| {
+            let pairs = items.iter_mut().map(|(source, target)| (&*source, target));
+            models::copy(&mut context.device, pairs)
+        })?;
         Submitted::new(py, copy)
     }
 }
@@ -547,21 +568,32 @@ else:
         );
     }
 
-    /// A thread in a diffusion call is refused another one until that call ends; other threads are
-    /// admitted.
+    /// A thread that holds the device is refused it again with `RuntimeError`, however it took it,
+    /// until its call ends; another thread waits for its turn.
     #[test]
     fn refuses_reentry_until_call_ends() {
         Python::initialize();
         let device = open();
-        let call = device.admit().unwrap();
-        for _ in 0..2 {
-            assert!(device.admit().is_err());
-        }
-        thread::scope(|scope| {
-            scope.spawn(|| assert!(device.admit().is_ok()));
+        let idle = |py: Python<'_>| device.run(py, |_| Ok::<_, Error>(()));
+        let refused = |py: Python<'_>| {
+            let lock = device.lock(py).map(drop);
+            for error in [lock.unwrap_err(), idle(py).unwrap_err().into()] {
+                assert!(error.is_instance_of::<PyRuntimeError>(py), "{error}");
+            }
+        };
+        Python::attach(|py| {
+            let held = device.lock(py).unwrap();
+            refused(py);
+            drop(held);
+            thread::scope(|scope| {
+                let ran = device.run(py, |_| {
+                    Python::attach(refused);
+                    Ok::<_, Error>(scope.spawn(move || Python::attach(idle).is_ok()))
+                });
+                assert!(py.detach(|| ran.unwrap().join()).unwrap());
+            });
+            idle(py).unwrap();
         });
-        drop(call);
-        assert!(device.admit().is_ok());
     }
 
     /// `Placement.PE_COUNT` is the PEs of a chip, and every one of them is a placement.

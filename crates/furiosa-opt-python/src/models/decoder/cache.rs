@@ -274,7 +274,7 @@ impl Cache {
     ///     RuntimeError: The allocation fails.
     #[new]
     fn new(py: Python<'_>, spec: &Spec, device: &Device, count: usize) -> Result<Self, Error> {
-        let context = device.lock(py);
+        let context = device.lock(py)?;
         Ok(Self(cache::Cache::new(
             &context.device,
             &spec.into(),

@@ -447,15 +447,6 @@ impl Output {
 #[pyclass(frozen, module = "furiosa_opt_models.diffusion")]
 pub(super) struct Context(diffusion::Context);
 
-fn run<T: Send>(
-    py: Python<'_>,
-    device: &Device,
-    call: impl FnOnce(&mut DeviceContext) -> Result<T, Error> + Send,
-) -> Result<T, Error> {
-    let _admission = device.admit()?;
-    device.run(py, call)
-}
-
 /// Stateless denoiser expert view in memory `_M`, with composable `embed`, `blocks`, and `head`
 /// stages.
 #[gen_stub_pyclass]
@@ -500,16 +491,15 @@ impl Denoiser {
     ///     TypeError: This denoiser is not in `device.Dram`.
     ///     ValueError: The pipeline refuses an operand of `input`, or lies on another device.
     ///     NotImplementedError: The pipeline does not serve `input.latent`.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     fn forward(&self, py: Python<'_>, device: &Device, input: &Input) -> Result<Output, Error> {
         let denoiser = self.0.placed("denoiser")?;
         let input = input.0.clone();
-        run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(denoiser.forward(&mut ctx.device, &input))?)
-        })
-        .map(Output)
+        device
+            .run(py, |DeviceContext { device, runtime }| {
+                runtime.block_on(denoiser.forward(device, &input))
+            })
+            .map(Output)
     }
 
     /// Alias for `forward(device, input)`.
@@ -538,7 +528,7 @@ impl Embedder {
     ///     TypeError: This embedder is not in `device.Dram`.
     ///     ValueError: The pipeline refuses an operand of `input`, or lies on another device.
     ///     NotImplementedError: The pipeline does not serve `input.latent`.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     #[gen_stub(override_return_type(type_repr = "tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
@@ -548,10 +538,8 @@ impl Embedder {
     ) -> Result<(Tensor, Context), Error> {
         let embedder = self.0.placed("denoiser embedder")?;
         let input = input.0.clone();
-        let (hidden, context) = run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(embedder.forward(&mut ctx.device, &input))?)
+        let (hidden, context) = device.run(py, |DeviceContext { device, runtime }| {
+            runtime.block_on(embedder.forward(device, &input))
         })?;
         Ok((Tensor::from_device(hidden), Context(context)))
     }
@@ -587,7 +575,7 @@ impl Layer {
     /// Raises:
     ///     TypeError: This layer is not in `device.Dram`, or `hidden` is not in `device.Dram`.
     ///     ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
@@ -600,12 +588,11 @@ impl Layer {
         let layer = self.0.placed("denoiser layer")?;
         let hidden = hidden.as_device()?.clone();
         let context = context.0.clone();
-        run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(layer.forward(&mut ctx.device, &hidden, &context))?)
-        })
-        .map(Tensor::from_device)
+        device
+            .run(py, |DeviceContext { device, runtime }| {
+                runtime.block_on(layer.forward(device, &hidden, &context))
+            })
+            .map(Tensor::from_device)
     }
 
     /// Alias for `forward(device, hidden, context)`.
@@ -637,7 +624,7 @@ impl Head {
     /// Raises:
     ///     TypeError: This head is not in `device.Dram`, or `hidden` is not in `device.Dram`.
     ///     ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     fn forward(
         &self,
         py: Python<'_>,
@@ -649,12 +636,11 @@ impl Head {
         let head = self.0.placed("denoiser head")?;
         let hidden = hidden.as_device()?.clone();
         let context = context.0.clone();
-        run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(head.forward(&mut ctx.device, &hidden, &context))?)
-        })
-        .map(Output)
+        device
+            .run(py, |DeviceContext { device, runtime }| {
+                runtime.block_on(head.forward(device, &hidden, &context))
+            })
+            .map(Output)
     }
 
     /// Alias for `forward(device, hidden, context)`.
@@ -686,7 +672,7 @@ impl Text {
     /// Raises:
     ///     TypeError: This text encoder is not in `device.Dram`, or `tokens` not in `device.Dram`.
     ///     ValueError: The pipeline refuses `tokens`, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
@@ -697,12 +683,11 @@ impl Text {
     ) -> Result<Tensor, Error> {
         let text = self.0.placed("text encoder")?;
         let tokens = tokens.as_device()?.clone();
-        run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(text.forward(&mut ctx.device, &tokens))?)
-        })
-        .map(Tensor::from_device)
+        device
+            .run(py, |DeviceContext { device, runtime }| {
+                runtime.block_on(text.forward(device, &tokens))
+            })
+            .map(Tensor::from_device)
     }
 
     /// Alias for `forward(device, tokens)`.
@@ -733,7 +718,7 @@ impl Vae {
     /// Raises:
     ///     TypeError: This decoder is not in `device.Dram`, or `latents` not in `device.Dram`.
     ///     ValueError: The pipeline refuses `latents`, or lies on another device.
-    ///     RuntimeError: The device fails, or this thread already runs a diffusion call on it.
+    ///     RuntimeError: The device fails, or this thread already runs a call on it.
     #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
     fn forward(
         &self,
@@ -744,12 +729,11 @@ impl Vae {
     ) -> Result<Tensor, Error> {
         let vae = self.0.placed("vae decoder")?;
         let latents = latents.as_device()?.clone();
-        run(py, device, |ctx| {
-            Ok(ctx
-                .runtime
-                .block_on(vae.forward(&mut ctx.device, &latents))?)
-        })
-        .map(Tensor::from_device)
+        device
+            .run(py, |DeviceContext { device, runtime }| {
+                runtime.block_on(vae.forward(device, &latents))
+            })
+            .map(Tensor::from_device)
     }
 
     /// Alias for `forward(device, latents)`.
