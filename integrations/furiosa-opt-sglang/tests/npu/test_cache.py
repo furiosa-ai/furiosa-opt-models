@@ -35,7 +35,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Location
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.runner import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)
@@ -74,7 +74,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Location
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.runner import Decoder
 
     download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
     directory = download(checkpoint, revision=revision)

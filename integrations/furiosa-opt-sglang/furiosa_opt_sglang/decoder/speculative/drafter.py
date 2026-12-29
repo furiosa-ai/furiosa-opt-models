@@ -17,24 +17,21 @@ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused, checkpoint, refusing
-from furiosa_opt_sglang.decoder.cache import budget
-from furiosa_opt_sglang.decoder.contracts import DRAFT_PLACEMENT_ENV
-from furiosa_opt_sglang.decoder.draft import (
+from furiosa_opt_sglang.decoder.cache import RELEASED, budget
+from furiosa_opt_sglang.decoder.config import CACHE_DTYPES, DRAFT_PLACEMENT_ENV
+from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
     draft_placement,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
-from furiosa_opt_sglang.decoder.model import RELEASED, Decoder
-from furiosa_opt_sglang.decoder.options import CACHE_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Sequence, Set
 
-    from furiosa_opt_sglang.decoder.contracts import Standalone
-    from furiosa_opt_sglang.decoder.model import Root
-    from furiosa_opt_sglang.decoder.options import Options
+    from furiosa_opt_sglang.decoder.config import Options, Standalone
+    from furiosa_opt_sglang.decoder.runner import Decoder, Root
     from furiosa_opt_sglang.decoder.speculative import Decoding
 
 
@@ -68,6 +65,9 @@ class Drafter:
     def load(cls, options: Standalone, target: Decoder, context: int) -> Drafter:
         """Load the draft `options` name beside `target`, whose requests grow to `context` tokens,
         after matching tokenizer IDs and cache shape."""
+        # The runner imports this module for its proposers.
+        from furiosa_opt_sglang.decoder.runner import Decoder
+
         serving, model = get_serving(), get_model()
         path = options.speculative_draft_model_path
         revision = options.speculative_draft_model_revision

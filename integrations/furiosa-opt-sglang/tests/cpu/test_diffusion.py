@@ -18,8 +18,11 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 import furiosa_opt_sglang.diffusion  # noqa: F401
-from furiosa_opt_sglang.diffusion.config import normalize_and_validate_options, video_processor
-from furiosa_opt_sglang.diffusion.pipeline import admit
+from furiosa_opt_sglang.diffusion.config import (
+    admit,
+    normalize_and_validate_options,
+    video_processor,
+)
 
 MODEL = "MiniMaxAI/MiniMax-H3"
 

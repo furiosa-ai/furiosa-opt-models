@@ -4,7 +4,7 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingPar
 from sglang.multimodal_gen.registry import register_pipeline
 
 from .config import FuriosaMiniMaxH3PipelineConfig
-from .pipeline import FuriosaMiniMaxH3Pipeline
+from .runner import FuriosaMiniMaxH3Pipeline
 
 __all__ = ["FuriosaMiniMaxH3Pipeline", "FuriosaMiniMaxH3PipelineConfig", "register"]
 

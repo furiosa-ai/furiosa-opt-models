@@ -67,11 +67,12 @@ def register() -> None:
 
     from furiosa_opt_sglang.decoder import speculative
     from furiosa_opt_sglang.decoder.cache import BambaConfig, Mamba2Config, MambaConfig, assign
-    from furiosa_opt_sglang.decoder.contracts import validate_request
-    from furiosa_opt_sglang.decoder.model import Controls, Saver
-    from furiosa_opt_sglang.decoder.offload import Strategy
-    from furiosa_opt_sglang.decoder.step import Sampled
-    from furiosa_opt_sglang.encoder import admit, runner
+    from furiosa_opt_sglang.decoder.cache.offload import Strategy
+    from furiosa_opt_sglang.decoder.config import validate_request
+    from furiosa_opt_sglang.decoder.inputs import Sampled
+    from furiosa_opt_sglang.decoder.runner import Controls, Saver
+    from furiosa_opt_sglang.encoder import config as encoder
+    from furiosa_opt_sglang.encoder import runner
     from furiosa_opt_sglang.worker import Worker
 
     def unbound(**_: object) -> None:
@@ -146,7 +147,7 @@ def register() -> None:
         (
             "sglang.srt.arg_groups.pd_disaggregation_hook.handle_encoder_disaggregation",
             HookType.AROUND,
-            admit.allow,
+            encoder.allow,
         ),
         # A model adapter can replace SGLang's generic media preprocessing when its processor
         # defines a different input or output-row contract.

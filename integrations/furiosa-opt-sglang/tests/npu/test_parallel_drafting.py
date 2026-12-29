@@ -43,11 +43,11 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Location, checkout
-    from furiosa_opt_sglang.decoder import drafter as drafting
-    from furiosa_opt_sglang.decoder.contracts import DraftPlacement
-    from furiosa_opt_sglang.decoder.drafter import Drafter
-    from furiosa_opt_sglang.decoder.model import Decoder
+    from furiosa_opt_sglang.decoder.config import DraftPlacement
+    from furiosa_opt_sglang.decoder.runner import Decoder
     from furiosa_opt_sglang.decoder.speculative import Decoding
+    from furiosa_opt_sglang.decoder.speculative import drafter as drafting
+    from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)

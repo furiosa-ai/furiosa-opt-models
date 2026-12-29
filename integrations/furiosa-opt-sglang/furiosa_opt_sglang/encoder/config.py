@@ -10,8 +10,8 @@ from pydantic import Field
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import refusing
 from furiosa_opt_sglang.checkpoint import configured
-from furiosa_opt_sglang.decoder.contracts import Served, Unset
-from furiosa_opt_sglang.encoder.adapt import adapter_for
+from furiosa_opt_sglang.decoder.config import Served, Unset
+from furiosa_opt_sglang.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable

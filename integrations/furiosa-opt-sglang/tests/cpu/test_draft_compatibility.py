@@ -8,14 +8,14 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import AutoConfig
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.draft import (
+from furiosa_opt_sglang.decoder.speculative import pinned
+from furiosa_opt_sglang.decoder.speculative.draft import (
     draft_placement,
     paged_blocks,
     validate_draft_decoder,
     validate_draft_vocabulary,
 )
-from furiosa_opt_sglang.decoder.drafter import resolve_mask_token
-from furiosa_opt_sglang.decoder.speculative import pinned
+from furiosa_opt_sglang.decoder.speculative.drafter import resolve_mask_token
 
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "Qwen/Qwen3-0.6B"

@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, final
 
 import furiosa_opt_models as engine
-from furiosa_opt_sglang.decoder.step import Token, gather, read, upload
+from furiosa_opt_sglang.decoder.inputs import Token, gather, read, upload
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence

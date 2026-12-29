@@ -12,8 +12,8 @@ from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.decoder import options as decoder
-from furiosa_opt_sglang.decoder.contracts import (
+from furiosa_opt_sglang.decoder import config as decoder
+from furiosa_opt_sglang.decoder.config import (
     CacheDtype,
     Hierarchical,
     Recurrent,
@@ -132,7 +132,7 @@ class Platform(SRTPlatform):
         # Refuses options the plugin does not serve and pins the scheduling the engine requires.
         from sglang.srt.arg_groups.model_override_base import model_config_of
 
-        from furiosa_opt_sglang.encoder import admit as encoder
+        from furiosa_opt_sglang.encoder import config as encoder
 
         # Resolution snapshots every option the operator passed before its first rule runs.
         raw: dict[str, Any] = server_args._raw_input

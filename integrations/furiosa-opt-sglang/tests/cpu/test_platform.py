@@ -11,7 +11,7 @@ from transformers import AutoConfig
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import Refused
-from furiosa_opt_sglang.decoder.contracts import (
+from furiosa_opt_sglang.decoder.config import (
     DRAFT_PLACEMENT_ENV,
     DraftPlacement,
     Hierarchical,
@@ -19,7 +19,7 @@ from furiosa_opt_sglang.decoder.contracts import (
     Speculations,
     Standalone,
 )
-from furiosa_opt_sglang.encoder.admit import Options
+from furiosa_opt_sglang.encoder.config import Options
 from furiosa_opt_sglang.platform import Platform, Requested, Resolved
 
 

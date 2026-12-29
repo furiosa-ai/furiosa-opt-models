@@ -7,7 +7,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed_items
 
-from furiosa_opt_sglang.encoder.adapt import adapter_for, split
+from furiosa_opt_sglang.encoder.inputs import adapter_for, split
 
 # Two media items each, as Transformers' processors batch and pad them.
 IMAGES = {

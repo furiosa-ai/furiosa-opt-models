@@ -1,4 +1,4 @@
-"""Configure the supported H3 framework profile and checkpoint postprocessing."""
+"""The H3 options and requests the pipeline serves, and its checkpoint postprocessing."""
 
 from __future__ import annotations
 
@@ -9,16 +9,20 @@ from typing import TYPE_CHECKING, Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import MiniMaxH3PipelineConfig
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui_mode
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    resolved_plan,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from typing_extensions import override
 
-from .inputs import COMPONENTS, REVISION
+from .inputs import COMPONENTS, FPS, FRAMES, HEIGHT, REVISION, WIDTH
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.models.base import ModelConfig
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
-    from .pipeline import FuriosaMiniMaxH3Pipeline
+    from .runner import FuriosaMiniMaxH3Pipeline
 
 
 class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
@@ -131,6 +135,34 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
         if (degree := getattr(server_args, name)) not in (None, 1):
             raise NotImplementedError(f"Furiosa MiniMax H3 does not support SGLang {name}={degree}")
     server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
+
+
+def admit(batch: Req) -> None:
+    """Refuse a request other than text to video in the one shape the engine compiles."""
+    params = batch.sampling_params
+    if params.task != "t2va":
+        raise NotImplementedError(
+            f"Furiosa MiniMax H3 currently serves only task=t2va; got {params.task!r}"
+        )
+    if params.num_outputs_per_prompt != 1:
+        raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
+    if params.quality == "high":
+        raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
+    if params.enable_cache_dit or params.enable_spectrum:
+        raise NotImplementedError(
+            "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
+        )
+    if params.conditions:
+        raise NotImplementedError("Furiosa MiniMax H3 task=t2va does not accept conditioning media")
+    plan = resolved_plan.minimax_h3_plan_from_batch(batch)
+    if plan is None:
+        raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+    actual = tuple(plan.shape.get(name) for name in ("width", "height", "frame_count", "fps"))
+    if actual != (WIDTH, HEIGHT, FRAMES, FPS):
+        raise NotImplementedError(
+            f"Furiosa MiniMax H3 requires {WIDTH}x{HEIGHT}, {FRAMES} frames at {FPS} FPS; "
+            f"got width, height, frames, FPS={actual}"
+        )
 
 
 def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) -> object:

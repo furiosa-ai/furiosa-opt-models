@@ -12,8 +12,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_schedule
 from typing_extensions import override
 
+from furiosa_opt_sglang.decoder.inputs import Sampled
 from furiosa_opt_sglang.decoder.runner import Causal, Pooling, Runner
-from furiosa_opt_sglang.decoder.step import Sampled
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import (

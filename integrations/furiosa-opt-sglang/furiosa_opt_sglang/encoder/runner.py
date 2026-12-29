@@ -12,8 +12,8 @@ import torch
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang import checkpoint
-from furiosa_opt_sglang.encoder.adapt import ADAPTERS, adapter_for
-from furiosa_opt_sglang.encoder.admit import stored
+from furiosa_opt_sglang.encoder.config import stored
+from furiosa_opt_sglang.encoder.inputs import ADAPTERS, adapter_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-    from furiosa_opt_sglang.encoder.adapt import EncoderResult, Positioned
+    from furiosa_opt_sglang.encoder.inputs import EncoderResult, Positioned
 
 
 @final

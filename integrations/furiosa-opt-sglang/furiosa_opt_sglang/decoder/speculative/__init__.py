@@ -24,7 +24,7 @@ from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.step import Inputs, forward
+from furiosa_opt_sglang.decoder.inputs import Inputs, forward
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Set
@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang import worker
-    from furiosa_opt_sglang.decoder.contracts import Ngram
-    from furiosa_opt_sglang.decoder.drafter import Drafter
+    from furiosa_opt_sglang.decoder.config import Ngram
+    from furiosa_opt_sglang.decoder.speculative.drafter import Drafter
 
 
 @dataclass(frozen=True, slots=True)

@@ -13,7 +13,7 @@ import torch
 from integrations.conftest import INVENTORY, Device
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-from furiosa_opt_sglang.encoder.adapt import adapter_for
+from furiosa_opt_sglang.encoder.inputs import adapter_for
 from furiosa_opt_sglang.encoder.runner import Media
 
 MODEL: Final = "unsloth/gemma-4-12b-it-NVFP4"
