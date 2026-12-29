@@ -13,10 +13,7 @@ use crate::ops::attention::{
 use crate::ops::collective::Pieces;
 use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
 use crate::ops::rotary::Rotation;
-use crate::tensor::{
-    axis::Rows,
-    live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs},
-};
+use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs, Rows};
 use furiosa_opt_std::prelude::*;
 use std::{fmt, marker::PhantomData};
 

@@ -1844,9 +1844,8 @@ impl<
 mod tests {
     use super::super::chunks::{self, Words};
     use super::*;
-    use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Blocks, Layer};
-    use crate::tensor::live::tests::count;
+    use crate::tensor::live::{Rows, tests::count};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     axes![KvHeads = 8, Groups = 4, Pairs = 2, Head = 128, Windows = 80];

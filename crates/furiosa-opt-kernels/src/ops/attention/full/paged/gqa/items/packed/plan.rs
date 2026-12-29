@@ -255,7 +255,7 @@ impl Plan {
 mod tests {
     use super::super::super::tests::{Heads as KvHeads, QueryGroups as Groups, Width as Head};
     use super::*;
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
     use std::collections::HashSet;
 
     type Reach = Rows<1280>;

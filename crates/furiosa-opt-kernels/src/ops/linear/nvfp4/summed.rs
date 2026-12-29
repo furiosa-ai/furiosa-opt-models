@@ -14,8 +14,10 @@ use crate::ops::SLICES;
 use crate::ops::linear::tiling::{self, SUMMED};
 use crate::ops::normalization::Spread;
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Held, Scale, Scales, Summed, W4A16};
+use crate::tensor::quantization::{
+    BlockScaled,
+    nvfp4::{Held, Scale, Scales, Summed, W4A16},
+};
 use crate::tensor::{live::Live, parallel::Chip, scalar};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -218,8 +220,10 @@ fn project<I: AxisName, O: AxisName>(
 mod tests {
     use crate::Module;
     use crate::tensor::parallel::Chip;
-    use crate::tensor::quant::BlockScaled;
-    use crate::tensor::quant::nvfp4::{Scales, Summed, W4A16};
+    use crate::tensor::quantization::{
+        BlockScaled,
+        nvfp4::{Scales, Summed, W4A16},
+    };
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::iter;

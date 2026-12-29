@@ -1,5 +1,6 @@
 use crate::Module;
-use crate::tensor::{axis::Lanes, live::Live, mapping::RowGroups as Layout};
+use crate::tensor::live::{Lanes, Live};
+use crate::tensor::mapping::RowGroups as Layout;
 use furiosa_opt_std::prelude::*;
 
 use super::{Attention, Chip, KeyValue, Strategy, TileGroups};
@@ -529,10 +530,8 @@ mod tests {
     use crate::ops::index::table::block_counts;
     use crate::ops::index::table::{BlockIndex, PADDING_BIAS, TEST_TOKENS};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::axis::Rows;
-    use crate::tensor::axis::{Eight, Single, Sixteen};
     use crate::tensor::cache::Block;
-    use crate::tensor::live::tests::count;
+    use crate::tensor::live::{Eight, Rows, Single, Sixteen, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use std::f32::consts::FRAC_1_SQRT_2;

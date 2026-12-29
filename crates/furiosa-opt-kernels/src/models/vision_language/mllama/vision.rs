@@ -18,7 +18,7 @@ use crate::ops::{
         gated,
     },
 };
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 use crate::tensor::memory::ScalarTensor;
 use std::marker::PhantomData;
 

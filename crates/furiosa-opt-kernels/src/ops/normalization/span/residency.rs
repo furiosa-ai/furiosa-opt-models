@@ -4,8 +4,8 @@
 use super::{Owned, Span};
 use crate::ops::linear::tiling::BAND;
 use crate::ops::normalization::{Blocked, Offset, Part, Spread};
-use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::{axis::Rows, parallel::Chip};
+use crate::tensor::live::{Fill, Live, Rows, Spill};
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 type Tile = Rows<128>;

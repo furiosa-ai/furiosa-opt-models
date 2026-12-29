@@ -472,7 +472,7 @@ where
                                             (
                                                 &window,
                                                 |b| place(part, first_block + b),
-                                                PhantomData::<Bs<crate::tensor::axis::Rows<T>>>,
+                                                PhantomData::<Bs<crate::tensor::live::Rows<T>>>,
                                                 blocks,
                                             ),
                                             (&mut first, &mut second),

@@ -34,7 +34,7 @@ use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::tensor::Weight;
-use crate::tensor::axis::{self, Limit};
+use crate::tensor::live::Limit;
 use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
@@ -172,43 +172,43 @@ axes![Slots = 8];
 impl Decode for Size<"0.6B"> {
     type Rows = Limit<16, 64>;
     type Windows = Windows<256>;
-    type Capacity = axis::Rows<1024>;
-    type Reach = axis::Rows<2048>;
-    type Sequences = axis::Rows<8>;
+    type Capacity = live::Rows<1024>;
+    type Reach = live::Rows<2048>;
+    type Sequences = live::Rows<8>;
     type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<1024> {
-    type Capacity = axis::Rows<126>;
-    type Last = axis::Rows<4>;
+    type Capacity = live::Rows<126>;
+    type Last = live::Rows<4>;
 }
 
 impl Decode for Size<"1.7B"> {
     type Rows = Limit<16, 64>;
     type Windows = Windows<256>;
-    type Capacity = axis::Rows<1024>;
-    type Reach = axis::Rows<2048>;
-    type Sequences = axis::Rows<8>;
+    type Capacity = live::Rows<1024>;
+    type Reach = live::Rows<2048>;
+    type Sequences = live::Rows<8>;
     type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<2048> {
-    type Capacity = axis::Rows<126>;
-    type Last = axis::Rows<4>;
+    type Capacity = live::Rows<126>;
+    type Last = live::Rows<4>;
 }
 
 impl Decode for Size<"4B"> {
     type Rows = Limit<16, 64>;
     type Windows = Windows<256>;
-    type Capacity = axis::Rows<1024>;
-    type Reach = axis::Rows<2048>;
-    type Sequences = axis::Rows<8>;
+    type Capacity = live::Rows<1024>;
+    type Reach = live::Rows<2048>;
+    type Sequences = live::Rows<8>;
     type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<2560> {
-    type Capacity = axis::Rows<126>;
-    type Last = axis::Rows<4>;
+    type Capacity = live::Rows<126>;
+    type Last = live::Rows<4>;
 }
 
 impl Decode for Size<"8B"> {
@@ -216,15 +216,15 @@ impl Decode for Size<"8B"> {
     // The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
     // windows a row, and more windows take more tiles, a kernel change to measure.
     type Windows = Chunks;
-    type Capacity = axis::Rows<1024>;
-    type Reach = axis::Rows<2048>;
-    type Sequences = axis::Rows<8>;
+    type Capacity = live::Rows<1024>;
+    type Reach = live::Rows<2048>;
+    type Sequences = live::Rows<8>;
     type Slots = Slots;
 }
 
 impl Tiled for geometry::Hidden<4096> {
-    type Capacity = axis::Rows<126>;
-    type Last = axis::Rows<4>;
+    type Capacity = live::Rows<126>;
+    type Last = live::Rows<4>;
 }
 
 /// What the one binding is generic over, private to Qwen3.

@@ -2407,8 +2407,7 @@ mod tests {
     use super::{Duo, Head, KeyCount, Queries, Rows, Span, Tokens, Visible};
     use crate::ops::attention::{Attention, Flash, Strategy};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::axis::Single;
-    use crate::tensor::live::{Live, tests::count};
+    use crate::tensor::live::{Live, Single, tests::count};
     use crate::tensor::scalar::F32;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -2502,8 +2501,8 @@ mod tests {
     /// leaving an exact head/channel constant; masked values of 8 must contribute nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn runtime_queries_preserve_tail_and_visibility() {
-        use crate::tensor::axis;
-        type Capacity = axis::Rows<8192>;
+        use crate::tensor::live;
+        type Capacity = live::Rows<8192>;
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let query: Queries<Capacity, Seven> =
@@ -2632,8 +2631,8 @@ mod tests {
     /// NaN query padding may be computed by a surrounding tile but must not reach live rows.
     #[tokio::test(flavor = "current_thread")]
     async fn single_pass_runtime_long_queries_preserve_rows_and_key_tails() {
-        use crate::tensor::axis;
-        type Capacity = axis::Rows<41984>;
+        use crate::tensor::live;
+        type Capacity = live::Rows<41984>;
         const HEADS: usize = Seven::SIZE * Duo::SIZE;
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });

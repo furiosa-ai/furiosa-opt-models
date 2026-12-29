@@ -4,9 +4,8 @@ use crate::Module;
 use crate::ops::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
 use crate::ops::index::panels::Count;
-use crate::tensor::axis::Rows;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::live::{BlockPrefix, Rows};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

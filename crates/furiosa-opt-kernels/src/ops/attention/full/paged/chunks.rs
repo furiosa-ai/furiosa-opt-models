@@ -728,7 +728,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
 
     // The history of a 40960-position context, and of a 131072-position one.
     axes![Shared = 80, Long = 256];

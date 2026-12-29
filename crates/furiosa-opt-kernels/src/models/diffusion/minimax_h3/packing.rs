@@ -7,7 +7,7 @@
 
 use crate::Error;
 use crate::ops::index::packed::{RowPlan, SpanPlan};
-use crate::tensor::{axis::Rows, live::BlockPrefix};
+use crate::tensor::live::{BlockPrefix, Rows};
 use furiosa_opt_std::prelude::AxisName;
 use std::ops::Range;
 
@@ -470,7 +470,7 @@ fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> 
 pub(super) mod tests {
     use super::*;
     use crate::ops::attention::full::PackPlan;
-    use crate::tensor::axis;
+    use crate::tensor::live;
     use std::collections::BTreeSet;
 
     /// A fixture describes the supported layout independently of the packing.
@@ -521,7 +521,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn key_layout<S: AxisName>(model: Packing) -> PackPlan<axis::Rows<41984>, S, 12> {
+    pub(super) fn key_layout<S: AxisName>(model: Packing) -> PackPlan<live::Rows<41984>, S, 12> {
         assert_eq!(model.capacity().query_capacity(), 41984);
         assert_eq!(model.capacity().key_rows(), S::SIZE * KEY_SPAN);
         let pack = PackPlan::try_from_runs(
@@ -672,7 +672,7 @@ pub(super) mod tests {
     fn modulation_spans_preserve_packing_boundaries_and_refuse_a_different_allocation() {
         for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 2048] {
             let packing = Capacity::default().pack(tokens).unwrap();
-            let spans = packing.span_layout::<axis::Rows<10496>>().unwrap();
+            let spans = packing.span_layout::<live::Rows<10496>>().unwrap();
             let part = packing.part(0).unwrap();
             let mut first = 0;
             for (modality, rows) in [Modality::Text, Modality::Audio, Modality::Video]
@@ -690,8 +690,8 @@ pub(super) mod tests {
             );
             assert_eq!(spans.allocation_tail(), packing.work_rows()..10496);
             for error in [
-                packing.span_layout::<axis::Rows<9984>>().unwrap_err(),
-                packing.span_layout::<axis::Rows<11520>>().unwrap_err(),
+                packing.span_layout::<live::Rows<9984>>().unwrap_err(),
+                packing.span_layout::<live::Rows<11520>>().unwrap_err(),
             ] {
                 assert!(matches!(error, Error::Invalid(_)));
                 assert!(error.to_string().contains("compiled allocation"));
@@ -701,7 +701,7 @@ pub(super) mod tests {
             .unwrap()
             .pack(513)
             .unwrap();
-        let spans = packing.span_layout::<axis::Rows<11520>>().unwrap();
+        let spans = packing.span_layout::<live::Rows<11520>>().unwrap();
         assert_eq!(spans.span_rows(), [144, 112, 9328]);
         assert_eq!(spans.allocation_tail(), 9728..11520);
     }
@@ -710,16 +710,16 @@ pub(super) mod tests {
     fn projection_blocks_and_modulation_use_the_same_checked_request_work() {
         for tokens in 1..=DEFAULT_MAX_TEXT {
             let packing = Capacity::default().pack(tokens).unwrap();
-            let prefix = packing.block_prefix::<axis::Rows<10496>>().unwrap();
-            let spans = packing.span_layout::<axis::Rows<10496>>().unwrap();
+            let prefix = packing.block_prefix::<live::Rows<10496>>().unwrap();
+            let spans = packing.span_layout::<live::Rows<10496>>().unwrap();
             assert_eq!(prefix.rows(), spans.work_rows());
             assert_eq!(prefix.blocks() * ROW_BLOCK, packing.work_rows());
             assert_eq!(prefix.interval().start(), 0);
         }
         let packing = Capacity::default().pack(129).unwrap();
         for result in [
-            packing.block_prefix::<axis::Rows<9984>>().map(|_| ()),
-            packing.block_prefix::<axis::Rows<11520>>().map(|_| ()),
+            packing.block_prefix::<live::Rows<9984>>().map(|_| ()),
+            packing.block_prefix::<live::Rows<11520>>().map(|_| ()),
         ] {
             assert!(matches!(result, Err(Error::Invalid(_))));
         }
@@ -728,7 +728,7 @@ pub(super) mod tests {
             .pack(513)
             .unwrap();
         assert_eq!(
-            packing.block_prefix::<axis::Rows<11520>>().unwrap().rows(),
+            packing.block_prefix::<live::Rows<11520>>().unwrap().rows(),
             9728
         );
     }
@@ -755,11 +755,11 @@ pub(super) mod tests {
             assert_eq!(end, model.key_count());
         }
         for text in [1, 64, 77, 128, 129, 1153, 1202, 2048] {
-            check::<axis::Rows<20>>(Capacity::default().pack(text).unwrap());
+            check::<live::Rows<20>>(Capacity::default().pack(text).unwrap());
         }
         let model = Capacity::new(1202).unwrap().pack(1202).unwrap();
         assert_eq!(model.key_count(), model.capacity().key_rows());
-        check::<axis::Rows<19>>(model);
+        check::<live::Rows<19>>(model);
     }
 
     #[test]
@@ -812,7 +812,7 @@ mod device_tests {
         RowPlan,
         row_tests::{Case, cases},
     };
-    use crate::tensor::axis;
+    use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
 
     async fn run_keys<S: AxisName>(device: &mut Device, texts: &[usize], maximum: usize) {
@@ -824,22 +824,22 @@ mod device_tests {
                 .collect();
             (key_layout::<S>(model), sources)
         });
-        run::<axis::Rows<41984>, S, axis::Rows<1792>>(device, packs).await;
+        run::<live::Rows<41984>, S, live::Rows<1792>>(device, packs).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
-        run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
-        run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
+        run_keys::<live::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
+        run_keys::<live::Rows<19>>(&mut device, &[1202], 1202).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn checked_join_split_preserve_addresses_and_work_guards() {
         let _lease = crate::tests::DEVICE.lock().await;
         type Transfers =
-            RowPlan<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>;
+            RowPlan<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
             .into_iter()
@@ -868,7 +868,7 @@ mod device_tests {
                     .unwrap(),
             )])
             .collect();
-        cases::<axis::Rows<10496>, axis::Rows<512>, axis::Rows<112>, axis::Rows<9328>>(
+        cases::<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>(
             &mut device,
             &requests,
         )

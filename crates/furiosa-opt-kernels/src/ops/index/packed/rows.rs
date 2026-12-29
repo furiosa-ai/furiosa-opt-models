@@ -482,9 +482,9 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::axis;
+    use crate::tensor::live;
 
-    type Plan = RowPlan<axis::Rows<1024>, axis::Rows<1024>, axis::Rows<64>, axis::Rows<128>>;
+    type Plan = RowPlan<live::Rows<1024>, live::Rows<1024>, live::Rows<64>, live::Rows<128>>;
 
     #[test]
     fn refuses_uninitialized_sources_and_invalid_destination_geometry() {

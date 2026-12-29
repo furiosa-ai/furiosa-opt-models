@@ -1,7 +1,6 @@
 use super::*;
 use crate::ops::Begin;
 use crate::ops::normalization::span;
-use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -377,7 +376,7 @@ impl<'x, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
         ),
     ) -> Self::Output {
         const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
-        let (live, rows) = (staging.count::<axis::Rows<128>>(), staging.rows());
+        let (live, rows) = (staging.count::<live::Rows<128>>(), staging.rows());
         let Staging {
             products,
             panels: (h0, h1, h2),
@@ -435,7 +434,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
         staged: Live<(Staging<Intermediate, Rows, F>, Down<Hidden, Intermediate>), Capacity>,
     ) -> Self::Output {
         const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
-        let (live, rows) = (staged.count::<axis::Rows<128>>(), staged.rows());
+        let (live, rows) = (staged.count::<live::Rows<128>>(), staged.rows());
         let (staging, second) = staged.into_value();
         let Staging {
             products,
@@ -512,7 +511,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
         context: &mut Device,
         Begin(ready): Begin<Live<Ready<Hidden, Intermediate, Rows>, Capacity>>,
     ) -> Self::Output {
-        let (live, rows) = (ready.count::<axis::Rows<128>>(), ready.rows());
+        let (live, rows) = (ready.count::<live::Rows<128>>(), ready.rows());
         let Ready {
             weights: (first, second, third),
             inputs,
@@ -558,7 +557,7 @@ impl<'f, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
             >,
         >,
     ) -> Self::Output {
-        let (live, rows) = (ready.count::<axis::Rows<128>>(), ready.rows());
+        let (live, rows) = (ready.count::<live::Rows<128>>(), ready.rows());
         let (
             Ready {
                 weights: ((), second, third),
@@ -713,7 +712,7 @@ fn spill<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>(
     product: Live<Halves<Intermediate, Rows>, Capacity>,
 ) -> Spilled<Intermediate, Rows> {
     const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
-    let (live, rows) = (product.count::<axis::Rows<128>>(), product.rows());
+    let (live, rows) = (product.count::<live::Rows<128>>(), product.rows());
     let product = product.into_value();
     let mut products = HbmTensor::<bf16, Chip, Stores<Intermediate, Rows>>::new();
     let (mut h0, mut h1, mut h2) = (Staged::new(), Staged::new(), Staged::new());

@@ -1,16 +1,15 @@
-//! The tensor vocabulary the ops share: row axes, chip parallelism, mappings between layouts,
-//! broadcast scalars, device storage, the KV cache layout and the live rows of a launch.
+//! The tensors the ops share: parameters, their quantized forms and memories, the live rows of a
+//! launch, the KV cache, broadcast scalars, chip parallelism and mappings between layouts.
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-pub use weight::Weight;
+pub use parameter::Weight;
 
-pub mod axis;
 pub mod cache;
 pub mod live;
 pub mod mapping;
 pub mod memory;
 pub mod parallel;
-pub mod quant;
+pub mod parameter;
+pub mod quantization;
 pub mod scalar;
-pub mod weight;

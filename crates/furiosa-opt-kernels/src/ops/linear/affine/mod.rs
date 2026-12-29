@@ -260,7 +260,7 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
 mod tests {
     use super::*;
     use crate::ops::index::gather::{RowStorage, Rows};
-    use crate::tensor::axis::SixtyFour;
+    use crate::tensor::live::SixtyFour;
     use crate::tensor::memory::{alias, blocks};
     use crate::tests::DEVICE;
     use crate::tests::forward;

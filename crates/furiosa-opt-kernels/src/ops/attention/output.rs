@@ -3,11 +3,14 @@ use crate::Module;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
 use crate::ops::vector;
-use crate::tensor::axis;
+use crate::tensor::live::{Lanes, Live};
+use crate::tensor::mapping::RowGroups as Layout;
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales};
-use crate::tensor::{axis::Lanes, live::Live, mapping::RowGroups as Layout, parallel::Chip};
+use crate::tensor::parallel::Chip;
+use crate::tensor::quantization::{
+    BlockScaled,
+    nvfp4::{Held, Late, Scale, Scales},
+};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -18,7 +21,7 @@ type QWidth = geometry::QueryWidth<4096>;
 axes![Term = 2];
 
 /// Rows one contraction pass holds: the switched input pads its row groups to two.
-type Tile<Rows> = axis::Tile<Rows, 16>;
+type Tile<Rows> = live::Tile<Rows, 16>;
 
 type Cluster = m![QWidth / 2048];
 type ProjectionSlices = m![Hidden / 32, QWidth % 2048 / 1024];
@@ -429,8 +432,8 @@ mod tests {
     use crate::ops::attention::tests::{Head, KvHeads};
     use crate::ops::linear::nvfp4::tests::projection;
     use crate::ops::normalization::{RowMajor, tests::random};
-    use crate::tensor::axis::Sixteen;
-    use crate::tensor::quant::nvfp4::W4A16;
+    use crate::tensor::live::Sixteen;
+    use crate::tensor::quantization::nvfp4::W4A16;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

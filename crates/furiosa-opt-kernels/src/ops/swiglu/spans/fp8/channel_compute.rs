@@ -1,5 +1,4 @@
 use super::*;
-use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -133,7 +132,7 @@ pub(super) fn forward<
 ) {
     const { assert!(Hidden::SIZE / 1024 == 4, "written for four passes") };
     let sweep = Sweep { compact };
-    let waves = (normalized.count::<axis::Rows<128>>(), normalized.rows());
+    let waves = (normalized.count::<live::Rows<128>>(), normalized.rows());
     let (live, rows) = waves;
     let normalized = *normalized.value();
     let packed =

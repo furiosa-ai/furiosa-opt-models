@@ -27,7 +27,7 @@ use crate::ops::{
     rotary,
 };
 use crate::tensor::Weight;
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;

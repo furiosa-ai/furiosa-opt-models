@@ -16,13 +16,11 @@ use crate::ops::linear::nvfp4::tiled::{
 };
 use crate::ops::rotary::Rotary;
 use crate::ops::{embedding::Embedding, normalization::RmsNorm, pointwise::add::Add};
-use crate::tensor::{
-    Weight,
-    memory::{Depth, Dram, Memory},
-    parallel::Chip,
-    quant::{BlockScaled, nvfp4::W4A16},
-    scalar::F32,
-};
+use crate::tensor::Weight;
+use crate::tensor::memory::{Depth, Dram, Memory};
+use crate::tensor::parallel::Chip;
+use crate::tensor::quantization::{BlockScaled, nvfp4::W4A16};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

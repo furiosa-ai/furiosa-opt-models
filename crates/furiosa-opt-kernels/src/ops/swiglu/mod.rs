@@ -221,7 +221,7 @@ pub(crate) mod tests {
     use crate::ops::linear::Linear;
     use crate::ops::normalization;
     use crate::tensor::Weight;
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 

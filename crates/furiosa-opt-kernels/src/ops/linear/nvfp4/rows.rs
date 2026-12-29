@@ -18,10 +18,12 @@ use crate::ops::linear::kernel::{Contraction, Rounded};
 use crate::ops::linear::quantize::{Group, Quantization};
 use crate::ops::linear::tiling;
 use crate::ops::normalization::Spread;
+use crate::tensor::live::{Live, Tile};
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
-use crate::tensor::{axis::Tile, live::Live};
+use crate::tensor::quantization::{
+    BlockScaled,
+    nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16},
+};
 use crate::{Module, tensor::parallel::Chip};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -430,7 +432,7 @@ fn broadcast(
 mod tests {
     use super::super::tests::{linear, noise, projection, quantized};
     use super::*;
-    use crate::tensor::axis::{Eight, Sixteen};
+    use crate::tensor::live::{Eight, Sixteen};
     use crate::tensor::{
         live::{Live, tests::count},
         scalar::Value,

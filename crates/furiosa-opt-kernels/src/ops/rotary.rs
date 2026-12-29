@@ -16,11 +16,11 @@ use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector;
-use crate::tensor::{axis::Lanes, parallel::Chip};
+use crate::tensor::live::Lanes;
+use crate::tensor::parallel::Chip;
 use crate::tensor::{live::Live, mapping::RowGroups as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
-use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 pub(crate) use normalized_heads::NormalizedHeads;
 
@@ -593,8 +593,7 @@ mod tests {
         Heads,
         tests::{Head, KvHeads},
     };
-    use crate::tensor::axis::{Rows, Single};
-    use crate::tensor::live::Live;
+    use crate::tensor::live::{Live, Rows, Single};
     use crate::tests::DEVICE;
     use std::f32::consts::FRAC_PI_2;
     use std::iter;
@@ -605,8 +604,7 @@ mod tests {
         use crate::Module;
         use crate::ops::attention::full::HeadNorm;
         use crate::ops::rotary::{Rotary, Rotation};
-        use crate::tensor::axis::Rows;
-        use crate::tensor::live::Live;
+        use crate::tensor::live::{Live, Rows};
         use crate::tensor::parallel::Shard;
         use crate::tensor::scalar::Value;
         use crate::tests::DEVICE;
@@ -1109,7 +1107,7 @@ mod tests {
         device: &mut Device,
         amplitude: f32,
     ) {
-        use crate::tensor::axis::Eight;
+        use crate::tensor::live::Eight;
         let coefficients = coefficients::<Rotated>(device, amplitude).await;
         let positions = [
             (0, 10_000.0),
@@ -1849,7 +1847,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
 /// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
 /// half and `[-sin | cos]` for the second.
 #[derive(DeviceSend)]
-pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = axis::Single> {
+pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = live::Single> {
     pub low: CoefficientRows<Rows, Rotated, Chips>,
     pub high: CoefficientRows<Rows, Rotated, Chips>,
 }
@@ -2232,7 +2230,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
     crate::Module<(
         &HbmTensor<bf16, m![1], m![Q, Head]>,
         &HbmTensor<bf16, m![1], m![K, Head]>,
-        &Phases<axis::Single, Head>,
+        &Phases<live::Single, Head>,
     )> for Adjacent<Head>
 {
     type Output = (
@@ -2246,7 +2244,7 @@ impl<Head: AxisName, Q: AxisName, K: AxisName>
         _: (
             &HbmTensor<bf16, m![1], m![Q, Head]>,
             &HbmTensor<bf16, m![1], m![K, Head]>,
-            &Phases<axis::Single, Head>,
+            &Phases<live::Single, Head>,
         ),
     ) -> Self::Output {
         const { assert!(Head::SIZE > 0 && Head::SIZE.is_multiple_of(2)) };

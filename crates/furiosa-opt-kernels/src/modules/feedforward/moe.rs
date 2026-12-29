@@ -428,7 +428,7 @@ fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
 mod tests {
     use super::*;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::axis::SixtyFour;
+    use crate::tensor::live::SixtyFour;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

@@ -281,10 +281,8 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::ops::{index::scatter::Store, normalization::Spread};
     use crate::tensor;
-    use crate::tensor::axis::Rows;
-    use crate::tensor::live::tests::origins;
+    use crate::tensor::live::{Live, Rows, Sixteen, tests::origins};
     use crate::tensor::scalar::Value;
-    use crate::tensor::{axis::Sixteen, live::Live};
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 

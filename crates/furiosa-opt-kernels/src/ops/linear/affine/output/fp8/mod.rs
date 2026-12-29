@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::quant::fp8::ChannelScaled;
+use crate::tensor::quantization::fp8::ChannelScaled;
 pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
@@ -72,7 +72,7 @@ type Channels<Hidden, QWidth, S = f32> =
 axes![Replicas = 16];
 
 pub type Blocked<Hidden, QWidth> = m![QWidth / 128, Hidden, QWidth % 128];
-pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f32> = Affine<
+pub type Stored<Hidden, QWidth, Format = crate::tensor::quantization::fp8::Block, S = f32> = Affine<
     ChannelScaled<
         m![QWidth],
         m![Hidden],
@@ -85,7 +85,7 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::quant::fp8::Block, S = f
 pub type StoredIn<
     Hidden,
     QWidth,
-    Format = crate::tensor::quant::fp8::Block,
+    Format = crate::tensor::quantization::fp8::Block,
     S = f32,
     Space = Dram,
 > = Affine<

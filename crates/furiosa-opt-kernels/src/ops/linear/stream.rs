@@ -13,7 +13,9 @@ use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::reduction::Candidates;
-use crate::tensor::{axis::Tile, mapping::RowGroups as Layout, parallel::Chip};
+use crate::tensor::live::Tile;
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
@@ -519,7 +521,7 @@ const fn pass(block: usize, most: usize, step: usize) -> usize {
 mod tests {
     use super::*;
     use crate::ops::{attention::geometry::Hidden, linear::Biased};
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

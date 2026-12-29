@@ -201,7 +201,8 @@ mod tests {
     use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
-    use crate::tensor::{Weight, axis, parallel::Chip};
+    use crate::tensor::parallel::Chip;
+    use crate::tensor::{Weight, live};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
@@ -283,8 +284,8 @@ mod tests {
         >,
     >;
 
-    type W = axis::Rows<256>;
-    type R = axis::Rows<1280>;
+    type W = live::Rows<256>;
+    type R = live::Rows<1280>;
     #[device(chip = 1)]
     fn block(
         device: &mut Device,

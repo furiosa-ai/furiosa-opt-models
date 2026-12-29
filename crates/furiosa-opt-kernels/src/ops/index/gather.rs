@@ -4,9 +4,10 @@ use crate::Module;
 use crate::ops::index::table::{self, Access, Offsets};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::{
-    axis::Tile, live::Live, mapping::RowGroups as Layout, parallel::Chip, scalar::Value,
-};
+use crate::tensor::live::{Live, Tile};
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};
 
@@ -409,7 +410,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
 mod tests {
     use super::*;
     use crate::ops::attention::geometry::Hidden;
-    use crate::tensor::axis::{Eight, Single, Sixteen};
+    use crate::tensor::live::{Eight, Single, Sixteen};
     use crate::tensor::memory::alias;
     use furiosa_opt_std::runtime::launch;
 

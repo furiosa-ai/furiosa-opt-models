@@ -1,5 +1,4 @@
 use super::*;
-use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
 
@@ -118,7 +117,7 @@ impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
         )>,
     ) -> Self::Output {
         const { assert!(Hidden::SIZE / 1024 == 4, "written for four passes") };
-        let waves = (normalized.count::<axis::Rows<128>>(), normalized.rows());
+        let waves = (normalized.count::<live::Rows<128>>(), normalized.rows());
         let (live, rows) = waves;
         let normalized = *normalized.value();
         let channels = |context: &mut Device, term: usize| -> Channels<Intermediate, Rows> {

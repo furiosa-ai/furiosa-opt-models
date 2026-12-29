@@ -1,4 +1,4 @@
-//! The linear of the late NVFP4 contract of [`crate::tensor::quant::nvfp4`]: a contiguous row
+//! The linear of the late NVFP4 contract of [`crate::tensor::quantization::nvfp4`]: a contiguous row
 //! through a [`BlockScaled`] projection, its inputs entering in the contract's input form. The
 //! experimental summed contract's row projects in [`summed`].
 
@@ -12,8 +12,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::quantize::{Group, Quantization};
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
+use crate::tensor::quantization::{
+    BlockScaled,
+    nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16},
+};
 use core::borrow::Borrow;
 
 mod rows;
@@ -159,7 +161,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::ops::pointwise::cast::Finite;
-    use crate::tensor::quant::nvfp4::Scale;
+    use crate::tensor::quantization::nvfp4::Scale;
     use furiosa_opt_std::runtime::launch;
     use std::iter;
 

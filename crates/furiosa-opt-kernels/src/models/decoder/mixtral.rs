@@ -25,9 +25,10 @@ use crate::ops::{
     normalization::RmsNorm,
 };
 use crate::tensor::Weight;
+use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
-use crate::tensor::{axis::Single, scalar::F32};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

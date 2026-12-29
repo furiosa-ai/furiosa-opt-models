@@ -725,7 +725,7 @@ pub(crate) fn store_wave<O: AxisName, R: AxisName>(
 mod tests {
     use super::{self as qkv, QkvProjection};
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quantization::BlockScaled;
     use crate::tensor::scalar::Value as Count;
     use fixtures::*;
     use furiosa_opt_std::{prelude::*, runtime::launch};

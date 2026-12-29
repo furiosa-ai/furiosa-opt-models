@@ -19,7 +19,7 @@ use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::Weight;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::quant::rounded::Bf16Rounded;
+use crate::tensor::quantization::rounded::Bf16Rounded;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

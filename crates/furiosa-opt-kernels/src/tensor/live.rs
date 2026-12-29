@@ -1,5 +1,6 @@
 //! The live rows of a launch: an envelope of rows compiled once, and the rows each call fills.
 //!
+//! - An envelope and the tiles of it are row axes: [`Rows`], [`Tile`] and [`Lanes`].
 //! - The step reads the live rows once from a count in HBM ([`Live::read`]); leaves take the rows,
 //!   never the count.
 //! - A leaf derives every loop count from the live rows, so a row past them costs no iteration and
@@ -14,6 +15,66 @@ use super::scalar::Value;
 use core::fmt;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+axes![Single = 1, Eight = 8, Sixteen = 16];
+
+/// Compiled row count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows<const N: usize>;
+
+pub type SixtyFour = Rows<64>;
+
+impl<const N: usize> AxisName for Rows<N> {
+    const NAME: Ident = Ident::new("Rows");
+    const SIZE: usize = N;
+}
+
+/// A batch of at most `CAP` rows from a capacity of `MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limit<const MAX: usize, const CAP: usize>;
+
+impl<const MAX: usize, const CAP: usize> AxisName for Limit<MAX, CAP> {
+    const NAME: Ident = Ident::new("Rows");
+
+    const SIZE: usize = {
+        assert!(MAX == 16 || MAX == 64);
+        if MAX < CAP { MAX } else { CAP }
+    };
+}
+
+/// Row tile bounded by N; a non-divisible capacity falls back to one lane group.
+pub struct Tile<R, const N: usize>(PhantomData<R>);
+
+impl<R: AxisName, const N: usize> AxisName for Tile<R, N> {
+    const NAME: Ident = Ident::new("Tile");
+
+    const SIZE: usize = {
+        assert!(N >= 8 && N % 8 == 0);
+        if R::SIZE <= N {
+            R::SIZE
+        } else if R::SIZE % N == 0 {
+            N
+        } else {
+            Lanes::<R>::SIZE
+        }
+    };
+}
+
+/// Row lanes in a vector packet: the greatest divisor of the row count within the hardware's
+/// eight lanes, so every group of rows fills the same lanes.
+pub struct Lanes<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for Lanes<R> {
+    const NAME: Ident = Ident::new("Lanes");
+
+    const SIZE: usize = {
+        let mut lanes = if R::SIZE < 8 { R::SIZE } else { 8 };
+        while R::SIZE % lanes != 0 {
+            lanes -= 1;
+        }
+        lanes
+    };
+}
 
 /// `value` and its live rows: `rows` rows from row `start` of an envelope of `R` rows, never past
 /// it. A leaf computes those rows of `value`; a row outside them is padding nothing reads.
@@ -514,7 +575,7 @@ pub(crate) trait OnTile<D, W> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tensor::axis::{Eight, Rows, Sixteen, SixtyFour};
+    use crate::tensor::live::{Eight, Rows, Sixteen, SixtyFour};
 
     #[test]
     fn refuses_prefix_work_outside_the_fixed_extents_before_upload() {

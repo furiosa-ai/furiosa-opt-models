@@ -19,7 +19,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
         VIDEO_TOKENS,
     },
 };
-use furiosa_opt_kernels::tensor::axis::Rows;
+use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{fmt, sync::Arc};
 use tokio::sync::Mutex;

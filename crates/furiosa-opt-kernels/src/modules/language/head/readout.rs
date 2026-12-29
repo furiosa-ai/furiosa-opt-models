@@ -6,9 +6,9 @@ use crate::ops::index::scatter::Store;
 use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
 use crate::ops::reduction;
-use crate::tensor::live::{Fill, Live, OnTile, Spill};
+use crate::tensor::live::{Fill, Live, OnTile, Rows, Spill};
+use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
-use crate::tensor::{axis::Rows, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 

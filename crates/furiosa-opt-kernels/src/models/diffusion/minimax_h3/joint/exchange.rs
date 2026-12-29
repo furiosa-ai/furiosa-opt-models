@@ -3,8 +3,7 @@
 use crate::Module;
 use crate::modules::parallel::Exchanged;
 use crate::ops::collective::{Exchange, Pieces};
-use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live};
+use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live, Rows};
 use crate::tensor::parallel::{Parallel, Parallelism, Part, Shard};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

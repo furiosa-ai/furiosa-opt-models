@@ -15,8 +15,8 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::ops::normalization::Spread;
 use crate::tensor::Weight;
+use crate::tensor::live::{Lanes, Live};
 use crate::tensor::mapping;
-use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
 mod decode;
@@ -394,9 +394,7 @@ pub(crate) mod tests {
     use crate::ops::linear::{self};
     use crate::ops::normalization::RowMajor;
     use crate::ops::normalization::tests::{blocked, random as values};
-    use crate::tensor::axis;
-    use crate::tensor::axis::{Eight, Single, Sixteen};
-    use crate::tensor::live::Live;
+    use crate::tensor::live::{Eight, Live, Single, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{Module, ops::linear::Linear, tensor::Weight};
@@ -735,13 +733,13 @@ pub(crate) mod tests {
         Fixture::bands_match_the_product::<
             geometry::Hidden<5376>,
             geometry::ProjectionWidth<21504>,
-            axis::Rows<128>,
+            live::Rows<128>,
         >(&[0, 1, 63, 64, 127], 1)
         .await;
         Fixture::bands_match_the_product::<
             geometry::Hidden<5376>,
             geometry::ProjectionWidth<7168>,
-            axis::Rows<128>,
+            live::Rows<128>,
         >(&[0, 63, 64, 127], 1)
         .await;
     }
@@ -752,13 +750,13 @@ pub(crate) mod tests {
         Fixture::bands_match_the_product::<
             geometry::Hidden<7168>,
             geometry::ProjectionWidth<5376>,
-            axis::Rows<128>,
+            live::Rows<128>,
         >(&[0, 63, 64, 127], 1)
         .await;
         Fixture::bands_match_the_product::<
             geometry::Hidden<5120>,
             geometry::ProjectionWidth<5376>,
-            axis::Rows<128>,
+            live::Rows<128>,
         >(&[0, 63, 64, 127], 1)
         .await;
     }
@@ -767,7 +765,7 @@ pub(crate) mod tests {
     /// columns over every row, then output, gate/up and down over a quarter of the rows.
     #[tokio::test(flavor = "current_thread")]
     async fn shards_match_the_product() {
-        type Rows<const N: usize> = axis::Rows<N>;
+        type Rows<const N: usize> = live::Rows<N>;
         Fixture::bands_match_the_product::<
             geometry::Hidden<5376>,
             geometry::ProjectionWidth<5376>,
@@ -818,7 +816,7 @@ pub(crate) mod tests {
         let _lease = DEVICE.lock().await;
         type In = geometry::Hidden<2048>;
         type Out = geometry::ProjectionWidth<3072>;
-        type R = axis::Rows<2048>;
+        type R = live::Rows<2048>;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);
@@ -870,7 +868,7 @@ pub(crate) mod tests {
     /// The biased projections of a 2,048-row tile: query, key and value, output, gate/up and down.
     #[tokio::test(flavor = "current_thread")]
     async fn tile_projections_add_their_bias() {
-        type Rows = axis::Rows<2048>;
+        type Rows = live::Rows<2048>;
         type In<const N: usize> = geometry::Hidden<N>;
         type Out<const N: usize> = geometry::ProjectionWidth<N>;
         Fixture::biased_bands_match::<In<2048>, Out<6144>, Rows>(7).await;
@@ -883,7 +881,7 @@ pub(crate) mod tests {
     /// and soft tokens.
     #[tokio::test(flavor = "current_thread")]
     async fn embedder_projections_add_their_bias() {
-        type Rows = axis::Rows<256>;
+        type Rows = live::Rows<256>;
         type In<const N: usize> = geometry::Hidden<N>;
         type Out<const N: usize> = geometry::ProjectionWidth<N>;
         Fixture::biased_bands_match::<In<6912>, Out<3840>, Rows>(7).await;
@@ -909,7 +907,7 @@ pub(crate) mod tests {
         let _lease = DEVICE.lock().await;
         type In = geometry::Hidden<5376>;
         type Out = geometry::ProjectionWidth<192>;
-        type R = axis::Rows<128>;
+        type R = live::Rows<128>;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let weight = values(Out::SIZE * In::SIZE, 0x9e37_79b9_7f4a_7c15);
         let inputs = values(R::SIZE * In::SIZE, 0x2545_f491_4f6c_dd1d);

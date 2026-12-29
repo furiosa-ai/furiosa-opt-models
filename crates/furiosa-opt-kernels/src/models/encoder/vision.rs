@@ -17,7 +17,7 @@ use crate::ops::{
         add::Add,
     },
 };
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

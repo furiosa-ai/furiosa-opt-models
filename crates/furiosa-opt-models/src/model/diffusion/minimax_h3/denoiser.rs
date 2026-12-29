@@ -13,7 +13,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH, launch as kernel},
     embeddings::{Chips, Latent, Patch, Width},
 };
-use furiosa_opt_kernels::tensor::axis::Rows;
+use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::fmt;

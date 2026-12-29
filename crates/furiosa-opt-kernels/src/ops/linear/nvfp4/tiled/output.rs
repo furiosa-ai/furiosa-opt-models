@@ -448,7 +448,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName>
 mod tests {
     use crate::ops::linear::nvfp4::tiled::output::Output as OutputProjection;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quantization::BlockScaled;
     use crate::{
         Module,
         tensor::{live::Live, scalar::Value as Count},

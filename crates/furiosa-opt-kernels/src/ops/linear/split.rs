@@ -9,7 +9,7 @@ use crate::ops::normalization::adaptive::{
 };
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::Weight;
-use crate::tensor::quant::split::{Sides, Stacked};
+use crate::tensor::quantization::split::{Sides, Stacked};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

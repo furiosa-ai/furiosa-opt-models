@@ -32,15 +32,12 @@ use crate::ops::linear::{self, fp8};
 pub use crate::ops::pointwise::multiply::Temperature;
 use crate::ops::pointwise::multiply::{Multiply, QueryScale};
 use crate::ops::rotary;
-use crate::tensor::axis;
+use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
+use crate::tensor::memory::{Depth, Dram, Memory};
 use crate::tensor::parallel::Chip;
-use crate::tensor::{
-    axis::Single,
-    memory::{Depth, Dram, Memory},
-    parallel::{Parallel, Parallelism},
-    scalar::F32,
-};
+use crate::tensor::parallel::{Parallel, Parallelism};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::fmt::{self, Debug};
 use std::marker::PhantomData;
@@ -300,7 +297,7 @@ impl Envelope for Single {
 
 /// Several rows hold each key/value head's query heads together, as their attention reads them;
 /// their head projects onto the compiled vocabulary and selects among the checkpoint's tokens.
-impl<const N: usize> Envelope for axis::Rows<N> {
+impl<const N: usize> Envelope for live::Rows<N> {
     type Queries<Queries: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName> =
         m![Heads, Groups, Head];
 
@@ -577,9 +574,11 @@ pub mod form {
     use crate::tensor::Weight;
     use crate::tensor::memory::Dram;
     use crate::tensor::parallel::Chip;
-    use crate::tensor::quant::BlockScaled as BlockWeight;
-    use crate::tensor::quant::fp8::{Block, Cancelled, Scales};
-    use crate::tensor::quant::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
+    use crate::tensor::quantization::{
+        BlockScaled as BlockWeight,
+        fp8::{Block, Cancelled, Scales},
+        nvfp4::{self, Early, Late, Summed, W4A4, W4A16},
+    };
     use furiosa_opt_std::prelude::*;
 
     /// BF16 weights.
@@ -797,12 +796,12 @@ pub mod form {
         type Stored = f8e4m3;
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
-                tensor::quant::fp8::ChannelScaled<
+                tensor::quantization::fp8::ChannelScaled<
                     m![In],
                     m![Out],
                     V,
                     X::Tensor<f32, Chips, m![Out]>,
-                    tensor::quant::fp8::Channel,
+                    tensor::quantization::fp8::Channel,
                 >,
                 (),
             >;
@@ -829,7 +828,7 @@ pub mod form {
             index: usize,
         ) -> Self::Query<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
+                tensor::quantization::fp8::ChannelScaled::new(
                     Depth::<N>::layer(&from.weight.0, index),
                     Depth::<N>::layer(&from.weight.1, index),
                 ),
@@ -856,7 +855,7 @@ pub mod form {
             index: usize,
         ) -> Self::Output<Queries, Hidden, Dram> {
             linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
+                tensor::quantization::fp8::ChannelScaled::new(
                     Depth::<N>::layer(&from.weight.0, index),
                     Depth::<N>::layer(&from.weight.1, index),
                 ),
@@ -868,7 +867,7 @@ pub mod form {
             from: &Self::GateUp<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
         ) -> Self::GateUp<Hidden, Intermediate, Dram> {
-            tensor::quant::fp8::ChannelScaled::new(
+            tensor::quantization::fp8::ChannelScaled::new(
                 Depth::<N>::layer(&from.0, index),
                 Depth::<N>::layer(&from.1, index),
             )
@@ -878,7 +877,7 @@ pub mod form {
             from: &Self::Down<Hidden, Intermediate, (Depth<N>, Dram)>,
             index: usize,
         ) -> Self::Down<Hidden, Intermediate, Dram> {
-            tensor::quant::fp8::ChannelScaled::new(
+            tensor::quantization::fp8::ChannelScaled::new(
                 (
                     Depth::<N>::layer(&from.0.0, index),
                     Depth::<N>::layer(&from.0.1, index),
@@ -899,7 +898,16 @@ pub mod form {
         type Stored = f8e4m3;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quant::BlockScaled<In, Out, f8e4m3, f32, Scales<In, Out>, Block, Chips, X>;
+            tensor::quantization::BlockScaled<
+                In,
+                Out,
+                f8e4m3,
+                f32,
+                Scales<In, Out>,
+                Block,
+                Chips,
+                X,
+            >;
     }
 
     impl HeadMajorForm for BlockScaled {
@@ -933,7 +941,7 @@ pub mod form {
             index: usize,
         ) -> Self::Query<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
+                tensor::quantization::fp8::ChannelScaled::new(
                     Depth::<N>::layer(&from.weight.0, index),
                     Cancelled,
                 ),
@@ -953,7 +961,7 @@ pub mod form {
             index: usize,
         ) -> Self::Value<Hidden, Heads, Head, Dram> {
             linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
+                tensor::quantization::fp8::ChannelScaled::new(
                     Depth::<N>::layer(&from.weight.0, index),
                     Depth::<N>::layer(&from.weight.1, index),
                 ),
@@ -966,7 +974,7 @@ pub mod form {
             index: usize,
         ) -> Self::Output<Queries, Hidden, Dram> {
             linear::Affine::new(
-                tensor::quant::fp8::ChannelScaled::new(
+                tensor::quantization::fp8::ChannelScaled::new(
                     Depth::<N>::layer(&from.weight.0, index),
                     Depth::<N>::layer(&from.weight.1, index),
                 ),
@@ -1000,7 +1008,7 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             linear::Affine<
-                tensor::quant::BlockScaled<
+                tensor::quantization::BlockScaled<
                     In,
                     Out,
                     f4e2m1,
@@ -1018,7 +1026,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quant::BlockScaled<
+            tensor::quantization::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
@@ -1034,7 +1042,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quant::BlockScaled<
+            tensor::quantization::BlockScaled<
                 In,
                 Out,
                 f4e2m1,
@@ -1050,7 +1058,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            tensor::quant::BlockScaled<
+            tensor::quantization::BlockScaled<
                 In,
                 Out,
                 f4e2m1,

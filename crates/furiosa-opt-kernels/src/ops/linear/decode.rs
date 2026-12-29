@@ -5,8 +5,10 @@ use super::sharded::Sharded;
 use super::tiling;
 use crate::ops::vector::{self, Scaled};
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Early, Held, Scale, Scales, W4A16};
+use crate::tensor::quantization::{
+    BlockScaled,
+    nvfp4::{Early, Held, Scale, Scales, W4A16},
+};
 use crate::tensor::{parallel::Chip, scalar};
 use core::borrow::Borrow;
 use core::{fmt, marker::PhantomData};
@@ -280,7 +282,7 @@ mod tests {
     use crate::ops::attention::geometry;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;
-    use crate::tensor::{axis::Sixteen, live::Live};
+    use crate::tensor::live::{Live, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use furiosa_opt_std::runtime::launch;
     use std::iter;

@@ -442,7 +442,8 @@ pub(crate) mod mistral {
     };
     use furiosa_opt_kernels::models::decoder::{Attention, Envelope, Query, Shape, mistral};
     use furiosa_opt_kernels::ops::rotary::PairFrequencies;
-    use furiosa_opt_kernels::tensor::{axis::Single, parallel::Parallel};
+    use furiosa_opt_kernels::tensor::live::Single;
+    use furiosa_opt_kernels::tensor::parallel::Parallel;
     use furiosa_opt_std::prelude::AxisName;
     use serde::Deserialize;
     use std::{io, marker::PhantomData};

@@ -13,7 +13,7 @@ use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::Geometry;
 use furiosa_opt_kernels::models::decoder::{Base, Classifier, Model, Tiling, form, llama, qwen3};
 use furiosa_opt_kernels::tensor::memory::Dram;
-use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
+use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<

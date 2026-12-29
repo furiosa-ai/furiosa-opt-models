@@ -1,11 +1,9 @@
 //! W4A16 tiled projections: packed weights, BF16 inputs and a late FP32 tensor scale.
 //! The panel layouts and transfer overlap follow internal PR #457 (d2186073c).
 
-use crate::tensor::{
-    memory::{Dram, Memory},
-    parallel::Chip,
-    quant::{BlockScaled, nvfp4},
-};
+use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::parallel::Chip;
+use crate::tensor::quantization::{BlockScaled, nvfp4};
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 
@@ -33,10 +31,9 @@ pub struct Scales<Space: Memory = Dram> {
 #[cfg(test)]
 pub(crate) mod tests {
     // Scalar oracle and transfers shared by the child projection tests.
-    use crate::{
-        ops::linear::nvfp4::tiled::Scales,
-        tensor::{quant::nvfp4::Scale, scalar::Value as Count},
-    };
+    use crate::ops::linear::nvfp4::tiled::Scales;
+    use crate::tensor::quantization::nvfp4::Scale;
+    use crate::tensor::scalar::Value as Count;
     use furiosa_opt_std::prelude::*;
 
     axes![

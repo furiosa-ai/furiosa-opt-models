@@ -5,7 +5,7 @@ use crate::ops::index::{
     gather::{Gather, RowStorage},
     table::Offset,
 };
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 
 use furiosa_opt_std::prelude::*;
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::Memory;
-use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
+use furiosa_opt_kernels::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 

@@ -13,8 +13,8 @@ use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::rotary::Rotary;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, linear::Affine, normalization::RmsNorm};
-use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
+use crate::tensor::live::Single;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 

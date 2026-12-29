@@ -3,7 +3,8 @@
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
 use crate::tensor::Weight;
-use crate::tensor::{axis::Single, live::Live, scalar};
+use crate::tensor::live::{Live, Single};
+use crate::tensor::scalar;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::stage::{Standalone, VeOrder::IntraFirst, Way::Way4};
@@ -707,10 +708,7 @@ mod tests {
         RowMajor,
         tests::{random, residual},
     };
-    use crate::tensor::{
-        axis::{Eight, Single, Sixteen},
-        live::Live,
-    };
+    use crate::tensor::live::{Eight, Live, Single, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use crate::{ops::normalization::RmsNorm, tensor::Weight};
@@ -828,7 +826,7 @@ mod tests {
     #[tokio::test]
     async fn matches_the_definition() {
         matches_the_definition_over::<Hidden<1024>, Eight>().await;
-        matches_the_definition_over::<Hidden<128>, crate::tensor::axis::Rows<2>>().await;
+        matches_the_definition_over::<Hidden<128>, crate::tensor::live::Rows<2>>().await;
     }
 
     /// Sixteen rows preserve independent statistics across all 256 feature slices.

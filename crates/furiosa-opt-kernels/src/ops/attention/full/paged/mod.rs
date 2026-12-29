@@ -405,9 +405,8 @@ mod tests {
     use crate::ops::attention::gqa::{Cache, Pages};
     use crate::ops::attention::{Attention, HISTORY_WAVES, Heads, Strategy, WAVES};
     use crate::ops::index::table::{BlockIndex, PADDING_BIAS};
-    use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
-    use crate::tensor::live::tests::count;
+    use crate::tensor::live::{Rows, tests::count};
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

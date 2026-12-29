@@ -10,10 +10,8 @@ use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
 use crate::ops::{attention::geometry, normalization::RmsNorm};
-use crate::tensor::{
-    axis::Single,
-    parallel::{Parallel, Parallelism},
-};
+use crate::tensor::live::Single;
+use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 
 // --8<-- [start:composition]

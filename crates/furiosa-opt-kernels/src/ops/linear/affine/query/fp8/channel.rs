@@ -6,7 +6,7 @@ use super::activation::Copies;
 use super::*;
 use crate::ops::linear::query::group::TilePair;
 use crate::ops::vector::Quantization;
-use crate::tensor::quant::fp8::{Channel, ChannelScaled};
+use crate::tensor::quantization::fp8::{Channel, ChannelScaled};
 
 pub type Weights<Hidden, Heads, Head> = ChannelScaled<
     m![Hidden],
@@ -347,13 +347,13 @@ pub(crate) fn finish_query<Hidden: AxisName, Heads: AxisName, Head: AxisName>(
 mod tests {
     use super::*;
     use crate::ops::linear::query::group::{TilePair, Tiles};
-    use crate::tensor::axis;
+    use crate::tensor::live;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
     axes![H = 4096, Q = 32, K = 8, D = 128];
-    type All = axis::Rows<256>;
+    type All = live::Rows<256>;
     type Single = Tiles<1>;
     type Source = HbmTensor<bf16, Chip, m![All, H]>;
     type Query = HbmTensor<bf16, Chip, m![All, Q, D]>;

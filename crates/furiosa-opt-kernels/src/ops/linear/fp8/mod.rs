@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use crate::ops::pointwise::cast::convert;
 use crate::tensor::memory::Dram;
-use crate::tensor::quant::BlockScaled;
+use crate::tensor::quantization::BlockScaled;
 use crate::{
     Module,
     tensor::{parallel::Chip, scalar},
@@ -250,7 +250,7 @@ mod tests {
     use crate::ops::attention::geometry;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;
-    use crate::tensor::{axis::Sixteen, live::Live};
+    use crate::tensor::live::{Live, Sixteen};
     use crate::tensor::{live::tests::count, scalar::Value};
     use std::iter;
 

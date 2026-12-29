@@ -17,7 +17,7 @@ use furiosa_opt_kernels::ops::{
     attention::flash,
     index::{gather::RowStorage, packed::Span},
 };
-use furiosa_opt_kernels::tensor::axis::Rows;
+use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;

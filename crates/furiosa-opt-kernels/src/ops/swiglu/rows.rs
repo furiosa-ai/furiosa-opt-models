@@ -18,8 +18,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{GateUp, Term, silu_dm};
 use crate::ops::vector;
-use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::{BlockPrefix, Live, Rows};
 use crate::tensor::parallel::Chip;
 use crate::{Module, ops::pointwise::SwiGlu};
 

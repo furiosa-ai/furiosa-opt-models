@@ -263,11 +263,11 @@ mod tests {
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
     use crate::ops::linear::nvfp4::tiled::{panels::Panels, qkv::QkvProjection};
     use crate::tensor::Weight;
-    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quantization::BlockScaled;
     use crate::tensor::scalar::Value as Count;
     use furiosa_opt_std::runtime::launch;
 
-    type Rows = crate::tensor::axis::Rows<512>;
+    type Rows = crate::tensor::live::Rows<512>;
 
     /// Exercise the production MLP-to-next-layer prefetch before normalizing and projecting.
     fn inspect_transition(

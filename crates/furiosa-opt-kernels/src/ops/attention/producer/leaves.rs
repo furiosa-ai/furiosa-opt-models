@@ -13,12 +13,9 @@ use crate::ops::linear;
 use crate::ops::linear::Affine;
 use crate::ops::normalization::Spread;
 use crate::ops::rotary::{Rotary, Rotation};
-use crate::tensor::weight;
-use crate::tensor::{
-    axis::{self, Lanes, Single},
-    live::Live,
-    memory::Dram,
-};
+use crate::tensor::live::{Lanes, Live, Single};
+use crate::tensor::memory::Dram;
+use crate::tensor::parameter;
 use std::borrow::Borrow;
 
 type Heads<R, KvHeads, Group, Head> = super::super::Heads<R, KvHeads, Group, Head>;
@@ -137,21 +134,21 @@ impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Module<&'x Live<Spr
         };
         if live.count::<Lanes<R>>() == <linear::Groups<R> as M>::SIZE {
             #[unroll]
-            for at in 0..<m![R / ({ Symbol<axis::Tile<R, 32>> })] as M>::SIZE {
-                projection.queries::<axis::Tile<R, 32>>(device, &query, rows.clone(), at);
+            for at in 0..<m![R / ({ Symbol<live::Tile<R, 32>> })] as M>::SIZE {
+                projection.queries::<live::Tile<R, 32>>(device, &query, rows.clone(), at);
             }
             let (key, value) = (load(device, weights.clone(), 4), load(device, weights, 5));
             #[unroll]
-            for at in 0..<m![R / ({ Symbol<axis::Tile<R, 64>> })] as M>::SIZE {
-                projection.pairs::<axis::Tile<R, 64>>(device, (&key, &value), rows.clone(), at);
+            for at in 0..<m![R / ({ Symbol<live::Tile<R, 64>> })] as M>::SIZE {
+                projection.pairs::<live::Tile<R, 64>>(device, (&key, &value), rows.clone(), at);
             }
         } else {
             for group in 0..live.count::<Lanes<R>>() {
-                projection.queries::<axis::Tile<R, 8>>(device, &query, rows.clone(), group);
+                projection.queries::<live::Tile<R, 8>>(device, &query, rows.clone(), group);
             }
             let (key, value) = (load(device, weights.clone(), 4), load(device, weights, 5));
             for group in 0..live.count::<Lanes<R>>() {
-                projection.pairs::<axis::Tile<R, 8>>(device, (&key, &value), rows.clone(), group);
+                projection.pairs::<live::Tile<R, 8>>(device, (&key, &value), rows.clone(), group);
             }
         }
         live.with(projection)
@@ -187,7 +184,7 @@ impl<Width: AxisName, KvHeads: AxisName, Head: AxisName, R: AxisName>
 /// Each query head over the slices holding eight of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
     Module<&'x Live<Query<KvHeads, Head, R>, R>>
-    for RmsNorm<Head, EPSILON, m![1], weight::Weight<m![Head], m![1], T>>
+    for RmsNorm<Head, EPSILON, m![1], parameter::Weight<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
 {
@@ -214,7 +211,7 @@ where
 /// Each key head over the slices holding four of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
     Module<&'x Live<Key<KvHeads, Head, R>, R>>
-    for RmsNorm<Head, EPSILON, m![1], weight::Weight<m![Head], m![1], T>>
+    for RmsNorm<Head, EPSILON, m![1], parameter::Weight<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
 {

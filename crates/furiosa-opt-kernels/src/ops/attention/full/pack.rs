@@ -415,7 +415,7 @@ pub(crate) mod tests {
 
     use crate::ops::attention::flash::{Duo, Head, HeadPairs, Span, Tokens};
     use crate::ops::attention::full::{PackInputs, PackKeys, PackPlan};
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::{HbmBuffer, launch};

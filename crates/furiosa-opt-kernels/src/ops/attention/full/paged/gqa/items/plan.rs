@@ -110,7 +110,7 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::ops::attention::{HISTORY_WAVES, WAVES};
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
 
     use super::super::tests::{Heads, QueryGroups as Groups, QueryPairs as Pairs, Width as Head};
 

@@ -3,12 +3,10 @@
 use crate::Module;
 use crate::ops::linear;
 use crate::tensor::cache::KeyValue;
+use crate::tensor::live::{Single, Tile};
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use crate::tensor::{
-    axis::{Single, Tile},
-    mapping::RowGroups as Layout,
-    parallel::Chip,
-};
 use furiosa_opt_std::prelude::*;
 pub use split::{Packed, Split};
 use std::marker::PhantomData;

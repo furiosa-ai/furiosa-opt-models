@@ -200,22 +200,18 @@ mod tests {
 
     use crate::ops::attention::geometry::{ProjectionWidth, QueryGroups};
     use crate::ops::attention::tests::{Head, KvHeads};
-    use crate::tensor::{
-        axis::{Eight, Single, Sixteen},
-        live::Live,
-        parallel::Chip,
-    };
+    use crate::tensor::live::{Eight, Live, Single, Sixteen};
+    use crate::tensor::parallel::Chip;
 
     use super::Split;
     use crate::Module;
     use crate::ops::normalization::Spread;
     use crate::ops::pointwise::multiply::QueryScale;
     use crate::tensor;
-    use crate::tensor::axis;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
 
-    type Envelope = axis::Rows<8>;
+    type Envelope = live::Rows<8>;
     type Factors = HbmTensor<f32, Chip, m![Envelope, 1 # 8]>;
 
     axes![QueryWidth = 4096, KeyWidth = 1024];

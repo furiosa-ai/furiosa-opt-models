@@ -16,7 +16,7 @@ use crate::ops::linear::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-type Tile = crate::tensor::axis::Rows<256>;
+type Tile = crate::tensor::live::Rows<256>;
 
 /// A packed tensor borrowed for the duration of a projection.
 pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(

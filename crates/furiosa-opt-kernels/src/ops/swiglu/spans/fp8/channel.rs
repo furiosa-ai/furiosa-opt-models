@@ -6,7 +6,7 @@ use super::*;
 use super::{channel_compute as compute, channel_down as down};
 use crate::ops::vector::{self, Quantization};
 use crate::tensor::live::Live;
-use crate::tensor::quant::fp8::{Channel, ChannelScaled};
+use crate::tensor::quantization::fp8::{Channel, ChannelScaled};
 
 type InputQuantizer<H, R> = Quantization<
     m![R % (R / 2), H % 16 / 8],
@@ -622,14 +622,13 @@ fn project_panel<H: AxisName, I: AxisName, R: AxisName, const B: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::axis;
-    use crate::tensor::live::{self, Live};
+    use crate::tensor::live::Live;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
     axes![H = 4096, I = 14336];
-    type R = axis::Rows<512>;
+    type R = live::Rows<512>;
     type Input = HbmTensor<f8e4m3, Chip, m![R, I]>;
     type Output = HbmTensor<bf16, Chip, m![{Cluster<I>}, R, H]>;
 

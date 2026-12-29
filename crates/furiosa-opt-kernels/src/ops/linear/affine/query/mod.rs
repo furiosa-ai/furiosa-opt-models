@@ -1,4 +1,4 @@
-use crate::tensor::axis;
+use crate::tensor::live;
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::parallel::Chip;
@@ -9,7 +9,7 @@ pub(crate) mod group;
 pub(crate) mod launch;
 pub mod matrix;
 
-pub(crate) type Tile = axis::Rows<128>;
+pub(crate) type Tile = live::Rows<128>;
 pub(crate) type Cluster<Heads> = m![Heads / (Heads / 2)];
 pub(crate) type Output<G, Heads, Head, Spread, Local> =
     DmTensor<bf16, Chip, Cluster<Heads>, Rows<G, Heads, Spread>, m![{ Local }, Tile % 8, Head]>;
@@ -69,8 +69,8 @@ mod tests {
     use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
     use crate::ops::rotary::{Rotary, Row, SplitHalf};
     use crate::tensor::Weight;
-    use crate::tensor::live::{self, Fill, Live, Spill};
-    use crate::tensor::quant::fp8::Cancelled;
+    use crate::tensor::live::{Fill, Live, Spill};
+    use crate::tensor::quantization::fp8::Cancelled;
     use crate::tensor::scalar::{F32, Value};
     use crate::tests::DEVICE;
     use core::marker::PhantomData;
@@ -87,7 +87,7 @@ mod tests {
     }
 
     type H = Hidden<4096>;
-    type All = axis::Rows<1024>;
+    type All = live::Rows<1024>;
     type Input = HbmTensor<bf16, Chip, Blocked<H, All>>;
     type QueryRows = HbmTensor<bf16, Chip, m![All, QueryHeads, Head]>;
     type KeyRows = HbmTensor<bf16, Chip, m![All, KvHeads, Head]>;
@@ -280,21 +280,21 @@ mod tests {
                 .unwrap();
             Projection {
                 query: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
+                    crate::tensor::quantization::fp8::ChannelScaled::new(
                         upload::<QueryHeads>(device, &self.codes[0]).await,
                         Cancelled,
                     ),
                     (),
                 ),
                 key: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
+                    crate::tensor::quantization::fp8::ChannelScaled::new(
                         upload::<KvHeads>(device, &self.codes[1]).await,
                         Cancelled,
                     ),
                     (),
                 ),
                 value: Affine::new(
-                    crate::tensor::quant::fp8::ChannelScaled::new(
+                    crate::tensor::quantization::fp8::ChannelScaled::new(
                         upload::<KvHeads>(device, &self.codes[2]).await,
                         scales,
                     ),

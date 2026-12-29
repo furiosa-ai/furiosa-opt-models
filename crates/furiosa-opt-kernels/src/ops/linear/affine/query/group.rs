@@ -2,7 +2,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::linear::query::Tile;
 use crate::ops::rotary::group::{InputHalf, OutputHalf, Rotation};
-use crate::tensor::axis;
+use crate::tensor::live;
 use crate::tensor::parallel::Chip;
 
 #[derive(Debug, Clone)]
@@ -92,7 +92,7 @@ impl AxisName for TilePair {
 pub(crate) type PairCopies = m![256 / 128];
 
 impl Group for TilePair {
-    type Period = axis::Rows<256>;
+    type Period = live::Rows<256>;
     type Copies = PairCopies;
     type Slot = m![Self = 1 #{!} 2];
     type Rows<All: AxisName> = m![Self #{!} (All / Tile), Tile];

@@ -302,7 +302,7 @@ fn input_rows<
         output::ToDm::<Q, Span, Reach> {
             attended: &attended,
             start: tile.start(),
-            live: (tile.count::<crate::tensor::axis::Rows<128>>(), tile.rows()),
+            live: (tile.count::<crate::tensor::live::Rows<128>>(), tile.rows()),
             capacity: PhantomData,
         },
     )

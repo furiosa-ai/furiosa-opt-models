@@ -33,7 +33,6 @@ mod tests {
     use crate::ops::attention::geometry::{Hidden, QueryGroups, QueryWidth};
     use crate::ops::normalization::Blocked as Rows;
     use crate::ops::normalization::tests::random;
-    use crate::tensor::axis;
     use crate::tensor::live::{Spill, tests::count};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -44,7 +43,7 @@ mod tests {
     type H = Hidden<4096>;
     type QWidth = QueryWidth<4096>;
     type Groups = QueryGroups<4>;
-    type All = axis::Rows<1024>;
+    type All = live::Rows<1024>;
     type Attended = HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>;
     type Projected<H = Hidden<4096>> = HbmTensor<bf16, Chip, Rows<H, All>>;
     type Dense<H = Hidden<4096>> = Affine<HbmTensor<bf16, Chip, m![H, QWidth]>, ()>;
@@ -210,7 +209,7 @@ mod tests {
         };
         check(&mut device, &matrix, run, &weights, 0.004).await;
         let quantized_weights = Affine::new(
-            crate::tensor::quant::fp8::ChannelScaled::new(
+            crate::tensor::quantization::fp8::ChannelScaled::new(
                 HostTensor::<f8e4m3, m![H, QWidth]>::from_vec(codes)
                     .to_hbm::<Chip, Blocked<H, QWidth>>(&mut device.pdma)
                     .await

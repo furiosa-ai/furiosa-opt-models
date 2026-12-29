@@ -27,7 +27,8 @@ use crate::Module;
 use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
 use crate::tensor::Weight;
-use crate::tensor::{axis::Single, parallel::Chip};
+use crate::tensor::live::Single;
+use crate::tensor::parallel::Chip;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 

@@ -8,12 +8,9 @@ use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
 use crate::tensor::Weight;
+use crate::tensor::live::{Lanes, Live};
 use crate::tensor::mapping::{self, Clusters, Packets, RowGroups as Layout};
 use crate::tensor::parallel::Chip;
-use crate::tensor::{
-    axis::{self, Lanes},
-    live::Live,
-};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use std::borrow::{Borrow, Cow};
@@ -209,9 +206,9 @@ where
         device: &mut Device,
         Launch { ids, count, output }: Launch<'_, Hidden, Capacity, Chips>,
     ) {
-        type Span = axis::Rows<SPAN>;
-        type Block = axis::Rows<BLOCK>;
-        type Rest = axis::Rows<REST>;
+        type Span = live::Rows<SPAN>;
+        type Block = live::Rows<BLOCK>;
+        type Rest = live::Rows<REST>;
 
         // Rows per slice of a span's half: at least two, over a power-of-two slice count.
         const P: usize = {
@@ -505,8 +502,7 @@ mod tests {
     use crate::Module;
     use crate::ops::normalization::{Blocked, RowMajor};
     use crate::tensor::Weight;
-    use crate::tensor::axis::{Eight, Single, Sixteen};
-    use crate::tensor::live::Live;
+    use crate::tensor::live::{Eight, Live, Single, Sixteen};
     use crate::tensor::parallel::{Parallel, Parallelism};
     use crate::tensor::{live::tests::count, scalar::Value};
 
@@ -524,7 +520,7 @@ mod tests {
     axes![Model = 4096];
 
     /// A launch's rows: the span gathers' rows, as every launch names them.
-    type Capacity = crate::tensor::axis::Rows<1024>;
+    type Capacity = crate::tensor::live::Rows<1024>;
 
     #[device(chip = 1)]
     fn forward<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName>(

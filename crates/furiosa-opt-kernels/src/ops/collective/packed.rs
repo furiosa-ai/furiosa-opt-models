@@ -7,7 +7,8 @@ use crate::ops::pointwise::{
     add::{Add, Term},
     cast::convert,
 };
-use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
+use crate::tensor::live::{BlockPrefix, Rows};
+use crate::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.

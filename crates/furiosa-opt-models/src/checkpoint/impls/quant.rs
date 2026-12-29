@@ -9,12 +9,11 @@ use furiosa_opt_kernels::ops::linear::sharded::Sharded;
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Depth, Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
-use furiosa_opt_kernels::tensor::quant::fp8;
-use furiosa_opt_kernels::tensor::quant::nvfp4::{
-    self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16,
+use furiosa_opt_kernels::tensor::quantization::{
+    BlockScaled, ProjectionPart, fp8,
+    nvfp4::{self, Early, GlobalScale, Held, Late, Summed, W4A4, W4A16},
+    rounded::Bf16Rounded,
 };
-use furiosa_opt_kernels::tensor::quant::rounded::Bf16Rounded;
-use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;

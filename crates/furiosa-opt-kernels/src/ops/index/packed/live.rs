@@ -210,7 +210,7 @@ mod tests {
     use super::*;
     use crate::ops::index::packed::{Join, Packed};
     use crate::ops::normalization::adaptive::blocks::Block;
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
 
     type SpanPlan<R, const EDGE: usize> = super::SpanPlan<R, EDGE, { [1, 5, 0] }>;
     type SpanInputs<R, C, const EDGE: usize> = super::SpanInputs<R, C, EDGE, { [1, 5, 0] }>;

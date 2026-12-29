@@ -6,8 +6,10 @@ use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::ops::VRF;
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::fp8::{self, Blocks, GROUP, Group, Scales};
+use crate::tensor::quantization::{
+    BlockScaled,
+    fp8::{self, Blocks, GROUP, Group, Scales},
+};
 use crate::{Module, ops::pointwise::cast::Finite};
 use core::borrow::Borrow;
 use core::marker::PhantomData;

@@ -184,7 +184,7 @@ mod tests {
     use super::*;
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::tensor::Weight;
-    use crate::tensor::axis::Rows;
+    use crate::tensor::live::Rows;
 
     type In = Hidden<128>;
     type Out = ProjectionWidth<2048>;
@@ -268,8 +268,7 @@ mod prefix_tests {
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::ops::linear::Linear;
     use crate::tensor::Weight;
-    use crate::tensor::axis::Rows;
-    use crate::tensor::live::{BlockPrefix, Live};
+    use crate::tensor::live::{BlockPrefix, Live, Rows};
     use crate::tensor::memory::Dram;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;

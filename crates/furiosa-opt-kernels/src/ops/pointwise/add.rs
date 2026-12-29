@@ -7,7 +7,7 @@ use crate::ops::normalization::{
     Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
 };
 use crate::ops::pointwise::gated;
-use crate::tensor::{axis::Single, live::Live};
+use crate::tensor::live::{Live, Single};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise sum of two tensors in the same layout.
@@ -428,7 +428,7 @@ mod tests {
     use super::Add;
     use crate::Module;
     use crate::ops::pointwise::gated;
-    use crate::tensor::axis::{Eight, Single};
+    use crate::tensor::live::{Eight, Single};
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 

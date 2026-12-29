@@ -9,7 +9,7 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::QuickGelu, add::Add},
 };
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 pub use crate::tensor::memory::{Ids, ScalarTensor};
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;

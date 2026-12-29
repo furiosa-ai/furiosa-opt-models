@@ -2,8 +2,8 @@
 
 use crate::Module;
 use crate::ops::index::table::Logical;
-use crate::tensor::axis::Single;
 use crate::tensor::cache::Block;
+use crate::tensor::live::Single;
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

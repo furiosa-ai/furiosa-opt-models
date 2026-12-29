@@ -9,12 +9,9 @@ use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::{
-    axis::{self, Lanes, Single, Tile},
-    live::{BlockPrefix, Live},
-    mapping::RowGroups as Layout,
-    parallel::Chip,
-};
+use crate::tensor::live::{BlockPrefix, Lanes, Live, Single, Tile};
+use crate::tensor::mapping::RowGroups as Layout;
+use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::{ConstParamTy, PhantomData};
@@ -870,25 +867,25 @@ impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + '
         };
         let (start, live) = (rows.rows.start(), rows.rows.rows());
         for tile in 0..live / LONG {
-            rows.store::<axis::Rows<LONG>, LONG, { per_slice(LONG) }>(device, start + tile * LONG);
+            rows.store::<live::Rows<LONG>, LONG, { per_slice(LONG) }>(device, start + tile * LONG);
         }
         let first = start + live / LONG * LONG;
         for tile in 0..live % LONG / MEDIUM {
-            rows.store::<axis::Rows<MEDIUM>, MEDIUM, { per_slice(MEDIUM) }>(
+            rows.store::<live::Rows<MEDIUM>, MEDIUM, { per_slice(MEDIUM) }>(
                 device,
                 first + tile * MEDIUM,
             );
         }
         let first = start + live / MEDIUM * MEDIUM;
         for tile in 0..live % MEDIUM / SHORT {
-            rows.store::<axis::Rows<SHORT>, SHORT, { per_slice(SHORT) }>(
+            rows.store::<live::Rows<SHORT>, SHORT, { per_slice(SHORT) }>(
                 device,
                 first + tile * SHORT,
             );
         }
         let first = start + live / SHORT * SHORT;
         for packet in 0..live % SHORT / PACKET {
-            rows.store::<axis::Rows<PACKET>, PACKET, { per_slice(PACKET) }>(
+            rows.store::<live::Rows<PACKET>, PACKET, { per_slice(PACKET) }>(
                 device,
                 first + packet * PACKET,
             );
@@ -976,8 +973,7 @@ mod tests {
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::attention::tests::{Blocks, Head, KvHeads};
     use crate::ops::normalization::tests::random;
-    use crate::tensor::axis::Single;
-    use crate::tensor::axis::{Eight, Sixteen, SixtyFour};
+    use crate::tensor::live::{Eight, Single, Sixteen, SixtyFour};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -987,8 +983,8 @@ mod tests {
     /// Token slots of the pools the write tests fill.
     const TOKENS: usize = 4096;
 
-    type Capacity = axis::Rows<1024>;
-    type Reach = axis::Rows<2048>;
+    type Capacity = live::Rows<1024>;
+    type Reach = live::Rows<2048>;
     type Projected = HbmTensor<bf16, Chip, m![Reach, KvHeads, Head]>;
 
     #[device(chip = 1)]

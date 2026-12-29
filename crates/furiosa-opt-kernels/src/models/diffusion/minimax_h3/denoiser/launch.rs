@@ -15,7 +15,8 @@ use crate::ops::{
         packed::{Join, RowInputs, RowPlan, Timestep, Trim},
     },
 };
-use crate::tensor::{axis::Rows, memory::Dram};
+use crate::tensor::live::Rows;
+use crate::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 

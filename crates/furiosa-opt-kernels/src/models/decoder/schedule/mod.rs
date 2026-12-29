@@ -51,7 +51,6 @@ use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
 use crate::tensor::Weight;
-use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::{Depth, Dram};
@@ -320,7 +319,7 @@ where
     Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Dram> = RmsNorm<H, E, Chip>>
         + Decode
         + 'static,
-    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
+    H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
     swiglu::Down<Intermediate<Z>>: AxisName,
     V: Module<(Begin<()>, Live<(), Capacity<Z>>), Output = VB>,
     VB: Module<(Begin<()>, Live<(), Capacity<Z>>), Output = Launch<Width<Z>, F, Capacity<Z>>>
@@ -839,7 +838,7 @@ where
         > + Decode
         + qwen3::Front
         + 'static,
-    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
+    H: Tiled<Capacity = live::Rows<C>, Last = live::Rows<L>>,
     P: SliceForm,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,

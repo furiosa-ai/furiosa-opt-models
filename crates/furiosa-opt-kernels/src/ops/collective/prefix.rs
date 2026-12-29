@@ -107,8 +107,7 @@ mod tests {
 
     use super::super::tests::{Chips, Input, Narrow, Output, Width, assert_output, buffers};
     use crate::ops::collective::Exchange;
-    use crate::tensor::axis::Rows;
-    use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs};
+    use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, PrefixInputs, Rows};
     use crate::tensor::parallel::Parallel;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -120,8 +119,9 @@ mod tests {
         use crate::ops::attention::flash::{Duo, Head, KeyCount, Queries, Span, Tokens, Visible};
         use crate::ops::attention::{Attention, Flash, Strategy};
         use crate::ops::collective::{Exchange, Pieces};
-        use crate::tensor::axis::Rows;
-        use crate::tensor::live::{BlockPrefix, ExtentRange, FixedPrefix, Live, PrefixInputs};
+        use crate::tensor::live::{
+            BlockPrefix, ExtentRange, FixedPrefix, Live, PrefixInputs, Rows,
+        };
         use crate::tensor::parallel::{Parallel, Part, Shard};
         use crate::tensor::scalar::F32;
         use crate::tests::DEVICE;

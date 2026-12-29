@@ -465,7 +465,8 @@ pub(crate) const fn rounds(chips: usize) -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tensor::{axis, scalar::Value};
+    use crate::tensor::live;
+    use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::{HbmBuffer, launch};
     use std::iter;
@@ -783,19 +784,19 @@ pub(crate) mod tests {
     async fn compact_whole_exchange_preserves_prefix_and_capacity_tail() {
         let _lease = crate::tests::DEVICE.lock().await;
         check_root_windows::<
-            axis::Rows<1280>,
+            live::Rows<1280>,
             Narrow,
-            axis::Rows<256>,
-            axis::Rows<768>,
-            axis::Rows<1280>,
+            live::Rows<256>,
+            live::Rows<768>,
+            live::Rows<1280>,
         >()
         .await;
         check_root_windows::<
-            axis::Rows<10496>,
+            live::Rows<10496>,
             Width,
-            axis::Rows<9472>,
-            axis::Rows<9728>,
-            axis::Rows<9984>,
+            live::Rows<9472>,
+            live::Rows<9728>,
+            live::Rows<9984>,
         >()
         .await;
     }

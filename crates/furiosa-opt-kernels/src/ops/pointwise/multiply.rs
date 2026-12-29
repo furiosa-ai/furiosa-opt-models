@@ -6,7 +6,8 @@ use super::{
 use crate::Module;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector;
-use crate::tensor::{axis::Single, live::Live, scalar};
+use crate::tensor::live::{Live, Single};
+use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
 

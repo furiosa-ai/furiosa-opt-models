@@ -65,7 +65,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
 pub(super) mod tests {
     use super::Subtract;
     use crate::Module;
-    use crate::tensor::axis::{Eight, Single};
+    use crate::tensor::live::{Eight, Single};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 

@@ -14,7 +14,7 @@ use std::iter;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::quant::fp8::{Blocks, GROUP};
+use furiosa_opt_kernels::tensor::quantization::fp8::{Blocks, GROUP};
 use furiosa_opt_std::prelude::*;
 use serde_json::Value;
 

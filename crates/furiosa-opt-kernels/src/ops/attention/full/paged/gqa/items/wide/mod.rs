@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::ops::attention::{DECODES, INPUTS, SLOTS};
-use crate::tensor::axis::Rows;
+use crate::tensor::live::Rows;
 use std::io;
 
 use plan::Plan;

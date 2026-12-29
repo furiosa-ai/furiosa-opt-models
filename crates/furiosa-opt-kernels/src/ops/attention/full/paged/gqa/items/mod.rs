@@ -226,8 +226,8 @@ pub(crate) mod tests {
     };
     use super::*;
     use crate::ops::attention::{DECODES, HISTORY_WAVES, WAVES};
-    use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
+    use crate::tensor::live::Rows;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::{HostBufferSlice, launch};

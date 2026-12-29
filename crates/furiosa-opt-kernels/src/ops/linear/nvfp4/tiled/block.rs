@@ -4,7 +4,7 @@ use super::Scales;
 pub(crate) use crate::ops::pointwise::Flat;
 use crate::ops::vector;
 use crate::tensor::parallel::Chip;
-use crate::tensor::quant::nvfp4::Scale;
+use crate::tensor::quantization::nvfp4::Scale;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 

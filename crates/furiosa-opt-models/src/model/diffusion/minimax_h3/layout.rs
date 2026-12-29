@@ -133,7 +133,7 @@ fn invalid(message: impl Into<String>) -> Error {
 mod tests {
     use super::*;
     use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::Capacity;
-    use furiosa_opt_kernels::tensor::axis::Rows;
+    use furiosa_opt_kernels::tensor::live::Rows;
 
     /// Splitting unpacked media into chip parts and gathering them back preserves every value.
     #[test]

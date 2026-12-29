@@ -20,8 +20,10 @@ use furiosa_opt_kernels::ops::swiglu::{
 use furiosa_opt_kernels::tensor::Weight;
 use furiosa_opt_kernels::tensor::memory::{Depth, Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
-use furiosa_opt_kernels::tensor::quant::split::{Sides, Stacked};
-use furiosa_opt_kernels::tensor::quant::{BlockScaled, ProjectionPart, fp8, nvfp4};
+use furiosa_opt_kernels::tensor::quantization::{
+    BlockScaled, ProjectionPart, fp8, nvfp4,
+    split::{Sides, Stacked},
+};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 

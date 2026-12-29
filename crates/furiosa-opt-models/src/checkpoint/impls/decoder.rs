@@ -14,7 +14,7 @@ use furiosa_opt_kernels::ops::rotary::{
 };
 use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
 use furiosa_opt_kernels::tensor::parallel::Chip;
-use furiosa_opt_kernels::tensor::quant::nvfp4::W4A16;
+use furiosa_opt_kernels::tensor::quantization::nvfp4::W4A16;
 use furiosa_opt_std::prelude::*;
 
 use super::load_raw_const;

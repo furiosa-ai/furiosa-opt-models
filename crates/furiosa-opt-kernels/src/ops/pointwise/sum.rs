@@ -231,7 +231,7 @@ mod tests {
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, ReferenceRows, rounding_terms, terms,
     };
-    use crate::tensor::axis::{Eight, Single};
+    use crate::tensor::live::{Eight, Single};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 

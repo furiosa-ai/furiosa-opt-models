@@ -4,8 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::axis::Lanes;
-use super::live::BlockPrefix;
+use super::live::{BlockPrefix, Lanes};
 use crate::Module;
 
 pub(crate) type BroadcastClusters = m![1 # 2];

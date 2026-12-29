@@ -9,9 +9,9 @@ use crate::Module;
 use crate::ops::linear::{self, Unrounded};
 use crate::ops::normalization::LayerNorm;
 use crate::ops::pointwise::gated;
-use crate::tensor::axis::Single;
+use crate::tensor::live::Single;
 use crate::tensor::memory::{Dram, Memory};
-use crate::tensor::quant::rounded::Bf16Rounded;
+use crate::tensor::quantization::rounded::Bf16Rounded;
 use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.

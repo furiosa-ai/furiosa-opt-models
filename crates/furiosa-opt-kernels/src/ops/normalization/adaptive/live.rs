@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::ops::index::packed::Group;
     use crate::tensor::Weight;
-    use crate::tensor::axis;
+    use crate::tensor::live;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -440,14 +440,14 @@ mod tests {
             .map(|text| ([text, 112, 9328], (text + 112 + 9328).div_ceil(256) * 256))
             .collect();
         requests.extend([([0, 0, 0], 256), ([0, 0, 0], 0)]);
-        cases::<axis::Rows<10496>, axis::Rows<5376>, 16>(&mut device, &requests, true).await;
-        cases::<axis::Rows<1536>, axis::Rows<256>, 64>(
+        cases::<live::Rows<10496>, live::Rows<5376>, 16>(&mut device, &requests, true).await;
+        cases::<live::Rows<1536>, live::Rows<256>, 64>(
             &mut device,
             &[([128, 128, 768], 1280)],
             false,
         )
         .await;
-        cases::<axis::Rows<1280>, axis::Rows<256>, 64>(
+        cases::<live::Rows<1280>, live::Rows<256>, 64>(
             &mut device,
             &[([64, 64, 704], 1024)],
             false,

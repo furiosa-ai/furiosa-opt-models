@@ -209,7 +209,7 @@ fn sum_into<C: M, S: M, Time: M, Feature: M, Prefix: M, Input: M, E: M>(
 #[cfg(test)]
 mod tests {
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::tensor::quant::BlockScaled;
+    use crate::tensor::quantization::BlockScaled;
 
     use crate::{
         ops::{
@@ -223,7 +223,7 @@ mod tests {
 
     type Hidden = HiddenWidth<4096>;
     type Intermediate = IntermediateWidth<14336>;
-    type Rows = crate::tensor::axis::Rows<512>;
+    type Rows = crate::tensor::live::Rows<512>;
     const DENSE_FACTORS: [f32; 3] = [0.0019, 0.0013, 0.0037];
 
     #[device(chip = 1)]
