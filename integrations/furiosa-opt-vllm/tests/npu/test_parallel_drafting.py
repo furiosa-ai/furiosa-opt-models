@@ -20,11 +20,10 @@ from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.causal import Causal
-from furiosa_opt_vllm.decoder.drafter import Drafter
-from furiosa_opt_vllm.decoder.model import Decoder
+from furiosa_opt_vllm.decoder.inputs import State
+from furiosa_opt_vllm.decoder.runner import Causal, Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
-from furiosa_opt_vllm.decoder.state import State
+from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
     from vllm import RequestOutput

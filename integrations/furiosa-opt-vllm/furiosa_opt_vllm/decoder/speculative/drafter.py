@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, assert_never
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.cache import block_bytes, budget, fit
-from furiosa_opt_vllm.decoder.draft import DraftRequest, DraftSession, paged_blocks
-from furiosa_opt_vllm.decoder.model import RELEASED, Decoder
+from furiosa_opt_vllm.decoder.inputs import RELEASED
+from furiosa_opt_vllm.decoder.speculative.draft import DraftRequest, DraftSession, paged_blocks
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
     from furiosa_opt_vllm.decoder.config import Root
-    from furiosa_opt_vllm.decoder.model import Tag
+    from furiosa_opt_vllm.decoder.runner import Decoder, Tag
     from furiosa_opt_vllm.decoder.speculative import Draft
 
 
@@ -119,7 +119,16 @@ class Drafter:
                 device = engine.Device(placement)
         except ValueError as error:
             raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
-        decoder = Decoder(model, None, None, options, location, device, vocabulary)
+        # The draft model shares the target's vocabulary, checked above.
+        decoder = replace(
+            target,
+            model=model,
+            loaded=None,
+            staged=None,
+            options=options,
+            checkpoint=location,
+            device=device,
+        )
         loaded = decoder.load_weights(model, staged=target_config.enable_sleep_mode)
         return cls(loaded, target.device, draft)
 

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from vllm.v1.watermarking import Watermarker
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
-    from furiosa_opt_vllm.decoder.state import State
+    from furiosa_opt_vllm.decoder.inputs import State
 
 
 @dataclass(frozen=True, slots=True)

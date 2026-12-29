@@ -23,8 +23,8 @@ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder.config import CACHE_DTYPES, Section, shared
-from furiosa_opt_vllm.decoder.drafter import Drafter
-from furiosa_opt_vllm.decoder.step import read
+from furiosa_opt_vllm.decoder.inputs import read
+from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_input_batch import InputBatch
 
     from furiosa_opt_vllm.decoder.config import Options, Placement
-    from furiosa_opt_vllm.decoder.step import Token
+    from furiosa_opt_vllm.decoder.inputs import Token
 
 
 class Method(StrEnum):

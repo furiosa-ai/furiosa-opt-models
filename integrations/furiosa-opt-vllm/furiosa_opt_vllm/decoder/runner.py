@@ -1,43 +1,132 @@
-"""What generating and pooling runners share: a loaded decoder, its caches, and the memory vLLM's
-sleep mode takes from both.
+"""The decoder a server runs, and the runners that generate or pool with it.
 
-Level 1 keeps the weights staged in host memory and wakes to them; level 2 and `release` drop them,
-and waking reads the checkpoint's files. Waking restores one tag after another, each awake once
-restored, so a retry after a failure restores only what still sleeps.
+- `Decoder` holds an engine root in each memory its weights are in: `host.Storage` always, to reopen
+  and to read limits from; `host.Dram` under sleep mode, from which level 1 wakes whatever later
+  happens to the files; and `device.Dram` while awake.
+- `Runner` is what generating and pooling share: a loaded decoder, its caches, and the memory vLLM's
+  sleep mode takes from both. Level 1 keeps the weights staged in host memory and wakes to them;
+  level 2 and `release` drop them, and waking reads the checkpoint's files. Waking restores one tag
+  after another, each awake once restored, so a retry after a failure restores only what still
+  sleeps.
+- `Causal` generates with the decoder's greedy tokens, or with vLLM's sampler on the host. A greedy
+  step's tokens stay on the device until vLLM asks for its output, which it does after it issues the
+  next step: that step takes each token from the device as its input, so the device runs the two
+  calls back to back. A speculative step reads its greedy tokens at once, since accepting its drafts
+  and proposing the next ones take them on the host.
+- `Pooling` pools hidden rows, or label scores as vLLM converts a sequence classifier: one score
+  head for sequences and tokens.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
-from typing import TYPE_CHECKING, assert_never
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, cast, final
 
+import numpy as np
+import torch
+from typing_extensions import override
+from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.model_executor.layers.pooler import DispatchPooler
+from vllm.platforms import current_platform
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+from vllm.v1.structured_output.utils import apply_grammar_bitmask
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, get_kv_connector
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm import Refused
+from furiosa_opt_vllm import Refused, checkpoint
 from furiosa_opt_vllm.decoder import cache
-from furiosa_opt_vllm.decoder.drafter import Drafter
+from furiosa_opt_vllm.decoder.cache.offload import RNGDOffloadingConnector
+from furiosa_opt_vllm.decoder.config import greedy, options, root
+from furiosa_opt_vllm.decoder.inputs import State, Step, Token, read, resends
 from furiosa_opt_vllm.decoder.lora import Adapters
-from furiosa_opt_vllm.decoder.model import Decoder
-from furiosa_opt_vllm.decoder.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.decoder.sampling import Sampling
 from furiosa_opt_vllm.decoder.speculative import Draft, Method, Speculation, speculative
-from furiosa_opt_vllm.decoder.state import State
-from furiosa_opt_vllm.decoder.step import Step
+from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
 if TYPE_CHECKING:
     from collections.abc import Collection
 
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.pooler.abstract import Pooler
+    from vllm.tasks import PoolingTask
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.outputs import (
+        KVConnectorOutput,
+        LogprobsLists,
+        PoolerOutput,
+        SamplingMaskLists,
+    )
     from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-    from furiosa_opt_vllm.decoder.model import Tag
+    from furiosa_opt_vllm.checkpoint import Location
+    from furiosa_opt_vllm.decoder.config import Options, Root
+
+# The device memory vLLM's sleep mode releases, by the tag vLLM names it with.
+Tag: TypeAlias = Literal["weights", "kv_cache"]
+
+TASKS: Final[tuple[PoolingTask, ...]] = ("embed", "classify", "token_embed", "token_classify")
+
+
+@dataclass(frozen=True, slots=True)
+class Decoder:
+    """An engine root in each memory that holds its weights, the options and checkpoint it opens
+    from, the device it runs on and the vocabulary its token IDs index."""
+
+    model: Root[engine.host.Storage]
+    # None while sleep mode, or a reload that failed, left the weights off the device.
+    loaded: Root[engine.device.Dram] | None
+    # Under sleep mode, the weights last loaded; None without it, and once level 2 drops them.
+    staged: Root[engine.host.Dram] | None
+    options: Options
+    checkpoint: Location
+    device: engine.Device
+    vocabulary: int
+
+    @classmethod
+    def load(cls, config: VllmConfig) -> Decoder:
+        """The checkpoint of `config` on the chips vLLM assigns its local ranks, every PE of each,
+        with the options the platform checked at startup. Refuses a resolved `max_model_len` past
+        the decoder's window."""
+        settings = config.model_config
+        loads = options(config)
+        location = checkpoint.locate(settings, config.load_config.download_dir)
+        model = root(location.open(), loads)
+        window = model.spec.window
+        if settings.max_model_len > window:
+            raise Refused("max_model_len", f"requires max_model_len at most {window}")
+        ranks = range(config.parallel_config.tensor_parallel_size)
+        chips = [current_platform.device_id_to_physical_device_id(rank) for rank in ranks]
+        device = engine.Device(engine.Placement(chips, range(engine.Placement.PE_COUNT)))
+        decoder = cls(model, None, None, loads, location, device, settings.get_vocab_size())
+        return decoder.load_weights(model, staged=settings.enable_sleep_mode)
+
+    def reopen(self) -> Root[engine.host.Storage]:
+        """This decoder's root on its checkpoint's files as they are now."""
+        return type(self.model)(self.checkpoint.open(), **self.options)
+
+    def load_weights(self, source: Root[engine.host.Storage], *, staged: bool) -> Decoder:
+        """This decoder awake with the weights of `source`, by way of host memory that keeps them
+        if `staged`."""
+        if not staged:
+            return replace(self, loaded=source.to_device(self.device), staged=None)
+        host = source.to_host()
+        return replace(self, loaded=host.to_device(self.device), staged=host)
+
+    def release(self, *, keep: bool) -> Decoder:
+        """This decoder without weights on the device, and without its staged ones unless `keep`."""
+        return replace(self, loaded=None, staged=self.staged if keep else None)
+
+    def wake(self) -> Decoder:
+        """This decoder awake with its staged weights, or its files' when it keeps none."""
+        if self.staged is None:
+            return self.load_weights(self.reopen(), staged=True)
+        return replace(self, loaded=self.staged.to_device(self.device))
 
 
 class Runner:
@@ -251,3 +340,257 @@ class Runner:
                 del loaded
                 raise
         self.model = loaded
+
+
+@dataclass(frozen=True, slots=True)
+class Argmax:
+    """The device argmax token of each completed request's sampled rows, in position order: one
+    row, and one more per scheduled draft."""
+
+    values: Mapping[str, list[Token]]
+
+
+@dataclass(frozen=True, slots=True)
+class Logits:
+    """The vocabulary scores `[vocab]` of each completed request's sampled rows, in position
+    order: one row, and one more per scheduled draft."""
+
+    values: Mapping[str, list[torch.Tensor]]
+
+
+@final
+@dataclass(eq=False, slots=True)
+class Collected(AsyncModelRunnerOutput):
+    """A greedy step's output: its `tokens`, by request, read from the device once vLLM asks for
+    them, or once a later step needs them on the host."""
+
+    state: State
+    device: engine.Device
+    ids: list[str]
+    tokens: Mapping[str, Token]
+    # The KV connector's report of the step's transfers.
+    transferred: KVConnectorOutput | None
+    output: ModelRunnerOutput | None = field(default=None, init=False)
+
+    @override
+    def get_output(self) -> ModelRunnerOutput:
+        if self.output is None:
+            selecting = self.state.selecting
+            host = read({req_id: [token] for req_id, token in self.tokens.items()}, self.device)
+            for req_id, token in self.tokens.items():
+                # A request's selection by a later step stays.
+                if selecting.get(req_id) == token:
+                    del selecting[req_id]
+            self.tokens = {}
+            self.output = self.state.report({req_id: host.get(req_id, []) for req_id in self.ids})
+            self.output.kv_connector_output = self.transferred
+        return self.output
+
+
+@final
+class Causal(Runner):
+    """Generate with the device argmax, or vLLM's sampler, without advancing unscheduled random
+    streams."""
+
+    def __init__(self, vllm_config: VllmConfig) -> None:
+        super().__init__(vllm_config)
+        # The step `execute_model` ran and `sample_tokens` has not sampled.
+        self.pending: tuple[Step, Argmax | Logits] | None = None
+        # Greedy steps whose output vLLM may not have collected, oldest first.
+        self.issued: list[Collected] = []
+
+    @override
+    def check(self, decoder: Decoder) -> None:
+        match decoder.model:
+            case engine.CausalLM():
+                pass
+            case engine.Decoder():
+                raise ValueError("the checkpoint has no output head")
+            case engine.Classifier():
+                raise ValueError("a sequence score head requires vLLM classification conversion")
+
+    @override
+    def execute_model(self, scheduler: SchedulerOutput) -> ModelRunnerOutput | None:
+        if self.pending is not None:
+            raise RuntimeError("sample_tokens must collect the previous execution")
+        self.issued = [step for step in self.issued if step.output is None]
+        # A step in flight for a request vLLM resends carries tokens vLLM drops: read every issued
+        # step now, so that they extend the request's earlier state and not the tokens vLLM sends.
+        if any(not step.tokens.keys().isdisjoint(resends(scheduler)) for step in self.issued):
+            for step in self.issued:
+                _ = step.get_output()
+        return super().execute_model(scheduler)
+
+    @override
+    def forward(self, step: Step) -> None:
+        state = step.state
+        # The device's tokens replace vLLM's sampler and greedy rejection for an unmodified
+        # distribution.
+        unmodified = all(
+            type(processor) in BUILTIN_LOGITS_PROCESSORS
+            for processor in state.batch.logitsprocs.all
+        ) and all(
+            (params := state.requests[req_id].sampling_params) is not None and greedy(params)
+            for req_id in step.scheduler.num_scheduled_tokens
+        )
+        sampled: dict[str, list[Token]] = {}
+        for rows in step.calls():
+            complete = step.completes(rows)
+            if any(state.scores_prompt(state.requests[req_id]) for req_id in rows.ids) or (
+                any(complete) and not unmodified
+            ):
+                raise NotImplementedError(
+                    "sampling and scoring read scores the engine's calls do not return"
+                )
+            output = step.run(rows, complete)
+            selecting = (req_id for req_id, last in zip(rows.ids, complete, strict=True) if last)
+            # Every completed row's token stays on the device.
+            for row, req_id in enumerate(selecting):
+                sampled.setdefault(req_id, []).append(Token(output, row))
+        self.pending = step, Argmax(sampled) if unmodified else Logits({})
+
+    @override
+    def sample_tokens(
+        self, grammar: GrammarOutput | None
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        if self.pending is None:
+            raise RuntimeError("execute_model must precede sampling")
+        (step, outputs), self.pending = self.pending, None
+        state, scheduler, device = step.state, step.scheduler, step.decoder.device
+        # As vLLM's runners do, the connector finishes the step's transfers once it is sampled.
+        transferred = self.kv_connector.post_forward(scheduler.finished_req_ids)
+        ids = list(state.batch.req_ids)
+        logprobs = masks = None
+        match outputs, self.selection:
+            case Argmax(values=values), Speculation() as speculation:
+                drawn = speculation.accept(values, state.batch, device)
+            case Argmax(values=values), _:
+                # A request's one sampled row selects its next token, which the next call may take
+                # on the device.
+                tokens = {req_id: row for req_id, (row,) in values.items()}
+                state.selecting.update(tokens)
+                collected = Collected(state, device, ids, tokens, transferred)
+                self.issued.append(collected)
+                return collected
+            case Logits(values=values), _:
+                drawn, logprobs, masks = self.draw(state, values, scheduler, grammar)
+        sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
+        output = state.report(sampled, logprobs, masks)
+        output.kv_connector_output = transferred
+        if isinstance(self.selection, Speculation):
+            self.selection.propose(
+                state.batch, list(sampled.values()), scheduler.num_spec_tokens_to_schedule
+            )
+        return output
+
+    def draw(
+        self,
+        state: State,
+        values: Mapping[str, list[torch.Tensor]],
+        scheduler: SchedulerOutput,
+        grammar: GrammarOutput | None,
+    ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
+        """The tokens vLLM's sampler, or its rejection, draws from the scores `values` of each
+        request's sampled rows under the step's grammar, the logprobs of every batch row, and its
+        supports when vLLM asks for sampling masks."""
+        if not values:
+            return {}, None, None
+        batch, ids = state.batch, state.batch.req_ids
+        # The sampler draws for every batch row: a request without sampled rows takes a zero row,
+        # made only for it.
+        scores = [values.get(req_id) or [torch.zeros(batch.vocab_size)] for req_id in ids]
+        logits = torch.stack([row for rows in scores for row in rows])
+        if grammar is not None:
+            apply_grammar_bitmask(scheduler, grammar, batch, logits)
+        sampled = {row for row, req_id in enumerate(ids) if req_id in values}
+        streams = {row: generator.get_state() for row, generator in batch.generators.items()}
+        for row in streams.keys() & sampled:
+            position = len(state.requests[ids[row]].output_token_ids)
+            state.draws.setdefault(ids[row], {})[position] = streams[row]
+        masks = None
+        match self.selection:
+            case Sampling() as sampling:
+                asked = self.vllm_config.model_config.return_sampling_mask
+                drawn, logprobs, masks = sampling.sample(logits, state, sampled, masks=asked)
+            case Speculation() as speculation:
+                # vLLM serves neither trace replay nor sampling masks with speculative decoding.
+                drawn, logprobs = speculation.sample(logits, [len(rows) for rows in scores], batch)
+            case None:
+                raise RuntimeError("load_model must precede sampling")
+            case _:
+                assert_never(self.selection)
+        # An idle row's draw does not advance its request's random stream.
+        for row in streams.keys() - sampled:
+            _ = batch.generators[row].set_state(streams[row])
+        return {ids[row]: drawn[row] for row in sampled}, logprobs, masks
+
+
+@final
+class Pooling(Runner):
+    """Pool the hidden rows or label scores a decoder's calls return."""
+
+    def __init__(self, vllm_config: VllmConfig) -> None:
+        super().__init__(vllm_config)
+        config = vllm_config.model_config
+        if config.pooler_config is None:
+            raise ValueError("a pooling model requires a pooler configuration")
+        self.classifies: bool = config.convert_type == "classify" or config.get_pooling_task(
+            TASKS
+        ) in ("classify", "token_classify")
+        settings = config.hf_text_config.to_dict()
+        # The engine converts these tokens' vocabulary rows to a score head, but this adapter does
+        # not route vLLM's vocabulary-classifier contract to it.
+        if settings.get("method") is not None or (
+            self.classifies and settings.get("classifier_from_token")
+        ):
+            raise NotImplementedError(
+                "the Furiosa vLLM adapter does not expose classifier_from_token scores"
+            )
+        if self.classifies and config.head_dtype != torch.float32:
+            raise ValueError(f"a score head computes in float32, not {config.head_dtype}")
+        with set_current_vllm_config(vllm_config):
+            pooler = DispatchPooler.for_seq_cls if self.classifies else DispatchPooler.for_embedding
+            self.pooler: Pooler = pooler(config.pooler_config)
+
+    @override
+    def check(self, decoder: Decoder) -> None:
+        scores = decoder.model.spec.num_labels is not None
+        if self.classifies and not scores:
+            architectures = self.vllm_config.model_config.architectures
+            raise ValueError(f"{architectures} has no score head to classify with")
+        if scores and not self.classifies:
+            raise ValueError("a sequence score head requires vLLM classification conversion")
+        if isinstance(decoder.model, engine.CausalLM):
+            raise NotImplementedError(
+                "vLLM pools hidden rows, which the calls of a causal model do not return"
+            )
+
+    @override
+    def forward(self, step: Step) -> ModelRunnerOutput:
+        decoder, batch, scheduled = step.decoder, step.state.batch, step.scheduler
+        # The columns of a call's rows: a classifier's labels, or every hidden value.
+        width = decoder.model.spec.num_labels
+        features: dict[str, list[torch.Tensor]] = {}
+        for rows in step.calls():
+            output = step.run(rows, [True] * len(rows.ids))
+            values = torch.as_tensor(output.to_host(decoder.device).numpy())[:, :width]
+            for req_id, row in zip(rows.ids, values, strict=True):
+                features.setdefault(req_id, []).append(row)
+        ids, metadata = list(batch.req_ids), batch.get_pooling_metadata()
+        lengths = torch.tensor([step.state.requests[req_id].num_computed_tokens for req_id in ids])
+        metadata.build_pooling_cursor(
+            np.array([scheduled.num_scheduled_tokens[req_id] for req_id in ids], dtype=np.int32),
+            lengths,
+            device=torch.device("cpu"),
+        )
+        hidden = torch.stack([row for req_id in ids for row in features[req_id]])
+        # nn.Module.__call__ erases the pooler's declared forward result type.
+        pooled = cast("PoolerOutput", self.pooler(hidden, metadata))
+        return ModelRunnerOutput(
+            req_ids=ids,
+            req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
+            pooler_output=[
+                pooled[index] if lengths[index] == metadata.prompt_lens[index] else None
+                for index in range(len(ids))
+            ],
+        )

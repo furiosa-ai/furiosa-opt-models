@@ -10,10 +10,9 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.causal import Causal
+from furiosa_opt_vllm.decoder.inputs import State, prompt_prefix
+from furiosa_opt_vllm.decoder.runner import Causal
 from furiosa_opt_vllm.decoder.sampling import Sampling
-from furiosa_opt_vllm.decoder.state import State
-from furiosa_opt_vllm.decoder.step import prompt_prefix
 
 
 @pytest.fixture

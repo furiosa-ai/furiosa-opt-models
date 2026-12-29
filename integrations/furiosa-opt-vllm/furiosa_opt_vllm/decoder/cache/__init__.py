@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFunc
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheSpec
 
-    from furiosa_opt_vllm.decoder.model import Decoder
+    from furiosa_opt_vllm.decoder.runner import Decoder
 
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.

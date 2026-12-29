@@ -402,7 +402,7 @@ ENCODER_ONLY: Final[tuple[Contract[VllmConfig], ...]] = (
 
 # The KV connector `--kv-offloading-size` selects, by the class and module vLLM's factory loads.
 CONNECTOR: Final = "RNGDOffloadingConnector"
-CONNECTOR_MODULE: Final = "furiosa_opt_vllm.decoder.offload"
+CONNECTOR_MODULE: Final = "furiosa_opt_vllm.decoder.cache.offload"
 
 CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
     Contract(
