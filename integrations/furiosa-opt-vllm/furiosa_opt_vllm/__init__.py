@@ -1,4 +1,4 @@
-"""vLLM and vLLM-Omni platform plugin entry points, and the refusal startup and requests raise."""
+"""vLLM platform registration and the refusal startup and requests raise."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -36,7 +36,3 @@ def refusing(option: str) -> Iterator[None]:
 def register() -> str:
     # vLLM imports this entry point during initialization, so importing vLLM here can cycle.
     return "furiosa_opt_vllm.platform.FuriosaPlatform"
-
-
-def register_omni() -> str:
-    return "furiosa_opt_vllm.diffusion.platform.Platform"

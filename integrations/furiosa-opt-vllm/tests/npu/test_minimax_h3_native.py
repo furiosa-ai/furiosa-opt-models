@@ -188,7 +188,7 @@ def h3_distributed(
         initialize_model_parallel,
     )
 
-    from furiosa_opt_vllm.diffusion.platform import Platform
+    from furiosa_opt_vllm.diffusion.config import Platform
 
     _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"

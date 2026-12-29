@@ -1,4 +1,4 @@
-"""vLLM-Omni platform with host framework tensors and model calls through the engine."""
+"""vLLM-Omni platform configuration for host tensors and engine model calls."""
 
 from typing import final
 
