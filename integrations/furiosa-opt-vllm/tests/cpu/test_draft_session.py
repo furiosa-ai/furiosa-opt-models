@@ -90,9 +90,12 @@ class Row:
 
 
 @dataclass(frozen=True, slots=True)
-class Batch:
-    input: Tensor
+class Metadata:
     sequences: list[Row]
+
+    def to_device(self, npu: object) -> Metadata:
+        assert npu is NPU
+        return self
 
 
 def layout(*block_sizes: int) -> list[engine.decoder.cache.Spec]:
@@ -119,27 +122,33 @@ class Model:
     def spec(self) -> Model:
         return self
 
-    def forward(self, npu: object, caches: list[SimpleNamespace], batch: Batch) -> Tensor:
+    def metadata(self, sequences: list[Row], caches: list[SimpleNamespace]) -> Metadata:
+        assert len(caches) == len(self.cache)
+        return Metadata(list(sequences))
+
+    def forward(
+        self, npu: object, input: Tensor, metadata: Metadata, caches: list[SimpleNamespace]
+    ) -> Tensor:
         assert npu is NPU
-        tokens = batch.input.buffer.tolist()
-        assert sum(row.len for row in batch.sequences) == len(tokens) <= self.rows
-        prompts = sum(row.len > 1 for row in batch.sequences)
+        tokens = input.buffer.tolist()
+        assert sum(row.len for row in metadata.sequences) == len(tokens) <= self.rows
+        prompts = sum(row.len > 1 for row in metadata.sequences)
         assert self.prompt_slots is None or prompts <= self.prompt_slots
         sizes = [cache.spec.block_size for cache in caches]
         written = [
             (at, blocks[position // size], position % size)
-            for row in batch.sequences
+            for row in metadata.sequences
             for at, (blocks, size) in enumerate(zip(row.blocks, sizes, strict=True))
             for position in range(row.past, row.past + row.len)
         ]
         assert len(set(written)) == len(written), "two appended positions share a cache slot"
         assert all(0 <= block < caches[at].count for at, block, _ in written)
-        self.calls.append(list(batch.sequences))
+        self.calls.append(list(metadata.sequences))
         if self.fails:
             raise RuntimeError("draft forward failed")
         selected: list[int] = []
         start = 0
-        for row in batch.sequences:
+        for row in metadata.sequences:
             own = tokens[start : start + row.len]
             match row.keep:
                 case engine.decoder.Keep.Range(start=first, stop=stop):
@@ -158,7 +167,6 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     fake = SimpleNamespace(
         Tensor=Tensor,
         decoder=SimpleNamespace(
-            Batch=Batch,
             Sequence=Row,
             Input=SimpleNamespace(ids=lambda ids: ids),
             Cache=lambda spec, _npu, blocks: SimpleNamespace(spec=spec, count=blocks),

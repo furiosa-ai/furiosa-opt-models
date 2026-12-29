@@ -146,7 +146,8 @@ def _embed_vision(
     if model.vision is None:
         raise NotImplementedError("the loaded encoder has no vision capability")
     items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-    return model.vision.forward(model.device, items)
+    metadata = model.vision.metadata(items).to_device(model.device)
+    return model.vision.forward(model.device, metadata)
 
 
 def _embed_audio(
@@ -155,7 +156,8 @@ def _embed_audio(
     if model.audio is None:
         raise NotImplementedError("the loaded encoder has no audio capability")
     items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-    return model.audio.forward(model.device, items)
+    metadata = model.audio.metadata(items).to_device(model.device)
+    return model.audio.forward(model.device, metadata)
 
 
 def _host_rows(

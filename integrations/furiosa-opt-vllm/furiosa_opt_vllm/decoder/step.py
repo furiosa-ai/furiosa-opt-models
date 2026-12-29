@@ -281,7 +281,7 @@ class Step:
 
     def run(self, rows: Rows, kept: Sequence[bool]) -> engine.Tensor[engine.device.Dram]:
         """The decoder's output of the `kept` ones of `rows`, which end each request's, appended to
-        the runner's caches in one flat engine batch."""
+        the runner's caches in one engine call."""
         runner, decoder = self.runner, self.runner.decoder
         if decoder.loaded is None:
             raise RuntimeError(RELEASED)
@@ -304,8 +304,9 @@ class Step:
                     adapter=adapters[slot] if slot is not None else None,
                 )
             )
-        batch = engine.decoder.Batch(engine.decoder.Input.ids(self.operand(rows)), sequences)
-        return decoder.loaded.forward(decoder.device, runner.caches, batch)
+        metadata = decoder.loaded.metadata(sequences, runner.caches).to_device(decoder.device)
+        tokens = engine.decoder.Input.ids(self.operand(rows))
+        return decoder.loaded.forward(decoder.device, tokens, metadata, runner.caches)
 
     def operand(self, rows: Rows) -> engine.Tensor[engine.device.Dram]:
         """The token IDs of `rows` on the decoder's device: those known or drafted, and past them

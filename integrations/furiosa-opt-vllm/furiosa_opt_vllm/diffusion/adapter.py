@@ -25,7 +25,7 @@ from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion.inputs import FRAMES, transformer_inputs
+from furiosa_opt_vllm.diffusion.inputs import FRAMES, Conditioning, transformer_inputs
 
 
 class Component(Protocol):
@@ -156,13 +156,18 @@ class AudioDecoderAdapter(Adapter):
 class TransformerAdapter(Adapter):
     """Expose the denoiser call contract supported by its framework module."""
 
+    def __init__(self, component: Component, skeleton: nn.Module, npu: engine.Device) -> None:
+        super().__init__(component, skeleton, npu)
+        self.conditioning = Conditioning()
+
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
         step = transformer_inputs(**kwargs)
         component = cast("engine.diffusion.Denoiser", self.component)
-        output = component.forward(self.npu, step.to_device(self.npu))
+        metadata = self.conditioning.of(step, component, self.npu)
+        output = component.forward(self.npu, step.to_device(self.npu), metadata)
         return step.select(output, self.npu)
 
 

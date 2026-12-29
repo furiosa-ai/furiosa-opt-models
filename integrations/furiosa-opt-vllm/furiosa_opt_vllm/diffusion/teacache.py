@@ -21,16 +21,16 @@ from vllm_omni.diffusion.hooks import HookRegistry
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.diffusion import inputs as h3_inputs
-from furiosa_opt_vllm.diffusion.adapter import Adapter
+from furiosa_opt_vllm.diffusion.adapter import Adapter, TransformerAdapter
 
 _TRANSFORMER = "MiniMaxH3DiTModel"
 _HOOK = "teacache"
 _CONTEXT = "teacache_positive"
 
 
-def _adapter(module: nn.Module) -> Adapter:
-    if not isinstance(module, Adapter):
-        raise TypeError("engine TeaCache requires an Adapter")
+def _adapter(module: nn.Module) -> TransformerAdapter:
+    if not isinstance(module, TransformerAdapter):
+        raise TypeError("engine TeaCache requires a TransformerAdapter")
     return module
 
 
@@ -52,29 +52,29 @@ class Hook(TeaCacheHook):
         denoiser = cast("engine.diffusion.Denoiser", adapter.component)
         device = adapter.npu
         step = h3_inputs.transformer_inputs(**kwargs)
-        step_input = step.to_device(device)
+        metadata = adapter.conditioning.of(step, denoiser, device)
 
         self.state_manager.set_context(_CONTEXT)
         state = cast(TeaCacheState, self.state_manager.get_state())
         blocks = denoiser.blocks()
-        hidden, context = denoiser.embed().forward(device, step_input)
+        hidden, time = denoiser.embed().forward(device, step.to_device(device), metadata)
         if not blocks:
-            result = step.select(denoiser.head().forward(device, hidden, context), device)
+            result = step.select(denoiser.head().forward(device, hidden, time, metadata), device)
         else:
-            hidden = blocks[0].forward(device, hidden, context)
+            hidden = blocks[0].forward(device, hidden, time, metadata)
             probe = torch.from_dlpack(hidden.to_host(device)).clone()
             if self._decide(state, probe):
                 # Without an anchor, a failure below makes the next step compute in full.
                 state.previous_modulated_input = None
                 _ = self._residuals.pop(_CONTEXT, None)
                 for layer in blocks[1:]:
-                    hidden = layer.forward(device, hidden, context)
+                    hidden = layer.forward(device, hidden, time, metadata)
                 residual = (torch.from_dlpack(hidden.to_host(device)) - probe).clone()
             else:
                 residual = self._residuals[_CONTEXT]
                 reused = engine.Tensor.from_dlpack((probe + residual).contiguous())
                 _ = reused.to_device(device, out=hidden).wait()
-            result = step.select(denoiser.head().forward(device, hidden, context), device)
+            result = step.select(denoiser.head().forward(device, hidden, time, metadata), device)
             state.previous_modulated_input = probe
             self._residuals[_CONTEXT] = residual
 

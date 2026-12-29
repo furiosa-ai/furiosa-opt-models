@@ -46,6 +46,12 @@ class FakeTensor:
 class FakeStep:
     """Minimal `PreparedStep` stand-in returning the head's output directly."""
 
+    def prompt(self) -> tuple[bytes, bytes]:
+        return b"", b""
+
+    def input(self, _device: object) -> object:
+        return object()
+
     def to_device(self, _device: object) -> object:
         return object()
 
@@ -99,6 +105,7 @@ def test_decisions_match_stock_and_skip_tail_blocks() -> None:
             torch.testing.assert_close(video, (probe + last_residual).float())
         state.previous_modulated_input = probe
         state.cnt += 1
+    assert native.prompts == 1
     assert True in native.tail_calls[1:] and False in native.tail_calls[1:]
 
 
@@ -154,22 +161,31 @@ class Component:
         self.fail_tail = False
         self.tail_calls: list[bool] = []
         self._ran_tail = False
+        self.prompts = 0
 
-    def forward(self, _npu: object, _input: object) -> object:
+    def metadata(self, _input: object) -> SimpleNamespace:
+        self.prompts += 1
+        return SimpleNamespace(to_device=lambda _device: object())
+
+    def forward(self, _npu: object, _step: object, _metadata: object) -> object:
         raise AssertionError("TeaCache hook must compose embed -> blocks -> head")
 
     def embed(self) -> SimpleNamespace:
-        def _embed(device: object, _step: object) -> tuple[FakeTensor, object]:
+        def _embed(device: object, _step: object, _metadata: object) -> tuple[FakeTensor, object]:
             self._ran_tail = False
             return FakeTensor(torch.zeros_like(self.next_probe), on=device), object()
 
         return SimpleNamespace(forward=_embed)
 
     def blocks(self) -> list[SimpleNamespace]:
-        def _block0(device: object, _hidden: FakeTensor, _ctx: object) -> FakeTensor:
+        def _block0(
+            device: object, _hidden: FakeTensor, _time: object, _metadata: object
+        ) -> FakeTensor:
             return FakeTensor(self.next_probe.clone(), on=device)
 
-        def _block1(device: object, hidden: FakeTensor, _ctx: object) -> FakeTensor:
+        def _block1(
+            device: object, hidden: FakeTensor, _time: object, _metadata: object
+        ) -> FakeTensor:
             if self.fail_tail:
                 raise LookupError("tail block failure")
             self._ran_tail = True
@@ -178,7 +194,9 @@ class Component:
         return [SimpleNamespace(forward=_block0), SimpleNamespace(forward=_block1)]
 
     def head(self) -> SimpleNamespace:
-        def _head(device: object, hidden: FakeTensor, _ctx: object) -> SimpleNamespace:
+        def _head(
+            device: object, hidden: FakeTensor, _time: object, _metadata: object
+        ) -> SimpleNamespace:
             self.tail_calls.append(self._ran_tail)
             return SimpleNamespace(
                 video=FakeTensor(hidden.value.float(), on=device),
