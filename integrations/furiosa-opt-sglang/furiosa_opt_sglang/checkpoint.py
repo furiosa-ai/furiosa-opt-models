@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import huggingface_hub
 from pydantic import JsonValue, TypeAdapter
@@ -54,19 +53,17 @@ def located(model: ModelConfig) -> Location:
 
 def overridden(config: Path, model: ModelConfig) -> dict[str, JsonValue]:
     """The file `config` with SGLang's overrides of `model`, whose field types it does not keep."""
-    overrides = cast("dict[str, JsonValue] | None", model.model_override_args) or {}
-    return TypeAdapter(dict[str, JsonValue]).validate_json(config.read_bytes()) | overrides
+    values = TypeAdapter(dict[str, JsonValue]).validate_json(config.read_bytes())
+    return values | (model.model_override_args or {})
 
 
 def checkout(directory: str, revision: str | None) -> str:
     """A local checkpoint directory, downloading safetensors, else binary weights, when remote."""
     if Path(directory).is_dir():
         return directory
-    # Hub overloads include untyped progress and user-agent parameters.
-    download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
 
     def fetch(suffix: str) -> str:
-        return download(
+        return huggingface_hub.snapshot_download(
             directory, revision=revision, allow_patterns=["config.json", f"*.{suffix}*", "*.pt"]
         )
 

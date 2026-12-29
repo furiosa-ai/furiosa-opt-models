@@ -4,7 +4,7 @@ serve."""
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Final, Literal, cast, final
+from typing import TYPE_CHECKING, Any, Final, Literal, final
 
 from pydantic import Field
 from sglang.srt.platforms.device_mixin import PlatformEnum
@@ -139,10 +139,9 @@ class Platform(SRTPlatform):
         resolved = Resolved.parse(server_args)
         speculation = Speculations.parse(server_args)
         speculative = speculation is not None
-        # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
-        # the engine reads the operator's degree, which SGLang's ranks would each load whole.
-        # Each data-parallel replica's first chip then lies that many chips past the last one's.
-        tensor = cast("int", raw.get("tp_size") or 1)
+        # One scheduler drives every chip of a split model, which SGLang's ranks would each load
+        # whole, so each data-parallel replica starts that many chips past the last one.
+        tensor: int = raw.get("tp_size") or 1
         if resolved.encoder_only:
             encoder.options(resolved, tensor, speculative=speculative)
         server_args.gpu_id_step = tensor
@@ -156,7 +155,6 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        hf_config = cast("PretrainedConfig", model_config.hf_config)
         if resolved.encoder_only:
             encoder.verify(model_config)
         else:
@@ -172,7 +170,7 @@ class Platform(SRTPlatform):
             decoder.verify_draft(
                 speculation, tensor, trust_remote_code=server_args.trust_remote_code
             )
-        # SGLang leaves the checkpoint's Transformers config untyped.
+        hf_config: PretrainedConfig = model_config.hf_config
         model_type = hf_config.model_type
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (
@@ -208,13 +206,10 @@ class Platform(SRTPlatform):
         server_args.sampling_backend = "pytorch"
 
 
-def requested(server_args: ServerArgs) -> dict[str, object]:
+def requested(server_args: ServerArgs) -> dict[str, Any]:
     """The options the operator passed, before resolution rules declared their defaults."""
     # Resolution snapshots every operator field on the record before its first rule runs.
-    raw = cast("object", getattr(server_args, "_raw_input", None))
-    if not isinstance(raw, dict):
-        raise RuntimeError("SGLang resolved the server options without a snapshot of its input")
-    return cast("dict[str, object]", raw)
+    return server_args._raw_input
 
 
 def recurrent(model_type: str) -> bool:

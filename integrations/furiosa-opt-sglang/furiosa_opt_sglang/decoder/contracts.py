@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, Self
+from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, Self, TypeAlias
 
 from pydantic import (
     AfterValidator,
@@ -92,9 +91,8 @@ class Hierarchical(Served):
     hicache_host_memory_fraction: None = Field(
         description="sizes the hierarchical cache by --hicache-ratio or --hicache-size"
     )
-    # The memory saver frees the cache storage and resumes into new storage, while the host tier
-    # keeps copying the storage it was built over; SGLang's memory options, which the strategy
-    # parses, leave it out.
+    # The memory saver resumes into new storage, while the host tier copies the storage it was built
+    # over. SGLang's memory options, which the strategy parses, leave the option out.
     enable_memory_saver: Unset = Field(
         default=False,
         description="releases no memory under a hierarchical cache yet; omit --enable-memory-saver",
@@ -144,7 +142,7 @@ class DraftPlacement(BaseModel):
     pes: tuple[Index, Index]
 
     @model_validator(mode="after")
-    def placed(self) -> DraftPlacement:
+    def check(self) -> Self:
         """The engine's placement decides which chips and PEs place a model."""
         try:
             _ = self.engine()
@@ -206,29 +204,28 @@ class Standalone(Speculation):
     draft_placement: DraftPlacement | None = None
 
 
-# Options whose raw values the engine's own attention and draft model replace, by those that keep
-# it.
-REPLACED: Final[tuple[tuple[str, tuple[str | None, ...], str], ...]] = (
-    (
-        "speculative_attention_mode",
+# The values that leave an option of SGLang's own draft or attention path off, and why each stays
+# off. SGLang 0.5.22 snapshots its defaults as raw input, so a default stands for an unset option.
+Replaced: TypeAlias = Mapping[str, tuple[tuple[str | None, ...], str]]
+ATTENTION: Final[Replaced] = {
+    "speculative_attention_mode": (
         (None, "prefill"),
         "uses the engine's draft and verification attention path",
     ),
-    (
-        "speculative_draft_attention_backend",
+    "speculative_draft_attention_backend": (
         (None,),
         "uses the engine's draft attention implementation",
     ),
-)
-# SGLang 0.5.22 snapshots defaults in raw input, so its default backend stands for an unset one.
-REPLACED_DRAFT: Final[Mapping[str, tuple[str | None, ...]]] = MappingProxyType(
-    {
+}
+DRAFT: Final[Replaced] = {
+    option: (accepted, "uses the engine's draft model implementation")
+    for option, accepted in {
         "speculative_moe_runner_backend": (None,),
         "speculative_moe_a2a_backend": (None,),
         "speculative_dsa_topk_backend": (None, "sgl-kernel"),
         "speculative_enable_w4a4_mxfp4_megamoe": (None,),
-    }
-)
+    }.items()
+}
 
 
 class Speculations(
@@ -244,13 +241,8 @@ class Speculations(
         algorithm = getattr(source, "speculative_algorithm", None)
         raw = getattr(source, "_raw_input", None)
         if algorithm is not None and isinstance(raw, dict):
-            controls = REPLACED
-            if algorithm == "STANDALONE":
-                controls += tuple(
-                    (option, accepted, "uses the engine's draft model implementation")
-                    for option, accepted in REPLACED_DRAFT.items()
-                )
-            for option, accepted, requirement in controls:
+            controls = {**ATTENTION, **(DRAFT if algorithm == "STANDALONE" else {})}
+            for option, (accepted, requirement) in controls.items():
                 if raw.get(option) not in accepted:
                     raise Refused(option, requirement)
         placement = None

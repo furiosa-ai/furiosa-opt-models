@@ -3,8 +3,8 @@ device."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Final, Literal, assert_never, cast
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, Final, Literal, assert_never
 
 from pydantic import Field
 
@@ -14,7 +14,6 @@ from furiosa_opt_sglang.decoder.options import sequence_classifier
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
-    from sglang.srt.sampling.sampling_params import SamplingParams
 
 # Every generation request reads its tokens from a decoder call, which returns no scores.
 GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
@@ -25,9 +24,7 @@ OVERRIDES: Final = "takes token IDs, without embedding overrides"
 class Generation(Served):
     """The fields of a generation request the plugin serves."""
 
-    sampling_params: dict[str, object] = Field(
-        description="requires per-request sampling parameters"
-    )
+    sampling_params: dict[str, Any] = Field(description="requires per-request sampling parameters")
     return_hidden_states: Unset
     session_params: Unset
     # SGLang dispatches on these fields' presence, so even an empty value counts.
@@ -98,9 +95,8 @@ def validate_request(
             generation = Generation.parse(obj)
             # SGLang's sampling parameters parse the request's untyped values over the server's
             # preferred ones, which it declares a string and parses from JSON, as tokenization does.
-            sampling = cast("Callable[..., SamplingParams]", SamplingParams)
-            preferred = cast("dict[str, object] | None", manager.preferred_sampling_params) or {}
-            _ = Greedy.parse(sampling(**(preferred | generation.sampling_params)))
+            preferred: dict[str, Any] = manager.preferred_sampling_params or {}
+            _ = Greedy.parse(SamplingParams(**(preferred | generation.sampling_params)))
         case EmbeddingReqInput():
             _ = Embedding.parse(obj)
             if sequence_classifier(config):
