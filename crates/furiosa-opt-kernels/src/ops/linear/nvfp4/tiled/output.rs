@@ -10,7 +10,6 @@ use crate::ops::normalization::span::Owned;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
-use std::collections::VecDeque;
 
 #[derive(DeviceSend, Transfer)]
 pub struct Output<I: AxisName, O: AxisName, Space: Memory = Dram> {

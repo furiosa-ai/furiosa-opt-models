@@ -9,7 +9,6 @@ use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
-use std::collections::VecDeque;
 
 mod compact;
 pub mod down;

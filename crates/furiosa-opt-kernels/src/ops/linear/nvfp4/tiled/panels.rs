@@ -3,7 +3,6 @@ use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use std::collections::VecDeque;
 
 #[derive(DeviceSend, Transfer)]
 pub struct Panels<I: AxisName, O: AxisName, Space: Memory = Dram> {

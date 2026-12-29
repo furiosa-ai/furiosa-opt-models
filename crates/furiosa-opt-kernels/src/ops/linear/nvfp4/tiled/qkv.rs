@@ -9,7 +9,6 @@ use crate::ops::normalization::span::Owned;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use std::collections::VecDeque;
 type Cluster<O> = m![O / (O / 2)];
 /// Heads in the layout consumed by Llama's RoPE/cache path.
 /// Only the live prefix is valid within this 128-row allocation.

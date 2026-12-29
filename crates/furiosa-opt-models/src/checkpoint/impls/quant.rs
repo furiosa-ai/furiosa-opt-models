@@ -893,6 +893,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::{Quantization, View, download, load_at, to_hbm, to_host};
     use crate::tensor::{Dtype, Lazy, StagedTensor, host};
+    use furiosa_opt_kernels::tensor::memory::Dram;
     use std::collections::BTreeMap;
     use std::process::{Command, Stdio};
 

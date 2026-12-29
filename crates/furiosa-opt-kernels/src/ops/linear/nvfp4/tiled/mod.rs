@@ -5,7 +5,6 @@ use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Chip;
 use crate::tensor::quantization::{BlockScaled, nvfp4};
 use furiosa_opt_std::prelude::*;
-use std::collections::VecDeque;
 
 pub(crate) mod block;
 pub(crate) mod compact;

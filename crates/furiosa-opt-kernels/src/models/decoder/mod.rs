@@ -8,7 +8,6 @@
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
-use crate::modules::attention;
 #[doc(inline)]
 pub use crate::modules::attention::key_value::HistoryTables;
 use crate::modules::feedforward::glu::Glu;

@@ -1,7 +1,6 @@
 use super::*;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::tensor::memory::Transfer;
-use std::collections::VecDeque;
 
 /// Each cluster owns half the intermediate features and accumulates full-width outputs.
 #[derive(DeviceSend, Transfer)]

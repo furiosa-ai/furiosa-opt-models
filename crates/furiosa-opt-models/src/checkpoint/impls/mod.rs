@@ -1,4 +1,4 @@
-//! [`Load`](crate::checkpoint::Load) implementations for kernel trees.
+//! [`Load`] implementations for kernel trees.
 //!
 //! - A tree whose children load themselves is [`Loader::tree`] of its derived `build`, or
 //!   [`Loader::renamed`] when the checkpoint names some of them otherwise.
@@ -16,7 +16,7 @@ use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
 
 use super::decode::lay_out;
-use super::{Children, Loader, Reader};
+use super::{Children, Load, Loader, Reader};
 use crate::Error;
 use crate::tensor::{Source, depth, layer};
 
