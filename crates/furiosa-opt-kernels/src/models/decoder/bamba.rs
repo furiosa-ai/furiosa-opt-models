@@ -4,8 +4,7 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
-use crate::models::decoder::mamba::{self, Ids};
-use crate::models::decoder::mamba2;
+use crate::models::decoder::{mamba, mamba2};
 use crate::modules::attention;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::{
@@ -22,36 +21,42 @@ use crate::ops::{
     recurrent::Length,
     rotary::prefix,
 };
+use crate::tensor::memory::Ids;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;
 
+/// Each array holds the state of its kind of layers, in checkpoint order.
+#[derive(DeviceSend)]
+pub struct Input<Queries: AxisName, Keys: AxisName, Storage = Cache> {
+    pub tokens: Ids<Queries>,
+    pub step: Step<Queries, Keys>,
+    pub attention: [History<Queries, Keys, Storage>; 3],
+    pub recurrent: [Ssm; 29],
+}
+
+/// The positions, attended length and mask every layer of one call reads.
+#[derive(DeviceSend)]
+pub struct Step<Queries: AxisName, Keys: AxisName> {
+    pub positions: Ids<Queries>,
+    pub length: Length,
+    pub mask: Mask<Queries, Keys>,
+}
+
+/// One attention layer's cache, and the rows each query writes and each key is read from.
+#[derive(DeviceSend)]
+pub struct History<Queries: AxisName, Keys: AxisName, Storage = Cache> {
+    pub cache: Storage,
+    pub write: Offsets<Queries>,
+    pub read: Offsets<Keys>,
+}
+
 #[derive(DeviceSend)]
 pub struct Body<B>(pub B);
 
-type Backbone = language::Normalized<
-    language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,
-    Norm,
->;
-
-type Layers = language::HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
-
 pub type Block<M> = transformer::PreNorm<M, Mlp, Norm, Add>;
-
-type Mlp = Glu<
-    Linear<Width, FeedForward>,
-    Silu,
-    Linear<Width, FeedForward>,
-    Multiply,
-    Linear<FeedForward, Width>,
->;
-
-type Linear<In, Out> =
-    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
-
-type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
 
 pub type Attention = attention::Cached<
     attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
@@ -81,30 +86,6 @@ pub type Cache = KeyValue<RowStorage<KvWidth, bf16>>;
 pub type Offsets<Count> = KeyValue<Ids<Count>>;
 pub type Mask<Queries, Keys> = HbmTensor<f32, m![1], m![Queries, Keys]>;
 
-#[derive(DeviceSend)]
-pub struct History<Queries: AxisName, Keys: AxisName, Storage = Cache> {
-    pub cache: Storage,
-    pub write: Offsets<Queries>,
-    pub read: Offsets<Keys>,
-}
-
-/// The positions, attended length and mask every layer of one call reads.
-#[derive(DeviceSend)]
-pub struct Step<Queries: AxisName, Keys: AxisName> {
-    pub positions: Ids<Queries>,
-    pub length: Length,
-    pub mask: Mask<Queries, Keys>,
-}
-
-/// Each array holds the state of its kind of layers, in checkpoint order.
-#[derive(DeviceSend)]
-pub struct Input<Queries: AxisName, Keys: AxisName, Storage = Cache> {
-    pub tokens: Ids<Queries>,
-    pub step: Step<Queries, Keys>,
-    pub attention: [History<Queries, Keys, Storage>; 3],
-    pub recurrent: [Ssm; 29],
-}
-
 pub const ATTENTION_LAYERS: [usize; 3] = [9, 18, 27];
 
 /// `num_hidden_layers`.
@@ -127,5 +108,22 @@ axes![
     Rotated = 64
 ];
 
-/// `rms_norm_eps` 1e-5, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+type Backbone = language::Normalized<
+    language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,
+    Norm,
+>;
+
+type Layers = language::HybridLayers<[Block<Attention>; 3], [Block<Mixer>; 29]>;
+
+type Mlp = Glu<
+    Linear<Width, FeedForward>,
+    Silu,
+    Linear<Width, FeedForward>,
+    Multiply,
+    Linear<FeedForward, Width>,
+>;
+
+type Linear<In, Out> =
+    Affine<HbmTensor<bf16, m![1], m![Out, In]>, [HbmTensor<bf16, m![1], m![Out]>; 0]>;
+
+type Norm = Rms<HbmTensor<bf16, m![1], m![Width]>, Scalar<f32>>;
