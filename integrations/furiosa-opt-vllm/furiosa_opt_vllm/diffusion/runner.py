@@ -5,11 +5,11 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Generator, Iterable, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from copy import copy
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias, final
 
 import safetensors
 import safetensors.torch
@@ -23,35 +23,74 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion.inputs import FRAMES, Conditioning, transformer_inputs
+from furiosa_opt_vllm.diffusion.config import directory, fetch, verify
+from furiosa_opt_vllm.diffusion.inputs import FRAMES, Step
+
+if TYPE_CHECKING:
+    Component: TypeAlias = (
+        engine.diffusion.Text[engine.device.Dram]
+        | engine.diffusion.Vae[engine.device.Dram]
+        | engine.diffusion.Denoiser[engine.device.Dram]
+    )
 
 # The usual H3 mux batch, which bounds each transfer to the video encoder.
 CHUNK_FRAMES: Final = 17
 
 
-class Component(Protocol):
-    """An engine component, which runs device operands on a device to device outputs."""
-
-    @property
-    def forward(
+@final
+class Runner(DiffusionModelRunner):
+    @override
+    def load_model(
         self,
-    ) -> Callable[..., engine.Tensor[engine.device.Dram] | engine.diffusion.Output]: ...
+        memory_pool_context_fn: Callable[..., AbstractContextManager[object]] | None = None,
+        load_format: str = "default",
+        custom_pipeline_name: str | None = None,
+    ) -> None:
+        if load_format != "default" or custom_pipeline_name is not None:
+            raise ValueError(
+                "a pipeline loads through the engine, without a load format or custom pipeline"
+            )
+        super().load_model(memory_pool_context_fn, "custom_pipeline", f"{__name__}.build")
+        if self.od_config.cache_backend == "tea_cache":
+            from furiosa_opt_vllm.diffusion.teacache import adopt
+
+            assert isinstance(self.pipeline, nn.Module)
+            adopt(self.pipeline)
 
 
-class Pretrained(Protocol):
-    """Checkpoint code that builds a component and reads its weights."""
+def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
+    if od_config.model_class_name == "MiniMaxH3Pipeline":
+        verify(od_config)
+    path = directory(od_config)
+    configs = engine.checkpoint.configs(path)
+    # Preserve the engine's architecture refusal before fetching weights.
+    _ = engine.Diffusion(engine.Checkpoint(configs, {}))
+    if od_config.model_class_name != "MiniMaxH3Pipeline":
+        raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
+    fetch(od_config, path)
+    model = engine.Diffusion(engine.Checkpoint(configs, engine.checkpoint.tensors(path)))
+    served = [name for name in ADAPTERS if od_config.model_loaded.get(name, True)]
+    registered = construct(od_config, path, served)
+    device = engine.Device(
+        engine.Placement.visible(range(model.spec.chips), range(engine.Placement.PE_COUNT))
+    )
+    pipeline = model.to_device(device)
+    od_config.max_num_seqs = pipeline.spec.max_num_seqs
+    available: dict[str, Component] = {
+        "transformer": pipeline.experts()["default"],
+        "text_encoder": pipeline.text(),
+        "video_vae": pipeline.video(),
+    }
+    if (audio := pipeline.audio()) is not None:
+        available["audio_vae"] = audio
+    return compose(registered, {name: available[name] for name in served}, device)
 
-    @classmethod
-    def from_pretrained(cls, path: str, /) -> nn.Module: ...
 
-
-@runtime_checkable
-class LatentDecoder(Protocol):
-    """A framework wrapper that denormalizes latents, decodes them and restores pixels."""
-
-    def decode_latent(self, z: torch.Tensor, /) -> torch.Tensor: ...
+def to_device(values: torch.Tensor, device: engine.Device) -> engine.Tensor[engine.device.Dram]:
+    return engine.Tensor.from_dlpack(values).to_device(device)
 
 
 class Config(BaseModel):
@@ -74,10 +113,8 @@ class Adapter(nn.Module):
 
     def compute(self, operand: torch.Tensor) -> torch.Tensor:
         """The component's one output of `operand`, back on the host."""
-        output = self.component.forward(
-            self.npu, engine.Tensor.from_dlpack(operand).to_device(self.npu)
-        )
-        assert isinstance(output, engine.Tensor), "only a denoiser returns several outputs"
+        assert not isinstance(self.component, engine.diffusion.Denoiser)
+        output = self.component.forward(self.npu, to_device(operand, self.npu))
         return torch.from_dlpack(output.to_host(self.npu))
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
@@ -90,7 +127,7 @@ class Adapter(nn.Module):
             return getattr(owner, name)
 
 
-class TextEncoderAdapter(Adapter):
+class TextEncoder(Adapter):
     """Expose the text-encoder entry points supported by its framework module."""
 
     def load_to_device(self) -> None:
@@ -108,7 +145,7 @@ class TextEncoderAdapter(Adapter):
         return self.forward(input_ids, **media)
 
 
-class VideoDecoderAdapter(Adapter):
+class VideoDecoder(Adapter):
     """Expose the video decoder entry point supported by its framework module."""
 
     @override
@@ -129,21 +166,20 @@ class VideoDecoderAdapter(Adapter):
         return self.forward(z, frame_num, process_image)
 
 
-class ChunkedVideoDecoderAdapter(Adapter):
+class ChunkedVideoDecoder(Adapter):
     """Publish engine-decoded frames through the framework's normalized chunk contract."""
 
     def decode_with_chunks(
         self, z: torch.Tensor, *, on_chunk: Callable[[torch.Tensor], None]
     ) -> None:
         # The wrapper reaches the inner engine adapter; views chunk its frames without a copy.
-        assert isinstance(self.skeleton, LatentDecoder)
-        frames = self.skeleton.decode_latent(z)
+        frames: torch.Tensor = self.skeleton.decode_latent(z)
         if frames.numel():
             for chunk in frames.split(CHUNK_FRAMES, dim=2):
                 on_chunk(chunk)
 
 
-class AudioDecoderAdapter(Adapter):
+class AudioDecoder(Adapter):
     """Expose the audio decoder entry point supported by its framework module."""
 
     @override
@@ -154,12 +190,13 @@ class AudioDecoderAdapter(Adapter):
         return self.forward(z)
 
 
-class TransformerAdapter(Adapter):
+class Transformer(Adapter):
     """Expose the denoiser call contract supported by its framework module."""
 
     def __init__(self, component: Component, skeleton: nn.Module, npu: engine.Device) -> None:
         super().__init__(component, skeleton, npu)
-        self.conditioning: Conditioning = Conditioning()
+        self.prompt: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.metadata: engine.diffusion.Metadata[engine.device.Dram] | None = None
 
     @property
     def denoiser(self) -> engine.diffusion.Denoiser[engine.device.Dram]:
@@ -168,18 +205,52 @@ class TransformerAdapter(Adapter):
 
     @override
     def forward(self, **call: object) -> tuple[torch.Tensor, torch.Tensor]:
-        step = transformer_inputs(**call)
-        metadata = self.conditioning.prepare(step, self.denoiser, self.npu)
-        output = self.denoiser.forward(self.npu, step.to_device(self.npu), metadata)
-        return step.select(output, self.npu)
+        step = Step.parse(**call)
+        output = self.denoiser.forward(self.npu, to_step(step, self.npu), self.conditioning(step))
+        return self.to_host(output, step)
+
+    def conditioning(self, step: Step) -> engine.diffusion.Metadata[engine.device.Dram]:
+        prompt = step.condition, step.position
+        if (
+            self.metadata is None
+            or self.prompt is None
+            or not all(map(torch.equal, self.prompt, prompt))
+        ):
+            self.prompt = self.metadata = None
+            operands = engine.diffusion.Input(
+                condition=to_device(step.condition, self.npu),
+                position=engine.Tensor.from_dlpack(step.position),
+            )
+            self.metadata = self.denoiser.metadata(operands).to_device(self.npu)
+            # The framework may overwrite the prompt between requests.
+            self.prompt = step.condition.clone(), step.position
+        return self.metadata
+
+    def to_host(
+        self, output: engine.diffusion.Output, step: Step
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if output.audio is None:
+            raise ValueError("H3 denoiser returned no audio velocity tensor")
+        video = torch.from_dlpack(output.video.to_host(self.npu))[step.selected]
+        audio = torch.from_dlpack(output.audio.to_host(self.npu))
+        return torch.where(step.video_mask[:, None], video, 0.0), torch.where(
+            step.audio_mask[:, None], audio, 0.0
+        )
+
+
+def to_step(step: Step, device: engine.Device) -> engine.diffusion.Step:
+    latent = engine.diffusion.Latent.audio_video(
+        to_device(step.video, device), to_device(step.audio, device)
+    )
+    return engine.diffusion.Step(time=to_device(step.time, device), latent=latent)
 
 
 # The adapter of each component's architecture, by its `model_index.json` name.
 ADAPTERS: Final[Mapping[str, type[Adapter]]] = {
-    "text_encoder": TextEncoderAdapter,
-    "transformer": TransformerAdapter,
-    "video_vae": VideoDecoderAdapter,
-    "audio_vae": AudioDecoderAdapter,
+    "transformer": Transformer,
+    "text_encoder": TextEncoder,
+    "video_vae": VideoDecoder,
+    "audio_vae": AudioDecoder,
 }
 
 
@@ -198,7 +269,7 @@ def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[s
                 continue
             if not od_config.trust_remote_code:
                 raise ValueError(f"building {path} runs checkpoint code; pass trust_remote_code")
-            remote = cast("type[Pretrained]", get_class_from_dynamic_module(reference, str(path)))
+            remote = get_class_from_dynamic_module(reference, str(path))
             _ = stack.enter_context(
                 replaced(remote, "from_pretrained", partial(skeleton, remote.from_pretrained))
             )
@@ -249,7 +320,7 @@ def compose(
         ):
             # The upstream chunk loop calls private decoder primitives, bypassing decode_base.
             # Intercept that outer protocol while retaining the engine-backed inner model.
-            replace(wrapper, ChunkedVideoDecoderAdapter(component, wrapper, npu))
+            replace(wrapper, ChunkedVideoDecoder(component, wrapper, npu))
     sources.clear()
     return pipeline
 

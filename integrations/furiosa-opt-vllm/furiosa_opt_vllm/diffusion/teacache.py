@@ -17,8 +17,8 @@ from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion.adapter import Adapter, TransformerAdapter
-from furiosa_opt_vllm.diffusion.inputs import transformer_inputs
+from furiosa_opt_vllm.diffusion.inputs import Step
+from furiosa_opt_vllm.diffusion.runner import Adapter, Transformer, to_step
 
 _TRANSFORMER = "MiniMaxH3DiTModel"
 _HOOK = "teacache"
@@ -40,15 +40,15 @@ class Hook(TeaCacheHook):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
-        if not isinstance(module, TransformerAdapter):
-            raise TypeError("engine TeaCache requires a TransformerAdapter")
+        if not isinstance(module, Transformer):
+            raise TypeError("engine TeaCache requires a Transformer")
         denoiser, device = module.denoiser, module.npu
-        step = transformer_inputs(**kwargs)
-        metadata = module.conditioning.prepare(step, denoiser, device)
+        step = Step.parse(**kwargs)
+        metadata = module.conditioning(step)
 
         self.state_manager.set_context(_CONTEXT)
         state = cast("TeaCacheState", self.state_manager.get_state())
-        hidden, time = denoiser.embed().forward(device, step.to_device(device), metadata)
+        hidden, time = denoiser.embed().forward(device, to_step(step, device), metadata)
         first, *rest = denoiser.blocks()
         hidden = first.forward(device, hidden, time, metadata)
         probe = torch.from_dlpack(hidden.to_host(device)).clone()
@@ -62,7 +62,7 @@ class Hook(TeaCacheHook):
             residual = self._residual
             reused = engine.Tensor.from_dlpack((probe + residual).contiguous())
             _ = reused.to_device(device, out=hidden).wait()
-        result = step.select(denoiser.head().forward(device, hidden, time, metadata), device)
+        result = module.to_host(denoiser.head().forward(device, hidden, time, metadata), step)
         state.previous_modulated_input, self._residual = probe, residual
         state.cnt += 1
         self._forward_cnt += 1

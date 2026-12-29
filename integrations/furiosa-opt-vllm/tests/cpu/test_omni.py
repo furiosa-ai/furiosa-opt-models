@@ -7,7 +7,8 @@ import pytest
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.diffusion.pipeline import build, directory, fetch
+from furiosa_opt_vllm.diffusion.config import directory, fetch
+from furiosa_opt_vllm.diffusion.runner import build
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
@@ -229,10 +230,10 @@ def test_text_encoder_refuses_media() -> None:
     import torch
     from torch import nn
 
-    from furiosa_opt_vllm.diffusion.adapter import TextEncoderAdapter
+    from furiosa_opt_vllm.diffusion.runner import TextEncoder
 
     # The refusal precedes any use of the component or its device.
-    encoder = TextEncoderAdapter(nn.Identity(), nn.Identity(), None)
+    encoder = TextEncoder(nn.Identity(), nn.Identity(), None)
     with pytest.raises(NotImplementedError, match="image and video inputs are not served"):
         _ = encoder.encode_ids(torch.tensor([3, 4]), pixel_values=torch.zeros(1))
 
