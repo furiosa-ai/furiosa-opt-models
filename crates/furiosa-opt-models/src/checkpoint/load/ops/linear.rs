@@ -468,27 +468,30 @@ where
     }
 }
 
-// nvfp4::tiled::mlp::Mlp
+// nvfp4::tiled::mlp
 
-impl<H: AxisName, I: AxisName, X: Memory> Load for mlp::Mlp<H, I, X>
+impl<H: AxisName, I: AxisName, X: Memory> Load
+    for swiglu::Mlp<H, I, mlp::GateUp<H, I, X>, mlp::Down<I, H, X>>
 where
+    swiglu::Down<I>: AxisName,
     Panels<H, I, X>: Load,
     mlp::Down<I, H, X>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let gate_proj = children.ask(l.field("gate_proj", "gate_proj", Panels::load))?;
-            let up_proj = children.ask(l.field("up_proj", "up_proj", Panels::load))?;
-            let down_proj = children.ask(l.field("down_proj", "down_proj", mlp::Down::load))?;
-            let ((gate_proj, up_proj), down_proj) =
-                children.node(gate_proj.zip(up_proj).zip(down_proj))?;
-            Ok(Self {
-                gate_proj,
-                up_proj,
-                down_proj,
-            })
-        })
+        load_swiglu(
+            loader,
+            |l| {
+                l.strict(|l| {
+                    let mut children = Children::default();
+                    let gate_proj =
+                        children.ask(l.field("gate_proj", "gate_proj", Panels::load))?;
+                    let up_proj = children.ask(l.field("up_proj", "up_proj", Panels::load))?;
+                    let (gate_proj, up_proj) = children.node(gate_proj.zip(up_proj))?;
+                    Ok(mlp::GateUp { gate_proj, up_proj })
+                })
+            },
+            |l| l.field("down_proj", "down_proj", mlp::Down::load),
+        )
     }
 }
 

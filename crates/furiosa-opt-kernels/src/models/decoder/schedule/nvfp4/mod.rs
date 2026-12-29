@@ -1,14 +1,18 @@
-//! Llama's NVFP4 weight tree in the original tiled decode order. QKV restoration is
+//! Llama over NVFP4 projections in the original tiled decode order. QKV restoration is
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::Module;
-use crate::models::decoder::{self, Head, KvHeads, llama::tiled::*};
+use crate::models::decoder::{
+    self, Head, KvHeads, Tiled,
+    llama::{tiled::*, *},
+};
+use crate::modules::attention;
 use crate::modules::language::{Backbone, Normalized};
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
-use crate::ops::linear::nvfp4::tiled::{heads, mlp};
+use crate::ops::linear::nvfp4::tiled::{heads, mlp, qkv::QkvProjection};
 use crate::ops::normalization::{
     RmsNorm,
     span::{self, Span, Stage},
@@ -24,6 +28,14 @@ mod prefetch;
 type Capacity = decoder::Capacity;
 type Reach = decoder::Reach;
 type Slots = super::launch::Slots;
+type Layer = super::SizedLayer<Tiled<Dimensions>, Dimensions, (), EPSILON>;
+type Norm = super::Norm<Dimensions, EPSILON>;
+type QueryHeads = super::QueryHeads<Dimensions>;
+type Qkv = attention::Projection<
+    QkvProjection<Hidden, QWidth>,
+    QkvProjection<Hidden, KvWidth>,
+    QkvProjection<Hidden, KvWidth>,
+>;
 
 impl<'i, 'a, 's, 'b, M: Mode>
     Module<(
@@ -102,7 +114,7 @@ impl<M: Mode> ForCausalLM<M> {
             let rows = tile.with(hidden.fill(&mut *device, tile));
             let (gain, projection) = prefetch::Head::<INVARIANT> {
                 norm: first_norm,
-                qkv: &attention.qkv.projection,
+                qkv: &attention.qkv.projection.projection,
                 enabled: true,
                 rows: tile.rows(),
             }
@@ -121,9 +133,9 @@ impl<M: Mode> ForCausalLM<M> {
             >(
                 device,
                 (
-                    &attention.qkv.projection.query,
-                    &attention.qkv.projection.key,
-                    &attention.qkv.projection.value,
+                    &attention.qkv.projection.projection.query,
+                    &attention.qkv.projection.projection.key,
+                    &attention.qkv.projection.projection.value,
                 ),
                 (&projection.query, &projection.key, &projection.value),
                 rows.value(),
@@ -200,7 +212,12 @@ impl<M: Mode> ForCausalLM<M> {
                 let tile = live.tile::<Span>(span);
                 let mlp = feedforward;
                 let gain = Module::forward(&Stage, &mut *device, ff_norm);
-                let entry = mlp::stage(device, &mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
+                let entry = mlp::stage(
+                    device,
+                    &mlp.gate_up.gate_proj,
+                    &mlp.gate_up.up_proj,
+                    &mlp.down,
+                );
                 let (output, entry) = attention
                     .output
                     .prepared_window_with_next::<_, _, _, INVARIANT>(
@@ -216,15 +233,15 @@ impl<M: Mode> ForCausalLM<M> {
                 let normalized = Module::forward(&gain, &mut *device, &residual);
                 let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
                     device,
-                    &mlp.gate_proj,
-                    &mlp.up_proj,
-                    &mlp.down_proj,
+                    &mlp.gate_up.gate_proj,
+                    &mlp.gate_up.up_proj,
+                    &mlp.down,
                     normalized.value(),
                     tile.rows(),
                     entry,
                     prefetch::Head::<INVARIANT> {
                         norm: next_norm,
-                        qkv: &next_attention.qkv.projection,
+                        qkv: &next_attention.qkv.projection.projection,
                         enabled: index + 1 < DEPTH,
                         rows: tile.rows(),
                     },
@@ -233,7 +250,7 @@ impl<M: Mode> ForCausalLM<M> {
                 hidden.spill(&mut *device, output.value(), tile);
                 if index + 1 < DEPTH {
                     let rows = Module::forward(&gain, &mut *device, &output);
-                    let qkv = &next_attention.qkv.projection;
+                    let qkv = &next_attention.qkv.projection.projection;
                     heads::project::<
                         Hidden,
                         QWidth,
@@ -268,19 +285,25 @@ impl<M: Mode> ForCausalLM<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::linear::nvfp4::tiled::panels::Panels;
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
-    use crate::ops::linear::nvfp4::tiled::{panels::Panels, qkv::QkvProjection};
     use crate::tensor::Weight;
     use crate::tensor::quantization::BlockScaled;
     use crate::tensor::scalar::Value as Count;
     use furiosa_opt_std::runtime::launch;
 
+    type Mlp = crate::ops::swiglu::Mlp<
+        Hidden,
+        Intermediate,
+        mlp::GateUp<Hidden, Intermediate>,
+        mlp::Down<Intermediate, Hidden>,
+    >;
     type Rows = crate::tensor::live::Rows<512>;
 
     /// Exercise the production MLP-to-next-layer prefetch before normalizing and projecting.
     fn inspect_transition(
         device: &mut Device,
-        mlp: &mlp::Mlp<Hidden, Intermediate>,
+        mlp: &Mlp,
         norm: &Norm,
         qkv: &Qkv,
         input: &span::Owned<Hidden, Span>,
@@ -293,9 +316,9 @@ mod tests {
         use crate::ops::linear::nvfp4::tiled::qkv as kernel;
         let (output, (gain, prepared)) = mlp::forward_with_next::<_, _, _, _, false>(
             device,
-            &mlp.gate_proj,
-            &mlp.up_proj,
-            &mlp.down_proj,
+            &mlp.gate_up.gate_proj,
+            &mlp.gate_up.up_proj,
+            &mlp.down,
             input,
             rows,
             prefetch::Head::<false> {
@@ -327,7 +350,7 @@ mod tests {
     #[device(chip = 1)]
     fn transition(
         device: &mut Device,
-        mlp: &mlp::Mlp<Hidden, Intermediate>,
+        mlp: &Mlp,
         norm: &Norm,
         qkv: &Qkv,
         count: &Count,
@@ -431,13 +454,15 @@ mod tests {
             |out, term| ((out % 16 + 8 * (term % 2)) % 16) * 896 + term * 128 + out % 128,
         )
         .await;
-        let mlp = mlp::Mlp {
-            gate_proj: gate,
-            up_proj: up,
-            down_proj: mlp::Down {
+        let mlp = Mlp::new(
+            mlp::GateUp {
+                gate_proj: gate,
+                up_proj: up,
+            },
+            mlp::Down {
                 weights: BlockScaled::new(weight, weight_scale, scales),
             },
-        };
+        );
         let expected = (0..512).map(reference).collect::<Vec<_>>();
         {
             let qkv = Qkv {
@@ -445,7 +470,7 @@ mod tests {
                 key: projection(&mut device).await,
                 value: projection(&mut device).await,
             };
-            let norm = Norm::<crate::tensor::memory::Dram>::new(Weight::new(
+            let norm = Norm::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],

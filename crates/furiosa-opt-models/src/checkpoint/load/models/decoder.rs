@@ -102,7 +102,7 @@ impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
 fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
-    for layer in 0..llama::tiled::DEPTH {
+    for layer in 0..llama::DEPTH {
         for (kind, leaf) in [("k", "k_scale"), ("v", "v_scale")] {
             let path = format!("model.layers.{layer}.self_attn.{kind}_proj");
             let read = loader.field("cache", &path, |l| nvfp4_scales(l, [leaf]).map(drop));

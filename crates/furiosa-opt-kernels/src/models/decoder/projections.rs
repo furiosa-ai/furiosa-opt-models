@@ -2,7 +2,7 @@
 //! them.
 
 use super::{Attention, Shape};
-use crate::ops::linear::{Affine, Linear, fp8, output, query};
+use crate::ops::linear::{Affine, Linear, fp8, nvfp4::tiled, output, query};
 use crate::ops::swiglu::{self, spans};
 use crate::tensor::memory::Transfer;
 use crate::tensor::parallel::Chip;
@@ -96,6 +96,17 @@ pub type BlockScaled<S> = Projections<
     spans::fp8::DownWeights<Hidden<S>, Intermediate<S>>,
 >;
 
+/// E2M1 weights with one E4M3 scale per 16 inputs, packed as their tiled kernels read them, over
+/// BF16 activations.
+pub type Tiled<S> = Projections<
+    tiled::qkv::QkvProjection<Hidden<S>, QueryWidth<S>>,
+    tiled::qkv::QkvProjection<Hidden<S>, KvWidth<S>>,
+    tiled::qkv::QkvProjection<Hidden<S>, KvWidth<S>>,
+    tiled::output::Output<QueryWidth<S>, Hidden<S>>,
+    tiled::mlp::GateUp<Hidden<S>, Intermediate<S>>,
+    tiled::mlp::Down<Intermediate<S>, Hidden<S>>,
+>;
+
 type DenseHeads<In, Count, Width> = Affine<HbmTensor<bf16, Chip, m![Count, Width, In]>, ()>;
 type DenseOutput<In, Out> = Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>;
 type Hidden<S> = <S as Shape>::Hidden;
@@ -103,5 +114,6 @@ type Intermediate<S> = <S as Shape>::Intermediate;
 type GateUp<S> = swiglu::GateUp<Intermediate<S>>;
 type QueryHeads<S> = <S as Shape>::Queries;
 type QueryWidth<S> = <<S as Shape>::First as Attention>::QueryWidth;
+type KvWidth<S> = <<S as Shape>::First as Attention>::KvWidth;
 type KvHeads<S> = <<S as Shape>::First as Attention>::Heads;
 type Head<S> = <<S as Shape>::First as Attention>::Head;

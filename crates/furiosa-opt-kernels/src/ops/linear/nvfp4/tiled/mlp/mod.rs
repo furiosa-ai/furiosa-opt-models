@@ -16,12 +16,11 @@ mod gate;
 mod product;
 mod restored_compact;
 
-/// The paired gate/up projections and partitioned down projection of a gated MLP.
+/// The paired gate and up projections of a gated MLP.
 #[derive(DeviceSend, Transfer)]
-pub struct Mlp<H: AxisName, I: AxisName, Space: Memory = Dram> {
+pub struct GateUp<H: AxisName, I: AxisName, Space: Memory = Dram> {
     pub gate_proj: Panels<H, I, Space>,
     pub up_proj: Panels<H, I, Space>,
-    pub down_proj: Down<I, H, Space>,
 }
 type Cluster<I> = m![I / (I / 2)];
 type Owners<I> = m![I % (I / 2) / 224];
@@ -214,7 +213,7 @@ mod tests {
         ops::{
             attention::geometry::Hidden as HiddenWidth,
             linear::nvfp4::tiled::{mlp, panels::Panels},
-            swiglu::Intermediate as IntermediateWidth,
+            swiglu::{self, Intermediate as IntermediateWidth},
         },
         tensor::scalar::Value as Count,
     };
@@ -222,13 +221,19 @@ mod tests {
 
     type Hidden = HiddenWidth<4096>;
     type Intermediate = IntermediateWidth<14336>;
+    type Mlp = swiglu::Mlp<
+        Hidden,
+        Intermediate,
+        mlp::GateUp<Hidden, Intermediate>,
+        mlp::Down<Intermediate, Hidden>,
+    >;
     type Rows = crate::tensor::live::Rows<512>;
     const DENSE_FACTORS: [f32; 3] = [0.0019, 0.0013, 0.0037];
 
     #[device(chip = 1)]
     fn fused(
         device: &mut Device,
-        mlp: &mlp::Mlp<Hidden, Intermediate>,
+        mlp: &Mlp,
         count: &Count,
         input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
     ) -> HbmTensor<bf16, m![1], m![Rows, Hidden]> {
@@ -236,9 +241,9 @@ mod tests {
         let input = input.to_dm(&mut device.tdma);
         let output = mlp::forward::<Hidden, Intermediate, Rows>(
             device,
-            &mlp.gate_proj,
-            &mlp.up_proj,
-            &mlp.down_proj,
+            &mlp.gate_up.gate_proj,
+            &mlp.gate_up.up_proj,
+            &mlp.down,
             &input,
             rows,
         );
@@ -380,13 +385,12 @@ mod tests {
             <mlp::Down<Intermediate, Hidden>>::reorder::<16, _>,
         )
         .await;
-        let mlp = mlp::Mlp {
-            gate_proj,
-            up_proj,
-            down_proj: mlp::Down {
+        let mlp = Mlp::new(
+            mlp::GateUp { gate_proj, up_proj },
+            mlp::Down {
                 weights: BlockScaled::new(weight, weight_scale, scales),
             },
-        };
+        );
         let expected: [[f32; 16]; 4] = std::array::from_fn(dense_reference);
         // Cover both hybrid cutovers and the large-path wave boundary with dense blocks.
         for rows in [1, 8, 9, 16, 17, 64, 65, 128, 129, 256, 257, 512] {

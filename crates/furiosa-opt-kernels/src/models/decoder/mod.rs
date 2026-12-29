@@ -37,7 +37,7 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-pub use projections::{BlockScaled, ChannelScaled, Dense, Leaves, Projections, TokenScaled};
+pub use projections::{BlockScaled, ChannelScaled, Dense, Leaves, Projections, Tiled, TokenScaled};
 #[doc(hidden)]
 pub use schedule::launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
