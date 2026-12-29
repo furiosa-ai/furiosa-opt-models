@@ -11,7 +11,7 @@ use crate::checkpoint::{Checkpoint, Load, Quantization, Transfer, View};
 use crate::model::decoder::{self, Root};
 use crate::tensor::{Delta, Lazy, Staged};
 use furiosa_opt_kernels::models::decoder::{
-    ChannelScaled, Chunks, Dense, Tiling, Windows, llama, mistral, qwen3,
+    BlockScaled, ChannelScaled, Chunks, Dense, Tiling, Windows, llama, mistral, qwen3,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 
@@ -24,10 +24,10 @@ type Qwen3_8B = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
 
 pub(super) const LLAMA: &[Implementation] = &[
     Implementation::tiled::<
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
-        llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
+        llama::tiled::ForCausalLM<llama::tiled::Adaptive>,
+        llama::tiled::ForCausalLM<llama::tiled::Invariant>,
     >("8B", llama_nvfp4),
-    Implementation::of::<llama::fp8::ForCausalLM>("8B", llama_fp8),
+    Implementation::of::<llama::TokenScaledForCausalLM>("8B", llama_fp8),
     Implementation::of::<llama::LlamaForCausalLM<llama::Dimensions, Dense<llama::Dimensions>, 32>>(
         "8B",
         root::<kinds::decoder::llama::Served<llama::Dimensions, 32, false>, { Unquantized }>,
@@ -62,7 +62,9 @@ pub(super) const QWEN3: &[Implementation] = &[
         "8B",
         root::<kinds::decoder::qwen3::Served<Qwen3_8B, 36, false>, { Unquantized }>,
     ),
-    Implementation::of::<qwen3::fp8::ForCausalLM>("8B", qwen3_fp8),
+    Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_8B, BlockScaled<Qwen3_8B>, 36, false>>(
+        "8B", qwen3_fp8,
+    ),
     Implementation::of::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, ChannelScaled<Qwen3_0_6B>, 28, true>>(
         "0.6B",
         root::<kinds::decoder::qwen3::Served<Qwen3_0_6B, 28, true>, { Undeclared }>,
@@ -258,7 +260,7 @@ pub(super) mod tests {
     use crate::model::decoder::{Output, Packed, Root};
     use crate::tensor::Rows;
     use crate::{Dtype, Error, Tensor, host};
-    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling, qwen3};
+    use furiosa_opt_kernels::models::decoder::{Head, KvHeads, Tiling};
     use furiosa_opt_kernels::tensor::cache::Blocks;
     use furiosa_opt_kernels::tensor::memory::{Map, Memory, Patch, Transfer};
     use furiosa_opt_std::prelude::{Broadcast, Device, m};
@@ -310,7 +312,7 @@ pub(super) mod tests {
     }
 
     impl<const LARGE: bool> Root for Fixture<LARGE> {
-        type Size = qwen3::fp8::Dimensions;
+        type Size = Qwen3_0_6B;
         type Slots<L> = [L; 1];
         type Scalar = i32;
         type Row = m![1];

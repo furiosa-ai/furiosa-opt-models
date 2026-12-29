@@ -27,9 +27,9 @@
 //!   doing nothing in them.
 
 use crate::Module;
-use crate::models::decoder::qwen3::{self, LmHead, QueryHeads, fp8};
+use crate::models::decoder::qwen3::{self, LmHead, QueryHeads};
 use crate::models::decoder::{
-    self, BlockScaled, ForCausalLM, ForSequenceClassification, Head, KvHeads, Leaves, Shape,
+    self, ForCausalLM, ForSequenceClassification, Head, KvHeads, Leaves, Shape,
 };
 use crate::modules::attention::{self, Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
@@ -999,36 +999,6 @@ where
     }
 }
 
-/// Block-scaled FP8 Qwen3's launch runs its model.
-impl<'i, 'a, 's, L>
-    Module<(
-        &'i mut decoder::Input<'a, fp8::Dimensions>,
-        decoder::State<'s, fp8::Dimensions, L>,
-    )> for fp8::ForCausalLM
-where
-    qwen3::Qwen3ForCausalLM<fp8::Dimensions, BlockScaled<fp8::Dimensions>, { fp8::DEPTH }, false>:
-        Module<
-                (
-                    &'i mut decoder::Input<'a, fp8::Dimensions>,
-                    decoder::State<'s, fp8::Dimensions, L>,
-                ),
-                Output = (),
-            >,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            &'i mut decoder::Input<'a, fp8::Dimensions>,
-            decoder::State<'s, fp8::Dimensions, L>,
-        ),
-    ) {
-        self.model.forward(device, args)
-    }
-}
-
 /// A period of `G` tiles of a tile's rows through a layer's projections and head norms, their
 /// forms landed and the projections running with `adapters`, stored at row `start` of `stored`, its
 /// rotation's `coefficients` and its rows landed: the queries projected, normalized, rotated and
@@ -1071,7 +1041,9 @@ fn period<Z, G, P, V, K, Q, QN, KN, QH, KH, T: States>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::decoder::{ChannelScaled, Dense, Windows, llama, mistral};
+    use crate::models::decoder::{
+        BlockScaled, ChannelScaled, Chunks, Dense, Windows, llama, mistral,
+    };
 
     /// Each root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head
@@ -1089,7 +1061,7 @@ mod tests {
         type A = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
         type B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
         type C = qwen3::Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
-        type D = fp8::Dimensions;
+        type D = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
         runs::<qwen3::Qwen3ForCausalLM<A, Dense<A>, 28, true>, A, decoder::Tokens, 28>();
         runs::<qwen3::Qwen3Model<A, Dense<A>, 28>, A, decoder::Values<A>, 28>();
         runs::<qwen3::Qwen3ForSequenceClassification<A, Dense<A>, 28>, A, decoder::Scores, 28>();
@@ -1105,7 +1077,7 @@ mod tests {
         runs::<qwen3::Qwen3ForCausalLM<A, ChannelScaled<A>, 28, true>, A, decoder::Tokens, 28>();
         runs::<qwen3::Qwen3ForCausalLM<B, ChannelScaled<B>, 28, true>, B, decoder::Tokens, 28>();
         runs::<qwen3::Qwen3ForCausalLM<C, ChannelScaled<C>, 36, true>, C, decoder::Tokens, 36>();
-        runs::<fp8::ForCausalLM, D, decoder::Tokens, { fp8::DEPTH }>();
+        runs::<qwen3::Qwen3ForCausalLM<D, BlockScaled<D>, 36, false>, D, decoder::Tokens, 36>();
         type Llama = llama::Dimensions;
         runs::<llama::LlamaForCausalLM<Llama, Dense<Llama>, 32>, Llama, decoder::Tokens, 32>();
         type Mistral = mistral::paged::Dimensions;

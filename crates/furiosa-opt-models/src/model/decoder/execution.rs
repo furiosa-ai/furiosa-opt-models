@@ -12,10 +12,10 @@ use crate::model::forward;
 use crate::tensor::{Lazy, Rows, Staged, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::Shape;
-use furiosa_opt_kernels::models::decoder::qwen3::{LmHead, fp8};
+use furiosa_opt_kernels::models::decoder::qwen3::LmHead;
 use furiosa_opt_kernels::models::decoder::{
-    self, BlockIndex, ChannelScaled, Columns, Dense, ForCausalLM, ForSequenceClassification, Head,
-    KvHeads, Masks, RANK, Rank, States, Tiling, llama,
+    self, BlockIndex, BlockScaled, ChannelScaled, Columns, Dense, ForCausalLM,
+    ForSequenceClassification, Head, KvHeads, Masks, RANK, Rank, States, Tiling, llama,
 };
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
@@ -179,21 +179,8 @@ where
     launches!();
 }
 
-/// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
-impl Root for fp8::ForCausalLM {
-    type Size = fp8::Dimensions;
-    type Slots<L> = [L; fp8::DEPTH];
-    type Scalar = i32;
-    type Row = m![1];
-    type Selected = m![{ Symbol<decoder::Capacity> }];
-    type Adapting = Infallible;
-    const LAYERS: usize = fp8::DEPTH;
-    const OUTPUT: Output = Output::Tokens;
-    launches!();
-}
-
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl<P: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<P>
+impl<P: llama::tiled::Mode> Root for llama::tiled::ForCausalLM<P>
 where
     Self: DeviceSend + Send + Sync,
     for<'i, 'a, 's, 'b> Self: Module<
@@ -221,7 +208,7 @@ where
 }
 
 /// FP8 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
-impl Root for llama::fp8::ForCausalLM {
+impl Root for llama::TokenScaledForCausalLM {
     type Size = llama::Dimensions;
     type Slots<L> = [L; llama::DEPTH];
     type Scalar = i32;
@@ -281,6 +268,25 @@ where
 
 /// Channel-scaled projections add no update: their roots run no adapter.
 impl<S: Shape, Slots> Adapting<S, Slots> for ChannelScaled<S> {
+    type Adapter = Infallible;
+    type States<'t> = ();
+    const ADAPTERS: usize = 0;
+
+    fn adapter(checkpoint: &Checkpoint) -> Result<Adapter<host::Storage>, Error> {
+        <Infallible as Adapting<S, Slots>>::adapter(checkpoint)
+    }
+
+    fn states<'t>(
+        held: [&'t Infallible; SLOTS],
+        _: usize,
+        _: &'t decoder::Selections<SLOTS>,
+    ) -> Self::States<'t> {
+        match *held[0] {}
+    }
+}
+
+/// Block-scaled projections add no update: their roots run no adapter.
+impl<S: Shape, Slots> Adapting<S, Slots> for BlockScaled<S> {
     type Adapter = Infallible;
     type States<'t> = ();
     const ADAPTERS: usize = 0;

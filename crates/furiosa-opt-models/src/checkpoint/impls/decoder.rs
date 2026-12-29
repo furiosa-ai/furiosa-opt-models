@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, ForCausalLM, ForSequenceClassification, GatheredLogits, HeadNorm, ProjectedHeads,
-    Scaled, Shape, llama, qwen3,
+    Scaled, Shape, llama,
 };
 use furiosa_opt_kernels::ops::rotary::{
     self, SplitHalf,
@@ -92,24 +92,18 @@ impl<Op: Load> Load for Scaled<Op> {
     }
 }
 
-impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
+impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }
 }
 
-impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
+// llama::tiled::Calibration & ForCausalLM
 
-// llama::nvfp4::Calibration & ForCausalLM
-
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibration, Error> {
+fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::tiled::Calibration, Error> {
     let mut children = Children::default();
     let mut all_ok = true;
-    for layer in 0..llama::nvfp4::DEPTH {
+    for layer in 0..llama::tiled::DEPTH {
         for (kind, leaf) in [("k", "k_scale"), ("v", "v_scale")] {
             let path = format!("model.layers.{layer}.self_attn.{kind}_proj");
             let read = loader.field("cache", &path, |l| nvfp4_scales(l, [leaf]).map(drop));
@@ -118,10 +112,10 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibra
             }
         }
     }
-    children.node(all_ok.then_some(llama::nvfp4::Calibration))
+    children.node(all_ok.then_some(llama::tiled::Calibration))
 }
 
-impl Load for llama::nvfp4::Calibration {
+impl Load for llama::tiled::Calibration {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| match l.is_optional() {
             true => l.optional(validate_calibration).map(|_| Self),
@@ -130,7 +124,7 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-impl<Mode: llama::nvfp4::Mode, Inner: Load> Load for llama::nvfp4::ForCausalLM<Mode, Inner> {
+impl<Mode: llama::tiled::Mode, Inner: Load> Load for llama::tiled::ForCausalLM<Mode, Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.tree(Self::build)
     }

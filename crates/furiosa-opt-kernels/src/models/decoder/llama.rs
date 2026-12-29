@@ -4,13 +4,13 @@
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
-use crate::models::decoder::{self, Chunks, Head, KvHeads};
+use crate::models::decoder::{self, Chunks, Head, KvHeads, TokenScaled};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryHeads, QueryWidth};
 use crate::ops::swiglu;
+use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
-pub mod fp8;
-pub mod nvfp4;
+pub mod tiled;
 
 // 128256 rows leave each of a head's slices 4008, which split only into 167 passes of 24 rows; 131072
 // leave 4096, 16 passes of 256.
@@ -40,3 +40,13 @@ pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// Llama's causal model of `N` layers over `S`'s axes and projections `P`: each row's query and key
 /// heads rotate as projected, unnormalized.
 pub type LlamaForCausalLM<S, P, const N: usize> = decoder::Model<S, P, (), N, EPSILON>;
+
+/// The causal model over [`TokenScaled`] projections, whose launch keeps the codes a checkpoint
+/// stores and gathers a lone row's scores.
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct TokenScaledForCausalLM<
+    Model = LlamaForCausalLM<Dimensions, TokenScaled<Dimensions>, DEPTH>,
+> {
+    pub model: Model,
+}

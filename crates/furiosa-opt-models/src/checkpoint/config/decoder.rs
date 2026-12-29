@@ -229,14 +229,6 @@ pub(crate) struct Config<R = Rotary> {
     pub(crate) quantization_config: Option<super::Quantization>,
 }
 
-impl<R> Config<R> {
-    /// The context this function serves: the checkpoint's trained length, bounded by the
-    /// compiled cache. A checkpoint trained longer still runs, with a shorter context.
-    pub(crate) fn capacity(&self, maximum: usize) -> usize {
-        self.max_position_embeddings.get().min(maximum)
-    }
-}
-
 /// What a checkpoint declares about the weights its projections store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
 pub(crate) enum Requirement {
@@ -386,8 +378,6 @@ mod tests {
         let decoder: Config = parse(&document).unwrap();
         assert_eq!(decoder.geometry.rms_norm_eps, Some(1e-5));
         assert_eq!(decoder.rotary.0.get(), 1e6);
-        assert_eq!(decoder.capacity(40960), 40960);
-        assert_eq!(decoder.capacity(2048000), 1024000);
     }
 
     /// The activation reads under either name; another activation is unsupported under either,

@@ -192,7 +192,7 @@ where
 mod tests {
     use super::*;
     use crate::tensor::{Dtype, Rows};
-    use furiosa_opt_kernels::models::decoder::qwen3;
+    use furiosa_opt_kernels::models::decoder::llama;
     use furiosa_opt_std::prelude::Topology;
     use std::convert::Infallible;
 
@@ -201,7 +201,7 @@ mod tests {
 
     /// A decoder of one weight, which no test calls.
     impl Root for Weight {
-        type Size = qwen3::fp8::Dimensions;
+        type Size = llama::Dimensions;
         type Slots<L> = [L; 1];
         type Scalar = i32;
         type Row = m![1];

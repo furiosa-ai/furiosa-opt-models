@@ -22,7 +22,7 @@ Listed by how much each removes.
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Phantom types | `Rows<D, Row>` in [`tensor/rows.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/tensor/rows.rs) |
 | Newtypes, enums | `Keep` in [`model/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/model/decoder/mod.rs) |
-| Checked constructors | `qwen3::fp8::Config` from the parsed `decoder::Config` in [`checkpoint/config/kinds/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/decoder.rs) |
+| Checked constructors | `mistral::Config` from the parsed `mistral::Hf` in [`checkpoint/config/kinds/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/kinds/decoder.rs) |
 | Typestate | Call order as one type per state |
 
 - Exhaustive `match` makes a new variant a compile error at every use.

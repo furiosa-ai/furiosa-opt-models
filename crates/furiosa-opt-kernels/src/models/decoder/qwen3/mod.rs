@@ -32,8 +32,6 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
-pub mod fp8;
-
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
 pub type LmHead<S, X> = Greedy<

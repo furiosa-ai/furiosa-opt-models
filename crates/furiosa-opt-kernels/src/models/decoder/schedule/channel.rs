@@ -4,7 +4,7 @@
 use super::{Decoder, Tokenwise};
 use crate::Module;
 use crate::models::decoder;
-use crate::models::decoder::llama::{self, fp8};
+use crate::models::decoder::llama;
 use crate::models::decoder::qwen3::QueryHeads;
 use crate::models::decoder::{Head, KvHeads, TokenScaled};
 use crate::modules::attention::{Attention, Positioned, Projection};
@@ -331,7 +331,7 @@ impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, S>,
         decoder::State<'s, S, decoder::Stack<'b, [decoder::Layer; llama::DEPTH]>>,
-    )> for fp8::ForCausalLM
+    )> for llama::TokenScaledForCausalLM
 {
     type Output = ();
 

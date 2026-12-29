@@ -124,25 +124,16 @@ pub(crate) mod qwen3 {
         use crate::checkpoint::config::{
             self, Exclusions, Family, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
         };
-        use furiosa_opt_kernels::models::decoder::{
-            Positions,
-            qwen3::fp8::{DEPTH, Dimensions},
-        };
-        use furiosa_opt_std::prelude::AxisName;
         use std::io;
 
         /// The checkpoint contract of the compiled block-scaled E4M3 FP8 Qwen3-8B decoder.
-        #[derive(Clone, Copy)]
-        pub(crate) struct Config {
-            pub(crate) theta: f32,
-            pub(crate) tied: bool,
-            pub(crate) window: usize,
-        }
+        pub(crate) struct Config;
 
-        impl TryFrom<&decoder::Config<Spectrum>> for Config {
-            type Error = io::Error;
+        impl Family for Config {
+            type Hf = decoder::Config<Spectrum>;
+            type Checked = ();
 
-            fn try_from(config: &decoder::Config<Spectrum>) -> io::Result<Self> {
+            fn narrow(config: Self::Hf) -> io::Result<()> {
                 if !matches!(
                     &config.quantization_config,
                     Some(Quantization {
@@ -156,12 +147,12 @@ pub(crate) mod qwen3 {
                         "quantization_config: dense serving supports only block-scaled E4M3 FP8 Qwen3-8B",
                     ));
                 }
-                let Rotary(theta) = Rotary::try_from(config.rotary).map_err(config::refusal)?;
+                Rotary::try_from(config.rotary).map_err(config::refusal)?;
                 let geometry = &config.geometry;
                 for (field, found, expected) in [
                     ("hidden_size", geometry.hidden_size.get(), 4096),
                     ("intermediate_size", geometry.intermediate_size, 12288),
-                    ("num_hidden_layers", geometry.num_hidden_layers.get(), DEPTH),
+                    ("num_hidden_layers", geometry.num_hidden_layers.get(), 36),
                     (
                         "num_attention_heads",
                         geometry.num_attention_heads.get(),
@@ -179,20 +170,7 @@ pub(crate) mod qwen3 {
                     1e-6,
                 )?;
                 compiled("sliding_window", config.sliding_window, None)?;
-                Ok(Self {
-                    theta: theta.get(),
-                    tied: config.tie_word_embeddings.unwrap_or(false),
-                    window: config.capacity(Positions::<Dimensions>::SIZE),
-                })
-            }
-        }
-
-        impl Family for Config {
-            type Hf = decoder::Config<Spectrum>;
-            type Checked = Self;
-
-            fn narrow(hf: Self::Hf) -> io::Result<Self> {
-                Self::try_from(&hf)
+                Ok(())
             }
         }
     }
