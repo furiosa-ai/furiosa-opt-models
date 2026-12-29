@@ -8,7 +8,7 @@
 
 use crate::Error;
 use crate::checkpoint::named_tensors;
-use crate::tensor::Device;
+use crate::tensor::{Device, Submitted};
 use furiosa_opt_models as models;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -82,6 +82,16 @@ enum Tier<S, H, D> {
 }
 
 impl<S, H, D> Tier<S, H, D> {
+    /// The value in host memory, refused once it lies on a device.
+    fn staged(&self, kind: &str) -> PyResult<&H> {
+        match self {
+            Self::Host(value) => Ok(value),
+            Self::Storage(_) | Self::Device(_) => Err(PyTypeError::new_err(format!(
+                "{kind} is already in device.Dram"
+            ))),
+        }
+    }
+
     /// The value, refused unless it lies on a device.
     fn placed(&self, kind: &str) -> PyResult<&D> {
         match self {
@@ -127,6 +137,23 @@ impl<S, H: Send + Sync, D: Send + Sync> ModelMemory<S, H, D> {
 /// The model in `model`, for a thread without the GIL.
 fn shared<M>(model: &RwLock<M>) -> RwLockReadGuard<'_, M> {
     model.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Submits the copy of the `packed` metadata of a call to `device` and returns the placed one,
+/// which the device fills before a call reads it.
+fn place<L: Send + Sync + 'static>(
+    py: Python<'_>,
+    packed: &models::Metadata<L, models::host::Dram>,
+    device: &Device,
+) -> Result<models::Metadata<L>, Error> {
+    let (placed, copy) = device.transfer(py, async |device| {
+        let mut placed = models::Metadata::<L>::empty(device, packed)?;
+        let copy = packed.to_device(device).output(&mut placed).submit();
+        Ok::<_, Error>((placed, copy))
+    })?;
+    // A copy that already failed raises here; a later failure raises where a result is read.
+    Submitted::new(py, copy)?;
+    Ok(placed)
 }
 
 /// The refusal to move a `kind` into `memory`, where it already lies.
@@ -182,8 +209,6 @@ macro_rules! transfers {
             }
 
             /// The model, refused unless it lies on a device.
-            // Calls run on a pipeline's components, never on the pipeline.
-            #[allow(dead_code)]
             fn placed(&self) -> PyResult<&RwLock<models::$root<models::device::Dram>>> {
                 self.0.placed(Self::KIND)
             }
@@ -370,7 +395,8 @@ for root, (source, kind) in roots.items():
     assert model.spec.architecture == source.configs['config.json']['architectures'][0]
     refuses(lambda: model.replace({}), TypeError, unloaded.format(kind))
     refuses(lambda: model.overwrite({}), TypeError, unloaded.format(kind))
-    refuses(lambda: model(None, None, None), TypeError)
+    refuses(lambda: model(None, None, None, None), TypeError)
+    refuses(lambda: model.metadata([], []), TypeError)
     for other, (source, _) in roots.items():
         if other is not root:
             refuses(lambda: root(source), NotImplementedError)
@@ -413,7 +439,7 @@ for root, width in ((Vision, 6912), (Audio, 640)):
         f\"precision='bfloat16', chips=1, input={width}, output=3840)\"
     ), model.spec
     assert model.spec == root(media).spec
-    refuses(lambda: model(None, []), TypeError)
+    refuses(lambda: model(None, None), TypeError)
     refuses(lambda: model.replace({}), TypeError)
     refuses(lambda: model.overwrite({}), TypeError)
 pipeline = Checkpoint({'model_index.json': {'_class_name': 'MiniMaxH3Pipeline'}})

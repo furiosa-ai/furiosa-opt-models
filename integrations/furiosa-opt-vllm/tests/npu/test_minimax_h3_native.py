@@ -400,13 +400,14 @@ def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward
 
     native, device = h3_pipeline.transformer, h3_pipeline.device
     step = transformer_inputs(**h3_forward.kwargs)
-    step_input = step.to_device(device)
-    expected = native.forward(device, step_input)
+    metadata = native.metadata(step.input(device)).to_device(device)
+    operands = step.to_device(device)
+    expected = native.forward(device, operands, metadata)
 
-    hidden, context = native.embed().forward(device, step_input)
+    hidden, time = native.embed().forward(device, operands, metadata)
     for layer in native.blocks():
-        hidden = layer.forward(device, hidden, context)
-    actual = native.head().forward(device, hidden, context)
+        hidden = layer.forward(device, hidden, time, metadata)
+    actual = native.head().forward(device, hidden, time, metadata)
 
     assert expected.audio is not None and actual.audio is not None
     for left, right in ((actual.video, expected.video), (actual.audio, expected.audio)):

@@ -1,13 +1,6 @@
-//! Host tensor packing and float conversion for checkpoint leaves.
-//!
-//! - A checkpoint stores a leaf's values over the axes its element mapping names, in the order it
-//!   first names them, each whole; a stored dimension may hold a run of them.
-//! - A chip mapping naming one of them splits it, a share a chip; one naming none replicates every
-//!   value on every chip.
-//! - A stack's leaf stores each layer under its own name, so it packs one layer at a time.
+//! Each layer stores whole axes in first-use order, even when the device splits them across chips.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 use furiosa_opt_std::prelude::{
     AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar,
@@ -17,20 +10,17 @@ use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::transfer::{Source, depth, layer};
-use crate::checkpoint::{Checkpoint, Load, Loader, Reader, View};
+use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
 
-#[derive(Clone, Copy)]
 struct Run {
     dst: usize,
     src: usize,
     len: usize,
 }
 
-/// Validates the tensor or config at `loader`'s current name, or that of each layer of a
-/// stack, and captures lazy readers, resolving tied leaves through `loader`'s tie table.
 impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     for Source<D, Chip, Element>
 {
@@ -40,7 +30,7 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
                 let element = layer::<Element>();
                 let layout = Chip::to_value().pair(element.clone());
                 let layers = l.layers(depth::<Element>(), |l| {
-                    l.source().image::<D>(l, element.clone(), layout.clone())
+                    l.image::<D>(element.clone(), layout.clone())
                 })?;
                 Ok(Self::new(layers))
             })
@@ -57,62 +47,54 @@ impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
     }
 }
 
-impl View<'_> {
-    /// Validates the tensor or config at `loader`'s current position without copying bytes and
-    /// returns the reader that packs it into host layout `E` when a transfer runs it.
-    pub(crate) fn host<D: MaterializableScalar, S: M + 'static, E: M + 'static>(
-        &self,
-        loader: &mut Loader<'_>,
+impl Loader<'_> {
+    pub(crate) fn host<D: MaterializableScalar, S: M, E: M + 'static>(
+        &mut self,
     ) -> Result<Reader<HostTensor<D, E>>, Error> {
-        let name = loader.name();
-        let image = self.image::<D>(loader, S::to_value(), E::to_value())?;
-        Ok(Arc::new(move || Checkpoint::typed(image()?, &name)))
+        let name = self.name();
+        let image = self.image::<D>(S::to_value(), E::to_value())?;
+        Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
     }
 
-    /// [`Self::host`] of a leaf of `element` in `layout`, which are known only at run time.
-    fn image<D: MaterializableScalar>(
-        &self,
-        loader: &mut Loader<'_>,
+    pub(super) fn image<D: MaterializableScalar>(
+        &mut self,
         element: Mapping,
         layout: Mapping,
     ) -> Result<Reader<HostBuffer>, Error> {
-        if let Some(key) = loader.config_key().map(str::to_owned) {
-            let (name, value) = loader.config_number(&key)?;
-            let shape: Vec<usize> = Checkpoint::stored_axes(&element)
+        if let Some(key) = self.config_key().map(str::to_owned) {
+            let (name, value) = self.config_number(&key)?;
+            let shape: Vec<usize> = TensorView::stored_axes(&element)
                 .iter()
                 .map(|axis| axis.size)
                 .collect();
-            Checkpoint::admit_layout::<D>(Dtype::F32, &shape, &name, &element, &layout)?;
-            return Ok(Arc::new(move || {
+            let to = TensorView::admit_layout::<D>(Dtype::F32, &shape, &name, &element, &layout)?;
+            return Ok(Reader::new(move || {
                 let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
-                let view = TensorView::new(Dtype::F32, shape.clone(), &data)
-                    .expect("one value per element");
-                Checkpoint::pack::<D>(&view, &name, &element, &layout)
+                Ok(TensorView::new(Dtype::F32, shape.clone(), &data)?.pack(to, &element, &layout))
             }));
         }
-        let (name, (dtype, shape)) = loader.header()?;
-        Checkpoint::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
-        let stored = loader.stored(&name);
-        Ok(Arc::new(move || {
-            Checkpoint::pack::<D>(&stored.view(), &name, &element, &layout)
+        let (name, (dtype, shape)) = self.header()?;
+        let to = TensorView::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
+        let stored = self.stored(&name);
+        Ok(Reader::new(move || {
+            Ok(stored.view().pack(to, &element, &layout))
         }))
     }
 }
 
-/// The cells of `host` in `layout`, whose padding is zero; an axis `layout` alone names repeats
-/// them.
 pub(super) fn lay_out<D: MaterializableScalar, E: M>(
     host: HostTensor<D, E>,
     layout: &Mapping,
 ) -> HostBuffer {
     let from = E::to_value();
-    if from.size() == layout.size() && from.normalize() == layout.normalize() {
+    let normalized = from.normalize();
+    if from.size() == layout.size() && normalized == layout.normalize() {
         return host.into_buffer();
     }
-    let axes = Checkpoint::stored_axes(&from);
+    let axes = TensorView::stored_axes(&from);
     let dense = Mapping::from_terms(axes.iter().map(|axis| axis.to_term()));
-    // Where `host` holds each element of the dense axes, unless it lies there itself.
-    let cells = (from.normalize() != dense.normalize()).then(|| {
+    // Only a strided or padded source needs a reverse index.
+    let cells = (normalized != dense.normalize()).then(|| {
         let mut cells = vec![u32::MAX; dense.size()];
         for (cell, at) in from.iter(&axes, &Index::new(), true).enumerate() {
             if let Some(at) = at {
@@ -122,33 +104,30 @@ pub(super) fn lay_out<D: MaterializableScalar, E: M>(
         cells
     });
     let src = host.into_buffer();
-    let src: &[u8] = &src;
     let mut dst = vec![0; D::size_in_bytes_from_length(layout.size())];
-    // An even count of cells, so that no byte of a 4-bit scalar straddles two chunks.
-    let chunk = CHUNK_BYTES;
+    // Chunk boundaries must fall between bytes even for packed 4-bit cells.
+    let chunk = D::length_from_bytes(CHUNK_BYTES);
     let iter = layout.iter(&axes, &Index::new(), true);
-    dst.par_chunks_mut(D::size_in_bytes_from_length(chunk))
+    dst.par_chunks_mut(CHUNK_BYTES)
         .enumerate()
         .for_each(|(index, slice)| {
             let (start, count) = (index * chunk, D::length_from_bytes(slice.len()));
             for (cell, at) in iter.range(start, start + count).enumerate() {
                 if let Some(at) = at {
                     let at = cells.as_ref().map_or(at, |cells| cells[at] as usize);
-                    D::store(slice, cell, D::load(src, at));
+                    D::store(slice, cell, D::load(&src, at));
                 }
             }
         });
     HostBuffer::from_vec(dst)
 }
 
-impl Checkpoint {
-    /// The bytes of the float tensor `view` of `name` as BF16: its own, or its FP32 values rounded
-    /// as a leaf converts them.
-    pub(crate) fn bf16<'v>(view: &'v TensorView<'_>, name: &str) -> Result<Cow<'v, [u8]>, Error> {
-        Self::admit_bf16(view.dtype(), name)?;
-        Ok(match view.dtype() {
+impl TensorView<'_> {
+    pub(crate) fn bf16(&self, name: &str) -> Result<Cow<'_, [u8]>, Error> {
+        Self::admit_bf16(self.dtype(), name)?;
+        Ok(match self.dtype() {
             Dtype::F32 => {
-                let src = view.data();
+                let src = self.data();
                 let mut bytes = vec![0; src.len() / Dtype::F32.size() * Dtype::Bf16.size()];
                 let chunk = (CHUNK_BYTES / Dtype::Bf16.size()).max(1);
                 bytes
@@ -157,7 +136,7 @@ impl Checkpoint {
                     .for_each(|(dst, src)| convert(dst, src, Dtype::F32, Dtype::Bf16));
                 Cow::Owned(bytes)
             }
-            _ => Cow::Borrowed(view.data()),
+            _ => Cow::Borrowed(self.data()),
         })
     }
 
@@ -172,17 +151,6 @@ impl Checkpoint {
         }
     }
 
-    /// Validates that `shape` and `from` match a leaf of scalar `D`, element mapping `S`, and
-    /// host layout `E`, returning the target storage [`Dtype`].
-    pub(crate) fn admit<D: MaterializableScalar, S: M, E: M>(
-        from: Dtype,
-        shape: &[usize],
-        name: &str,
-    ) -> Result<Dtype, Error> {
-        Self::admit_layout::<D>(from, shape, name, &S::to_value(), &E::to_value())
-    }
-
-    /// [`Self::admit`] of a leaf of `element` in `layout`, which are known only at run time.
     fn admit_layout<D: MaterializableScalar>(
         from: Dtype,
         shape: &[usize],
@@ -238,27 +206,9 @@ impl Checkpoint {
         }
     }
 
-    /// Converts and packs `view` into host layout `E`, zero-filling padding cells.
-    pub(crate) fn value<D: MaterializableScalar, S: M, E: M>(
-        view: &TensorView<'_>,
-        name: &str,
-    ) -> Result<HostTensor<D, E>, Error> {
-        Self::typed(
-            Self::pack::<D>(view, name, &S::to_value(), &E::to_value())?,
-            name,
-        )
-    }
-
-    /// [`Self::value`] of a leaf of `element` in `layout`, which are known only at run time.
-    fn pack<D: MaterializableScalar>(
-        view: &TensorView<'_>,
-        name: &str,
-        element: &Mapping,
-        layout: &Mapping,
-    ) -> Result<HostBuffer, Error> {
-        let to = Self::admit_layout::<D>(view.dtype(), view.shape(), name, element, layout)?;
-        let from = view.dtype();
-        let src = view.data();
+    fn pack(&self, to: Dtype, element: &Mapping, layout: &Mapping) -> HostBuffer {
+        let from = self.dtype();
+        let src = self.data();
         let width = to.size();
         let stored = Self::stored_axes(element);
         let total = layout.size();
@@ -292,34 +242,20 @@ impl Checkpoint {
                             );
                         };
                         for (cell, at) in iter.range(start, start + count).enumerate() {
-                            match (at, run) {
-                                (Some(off), Some(prev)) if off == prev.src + prev.len => {
-                                    run = Some(Run {
-                                        len: prev.len + 1,
-                                        ..prev
-                                    });
+                            if let Some(prev) = &mut run {
+                                if at == Some(prev.src + prev.len) {
+                                    prev.len += 1;
+                                    continue;
                                 }
-                                (Some(off), Some(prev)) => {
-                                    flush(slice, prev);
-                                    run = Some(Run {
-                                        dst: cell,
-                                        src: off,
-                                        len: 1,
-                                    });
-                                }
-                                (Some(off), None) => {
-                                    run = Some(Run {
-                                        dst: cell,
-                                        src: off,
-                                        len: 1,
-                                    });
-                                }
-                                (None, Some(prev)) => {
-                                    flush(slice, prev);
-                                    run = None;
-                                }
-                                (None, None) => {}
                             }
+                            if let Some(prev) = run {
+                                flush(slice, prev);
+                            }
+                            run = at.map(|src| Run {
+                                dst: cell,
+                                src,
+                                len: 1,
+                            });
                         }
                         if let Some(prev) = run {
                             flush(slice, prev);
@@ -328,11 +264,11 @@ impl Checkpoint {
             }
             image
         };
-        Ok(HostBuffer::from_vec(image))
+        HostBuffer::from_vec(image)
     }
 
     /// The host tensor whose memory `bytes` are, refused under the leaf's `name`.
-    fn typed<D: MaterializableScalar, E: M>(
+    pub(super) fn typed<D: MaterializableScalar, E: M>(
         bytes: HostBuffer,
         name: &str,
     ) -> Result<HostTensor<D, E>, Error> {
@@ -349,10 +285,9 @@ impl Checkpoint {
         HostTensor::try_from(HostBuffer::from_vec(bytes)).map_err(|error| error.to_string())
     }
 
-    /// The values of `view` as FP32, when it stores FP32, BF16, or F16 values.
-    pub(crate) fn floats(view: &TensorView<'_>) -> Option<Vec<f32>> {
-        let data = view.data();
-        match view.dtype() {
+    pub(crate) fn floats(&self) -> Option<Vec<f32>> {
+        let data = self.data();
+        match self.dtype() {
             Dtype::F32 => Some(
                 data.as_chunks::<4>()
                     .0
@@ -494,10 +429,9 @@ mod tests {
 
     axes![Rows = 8, Columns = 32];
 
-    /// A layer laid out by mappings known at run time holds the bytes a transpose to them gives:
-    /// split and padded axes, sources that are padded or hold a stride, and 4-bit scalars.
+    /// Packed, padded and strided layers must agree with the host tensor transpose.
     #[test]
-    fn lays_out_as_a_transpose_does() {
+    fn matches_transpose() {
         fn check<D: MaterializableScalar, Held: M, Laid: M>(value: impl Fn(usize) -> D) {
             let host = HostTensor::<D, Held>::from_vec((0..Held::SIZE).map(value));
             let transposed = host.clone().into_inner().transpose::<Laid>(true);

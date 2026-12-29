@@ -297,7 +297,9 @@ class DraftSession:
         drafted: Mapping[int, list[Token]],
     ) -> None:
         """Submit one call, whose output rows are the next drafts of the plans in `kept`."""
-        batch = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
-        output = model.forward(self._device, self._caches, batch)
+        metadata = model.metadata(sequences, self._caches).to_device(self._device)
+        output = model.forward(
+            self._device, engine.decoder.Input.ids(tokens), metadata, self._caches
+        )
         for row, index in enumerate(kept):
             drafted[index].append(Token(output, row))

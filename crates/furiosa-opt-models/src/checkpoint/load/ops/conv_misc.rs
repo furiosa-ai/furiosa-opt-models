@@ -3,7 +3,6 @@
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::collective::{AllGather, AllReduce};
 use furiosa_opt_kernels::ops::convolution::activation::Snake;
@@ -37,18 +36,75 @@ use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{
-    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, mapped,
-    normed, ready_raw, replicated,
-};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
+use crate::checkpoint::load::{HostReader, RawReader, Target};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+
+load_tree! {
+    Lift,
+    ResidualSum,
+    ResidualMean<P> [P],
+    Scatter,
+    Gather,
+    Add,
+    Relu,
+    QuickGelu,
+    Gelu,
+    NewGelu,
+    Silu,
+    Sigmoid,
+    Tanh,
+    Multiply,
+    GatedAdd,
+    SwiGlu,
+    Convert<D> [D],
+    Denormalize,
+    Softplus,
+    Clamp<Lower, Upper> [Lower, Upper],
+    Subtract,
+    Abs,
+    Reshape<Output> [Output],
+    Split<Left, Right> [Left, Right],
+    AllGather<P, Strategy> [P, Strategy],
+    AllReduce<P> [P],
+    Scale<Factor> [Factor: Load],
+    PointwiseSum<F> [F: Load],
+}
+
+impl Loader<'_> {
+    pub(in crate::checkpoint::load) fn normed(
+        &mut self,
+        shape: &[usize],
+    ) -> Result<RawReader<f64>, Error> {
+        let rows = shape[0];
+        let mut children = Children::default();
+        let magnitude =
+            children.ask(self.field("weight_g", "weight_g", |l| l.floats(&[rows, 1, 1])))?;
+        let direction = children.ask(self.field("weight_v", "weight_v", |l| l.floats(shape)))?;
+        let (magnitude, direction) = children.node(magnitude.zip(direction))?;
+        Ok(Reader::new(move || {
+            let direction = direction.read()?;
+            let normed = direction
+                .chunks_exact(direction.len() / rows)
+                .zip(magnitude.read()?)
+                .flat_map(|(row, g)| {
+                    let norm = row
+                        .iter()
+                        .map(|&v| f64::from(v).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
+                });
+            Ok(normed.collect())
+        }))
+    }
+}
 
 fn dense_coefficients<In: AxisName, Out: AxisName, Tap: AxisName, Chips: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<RawReader<bf16>, Error> {
     let (inputs, taps) = (In::SIZE, Tap::SIZE);
-    let normed = normed(loader, &[Out::SIZE, inputs, taps])?;
-    Ok(mapped(normed, move |normed: Vec<f64>| {
+    let normed = loader.normed(&[Out::SIZE, inputs, taps])?;
+    Ok(normed.map(move |normed| {
         let at = |index: usize| {
             let (out, tap, input) = (
                 index / (taps * inputs),
@@ -67,8 +123,8 @@ fn band_values<C: AxisName, Chips: M + 'static>(
 ) -> Result<RawReader<bf16>, Error> {
     const TAPS: usize = 7;
     let channels = C::SIZE;
-    let normed = normed(loader, &[1, channels, TAPS])?;
-    Ok(mapped(normed, move |normed: Vec<f64>| {
+    let normed = loader.normed(&[1, channels, TAPS])?;
+    Ok(normed.map(move |normed| {
         let band: Vec<bf16> = (0..Lane::SIZE)
             .flat_map(|lane| {
                 let normed = &normed;
@@ -111,11 +167,11 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
         None => 0,
     };
     let mut children = Children::default();
-    let weight = children.ask(normed(loader, &[inputs, outputs, kernel]))?;
+    let weight = children.ask(loader.normed(&[inputs, outputs, kernel]))?;
     let bias = children.ask(loader.field("bias", "bias", |l| l.floats(&[outputs])))?;
     let (weight, bias) = children.node(weight.zip(bias))?;
     let padding = (kernel - STRIDE) / 2;
-    let phased = mapped(weight, move |weight: Vec<f64>| {
+    let phased = weight.map(move |weight| {
         let mut phased = vec![bf16::from_f32(0.0); STRIDE * outputs * THREE * inputs];
         for phase in 0..STRIDE {
             for tap in 0..THREE {
@@ -134,7 +190,7 @@ fn transpose_phases<In: AxisName, Out: AxisName, const STRIDE: usize, Chips: M +
         }
         phased.repeat(Chips::SIZE)
     });
-    let bias = mapped(bias, |bias: Vec<f32>| bias.repeat(STRIDE * Chips::SIZE));
+    let bias = bias.map(|bias| bias.repeat(STRIDE * Chips::SIZE));
     Ok((phased, bias))
 }
 
@@ -158,20 +214,24 @@ fn snake_forms<C: AxisName, Chips: M + 'static>(
     fn scale(beta: f32) -> f64 {
         0.5 / (f64::from(beta).exp() + 1e-9)
     }
-    let periods = mapped(alpha, |alpha: Vec<f32>| -> Vec<i32> {
+    let periods = alpha.map(|alpha| -> Vec<i32> {
         let period = |a: f32| fixed(f64::from(a).exp() / PI, 30);
         alpha.into_iter().map(period).collect()
     });
-    let offset = mapped(Arc::clone(&beta), |beta: Vec<f32>| -> Vec<i32> {
-        beta.into_iter().map(|b| fixed(scale(b), 21)).collect()
+    let offset = beta.clone().map(|beta| {
+        beta.into_iter()
+            .map(|b| fixed(scale(b), 21))
+            .collect::<Vec<_>>()
     });
-    let weight = mapped(beta, |beta: Vec<f32>| -> Vec<f32> {
-        beta.into_iter().map(|b| -scale(b) as f32).collect()
+    let weight = beta.map(|beta| {
+        beta.into_iter()
+            .map(|b| -scale(b) as f32)
+            .collect::<Vec<_>>()
     });
     Ok((
-        replicated::<Chips, _, _>(periods),
-        replicated::<Chips, _, _>(offset),
-        replicated::<Chips, _, _>(weight),
+        periods.replicated::<Chips, _>(),
+        offset.replicated::<Chips, _>(),
+        weight.replicated::<Chips, _>(),
     ))
 }
 
@@ -234,7 +294,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
-                load_raw(l, dense_coefficients::<In, Out, Tap, Chips>)
+                l.leaf(dense_coefficients::<In, Out, Tap, Chips>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", B::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -252,7 +312,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, Chips>))?;
+            let weight = l.field("weight", "", |l| l.leaf(band_values::<C, Chips>))?;
             Ok(Self {
                 weight,
                 bias: (),
@@ -271,7 +331,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, Chips>)?;
+            let (weight, bias) = l.leaf(transpose_phases::<In, Out, STRIDE, Chips>)?;
             Ok(Self {
                 weight: TransposeCoefficients::new(weight),
                 bias,
@@ -293,7 +353,7 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let (periods, offset, weight) = load_triple(l, snake_forms::<C, Chips>)?;
+            let (periods, offset, weight) = l.leaf(snake_forms::<C, Chips>)?;
             Ok(Self {
                 periods,
                 offset,
@@ -309,30 +369,12 @@ where
 impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| load_raw(l, band_values::<C, Chips>))?;
+            let band = l.field("band", "", |l| l.leaf(band_values::<C, Chips>))?;
             Ok(Self {
                 band,
                 shape: PhantomData,
             })
         })
-    }
-}
-
-impl Load for Lift {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for ResidualSum {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P> Load for ResidualMean<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -342,11 +384,11 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let indices = l.field("indices", "indices", |l| {
-                load_raw_const(l, |_| {
+                l.constant(|_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
-                    Ok(ready_raw(ranks.repeat(Chips::SIZE)))
+                    Ok(Reader::ready(ranks.repeat(Chips::SIZE)))
                 })
             })?;
             Ok(Self {
@@ -354,12 +396,6 @@ impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, 
                 vocabulary: PhantomData,
             })
         })
-    }
-}
-
-impl Load for Scatter {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -377,19 +413,13 @@ impl<
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let rows = l.field("rows", "", |l| {
-                load_raw(l, learned_registers::<W, N, Chips, SHAPE>)
+                l.leaf(learned_registers::<W, N, Chips, SHAPE>)
             })?;
             Ok(Self {
                 rows,
                 shape: PhantomData,
             })
         })
-    }
-}
-
-impl Load for Gather {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -409,166 +439,28 @@ where
         let row = Rows::SIZE;
         loader.strict(|l| {
             let iota = l.field("iota", "iota", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
+                l.constant(|_| {
+                    Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8)
                     })))
                 })
             })?;
             let grid = l.field("grid", "grid", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * row * 8, &|at| {
+                l.constant(|_| {
+                    Ok(Reader::ready(lanes(row * row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8 / row)
                     })))
                 })
             })?;
             let pairs = l.field("pairs", "pairs", |l| {
-                load_raw_const(l, |_| {
-                    Ok(ready_raw(lanes(row * 8, &|at| {
+                l.constant(|_| {
+                    Ok(Reader::ready(lanes(row * 8, &|at| {
                         (at % 8 < 4).then_some(at % 8)
                     })))
                 })
             })?;
             Ok(Self { iota, grid, pairs })
         })
-    }
-}
-
-impl Load for Add {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Relu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for QuickGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Gelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for NewGelu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Silu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Sigmoid {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Tanh {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Multiply {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for GatedAdd {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for SwiGlu {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<D> Load for Convert<D> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Denormalize {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Softplus {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Lower, Upper> Load for Clamp<Lower, Upper> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Subtract {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl Load for Abs {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Output> Load for Reshape<Output> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Left, Right> Load for Split<Left, Right> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P, Strategy> Load for AllGather<P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<P> Load for AllReduce<P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Factor: Load> Load for Scale<Factor> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<F: Load> Load for PointwiseSum<F> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 

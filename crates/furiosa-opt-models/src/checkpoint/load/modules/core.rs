@@ -5,68 +5,35 @@ use furiosa_opt_kernels::modules::{language, residual, transformer};
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
-impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
-    for transformer::PreNorm<Attention, FeedForward, Norm, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load> Load for transformer::Gated<L> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
-    for transformer::SandwichNorm<Attention, FeedForward, Norm, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load> Load
-    for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Norm: Load, Branch: Load, Add: Load> Load for residual::Residual<Norm, Branch, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Branch: Load, Add: Load> Load for residual::Unnormed<Branch, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Project: Load, Add: Load> Load for residual::Shortcut<Project, Add> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Weight: Load, Activation: Load, Mask: Load, Add: Load> Load
-    for residual::Gated<Weight, Activation, Mask, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Weight: Load, Activation: Load, Add: Load> Load
-    for residual::Weighted<Weight, Activation, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
+load_tree! {
+    transformer::PreNorm<Attention, FeedForward, Norm, Add> [
+        Attention: Load, FeedForward: Load, Norm: Load, Add: Load,
+    ],
+    transformer::Gated<L> [L: Load],
+    transformer::SandwichNorm<Attention, FeedForward, Norm, Add> [
+        Attention: Load, FeedForward: Load, Norm: Load, Add: Load,
+    ],
+    transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> [
+        Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load,
+    ],
+    residual::Residual<Norm, Branch, Add> [Norm: Load, Branch: Load, Add: Load],
+    residual::Unnormed<Branch, Add> [Branch: Load, Add: Load],
+    residual::Shortcut<Project, Add> [Project: Load, Add: Load],
+    residual::Gated<Weight, Activation, Mask, Add> [
+        Weight: Load, Activation: Load, Mask: Load, Add: Load,
+    ],
+    residual::Weighted<Weight, Activation, Add> [Weight: Load, Activation: Load, Add: Load],
+    language::Normalized<Body, Norm> [Body: Load, Norm: Load],
+    language::Readout<Body, Head> [Body: Load, Head: Load],
+    language::FeatureHead<Body, Head> [Body: Load, Head: Load],
+    language::Pooler<Body, Head> [Body: Load, Head: Load],
+    language::SequenceHead<Pool, Score> [Pool: Load, Score: Load],
+    language::MaskedHead<Projection, Activation, Norm, Head> [
+        Projection: Load, Activation: Load, Norm: Load, Head: Load,
+    ],
+    language::ConditionedEmbedding<Embedding, Condition, Add> [
+        Embedding: Load, Condition: Load, Add: Load,
+    ],
 }
 
 impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
@@ -79,51 +46,5 @@ impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
                 .node(embedding.zip(body))
                 .map(|(embedding, body)| Self { embedding, body })
         })
-    }
-}
-
-impl<Body: Load, Norm: Load> Load for language::Normalized<Body, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Body: Load, Head: Load> Load for language::Readout<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Body: Load, Head: Load> Load for language::FeatureHead<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Body: Load, Head: Load> Load for language::Pooler<Body, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Pool: Load, Score: Load> Load for language::SequenceHead<Pool, Score> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Projection: Load, Activation: Load, Norm: Load, Head: Load> Load
-    for language::MaskedHead<Projection, Activation, Norm, Head>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Embedding: Load, Condition: Load, Add: Load> Load
-    for language::ConditionedEmbedding<Embedding, Condition, Add>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }

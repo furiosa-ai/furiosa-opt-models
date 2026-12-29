@@ -5,11 +5,14 @@ import builtins
 import collections.abc
 import typing
 
+import typing_extensions
+
 import furiosa_opt_models
 
 __all__ = [
     "Clip",
     "Image",
+    "Metadata",
     "Spec",
 ]
 
@@ -46,6 +49,28 @@ class Image:
                 position is negative.
         """
     def __repr__(self) -> builtins.str: ...
+
+_M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
+
+@typing.final
+class Metadata(typing.Generic[_M]):
+    r"""
+    The metadata of one call in the memory its type names, which `metadata` of a root packs and
+    `forward` reads: the media it embeds, and where each of their rows goes.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
+    ) -> Metadata[furiosa_opt_models.device.Dram]:
+        r"""
+        Copy to the memory of `device` in one transfer, returning once it is submitted; a call that
+        reads the metadata waits for it on the device.
+
+        Raises:
+            TypeError: This metadata is already in `device.Dram`.
+            RuntimeError: The device fails.
+        """
 
 @typing.final
 class Spec:

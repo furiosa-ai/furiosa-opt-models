@@ -172,8 +172,8 @@ pub type Context<'a, const ALIGNED: bool = true, const S: usize = SLIDING, const
     Value,
     attention::Context<&'a Value, &'a Value, History<'a, ALIGNED>>,
     (
-        &'a mut [Blocks<sliding::Heads, sliding::Head, bf16, Chip>; S],
-        &'a mut [Blocks<full::Heads, full::Head, bf16, Chip>; F],
+        &'a mut [Blocks<sliding::Heads, sliding::Head>; S],
+        &'a mut [Blocks<full::Heads, full::Head>; F],
     ),
 );
 

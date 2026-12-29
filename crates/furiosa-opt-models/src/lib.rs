@@ -21,10 +21,14 @@
 //!   them.
 //! - [`to_device`], [`to_host`] and [`copy`] move the bytes of many tensors in one batch: from host
 //!   memory, to it, and between tensors of one device without the host.
-//! - `replace` and `overwrite` update a loaded root's weights from tensors by name, without a
-//!   config.
-//! - A `decoder` root serves requests on a `decoder::Cache`: a call validates and packs them, then
-//!   launches on the views the decoder keeps of the cache.
+//! - `replace` and `overwrite` update a loaded root's weights from [`HostTensors`] by name, without
+//!   a config.
+//! - [`VisibleChips`] numbers the chips a process sees as a framework does.
+//! - A call of a root takes `Metadata` beside its input: `metadata` packs it on the host alone, its
+//!   `to_device` places it, and `forward` runs on it. A framework prepares a call's while the
+//!   device runs the call before.
+//! - A `decoder` root serves requests on a `decoder::Cache`: a call launches on the views the
+//!   decoder keeps of the cache.
 //! - Every load, transfer and call fails with [`Error`], or with a runtime error that `?` converts
 //!   to it, so one `?` chains them.
 //!   [`Error::InvalidInput`] refuses a shape, index, range or option the caller passed, and
@@ -56,5 +60,8 @@ pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use models::diffusion::Diffusion;
 pub use models::encoder::{Audio, Vision};
-pub use models::{decoder, diffusion, encoder};
-pub use tensor::{Dtype, Memory, Tensor, ToDevice, ToHost, copy, device, host, to_device, to_host};
+pub use models::{Metadata, Place, decoder, diffusion, encoder};
+pub use registry::erased::HostTensors;
+pub use tensor::{
+    Dtype, Memory, Tensor, ToDevice, ToHost, VisibleChips, copy, device, host, to_device, to_host,
+};

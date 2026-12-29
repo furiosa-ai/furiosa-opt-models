@@ -19,7 +19,7 @@ pub(crate) struct Delta {
 impl Delta {
     pub(crate) fn from_inputs(updates: View<'_>, inputs: &Inputs) -> Result<Self, Error> {
         Loader::delta(updates).strict(|loader| {
-            let text = super::text::Weights::load_delta(loader, inputs)?;
+            let text = super::text::Parameters::load_delta(loader, inputs)?;
             let layout = inputs.layout.clone();
             let mut children = Children::default();
             let denoiser =
@@ -55,16 +55,16 @@ impl Delta {
 }
 
 /// One strict traversal prepares all pipeline weights in host memory without opening a device.
-pub(crate) struct HostWeights {
+pub(crate) struct HostParameters {
     pub(super) inputs: Inputs,
     pub(super) denoiser: Denoiser<Host>,
     pub(super) video: video::Decoder<Chips, Host>,
     pub(super) audio: audio::Decoder<Chips, Host>,
-    pub(super) text: super::text::Weights,
+    pub(super) text: super::text::Parameters,
 }
 
 /// Shares every host leaf.
-impl Clone for HostWeights {
+impl Clone for HostParameters {
     fn clone(&self) -> Self {
         Self {
             inputs: self.inputs.clone(),
@@ -76,7 +76,7 @@ impl Clone for HostWeights {
     }
 }
 
-impl HostWeights {
+impl HostParameters {
     pub(crate) fn replace(&self, updates: View<'_>) -> Result<Self, Error> {
         let delta = Delta::from_inputs(updates, &self.inputs)?;
         Ok(Self {
@@ -92,7 +92,7 @@ impl HostWeights {
     pub(crate) fn from_inputs(source: View<'_>, inputs: Inputs) -> Result<Self, Error> {
         Loader::new(source).strict(|loader| {
             // Load the encoder first so a short position limit fails before reading larger trees.
-            let text = super::text::Weights::load(loader, &inputs)?;
+            let text = super::text::Parameters::load(loader, &inputs)?;
             let layout = inputs.layout.clone();
             let mut children = Children::default();
             let denoiser =

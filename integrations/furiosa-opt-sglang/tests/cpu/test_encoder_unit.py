@@ -127,6 +127,9 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
     class Encoder:
         spec = SimpleNamespace(input=1, output=1)
 
+        def metadata(self, items: list[list[int]]) -> SimpleNamespace:
+            return SimpleNamespace(to_device=lambda _device: items)
+
         def forward(self, device: object, items: list[list[int]]) -> list[Rows]:
             assert device is accelerator
             return [Rows(item) for item in items]

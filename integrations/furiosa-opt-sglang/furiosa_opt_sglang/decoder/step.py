@@ -232,5 +232,8 @@ def forward(
             tokens = upload(ids, decoder.vocabulary, device)
             if fed:
                 _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
-        call = engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences)
-        yield kept, loaded.forward(device, [storage], call)
+        metadata = loaded.metadata(sequences, [storage]).to_device(device)
+        yield (
+            kept,
+            loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
+        )

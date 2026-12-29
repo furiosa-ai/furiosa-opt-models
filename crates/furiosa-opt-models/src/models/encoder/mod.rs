@@ -6,31 +6,35 @@
 //! - [`Clip`] is frames of samples in HBM, one row each.
 //! - [`Vision`] and [`Audio`] validate a checkpoint's config and [`Options`] without a device,
 //!   stage weights in host memory, or load them onto a device to embed images and audio clips.
+//! - A call packs its media with `metadata` on the host alone, places that with
+//!   `Metadata::to_device` in one transfer, and embeds them with `forward`, which only submits.
 //!
 //! These input types cover positioned patch features and audio-frame rows. Another processor input
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
 //! container.
 
-mod pack;
-mod run;
+mod launch;
+mod metadata;
 
 pub use super::Options;
-pub(crate) use run::{CHIPS, ErasedEncoder, serve_audio, serve_vision};
+pub(crate) use launch::Calls;
+pub use metadata::{Layout, Metadata};
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, View};
-use crate::registry::{self, Candidate};
+use crate::checkpoint::Checkpoint;
+use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::Rows;
 use crate::{Dtype, Tensor, device, host};
 use furiosa_opt_std::prelude::*;
-use std::collections::BTreeMap;
+use launch::{Pack, Root};
 use std::fmt;
 use std::marker::PhantomData;
 
 /// Media encoder root of `Input` media in memory `X`.
 pub struct Encoder<Input, X = device::Dram> {
     spec: Spec,
-    backend: Box<dyn ErasedEncoder<Input>>,
+    pack: Pack<Input>,
+    root: Root,
     _memory: PhantomData<X>,
 }
 
@@ -56,10 +60,17 @@ impl<Input, X> Encoder<Input, X> {
         &self.spec
     }
 
-    fn with_backend<N>(&self, backend: Box<dyn ErasedEncoder<Input>>) -> Encoder<Input, N> {
+    /// Pack the call that embeds `inputs` on the host alone: the launches that take their rows, and
+    /// each patch's place in the position table. It refuses rows of another width.
+    pub fn metadata(&self, inputs: &[Input]) -> Result<Metadata<host::Dram>, Error> {
+        (self.pack)(inputs)
+    }
+
+    fn with<N>(&self, root: Root) -> Encoder<Input, N> {
         Encoder {
             spec: self.spec,
-            backend,
+            pack: self.pack,
+            root,
             _memory: PhantomData,
         }
     }
@@ -82,75 +93,63 @@ impl Encoder<Clip, host::Storage> {
 impl<Input> Encoder<Input, host::Storage> {
     /// Stage this encoder's weights into host memory.
     pub fn to_host(&self) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with_backend(self.backend.to_host(None)?))
+        Ok(self.with(self.root.to_host(None)?))
     }
 
     /// Load this encoder's weights into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with_backend(self.backend.to_device(device)?))
+        Ok(self.with(self.root.to_device(device)?))
     }
 }
 
 impl<Input> Encoder<Input, host::Dram> {
     /// Upload this encoder's host weights into the memory of `device`.
     pub fn to_device(&self, device: &mut Device) -> Result<Encoder<Input, device::Dram>, Error> {
-        Ok(self.with_backend(self.backend.to_device(device)?))
+        Ok(self.with(self.root.to_device(device)?))
     }
 
     /// Build a new host encoder from the tensors of `updates`, by their checkpoint names, sharing
     /// every other leaf zero-copy.
-    pub fn replace(
-        &self,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
-    ) -> Result<Self, Error> {
-        let updates = View::from_tensors(updates);
-        Ok(self.with_backend(self.backend.replace(None, updates)?))
+    pub fn replace<'a>(&self, updates: impl Into<HostTensors<'a>>) -> Result<Self, Error> {
+        Ok(self.with(self.root.replace(None, updates.into())?))
     }
 
     /// Overwrite this host encoder atomically with the tensors of `updates`.
-    pub fn overwrite(
-        &mut self,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
-    ) -> Result<(), Error> {
-        self.backend.overwrite(None, View::from_tensors(updates))
+    pub fn overwrite<'a>(&mut self, updates: impl Into<HostTensors<'a>>) -> Result<(), Error> {
+        self.root.overwrite(None, updates.into())
     }
 }
 
 impl<Input> Encoder<Input, device::Dram> {
     /// Download this encoder's weights into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Encoder<Input, host::Dram>, Error> {
-        Ok(self.with_backend(self.backend.to_host(Some(device))?))
+        Ok(self.with(self.root.to_host(Some(device))?))
     }
 
     /// Build a new device encoder from the tensors of `updates`, by their checkpoint names,
     /// aliasing every other leaf zero-copy.
-    pub fn replace(
+    pub fn replace<'a>(
         &self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
+        updates: impl Into<HostTensors<'a>>,
     ) -> Result<Self, Error> {
-        let updates = View::from_tensors(updates);
-        Ok(self.with_backend(self.backend.replace(Some(device), updates)?))
+        Ok(self.with(self.root.replace(Some(device), updates.into())?))
     }
 
     /// Overwrite this device encoder in place with the tensors of `updates`, refusing shared
     /// aliases.
-    pub fn overwrite(
+    pub fn overwrite<'a>(
         &mut self,
         device: &mut Device,
-        updates: &BTreeMap<String, Tensor<host::Storage>>,
+        updates: impl Into<HostTensors<'a>>,
     ) -> Result<(), Error> {
-        self.backend
-            .overwrite(Some(device), View::from_tensors(updates))
+        self.root.overwrite(Some(device), updates.into())
     }
 
-    /// Embed `inputs` into rows of the language model's width.
-    pub async fn forward(
-        &self,
-        device: &mut Device,
-        inputs: &[Input],
-    ) -> Result<Vec<Tensor>, Error> {
-        self.backend.embed(device, inputs).await
+    /// Embed the inputs `metadata` holds into rows of the language model's width, a tensor each in
+    /// their order, returned once the device accepted the launches; it waits for no transfer.
+    pub fn forward(&self, device: &mut Device, metadata: &Metadata) -> Result<Vec<Tensor>, Error> {
+        self.root.forward(device, metadata)
     }
 }
 
@@ -180,11 +179,6 @@ impl Image {
         }
         Ok(Self { patches, positions })
     }
-
-    /// The image's patches, of the width `Row` maps.
-    fn patches<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
-        rows(&self.patches)
-    }
 }
 
 /// Audio as a processor gives it: frames of samples in HBM, one row each.
@@ -199,34 +193,25 @@ impl Clip {
         count(&frames)?;
         Ok(Self { frames })
     }
-
-    /// The clip's frames, of the width `Row` maps.
-    fn frames<Row: M>(&self) -> Result<Rows<bf16, Row>, Error> {
-        rows(&self.frames)
-    }
 }
 
-/// Builds the encoder of a checkpoint's weights under a prefix.
-pub(crate) type Serve<Input> = fn(Checkpoint, &'static str) -> Box<dyn ErasedEncoder<Input>>;
-
 fn open<Input>(
-    candidates: &'static [Candidate<Serve<Input>>],
+    candidates: &'static [Candidate<Options, Calls<Input>>],
     checkpoint: &Checkpoint,
     options: &Options,
 ) -> Result<Encoder<Input, host::Storage>, Error> {
-    let (listed, scope) = registry::select(candidates, checkpoint.view(), options)?;
-    let backend = (listed.serve)(checkpoint.clone(), scope);
-    let spec = Spec {
-        architecture: listed.architecture,
-        size: listed.size,
-        precision: Dtype::Bf16,
-        chips: listed.chips,
-        input: backend.input_width(),
-        output: backend.output_width(),
-    };
+    let listed = registry::select(candidates, checkpoint.view(), options)?;
     Ok(Encoder {
-        spec,
-        backend,
+        spec: Spec {
+            architecture: listed.architecture,
+            size: listed.size,
+            precision: Dtype::Bf16,
+            chips: listed.chips,
+            input: listed.calls.input,
+            output: listed.calls.output,
+        },
+        pack: listed.calls.pack,
+        root: (listed.calls.open)(checkpoint.clone(), listed.scope),
         _memory: PhantomData,
     })
 }
@@ -268,7 +253,7 @@ fn rows<Row: M>(tensor: &Tensor) -> Result<Rows<bf16, Row>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Audio, Clip, Image, Options, Spec, Vision};
+    use super::{Audio, Clip, Image, Options, Spec, Vision, rows};
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::{Dtype, Tensor, device, host};
@@ -388,17 +373,15 @@ mod tests {
         let hold = |shape: &[usize], dtype: Dtype| {
             Tensor::<device::Dram>::empty(&device, shape.to_vec(), dtype)
         };
-        let rows = hold(&[2, 4], Dtype::Bf16)?;
-        let image = Image::new(rows.clone(), vec![[0, 0], [1, 0]])?;
-        assert_eq!(image.patches::<m![4]>()?.len(), 2);
-        let clip = Clip::new(rows.clone())?;
-        assert_eq!(clip.frames::<m![4]>()?.len(), 2);
+        let media = hold(&[2, 4], Dtype::Bf16)?;
+        Image::new(media.clone(), vec![[0, 0], [1, 0]])?;
+        Clip::new(media.clone())?;
+        assert_eq!(rows::<m![4]>(&media)?.len(), 2);
 
         let refused = |error: Option<Error>| matches!(error, Some(Error::InvalidInput(_)));
-        assert!(refused(image.patches::<m![8]>().err()));
-        assert!(refused(clip.frames::<m![8]>().err()));
+        assert!(refused(rows::<m![8]>(&media).err()));
         for positions in [vec![[0, 0]], vec![[0, 0], [-1, 0]]] {
-            assert!(refused(Image::new(rows.clone(), positions).err()));
+            assert!(refused(Image::new(media.clone(), positions).err()));
         }
         for (shape, dtype) in [(&[2, 4][..], Dtype::F16), (&[2], Dtype::Bf16)] {
             let media = hold(shape, dtype)?;

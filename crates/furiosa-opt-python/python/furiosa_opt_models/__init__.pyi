@@ -190,24 +190,34 @@ class Audio(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(
-        self: Audio[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Clip]
-    ) -> builtins.list[Tensor[device.Dram]]:
+    def metadata(
+        self, inputs: collections.abc.Sequence[encoder.Clip]
+    ) -> encoder.Metadata[host.Dram]:
         r"""
-        The rows of each clip of `inputs`, `[frames, width]` BF16 in order, returned once the device
-        accepted the call; reading them waits for it.
+        Pack the call that embeds `inputs` on the host alone: another call may run on the device
+        meanwhile.
 
         Raises:
-            TypeError: This audio encoder is not in `device.Dram`.
-            ValueError: A frame is not of the model's samples, or the model or a tensor lies on
-                another device.
+            ValueError: A frame is not of the model's samples.
+        """
+    def forward(
+        self: Audio[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
+    ) -> builtins.list[Tensor[device.Dram]]:
+        r"""
+        The rows of each clip `metadata` packs, `[frames, width]` BF16 in order, returned once the
+        device accepted the call; reading them waits for it.
+
+        Raises:
+            TypeError: This audio encoder is not in `device.Dram`, or `metadata` is not.
+            ValueError: Another encoder packed `metadata`, or the model or a tensor lies on another
+                device.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self: Audio[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Clip]
+        self: Audio[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(device, inputs)`.
+        Alias for `forward(device, metadata)`.
         """
 
 @typing.final
@@ -336,32 +346,49 @@ class CausalLM(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(
+    def metadata(
         self: CausalLM[device.Dram],
-        device: Device,
+        sequences: collections.abc.Sequence[decoder.Sequence],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
-    ) -> Tensor[device.Dram]:
+    ) -> decoder.Metadata[host.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
-        rows' greedy token IDs, one-dimensional I32 in sequence order and then position order, once
-        the device accepted the call; reading them waits for it.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the host
+        alone: another call may run on the device meanwhile.
 
         Raises:
             TypeError: This causal language model is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
-                model, a cache or a tensor lies on another device.
-            NotImplementedError: The batch asks for what the model does not serve.
+            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            NotImplementedError: A sequence asks for what the model does not serve.
+        """
+    def forward(
+        self: CausalLM[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
+        on the `caches` it was packed on, returning the kept rows' greedy token IDs, one-dimensional
+        I32 in sequence order and then position order, once the device accepted the call; reading
+        them waits for it.
+
+        Raises:
+            TypeError: This causal language model is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
         self: CausalLM[device.Dram],
         device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, caches, batch)`.
+        Alias for `forward(device, input, metadata, caches)`.
         """
 
 @typing.final
@@ -490,32 +517,48 @@ class Classifier(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(
+    def metadata(
         self: Classifier[device.Dram],
-        device: Device,
+        sequences: collections.abc.Sequence[decoder.Sequence],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
-    ) -> Tensor[device.Dram]:
+    ) -> decoder.Metadata[host.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of `spec.cache` in order, returning
-        `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
-        accepted the call; reading them waits for it.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the host
+        alone: another call may run on the device meanwhile.
 
         Raises:
             TypeError: This sequence classifier is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
-                model, a cache or a tensor lies on another device.
-            NotImplementedError: The batch asks for what the model does not serve.
+            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            NotImplementedError: A sequence asks for what the model does not serve.
+        """
+    def forward(
+        self: Classifier[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
+        on the `caches` it was packed on, returning `[rows, columns]` FP32 scores of the kept rows
+        with the label columns first once the device accepted the call; reading them waits for it.
+
+        Raises:
+            TypeError: This sequence classifier is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
         self: Classifier[device.Dram],
         device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, caches, batch)`.
+        Alias for `forward(device, input, metadata, caches)`.
         """
 
 @typing.final
@@ -643,32 +686,49 @@ class Decoder(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def forward(
+    def metadata(
         self: Decoder[device.Dram],
-        device: Device,
+        sequences: collections.abc.Sequence[decoder.Sequence],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
-    ) -> Tensor[device.Dram]:
+    ) -> decoder.Metadata[host.Dram]:
         r"""
-        Run `batch` on `caches`, one for each of `spec.cache` in order, returning the kept
-        rows' hidden values, `[rows, hidden]` BF16 in sequence order and then position order, once
-        the device accepted the call; reading them waits for it.
+        Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the host
+        alone: another call may run on the device meanwhile.
 
         Raises:
             TypeError: This decoder is not in `device.Dram`.
-            ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
-                model, a cache or a tensor lies on another device.
-            NotImplementedError: The batch asks for what the model does not serve.
+            ValueError: The sequences break a rule of the call or exceed the model's limits.
+            NotImplementedError: A sequence asks for what the model does not serve.
+        """
+    def forward(
+        self: Decoder[device.Dram],
+        device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
+        caches: collections.abc.Sequence[decoder.Cache],
+    ) -> Tensor[device.Dram]:
+        r"""
+        Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
+        on the `caches` it was packed on, returning the kept rows' hidden values, `[rows, hidden]`
+        BF16 in sequence order and then position order, once the device accepted the call; reading
+        them waits for it.
+
+        Raises:
+            TypeError: This decoder is not in `device.Dram`, or `metadata` is not.
+            ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+                tensor lies on another device.
+            NotImplementedError: The input is one the model does not serve.
             RuntimeError: The device refuses the call.
         """
     def __call__(
         self: Decoder[device.Dram],
         device: Device,
+        input: decoder.Input,
+        metadata: decoder.Metadata[device.Dram],
         caches: collections.abc.Sequence[decoder.Cache],
-        batch: decoder.Batch,
     ) -> Tensor[device.Dram]:
         r"""
-        Alias for `forward(device, caches, batch)`.
+        Alias for `forward(device, input, metadata, caches)`.
         """
 
 @typing.final
@@ -867,6 +927,16 @@ class Diffusion(typing.Generic[_M]):
                 one in `device.Dram` or missing with one.
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
+        """
+    def metadata(
+        self: Diffusion[device.Dram], input: diffusion.Input
+    ) -> diffusion.Metadata[host.Dram]:
+        r"""
+        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
+
+        Raises:
+            TypeError: This diffusion pipeline is not in `device.Dram`.
+            ValueError: The pipeline refuses an operand of `input`.
         """
     def text(self) -> diffusion.Text[_M]:
         r"""
@@ -1281,22 +1351,33 @@ class Vision(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
+    def metadata(
+        self, inputs: collections.abc.Sequence[encoder.Image]
+    ) -> encoder.Metadata[host.Dram]:
+        r"""
+        Pack the call that embeds `inputs` on the host alone: another call may run on the device
+        meanwhile.
+
+        Raises:
+            ValueError: A patch is not of the model's features, or a position is outside those the
+                model places.
+        """
     def forward(
-        self: Vision[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Image]
+        self: Vision[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each image of `inputs`, `[patches, width]` BF16 in order, returned once the
+        The rows of each image `metadata` packs, `[patches, width]` BF16 in order, returned once the
         device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This vision encoder is not in `device.Dram`.
-            ValueError: A patch is not of the model's features, a position is outside those the
-                model places, or the model or a tensor lies on another device.
+            TypeError: This vision encoder is not in `device.Dram`, or `metadata` is not.
+            ValueError: Another encoder packed `metadata`, or the model or a tensor lies on another
+                device.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self: Vision[device.Dram], device: Device, inputs: collections.abc.Sequence[encoder.Image]
+        self: Vision[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(device, inputs)`.
+        Alias for `forward(device, metadata)`.
         """

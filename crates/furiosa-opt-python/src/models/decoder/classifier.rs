@@ -1,7 +1,6 @@
-//! Sequence classifier root (`Classifier`): a decoder that scores batches on caches.
+//! Sequence classifier root (`Classifier`): a decoder that scores the rows it keeps.
 
-use super::cache::Cache;
-use super::{Adapter, Batch, Quantization, Spec, decoder_options, forward_with};
+use super::{Adapter, Cache, Input, Metadata, Quantization, Sequence, Spec, decoder_options};
 use crate::Error;
 use crate::checkpoint::Checkpoint;
 use crate::models::{ModelMemory, Updates};
@@ -152,38 +151,59 @@ impl Classifier {
         self.0.overwrite(py, &updates, device)
     }
 
-    /// Run `batch` on `caches`, one for each of `spec.cache` in order, returning
-    /// `[rows, columns]` FP32 scores of the kept rows with the label columns first once the device
-    /// accepted the call; reading them waits for it.
+    /// Pack the call of `sequences` on `caches`, one for each of `spec.cache` in order, on the host
+    /// alone: another call may run on the device meanwhile.
     ///
     /// Raises:
     ///     TypeError: This sequence classifier is not in `device.Dram`.
-    ///     ValueError: The batch breaks a rule of the call or exceeds the model's limits, or the
-    ///         model, a cache or a tensor lies on another device.
-    ///     NotImplementedError: The batch asks for what the model does not serve.
+    ///     ValueError: The sequences break a rule of the call or exceed the model's limits.
+    ///     NotImplementedError: A sequence asks for what the model does not serve.
+    #[gen_stub(override_return_type(type_repr = "decoder.Metadata[host.Dram]"))]
+    fn metadata(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Sequence]", imports = ("collections.abc",)))]
+        sequences: Vec<PyRef<'_, Sequence>>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
+        caches: Vec<PyRef<'_, Cache>>,
+    ) -> Result<Metadata, Error> {
+        Metadata::pack(py, self.0.placed()?, &sequences, &caches)
+    }
+
+    /// Run the call `metadata` describes on `input`, which holds its sequences' rows in turn, and
+    /// on the `caches` it was packed on, returning `[rows, columns]` FP32 scores of the kept rows
+    /// with the label columns first once the device accepted the call; reading them waits for it.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is not in `device.Dram`, or `metadata` is not.
+    ///     ValueError: The input or the caches do not fit the metadata, or the model, a cache or a
+    ///         tensor lies on another device.
+    ///     NotImplementedError: The input is one the model does not serve.
     ///     RuntimeError: The device refuses the call.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
     fn forward(
         &self,
         py: Python<'_>,
         device: &Device,
+        input: &Input,
+        #[gen_stub(override_type(type_repr = "decoder.Metadata[device.Dram]"))] metadata: &Metadata,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
         mut caches: Vec<PyRefMut<'_, Cache>>,
-        batch: &Batch,
     ) -> Result<Tensor, Error> {
-        forward_with(py, self.0.placed()?, device, &mut caches, batch)
+        metadata.run(py, self.0.placed()?, device, input, &mut caches)
     }
 
-    /// Alias for `forward(device, caches, batch)`.
+    /// Alias for `forward(device, input, metadata, caches)`.
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram]"))]
     fn __call__(
         &self,
         py: Python<'_>,
         device: &Device,
+        input: &Input,
+        #[gen_stub(override_type(type_repr = "decoder.Metadata[device.Dram]"))] metadata: &Metadata,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[decoder.Cache]", imports = ("collections.abc",)))]
         caches: Vec<PyRefMut<'_, Cache>>,
-        batch: &Batch,
     ) -> Result<Tensor, Error> {
-        self.forward(py, device, caches, batch)
+        self.forward(py, device, input, metadata, caches)
     }
 }

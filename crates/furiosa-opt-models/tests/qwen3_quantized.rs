@@ -89,7 +89,7 @@ async fn token(device: &mut Device, tokens: Tensor) -> i32 {
 fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
-    for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+    for quantization in [Quantization::Fp8Tensor, Quantization::Fp8Channel] {
         let model = CausalLM::<host::Storage>::new(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
@@ -155,7 +155,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             precision(decoder::Options::new(), &stored),
             ("0.6B", Dtype::Bf16)
         );
-        for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
+        for quantization in [Quantization::Fp8Tensor, Quantization::Fp8Channel] {
             assert_eq!(
                 precision(online(quantization), &stored),
                 ("0.6B", Dtype::F8E4M3)
@@ -173,6 +173,6 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         refusal(decoder::Options::new(), &blocks),
         "Qwen3ForCausalLM"
     );
-    let quantized = refusal(online(Quantization::Fp8PerTensor), &blocks);
+    let quantized = refusal(online(Quantization::Fp8Tensor), &blocks);
     assert_eq!(quantized, "config.json:quantization_config");
 }

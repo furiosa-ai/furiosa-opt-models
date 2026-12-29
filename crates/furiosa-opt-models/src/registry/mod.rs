@@ -1,14 +1,16 @@
 //! The registry: the implementations of each kind of model, by the architecture a checkpoint names.
 //!
-//! - A [`Candidate`] implements one architecture at one size: `matches` says whether it serves a
-//!   checkpoint, from its config and tensor names alone, and `serve` builds it. Each kind of root
-//!   has a table of its own.
+//! - A [`Candidate`] implements one architecture at one size: `check` refuses a checkpoint it does
+//!   not serve as the options ask, from its config and tensor names alone, and `calls` builds it
+//!   and runs it. Each kind of root has a table of its own.
 //! - [`select`] picks the one candidate of a table that serves a checkpoint. An architecture the
 //!   table does not list is `Unsupported`.
+//! - A root holds the model it opens as an [`erased`] one.
 
 mod decoder;
 mod diffusion;
 mod encoder;
+pub(crate) mod erased;
 
 pub(crate) use decoder::DECODERS;
 pub(crate) use diffusion::DIFFUSIONS;
@@ -23,28 +25,30 @@ use serde_json::Value;
 /// `base_model_prefix`.
 const PREFIX: &str = "model";
 
-/// Checks that a candidate serves a checkpoint and returns the prefix its tensors are read under.
-type Matcher = fn(View<'_>) -> Result<&'static str, Error>;
+/// Refuses a checkpoint that a candidate does not serve as the options ask.
+type Check<Options> = fn(View<'_>, &Options) -> Result<(), Error>;
 
-/// One implementation of an architecture, which `serve` builds.
+/// One implementation of an architecture, opened by `Options` and run by its `Calls`.
 #[derive(Debug)]
-pub(crate) struct Candidate<Serve> {
+pub(crate) struct Candidate<Options, Calls> {
     pub(crate) architecture: &'static str,
     /// The size, as the hub spells it.
     pub(crate) size: &'static str,
     pub(crate) chips: usize,
-    matches: Matcher,
-    pub(crate) serve: Serve,
+    /// The prefix a checkpoint it serves stores its tensors under.
+    pub(crate) scope: &'static str,
+    check: Check<Options>,
+    pub(crate) calls: Calls,
 }
 
-/// The one of `candidates` that serves `source` as `options` ask, with the prefix its tensors are
-/// read under. Its architecture is the one `options` name, else the first of those the checkpoint
-/// names that the table lists.
-pub(crate) fn select<Serve>(
-    candidates: &'static [Candidate<Serve>],
+/// The one of `candidates` that serves `source` as `asked`. Its architecture is the one the options
+/// name, else the first of those the checkpoint names that the table lists.
+pub(crate) fn select<Asked: AsRef<Options>, Calls>(
+    candidates: &'static [Candidate<Asked, Calls>],
     source: View<'_>,
-    options: &Options,
-) -> Result<(&'static Candidate<Serve>, &'static str), Error> {
+    asked: &Asked,
+) -> Result<&'static Candidate<Asked, Calls>, Error> {
+    let options: &Options = asked.as_ref();
     if options.chips == Some(0) {
         return Err(Error::InvalidInput(
             "chips: a model loads onto at least one chip".into(),
@@ -64,8 +68,8 @@ pub(crate) fn select<Serve>(
     };
     let (mut served, mut refused) = (Vec::new(), Vec::new());
     for candidate in candidates.iter().filter(|other| other.architecture == name) {
-        match (candidate.matches)(source) {
-            Ok(scope) => served.push((candidate, scope)),
+        match (candidate.check)(source, asked) {
+            Ok(()) => served.push(candidate),
             Err(refusal) => refused.push(refusal),
         }
     }
@@ -73,7 +77,7 @@ pub(crate) fn select<Serve>(
         name: name.into(),
         reason,
     };
-    let (candidate, scope) = match served.as_slice() {
+    let candidate = match served.as_slice() {
         &[chosen] => chosen,
         [] if refused.len() == 1 => return Err(refused.remove(0)),
         [] => {
@@ -84,7 +88,7 @@ pub(crate) fn select<Serve>(
             )));
         }
         several => {
-            let sizes: Vec<_> = several.iter().map(|(chosen, _)| chosen.size).collect();
+            let sizes: Vec<_> = several.iter().map(|chosen| chosen.size).collect();
             return Err(invalid(format!(
                 "implementations of sizes {} all serve the checkpoint",
                 sizes.join("; ")
@@ -99,7 +103,7 @@ pub(crate) fn select<Serve>(
                 candidate.size, candidate.chips
             ),
         }),
-        _ => Ok((candidate, scope)),
+        _ => Ok(candidate),
     }
 }
 
@@ -136,9 +140,9 @@ mod tests {
     use serde_json::json;
 
     /// Serves the checkpoints whose config's `size` is `size` or `every`.
-    fn sized(source: View<'_>, size: &str) -> Result<&'static str, Error> {
+    fn sized(source: View<'_>, size: &str) -> Result<(), Error> {
         match source.config()["size"].as_str() {
-            Some(found) if found == size || found == "every" => Ok(""),
+            Some(found) if found == size || found == "every" => Ok(()),
             _ => Err(Error::InvalidData {
                 name: "config.json:size".into(),
                 reason: format!("not {size}"),
@@ -146,27 +150,30 @@ mod tests {
         }
     }
 
-    static SIZES: [Candidate<()>; 3] = [
+    static SIZES: [Candidate<Options, ()>; 3] = [
         Candidate {
             architecture: "Causal",
             size: "small",
             chips: 2,
-            matches: |source| sized(source, "small"),
-            serve: (),
+            scope: "",
+            check: |source, _| sized(source, "small"),
+            calls: (),
         },
         Candidate {
             architecture: "Causal",
             size: "large",
             chips: 2,
-            matches: |source| sized(source, "large"),
-            serve: (),
+            scope: "",
+            check: |source, _| sized(source, "large"),
+            calls: (),
         },
         Candidate {
             architecture: "Lone",
             size: "small",
             chips: 1,
-            matches: |source| sized(source, "small"),
-            serve: (),
+            scope: "",
+            check: |source, _| sized(source, "small"),
+            calls: (),
         },
     ];
 
@@ -175,8 +182,7 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
-        select(&SIZES, checkpoint.view(), options)
-            .map(|(chosen, _)| (chosen.architecture, chosen.size))
+        select(&SIZES, checkpoint.view(), options).map(|chosen| (chosen.architecture, chosen.size))
     }
 
     /// The one candidate that matches the config is chosen; a config none serves is refused with

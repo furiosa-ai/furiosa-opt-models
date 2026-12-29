@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import ExitStack
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
-from unittest.mock import patch
 
 import safetensors
 import safetensors.torch
@@ -26,7 +25,7 @@ from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.diffusion.inputs import FRAMES, transformer_inputs
+from furiosa_opt_vllm.diffusion.inputs import FRAMES, Conditioning, transformer_inputs
 
 
 class Component(Protocol):
@@ -157,13 +156,18 @@ class AudioDecoderAdapter(Adapter):
 class TransformerAdapter(Adapter):
     """Expose the denoiser call contract supported by its framework module."""
 
+    def __init__(self, component: Component, skeleton: nn.Module, npu: engine.Device) -> None:
+        super().__init__(component, skeleton, npu)
+        self.conditioning = Conditioning()
+
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
         if args:
             raise TypeError("transformer takes forward keyword arguments")
         step = transformer_inputs(**kwargs)
         component = cast("engine.diffusion.Denoiser", self.component)
-        output = component.forward(self.npu, step.to_device(self.npu))
+        metadata = self.conditioning.of(step, component, self.npu)
+        output = component.forward(self.npu, step.to_device(self.npu), metadata)
         return step.select(output, self.npu)
 
 
@@ -184,7 +188,7 @@ def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[s
                 raise ValueError(f"building {path} runs checkpoint code; pass trust_remote_code")
             remote = cast("type[Pretrained]", get_class_from_dynamic_module(reference, str(path)))
             _ = stack.enter_context(
-                patch.object(remote, "from_pretrained", partial(skeleton, remote.from_pretrained))
+                replaced(remote, "from_pretrained", partial(skeleton, remote.from_pretrained))
             )
         _ = stack.enter_context(torch.device("meta"))
         resolved = copy(od_config)
@@ -244,6 +248,19 @@ def compose(
     return pipeline
 
 
+@contextmanager
+def replaced(owner: object, name: str, value: object) -> Iterator[None]:
+    """Set `owner`'s attribute `name` to `value` until exit; an inherited one is inherited again."""
+    own = {name: vars(owner)[name]} if name in vars(owner) else {}
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        delattr(owner, name)
+        for original in own.values():
+            setattr(owner, name, original)
+
+
 def skeleton(from_pretrained: Callable[[str], nn.Module], path: str, /) -> nn.Module:
     """Run checkpoint code that builds a module, on meta tensors and without reading weights."""
     # TODO(upstream): checkpoint `from_pretrained` reads every weight with no option to skip them;
@@ -253,9 +270,9 @@ def skeleton(from_pretrained: Callable[[str], nn.Module], path: str, /) -> nn.Mo
     imports = [name for name, value in vars(module).items() if value is load_file]
     with ExitStack() as stack:
         _ = stack.enter_context(torch.device("meta"))
-        _ = stack.enter_context(patch.object(safetensors.torch, "load_file", shapes))
+        _ = stack.enter_context(replaced(safetensors.torch, "load_file", shapes))
         for name in imports:
-            _ = stack.enter_context(patch.object(module, name, shapes))
+            _ = stack.enter_context(replaced(module, name, shapes))
         built = from_pretrained(path)
     # The framework moves the module next, and meta tensors cannot move.
     for child in built.modules():

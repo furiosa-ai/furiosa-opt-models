@@ -138,25 +138,25 @@ def test_encoder_embeds_each_item_as_transformers_does(
             def host(call: list[engine.Tensor[engine.device.Dram]]) -> list[torch.Tensor]:
                 return [torch.from_numpy(rows.to_host(device).numpy()) for rows in call]
 
-            vision = vision_encoder.forward(
-                device,
+            vision_metadata = vision_encoder.metadata(
                 [
                     engine.encoder.Image(
                         engine.Tensor.from_dlpack(p.to(torch.bfloat16)).to_device(device),
                         xy.tolist(),
                     )
                     for p, xy in images
-                ],
-            )
-            audio = audio_encoder.forward(
-                device,
+                ]
+            ).to_device(device)
+            vision = vision_encoder.forward(device, vision_metadata)
+            audio_metadata = audio_encoder.metadata(
                 [
                     engine.encoder.Clip(
                         engine.Tensor.from_dlpack(frames.to(torch.bfloat16)).to_device(device)
                     )
                     for frames in clips
-                ],
-            )
+                ]
+            ).to_device(device)
+            audio = audio_encoder.forward(device, audio_metadata)
             return host(vision), host(audio)
 
         with Device.open(1) as device, device.bind():

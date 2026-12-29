@@ -1,422 +1,402 @@
 //! The decoders, one per size and stored form of its projections, and the checkpoints each serves.
 
-use super::{Candidate, Matcher, PREFIX};
+use super::{Candidate, Check, PREFIX};
 use crate::Error;
-use crate::checkpoint::config::Refusal;
-use crate::checkpoint::config::decoder::{self as config, Projections};
-use crate::checkpoint::config::quantization::Scheme;
-use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer, View};
-use crate::models::decoder::{Args, Calls, ErasedDecoder, Held, Kind, serve};
+use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window};
+use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
+use crate::models::decoder::{Args, Calls, Held, Kind, Options};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{
-    self, BlockScaled, ChannelScaled, Chunks, Columns, Dense, Shape, Tiling, Windows, llama,
-    mistral, qwen3,
+    self, Columns, llama, mistral,
+    qwen3::{self, BlockScaled, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B},
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
+use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
 use furiosa_opt_std::prelude::*;
 
-/// Builds a decoder of a checkpoint's weights under a prefix, tiled and quantized as asked.
-pub(crate) type Serve =
-    fn(Tiling, Checkpoint, &'static str, Option<Quantization>) -> Box<dyn ErasedDecoder>;
+const LLAMA: Config = Config {
+    epsilon: llama::EPSILON,
+    tied: false,
+    window: Window::Absent,
+    rotary: Spectrum::Configured,
+};
+const QWEN: Config = Config {
+    epsilon: qwen3::EPSILON,
+    tied: true,
+    window: Window::Disabled,
+    rotary: Spectrum::Configured,
+};
+const UNTIED: Config = Config {
+    tied: false,
+    ..QWEN
+};
 
-type Qwen3_0_6B = qwen3::Dimensions<1024, 3072, 16, 2, 2048, Windows<256>>;
-type Qwen3_1_7B = qwen3::Dimensions<2048, 6144, 16, 2, 2048, Windows<256>>;
-type Qwen3_4B = qwen3::Dimensions<2560, 9728, 32, 4, 4096, Windows<256>>;
-/// The shared context its checkpoint declares, by choice: its call's 192 tiles would hold 96
-/// windows a row, and more windows take more tiles, a kernel change to measure.
-type Qwen3_8B = qwen3::Dimensions<4096, 12288, 32, 4, 4096, Chunks>;
-
-/// NVFP4 Llama 3.1 8B whose projections tile by a call's rows, and the form whose bits no other row
-/// of a call changes.
-const LLAMA_TILED: [Candidate<Serve>; 2] = [
-    quantized::<
-        llama::tiled::ForCausalLM<llama::tiled::Adaptive>,
-        llama::Dimensions,
-        { llama::DEPTH },
-    >("LlamaForCausalLM", "8B", llama_nvfp4),
-    quantized::<
-        llama::tiled::ForCausalLM<llama::tiled::Invariant>,
-        llama::Dimensions,
-        { llama::DEPTH },
-    >("LlamaForCausalLM", "8B", llama_nvfp4),
-];
-
-/// Every decoder.
-pub(crate) const DECODERS: &[Candidate<Serve>] = &[
-    Candidate {
-        serve: |tiling, checkpoint, scope, quantization| {
-            let [adaptive, invariant] = &LLAMA_TILED;
-            let tiled = match tiling {
-                Tiling::Adaptive => adaptive,
-                Tiling::Fixed => invariant,
-            };
-            (tiled.serve)(tiling, checkpoint, scope, quantization)
-        },
-        ..LLAMA_TILED[0]
-    },
-    quantized::<llama::TokenScaledForCausalLM, llama::Dimensions, { llama::DEPTH }>(
+pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
+    quantized::<llama::ForCausalLM<false>, { llama::CONFIG }, { llama::DEPTH }>(
         "LlamaForCausalLM",
         "8B",
-        llama_channel_scaled,
+        llama_nvfp4::<false>,
+    ),
+    quantized::<llama::ForCausalLM<true>, { llama::CONFIG }, { llama::DEPTH }>(
+        "LlamaForCausalLM",
+        "8B",
+        llama_nvfp4::<true>,
+    ),
+    quantized::<llama::TokenScaledForCausalLM, { llama::CONFIG }, { llama::DEPTH }>(
+        "LlamaForCausalLM",
+        "8B",
+        |source, _| {
+            admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(Quantization::Fp8Channel))
+        },
     ),
     causal::<
-        llama::LlamaForCausalLM<llama::Dimensions, Dense<llama::Dimensions>, { llama::DEPTH }>,
-        llama::Dimensions,
+        llama::LlamaForCausalLM<
+            { llama::CONFIG },
+            llama::Dense<{ llama::CONFIG }>,
+            { llama::DEPTH },
+        >,
+        { llama::CONFIG },
         { llama::DEPTH },
-    >(
-        "LlamaForCausalLM",
-        "8B",
-        llama_dense::<llama::Dimensions, { llama::DEPTH }>,
-    ),
+    >("LlamaForCausalLM", "8B", dense::<{ llama::CONFIG }>),
     causal::<
         mistral::paged::MistralForCausalLM<
-            mistral::paged::Dimensions,
-            Dense<mistral::paged::Dimensions>,
+            { mistral::paged::CONFIG },
+            llama::Dense<{ mistral::paged::CONFIG }>,
             32,
         >,
-        mistral::paged::Dimensions,
+        { mistral::paged::CONFIG },
         32,
     >(
         "MistralForCausalLM",
         "Mistral-7B",
-        llama_dense::<mistral::paged::Dimensions, 32>,
+        dense::<{ mistral::paged::CONFIG }>,
     ),
-    causal::<qwen3::Qwen3ForCausalLM<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28, true>, Qwen3_0_6B, 28>(
+    causal::<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28, true>, QWEN3_0_6B, 28>(
         "Qwen3ForCausalLM",
         "0.6B",
-        qwen3_dense::<Qwen3_0_6B, 28, true>,
+        |source, _| admit::<QWEN3_0_6B>(source, QWEN, Projections::Dense),
     ),
-    causal::<qwen3::Qwen3ForCausalLM<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28, true>, Qwen3_1_7B, 28>(
+    causal::<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28, true>, QWEN3_1_7B, 28>(
         "Qwen3ForCausalLM",
         "1.7B",
-        qwen3_dense::<Qwen3_1_7B, 28, true>,
+        |source, _| admit::<QWEN3_1_7B>(source, QWEN, Projections::Dense),
     ),
-    causal::<qwen3::Qwen3ForCausalLM<Qwen3_4B, Dense<Qwen3_4B>, 36, true>, Qwen3_4B, 36>(
+    causal::<qwen3::Qwen3ForCausalLM<QWEN3_4B, Dense<QWEN3_4B>, 36, true>, QWEN3_4B, 36>(
         "Qwen3ForCausalLM",
         "4B",
-        qwen3_dense::<Qwen3_4B, 36, true>,
+        |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::Dense),
     ),
-    causal::<qwen3::Qwen3ForCausalLM<Qwen3_8B, Dense<Qwen3_8B>, 36, false>, Qwen3_8B, 36>(
+    causal::<qwen3::Qwen3ForCausalLM<QWEN3_8B, Dense<QWEN3_8B>, 36, false>, QWEN3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
-        qwen3_dense::<Qwen3_8B, 36, false>,
+        |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Dense),
     ),
-    quantized::<qwen3::Qwen3ForCausalLM<Qwen3_8B, BlockScaled<Qwen3_8B>, 36, false>, Qwen3_8B, 36>(
+    quantized::<qwen3::Qwen3ForCausalLM<QWEN3_8B, BlockScaled<QWEN3_8B>, 36, false>, QWEN3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
-        qwen3_block_scaled,
+        |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Stored(Quantization::FP8_BLOCK)),
     ),
     quantized::<
-        qwen3::Qwen3ForCausalLM<Qwen3_0_6B, ChannelScaled<Qwen3_0_6B>, 28, true>,
-        Qwen3_0_6B,
+        qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>,
+        QWEN3_0_6B,
         28,
-    >(
-        "Qwen3ForCausalLM",
-        "0.6B",
-        qwen3_quantized_at_load::<Qwen3_0_6B, 28, true>,
-    ),
+    >("Qwen3ForCausalLM", "0.6B", |source, _| {
+        admit::<QWEN3_0_6B>(source, QWEN, Projections::AtLoad)
+    }),
     quantized::<
-        qwen3::Qwen3ForCausalLM<Qwen3_1_7B, ChannelScaled<Qwen3_1_7B>, 28, true>,
-        Qwen3_1_7B,
+        qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>,
+        QWEN3_1_7B,
         28,
-    >(
-        "Qwen3ForCausalLM",
-        "1.7B",
-        qwen3_quantized_at_load::<Qwen3_1_7B, 28, true>,
-    ),
-    quantized::<qwen3::Qwen3ForCausalLM<Qwen3_4B, ChannelScaled<Qwen3_4B>, 36, true>, Qwen3_4B, 36>(
+    >("Qwen3ForCausalLM", "1.7B", |source, _| {
+        admit::<QWEN3_1_7B>(source, QWEN, Projections::AtLoad)
+    }),
+    quantized::<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>, QWEN3_4B, 36>(
         "Qwen3ForCausalLM",
         "4B",
-        qwen3_quantized_at_load::<Qwen3_4B, 36, true>,
+        |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::AtLoad),
     ),
-    base::<qwen3::Qwen3Model<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>, Qwen3_0_6B, 28>(
+    base::<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>, QWEN3_0_6B, 28>(
         "Qwen3Model",
         "0.6B",
-        qwen3_base::<Qwen3_0_6B, 28, true>,
+        "",
+        qwen3_base::<QWEN3_0_6B, true, false>,
     ),
-    base::<qwen3::Qwen3Model<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28>, Qwen3_1_7B, 28>(
+    base::<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>, QWEN3_0_6B, 28>(
         "Qwen3Model",
-        "1.7B",
-        qwen3_base::<Qwen3_1_7B, 28, true>,
-    ),
-    base::<qwen3::Qwen3Model<Qwen3_4B, Dense<Qwen3_4B>, 36>, Qwen3_4B, 36>(
-        "Qwen3Model",
-        "4B",
-        qwen3_base::<Qwen3_4B, 36, true>,
-    ),
-    base::<qwen3::Qwen3Model<Qwen3_8B, Dense<Qwen3_8B>, 36>, Qwen3_8B, 36>(
-        "Qwen3Model",
-        "8B",
-        qwen3_base::<Qwen3_8B, 36, false>,
-    ),
-    classifier::<
-        qwen3::Qwen3ForSequenceClassification<Qwen3_0_6B, Dense<Qwen3_0_6B>, 28>,
-        Qwen3_0_6B,
-        28,
-    >(
-        "Qwen3ForSequenceClassification",
         "0.6B",
-        qwen3_dense::<Qwen3_0_6B, 28, true>,
+        PREFIX,
+        qwen3_base::<QWEN3_0_6B, true, true>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>, QWEN3_1_7B, 28>(
+        "Qwen3Model",
+        "1.7B",
+        "",
+        qwen3_base::<QWEN3_1_7B, true, false>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>, QWEN3_1_7B, 28>(
+        "Qwen3Model",
+        "1.7B",
+        PREFIX,
+        qwen3_base::<QWEN3_1_7B, true, true>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
+        "Qwen3Model",
+        "4B",
+        "",
+        qwen3_base::<QWEN3_4B, true, false>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
+        "Qwen3Model",
+        "4B",
+        PREFIX,
+        qwen3_base::<QWEN3_4B, true, true>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
+        "Qwen3Model",
+        "8B",
+        "",
+        qwen3_base::<QWEN3_8B, false, false>,
+    ),
+    base::<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
+        "Qwen3Model",
+        "8B",
+        PREFIX,
+        qwen3_base::<QWEN3_8B, false, true>,
     ),
     classifier::<
-        qwen3::Qwen3ForSequenceClassification<Qwen3_1_7B, Dense<Qwen3_1_7B>, 28>,
-        Qwen3_1_7B,
+        qwen3::Qwen3ForSequenceClassification<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>,
+        QWEN3_0_6B,
         28,
-    >(
-        "Qwen3ForSequenceClassification",
-        "1.7B",
-        qwen3_dense::<Qwen3_1_7B, 28, true>,
-    ),
-    classifier::<qwen3::Qwen3ForSequenceClassification<Qwen3_4B, Dense<Qwen3_4B>, 36>, Qwen3_4B, 36>(
+    >("Qwen3ForSequenceClassification", "0.6B", |source, _| {
+        admit::<QWEN3_0_6B>(source, QWEN, Projections::Dense)
+    }),
+    classifier::<
+        qwen3::Qwen3ForSequenceClassification<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>,
+        QWEN3_1_7B,
+        28,
+    >("Qwen3ForSequenceClassification", "1.7B", |source, _| {
+        admit::<QWEN3_1_7B>(source, QWEN, Projections::Dense)
+    }),
+    classifier::<qwen3::Qwen3ForSequenceClassification<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
         "Qwen3ForSequenceClassification",
         "4B",
-        qwen3_dense::<Qwen3_4B, 36, true>,
+        |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::Dense),
     ),
-    classifier::<qwen3::Qwen3ForSequenceClassification<Qwen3_8B, Dense<Qwen3_8B>, 36>, Qwen3_8B, 36>(
+    classifier::<qwen3::Qwen3ForSequenceClassification<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
         "Qwen3ForSequenceClassification",
         "8B",
-        qwen3_dense::<Qwen3_8B, 36, false>,
+        |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Dense),
     ),
 ];
 
-/// A causal model `D` of `N` layers over axes `S`, whose dense projections run adapters.
-const fn causal<D, S, const N: usize>(
+/// A causal model `D` of dimensions `C` and `N` layers, whose dense projections run adapters.
+const fn causal<D, const C: decoder::Config, const N: usize>(
     architecture: &'static str,
     size: &'static str,
-    matches: Matcher,
-) -> Candidate<Serve>
+    check: Check<Options>,
+) -> Candidate<Options, Calls>
 where
-    S: Shape,
     D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, S, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
-    decoder::Adapter<S, N, Dram>:
-        Transfer<In<Dram> = decoder::Adapter<S, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<S, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<S, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
-    for<'t> [decoder::Layer<Held<'t, S>>; N]:
-        TryFrom<Vec<decoder::Layer<Held<'t, S>>>> + DeviceSend,
+        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
+    decoder::Adapter<C, N, Dram>:
+        Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    for<'t> [decoder::Layer<Held<'t, C>>; N]:
+        TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D: Module<
-            Args<'i, 'a, 's, 'b, S, [decoder::Layer<Held<'t, S>>; N], decoder::Tokens>,
+            Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], decoder::Tokens>,
             Output = (),
         >,
 {
+    let calls =
+        Calls::adapted::<D, C, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(Kind::Tokens);
     Candidate {
         architecture,
         size,
-        chips: Calls::<D>::adapted::<S, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(
-            Kind::Tokens,
-        )
-        .chips,
-        matches,
-        serve: |tiling, checkpoint, scope, quantization| {
-            let calls = Calls::<D>::adapted::<S, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(
-                Kind::Tokens,
-            );
-            serve(calls, tiling, checkpoint, scope, quantization)
-        },
+        chips: calls.chips,
+        scope: "",
+        check,
+        calls,
     }
 }
 
-/// A causal model `D` of `N` layers over axes `S`, whose quantized projections run no adapter.
-const fn quantized<D, S, const N: usize>(
+/// A causal model `D` of dimensions `C` and `N` layers, whose quantized projections run no adapter.
+const fn quantized<D, const C: decoder::Config, const N: usize>(
     architecture: &'static str,
     size: &'static str,
-    matches: Matcher,
-) -> Candidate<Serve>
+    check: Check<Options>,
+) -> Candidate<Options, Calls>
 where
-    S: Shape,
     D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, S, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
 {
+    let calls =
+        Calls::plain::<D, C, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(Kind::Tokens);
     Candidate {
         architecture,
         size,
-        chips: Calls::<D>::plain::<S, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(
-            Kind::Tokens,
-        )
-        .chips,
-        matches,
-        serve: |tiling, checkpoint, scope, quantization| {
-            let calls = Calls::<D>::plain::<S, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(
-                Kind::Tokens,
-            );
-            serve(calls, tiling, checkpoint, scope, quantization)
-        },
+        chips: calls.chips,
+        scope: "",
+        check,
+        calls,
     }
 }
 
-/// A base model `D` of `N` layers over axes `S`, whose dense projections run adapters.
-const fn base<D, S, const N: usize>(
+/// A base model `D` of dimensions `C` and `N` layers that a checkpoint stores under `scope`; its
+/// dense projections run adapters.
+const fn base<D, const C: decoder::Config, const N: usize>(
     architecture: &'static str,
     size: &'static str,
-    matches: Matcher,
-) -> Candidate<Serve>
+    scope: &'static str,
+    check: Check<Options>,
+) -> Candidate<Options, Calls>
 where
-    S: Shape,
     D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, S, [decoder::Layer; N], decoder::Values<S>>, Output = ()>,
-    decoder::Adapter<S, N, Dram>:
-        Transfer<In<Dram> = decoder::Adapter<S, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<S, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<S, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
-    for<'t> [decoder::Layer<Held<'t, S>>; N]:
-        TryFrom<Vec<decoder::Layer<Held<'t, S>>>> + DeviceSend,
+        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Values<C>>, Output = ()>,
+    decoder::Adapter<C, N, Dram>:
+        Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    for<'t> [decoder::Layer<Held<'t, C>>; N]:
+        TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D: Module<
-            Args<'i, 'a, 's, 'b, S, [decoder::Layer<Held<'t, S>>; N], decoder::Values<S>>,
+            Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], decoder::Values<C>>,
             Output = (),
         >,
 {
+    let calls = Calls::adapted::<
+        D,
+        C,
+        bf16,
+        m![{ Symbol<decoder::Hidden<C>> }],
+        m![{ Symbol<decoder::Capacity> }, { Symbol<decoder::Hidden<C>> }],
+        N,
+    >(Kind::Hidden);
     Candidate {
         architecture,
         size,
-        chips: Calls::<D>::adapted::<
-            S,
-            bf16,
-            m![{ Symbol<<S as Shape>::Hidden> }],
-            m![{ Symbol<decoder::Capacity> }, { Symbol<<S as Shape>::Hidden> }],
-            N,
-        >(Kind::Hidden)
-        .chips,
-        matches,
-        serve: |tiling, checkpoint, scope, quantization| {
-            let calls = Calls::<D>::adapted::<
-                S,
-                bf16,
-                m![{ Symbol<<S as Shape>::Hidden> }],
-                m![{ Symbol<decoder::Capacity> }, { Symbol<<S as Shape>::Hidden> }],
-                N,
-            >(Kind::Hidden);
-            serve(calls, tiling, checkpoint, scope, quantization)
-        },
+        chips: calls.chips,
+        scope,
+        check,
+        calls,
     }
 }
 
-/// A sequence classifier `D` of `N` layers over axes `S`; it runs no adapter.
-const fn classifier<D, S, const N: usize>(
+/// A sequence classifier `D` of dimensions `C` and `N` layers; it runs no adapter.
+const fn classifier<D, const C: decoder::Config, const N: usize>(
     architecture: &'static str,
     size: &'static str,
-    matches: Matcher,
-) -> Candidate<Serve>
+    check: Check<Options>,
+) -> Candidate<Options, Calls>
 where
-    S: Shape,
     D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, S, [decoder::Layer; N], decoder::Scores>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Scores>, Output = ()>,
 {
+    let calls = Calls::plain::<
+        D,
+        C,
+        f32,
+        m![{ Symbol<Columns> }],
+        m![{ Symbol<decoder::Capacity> }, { Symbol<Columns> }],
+        N,
+    >(Kind::Scores);
     Candidate {
         architecture,
         size,
-        chips: Calls::<D>::plain::<
-            S,
-            f32,
-            m![{ Symbol<Columns> }],
-            m![{ Symbol<decoder::Capacity> }, { Symbol<Columns> }],
-            N,
-        >(Kind::Scores)
-        .chips,
-        matches,
-        serve: |tiling, checkpoint, scope, quantization| {
-            let calls = Calls::<D>::plain::<
-                S,
-                f32,
-                m![{ Symbol<Columns> }],
-                m![{ Symbol<decoder::Capacity> }, { Symbol<Columns> }],
-                N,
-            >(Kind::Scores);
-            serve(calls, tiling, checkpoint, scope, quantization)
-        },
+        chips: calls.chips,
+        scope: "",
+        check,
+        calls,
     }
 }
 
-/// The prefix a checkpoint's root has, once its config passes `checked` and it holds
-/// `projections`.
-fn matched(
+fn admit<const C: decoder::Config>(
     source: View<'_>,
-    checked: Result<(), Refusal>,
+    config: Config,
     projections: Projections,
-) -> Result<&'static str, Error> {
-    checked.map_err(|refusal| refusal.at(source.config_name()))?;
-    projections.admits(source).map(|()| "")
+) -> Result<(), Error> {
+    config
+        .check::<C>(source.config())
+        .map_err(|refusal| refusal.at(source.config_name()))?;
+    projections.admits(source)
 }
 
-/// Matches a BF16 Qwen3 with a head, stored from the checkpoint's root.
-fn qwen3_dense<S: Shape, const N: usize, const TIED: bool>(
+fn qwen3_base<const C: decoder::Config, const TIED: bool, const NESTED: bool>(
     source: View<'_>,
-) -> Result<&'static str, Error> {
-    let checked = config::qwen3::<S, N, TIED>(source.config());
-    matched(source, checked, Projections::Dense)
-}
-
-/// Matches a BF16 Qwen3 whose projections the load quantizes.
-fn qwen3_quantized_at_load<S: Shape, const N: usize, const TIED: bool>(
-    source: View<'_>,
-) -> Result<&'static str, Error> {
-    let checked = config::qwen3::<S, N, TIED>(source.config());
-    matched(source, checked, Projections::AtLoad)
-}
-
-fn qwen3_block_scaled(source: View<'_>) -> Result<&'static str, Error> {
-    let checked = config::qwen3::<Qwen3_8B, 36, false>(source.config());
-    matched(source, checked, Projections::Stored(Scheme::Block))
-}
-
-/// Matches a Qwen3 base model, stored from the checkpoint's root or under `PREFIX`, never both.
-fn qwen3_base<S: Shape, const N: usize, const TIED: bool>(
-    source: View<'_>,
-) -> Result<&'static str, Error> {
-    qwen3_dense::<S, N, TIED>(source)?;
-    match (
-        source.contains("embed_tokens.weight"),
-        source.contains("model.embed_tokens.weight"),
-    ) {
-        (true, true) => Err(Error::InvalidData {
-            name: "embed_tokens.weight".into(),
-            reason: format!("the checkpoint holds a base model at its root and under {PREFIX}"),
-        }),
-        (false, true) => Ok(PREFIX),
-        _ => Ok(""),
+    _: &Options,
+) -> Result<(), Error> {
+    admit::<C>(source, Config { tied: TIED, ..QWEN }, Projections::Dense)?;
+    let invalid = |name: &str, reason: String| Error::InvalidData {
+        name: name.into(),
+        reason,
+    };
+    let (root, nested) = ("embed_tokens.weight", "model.embed_tokens.weight");
+    match (source.contains(root), source.contains(nested)) {
+        (true, true) => Err(invalid(
+            root,
+            format!("the checkpoint holds a base model at its root and under {PREFIX}"),
+        )),
+        (false, true) if !NESTED => Err(invalid(
+            nested,
+            format!("the checkpoint holds the base model under {PREFIX}"),
+        )),
+        (_, false) if NESTED => Err(invalid(
+            nested,
+            format!("the checkpoint holds no base model under {PREFIX}"),
+        )),
+        _ => Ok(()),
     }
 }
 
-/// Matches a BF16 model of Llama's tree, whose rotary table is unscaled.
-fn llama_dense<S: Shape, const N: usize>(source: View<'_>) -> Result<&'static str, Error> {
-    let config = source.config();
-    let checked = config::llama::<S, N>(config).and_then(|()| config::unscaled(config));
-    matched(source, checked, Projections::Dense)
+fn dense<const C: decoder::Config>(source: View<'_>, _: &Options) -> Result<(), Error> {
+    let config = Config {
+        rotary: Spectrum::Unscaled,
+        ..LLAMA
+    };
+    admit::<C>(source, config, Projections::Dense)
 }
 
-fn llama_channel_scaled(source: View<'_>) -> Result<&'static str, Error> {
-    let checked = config::llama::<llama::Dimensions, { llama::DEPTH }>(source.config());
-    matched(source, checked, Projections::Stored(Scheme::ChannelToken))
-}
-
-fn llama_nvfp4(source: View<'_>) -> Result<&'static str, Error> {
-    let checked = config::llama::<llama::Dimensions, { llama::DEPTH }>(source.config());
-    matched(source, checked, Projections::Stored(Scheme::Nvfp4))
+fn llama_nvfp4<const INVARIANT: bool>(source: View<'_>, options: &Options) -> Result<(), Error> {
+    admit::<{ llama::CONFIG }>(
+        source,
+        LLAMA,
+        Projections::Stored(Quantization::nvfp4(Activations::Bf16, ScalePoint::Late)),
+    )?;
+    if options.batch_invariant != INVARIANT {
+        return Err(Error::Unsupported {
+            name: "batch_invariant".into(),
+            reason: "another form of the projections serves the option".into(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::select;
     use super::*;
+    use crate::checkpoint::Checkpoint;
     use crate::{Dtype, Tensor, host};
     use serde_json::{Value, json};
 
@@ -429,17 +409,13 @@ mod tests {
                 "Qwen3ForSequenceClassification" => Kind::Scores,
                 _ => Kind::Tokens,
             };
-            for tiling in [Tiling::Adaptive, Tiling::Fixed] {
-                let decoder = (listed.serve)(tiling, Checkpoint::default(), "", None);
-                assert_eq!(
-                    decoder.kind(),
-                    expected,
-                    "{} {}",
-                    listed.architecture,
-                    listed.size
-                );
-            }
-            assert_eq!(listed.chips, 1);
+            assert_eq!(
+                (listed.calls.kind, listed.chips),
+                (expected, 1),
+                "{} {}",
+                listed.architecture,
+                listed.size
+            );
         }
     }
 
@@ -460,20 +436,29 @@ mod tests {
                 "vocab_size": 151936
             })
         };
-        let scope = |config: Value, names: &[&str]| {
+        let holding = |config: Value, names: &[&str]| {
             let stored =
                 Tensor::<host::Storage>::from_bytes(vec![0; 2], vec![1], Dtype::Bf16).unwrap();
             let tensors = names.iter().map(|&name| (name.to_owned(), stored.clone()));
-            let source = Checkpoint {
+            Checkpoint {
                 configs: [("config.json".into(), config)].into(),
                 tensors: tensors.collect(),
-            };
-            qwen3_base::<Qwen3_0_6B, 28, true>(source.view())
+            }
+        };
+        let options = Options::new().architecture("Qwen3Model");
+        let scope = |names: &[&str]| {
+            let source = holding(published(), names);
+            select(DECODERS, source.view(), &options).map(|listed| listed.scope)
+        };
+        let check = |config, names: &[&str]| {
+            qwen3_base::<QWEN3_0_6B, true, false>(holding(config, names).view(), &options)
         };
         let root = "embed_tokens.weight";
         let nested = "model.embed_tokens.weight";
-        assert_eq!(scope(published(), &[root]).unwrap(), "");
-        assert_eq!(scope(published(), &[nested]).unwrap(), "model");
+        assert_eq!(scope(&[]).unwrap(), "");
+        assert_eq!(scope(&[root]).unwrap(), "");
+        assert_eq!(scope(&[nested]).unwrap(), "model");
+        assert!(scope(&[root, nested]).is_err());
         let both = "the checkpoint holds a base model at its root and under model";
         let mut windowed = published();
         windowed["use_sliding_window"] = json!(true);
@@ -481,15 +466,15 @@ mod tests {
         wide["hidden_size"] = json!(1000);
         for (refused, expected) in [
             (
-                scope(published(), &[root, nested]),
+                check(published(), &[root, nested]),
                 format!("invalid {root}: {both}"),
             ),
             (
-                scope(windowed, &[]),
+                check(windowed, &[]),
                 "unsupported config.json: use_sliding_window: found true, compiled false".into(),
             ),
             (
-                scope(wide, &[]),
+                check(wide, &[]),
                 "unsupported config.json: hidden_size: found 1000, compiled 1024".into(),
             ),
         ] {
@@ -504,7 +489,8 @@ mod tests {
         }
     }
 
-    /// Adaptive and invariant NVFP4 Llama 3.1 8B tilings admit the pinned ModelOpt checkpoint.
+    /// The pinned ModelOpt checkpoint opens the adaptive form of NVFP4 Llama 3.1 8B, or the
+    /// batch-invariant one when the options ask for it.
     #[test]
     fn admits_the_pinned_modelopt_checkpoint() {
         let config: Value = serde_json::from_str(
@@ -535,6 +521,12 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
-        assert_eq!(llama_nvfp4(source.view()).unwrap(), "");
+        for (options, form) in [
+            (Options::new(), &DECODERS[0]),
+            (Options::new().batch_invariant(), &DECODERS[1]),
+        ] {
+            let listed = select(DECODERS, source.view(), &options).unwrap();
+            assert!(std::ptr::eq(listed, form));
+        }
     }
 }

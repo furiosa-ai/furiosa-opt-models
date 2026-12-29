@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::attention::full::{
     HeadNorm, Joined as FullJoined, Joint, Projection, UnitDivision, head,
@@ -22,16 +21,32 @@ use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::{HostReader, Target, load_host, load_host_const, ready_vec};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader};
-use crate::tensor::{Dtype, dtype};
+use crate::checkpoint::load::{HostReader, Layers, Target};
+use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
+use crate::tensor::{Dtype, TensorView, dtype};
 
-impl<P: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for RmsNorm<Width, EPSILON, Chips, P>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
+load_tree! {
+    RmsNorm<Width, EPSILON, Chips, P> [
+        P: Load, Width: AxisName, const EPSILON: usize, Chips: M,
+    ],
+    AdaptiveRms<Width, EPSILON, Chips, T> [
+        T: Load, Width: AxisName, const EPSILON: usize, Chips: M,
+    ],
+    FinalNorm<Width, EPSILON, Chips, T> [T: Load, Width: AxisName, const EPSILON: usize, Chips: M],
+    PerRow<Norm> [Norm: Load],
+    Factorized<Table> [Table: Load],
+    Rotary<Head, Rotated, D, Chips> [Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M],
+    Component<T> [T: Load],
+    Coefficients<Rotated, Chips, T> [T: Load, Rotated: AxisName, Chips: M],
+    Attention<Heads, Scale, STRATEGY, FLASH> [
+        Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash,
+    ],
+    UnitDivision<Head, EPSILON> [Head: AxisName, const EPSILON: usize],
+    Causal<Placement, Query, LocalKv, Groups, Head, SCALE> [
+        Placement: M, Query: AxisName, LocalKv: AxisName, Groups: AxisName, Head: AxisName,
+        const SCALE: usize,
+    ],
+    Split<Width, KvHeads, Groups, Head> [Width, KvHeads, Groups, Head],
 }
 
 // UnitRmsNorm
@@ -44,11 +59,9 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                load_host_const(l, |_| {
-                    Ok(ready_vec::<bf16, m![{ Chips }, { m![Width] }]>(vec![
-                        bf16::from_f32(1.0);
-                        Chips::SIZE * Width::SIZE
-                    ]))
+                l.constant(|_| {
+                    let ones = vec![bf16::from_f32(1.0); Chips::SIZE * Width::SIZE];
+                    Ok(Reader::ready(ones).host::<m![{ Chips }, { m![Width] }]>())
                 })
             })
             .map(|ones| Self(RmsNorm::new(ones)))
@@ -69,36 +82,13 @@ where
             let bias = children.ask(l.field("bias", "bias", W::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                load_host_const(l, |_| {
-                    Ok(ready_vec::<f32, m![{ m![1] }, { m![1] }]>(vec![
-                        f32::from_bits(EPSILON as u32),
-                    ]))
+                l.constant(|_| {
+                    Ok(Reader::ready(vec![f32::from_bits(EPSILON as u32)])
+                        .host::<m![{ m![1] }, { m![1] }]>())
                 })
             })?;
             Ok(Self::new(weight, bias, epsilon))
         })
-    }
-}
-
-impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<T: Load, Width: AxisName, const EPSILON: usize, Chips: M> Load
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Norm: Load> Load for PerRow<Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -111,7 +101,7 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
     let (name, (dtype, shape)) = loader.header()?;
     let rows = loader.vocab_rows(shape, Vocabulary::SIZE)?;
-    Checkpoint::admit_bf16(dtype, &name)?;
+    TensorView::admit_bf16(dtype, &name)?;
     if shape != [rows, Hidden::SIZE] {
         return Err(Error::InvalidData {
             name,
@@ -122,10 +112,10 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
         });
     }
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
         let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
-        let table = match Checkpoint::bf16(&view, &name)? {
+        let table = match view.bf16(&name)? {
             Cow::Owned(mut table) => {
                 table.resize(total, 0);
                 table
@@ -152,46 +142,10 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                load_host(l, embedding_table::<Vocabulary, Hidden>)
+                l.leaf(embedding_table::<Vocabulary, Hidden>)
             })
             .map(Self::new)
         })
-    }
-}
-
-impl<Table: Load> Load for Factorized<Table> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
-    for Rotary<Head, Rotated, D, Chips>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-// SplitHalf (Transfer only; decoder.rs owns config-derived TableIn Load)
-
-impl<T: Load> Load for Component<T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<T: Load, Rotated: AxisName, Chips: M> Load for Coefficients<Rotated, Chips, T> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -218,34 +172,12 @@ impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips },
 where
     T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
-    fn load_with(
+    fn fill(
         loader: &mut Loader<'_>,
-        mut parse: impl FnMut(
-            &mut Loader<'_>,
-        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
+        layers: Layers<'_, HostReader<f32, m![{ Chips }, { m![Head] }]>>,
     ) -> Result<Self, Error> {
-        load_host::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
-            let reader = parse(l)?;
-            Ok(Arc::new(move || {
-                Ok(replicate_gain::<Head, Chips>(reader()?))
-            }))
-        })
-        .map(Self::new)
-    }
-
-    fn load_const(
-        loader: &mut Loader<'_>,
-        build: impl FnOnce(
-            &mut Loader<'_>,
-        ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, Error>,
-    ) -> Result<Self, Error> {
-        load_host_const::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
-            let reader = build(l)?;
-            Ok(Arc::new(move || {
-                Ok(replicate_gain::<Head, Chips>(reader()?))
-            }))
-        })
-        .map(Self::new)
+        let gains = layers.map(|gain| gain.map(replicate_gain::<Head, Chips>));
+        T::fill(loader, gains).map(Self::new)
     }
 }
 
@@ -270,7 +202,7 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
         )));
     }
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
         let values = Checkpoint::floats(&view).expect("float dtype admitted above");
         let mut ordered = vec![0.0_f32; Head::SIZE];
@@ -290,14 +222,12 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let weight = l.field("weight", "weight", |l| {
-                load_host(l, head_gain::<Head, Rotated, Chips>)
+                l.leaf(head_gain::<Head, Rotated, Chips>)
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                load_host_const(l, |_| {
-                    Ok(ready_vec::<f32, m![{ Chips }, { m![1] }]>(vec![
-                        f32::from_bits(EPSILON as u32);
-                        Chips::SIZE
-                    ]))
+                l.constant(|_| {
+                    let values = vec![f32::from_bits(EPSILON as u32); Chips::SIZE];
+                    Ok(Reader::ready(values).host::<m![{ Chips }, { m![1] }]>())
                 })
             })?;
             Ok(Self {
@@ -341,11 +271,11 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
             "shape {shape:?}, expected {layout} QKV shape {expected:?}"
         )));
     }
-    Checkpoint::admit_bf16(dtype, &name)?;
+    TensorView::admit_bf16(dtype, &name)?;
     let stored = loader.stored(&name);
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let view = stored.view();
-        let data = Checkpoint::bf16(&view, &name)?;
+        let data = view.bf16(&name)?;
         let src: &[u8] = &data;
         let (count, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
         let fill = move |first: usize, image: &mut [u8]| {
@@ -395,9 +325,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "qkv_proj.weight", |l| {
-                load_host(l, |l| {
-                    joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated)
-                })
+                l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated))
             })
             .map(Self::new)
         })
@@ -415,39 +343,11 @@ where
         loader.strict(|l| {
             l.field("0", "", |l| {
                 l.field("0", "qkv_proj.weight", |l| {
-                    load_host(l, |l| {
-                        joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Sharded)
-                    })
+                    l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Sharded))
                 })
             })
             .map(|linear| Self(Projection::new(linear)))
         })
-    }
-}
-
-impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }
 
@@ -502,7 +402,7 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }
     for (part, stored_dtype, _) in &parts {
         match held {
-            Dtype::Bf16 => Checkpoint::admit_bf16(*stored_dtype, part)?,
+            Dtype::Bf16 => TensorView::admit_bf16(*stored_dtype, part)?,
             _ if *stored_dtype == held => {}
             _ => {
                 return Err(Error::InvalidData {
@@ -516,13 +416,13 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
         let entry = loader.stored(&part);
         (part, entry)
     });
-    Ok(Arc::new(move || {
+    Ok(Reader::new(move || {
         let views: Vec<_> = stored.iter().map(|(_, entry)| entry.view()).collect();
         let data = views
             .iter()
             .zip(&stored)
             .map(|(view, (part, _))| match held {
-                Dtype::Bf16 => Checkpoint::bf16(view, part),
+                Dtype::Bf16 => view.bf16(part),
                 _ => Ok(Cow::Borrowed(view.data())),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -549,7 +449,8 @@ where
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
-            load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
+            l.leaf(join_packed::<KvHeads, S, D>)
+                .map(|tensor| Self(tensor, PhantomData))
         })
     }
 }

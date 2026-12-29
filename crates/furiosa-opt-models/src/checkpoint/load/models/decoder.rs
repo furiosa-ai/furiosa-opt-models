@@ -1,7 +1,6 @@
 //! [`Load`] implementations for decoder root structs and config-derived rotary tables.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use furiosa_opt_kernels::models::decoder::{
     BaseModel, Config, ForCausalLM, ForSequenceClassification, HeadNorm, ProjectedHeads, llama,
@@ -15,10 +14,20 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::config::rotary::Rotary;
-use crate::checkpoint::load::load_raw_const;
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
-use crate::checkpoint::{Children, Load, Loader};
+use crate::checkpoint::{Children, Load, Loader, Reader};
+
+load_tree! {
+    BaseModel<C, Body, Rotary, LAYERS, L> [
+        const C: Config, Body: Load, Rotary: Load, const LAYERS: usize, L,
+    ],
+    ForSequenceClassification<C, Inner, Score> [const C: Config, Inner: Load, Score: Load],
+    ProjectedHeads<Projection, View> [Projection: Load, View],
+    HeadNorm<Heads, Norm> [Heads: Load, Norm: Load],
+    llama::TokenScaledForCausalLM<Inner> [Inner: Load],
+    llama::ForCausalLM<BATCH_INVARIANT, Inner> [const BATCH_INVARIANT: bool, Inner: Load],
+}
 
 // ForCausalLM
 
@@ -52,41 +61,7 @@ impl<const C: Config, Inner: Load, Head: Load, const TIED: bool> Load
     }
 }
 
-impl<const C: Config, Body: Load, Rotary: Load, const LAYERS: usize, L> Load
-    for BaseModel<C, Body, Rotary, LAYERS, L>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<const C: Config, Inner: Load, Score: Load> Load
-    for ForSequenceClassification<C, Inner, Score>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Inner: Load> Load for llama::TokenScaledForCausalLM<Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-// llama::Calibration & ForCausalLM
+// llama::Calibration
 
 fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::Calibration, Error> {
     let mut children = Children::default();
@@ -112,12 +87,6 @@ impl Load for llama::Calibration {
     }
 }
 
-impl<const BATCH_INVARIANT: bool, Inner: Load> Load for llama::ForCausalLM<BATCH_INVARIANT, Inner> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
 // Config-derived SplitHalf rotary table
 
 impl<Head: AxisName, Position: AxisName> Load
@@ -132,24 +101,20 @@ impl<Head: AxisName, Position: AxisName> Load
             let frequencies = Rotary::read(source.config())
                 .and_then(Rotary::bind::<Head>)
                 .map_err(|refusal| refusal.at(source.config_name()))?;
-            let frequency = l.field("frequency", "", |l| {
-                load_raw_const::<bf16, _>(l, |_| {
-                    Ok(Arc::new(move || {
-                        let amplitude = f64::from(frequencies.amplitude());
-                        let pairs = frequencies.pairs();
-                        let table = (0..Position::SIZE).flat_map(|position| {
-                            pairs.iter().flat_map(move |&frequency| {
-                                let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
-                                [cos, -sin, sin, cos]
-                                    .map(|value| bf16::from_f32((amplitude * value) as f32))
-                            })
-                        });
-                        Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
-                    }))
-                })
-            })?;
+            let table = Reader::new(move || {
+                let amplitude = f64::from(frequencies.amplitude());
+                let pairs = frequencies.pairs();
+                let table = (0..Position::SIZE).flat_map(|position| {
+                    pairs.iter().flat_map(move |&frequency| {
+                        let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
+                        [cos, -sin, sin, cos]
+                            .map(|value| bf16::from_f32((amplitude * value) as f32))
+                    })
+                });
+                Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
+            });
             Ok(Self {
-                frequency,
+                frequency: Source::new([Some(table.bytes())]),
                 head: PhantomData,
             })
         })

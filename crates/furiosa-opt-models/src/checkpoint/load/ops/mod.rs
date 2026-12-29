@@ -1,5 +1,5 @@
 //! [`Load`](crate::checkpoint::Load) implementations for kernel ops.
 
 mod conv_misc;
-mod linear;
+pub(super) mod linear;
 mod norm_attn;

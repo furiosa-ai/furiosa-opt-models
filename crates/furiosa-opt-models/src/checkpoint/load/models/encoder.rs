@@ -7,6 +7,13 @@ use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
 
+load_tree! {
+    VisionEmbedder<Wide, Norm, Dense, Position> [
+        Wide: Load, Norm: Load, Dense: Load, Position: Load,
+    ],
+    MultimodalEmbedder<Norm, Projection> [Norm: Load, Projection: Load],
+}
+
 // Embedders
 
 impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, Audio> {
@@ -29,19 +36,5 @@ impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, A
             };
             children.node(node)
         })
-    }
-}
-
-impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
-    for VisionEmbedder<Wide, Norm, Dense, Position>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
     }
 }

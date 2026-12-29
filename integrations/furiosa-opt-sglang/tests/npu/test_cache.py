@@ -102,15 +102,11 @@ def follow_layout(checkpoint: str, revision: str) -> None:
         blocks: list[int], past: int, ids: list[int], keep: engine.decoder.Keep
     ) -> torch.Tensor:
         tokens = engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
-        batch = engine.decoder.Batch(
-            engine.decoder.Input.ids(tokens),
-            [
-                engine.decoder.Sequence(
-                    len(ids), past, [engine.decoder.cache.Table.Paged(blocks)], keep=keep
-                )
-            ],
-        )
-        return torch.as_tensor(loaded.forward(device, [storage], batch).to_host(device).numpy())
+        table = engine.decoder.cache.Table.Paged(blocks)
+        sequence = engine.decoder.Sequence(len(ids), past, [table], keep=keep)
+        metadata = loaded.metadata([sequence], [storage]).to_device(device)
+        output = loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage])
+        return torch.as_tensor(output.to_host(device).numpy())
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):

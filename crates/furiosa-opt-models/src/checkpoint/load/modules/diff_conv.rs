@@ -12,8 +12,20 @@ use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target, load_raw_pair, mapped};
+use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
+
+load_tree! {
+    DropExtra,
+    RowParallel<L, P> [L: Load, P: Parallelism],
+    Gathered<L, P, Strategy> [L: Load, P: Parallelism, Strategy],
+    Exchanged<L, P> [L: Load, P: Parallelism],
+    Branch<First, Norm, Activation, Second> [
+        First: Load, Norm: Load, Activation: Load, Second: Load,
+    ],
+    Stage<Layers, Resample> [Layers: Load, Resample: Load],
+    Stack<First, Layer, REPEATS> [First: Load, Layer: Load, const REPEATS: usize],
+}
 
 impl<
     Modulation: Load,
@@ -38,50 +50,6 @@ impl<
     }
 }
 
-impl Load for DropExtra {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism> Load for RowParallel<L, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism, Strategy> Load for Gathered<L, P, Strategy> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<L: Load, P: Parallelism> Load for Exchanged<L, P> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<First: Load, Norm: Load, Activation: Load, Second: Load> Load
-    for Branch<First, Norm, Activation, Second>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<Layers: Load, Resample: Load> Load for Stage<Layers, Resample> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
-impl<First: Load, Layer: Load, const REPEATS: usize> Load for Stack<First, Layer, REPEATS> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.tree(Self::build)
-    }
-}
-
 // AntiAliased
 
 fn filter_bands<Chips: M + 'static>(
@@ -94,8 +62,8 @@ fn filter_bands<Chips: M + 'static>(
         children.ask(loader.field("down", "downsample.lowpass.filter", |l| l.floats(&shape)))?;
     let (up, down) = children.node(up.zip(down))?;
     Ok((
-        mapped(up, |taps: Vec<f32>| upsampling(&taps).repeat(Chips::SIZE)),
-        mapped(down, |taps: Vec<f32>| lowpass(&taps).repeat(Chips::SIZE)),
+        up.map(|taps| upsampling(&taps).repeat(Chips::SIZE)),
+        down.map(|taps| lowpass(&taps).repeat(Chips::SIZE)),
     ))
 }
 
@@ -158,7 +126,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let bands = children.ask(load_raw_pair(l, filter_bands::<Chips>))?;
+            let bands = children.ask(l.leaf(filter_bands::<Chips>))?;
             let snake = children.ask(l.field("snake", "act", Snake::<C, Chips, I, F>::load))?;
             let ((up, down), snake) = children.node(bands.zip(snake))?;
             Ok(Self {

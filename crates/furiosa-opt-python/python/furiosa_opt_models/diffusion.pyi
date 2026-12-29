@@ -9,27 +9,19 @@ import typing_extensions
 import furiosa_opt_models
 
 __all__ = [
-    "Context",
     "Denoiser",
     "Embedder",
     "Head",
     "Input",
     "Latent",
     "Layer",
+    "Metadata",
     "Output",
     "Spec",
+    "Step",
     "Text",
     "Vae",
 ]
-
-@typing.final
-class Context:
-    r"""
-    Per-step conditioning and embedded-timestep context produced by `Embedder` and consumed by
-    `Layer` and `Head`.
-    """
-
-    ...
 
 _M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
 
@@ -53,27 +45,40 @@ class Denoiser(typing.Generic[_M]):
         r"""
         Output head stage view retaining this pipeline.
         """
-    def forward(
-        self: Denoiser[furiosa_opt_models.device.Dram],
-        device: furiosa_opt_models.Device,
-        input: Input,
-    ) -> Output:
+    def metadata(
+        self: Denoiser[furiosa_opt_models.device.Dram], input: Input
+    ) -> Metadata[furiosa_opt_models.host.Dram]:
         r"""
-        Evaluate one denoising step on `device`, computing every block.
+        Check `input`, what every denoising step of a request shares, and pack it on the host alone.
 
         Raises:
             TypeError: This denoiser is not in `device.Dram`.
-            ValueError: The pipeline refuses an operand of `input`, or lies on another device.
-            NotImplementedError: The pipeline does not serve `input.latent`.
+            ValueError: The pipeline refuses an operand of `input`.
+        """
+    def forward(
+        self: Denoiser[furiosa_opt_models.device.Dram],
+        device: furiosa_opt_models.Device,
+        step: Step,
+        metadata: Metadata[furiosa_opt_models.device.Dram],
+    ) -> Output:
+        r"""
+        Evaluate `step` of the request of `metadata` on `device`, computing every block.
+
+        Raises:
+            TypeError: This denoiser is not in `device.Dram`, or `metadata` is not.
+            ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
+                lies on another device.
+            NotImplementedError: The pipeline does not serve `step.latent`.
             RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Denoiser[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
-        input: Input,
+        step: Step,
+        metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> Output:
         r"""
-        Alias for `forward(device, input)`.
+        Alias for `forward(device, step, metadata)`.
         """
 
 @typing.final
@@ -86,24 +91,34 @@ class Embedder(typing.Generic[_M]):
     def forward(
         self: Embedder[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
-        input: Input,
-    ) -> tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]:
+        step: Step,
+        metadata: Metadata[furiosa_opt_models.device.Dram],
+    ) -> tuple[
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ]:
         r"""
-        Run the denoiser's embedding stage on `device`, returning `(hidden, context)`.
+        Run the denoiser's embedding stage on `device`, returning the joint hidden rows and the
+        embedded timesteps, `(hidden, time)`.
 
         Raises:
-            TypeError: This embedder is not in `device.Dram`.
-            ValueError: The pipeline refuses an operand of `input`, or lies on another device.
-            NotImplementedError: The pipeline does not serve `input.latent`.
+            TypeError: This embedder is not in `device.Dram`, or `metadata` is not.
+            ValueError: The pipeline refuses an operand of `step`, did not pack `metadata`, or
+                lies on another device.
+            NotImplementedError: The pipeline does not serve `step.latent`.
             RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Embedder[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
-        input: Input,
-    ) -> tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], Context]:
+        step: Step,
+        metadata: Metadata[furiosa_opt_models.device.Dram],
+    ) -> tuple[
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+    ]:
         r"""
-        Alias for `forward(device, input)`.
+        Alias for `forward(device, step, metadata)`.
         """
 
 @typing.final
@@ -117,64 +132,58 @@ class Head(typing.Generic[_M]):
         self: Head[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
         hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        context: Context,
+        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> Output:
         r"""
-        Project final `hidden` rows with `context` into velocity outputs on `device`.
+        Project final `hidden` rows with the step's embedded `time` into velocity outputs on
+        `device`.
 
         Raises:
-            TypeError: This head is not in `device.Dram`, or `hidden` is not in `device.Dram`.
-            ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
+            TypeError: This head or an argument is not in `device.Dram`.
+            ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
+                `metadata`, or an argument lies on another device.
             RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Head[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
         hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        context: Context,
+        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> Output:
         r"""
-        Alias for `forward(device, hidden, context)`.
+        Alias for `forward(device, hidden, time, metadata)`.
         """
 
 @typing.final
 class Input:
     r"""
-    Device operands of one denoising step.
+    What every denoising step of a request shares.
     """
-    @property
-    def time(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
-        r"""
-        Timestep tensor in `device.Dram`.
-        """
     @property
     def condition(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
         Conditioning tensor in `device.Dram`.
         """
-    @property
-    def latent(self) -> Latent:
-        r"""
-        Noisy latent operand in `device.Dram`.
-        """
     def __new__(
         cls,
         *,
-        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         condition: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        latent: Latent,
+        position: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
     ) -> Input:
         r"""
-        Hold the device-resident operands of one denoising step.
+        The prompt's encoded rows `condition` in `device.Dram`, and the `position` of each packed
+        row in `host.Dram`, which this copies.
 
         Raises:
-            TypeError: `time` or `condition` is not in `device.Dram`.
+            TypeError: `condition` is not in `device.Dram`, or `position` not in `host.Dram`.
         """
 
 @typing.final
 class Latent:
     r"""
-    Noisy latent operand of one denoising step, in device memory.
+    Noisy latents of one denoising step, in device memory.
     """
     @staticmethod
     def video(latent: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]) -> Latent:
@@ -200,10 +209,9 @@ class Latent:
     def audio_video(
         video: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
         audio: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        position: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
     ) -> Latent:
         r"""
-        Joint `video` and `audio` latents with packed `position` coordinates in `device.Dram`.
+        Joint `video` and `audio` latents in `device.Dram`.
 
         Raises:
             TypeError: A tensor is not in `device.Dram`.
@@ -221,24 +229,49 @@ class Layer(typing.Generic[_M]):
         self: Layer[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
         hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        context: Context,
+        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
-        Run this transformer block on `device` over `hidden` and `context`.
+        Run this transformer block on `device` over `hidden` and the step's embedded `time`.
 
         Raises:
-            TypeError: This layer is not in `device.Dram`, or `hidden` is not in `device.Dram`.
-            ValueError: `hidden` has another shape, dtype, or mapping, or lies on another device.
+            TypeError: This layer or an argument is not in `device.Dram`.
+            ValueError: `hidden` or `time` is no output of an earlier stage, another pipeline packed
+                `metadata`, or an argument lies on another device.
             RuntimeError: The device fails, or this thread already runs a call on it.
         """
     def __call__(
         self: Layer[furiosa_opt_models.device.Dram],
         device: furiosa_opt_models.Device,
         hidden: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
-        context: Context,
+        time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram],
+        metadata: Metadata[furiosa_opt_models.device.Dram],
     ) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
         r"""
-        Alias for `forward(device, hidden, context)`.
+        Alias for `forward(device, hidden, time, metadata)`.
+        """
+
+@typing.final
+class Metadata(typing.Generic[_M]):
+    r"""
+    The metadata of one request in the memory its type names, which `metadata` of the pipeline packs
+    and every denoising step of the request reads. It retains the pipeline.
+    """
+    @classmethod
+    def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
+    def to_device(
+        self: Metadata[furiosa_opt_models.host.Dram], device: furiosa_opt_models.Device
+    ) -> Metadata[furiosa_opt_models.device.Dram]:
+        r"""
+        Place this metadata on `device` and condition its prompt there, once for all of the
+        request's steps. The pipeline reserves device memory for one request's, so drop another's
+        first.
+
+        Raises:
+            TypeError: This metadata is already in `device.Dram`.
+            ValueError: The pipeline lies on another device.
+            RuntimeError: The device fails, or this thread already runs a call on it.
         """
 
 @typing.final
@@ -290,6 +323,31 @@ class Spec:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Step:
+    r"""
+    Device operands of one denoising step.
+    """
+    @property
+    def time(self) -> furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]:
+        r"""
+        Timestep tensor in `device.Dram`.
+        """
+    @property
+    def latent(self) -> Latent:
+        r"""
+        Noisy latents in `device.Dram`.
+        """
+    def __new__(
+        cls, *, time: furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], latent: Latent
+    ) -> Step:
+        r"""
+        Hold the timesteps `time` and the noisy `latent` of one denoising step.
+
+        Raises:
+            TypeError: `time` is not in `device.Dram`.
+        """
 
 @typing.final
 class Text(typing.Generic[_M]):

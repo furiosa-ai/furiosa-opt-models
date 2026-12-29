@@ -135,9 +135,9 @@ impl OnlineQuantizer {
         // One sibling's values at a time, and none while the weight's own are held.
         let mut largest = 0.0f32;
         for sibling in &*self.fused {
-            largest = largest.max(sibling()?);
+            largest = largest.max(sibling.read()?);
         }
-        let weight = (self.weight)()?;
+        let weight = self.weight.read()?;
         let scales = weight.scales(self.quantization, largest);
         Ok((weight, scales))
     }
@@ -148,11 +148,10 @@ impl QuantizedSource {
     pub(crate) fn load<In: AxisName, Out: AxisName>(
         loader: &mut Loader<'_>,
     ) -> Result<Self, Error> {
-        let source = loader.source();
-        if let Some(quantization) = source.quantization() {
+        if let Some(quantization) = loader.source().quantization() {
             return loader
                 .field("weight", "weight", |l| {
-                    let weight = source.unquantized::<In, Out>(l)?;
+                    let weight = l.unquantized::<In, Out>()?;
                     Ok(Self::Online(OnlineQuantizer {
                         quantization,
                         weight,
@@ -163,15 +162,15 @@ impl QuantizedSource {
         }
         let mut children = Children::default();
         let codes = children.ask(loader.field("weight", "weight", |l| {
-            source.host::<f8e4m3, m![Out, In], m![Out, In]>(l)
+            l.host::<f8e4m3, m![Out, In], m![Out, In]>()
         }))?;
         let scales = children.ask(loader.field("weight_scale", "weight_scale", |l| {
-            source.host::<f32, m![Out], m![Out]>(l)
+            l.host::<f32, m![Out], m![Out]>()
         }))?;
         let (codes, scales) = children.node(codes.zip(scales))?;
         Ok(Self::Stored {
-            codes: Arc::new(move || Ok(codes()?.into_vec())),
-            scales: Arc::new(move || Ok(scales()?.into_vec())),
+            codes: codes.map(|host| host.into_vec()),
+            scales: scales.map(|host| host.into_vec()),
         })
     }
 
@@ -180,7 +179,7 @@ impl QuantizedSource {
         Ok(match self {
             Self::Online(online) if online.quantization == Quantization::Fp8Tensor => {
                 Self::Online(OnlineQuantizer {
-                    fused: loader.source().fused(loader)?.into(),
+                    fused: loader.fused()?.into(),
                     ..online
                 })
             }
@@ -195,42 +194,37 @@ impl QuantizedSource {
             Self::Online(online) => {
                 let scaled = online.clone();
                 (
-                    Arc::new(move || {
+                    Reader::new(move || {
                         let (weight, scales) = online.read()?;
                         Ok(weight.codes(&scales))
                     }),
-                    Arc::new(move || Ok(scaled.read()?.1)),
+                    Reader::new(move || Ok(scaled.read()?.1)),
                 )
             }
         }
     }
 }
 
-impl View<'_> {
-    /// A reader of the finite `[Out, In]` float weight at `loader`'s current position.
-    pub(crate) fn unquantized<In: AxisName, Out: AxisName>(
-        &self,
-        loader: &mut Loader<'_>,
-    ) -> Result<Reader<Finite>, Error> {
-        let (name, (dtype, _)) = loader.header()?;
+impl Loader<'_> {
+    fn unquantized<In: AxisName, Out: AxisName>(&mut self) -> Result<Reader<Finite>, Error> {
+        let (name, (dtype, _)) = self.header()?;
         if !dtype.is_float() {
             return Err(Error::InvalidData {
                 name,
                 reason: format!("stored as {dtype}, a load quantizes BF16"),
             });
         }
-        let values = self.host::<f32, m![Out, In], m![Out, In]>(loader)?;
-        Ok(Arc::new(move || {
-            Finite::new(values()?.into_vec(), In::SIZE).ok_or_else(|| Error::InvalidData {
+        let values = self.host::<f32, m![Out, In], m![Out, In]>()?;
+        Ok(Reader::new(move || {
+            Finite::new(values.read()?.into_vec(), In::SIZE).ok_or_else(|| Error::InvalidData {
                 name: name.clone(),
                 reason: NOT_FINITE.into(),
             })
         }))
     }
 
-    /// Readers of the largest magnitude of each weight fused with the one `loader` is at.
-    fn fused(&self, loader: &mut Loader<'_>) -> Result<Vec<Reader<f32>>, Error> {
-        let name = loader.name();
+    fn fused(&mut self) -> Result<Vec<Reader<f32>>, Error> {
+        let name = self.name();
         let own = name.rsplit('.').next().unwrap_or_default();
         let group = FUSED.iter().find(|group| group.contains(&own));
         let siblings = group
@@ -239,8 +233,8 @@ impl View<'_> {
             .filter(|&&part| part != own);
         siblings
             .map(|part| {
-                let name = format!("{}.weight", loader.sibling(part));
-                loader.reader_of(
+                let name = format!("{}.weight", self.sibling(part));
+                self.reader_of(
                     name,
                     |dtype, _| match dtype.is_float() {
                         true => Ok(()),
@@ -315,8 +309,8 @@ pub(crate) fn fp8_channels_bf16<In: M + 'static, Out: M + 'static>(
 ) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<bf16>>), Error> {
     let (codes, scales) = fp8_channels::<In, Out>(loader)?;
     let name = loader.sibling("weight_scale");
-    let scales: Reader<Vec<bf16>> = Arc::new(move || {
-        let stored = scales()?;
+    let scales = Reader::new(move || {
+        let stored = scales.read()?;
         let scales: Vec<bf16> = stored.iter().map(|&scale| bf16::from_f32(scale)).collect();
         match scales
             .iter()
@@ -394,11 +388,12 @@ pub(crate) fn fp8_folded<In: M + 'static, Out: M + 'static>(
     let blocks = children.ask(fp8_grid::<In, Out>(loader, names))?;
     let (codes, blocks) = children.node(codes.zip(blocks))?;
     let (width, inputs, outputs) = (In::SIZE.div_ceil(GROUP), In::SIZE, Out::SIZE);
-    let grid = Arc::clone(&blocks);
-    let folded: Reader<Vec<f8e4m3>> = Arc::new(move || {
-        let blocks = grid()?;
+    let grid = blocks.clone();
+    let folded = Reader::new(move || {
+        let blocks = grid.read()?;
         let rows = largest(&blocks, width, outputs);
-        let folded = codes()?
+        let folded = codes
+            .read()?
             .iter()
             .enumerate()
             .map(|(index, &code)| {
@@ -410,7 +405,7 @@ pub(crate) fn fp8_folded<In: M + 'static, Out: M + 'static>(
             .collect();
         Ok(folded)
     });
-    let rows: Reader<Vec<f32>> = Arc::new(move || Ok(largest(&blocks()?, width, outputs)));
+    let rows = blocks.map(move |blocks| largest(&blocks, width, outputs));
     Ok((folded, rows))
 }
 
@@ -427,7 +422,7 @@ pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(
                 "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
             )),
         },
-        |view| Checkpoint::packed(view.data().repeat(C::SIZE)),
+        |view| TensorView::packed(view.data().repeat(C::SIZE)),
     )
 }
 

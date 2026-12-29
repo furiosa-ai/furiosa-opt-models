@@ -437,7 +437,7 @@ fn fill<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
     for (at, read) in layers.iter().enumerate() {
         let span = span(&buffer, at, layers.len());
         let moved = match read {
-            Some(read) => write_span(&read()?, &mut buffer, span, device),
+            Some(reader) => write_span(&reader.read()?, &mut buffer, span, device),
             None => {
                 let base = alias(base.expect("a full load holds every layer")).into_buffer();
                 base.slice(.., span.clone()).and_then(|kept| {
@@ -459,7 +459,7 @@ fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
 ) -> Result<HostLeaf<D, Chip, Element>, Error> {
     let layers = source.layers().iter().enumerate();
     let images = layers.map(|(at, read)| match read {
-        Some(read) => read().map(|image| Image::new(image, Chip::SIZE)),
+        Some(reader) => reader.read().map(|image| Image::new(image, Chip::SIZE)),
         None => Ok(base.expect("a full load holds every layer").layers()[at].clone()),
     });
     let images = images.collect::<Result<_, _>>()?;
@@ -638,7 +638,7 @@ impl<'a> Patch<'a, Dram, Delta> for OverwriteDram<'_> {
         let layers = source.layers();
         let mut buffer = alias(target).into_buffer();
         for (at, read) in layers.iter().enumerate() {
-            let Some(read) = read else {
+            let Some(reader) = read else {
                 continue;
             };
             let span = span(&buffer, at, layers.len());
@@ -649,7 +649,7 @@ impl<'a> Patch<'a, Dram, Delta> for OverwriteDram<'_> {
             if !self.written.insert(key) {
                 continue;
             }
-            write_span(&read()?, &mut buffer, span, self.device)?;
+            write_span(&reader.read()?, &mut buffer, span, self.device)?;
         }
         Ok(())
     }

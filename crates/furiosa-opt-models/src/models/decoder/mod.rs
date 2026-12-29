@@ -1,39 +1,41 @@
 //! Serve a decoder: each request appends tokens to one sequence in the cache, and a call of several
-//! requests returns the rows they keep once the device accepted its launches.
+//! requests returns the rows they keep once the device accepted its launch.
 //!
 //! - Row `i` of a request is position `p = past + i`; it writes position `p % B` of the block
 //!   `table[p / B]` of its paged cache and attends to `p + 1` positions, where `B` is the cache's
 //!   `block_size`.
-//! - `Batch::new` refuses operands that do not fit their sequences; `Packed::new` packs the call,
-//!   and refuses one its decoder does not serve as unsupported.
+//! - A call has three steps. `metadata` packs the sequences on the host alone: their positions,
+//!   cache slots, attention work and kept rows. `Metadata::to_device` places that in one transfer.
+//!   `forward` takes the call's token IDs and submits one launch, waiting for no transfer. So a
+//!   framework packs and places a call while the device runs the one before it.
+//! - `metadata` refuses sequences that break a rule or that the decoder does not serve, and
+//!   `forward` an input that does not fit them.
 //! - A call takes one `Cache` for each `cache::Spec` its spec lists, and each request a
-//!   `cache::Table` for each; it borrows the views its decoder keeps of them. Only a decoder that
-//!   keeps an embedding table on the host reads token IDs there.
+//!   `cache::Table` for each; it borrows the views its decoder keeps of them.
 //! - `Decoder`, `CausalLM` and `Classifier` each return one output: hidden values, token IDs or
 //!   scores. In `host::Storage` a root validates a checkpoint's config and `Options` without a
 //!   device; `to_host` stages kernel-layout weights in host memory, and `to_device` loads weights
 //!   onto a device, where the root runs calls against them.
 //! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
-//!   and `Packed::new` deduplicates shared adapters into the call's adapter slots.
-//! - A call is one launch: the host packs the rows' positions, cache slots, attention work and
-//!   selected rows, and the launch writes the selected rows' outputs in kept order.
+//!   and `metadata` deduplicates shared adapters into the call's adapter slots.
 
 mod adapters;
-mod backend;
-mod batch;
 pub mod cache;
+mod launch;
+mod metadata;
 mod model;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
+pub use metadata::{Layout, Metadata};
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
-pub(crate) use backend::{Args, Calls, ErasedDecoder, Held, serve};
+pub(crate) use launch::{Args, Calls, Held};
 
+use crate::Error;
 use crate::checkpoint::Quantization;
 use crate::models;
 use crate::tensor::{Dtype, Tensor};
-use furiosa_opt_kernels::models::decoder::Tiling;
 use std::marker::ConstParamTy;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -58,7 +60,7 @@ pub(crate) struct Limits {
     pub window: usize,
     /// Rows of a call, across its requests.
     pub rows: usize,
-    /// Multi-row requests per call when adaptive tiling uses separate prompt slots.
+    /// Multi-row requests per call, or none when each of their rows is a work item.
     pub prompt_slots: Option<usize>,
     /// The caches the calls take, in order.
     pub cache: Vec<cache::Spec>,
@@ -109,8 +111,8 @@ pub struct Spec {
     pub num_labels: Option<usize>,
 }
 
-/// Flat batch input: I32 token IDs `[tokens]`, token IDs of which some rows take embeddings
-/// instead, or BF16 embeddings `[tokens, hidden]`.
+/// The input of a call's rows, those of each sequence in turn: I32 token IDs `[tokens]`, token IDs
+/// of which some rows take embeddings instead, or BF16 embeddings `[tokens, hidden]`.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -123,8 +125,8 @@ pub enum Input {
     Embeddings(Tensor),
 }
 
-/// Flat position specification across a batch's appended tokens; explicit ones are I32
-/// `[tokens]` or `[sections, tokens]`.
+/// The positions of a sequence's appended rows: those after its `past` ones, or explicit I32
+/// `[len]` or `[sections, len]`.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub enum Position {
@@ -144,7 +146,7 @@ pub enum Mask {
     Custom(Tensor),
 }
 
-/// One sequence's slice of a flat [`Batch`].
+/// One sequence's part of a call.
 #[derive(Clone, Debug)]
 pub struct Sequence {
     /// Tokens the call appends.
@@ -153,18 +155,10 @@ pub struct Sequence {
     pub past: usize,
     /// The entries it reads and writes of each cache of the call, in order.
     pub cache: Vec<cache::Table>,
+    pub position: Position,
     pub mask: Mask,
     pub keep: Keep,
     pub adapter: Option<Adapter>,
-}
-
-/// Flat call batch pairing shared input and positions with per-sequence metadata: at least one
-/// sequence, and operands that hold exactly the sequences' tokens.
-#[derive(Clone, Debug)]
-pub struct Batch {
-    input: Input,
-    position: Position,
-    sequences: Vec<Sequence>,
 }
 
 /// Choices for building a decoder root; a choice the registry refuses is reported before any
@@ -173,7 +167,7 @@ pub struct Batch {
 pub struct Options {
     model: models::Options,
     kv_cache: Option<Dtype>,
-    tiling: Tiling,
+    pub(crate) batch_invariant: bool,
     quantization: Option<Quantization>,
     adapters: bool,
 }
@@ -213,7 +207,7 @@ impl Options {
     /// the rows beside it.
     pub fn batch_invariant(self) -> Self {
         Self {
-            tiling: Tiling::Fixed,
+            batch_invariant: true,
             ..self
         }
     }
@@ -233,237 +227,102 @@ impl Options {
             ..self
         }
     }
+
+    /// Whether the decoder `spec` describes is one these options ask for.
+    pub fn matches(&self, spec: &Spec) -> bool {
+        self.refusal(spec).is_none()
+    }
+
+    /// Why the decoder `spec` describes is not one these options ask for, by the first option it
+    /// does not meet.
+    fn refusal(&self, spec: &Spec) -> Option<Error> {
+        let Spec {
+            architecture, size, ..
+        } = spec;
+        let models::Options {
+            chips,
+            architecture: named,
+        } = &self.model;
+        let (name, reason) = if named.as_ref().is_some_and(|name| name != architecture) {
+            ("architecture", format!("the decoder is a {architecture}"))
+        } else if chips.is_some_and(|chips| chips != spec.chips) {
+            let reason = format!("the implementation runs on {} chips", spec.chips);
+            ("chips", reason)
+        } else if self.kv_cache.is_some_and(|dtype| dtype != spec.kv_cache) {
+            let reason = "every implementation caches keys and values in BF16";
+            ("kv_cache", reason.to_owned())
+        } else if self.adapters && spec.adapters.is_none() {
+            let reason = format!("the {architecture} {size} implementation takes no adapter");
+            ("adapters", reason)
+        } else if self.batch_invariant && spec.prompt_slots.is_some() {
+            let reason = "a row's bits change with the rows beside it".to_owned();
+            ("batch_invariant", reason)
+        } else if self.quantization.is_some() && spec.precision != Dtype::F8E4M3 {
+            let reason = format!("the projections are {}", spec.precision);
+            ("quantization", reason)
+        } else {
+            return None;
+        };
+        Some(Error::Unsupported {
+            name: name.into(),
+            reason,
+        })
+    }
+}
+
+impl AsRef<models::Options> for Options {
+    fn as_ref(&self) -> &models::Options {
+        &self.model
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::adapters::{SLOTS, tests::MockTree};
-    use super::batch::Packed;
     use super::*;
-    use crate::{Error, device, host};
-    use furiosa_opt_kernels::models::decoder::RANK;
-    use furiosa_opt_std::prelude::Topology;
 
-    /// The adapters a call of a dense BF16 decoder may run.
-    const ADAPTED: Option<AdapterLimits> = Some(AdapterLimits {
-        slots: SLOTS,
-        rank: RANK,
-    });
-
-    /// Flat batch operands and sequences share host/device storage on clone.
+    /// Options match a decoder that meets each of them, asked or not, and none that misses one.
     #[test]
-    fn clones_flat_batch() -> Result<(), Error> {
-        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let make = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
-
-        let host_tensor = Tensor::<host::Dram>::empty(vec![4], Dtype::I32)?;
-        let cloned_host = host_tensor.clone();
-        assert!(std::ptr::eq(cloned_host.bytes()?, host_tensor.bytes()?));
-        assert_eq!(cloned_host.shape(), [4]);
-        assert_eq!(cloned_host.dtype(), Dtype::I32);
-
-        let ids = make(vec![4], Dtype::I32)?;
-        let ids_addr = ids.buffer().addr();
-        let cloned_ids = ids.clone();
-        assert_eq!(cloned_ids.buffer().addr(), ids_addr);
-        assert_eq!(cloned_ids.shape(), [4]);
-        assert_eq!(cloned_ids.dtype(), Dtype::I32);
-
-        let embeddings = make(vec![2, 16], Dtype::Bf16)?;
-        let embeddings_addr = embeddings.buffer().addr();
-        let mixed = Input::Mixed {
-            ids: ids.clone(),
-            overrides: vec![(2, embeddings)],
-        };
-        assert!(matches!(
-            mixed.clone(),
-            Input::Mixed { ref overrides, .. }
-                if overrides.len() == 1
-                    && overrides[0].0 == 2
-                    && overrides[0].1.buffer().addr() == embeddings_addr
-        ));
-        assert!(matches!(
-            Input::Ids(ids.clone()).clone(),
-            Input::Ids(ref tensor) if tensor.buffer().addr() == ids_addr
-        ));
-        assert!(matches!(
-            Input::Embeddings(make(vec![2, 16], Dtype::Bf16)?).clone(),
-            Input::Embeddings(_)
-        ));
-
-        assert!(matches!(Position::default(), Position::Sequential));
-        assert!(matches!(
-            Position::Explicit(ids.clone()).clone(),
-            Position::Explicit(ref tensor) if tensor.buffer().addr() == ids_addr
-        ));
-
-        assert!(matches!(Mask::default(), Mask::Causal));
-        assert!(matches!(Mask::Full.clone(), Mask::Full));
-        assert!(matches!(
-            Mask::Spans(vec![0..4]).clone(),
-            Mask::Spans(ref spans) if spans.as_slice() == [0..4]
-        ));
-        assert!(matches!(
-            Mask::Custom(ids).clone(),
-            Mask::Custom(ref tensor) if tensor.buffer().addr() == ids_addr
-        ));
-
-        let adapter = Adapter::new(MockTree(42));
-        let sequence = Sequence {
-            len: NonZeroUsize::new(2).unwrap(),
-            past: 16,
-            cache: vec![cache::Table::Paged(vec![0, 1])],
-            mask: Mask::Causal,
-            keep: Keep::Last,
-            adapter: Some(adapter.clone()),
-        };
-        let batch = Batch::new(
-            mixed,
-            Position::Sequential,
-            vec![sequence.clone(), sequence],
-        )?;
-        let cloned_batch = batch.clone();
-        assert_eq!(cloned_batch.sequences.len(), 2);
-        assert_eq!(cloned_batch.sequences[0].len.get(), 2);
-        assert_eq!(cloned_batch.sequences[0].past, 16);
-        assert_eq!(
-            *cloned_batch.sequences[0]
-                .adapter
-                .as_ref()
-                .unwrap()
-                .of::<MockTree>()?,
-            MockTree(42)
-        );
-        Ok(())
-    }
-
-    /// Packing a flat batch deduplicates shared adapters into unique slots and refuses more than
-    /// `SLOTS` distinct adapters before any launch.
-    #[tokio::test]
-    async fn packs_batch_and_deduplicates_adapters() -> Result<(), Error> {
-        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let limits = Limits {
+    fn matches_the_spec_that_meets_every_option() {
+        let spec = Spec {
+            architecture: "Qwen3ForCausalLM",
+            size: "0.6B",
+            precision: Dtype::Bf16,
+            kv_cache: Dtype::Bf16,
+            chips: 1,
             window: 64,
             rows: 16,
-            prompt_slots: None,
-            cache: vec![cache::Spec::Paged {
-                layers: vec![0],
-                block_size: 16,
-                block_bytes: 64,
-                window: cache::Window::Full,
-            }],
-            adapters: ADAPTED,
+            prompt_slots: Some(8),
+            cache: Vec::new(),
+            adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
+            num_labels: None,
         };
-        let cache = Cache::new(&device, &limits.cache[0], 4)?;
-        let host_ids = Tensor::<host::Dram>::empty(vec![6], Dtype::I32)?;
-        let ids = host_ids.to_device(&mut device).await?;
-        let a1 = Adapter::new(MockTree(1));
-        let a2 = Adapter::new(MockTree(2));
-        let a3 = Adapter::new(MockTree(3));
-        let seq = |len: usize, block: u32, adapter: Option<Adapter>| Sequence {
-            len: NonZeroUsize::new(len).unwrap(),
-            past: 0,
-            cache: vec![cache::Table::Paged(vec![block])],
-            mask: Mask::Causal,
-            keep: Keep::Last,
-            adapter,
-        };
-
-        let shared = Batch::new(
-            Input::Ids(ids.clone()),
-            Position::Sequential,
-            vec![
-                seq(2, 0, Some(a1.clone())),
-                seq(1, 1, Some(a2.clone())),
-                seq(3, 2, Some(a1.clone())),
-            ],
-        )?;
-        let packed = Packed::<MockTree>::new(&shared, &limits, &[&cache])?;
-        assert_eq!(
-            packed.adapters().unwrap().held(),
-            [&MockTree(1), &MockTree(2)]
-        );
-        assert_eq!(packed.kept(), [2, 0, 5]);
-
-        let too_many = Batch::new(
-            Input::Ids(ids),
-            Position::Sequential,
-            vec![
-                seq(2, 0, Some(a1)),
-                seq(2, 1, Some(a2)),
-                seq(2, 2, Some(a3)),
-            ],
-        )?;
-        let error = Packed::<MockTree>::new(&too_many, &limits, &[&cache])
-            .err()
-            .expect("more than SLOTS distinct adapters must fail");
-        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
-        Ok(())
-    }
-
-    /// Packing refuses well-formed batches whose input, mask or cache table the decoder does not
-    /// serve, before any launch.
-    #[test]
-    fn refuses_unserved_batches() -> Result<(), Error> {
-        let device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-        let limits = Limits {
-            window: 64,
-            rows: 16,
+        let quantized = Spec {
+            precision: Dtype::F8E4M3,
             prompt_slots: None,
-            cache: vec![cache::Spec::Paged {
-                layers: vec![0],
-                block_size: 16,
-                block_bytes: 64,
-                window: cache::Window::Full,
-            }],
             adapters: None,
+            ..spec.clone()
         };
-        let cache = Cache::new(&device, &limits.cache[0], 4)?;
-        let make = |shape, dtype| Tensor::<device::Dram>::empty(&device, shape, dtype);
-        let seq = |mask: Mask, table: cache::Table| Sequence {
-            len: NonZeroUsize::new(2).unwrap(),
-            past: 4,
-            cache: vec![table],
-            mask,
-            keep: Keep::All,
-            adapter: None,
-        };
-        let paged = || cache::Table::Paged(vec![0]);
-        let recurrent = cache::Table::Recurrent {
-            read: Some(0),
-            write: vec![0],
-        };
-        let ids = Input::Ids(make(vec![2], Dtype::I32)?);
-        let embeddings = Input::Embeddings(make(vec![2, 16], Dtype::Bf16)?);
-        for (input, sequence, reason) in [
-            (
-                embeddings,
-                seq(Mask::Causal, paged()),
-                "embedding inputs are not served",
-            ),
-            (
-                ids.clone(),
-                seq(Mask::Full, paged()),
-                "full visibility masks are not served",
-            ),
-            (
-                ids.clone(),
-                seq(Mask::Spans(vec![0..2]), paged()),
-                "span visibility masks are not served",
-            ),
-            (
-                ids,
-                seq(Mask::Causal, recurrent),
-                "only paged cache tables are served",
-            ),
+        let asked = || Options::new().chips(1).architecture("Qwen3ForCausalLM");
+        let served = asked().kv_cache(Dtype::Bf16);
+        assert!(Options::new().matches(&spec) && Options::new().matches(&quantized));
+        assert!(served.matches(&spec) && served.matches(&quantized));
+        let quantizing = asked().quantization(Quantization::Fp8Tensor);
+        for (options, met, missed) in [
+            (asked().adapters(), &spec, &quantized),
+            (asked().batch_invariant(), &quantized, &spec),
+            (quantizing, &quantized, &spec),
         ] {
-            let batch = Batch::new(input, Position::Sequential, vec![sequence])?;
-            let refused = Packed::<()>::new(&batch, &limits, &[&cache]).err();
             assert!(
-                matches!(&refused, Some(Error::Unsupported { reason: found, .. }) if found == reason),
-                "{reason}: {refused:?}"
+                options.matches(met) && !options.matches(missed),
+                "{options:?}"
             );
         }
-        Ok(())
+        for options in [
+            asked().chips(2),
+            asked().architecture("Qwen3Model"),
+            asked().kv_cache(Dtype::F8E4M3),
+        ] {
+            assert!(!options.matches(&spec), "{options:?}");
+        }
     }
 }

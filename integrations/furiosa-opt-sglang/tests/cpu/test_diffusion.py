@@ -180,7 +180,15 @@ def test_transformer_adapter(
 ) -> None:
     captured: list[dict[str, object]] = []
 
+    placed: list[object] = []
+
     class _Step:
+        def prompt(self) -> object:
+            return captured[-1]["prompt_embeds"]
+
+        def input(self, dev: object) -> object:
+            return captured[-1]["prompt_embeds"]
+
         def to_device(self, dev: object) -> dict[str, object]:
             return {"dev": dev, **captured[-1]}
 
@@ -202,25 +210,37 @@ def test_transformer_adapter(
             audio=_FakeTensor(torch.tensor([0.5], dtype=torch.float32), on=device),
         )
     )
+
+    def _metadata(prompt: object) -> SimpleNamespace:
+        placed.append(prompt)
+        return SimpleNamespace(to_device=lambda _device: prompt)
+
+    component.metadata = _metadata
     transformer = _TransformerModule(component, device)
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
     positions = torch.zeros((1, 1, 3), dtype=torch.float32)
-    output = transformer(
+    call = dict(
         x=torch.zeros((1, 1, 96)),
         audio_x=torch.zeros((1, 1, 32)),
         img_position_ids=positions,
         block_token_tags=tags,
         block_combined_indices=torch.zeros((1,), dtype=torch.int64),
         local_embedding_layout={"unused": True},
+        prompt_embeds="first",
     )
+    output = transformer(**call)
     assert [velocity.tolist() for velocity in output] == [[0.25], [0.5]]
-    (((used, observed), options),) = component.calls
+    (((used, observed, metadata), options),) = component.calls
     assert used is device and not options
     assert observed["token_tags"] is tags
     assert observed["img_position_ids"].dtype == torch.float64
     assert "block_combined_indices" not in observed
     assert "local_embedding_layout" not in observed
+    assert metadata == "first"
+    _ = transformer(**call)
+    _ = transformer(**call | {"prompt_embeds": "second"})
+    assert placed == ["first", "second"]
 
     with pytest.raises(NotImplementedError, match="subblock_sparse_query_block_mask"):
         transformer(subblock_sparse_query_block_mask=object())

@@ -2,8 +2,8 @@
 
 use super::request::{HostRequest, Request};
 use super::{
-    AudioRows, HostWeights, Inputs, JointRows, KeySpans, TextRows, VideoRows, audio, condition,
-    denoiser, request, text, video, weights,
+    AudioRows, HostParameters, Inputs, JointRows, KeySpans, TextRows, VideoRows, audio, condition,
+    denoiser, parameters, request, text, video,
 };
 use crate::Error;
 use crate::checkpoint::View;
@@ -19,7 +19,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
-use std::sync::Arc;
 
 /// Loaded denoiser and decoder weights beside the partly streamed encoder.
 pub(super) struct Components {
@@ -33,10 +32,10 @@ pub(super) struct Components {
 impl Components {
     /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
     /// layers the memory that calls leave.
-    pub(super) fn place(host: HostWeights, device: &mut Device) -> Result<Self, Error> {
+    pub(super) fn place(host: HostParameters, device: &mut Device) -> Result<Self, Error> {
         Envelope::<JointRows, KeySpans>::new(Capacity::default())?
             .check_maximum::<TextRows, AudioRows, VideoRows>()?;
-        let HostWeights {
+        let HostParameters {
             inputs,
             denoiser: host_denoiser,
             video: host_video,
@@ -53,7 +52,7 @@ impl Components {
         denoiser::prime(device)?;
         let video = video::Decoder::new(video, device)?;
         let audio = audio::Decoder::new(audio, device)?;
-        // One component runs at a time, beside the request kept for the next step.
+        // One component runs at a time, beside the metadata of one request.
         let stage = condition::workspace_bytes(device, &denoiser)
             .max(denoiser::workspace_bytes(device))
             .max(video::Decoder::workspace_bytes(device))
@@ -91,29 +90,29 @@ impl Components {
         packing: Packing,
         positions: &[[f64; 3]],
         condition: &Tensor<device::Dram>,
-    ) -> Result<Arc<Request>, Error> {
+    ) -> Result<Request, Error> {
         let envelope = Envelope::new(Capacity::default())?;
         let theta = self.inputs.rope_theta;
         let host = HostRequest::new(&envelope, packing, positions, theta)?;
         let inputs = request::upload(host, device).await?;
         let text = condition::refine(&self.denoiser, device, packing, condition).await?;
-        Ok(Arc::new(Request {
+        Ok(Request {
             packing,
             inputs,
             text,
-        }))
+        })
     }
 
     /// Parses a partial weight update against this pipeline's component prefixes before any write.
-    pub(super) fn parse_delta(&self, updates: View<'_>) -> Result<weights::Delta, Error> {
-        weights::Delta::from_inputs(updates, &self.inputs)
+    pub(super) fn parse_delta(&self, updates: View<'_>) -> Result<parameters::Delta, Error> {
+        parameters::Delta::from_inputs(updates, &self.inputs)
     }
 
     /// Builds a new placed component set from `delta`, aliasing every unchanged leaf zero-copy.
     pub(super) fn replace(
         &self,
         device: &mut Device,
-        delta: &weights::Delta,
+        delta: &parameters::Delta,
     ) -> Result<Self, Error> {
         Ok(Self {
             denoiser: replace::<Denoiser>(&self.denoiser, &delta.denoiser, device)?,
@@ -128,7 +127,7 @@ impl Components {
     pub(super) fn overwrite(
         &mut self,
         device: &mut Device,
-        delta: &weights::Delta,
+        delta: &parameters::Delta,
     ) -> Result<(), Error> {
         overwrite::<Denoiser>(&mut self.denoiser, &delta.denoiser, device)?;
         self.video.overwrite(&delta.video, device)?;
@@ -137,8 +136,8 @@ impl Components {
     }
 
     /// Downloads every component's weights into the host form they were placed from.
-    pub(super) fn to_host(&self, device: &mut Device) -> Result<HostWeights, Error> {
-        Ok(HostWeights {
+    pub(super) fn to_host(&self, device: &mut Device) -> Result<HostParameters, Error> {
+        Ok(HostParameters {
             inputs: self.inputs.clone(),
             denoiser: download::<Denoiser>(&self.denoiser, device)?,
             video: self.video.to_host(device)?,

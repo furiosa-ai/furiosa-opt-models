@@ -9,10 +9,12 @@
 //!   thread may use it; its transfers and calls run one at a time.
 //! - A model root, called on a checkpoint, validates it without a device; `to_host()` stages its
 //!   weights in host memory, and `to_device(device)` loads them onto a device.
-//! - The submodule `decoder` holds the batches a decoder's calls take, and `decoder.cache` the
-//!   caches they attend to; `encoder` the images and clips `Vision` and `Audio` take; `diffusion`
-//!   the component views of a `Diffusion` pipeline; `checkpoint` the functions that read a
-//!   directory's documents and tensors.
+//! - A call of a root takes `Metadata` of its submodule beside its input: `metadata` packs it on
+//!   the host alone, its `to_device(device)` places it, and `forward` runs on it.
+//! - The submodule `decoder` holds what a decoder's calls take, and `decoder.cache` the caches they
+//!   attend to; `encoder` the images and clips `Vision` and `Audio` take; `diffusion` the component
+//!   views of a `Diffusion` pipeline; `checkpoint` the functions that read a directory's documents
+//!   and tensors.
 //! - `Checkpoint` is a dataclass of the Python package; a root reads its `configs` and `tensors`.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what
 //!   the models crate does not serve, `RuntimeError` for a device failure and `OSError` for a

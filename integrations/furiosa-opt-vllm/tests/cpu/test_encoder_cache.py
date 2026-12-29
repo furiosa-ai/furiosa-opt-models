@@ -40,6 +40,9 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         def __init__(self) -> None:
             self.inputs: list[list[object]] = []
 
+        def metadata(self, items: list[object]) -> SimpleNamespace:
+            return SimpleNamespace(to_device=lambda _device: items)
+
         def forward(self, actual: object, items: list[object]) -> list[Rows]:
             assert actual is device
             self.inputs.append(items)
@@ -49,6 +52,9 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     class Audio:
         def __init__(self) -> None:
             self.inputs: list[list[object]] = []
+
+        def metadata(self, items: list[object]) -> SimpleNamespace:
+            return SimpleNamespace(to_device=lambda _device: items)
 
         def forward(self, actual: object, items: list[object]) -> list[Rows]:
             assert actual is device
@@ -183,6 +189,9 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
     class Vision:
         fail_transfer = True
         calls = 0
+
+        def metadata(self, items: list[object]) -> SimpleNamespace:
+            return SimpleNamespace(to_device=lambda _device: items)
 
         def forward(self, actual: object, items: list[object]) -> list[Rows]:
             assert actual is device

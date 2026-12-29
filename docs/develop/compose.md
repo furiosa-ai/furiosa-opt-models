@@ -28,7 +28,7 @@ Every leaf and composite implements one trait, `Module<Args>`, and computes in o
 The shape of the API follows from four choices.
 
 - **One device trait, no host trait.** Every device computation implements `Module<Args>`, so kernels, blocks, and whole models compose the same way.
-  Host serving has a different contract, with memory states, batches, and caches, so it stays outside this trait.
+  A call from `furiosa-opt-models` has a different contract, with memories, metadata and caches, so it stays outside this trait.
 - **Imperative `forward`, not point-free combinators.** A module's data flow is plain Rust, so a reader follows the operands and the weight tree stays free of execution wrappers and unit state tuples.
 - **Named structs, not closures.** A device weight tree must name each child, load it by its checkpoint name, and stack it across layers.
   A closure cannot carry those names, and the compiler inlines a named tree into one kernel.
@@ -75,10 +75,10 @@ A module has one impl for each argument type it takes, and the compiler picks th
 Nothing dispatches at run time.
 These choices are types or values:
 
-- **Weight form:** a type in [`tensor/quantization`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization/mod.rs) that says how a weight is stored and restored to values, such as `BlockScaled` under the FP8 [`Block`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization/fp8.rs) contract or NVFP4's [`Early` and `Late`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization/nvfp4.rs).
+- **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
 - **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`ops/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/strategy.rs) that attention takes as a parameter).
 - **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
-- **Placement:** a model alias takes `Parallel<N>`, tensor parallelism over `N` chips, as a type, so one alias yields the single-chip and the tensor-parallel model.
+- **Placement:** an alias of a model that runs on several chips takes `Parallel<N>`, tensor parallelism over `N` chips, as a type, so one alias yields the single-chip and the tensor-parallel model.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
 
 ## Traits beside `Module`
@@ -162,7 +162,7 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 ## The model registry
 
 [The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) holds one table for each kind of model: `DECODERS`, `VISION_ENCODERS`, `AUDIO_ENCODERS` and `DIFFUSIONS`.
-A `Candidate` implements one upstream architecture at one size. The one whose matcher serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
+A `Candidate` implements one upstream architecture at one size. The one whose `check` accepts the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
 An architecture the table does not list fails as `Unsupported`.
 The registry dispatches nothing after that choice; what a model computes stays in its family's code.
 
@@ -171,6 +171,6 @@ The registry dispatches nothing after that choice; what a model computes stays i
 `furiosa-opt-models` runs a loaded tree directly with `launch(forward, (device, &module, args))`, on the topology the module declares.
 Submitting that launch returns once the device accepts it, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
-[Architecture](../design/architecture.md#2-host-serving) states the guarantees of host serving.
+[Architecture](../design/architecture.md#furiosa-opt-models) states what `furiosa-opt-models` guarantees its callers.
 
 To write an operation that has no kernel yet, see [Writing a kernel](kernel.md).
