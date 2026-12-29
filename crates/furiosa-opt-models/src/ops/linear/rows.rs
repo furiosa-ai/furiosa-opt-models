@@ -18,8 +18,10 @@ use crate::Op;
 use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
+pub(crate) use gelu::gelu;
 pub(crate) use live::Projection as LiveProjection;
 
+mod gelu;
 pub(crate) mod grouped;
 mod live;
 pub(crate) mod panels;
@@ -272,7 +274,7 @@ where
 
 axes![Parts = 3];
 
-impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
+impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName, Bias>
     Op<(
         &'i HbmTensor<bf16, Chips, m![R, I]>,
         (
@@ -280,7 +282,9 @@ impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
         ),
-    )> for Projection<'_, I, O, R, Chips, ()>
+    )> for Projection<'_, I, O, R, Chips, Bias>
+where
+    Bias: Offset<I, O, R, Chips>,
 {
     type Output = ();
 

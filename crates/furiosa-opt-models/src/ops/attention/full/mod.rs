@@ -582,7 +582,8 @@ impl<const N: usize> AxisName for Run<N> {
     const SIZE: usize = N;
 }
 
-struct Copy<Spans, const N: usize>(PhantomData<Spans>);
+/// Copies `N` rows, their heads in order, into the keys of `Spans` from a given key on.
+pub(crate) struct Copy<Spans, const N: usize>(pub(crate) PhantomData<Spans>);
 
 impl<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips: M>
     Op<(
@@ -1151,6 +1152,8 @@ pub(crate) mod heads {
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
+
+    pub(crate) mod center;
 
     /// The heads of a row of `Width` features, `Head` features each.
     #[derive(Clone, Debug)]

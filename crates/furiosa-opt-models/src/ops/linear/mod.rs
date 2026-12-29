@@ -5,7 +5,7 @@ pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
 pub use rows::panels::Blocked;
-pub(crate) use rows::{LiveProjection, Projection};
+pub(crate) use rows::{LiveProjection, Projection, gelu};
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;

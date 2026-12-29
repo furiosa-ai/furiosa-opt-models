@@ -570,7 +570,7 @@ struct RowTile {
 /// The listed row tiles of served shapes; a shape they lack takes [`derived`]'s.
 ///
 /// TODO: replace them by a cost-model rule calibrated on measurements; none records these values.
-const ROW_TILES: [RowTile; 22] = [
+const ROW_TILES: [RowTile; 26] = [
     RowTile {
         input: 128,
         output: 2048,
@@ -617,6 +617,14 @@ const ROW_TILES: [RowTile; 22] = [
         half: 128,
         parts: 16,
         kept: 1024,
+        passes: 1,
+    },
+    RowTile {
+        input: 3072,
+        output: 12288,
+        half: 128,
+        parts: 32,
+        kept: 768,
         passes: 1,
     },
     RowTile {
@@ -692,12 +700,28 @@ const ROW_TILES: [RowTile; 22] = [
         passes: 1,
     },
     RowTile {
+        input: 12288,
+        output: 3072,
+        half: 128,
+        parts: 128,
+        kept: 192,
+        passes: 1,
+    },
+    RowTile {
         input: 14336,
         output: 5376,
         half: 128,
         parts: 128,
         kept: 168,
         passes: 2,
+    },
+    RowTile {
+        input: 3072,
+        output: 12288,
+        half: 64,
+        parts: 16,
+        kept: 384,
+        passes: 1,
     },
     RowTile {
         input: 5120,
@@ -737,6 +761,14 @@ const ROW_TILES: [RowTile; 22] = [
         half: 64,
         parts: 128,
         kept: 168,
+        passes: 1,
+    },
+    RowTile {
+        input: 12288,
+        output: 3072,
+        half: 64,
+        parts: 64,
+        kept: 96,
         passes: 1,
     },
     RowTile {
