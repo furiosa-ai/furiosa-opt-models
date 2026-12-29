@@ -53,6 +53,30 @@ pub(crate) struct Output<'a, D: Scalar, Chips: M, R: AxisName, O: AxisName>(
     pub(crate) &'a mut HbmTensor<D, Chips, m![R, O]>,
 );
 
+impl<D: MaterializableScalar, O: AxisName, R: AxisName, Chips: M> Output<'_, D, Chips, R, O> {
+    /// A block's result into `tile`, its rows of a pass's columns: through one row a slice, unless
+    /// a slice's run of outputs is whole units already.
+    pub(super) fn whole_units<I: AxisName, E: M>(
+        device: &mut Device,
+        kept: &Result<D, I, O, R, Chips, Rows<I, O, R>>,
+        tile: HbmTensorViewMut<'_, D, Chips, E>,
+    ) {
+        if const { (<KeptOutputs<I, O, R> as AxisName>::SIZE * D::BITS / 8).is_multiple_of(256) } {
+            kept.view().to_hbm_view(&mut device.tdma, tile);
+        } else {
+            let mut rows: DmTensor<
+                D,
+                Chips,
+                Cluster<R>,
+                m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64],
+                m![O % ({ Np<I, O, R> })],
+            > = DmTensor::new();
+            kept.view().to_dm_view(&mut device.tdma, rows.view_mut());
+            rows.view().to_hbm_view(&mut device.tdma, tile);
+        }
+    }
+}
+
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     Sink<D, I, O, R, Chips> for Output<'_, D, Chips, R, O>
 {
@@ -71,29 +95,17 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
                 "a pass row ends inside an HBM write unit"
             )
         };
-        if const { (<KeptOutputs<I, O, R> as AxisName>::SIZE * D::BITS / 8).is_multiple_of(256) } {
-            self.0.store(device, kept, (block, pass));
-        } else {
-            // SAFETY: the blocks partition the rows in order; the pass selects its output columns.
-            let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, O>>() };
-            let tile = blocked
-                .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
-                .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                    { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                    { B<R> },
-                    O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                    O % ({ Np<I, O, R> })
-                ]>(pass);
-            let mut rows: DmTensor<
-                D,
-                Chips,
-                Cluster<R>,
-                m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64],
-                m![O % ({ Np<I, O, R> })],
-            > = DmTensor::new();
-            kept.view().to_dm_view(&mut device.tdma, rows.view_mut());
-            rows.view().to_hbm_view(&mut device.tdma, tile);
-        }
+        // SAFETY: the blocks partition the rows in order; the pass selects its output columns.
+        let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, O>>() };
+        let tile = blocked
+            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                { B<R> },
+                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
+                O % ({ Np<I, O, R> })
+            ]>(pass);
+        Self::whole_units::<I, _>(device, kept, tile);
     }
 }
 
@@ -126,6 +138,83 @@ where
                 ),
             );
         }
+    }
+}
+
+/// Data memory for the one slab of a packed weight, which whatever runs before the projection lands.
+pub(crate) struct Ahead<I: AxisName, O: AxisName, R: AxisName, Chips: M>(Weight<I, O, R, Chips>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Ahead<I, O, R, Chips> {
+    pub(crate) fn new() -> Self {
+        Self(DmTensor::new())
+    }
+
+    pub(crate) fn land(&mut self, device: &mut Device, weight: &Packed<'_, I, O, Chips>) {
+        const {
+            assert!(
+                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE,
+                "the rows' K groups differ from the packed weight's"
+            );
+            assert!(<Np<I, O, R> as M>::SIZE.is_multiple_of(32));
+        };
+        weight
+            .0
+            .view()
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                O % ({ Np<I, O, R> }) / 32,
+                I / ({ Ks<I, O, Tile> }),
+                O % 32,
+                I % ({ Ks<I, O, Tile> })
+            ]>(0)
+            .to_dm_view(&mut device.tdma, self.0.view_mut());
+    }
+}
+
+impl<'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out>
+    Projection<'_, I, O, R, Chips, Bias, Out, Packed<'w, I, O, Chips>>
+where
+    Bias: Offset<I, O, R, Chips>,
+    Out: Rounding,
+{
+    /// The projection of `rows` by the weight in `slab`.
+    pub(crate) fn landed<SourceOrder: M, SinkOrder: M, S, T>(
+        &self,
+        device: &mut Device,
+        slab: Ahead<I, O, R, Chips>,
+        rows: &S,
+        output: &mut T,
+    ) where
+        S: Source<I, O, R, Chips, Order = SourceOrder>,
+        T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
+    {
+        const {
+            assert!(
+                <Passes<I, O, R> as AxisName>::SIZE == 1,
+                "the weight is one slab"
+            )
+        };
+        let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        rows.to_dm(device, 0, &mut first);
+        if const { <Bs<R> as M>::SIZE > 1 } {
+            rows.to_dm(device, 1, &mut second);
+        }
+        let offsets = self.bias.pass(device, 0);
+        let mut store =
+            |device: &mut Device, kept: &Result<Out, I, O, R, Chips, SinkOrder>, block: usize| {
+                output.store(device, kept, (block, 0))
+            };
+        let (_, (last, block)) = tiled::trips_ahead(
+            device,
+            (rows, |block| block, PhantomData::<Bs<R>>),
+            (first, second),
+            (),
+            |_: &mut Device, _, _: &mut InDm<I, O, R, Chips, SourceOrder>| {},
+            |device, register, kept| Bias::contract(device, (&slab.0, &offsets), register, kept),
+            &mut store,
+        );
+        store(device, &last, block);
     }
 }
 

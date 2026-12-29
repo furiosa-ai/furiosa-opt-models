@@ -10,33 +10,34 @@
 //!   so the order changes no score; with the text last, its padding is the sequence's end and the
 //!   visible keys are a prefix.
 //! - Some heads' image keys share one large value, whose scores BF16 rounds by more than they
-//!   differ. Every key leaves it out ([`KeyGain`]): the image's as they are normalized, the text's
-//!   once rotated. An image row's rotation keeps the features concerned.
+//!   differ. Every key leaves it out ([`KeyGain`](super::weights::KeyGain)): the image's as they
+//!   are normalized, the text's once rotated. An image row's rotation keeps the features concerned.
 //! - The attention takes a tile of 4,096 query rows and one of 1,024, so the text's rows repeat
 //!   until they fill the second tile. Only their first copy is read back.
 //!
 //! Source: <https://github.com/huggingface/diffusers/blob/v0.35.1/src/diffusers/models/transformers/transformer_qwenimage.py>
 
-use super::weights::{Block, FeedForward, Fused, Gain, HeadGain, KeyGain, Padded, Projection};
+use super::weights::{Block, FeedForward, Fused, Gain, Packed, Padded, Projection};
 use super::{
     Attended, Attention as Heads, CHIPS, Caption, Chips, EPSILON, HEAD, HEADS, Hidden, Inner,
     Latent, Placement, Velocity,
 };
 use crate::Op;
-use crate::ops::attention::Attention;
+use crate::ops::attention::flash::single_pass::across::{self, Across, Follow};
 use crate::ops::attention::flash::{Head, HeadPairs, KeyCount, Queries, Tokens, Visible};
-use crate::ops::attention::full::heads::center::Center;
-use crate::ops::attention::full::{Copy as CopyTokens, HeadNorm, Joint as Parts};
-use crate::ops::collective::{AllGather, Exchange, Pieces};
-use crate::ops::linear::{Affine, Projection as RowProjection, Unrounded, gelu};
+use crate::ops::attention::full::Joint as Parts;
+use crate::ops::collective::{Exchange, Pieces};
+use crate::ops::linear::{
+    Affine, Ahead, AtOnce, ByHead, LiveProjection, Packed as PackedWeight, Primed, SplitPrimed,
+    Thirds, Unrounded, WholeUnits, feed_forward, split_feed_forward,
+};
 use crate::ops::normalization::{LayerNorm, RmsNorm};
 use crate::ops::pointwise::gated;
-use crate::ops::rotary::{Rotary, Rotation};
-use crate::specialize::attention::{Flash, Strategy};
+use crate::ops::rotary::Rotation;
+use crate::ops::rotary::joint::{After, Before, Gains, Prepare};
 use crate::tensor::axis::Single;
 use crate::tensor::form::Weight;
 use crate::tensor::parallel::Part;
-use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -55,6 +56,9 @@ const _: () =
 
 /// Text rows of the joint sequence.
 pub const TEXT_ROWS: usize = Joint::SIZE - Image::SIZE;
+
+/// Rows of the joint sequence prepared for the attention at a time.
+const STRIP: usize = 256;
 
 /// FP32 bits of `1 / sqrt(128)`, the scale of a head's scores.
 const SCALE: usize = 0.088_388_35_f32.to_bits() as usize;
@@ -82,6 +86,31 @@ pub type Stream<R> = Rows<f32, Half<R>, Hidden>;
 
 /// What a stream's attention or feed-forward adds to its residual, before the gate.
 type Branch<R> = Rows<bf16, Half<R>, Hidden>;
+
+/// The weight the text's feed-forward starts with, in data memory.
+type TextWeight<const N: usize> = SplitPrimed<Hidden, Inner, Half<Text<N>>, Chips>;
+
+/// The weights of both streams' output projections, which follow the attention.
+struct Following<'a, const N: usize> {
+    image: PackedWeight<'a, Heads, Hidden, Chips>,
+    text: PackedWeight<'a, Heads, Hidden, Chips>,
+}
+
+impl<const N: usize> Follow for Following<'_, N> {
+    type Room = (
+        Ahead<Heads, Hidden, Half<Image>, Chips>,
+        Ahead<Heads, Hidden, Half<Text<N>>, Chips>,
+    );
+
+    fn room(&self) -> Self::Room {
+        (Ahead::new(), Ahead::new())
+    }
+
+    fn land(&self, device: &mut Device, (image, text): &mut Self::Room) {
+        image.land(device, &self.image);
+        text.land(device, &self.text);
+    }
+}
 
 /// What every block of a request reads beside its weights.
 #[derive(DeviceSend)]
@@ -124,85 +153,122 @@ impl Block {
     ) -> (Branch<Image>, Branch<Text<N>>) {
         let weights = &self.attention;
         let epsilon = &context.epsilon;
-        let image = of_image.attention.norm(&mut *device, epsilon, image);
-        let image = gather::<Image>(&mut *device, &image);
-        let text = of_text.attention.norm(&mut *device, epsilon, text);
-        let text = gather::<Text<N>>(&mut *device, &text);
+        let image = (of_image.attention).gathered::<Image>(&mut *device, epsilon, image);
+        let text = (of_text.attention).gathered::<Text<N>>(&mut *device, epsilon, text);
 
-        let (image_query, image_key, image_value) = weights.image.rows(&mut *device, &image);
-        let (text_query, text_key, text_value) = weights.text.rows(&mut *device, &text);
+        let mut values: Tokens<Spans, HeadPairs<Attended>, Chips> = HbmTensor::new();
+        let (image_query, image_key) =
+            (weights.image).rows::<Image, 0, { Image::SIZE }>(&mut *device, &image, &mut values);
+        // The text's rows repeat to the end of the joint rows, so that every key is finite.
+        let (text_query, text_key) = (weights.text)
+            .rows::<Text<N>, { Image::SIZE }, { Joint::SIZE }>(&mut *device, &text, &mut values);
 
-        let of_image = weights
-            .image_query_gain
-            .norm(&mut *device, epsilon, &image_query);
-        let of_text = weights
-            .text_query_gain
-            .norm(&mut *device, epsilon, &text_query);
-        let query = join::<N>(&mut *device, &of_image, &of_text);
-
-        let of_image = weights
-            .image_key_gain
-            .norm(&mut *device, epsilon, &image_key);
-        let of_text = weights.text_key_gain.norm(&mut *device, epsilon, &text_key);
-        let key = join::<N>(&mut *device, &of_image, &of_text);
-
-        let (query, mut key) = Rotary::<Head, Head, bf16, Chips>::new()
-            .forward(&mut *device, ((&query, &key), &context.rotation));
-        (weights.image_key_gain.center()).add::<{ Image::SIZE }, Joint>(&mut *device, &mut key);
-
-        let value = join::<N>(&mut *device, &image_value, &text_value);
-
-        let tokens = |device: &mut Device, rows: &Rows<bf16, Joint, Attended>| {
-            let mut tokens: Tokens<Spans, HeadPairs<Attended>, Chips> = HbmTensor::new();
-            CopyTokens::<Spans, { Joint::SIZE }>(PhantomData)
-                .forward(device, ((rows, 0), (&mut tokens, 0)));
-            tokens
-        };
-        let (keys, values) = (tokens(&mut *device, &key), tokens(&mut *device, &value));
-        // SAFETY: a row is its heads in order, two a pair.
-        let query: Queries<Joint, HeadPairs<Attended>, Chips> = unsafe { query.reshape() };
-        let attended = Attention::<
-            PhantomData<LocalHeads>,
-            F32<SCALE>,
-            { Strategy::Items },
-            { Flash::SinglePass },
-        > {
-            heads: PhantomData,
-            scale: F32,
+        let mut query: Rows<bf16, Joint, Attended> = HbmTensor::new();
+        let mut keys: Tokens<Spans, HeadPairs<Attended>, Chips> = HbmTensor::new();
+        Prepare::<Attended, Head, Chips, Joint, 0, { Image::SIZE / STRIP }> {
+            gains: Gains {
+                query: &weights.image_query_gain.weight,
+                key: &weights.image_key_gain.weight,
+                epsilon,
+            },
+            rotation: &context.rotation,
+            width: PhantomData,
         }
         .forward(
             &mut *device,
-            (&query, &keys, &values, (&context.visible, &context.keys)),
+            (&image_query, &image_key),
+            Before(&weights.image_key_gain.offset),
+            (&mut query, &mut keys),
         );
+        Prepare::<Attended, Head, Chips, Joint, { Image::SIZE / STRIP }, { TEXT_ROWS / STRIP }> {
+            gains: Gains {
+                query: &weights.text_query_gain.weight,
+                key: &weights.text_key_gain.weight,
+                epsilon,
+            },
+            rotation: &context.rotation,
+            width: PhantomData,
+        }
+        .forward(
+            &mut *device,
+            (&text_query, &text_key),
+            After(&weights.image_key_gain.offset),
+            (&mut query, &mut keys),
+        );
+        // SAFETY: a row is its heads in order, two a pair.
+        let query: Queries<Joint, HeadPairs<Attended>, Chips> = unsafe { query.reshape() };
+        let mut image: Rows<bf16, Half<Image>, Heads> = HbmTensor::new();
+        let mut attended: Queries<Joint, HeadPairs<Attended>, Chips> = HbmTensor::new();
+        let following = Following::<N> {
+            image: PackedWeight(&weights.image_output.0.weight),
+            text: PackedWeight(&weights.text_output.weight),
+        };
+        let (image_weight, text_weight) = across::attend::<_, _, _, _, _, _, SCALE, N>(
+            &mut *device,
+            (&query, &keys, &values, (&context.visible, &context.keys)),
+            Across {
+                whole: &mut image,
+                tail: &mut attended,
+            },
+            &following,
+        );
+        let image = (weights.image_output.0).landed(&mut *device, image_weight, &image);
         // SAFETY: the inverse of the query's view.
         let attended: Rows<bf16, Joint, Attended> = unsafe { attended.reshape() };
-
-        let mut image: Rows<bf16, Image, Attended> = HbmTensor::new();
-        CopyRows::<{ Image::SIZE }>.forward(&mut *device, ((&attended, 0), (&mut image, 0)));
         let mut text: Rows<bf16, Text<N>, Attended> = HbmTensor::new();
         CopyRows::<N>.forward(&mut *device, ((&attended, Image::SIZE), (&mut text, 0)));
-        let image = exchange(&mut *device, image);
-        let image = weights.image_output.0.rows(&mut *device, &image);
         let text = exchange(&mut *device, text);
-        (image, weights.text_output.rows(device, &text))
+        let text = (weights.text_output).landed(device, text_weight, &text);
+        (image, text)
     }
 }
 
 impl FeedForward {
-    /// `x + gate * down(gelu(up(norm(x))))`.
-    fn stream<R: AxisName>(
+    /// The image's `x + gate * down(gelu(up(norm(x))))`. The first weight of `text`, the
+    /// feed-forward that follows, lands while the last one here contracts.
+    fn image<const N: usize>(
         &self,
         device: &mut Device,
-        context: &Context,
-        modulation: &Modulation,
-        residual: &Stream<R>,
-    ) -> Stream<R> {
-        let rows = modulation
-            .forward
-            .norm(&mut *device, &context.epsilon, residual);
-        let up = &self.up.0;
-        let inner: Rows<bf16, Half<R>, Inner> = gelu(&mut *device, (&up.weight, &up.bias), &rows);
-        let branch = self.down.rows(&mut *device, &inner);
+        (context, modulation): (&Context, &Modulation),
+        residual: &Stream<Image>,
+        text: &Self,
+    ) -> (Stream<Image>, TextWeight<N>) {
+        let (up, down) = (&self.up.0, &self.down);
+        let mut primed = Primed::<Hidden, Inner, Half<Image>, Chips>::new();
+        primed.land::<AtOnce>(&mut *device, &up.weight, 0);
+        let rows = (modulation.forward).norm(&mut *device, &context.epsilon, residual);
+        let (branch, next) = feed_forward(
+            &mut *device,
+            primed,
+            ((&up.weight, &up.bias), (&down.weight, &down.bias)),
+            &rows,
+            (
+                || TextWeight::<N>::new(),
+                |device: &mut Device, next: &mut TextWeight<N>, share| {
+                    next.land::<Half<Image>>(device, &text.up.0.weight, share)
+                },
+            ),
+        );
+        let sum = gated::Add.forward(device, (residual, &branch, &modulation.forward_gate));
+        (sum, next)
+    }
+
+    /// The text's, its first weight in data memory.
+    fn text<const N: usize>(
+        &self,
+        device: &mut Device,
+        (context, modulation): (&Context, &Modulation),
+        residual: &Stream<Text<N>>,
+        primed: TextWeight<N>,
+    ) -> Stream<Text<N>> {
+        let (up, down) = (&self.up.0, &self.down);
+        let rows = (modulation.forward).norm(&mut *device, &context.epsilon, residual);
+        let branch = split_feed_forward(
+            &mut *device,
+            primed,
+            ((&up.weight, &up.bias), (&down.weight, &down.bias)),
+            &rows,
+        );
         gated::Add.forward(device, (residual, &branch, &modulation.forward_gate))
     }
 }
@@ -217,78 +283,61 @@ impl Shift {
     ) -> Rows<bf16, R, Hidden> {
         LayerNorm::<_, _, EPSILON>::new(&self.scale, &self.shift, epsilon).forward(device, rows)
     }
-}
 
-impl HeadGain {
-    /// Each head of each row over its root mean square, times the gain.
-    fn norm<R: AxisName>(
+    /// The same of each chip's half of the rows, every row on both chips.
+    fn gathered<R: AxisName>(
         &self,
         device: &mut Device,
         epsilon: &HbmTensor<f32, Chips, m![1]>,
-        rows: &Rows<bf16, R, Attended>,
-    ) -> Rows<bf16, R, Attended> {
-        HeadNorm::<Head, Chips, _, _, EPSILON> {
-            weight: &self.weight,
-            epsilon,
-            head: PhantomData,
-        }
-        .forward(device, rows)
-    }
-}
-
-impl KeyGain {
-    /// [`HeadGain::norm`], without what the keys share.
-    fn norm<R: AxisName>(
-        &self,
-        device: &mut Device,
-        epsilon: &HbmTensor<f32, Chips, m![1]>,
-        rows: &Rows<bf16, R, Attended>,
-    ) -> Rows<bf16, R, Attended> {
-        let norm = HeadNorm::<Head, Chips, _, _, EPSILON> {
-            weight: &self.weight,
-            epsilon,
-            head: PhantomData,
-        };
-        self.center().normalized(device, &norm, rows)
-    }
-
-    fn center(&self) -> Center<'_, Head, Attended, Chips> {
-        Center {
-            offset: &self.offset,
-            head: PhantomData,
-        }
+        rows: &Stream<R>,
+    ) -> Rows<bf16, R, Hidden> {
+        let rows = LayerNorm::<_, _, EPSILON>::new(&self.scale, &self.shift, epsilon)
+            .gathered::<_, Half<R>>(device, rows);
+        // SAFETY: the halves in chip order, each its rows in order, are the rows of `R` in order.
+        unsafe { rows.reshape() }
     }
 }
 
 impl<N> Fused<N> {
-    /// The query, key and value rows of the chip's heads.
-    fn rows<R: AxisName>(
+    /// The query and key rows of the chip's heads. Their values go to keys `FIRST..END`, repeating
+    /// to the end.
+    fn rows<R: AxisName, const FIRST: usize, const END: usize>(
         &self,
         device: &mut Device,
         rows: &Rows<bf16, R, Hidden>,
-    ) -> (
-        Rows<bf16, R, Attended>,
-        Rows<bf16, R, Attended>,
-        Rows<bf16, R, Attended>,
-    ) {
-        let (mut query, mut key, mut value) =
-            (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-        RowProjection::<Hidden, Parts<Attended>, R, Chips, _>::new(&self.weight, &self.bias)
-            .forward(device, (rows, (&mut query, &mut key, &mut value)));
-        (query, key, value)
+        values: &mut Tokens<Spans, HeadPairs<Attended>, Chips>,
+    ) -> (Rows<bf16, R, Attended>, Rows<bf16, R, Attended>) {
+        let (mut query, mut key) = (HbmTensor::new(), HbmTensor::new());
+        let values = ByHead::<Spans, Attended, Chips, FIRST, END>(values);
+        let mut parts = Thirds::<Attended, _, _, _>(&mut query, &mut key, values, PhantomData);
+        let weight = PackedWeight(&self.weight);
+        let mut landed = Ahead::<Hidden, Parts<Attended>, R, Chips>::new();
+        landed.land(device, &weight);
+        LiveProjection::<Hidden, Parts<Attended>, R, Chips, _, bf16, _>::new(&weight, &self.bias)
+            .landed(device, landed, rows, &mut parts);
+        (query, key)
+    }
+}
+
+impl<In: AxisName, Out: AxisName> Packed<In, Out> {
+    /// The output features, rounded once to BF16, by the weight in `landed`.
+    fn landed<R: AxisName>(
+        &self,
+        device: &mut Device,
+        landed: Ahead<In, Out, R, Chips>,
+        rows: &Rows<bf16, R, In>,
+    ) -> Rows<bf16, R, Out> {
+        let mut output = HbmTensor::new();
+        LiveProjection::<In, Out, R, Chips, _, bf16, _>::new(
+            &PackedWeight(&self.weight),
+            &self.bias,
+        )
+        .landed(device, landed, rows, &mut WholeUnits(&mut output));
+        output
     }
 }
 
 impl<In: AxisName, Out: AxisName> Projection<In, Out> {
-    /// The output features, rounded once to BF16.
-    fn rows<R: AxisName>(
-        &self,
-        device: &mut Device,
-        rows: &Rows<bf16, R, In>,
-    ) -> Rows<bf16, R, Out> {
-        Affine::new(&self.weight, &self.bias).forward(device, rows)
-    }
-
     /// The output features in FP32.
     fn sums<R: AxisName>(
         &self,
@@ -394,13 +443,10 @@ pub fn dual_stream<const N: usize>(
         (image, &image_branch, &of_image.attention_gate),
     );
     let text = gated::Add.forward(&mut *device, (text, &text_branch, &of_text.attention_gate));
-    (
-        weights
-            .image
-            .0
-            .stream(&mut *device, context, of_image, &image),
-        weights.text.0.stream(device, context, of_text, &text),
-    )
+    let (of_images, of_texts) = (&weights.image.0, &weights.text.0);
+    let (image, primed) = of_images.image::<N>(&mut *device, (context, of_image), &image, of_texts);
+    let text = of_texts.text(device, (context, of_text), &text, primed);
+    (image, text)
 }
 
 /// `weight * x + bias` of each row in FP32.
@@ -412,17 +458,6 @@ fn sums<In: AxisName, Out: AxisName, R: AxisName>(
     Unrounded::<In, Out, Chips, _, _>(Affine::new(weight, bias), PhantomData).forward(device, rows)
 }
 
-/// Every row of `R` on both chips.
-fn gather<R: AxisName>(
-    device: &mut Device,
-    rows: &Rows<bf16, Half<R>, Hidden>,
-) -> Rows<bf16, R, Hidden> {
-    let rows: Rows<bf16, Pieces<Half<R>, CHIPS>, Hidden> =
-        AllGather::<Placement>::default().forward(device, rows);
-    // SAFETY: the halves in chip order, each its rows in order, are the rows of `R` in order.
-    unsafe { rows.reshape() }
-}
-
 /// Every head of the chip's rows, for the chip's heads of every row.
 fn exchange<R: AxisName>(
     device: &mut Device,
@@ -431,21 +466,4 @@ fn exchange<R: AxisName>(
     // SAFETY: the rows of `R` in order are the halves in chip order, each its rows in order.
     let rows: Rows<bf16, Pieces<Half<R>, CHIPS>, Attended> = unsafe { rows.reshape() };
     Exchange::<Placement>::default().forward(device, &rows)
-}
-
-/// The image's rows, then the text's, repeated to the end.
-fn join<const N: usize>(
-    device: &mut Device,
-    image: &Rows<bf16, Image, Attended>,
-    text: &Rows<bf16, Text<N>, Attended>,
-) -> Rows<bf16, Joint, Attended> {
-    let mut joint = HbmTensor::new();
-    CopyRows::<{ Image::SIZE }>.forward(&mut *device, ((image, 0), (&mut joint, 0)));
-    for copy in 0..TEXT_ROWS / N {
-        CopyRows::<N>.forward(
-            &mut *device,
-            ((text, 0), (&mut joint, Image::SIZE + copy * N)),
-        );
-    }
-    joint
 }

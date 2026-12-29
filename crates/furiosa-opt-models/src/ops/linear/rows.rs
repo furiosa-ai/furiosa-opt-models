@@ -18,13 +18,17 @@ use crate::Op;
 use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) use gelu::gelu;
+pub(crate) use chain::{AtOnce, Primed, feed_forward};
 pub(crate) use live::Projection as LiveProjection;
+pub(crate) use split::{Primed as SplitPrimed, feed_forward as split_feed_forward};
+pub(crate) use tiled::{ByHead, Thirds};
 
+mod chain;
 mod gelu;
 pub(crate) mod grouped;
 mod live;
 pub(crate) mod panels;
+mod split;
 mod swiglu;
 mod tiled;
 
@@ -274,7 +278,7 @@ where
 
 axes![Parts = 3];
 
-impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName, Bias>
+impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
     Op<(
         &'i HbmTensor<bf16, Chips, m![R, I]>,
         (
@@ -282,9 +286,7 @@ impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName, Bias>
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
         ),
-    )> for Projection<'_, I, O, R, Chips, Bias>
-where
-    Bias: Offset<I, O, R, Chips>,
+    )> for Projection<'_, I, O, R, Chips, ()>
 {
     type Output = ();
 
@@ -659,27 +661,11 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
     type Pass = Offsets<I, O, R, Chips>;
 
     fn pass(&self, device: &mut Device, pass: usize) -> Offsets<I, O, R, Chips> {
-        type Group<I, O, R> =
-            m![O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }), O % ({ Nr<I, O, R> }) / 8];
         let in_dm: DmTensor<f32, Chips, Cluster<R>, Slices<I, O, R>, m![O % ({ Ns<I, O, R> })]> =
             self.view()
                 .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O]>(pass)
                 .to_dm(&mut device.tdma);
-        device
-            .main
-            .begin(in_dm.view())
-            .fetch::<Group<I, O, R>, m![O % 8]>()
-            .collect::<Group<I, O, R>, m![O % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
-            .vector_fp_binary(
-                FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
-            )
-            .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub)
+        spread(device, &in_dm)
     }
 
     fn contract<D: Rounding, E: M>(
@@ -790,4 +776,27 @@ where
             ]>(block);
         kept.view().to_hbm_view(&mut device.tdma, tile);
     }
+}
+
+/// A pass's bias in every slice, each K group the share of it that the reduction sums back.
+fn spread<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    in_dm: &DmTensor<f32, Chips, Cluster<R>, Slices<I, O, R>, m![O % ({ Ns<I, O, R> })]>,
+) -> Offsets<I, O, R, Chips> {
+    type Group<I, O, R> = m![O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }), O % ({ Nr<I, O, R> }) / 8];
+    device
+        .main
+        .begin(in_dm.view())
+        .fetch::<Group<I, O, R>, m![O % 8]>()
+        .collect::<Group<I, O, R>, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
+        .vector_fp_binary(
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+            const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
+        )
+        .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub)
 }

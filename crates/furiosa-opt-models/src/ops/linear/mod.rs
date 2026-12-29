@@ -4,8 +4,12 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
+pub(crate) use rows::grouped::{Ahead, Output as WholeUnits, Packed};
 pub use rows::panels::Blocked;
-pub(crate) use rows::{LiveProjection, Projection, gelu};
+pub(crate) use rows::{
+    AtOnce, ByHead, LiveProjection, Primed, Projection, SplitPrimed, Thirds, feed_forward,
+    split_feed_forward,
+};
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;

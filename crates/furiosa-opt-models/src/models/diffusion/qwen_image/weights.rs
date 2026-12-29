@@ -16,6 +16,7 @@ use super::{
 use crate::load::{Checkpoint, Children, Context, Load, LoadError, Named};
 use crate::ops::attention::flash::Head;
 use crate::ops::attention::full::Joint;
+use crate::tensor::form::grouped::{Layout, pack};
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -87,7 +88,7 @@ pub struct JointAttention<X: Memory = Hbm> {
     #[load(rename = "norm_k")]
     pub image_key_gain: KeyGain<X>,
     #[load(rename = "to_out")]
-    pub image_output: Named<"0", Projection<Attention, Hidden, X>>,
+    pub image_output: Named<"0", Packed<Attention, Hidden, X>>,
     #[load(rename = "")]
     pub text: Fused<TextParts, X>,
     #[load(rename = "norm_added_q")]
@@ -95,16 +96,16 @@ pub struct JointAttention<X: Memory = Hbm> {
     #[load(rename = "norm_added_k")]
     pub text_key_gain: HeadGain<X>,
     #[load(rename = "to_add_out")]
-    pub text_output: Projection<Attention, Hidden, X>,
+    pub text_output: Packed<Attention, Hidden, X>,
 }
 
 /// `down(gelu(up(x)))`, whole on every chip.
 #[derive(DeviceSend, Load)]
 pub struct FeedForward<X: Memory = Hbm> {
     #[load(rename = "0")]
-    pub up: Named<"proj", Projection<Hidden, Inner, X>>,
+    pub up: Named<"proj", Packed<Hidden, Inner, X>>,
     #[load(rename = "2")]
-    pub down: Projection<Inner, Hidden, X>,
+    pub down: Packed<Inner, Hidden, X>,
 }
 
 /// A biased projection, whole on every chip.
@@ -155,19 +156,27 @@ where
     }
 }
 
+/// A biased projection of a block, whole on every chip, its weight in the order a row projection
+/// writes it to data memory: a transfer then moves whole bursts.
+#[derive(DeviceSend, Load)]
+pub struct Packed<In: AxisName, Out: AxisName, X: Memory = Hbm> {
+    pub weight: X::Tensor<bf16, Chips, Layout<In, Out>>,
+    pub bias: X::Tensor<f32, Chips, m![Out]>,
+}
+
 /// The query, key and value projections `N` as one, whose rows are read once: each chip holds its
 /// heads' query outputs, then their key and value outputs.
 #[derive(DeviceSend)]
 pub struct Fused<N, X: Memory = Hbm> {
-    pub weight: X::Tensor<bf16, Chips, m![{ Symbol<Joint<Attended>> }, Hidden]>,
+    pub weight: X::Tensor<bf16, Chips, Layout<Hidden, Joint<Attended>>>,
     pub bias: X::Tensor<f32, Chips, m![{ Symbol<Joint<Attended>> }]>,
     names: PhantomData<fn() -> N>,
 }
 
 impl<'a, N: Parts, X: Memory> Load<&'a Checkpoint> for Fused<N, X>
 where
-    X::Tensor<bf16, Chips, m![{ Symbol<Joint<Attended>> }, Hidden]>:
-        for<'f> Load<&'f Image<'f, bf16, m![{ Symbol<Joint<Attended>> }, Hidden]>>,
+    X::Tensor<bf16, Chips, Layout<Hidden, Joint<Attended>>>:
+        for<'f> Load<&'f Image<'f, bf16, Layout<Hidden, Joint<Attended>>>>,
     X::Tensor<f32, Chips, m![{ Symbol<Joint<Attended>> }]>:
         for<'f> Load<&'f Image<'f, f32, m![{ Symbol<Joint<Attended>> }]>>,
 {
@@ -201,7 +210,9 @@ where
                     to.copy_from_slice(&whole[part][row * width..][..width]);
                 });
                 let share = HostBuffer::from_vec(share);
-                Ok(HostTensor::try_from(share).expect("a row a place"))
+                Ok(pack::<Hidden, Joint<Attended>, Chips>(
+                    HostTensor::try_from(share).expect("a row a place"),
+                ))
             };
             let bias = move || {
                 let whole: Vec<Vec<f32>> = biases.iter().map(|read| read()).collect();
@@ -211,7 +222,7 @@ where
             let weight = cx.field("weight", N::NAMES[0], |cx| {
                 Load::load(
                     cx,
-                    &weight as &Image<'_, bf16, m![{ Symbol<Joint<Attended>> }, Hidden]>,
+                    &weight as &Image<'_, bf16, Layout<Hidden, Joint<Attended>>>,
                 )
             })?;
             let bias = cx.field("bias", N::NAMES[0], |cx| {
