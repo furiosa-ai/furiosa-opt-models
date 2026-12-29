@@ -61,7 +61,7 @@ A decoder's `metadata(sequences, caches)` packs a call on the host, `to_device(d
 
 ::: furiosa_opt_models.Quantization
 
-`Vision` and `Audio` turn the media below into rows of the language model's width: `metadata(inputs)` packs a call and `forward(device, metadata)` runs it.
+`Vision` and `Audio` turn the media below into rows of the language model's width: `Vision.metadata(images)` packs a call that `Vision.forward(device, images, metadata)` runs, and `Audio.forward(device, clips)` reads nothing beside its clips.
 
 ::: furiosa_opt_models.Vision
 

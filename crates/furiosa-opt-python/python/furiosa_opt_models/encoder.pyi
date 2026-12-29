@@ -55,8 +55,8 @@ _M = typing_extensions.TypeVar("_M", default=furiosa_opt_models.device.Dram)
 @typing.final
 class Metadata(typing.Generic[_M]):
     r"""
-    The metadata of one call in the memory its type names, which `metadata` of a root packs and
-    `forward` reads: the media it embeds, and where each of their rows goes.
+    The metadata of one call of a `Vision` encoder in the memory its type names, which `metadata`
+    packs and `forward` reads: the launches that embed its images, and where each patch lies.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...

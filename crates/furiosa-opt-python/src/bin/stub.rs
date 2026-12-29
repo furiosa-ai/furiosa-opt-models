@@ -298,7 +298,7 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
                 receivers.push(Receivers::new(name, call, &[&[DEVICE]]));
             }
         }
-        // An encoder packs a call wherever its weights lie.
+        // A vision encoder packs a call wherever its weights lie, and an audio encoder packs none.
         if !["Audio", "Vision"].contains(&name) {
             receivers.push(Receivers::new(name, "metadata", &[&[DEVICE]]));
         }

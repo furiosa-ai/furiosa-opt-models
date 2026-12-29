@@ -190,30 +190,24 @@ class Audio(typing.Generic[_M]):
             ValueError: An update is malformed, incomplete, or shared with another handle.
             RuntimeError: The device fails.
         """
-    def metadata(
-        self, inputs: collections.abc.Sequence[encoder.Clip]
-    ) -> encoder.Metadata[host.Dram]:
-        r"""
-        Hold the clips of the call that embeds `inputs`, which reads nothing beside them.
-        """
     def forward(
-        self: Audio[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
+        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each clip `metadata` holds, `[frames, width]` BF16 in order, returned once the
+        Embed `clips` into `[frames, width]` BF16 rows, a tensor each in order, returned once the
         device accepted the call; reading them waits for it.
 
         Raises:
-            TypeError: This audio encoder is not in `device.Dram`, or `metadata` is not.
-            ValueError: A frame is not of the model's samples, another encoder packed `metadata`, or
-                the model or a tensor lies on another device.
+            TypeError: This audio encoder is not in `device.Dram`.
+            ValueError: A frame is not of the model's samples, or the model or a tensor lies on
+                another device.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self: Audio[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
+        self: Audio[device.Dram], device: Device, clips: collections.abc.Sequence[encoder.Clip]
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(device, metadata)`.
+        Alias for `forward(device, clips)`.
         """
 
 @typing.final
@@ -1348,10 +1342,10 @@ class Vision(typing.Generic[_M]):
             RuntimeError: The device fails.
         """
     def metadata(
-        self, inputs: collections.abc.Sequence[encoder.Image]
+        self, images: collections.abc.Sequence[encoder.Image]
     ) -> encoder.Metadata[host.Dram]:
         r"""
-        Pack the call that embeds `inputs` on the host alone: another call may run on the device
+        Pack the call that embeds `images` on the host alone: another call may run on the device
         meanwhile.
 
         Raises:
@@ -1359,21 +1353,27 @@ class Vision(typing.Generic[_M]):
                 model places.
         """
     def forward(
-        self: Vision[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
+        self: Vision[device.Dram],
+        device: Device,
+        images: collections.abc.Sequence[encoder.Image],
+        metadata: encoder.Metadata[device.Dram],
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        The rows of each image `metadata` packs, `[patches, width]` BF16 in order, returned once the
-        device accepted the call; reading them waits for it.
+        Embed `images`, which `metadata` was packed for, into `[patches, width]` BF16 rows, a tensor
+        each in order, returned once the device accepted the call; reading them waits for it.
 
         Raises:
             TypeError: This vision encoder is not in `device.Dram`, or `metadata` is not.
-            ValueError: Another encoder packed `metadata`, or the model or a tensor lies on another
-                device.
+            ValueError: `metadata` was packed for other images, or the model or a tensor lies on
+                another device.
             RuntimeError: The device refuses the call.
         """
     def __call__(
-        self: Vision[device.Dram], device: Device, metadata: encoder.Metadata[device.Dram]
+        self: Vision[device.Dram],
+        device: Device,
+        images: collections.abc.Sequence[encoder.Image],
+        metadata: encoder.Metadata[device.Dram],
     ) -> builtins.list[Tensor[device.Dram]]:
         r"""
-        Alias for `forward(device, metadata)`.
+        Alias for `forward(device, images, metadata)`.
         """
