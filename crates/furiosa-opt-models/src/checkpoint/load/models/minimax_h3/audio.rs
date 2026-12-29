@@ -1,13 +1,13 @@
 //! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
-use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
-    BiasLayout, C1024, Folded, K7, Layout,
-};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
-    AmpBlock, AmpUnit, BigVGAN, BigVganStage,
+    AmpBlock, AmpUnit, BigVGAN, BigVganStage, C8, C16, C32, C64, C128, C256, C512, Stage, Stages,
+    WaveformHead,
+    input::{BiasLayout, C1024, Folded, K7, Layout},
 };
-use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{StageChain, WaveformHead};
+use furiosa_opt_kernels::ops::convolution::frames::Edge;
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
@@ -52,27 +52,27 @@ impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Inde
     }
 }
 
-impl<S0, S1, S2, S3, S4, S5, S6> Load for StageChain<S0, S1, S2, S3, S4, S5, S6>
+impl<C: M + 'static, X: Memory> Load for Stages<C, X>
 where
-    S0: Indexed,
-    S1: Indexed,
-    S2: Indexed,
-    S3: Indexed,
-    S4: Indexed,
-    S5: Indexed,
-    S6: Indexed,
+    Stage<C1024, C512, 5, C, X>: Indexed,
+    Stage<C512, C256, 5, C, X>: Indexed,
+    Stage<C256, C128, 2, C, X>: Indexed,
+    Stage<C128, C64, 2, C, X>: Indexed,
+    Stage<C64, C32, 2, C, X>: Indexed,
+    Stage<C32, C16, 2, C, X>: Indexed,
+    Stage<C16, C8, 2, C, X, Edge>: Indexed,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
             let stages = (
-                children.ask(S0::load(l, 0))?,
-                children.ask(S1::load(l, 1))?,
-                children.ask(S2::load(l, 2))?,
-                children.ask(S3::load(l, 3))?,
-                children.ask(S4::load(l, 4))?,
-                children.ask(S5::load(l, 5))?,
-                children.ask(S6::load(l, 6))?,
+                children.ask(Indexed::load(l, 0))?,
+                children.ask(Indexed::load(l, 1))?,
+                children.ask(Indexed::load(l, 2))?,
+                children.ask(Indexed::load(l, 3))?,
+                children.ask(Indexed::load(l, 4))?,
+                children.ask(Indexed::load(l, 5))?,
+                children.ask(Indexed::load(l, 6))?,
             );
             children.node(match stages {
                 (

@@ -38,28 +38,30 @@ mod bigvgan;
 /// deployment's four chips.
 pub type Decoder<C = Chips, X = Dram> = BigVGAN<Lift, input::Input<C, X>, Stages<C, X>, Head<C, X>>;
 
-/// Seven upsampling stages chained in sequence without adding checkpoint segments.
-#[derive(Debug, DeviceSend, Transfer)]
-pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
-    pub stage0: S0,
-    pub stage1: S1,
-    pub stage2: S2,
-    pub stage3: S3,
-    pub stage4: S4,
-    pub stage5: S5,
-    pub stage6: S6,
+/// The seven stages at widths 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8.
+///
+/// Only the final average repeats its edge samples, preparing the post activation; earlier averages
+/// zero their padding rows.
+#[derive(DeviceSend, Transfer)]
+pub struct Stages<C: M + 'static = Chips, X: Memory = Dram> {
+    pub stage0: Stage<C1024, C512, 5, C, X>,
+    pub stage1: Stage<C512, C256, 5, C, X>,
+    pub stage2: Stage<C256, C128, 2, C, X>,
+    pub stage3: Stage<C128, C64, 2, C, X>,
+    pub stage4: Stage<C64, C32, 2, C, X>,
+    pub stage5: Stage<C32, C16, 2, C, X>,
+    pub stage6: Stage<C16, C8, 2, C, X, Edge>,
 }
 
-impl<I, Y0, Y1, Y2, Y3, Y4, Y5, O, S0, S1, S2, S3, S4, S5, S6> Module<I>
-    for StageChain<S0, S1, S2, S3, S4, S5, S6>
+impl<I, Y0, Y1, Y2, Y3, Y4, Y5, O, C: M + 'static, X: Memory> Module<I> for Stages<C, X>
 where
-    S0: Module<I, Output = Y0>,
-    S1: for<'y> Module<&'y Y0, Output = Y1>,
-    S2: for<'y> Module<&'y Y1, Output = Y2>,
-    S3: for<'y> Module<&'y Y2, Output = Y3>,
-    S4: for<'y> Module<&'y Y3, Output = Y4>,
-    S5: for<'y> Module<&'y Y4, Output = Y5>,
-    S6: for<'y> Module<&'y Y5, Output = O>,
+    Stage<C1024, C512, 5, C, X>: Module<I, Output = Y0>,
+    Stage<C512, C256, 5, C, X>: for<'y> Module<&'y Y0, Output = Y1>,
+    Stage<C256, C128, 2, C, X>: for<'y> Module<&'y Y1, Output = Y2>,
+    Stage<C128, C64, 2, C, X>: for<'y> Module<&'y Y2, Output = Y3>,
+    Stage<C64, C32, 2, C, X>: for<'y> Module<&'y Y3, Output = Y4>,
+    Stage<C32, C16, 2, C, X>: for<'y> Module<&'y Y4, Output = Y5>,
+    Stage<C16, C8, 2, C, X, Edge>: for<'y> Module<&'y Y5, Output = O>,
 {
     type Output = O;
 
@@ -74,59 +76,15 @@ where
     }
 }
 
-/// The seven stages at widths 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8.
-///
-/// Only the final average repeats its edge samples, preparing the post activation; earlier averages
-/// zero their padding rows.
-pub type Stages<C = Chips, X = Dram> = StageChain<
-    Stage<
-        Upsample<C1024, C512, 5, C, X>,
-        Block<C512, K3, C, X>,
-        Block<C512, K7, C, X>,
-        Block<C512, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C512, C256, 5, C, X>,
-        Block<C256, K3, C, X>,
-        Block<C256, K7, C, X>,
-        Block<C256, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C256, C128, 2, C, X>,
-        Block<C128, K3, C, X>,
-        Block<C128, K7, C, X>,
-        Block<C128, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C128, C64, 2, C, X>,
-        Block<C64, K3, C, X>,
-        Block<C64, K7, C, X>,
-        Block<C64, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C64, C32, 2, C, X>,
-        Block<C32, K3, C, X>,
-        Block<C32, K7, C, X>,
-        Block<C32, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C32, C16, 2, C, X>,
-        Block<C16, K3, C, X>,
-        Block<C16, K7, C, X>,
-        Block<C16, K11, C, X>,
-    >,
-    Stage<
-        Upsample<C16, C8, 2, C, X>,
-        Block<C8, K3, C, X>,
-        Block<C8, K7, C, X>,
-        Block<C8, K11, C, X>,
-        Edge,
-    >,
+/// An upsampling convolution, a residual stack of three blocks for each kernel width, then their
+/// average.
+pub type Stage<In, Out, const STRIDE: usize, C = Chips, X = Dram, P = Zero> = BigVganStage<
+    Upsample<In, Out, STRIDE, C, X>,
+    Block<Out, K3, C, X>,
+    Block<Out, K7, C, X>,
+    Block<Out, K11, C, X>,
+    Mean<P>,
 >;
-
-/// An upsampling convolution, parallel three-block residual stacks, then their average.
-pub type Stage<Upsample, Narrow, Medium, Wide, P = Zero> =
-    BigVganStage<Upsample, Narrow, Medium, Wide, Mean<P>>;
 
 /// Normalized transposed coefficients split into three-tap phases, with a bias per phase.
 /// Input padding is zero; the upsampled frame repeats edge samples for the first activation.
