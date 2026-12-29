@@ -6,7 +6,7 @@ use crate::Module;
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
-use crate::ops::image::{Grid, Image, Unpatch, Vector};
+use crate::ops::image::{Grid, Image, Unpatch};
 use crate::ops::{
     self,
     embedding::Lookup,
@@ -19,7 +19,6 @@ use crate::ops::{
 };
 use crate::tensor::memory::ScalarTensor;
 use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 pub use crate::tensor::axis::Single;
@@ -43,25 +42,6 @@ pub struct Model {
         Height<PATCH_SIZE>,
         Columns<PATCH_SIZE>,
     >,
-}
-
-impl<T: Borrow<ScalarTensor>> Module<(&Sample, (&Label, T))> for Model {
-    type Output = Prediction;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (sample, (label, time)): (&Sample, (&Label, T)),
-    ) -> Prediction {
-        let condition = ConditioningInput {
-            time: time.borrow(),
-            label,
-        };
-        let hidden = self.embedding.forward(&mut *device, (sample, sample));
-        let hidden = self.layers.forward(&mut *device, (hidden, &condition));
-        let hidden = self.head.forward(&mut *device, (&hidden, &condition));
-        self.unpatch.forward(device, &hidden)
-    }
 }
 
 type Embedding = language::ConditionedEmbedding<
@@ -111,28 +91,11 @@ pub struct TimeEmbedding {
     pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
 }
 
-impl<'x> Module<&'x ScalarTensor> for TimeEmbedding {
-    type Output = Vector<Hidden>;
-
-    fn forward(&self, device: &mut Device, input: &'x ScalarTensor) -> Vector<Hidden> {
-        let embedded = self.time.forward(&mut *device, input);
-        self.mlp.forward(device, &embedded)
-    }
-}
-
 pub type Conditioning = language::ConditionedEmbedding<
     TimeEmbedding,
     Lookup<HbmTensor<f32, m![1], m![Classes, {Symbol<Hidden>}]>>,
     Add,
 >;
-
-impl Module<&ConditioningInput<'_>> for Conditioning {
-    type Output = Vector<Hidden>;
-
-    fn forward(&self, device: &mut Device, input: &ConditioningInput<'_>) -> Self::Output {
-        self.forward(device, (input.time, input.label))
-    }
-}
 
 type Mlp<In, Intermediate, Out, A> =
     feedforward::Mlp<Linear<In, Intermediate>, A, Linear<Intermediate, Out>>;
@@ -166,11 +129,6 @@ pub type Label = HbmTensor<i32, m![1], m![Single]>;
 
 type Condition = (ScalarTensor, Label);
 
-struct ConditioningInput<'a> {
-    time: &'a ScalarTensor,
-    label: &'a Label,
-}
-
 /// Latent image and its timestep/class conditioning.
 #[derive(DeviceSend)]
 pub struct Context {
@@ -178,16 +136,6 @@ pub struct Context {
     pub sample: Sample,
     /// Training timestep followed by class index.
     pub condition: Condition,
-}
-
-/// The sample and the condition a launch's context holds, the class label before the time.
-impl Module<&mut Context> for Model {
-    type Output = Prediction;
-
-    fn forward(&self, device: &mut Device, context: &mut Context) -> Prediction {
-        let (time, label) = &context.condition;
-        self.forward(device, (&context.sample, (label, time)))
-    }
 }
 
 impl From<(Sample, ScalarTensor, Label)> for Context {

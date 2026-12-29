@@ -1,8 +1,7 @@
 //! Learned attention bias between explicit query and key positions.
 
-use crate::Module;
 use furiosa_opt_std::prelude::*;
-use std::{borrow::Borrow, marker::PhantomData};
+use std::marker::PhantomData;
 
 #[derive(Clone, Debug)]
 pub struct Bucket<A>(PhantomData<A>);
@@ -31,38 +30,4 @@ pub struct Bias<Weight, const BIDIRECTIONAL: bool = true> {
     pub weight: Weight,
     /// Distance in tokens at which the logarithmic bucket range saturates.
     pub distance: HbmTensor<i32, m![1], m![1]>,
-}
-
-type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
-
-/// Positions are owned or borrowed, so one tensor can be both the query and the key positions.
-impl<
-    Buckets: AxisName,
-    Heads: AxisName,
-    Queries: AxisName,
-    Keys: AxisName,
-    Query: Borrow<Ids<Queries>>,
-    Key: Borrow<Ids<Keys>>,
-    const BIDIRECTIONAL: bool,
->
-    Module<(
-        &Positions<Query, Key>,
-        &HbmTensor<f32, m![1], m![Queries, Keys]>,
-    )> for Bias<Table<Buckets, Heads>, BIDIRECTIONAL>
-{
-    type Output = HbmTensor<f32, m![1], m![Heads, Queries, Keys]>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &Positions<Query, Key>,
-            &HbmTensor<f32, m![1], m![Queries, Keys]>,
-        ),
-    ) -> Self::Output {
-        const { assert!(Buckets::SIZE >= 4 && Buckets::SIZE % 2 == 0) };
-        todo!(
-            "NPU logarithmic relative-position buckets, learned lookup, and broadcast mask addition"
-        )
-    }
 }

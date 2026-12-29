@@ -2,11 +2,10 @@
 //!
 //! - Every size's layers are attention at [`ATTENTION_LAYERS`] and Mamba2 mixers at every other;
 //!   its attention rotates the first half of each head's features.
-//! - [`Model`] runs a call's attention and recurrent state as its input.
+//! - [`Input`] holds a call's attention histories and recurrent states.
 
-use crate::Module;
 use crate::models::decoder::Geometry;
-use crate::models::decoder::mamba::{self, Ids, Rows};
+use crate::models::decoder::mamba::{self, Ids};
 use crate::models::decoder::mamba2;
 use crate::modules::attention;
 use crate::modules::{feedforward::glu::Glu, language, transformer};
@@ -28,59 +27,12 @@ use crate::ops::{
 use crate::tensor::Weight;
 use crate::tensor::memory::{Memory, ScalarTensor};
 use furiosa_opt_std::prelude::*;
-use std::{borrow::BorrowMut, marker::PhantomData};
+use std::marker::PhantomData;
 
 pub type Model = language::Readout<Body<Backbone>, mamba::Head<Width, Vocabulary>>;
 
 #[derive(DeviceSend)]
 pub struct Body<B>(pub B);
-
-/// Attention layers read the step's positions and mask, recurrent layers its attended length; a
-/// layer's slot holds its history or recurrent state.
-impl<Queries: AxisName, Keys: AxisName, Storage: BorrowMut<Cache>>
-    Module<&mut Input<Queries, Keys, Storage>> for Body<Backbone>
-{
-    type Output = Rows<Width, Queries>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &mut Input<Queries, Keys, Storage>,
-    ) -> Self::Output {
-        let Input {
-            tokens,
-            step,
-            attention,
-            recurrent,
-        } = input;
-        let mut histories = attention.each_mut().map(|history| {
-            let History { cache, write, read } = history;
-            (cache.borrow_mut(), (&*write, &step.length), &*read)
-        });
-        let mut attention = histories
-            .each_mut()
-            .map(|(cache, write, read)| (&mut **cache, &*write, *read));
-        let mut recurrent = recurrent.each_mut();
-        let language::Normalized { body, norm } = &self.0;
-        let layers = &body.body;
-        let mut hidden = body.embedding.forward(&mut *device, &*tokens);
-        let (mut a, mut r) = (0, 0);
-        #[unroll]
-        for layer in 0..LAYERS {
-            if a < ATTENTION_LAYERS.len() && ATTENTION_LAYERS[a] == layer {
-                let env = (&step.positions, &step.mask);
-                hidden =
-                    layers.attention[a].forward(&mut *device, (hidden, env, &mut attention[a]));
-                a += 1;
-            } else {
-                hidden = layers.recurrent[r]
-                    .forward(&mut *device, (hidden, &step.length, &mut recurrent[r]));
-                r += 1;
-            }
-        }
-        norm.forward(device, &hidden)
-    }
-}
 
 type Backbone = language::Normalized<
     language::Backbone<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Layers>,

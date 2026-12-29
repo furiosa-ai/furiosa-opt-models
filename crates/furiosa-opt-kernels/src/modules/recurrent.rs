@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 
 use crate::Module;
 use crate::ops::linear::Affine;
-use crate::ops::recurrent::{Length, Rows};
 use furiosa_opt_std::prelude::*;
 
 /// Per-layer state: the convolution window and the recurrent scan's accumulated state.
@@ -192,47 +191,6 @@ impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
     const SIZE: usize = Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
 }
 
-impl<Width: AxisName, Intermediate: AxisName, Count: AxisName, const BIAS: usize>
-    Module<&Rows<Width, Count>>
-    for Projection<
-        HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
-        [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
-    >
-{
-    type Output = (Rows<Intermediate, Count>, Rows<Intermediate, Count>);
-
-    fn forward(&self, _: &mut Device, _: &Rows<Width, Count>) -> Self::Output {
-        const { assert!(BIAS <= 1) };
-        todo!("NPU input and gate projection")
-    }
-}
-
-impl<
-    Width: AxisName,
-    Intermediate: AxisName,
-    Groups: AxisName,
-    State: AxisName,
-    Count: AxisName,
-    const BIAS: usize,
-> Module<&Rows<Width, Count>>
-    for Projection<
-        HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
-        [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
-    >
-{
-    type Output = (
-        Rows<Channels<Intermediate, Groups, State>, Count>,
-        Rows<Intermediate, Count>,
-    );
-
-    fn forward(&self, _: &mut Device, _: &Rows<Width, Count>) -> Self::Output {
-        const {
-            assert!(BIAS <= 1);
-        }
-        todo!()
-    }
-}
-
 /// Causal depthwise convolution and SiLU, updating only live history rows.
 #[derive(DeviceSend)]
 pub struct Convolution<Weight, Bias> {
@@ -251,100 +209,9 @@ impl<Kernel: AxisName> AxisName for History<Kernel> {
     const SIZE: usize = Kernel::SIZE - 1;
 }
 
-impl<Width: AxisName, Kernel: AxisName, Count: AxisName, const BIAS: usize>
-    Module<(
-        &Rows<Width, Count>,
-        &Length,
-        &mut HbmTensor<f32, m![1], m![Width, Kernel]>,
-    )>
-    for Convolution<
-        HbmTensor<bf16, m![1], m![Width, 1, Kernel]>,
-        [HbmTensor<bf16, m![1], m![Width]>; BIAS],
-    >
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &Rows<Width, Count>,
-            &Length,
-            &mut HbmTensor<f32, m![1], m![Width, Kernel]>,
-        ),
-    ) -> Self::Output {
-        const { assert!(BIAS <= 1) };
-        todo!("NPU causal depthwise convolution and SiLU, updating only live history rows")
-    }
-}
-
-/// Convolves packed x, B and C channels and returns them apart: x per feature, B and C per group.
-impl<
-    Intermediate: AxisName,
-    Groups: AxisName,
-    State: AxisName,
-    Kernel: AxisName,
-    Count: AxisName,
-    const BIAS: usize,
->
-    Module<(
-        &Rows<Channels<Intermediate, Groups, State>, Count>,
-        &Length,
-        &mut HbmTensor<
-            f32,
-            m![1],
-            m![{ Symbol<History<Kernel>> }, { Symbol<Channels<Intermediate, Groups, State>> }],
-        >,
-    )>
-    for Convolution<
-        HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }, 1, Kernel]>,
-        [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>; BIAS],
-    >
-{
-    type Output = (
-        Rows<Intermediate, Count>,
-        HbmTensor<bf16, m![1], m![Count, Groups, State]>,
-        HbmTensor<bf16, m![1], m![Count, Groups, State]>,
-    );
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &Rows<Channels<Intermediate, Groups, State>, Count>,
-            &Length,
-            &mut HbmTensor<
-                f32,
-                m![1],
-                m![{ Symbol<History<Kernel>> }, { Symbol<Channels<Intermediate, Groups, State>> }],
-            >,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(BIAS <= 1);
-            assert!(Kernel::SIZE > 1);
-        }
-        todo!()
-    }
-}
-
 /// Multiply FP32 recurrence output by SiLU(gate), rounding once to BF16.
 #[derive(Default, DeviceSend)]
 pub struct Gate;
-
-impl<Width: AxisName, Count: AxisName> Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>)>
-    for Gate
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (&Rows<Width, Count, f32>, &Rows<Width, Count>),
-    ) -> Self::Output {
-        todo!("NPU FP32 SiLU gate multiplication, rounded once to BF16")
-    }
-}
 
 /// SiLU gating and weighted RMS normalization, rounded once to BF16: HF's `MambaRMSNormGated`.
 /// `NORM_FIRST` is a checkpoint's `norm_before_gate`.
@@ -354,19 +221,4 @@ pub struct RmsNormGated<Weight, Epsilon, const NORM_FIRST: bool> {
     pub weight: Weight,
     /// FP32 scalar added to the mean square before taking its square root.
     pub epsilon: Epsilon,
-}
-
-impl<Width: AxisName, Count: AxisName, const NORM_FIRST: bool>
-    Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>)>
-    for RmsNormGated<HbmTensor<bf16, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, NORM_FIRST>
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (&Rows<Width, Count, f32>, &Rows<Width, Count>),
-    ) -> Self::Output {
-        todo!()
-    }
 }

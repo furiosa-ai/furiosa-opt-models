@@ -1,6 +1,5 @@
 //! Populate each cross-attention cache from one independent image chunk.
 use super::{text, vision};
-use crate::Module;
 use crate::modules::multimodal::EncoderDecoder;
 use furiosa_opt_std::prelude::*;
 
@@ -14,24 +13,6 @@ pub struct Encoder<'a> {
     pub vision: &'a vision::Model,
     /// Text body supplying each cross-attention key/value projection.
     pub text: &'a text::Body,
-}
-
-impl Module<(&mut Input, &mut [text::Storage; 8])> for Encoder<'_> {
-    type Output = ();
-
-    fn forward(&self, device: &mut Device, (input, memory): (&mut Input, &mut [text::Storage; 8])) {
-        let hidden = self.vision.forward(&mut *device, &mut input.vision);
-        #[unroll]
-        #[expect(
-            clippy::needless_range_loop,
-            reason = "device unrolling requires index ranges"
-        )]
-        for index in 0..8 {
-            let cross = &self.text.body.body.cross[index].0.self_attn;
-            let mut view = (&mut memory[index], &input.writes[index]);
-            cross.cache.forward(&mut *device, (&hidden, &mut &mut view));
-        }
-    }
 }
 
 /// One image chunk and destinations for its projected cross-attention keys/values.

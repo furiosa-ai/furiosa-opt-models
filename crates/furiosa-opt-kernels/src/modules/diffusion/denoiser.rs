@@ -2,7 +2,6 @@
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
 use crate::Module;
-use crate::ops::image::Vector;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -71,17 +70,6 @@ pub struct Time<Width>(pub PhantomData<Width>);
 impl<Width> Default for Time<Width> {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Width: AxisName> Module<&HbmTensor<f32, m![1], m![1]>> for Time<Width> {
-    type Output = Vector<Width>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![1]>) -> Self::Output {
-        const { assert!(Width::SIZE % 2 == 0) };
-        todo!(
-            "NPU timestep cosine/sine embedding with period 10000 and half-width frequency divisor"
-        )
     }
 }
 

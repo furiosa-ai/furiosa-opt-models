@@ -13,28 +13,6 @@ pub use text::Model;
 pub mod text;
 pub mod vision;
 
-impl<Q: AxisName, const N: usize> crate::Module<&mut Context<Q, N>> for Model {
-    type Output = text::Scores<Q>;
-
-    fn forward(&self, device: &mut Device, context: &mut Context<Q, N>) -> Self::Output {
-        if N > 0 {
-            #[unroll]
-            for index in 0..N {
-                encoder::Encoder {
-                    vision: &self.encoder,
-                    text: self.decoder.body(),
-                }
-                .forward(
-                    &mut *device,
-                    (&mut context.images[index], &mut context.text.memory.caches),
-                );
-            }
-        }
-        let hidden = self.decoder.body().forward(&mut *device, &mut context.text);
-        self.decoder.head().forward(device, &hidden)
-    }
-}
-
 pub mod encoder;
 
 /// Image chunks to encode and text rows to decode against their cached features.

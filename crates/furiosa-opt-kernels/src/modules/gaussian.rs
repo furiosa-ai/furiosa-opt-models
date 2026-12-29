@@ -37,14 +37,6 @@ where
 #[derive(DeviceSend)]
 pub struct Sample;
 
-impl<C: AxisName, H: AxisName, W: AxisName> Module<(&Input<C, H, W>, &Latent<C, H, W>)> for Sample {
-    type Output = Latent<C, H, W>;
-
-    fn forward(&self, _: &mut Device, _: (&Input<C, H, W>, &Latent<C, H, W>)) -> Self::Output {
-        todo!("NPU float32 mean + exp(0.5 * clamp(log_variance, -30, 20)) * supplied noise")
-    }
-}
-
 impl<C: AxisName, H: AxisName, W: AxisName> Module<&(Input<C, H, W>, Latent<C, H, W>)> for Sample {
     type Output = Latent<C, H, W>;
 

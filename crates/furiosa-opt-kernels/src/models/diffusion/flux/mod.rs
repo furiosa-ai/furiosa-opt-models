@@ -40,30 +40,6 @@ pub type Model<I, T, G> = diffusion::Transformer<
     >,
 >;
 
-/// The context holds every operand: both stages' attention position by its phases.
-impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<I, T, G> {
-    type Output = Sample<I>;
-
-    fn forward(&self, device: &mut Device, context: &Context<I, T, G>) -> Self::Output {
-        let attention = attention::Context {
-            positions: &context.phases,
-            write: (),
-            read: (),
-        };
-        self.forward(
-            device,
-            (
-                (
-                    &context.sample,
-                    &context.encoded,
-                    (&context.time, &context.guidance),
-                ),
-                ((&attention, ()), &attention),
-            ),
-        )
-    }
-}
-
 /// Projects latent patches and text tokens into their shared hidden width.
 #[derive(DeviceSend)]
 pub struct Embedding {
@@ -100,23 +76,6 @@ pub struct Conditioning<G> {
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
 
-impl<T: AxisName, G: Guidance> Module<((&ScalarTensor, &G::Input), &Encoded<T>)>
-    for Conditioning<G>
-{
-    type Output = Vector;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((time, guidance), text): ((&ScalarTensor, &G::Input), &Encoded<T>),
-    ) -> Vector {
-        let time = self.time.forward(&mut *device, time);
-        let time = self.guidance.add(&mut *device, (time, guidance));
-        let text = self.text.forward(&mut *device, &text.pooled);
-        Add.forward(device, (&time, &text))
-    }
-}
-
 /// Sinusoidal time or guidance embedding followed by its feed-forward projection.
 #[derive(DeviceSend)]
 pub struct TimeEmbedding {
@@ -146,52 +105,18 @@ pub trait Guidance: DeviceSend {
 
     /// Whether a checkpoint with this embedding declares `guidance_embeds`.
     const PRESENT: bool;
-
-    /// Adds the embedded guidance value to `time`.
-    fn add(&self, device: &mut Device, input: (Vector, &Self::Input)) -> Vector;
-
-    /// Applies `op` to a guidance value; an absent value stays absent.
-    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
-        op: &O,
-        device: &mut Device,
-        input: &Self::Input,
-    ) -> Self::Input;
 }
 
 impl Guidance for () {
     type Input = ();
 
     const PRESENT: bool = false;
-
-    fn add(&self, _: &mut Device, (time, ()): (Vector, &())) -> Vector {
-        time
-    }
-
-    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
-        _: &O,
-        _: &mut Device,
-        (): &(),
-    ) {
-    }
 }
 
 impl Guidance for TimeEmbedding {
     type Input = ScalarTensor;
 
     const PRESENT: bool = true;
-
-    fn add(&self, device: &mut Device, (time, input): (Vector, &ScalarTensor)) -> Vector {
-        let guidance = self.forward(&mut *device, input);
-        Add.forward(device, (&time, &guidance))
-    }
-
-    fn map<O: for<'x> crate::Module<&'x ScalarTensor, Output = ScalarTensor>>(
-        op: &O,
-        device: &mut Device,
-        input: &ScalarTensor,
-    ) -> ScalarTensor {
-        op.forward(device, input)
-    }
 }
 
 /// Dual-stream layers followed by joint-stream layers, retaining image rows only.

@@ -169,18 +169,6 @@ pub mod ddim {
             }
         }
     }
-
-    /// One DDIM step: `sqrt(p) c + sqrt(1 - p) e` with `c = clamp((x - sqrt(1 - a) e) / sqrt(a),
-    /// ±limit)`, `a`/`p` the current/previous alphas (`terminal` past the end), `e` the noise.
-    impl<S: M, Training: AxisName, X: Borrow<Values<S>>, Y: Borrow<Values<S>>, J: Borrow<Timestep>>
-        Module<(X, Y, J)> for Update<S, Training>
-    {
-        type Output = Values<S>;
-
-        fn forward(&self, _: &mut Device, _: (X, Y, J)) -> Self::Output {
-            todo!("NPU DDIM step")
-        }
-    }
 }
 
 /// Deterministic Euler integration of a velocity field along an explicit sigma schedule.
@@ -198,14 +186,4 @@ pub mod flow_match {
 
     #[derive(DeviceSend)]
     pub struct Update<S>(pub PhantomData<S>);
-
-    impl<S: M, X: Borrow<Values<S>>, Y: Borrow<Values<S>>, T: Borrow<Timestep>> Module<(X, Y, T)>
-        for Update<S>
-    {
-        type Output = Values<S>;
-
-        fn forward(&self, _: &mut Device, _: (X, Y, T)) -> Self::Output {
-            todo!("NPU Euler sample + (next_sigma - current_sigma) * velocity")
-        }
-    }
 }

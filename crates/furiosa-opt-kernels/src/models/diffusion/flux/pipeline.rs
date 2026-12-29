@@ -168,8 +168,6 @@ where
 pub mod predict {
     use super::super::Guidance;
     use super::*;
-    use crate::modules::attention;
-    use std::borrow::Borrow;
 
     /// Transformer plus learned-guidance conversion to training-timestep units.
     #[derive(DeviceSend)]
@@ -178,31 +176,6 @@ pub mod predict {
         pub transformer: super::super::Model<Patches, Text, G>,
         /// Multiplier converting learned guidance into embedding units.
         pub guidance: Scale,
-    }
-
-    impl<G: Guidance, P: Borrow<Context<G>>> Module<(&Sample, (&Condition, P))> for Model<G> {
-        type Output = Sample;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (sample, ((encoded, phases), context)): (&Sample, (&Condition, P)),
-        ) -> Sample {
-            let context = context.borrow();
-            let guidance = G::map(&self.guidance, &mut *device, &context.guidance);
-            let attention = attention::Context {
-                positions: phases,
-                write: (),
-                read: (),
-            };
-            self.transformer.forward(
-                device,
-                (
-                    (sample, encoded, (&context.time, &guidance)),
-                    ((&attention, ()), &attention),
-                ),
-            )
-        }
     }
 
     /// Per-step training time and the learned-guidance value `G` reads.
@@ -223,15 +196,6 @@ pub mod predict {
         pub condition: Condition,
         /// Training time and learned guidance for this prediction.
         pub context: Context<G>,
-    }
-
-    /// The sample, condition and per-step values a launch's input holds.
-    impl<G: Guidance> Module<&mut Input<G>> for Model<G> {
-        type Output = Sample;
-
-        fn forward(&self, device: &mut Device, input: &mut Input<G>) -> Sample {
-            self.forward(device, (&input.sample, (&input.condition, &input.context)))
-        }
     }
 }
 

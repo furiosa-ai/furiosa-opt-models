@@ -2,7 +2,7 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
-use crate::ops::image::{Rows, Vector};
+use crate::ops::image::Vector;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -87,14 +87,6 @@ pub struct AdaptiveNorm {
     pub epsilon: HbmTensor<f32, m![1], m![1]>,
 }
 
-impl<W: AxisName, R: AxisName> Module<(&Rows<W, R>, &Modulation<W>)> for AdaptiveNorm {
-    type Output = Rows<W, R>;
-
-    fn forward(&self, _: &mut Device, _: (&Rows<W, R>, &Modulation<W>)) -> Self::Output {
-        todo!("NPU affine-free layer norm followed by (1 + scale) multiplication and shift")
-    }
-}
-
 /// Split attention shift/scale/gate followed by feed-forward shift/scale/gate.
 #[derive(DeviceSend)]
 pub struct SplitGates<Width>(pub PhantomData<Width>);
@@ -102,15 +94,6 @@ pub struct SplitGates<Width>(pub PhantomData<Width>);
 impl<Width> Default for SplitGates<Width> {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Width: AxisName, Packed: AxisName> Module<&Vector<Packed>> for SplitGates<Width> {
-    type Output = Gates<Width>;
-
-    fn forward(&self, _: &mut Device, _: &Vector<Packed>) -> Self::Output {
-        const { assert!(Packed::SIZE == 6 * Width::SIZE) };
-        todo!("NPU split of attention and feedforward shift, scale, and residual gate")
     }
 }
 
@@ -130,19 +113,6 @@ impl<Width, Order> Default for SplitModulation<Width, Order> {
     }
 }
 
-impl<Width: AxisName, Packed: AxisName, Order> Module<&Vector<Packed>>
-    for SplitModulation<Width, Order>
-{
-    type Output = Modulation<Width>;
-
-    fn forward(&self, _: &mut Device, _: &Vector<Packed>) -> Self::Output {
-        const { assert!(Packed::SIZE == 2 * Width::SIZE) };
-        todo!(
-            "NPU split of adaptive normalization into (shift, scale), respecting SCALE_FIRST input order"
-        )
-    }
-}
-
 /// Split conditioning into normalization shift, scale and residual gate.
 #[derive(DeviceSend)]
 pub struct SplitGate<Width>(pub PhantomData<Width>);
@@ -150,15 +120,6 @@ pub struct SplitGate<Width>(pub PhantomData<Width>);
 impl<Width> Default for SplitGate<Width> {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<Width: AxisName, Packed: AxisName> Module<&Vector<Packed>> for SplitGate<Width> {
-    type Output = (Modulation<Width>, Vector<Width>);
-
-    fn forward(&self, _: &mut Device, _: &Vector<Packed>) -> Self::Output {
-        const { assert!(Packed::SIZE == 3 * Width::SIZE) };
-        todo!("NPU split of normalization shift, scale, and residual gate")
     }
 }
 

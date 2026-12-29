@@ -1,9 +1,6 @@
 //! Patch embeddings and learned-query pooling shared by vision encoders, and the positions,
 //! padding and masks of an image cut into tiles; tile validity is caller metadata.
 use crate::Module;
-use crate::ops::image::{self, Grid, Image};
-use crate::ops::index::sequence::Sum;
-use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -102,7 +99,6 @@ where
 }
 
 type Gate = HbmTensor<f32, m![1], m![1]>;
-type Id = HbmTensor<i32, m![1], m![1]>;
 
 /// Single-chip image features indexed by tile, row and feature.
 pub type Features<D, T, R, W> = HbmTensor<D, m![1], m![T, R, W]>;
@@ -125,30 +121,6 @@ impl<W: AxisName, const N: usize> AxisName for Captured<W, N> {
     const SIZE: usize = W::SIZE * (N + 1);
 }
 
-impl<
-    D: Scalar,
-    T: AxisName,
-    Channels: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Height: AxisName,
-    Columns: AxisName,
-    Width: AxisName,
-    Bias,
-> Module<&HbmTensor<D, m![1], m![T, Channels, H, W]>>
-    for Patch<Channels, Width, Height, Columns, D, Bias>
-{
-    type Output = Features<D, T, Grid<H, W, Height, Columns>, Width>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: &HbmTensor<D, m![1], m![T, Channels, H, W]>,
-    ) -> Self::Output {
-        todo!("NPU independent nonoverlapping patch projection for each image tile")
-    }
-}
-
 /// x + tanh(gate) * embedding[aspect_id, tile, feature], broadcast over rows.
 #[derive(DeviceSend)]
 pub struct Positions<D: Scalar, A: AxisName, T: AxisName, W: AxisName> {
@@ -156,16 +128,6 @@ pub struct Positions<D: Scalar, A: AxisName, T: AxisName, W: AxisName> {
     pub embedding: HbmTensor<D, m![1], m![A, {Symbol<Rows<T,W>>}]>,
     /// Scalar controlling the table contribution through tanh.
     pub gate: Gate,
-}
-
-impl<D: Scalar, A: AxisName, T: AxisName, W: AxisName, R: AxisName>
-    Module<(&Features<D, T, R, W>, &Id)> for Positions<D, A, T, W>
-{
-    type Output = Features<D, T, R, W>;
-
-    fn forward(&self, _: &mut Device, _: (&Self::Output, &Id)) -> Self::Output {
-        todo!()
-    }
 }
 
 /// `x + (1 - tanh(gate)) * embedding + tanh(gate) * tiles[aspect_id]`.
@@ -179,16 +141,6 @@ pub struct GatedPosition<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: Ax
     pub gate: Gate,
 }
 
-impl<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: AxisName>
-    Module<(&Features<D, T, R, W>, &Id)> for GatedPosition<D, A, T, R, W>
-{
-    type Output = Features<D, T, R, W>;
-
-    fn forward(&self, _: &mut Device, _: (&Self::Output, &Id)) -> Self::Output {
-        todo!()
-    }
-}
-
 /// Prepend the learned class row independently to each tile.
 #[derive(DeviceSend)]
 pub struct Class<D: Scalar, W: AxisName> {
@@ -196,78 +148,18 @@ pub struct Class<D: Scalar, W: AxisName> {
     pub embedding: HbmTensor<D, m![1], m![W]>,
 }
 
-impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName> Module<&Features<D, T, R, W>>
-    for Class<D, W>
-{
-    type Output = Features<D, T, Sum<Single, R>, W>;
-
-    fn forward(&self, _: &mut Device, _: &Features<D, T, R, W>) -> Self::Output {
-        todo!()
-    }
-}
-
 /// Zero-pad each tile's rows to Output, preserving the input rows.
 #[derive(DeviceSend)]
 pub struct Pad<Output>(pub PhantomData<Output>);
-
-impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Output: AxisName>
-    Module<&Features<D, T, R, W>> for Pad<Output>
-{
-    type Output = Features<D, T, Output, W>;
-
-    fn forward(&self, _: &mut Device, _: &Features<D, T, R, W>) -> Self::Output {
-        const {
-            assert!(Output::SIZE >= R::SIZE);
-        }
-        todo!()
-    }
-}
 
 /// Remove padded rows; columns are final features then feature-major, layer-minor captures.
 #[derive(DeviceSend)]
 pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
 
-impl<D: Scalar, Tiles: AxisName, Padded: AxisName, W: AxisName, Live: AxisName, const N: usize>
-    Module<(
-        &HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>,
-        &[HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>; N],
-    )> for Merge<Tiles, Live, Padded>
-{
-    type Output = HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Live>>}, {Symbol<Captured<W,N>>}]>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: (
-            &HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>,
-            &[HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>; N],
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(Live::SIZE <= Padded::SIZE);
-        }
-        todo!()
-    }
-}
-
 /// Attention bias is zero for visible pairs and BF16 minimum when both endpoints are masked.
 /// Padded rows and rows of invalid tiles are masked.
 #[derive(DeviceSend)]
 pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
-
-impl<Tiles: AxisName, Live: AxisName, Padded: AxisName> Module<&HbmTensor<i32, m![1], m![Tiles]>>
-    for Mask<Tiles, Live, Padded>
-{
-    type Output =
-        HbmTensor<f32, m![1], m![{Symbol<Rows<Tiles,Padded>>},{Symbol<Rows<Tiles,Padded>>}]>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<i32, m![1], m![Tiles]>) -> Self::Output {
-        const {
-            assert!(Live::SIZE <= Padded::SIZE);
-        }
-        todo!()
-    }
-}
 
 /// Project nonoverlapping image patches into feature rows in row-major grid order.
 #[derive(DeviceSend)]
@@ -285,25 +177,6 @@ pub struct Patch<
     pub bias: Bias,
 }
 
-impl<
-    Channels: AxisName,
-    Width: AxisName,
-    Height: AxisName,
-    Columns: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Bias,
-> Module<&Image<Channels, H, W>> for Patch<Channels, Width, Height, Columns, f32, Bias>
-{
-    type Output = image::Rows<Width, Grid<H, W, Height, Columns>>;
-
-    fn forward(&self, _: &mut Device, _: &Image<Channels, H, W>) -> Self::Output {
-        todo!(
-            "NPU nonoverlapping image patch projection with optional bias in row-major grid order"
-        )
-    }
-}
-
 /// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
 #[derive(DeviceSend)]
 pub struct SinCos<Width, PatchHeight, PatchWidth>(
@@ -313,22 +186,5 @@ pub struct SinCos<Width, PatchHeight, PatchWidth>(
 impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, PatchWidth> {
     fn default() -> Self {
         Self(PhantomData)
-    }
-}
-
-impl<
-    C: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-    H: AxisName,
-    W: AxisName,
-> Module<&Image<C, H, W>> for SinCos<Width, PatchHeight, PatchWidth>
-{
-    type Output = image::Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
-
-    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
-        const { assert!(Width::SIZE % 4 == 0) };
-        todo!("NPU two-dimensional sine/cosine positions with half the channels per coordinate")
     }
 }

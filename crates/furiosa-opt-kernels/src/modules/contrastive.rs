@@ -1,6 +1,5 @@
 //! The scores of a contrastive pair of towers: each pair of embedding rows' dot product, scaled
 //! by a learned factor and shifted by an optional bias.
-use crate::{Module, tensor::axis::Single};
 use furiosa_opt_std::prelude::*;
 
 /// Contiguous FP32 embedding rows on one chip.
@@ -34,20 +33,4 @@ pub struct Image<const N: usize>;
 impl<const N: usize> AxisName for Image<N> {
     const NAME: Ident = Ident::new("Image");
     const SIZE: usize = N;
-}
-
-impl<W: AxisName, const T: usize, const I: usize, Bias>
-    Module<&([Rows<W, Single>; T], [Rows<W, Single>; I])> for DotProduct<Bias>
-{
-    type Output = Rows<Image<I>, Text<T>>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: &([Rows<W, Single>; T], [Rows<W, Single>; I]),
-    ) -> Self::Output {
-        todo!(
-            "NPU pairwise embedding dot products with learned exponential scale and optional bias"
-        )
-    }
 }

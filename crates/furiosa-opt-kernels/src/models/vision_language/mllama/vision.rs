@@ -39,38 +39,6 @@ pub struct Model {
     pub mask: Mask<Tiles, Tokens, Padded>,
 }
 
-impl Module<&mut Input> for Model {
-    type Output = Output;
-
-    fn forward(&self, device: &mut Device, input: &mut Input) -> Output {
-        let mask: Bias = self.mask.forward(&mut *device, &input.valid);
-        let attention = attention::Context {
-            positions: &(),
-            write: (),
-            read: &mask,
-        };
-        let hidden = self.local.forward(
-            &mut *device,
-            (
-                (
-                    (&input.pixels, &input.aspect),
-                    (&CAPTURES, &mut input.captures),
-                ),
-                &attention,
-            ),
-        );
-        let hidden: vision::Features<bf16, Tiles, Padded, VisionWidth> =
-            unsafe { hidden.reshape() };
-        let hidden = self
-            .position
-            .forward(&mut *device, (&hidden, &input.aspect));
-        let hidden: Features = unsafe { hidden.reshape() };
-        let hidden = self.global.forward(&mut *device, (hidden, &attention));
-        let hidden = self.merge.forward(&mut *device, (&hidden, &input.captures));
-        self.projector.forward(device, &hidden)
-    }
-}
-
 type Local = transformer::TappedStack<Embedding, [Layer; 32], FinalNorm>;
 
 /// Final layer normalization consuming owned local vision feature rows.
@@ -100,23 +68,6 @@ pub struct Embedding {
     pub norm: Norm,
     /// Aligns each tile's token count for subsequent attention.
     pub pad: Pad<Padded>,
-}
-
-impl Module<(&Pixels, &Aspect)> for Embedding {
-    type Output = Features;
-
-    fn forward(&self, device: &mut Device, (pixels, aspect): (&Pixels, &Aspect)) -> Features {
-        let hidden = self.patch.forward(&mut *device, pixels);
-        let hidden = self.tiles.forward(&mut *device, (&hidden, aspect));
-        let hidden = self.class.forward(&mut *device, &hidden);
-        let hidden = self.positions.forward(&mut *device, (&hidden, aspect));
-        let hidden: HbmTensor<bf16, m![1], m![Source, VisionWidth]> = unsafe { hidden.reshape() };
-        let hidden = self.norm.forward(&mut *device, &hidden);
-        let hidden: vision::Features<bf16, Tiles, Tokens, VisionWidth> =
-            unsafe { hidden.reshape() };
-        let hidden = self.pad.forward(&mut *device, &hidden);
-        unsafe { hidden.reshape() }
-    }
 }
 
 /// Layer normalization over image rows that come in no whole norm tile.
@@ -182,8 +133,6 @@ pub type Features = HbmTensor<bf16, m![1], m![Count, VisionWidth]>;
 
 /// Unpadded image rows projected into language hidden width.
 pub type Output = HbmTensor<bf16, m![1], m![Source, Hidden]>;
-
-type Bias = HbmTensor<f32, m![1], m![Count, Count]>;
 
 /// Image tiles, aspect selection, validity, and writable local feature captures.
 #[derive(DeviceSend)]
