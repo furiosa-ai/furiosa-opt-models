@@ -407,7 +407,7 @@ where
 pub(super) fn limits<S: Geometry + 'static>(adapters: usize, tiling: Tiling) -> Limits {
     let rows = match tiling {
         Tiling::Fixed => decoder::rows::<S::Windows>(),
-        Tiling::Adaptive => decoder::Capacity::<S>::SIZE,
+        Tiling::Adaptive => decoder::Capacity::SIZE,
     };
     Limits {
         window: decoder::Positions::<S>::SIZE,
