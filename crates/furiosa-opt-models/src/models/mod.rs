@@ -21,8 +21,8 @@ mod metadata;
 mod model;
 mod parameters;
 
+pub use metadata::Metadata;
 pub(crate) use metadata::viewed;
-pub use metadata::{Metadata, Place};
 pub(crate) use model::Lifecycle;
 pub use model::Model;
 pub(crate) use parameters::Parameters;

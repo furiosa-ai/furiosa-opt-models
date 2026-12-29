@@ -60,7 +60,7 @@ pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};
 pub use models::diffusion::Diffusion;
 pub use models::encoder::{Audio, Vision};
-pub use models::{Metadata, Model, Place, decoder, diffusion, encoder};
+pub use models::{Metadata, Model, decoder, diffusion, encoder};
 pub use registry::erased::HostTensors;
 pub use tensor::{
     Dtype, Memory, Tensor, ToDevice, ToHost, VisibleChips, copy, device, host, to_device, to_host,

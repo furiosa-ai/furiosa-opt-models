@@ -83,8 +83,8 @@ impl<Layout> Metadata<Layout, host::Dram> {
 
     /// Prepares a copy to every chip of `device` in one transfer: `.await` runs it, `.submit()`
     /// only starts it, and [`Prepared::output`] writes it into metadata placed before.
-    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<Place<'a, Layout>> {
-        Prepared::new(Place {
+    pub fn to_device<'a>(&'a self, device: &'a mut Device) -> Prepared<ToDevice<'a, Layout>> {
+        Prepared::new(ToDevice {
             source: self,
             device,
             output: Returned,
@@ -133,13 +133,13 @@ pub(crate) fn viewed(views: &mut impl Iterator<Item = HbmBuffer>) -> Result<HbmB
 
 /// A copy of packed metadata to every chip of a device, as a [`Prepared`] holds it: into new
 /// memory, or into `output` once [`Prepared::output`] names it.
-pub struct Place<'a, Layout, Output = Returned> {
+pub struct ToDevice<'a, Layout, Output = Returned> {
     source: &'a Metadata<Layout, host::Dram>,
     device: &'a mut Device,
     output: Output,
 }
 
-impl<Layout: Send + Sync + 'static> Work for Place<'_, Layout> {
+impl<Layout: Send + Sync + 'static> Work for ToDevice<'_, Layout> {
     type Output = Metadata<Layout>;
     type Future = Running<Self::Output>;
 
@@ -159,7 +159,7 @@ impl<Layout: Send + Sync + 'static> Work for Place<'_, Layout> {
     }
 }
 
-impl<Layout> Work for Place<'_, Layout, &mut Metadata<Layout>> {
+impl<Layout> Work for ToDevice<'_, Layout, &mut Metadata<Layout>> {
     type Output = ();
     type Future = Running<()>;
 
@@ -171,12 +171,12 @@ impl<Layout> Work for Place<'_, Layout, &mut Metadata<Layout>> {
 
 /// Fails if the target has less room than the metadata packed.
 impl<'a, 'h, Layout: Send + Sync + 'static> IntoOutput<&'h mut Metadata<Layout>>
-    for Place<'a, Layout>
+    for ToDevice<'a, Layout>
 {
-    type Write = Place<'a, Layout, &'h mut Metadata<Layout>>;
+    type Write = ToDevice<'a, Layout, &'h mut Metadata<Layout>>;
 
     fn output(self, output: &'h mut Metadata<Layout>) -> Self::Write {
-        Place {
+        ToDevice {
             source: self.source,
             device: self.device,
             output,
