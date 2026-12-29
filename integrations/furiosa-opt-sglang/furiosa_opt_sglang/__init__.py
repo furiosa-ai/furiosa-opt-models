@@ -26,7 +26,7 @@ def activate() -> str:
 
 
 def register() -> None:
-    """Install the extension table at SGLang startup."""
+    """Install the plugin's hooks at SGLang startup."""
     from furiosa_opt_sglang.hooks import register
 
     register()

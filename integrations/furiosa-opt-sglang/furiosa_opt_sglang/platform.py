@@ -1,4 +1,5 @@
-"""Keep scheduler tensors on the host; the extension owns device execution."""
+"""SGLang platform that keeps framework tensors on the host and refuses options the plugin does not
+serve."""
 
 from __future__ import annotations
 

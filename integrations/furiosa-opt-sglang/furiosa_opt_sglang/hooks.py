@@ -46,7 +46,7 @@ def render(
 
 
 def register() -> None:
-    """Register extensions before SGLang starts its workers."""
+    """Install the plugin before SGLang starts its workers."""
     from collections.abc import Callable
     from typing import cast
 
