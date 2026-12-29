@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NoReturn, TypeVar, final
+from typing import TYPE_CHECKING, NoReturn, final
 
 import torch
 from vllm.platforms import current_platform
@@ -25,9 +25,10 @@ from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.encoder.adapt import adapter_for
+from furiosa_opt_vllm.encoder.admit import stored
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from vllm.config import VllmConfig
     from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -36,27 +37,6 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import ModelRunnerOutput
 
     from furiosa_opt_vllm.encoder.adapt import Adapter
-
-Stored = TypeVar("Stored")
-
-
-def stored(
-    checkpoint: engine.Checkpoint,
-) -> tuple[engine.Vision[engine.host.Storage] | None, engine.Audio[engine.host.Storage] | None]:
-    """The vision and audio encoders `checkpoint` serves on one chip, reading no weight."""
-    refusals: list[NotImplementedError] = []
-
-    def served(root: Callable[..., Stored]) -> Stored | None:
-        try:
-            return root(checkpoint, chips=1)
-        except NotImplementedError as error:
-            refusals.append(error)
-            return None
-
-    vision, audio = served(engine.Vision), served(engine.Audio)
-    if vision is None and audio is None:
-        raise refusals[0]
-    return vision, audio
 
 
 @dataclass(frozen=True, slots=True, eq=False)
