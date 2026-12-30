@@ -19,8 +19,13 @@ def main() -> int:
         "furiosa_opt_vllm": (ROOT / "integrations/furiosa-opt-vllm", {"LICENSE", "NOTICE"}),
         "furiosa_opt_sglang": (ROOT / "integrations/furiosa-opt-sglang", {"LICENSE", "NOTICE"}),
     }
+    root_notice = (ROOT / "NOTICE").read_bytes()
 
     for package, (source_dir, required) in package_files.items():
+        package_notice = (source_dir / "NOTICE").read_bytes()
+        if package_notice != root_notice:
+            raise SystemExit(f"{source_dir / 'NOTICE'} differs from repository-root NOTICE")
+
         wheels = sorted(products.glob(f"{package}-*.whl"))
         if len(wheels) != 1:
             raise SystemExit(f"expected one {package} wheel in {products}, found {len(wheels)}")
@@ -38,7 +43,7 @@ def main() -> int:
 
             for name in required:
                 packaged = wheel.read(notice_files[name])
-                expected = (source_dir / name).read_bytes()
+                expected = root_notice if name == "NOTICE" else (source_dir / name).read_bytes()
                 if packaged != expected:
                     raise SystemExit(f"{wheels[0]} contains a stale or modified {name}")
 
