@@ -91,10 +91,11 @@ pub(crate) fn upsample<D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S
     };
     let band: &UpBand<X> = weight;
     type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
+    // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
     let near: Rows<D, C, S, X> =
-        frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).relabel();
+        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).reshape() };
     let far: Rows<D, C, S, X> =
-        frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).relabel();
+        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).reshape() };
     let band = contramap::<
         DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
         { Transport::Tdma },

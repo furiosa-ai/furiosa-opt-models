@@ -46,10 +46,11 @@ where
         const { assert!(C::SIZE > 0 && C::SIZE <= 16) };
         type Rows<C, S, X> =
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
+        // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
         let near: Rows<C, S, X> =
-            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).relabel();
+            unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).reshape() };
         let far: Rows<C, S, X> =
-            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).relabel();
+            unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).reshape() };
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Lane, Term, Lag, C]>,
             { Transport::Tdma },

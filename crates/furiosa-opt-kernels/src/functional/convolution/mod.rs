@@ -245,9 +245,11 @@ pub(crate) fn band<C: AxisName, S: Window, X: M>(
     };
     type Rows<C, S, X> =
         DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
-    let near: Rows<C, S, X> = frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).relabel();
+    // SAFETY: a group's eight lags are the block's consecutive rows; only the axes are renamed.
+    let near: Rows<C, S, X> =
+        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).reshape() };
     let far: Rows<C, S, X> =
-        frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).relabel();
+        unsafe { frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).reshape() };
     let band = contramap::<
         DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![Lane, Term, Lag, C]>,
         { Transport::Tdma },
