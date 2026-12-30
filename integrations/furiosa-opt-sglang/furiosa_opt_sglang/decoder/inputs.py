@@ -1,4 +1,4 @@
-"""One scheduled step on a decoder: the scheduled tokens, and the calls it splits into.
+"""Tokens in the current framework step, and the decoder calls they are partitioned into.
 
 - A call of `engine.CausalLM` returns each kept row's greedy token, one of `engine.Decoder` its
   hidden values and one of `engine.Classifier` its label scores.

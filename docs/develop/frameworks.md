@@ -5,7 +5,7 @@ This page shows that mapping for vLLM and SGLang; [Using furiosa-opt-models from
 
 ## Map a scheduled chunk to a sequence
 
-Each scheduled sequence becomes one `furiosa_opt_models.decoder.Sequence` of a call: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
+Each sequence in the current framework step becomes one `furiosa_opt_models.decoder.Sequence` of a call: its appended token count, its cached positions, one `Table` per cache, and the rows to return.
 The framework assigns blocks, and the plugin translates its assignment into block IDs:
 
 === "vLLM"
