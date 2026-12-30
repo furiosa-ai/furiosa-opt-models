@@ -6,18 +6,12 @@
 //! Padding has no semantic position. Consumers must initialize computed padding before reading it.
 
 use crate::Error;
-use crate::ops::index::packed::{RowPlan, SpanPlan};
-use crate::tensor::live::{Live, Rows};
+use crate::functional::attention::packed::RowLayout;
 use furiosa_opt_std::prelude::AxisName;
+pub use geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, ROW_BLOCK, TEXT_STRIP, VIDEO_ROWS};
 use std::ops::Range;
 
-pub use geometry::{AUDIO_ROWS, DEFAULT_MAX_TEXT, PARTS, ROW_BLOCK, TEXT_STRIP, VIDEO_ROWS};
-pub(crate) use geometry::{FIRST_TRANSFER, LAST_TRANSFER};
-
 mod geometry;
-
-/// Modulation table rows for H3's text, audio and video spans.
-pub(super) const TABLE_ROWS: [usize; 3] = [1, 5, 0];
 
 /// Checked runtime work within one capacity; valid text is counted before any padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,36 +47,15 @@ impl Packing {
         self.work.computed
     }
 
-    /// Runtime modulation work for one local residual allocation. Refuse an envelope from a
-    /// different compiled capacity before it can change the gather stride or allocation tail.
-    pub fn span_layout<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
-        self.capacity.check_rows::<R>()?;
-        self.spans()
-    }
-
-    pub(super) fn spans<R: AxisName>(&self) -> Result<SpanPlan<R, TEXT_STRIP, TABLE_ROWS>, Error> {
-        SpanPlan::try_packed([self.work.text, AUDIO_ROWS, VIDEO_ROWS], self.work.computed)
-    }
-
-    /// Projection/FFN work for the same local allocation and interval as [`Self::span_layout`].
-    /// Derive both from this request before upload; neither text length nor allocation capacity
-    /// is a projection block count. No rounding occurs at this boundary.
-    pub fn block_prefix<R: AxisName>(&self) -> Result<Live<(), R, Rows<ROW_BLOCK>>, Error> {
-        self.capacity.check_rows::<R>()?;
-        Live::try_blocks(self.work.computed).ok_or_else(|| {
-            Error::invalid("block_prefix: work must consist of whole projection blocks")
-        })
-    }
-
     /// Pack prepared per-chip text and media rows into the same allocation used by the blocks.
     /// Sources must initialize each padded modality span, including text padding after its valid
     /// tokens. Join clears the final work guard; The heads extract the same media spans for the heads.
     pub(super) fn row_layout<R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
         &self,
-    ) -> Result<RowPlan<R, T, A, V>, Error> {
+    ) -> Result<RowLayout<R, T, A, V>, Error> {
         let spans = [Modality::Text, Modality::Audio, Modality::Video]
             .map(|modality| self.coordinates(modality));
-        RowPlan::try_new(
+        RowLayout::try_new(
             std::array::from_fn(|i| 0..spans[i].stride),
             std::array::from_fn(|i| (0..spans[i].stride, spans[i].local_start)),
             self.work.computed,
@@ -169,7 +142,7 @@ impl Packing {
                 stride: self.work.text,
                 local_start: 0,
                 upstream_start: 0,
-                key_start: MEDIA_TOKENS,
+                key_start: media_tokens(),
             },
             Modality::Audio => Coordinates {
                 valid: AUDIO_TOKENS,
@@ -255,8 +228,8 @@ impl Capacity {
             capacity: *self,
             text_tokens,
             work,
-            query_rows: Work::multiply(PARTS, work.computed, "query work rows")?,
-            key_count: Work::add(MEDIA_TOKENS, text_tokens, "valid key count")?,
+            query_rows: multiply(PARTS, work.computed, "query work rows")?,
+            key_count: add(media_tokens(), text_tokens, "valid key count")?,
         })
     }
 
@@ -264,14 +237,14 @@ impl Capacity {
         if max_text == 0 {
             return Err(Error::invalid("max_text: must be greater than zero"));
         }
-        let key_count = Work::add(MEDIA_TOKENS, max_text, "maximum valid key count")?;
+        let key_count = add(media_tokens(), max_text, "maximum valid key count")?;
         let max_work = Work::new(max_text)?;
-        let bodies = Work::round_up(
+        let bodies = round_up(
             max_work.computed - GATHER_HEAD,
             GATHER_BODY,
             "gather bodies",
         )?;
-        let minimum = Work::add(GATHER_HEAD, bodies, "gather allocation rows")?;
+        let minimum = add(GATHER_HEAD, bodies, "gather allocation rows")?;
         let gather_rows = gather_rows.unwrap_or(minimum);
         if gather_rows < max_work.computed {
             return Err(Error::invalid(format!(
@@ -287,8 +260,8 @@ impl Capacity {
         Ok(Self {
             max_text,
             gather_rows,
-            gathered_rows: Work::multiply(PARTS, gather_rows, "gathered allocation rows")?,
-            key_rows: Work::round_up(key_count, KEY_SPAN, "key capacity")?,
+            gathered_rows: multiply(PARTS, gather_rows, "gathered allocation rows")?,
+            key_rows: round_up(key_count, KEY_SPAN, "key capacity")?,
         })
     }
 }
@@ -309,31 +282,17 @@ struct Work {
 
 impl Work {
     fn new(text_tokens: usize) -> Result<Self, Error> {
-        let text = Self::multiply(
+        let text = multiply(
             text_tokens.div_ceil(PARTS * TEXT_STRIP),
             TEXT_STRIP,
             "working text rows per part",
         )?;
-        let packed = Self::add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
+        let packed = add(text, AUDIO_ROWS + VIDEO_ROWS, "packed rows per part")?;
         Ok(Self {
             text,
             packed,
-            computed: Self::round_up(packed, ROW_BLOCK, "computed rows per part")?,
+            computed: round_up(packed, ROW_BLOCK, "computed rows per part")?,
         })
-    }
-
-    fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
-        left.checked_add(right)
-            .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
-    }
-
-    fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
-        left.checked_mul(right)
-            .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
-    }
-
-    fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
-        Self::multiply(rows.div_ceil(alignment), alignment, field)
     }
 }
 
@@ -461,19 +420,33 @@ pub const DEFAULT_GATHER_ROWS: usize = GATHER_HEAD + (DEFAULT_GATHER_TILES - 1) 
 pub const KEY_SPAN: usize = 2048;
 pub const AUDIO_TOKENS: usize = 414;
 pub const VIDEO_TOKENS: usize = 37_296;
-const MEDIA_TOKENS: usize = AUDIO_TOKENS + VIDEO_TOKENS;
+
+fn media_tokens() -> usize {
+    AUDIO_TOKENS + VIDEO_TOKENS
+}
+
+fn add(left: usize, right: usize, field: &str) -> Result<usize, Error> {
+    left.checked_add(right)
+        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
+}
+
+fn multiply(left: usize, right: usize, field: &str) -> Result<usize, Error> {
+    left.checked_mul(right)
+        .ok_or_else(|| Error::invalid(format!("{field}: row arithmetic overflows usize")))
+}
+
+fn round_up(rows: usize, alignment: usize, field: &str) -> Result<usize, Error> {
+    multiply(rows.div_ceil(alignment), alignment, field)
+}
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::ops::attention::full::PackPlan;
     use crate::tensor::live;
     use std::collections::BTreeSet;
 
     /// A fixture describes the supported layout independently of the packing.
     pub(in super::super) struct RequestRows {
-        text_tokens: usize,
-        text_rows: usize,
         pub(in super::super) work: usize,
     }
 
@@ -481,58 +454,10 @@ pub(super) mod tests {
         pub(in super::super) fn new(text_tokens: usize) -> Self {
             let text_rows = text_tokens.div_ceil(4 * 16) * 16;
             let work = (text_rows + 112 + 9328).next_multiple_of(256);
-            Self {
-                text_tokens,
-                text_rows,
-                work,
-            }
-        }
-
-        pub(in super::super) fn modality(&self, local: usize) -> Option<Modality> {
-            if local < self.text_rows {
-                Some(Modality::Text)
-            } else if local < self.text_rows + 112 {
-                Some(Modality::Audio)
-            } else if local < self.text_rows + 112 + 9328 {
-                Some(Modality::Video)
-            } else {
-                None
-            }
-        }
-
-        /// The key order is video, audio, text. Within each stream, consecutive
-        /// token ranges occupy successive chips' slots in text/audio/video query order.
-        pub(in super::super) fn keys(&self) -> impl Iterator<Item = (Modality, usize, usize)> + '_ {
-            [
-                (Modality::Video, 37296, 9328, self.text_rows + 112),
-                (Modality::Audio, 414, 112, self.text_rows),
-                (Modality::Text, self.text_tokens, self.text_rows, 0),
-            ]
-            .into_iter()
-            .flat_map(move |(modality, count, stride, start)| {
-                (0..count).map(move |token| {
-                    let query = (token / stride) * self.work + start + token % stride;
-                    (modality, token, query)
-                })
-            })
+            Self { work }
         }
     }
 
-    pub(super) fn key_layout<S: AxisName>(model: Packing) -> PackPlan<live::Rows<41984>, S, 12> {
-        assert_eq!(model.capacity().query_capacity(), 41984);
-        assert_eq!(model.capacity().key_rows(), S::SIZE * KEY_SPAN);
-        let pack = PackPlan::try_from_runs(
-            0..model.query_rows(),
-            model
-                .key_runs()
-                .map(|run| (run.source(), run.destination())),
-        )
-        .unwrap();
-        assert_eq!(pack.key_count(), model.key_count());
-        pack
-    }
-
-    /// A 77-token request splits, pads and addresses its rows as the upstream row order does.
     #[test]
     fn matches_the_77_token_row_order_and_distinguishes_storage_from_work() {
         let capacity = Capacity::default();
@@ -598,7 +523,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Row counts match hand-computed ones at each text boundary, and work takes three extents.
     #[test]
     fn request_boundaries_select_work_extents_without_a_bucket_enum() {
         let capacity = Capacity::default();
@@ -632,7 +556,6 @@ pub(super) mod tests {
         assert_eq!(extents, BTreeSet::from([9472, 9728, 9984]));
     }
 
-    /// Every token of the request has exactly one upstream row and one query row.
     #[test]
     fn all_valid_tokens_have_unique_source_and_query_addresses() {
         let capacity = Capacity::default();
@@ -653,7 +576,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Padding, unused capacity and out-of-range addresses name no token.
     #[test]
     fn guard_padding_and_capacity_tail_never_acquire_semantic_positions() {
         let packing = Capacity::default().pack(129).unwrap();
@@ -669,104 +591,6 @@ pub(super) mod tests {
         assert!(packing.locate(Modality::Video, 37296).is_none());
     }
 
-    /// Modulation spans follow the packing's modalities; another compiled allocation is refused.
-    #[test]
-    fn modulation_spans_preserve_packing_boundaries_and_refuse_a_different_allocation() {
-        for tokens in [1, 64, 65, 77, 128, 129, 1152, 1153, 2048] {
-            let packing = Capacity::default().pack(tokens).unwrap();
-            let spans = packing.span_layout::<live::Rows<10496>>().unwrap();
-            let part = packing.part(0).unwrap();
-            let mut first = 0;
-            for (modality, rows) in [Modality::Text, Modality::Audio, Modality::Video]
-                .into_iter()
-                .zip(spans.span_rows())
-            {
-                assert_eq!(first..first + rows, part.span(modality).rows());
-                first += rows;
-            }
-            assert_eq!(spans.packed_rows(), packing.packed_rows());
-            assert_eq!(spans.work_rows(), packing.work_rows());
-            assert_eq!(
-                spans.guards().start()..spans.work_rows(),
-                packing.packed_rows()..packing.work_rows()
-            );
-            assert_eq!(spans.allocation_tail(), packing.work_rows()..10496);
-            for error in [
-                packing.span_layout::<live::Rows<9984>>().unwrap_err(),
-                packing.span_layout::<live::Rows<11520>>().unwrap_err(),
-            ] {
-                assert!(matches!(error, Error::Invalid(_)));
-                assert!(error.to_string().contains("compiled allocation"));
-            }
-        }
-        let packing = Capacity::with_gather_rows(513, 11520)
-            .unwrap()
-            .pack(513)
-            .unwrap();
-        let spans = packing.span_layout::<live::Rows<11520>>().unwrap();
-        assert_eq!(spans.span_rows(), [144, 112, 9328]);
-        assert_eq!(spans.allocation_tail(), 9728..11520);
-    }
-
-    /// Projection and modulation cover the same work; another compiled allocation is refused.
-    #[test]
-    fn projection_blocks_and_modulation_use_the_same_checked_request_work() {
-        for tokens in 1..=DEFAULT_MAX_TEXT {
-            let packing = Capacity::default().pack(tokens).unwrap();
-            let prefix = packing.block_prefix::<live::Rows<10496>>().unwrap();
-            let spans = packing.span_layout::<live::Rows<10496>>().unwrap();
-            assert_eq!(prefix.rows(), spans.work_rows());
-            assert_eq!(prefix.blocks() * ROW_BLOCK, packing.work_rows());
-            assert_eq!(prefix.interval().start(), 0);
-        }
-        let packing = Capacity::default().pack(129).unwrap();
-        for result in [
-            packing.block_prefix::<live::Rows<9984>>().map(|_| ()),
-            packing.block_prefix::<live::Rows<11520>>().map(|_| ()),
-        ] {
-            assert!(matches!(result, Err(Error::Invalid(_))));
-        }
-        let packing = Capacity::with_gather_rows(513, 11520)
-            .unwrap()
-            .pack(513)
-            .unwrap();
-        assert_eq!(
-            packing.block_prefix::<live::Rows<11520>>().unwrap().rows(),
-            9728
-        );
-    }
-
-    /// Key transfers copy every valid row, video then audio then text, without gaps.
-    #[test]
-    fn valid_keys_fill_checked_transfers_without_modality_padding() {
-        fn check<S: AxisName>(model: Packing) {
-            let pack = key_layout::<S>(model);
-            let expected: Vec<_> = RequestRows::new(model.text_tokens())
-                .keys()
-                .map(|(_, _, query)| query)
-                .collect();
-            let mut end = 0;
-            let mut actual = Vec::new();
-            for (source, destination) in pack.runs() {
-                assert_eq!(destination.start, end);
-                assert_eq!(source.len(), destination.len());
-                assert!(source.end <= model.query_rows());
-                assert!(destination.end <= model.capacity().key_rows());
-                end = destination.end;
-                actual.extend(source);
-            }
-            assert_eq!(actual, expected);
-            assert_eq!(end, model.key_count());
-        }
-        for text in [1, 64, 77, 128, 129, 1153, 1202, 2048] {
-            check::<live::Rows<20>>(Capacity::default().pack(text).unwrap());
-        }
-        let model = Capacity::new(1202).unwrap().pack(1202).unwrap();
-        assert_eq!(model.key_count(), model.capacity().key_rows());
-        check::<live::Rows<19>>(model);
-    }
-
-    /// A capacity bounds the text it packs, and refuses gather rows its tiles cannot hold.
     #[test]
     fn capacity_is_configurable_and_allocation_geometry_is_checked() {
         let capacity = Capacity::new(513).unwrap();
@@ -788,7 +612,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Empty or oversized text and capacities whose row counts overflow are refused.
     #[test]
     fn refuses_invalid_lengths_and_row_arithmetic_overflow() {
         assert!(matches!(Capacity::new(0), Err(Error::Invalid(_))));
@@ -809,43 +632,17 @@ pub(super) mod tests {
 
 #[cfg(test)]
 mod device_tests {
-    use super::{
-        Capacity,
-        tests::{RequestRows, key_layout},
-    };
-    use crate::ops::attention::full::pack::tests::run;
-    use crate::ops::index::packed::{
-        RowPlan,
-        row_tests::{Case, cases},
-    };
+    use super::Capacity;
+    use crate::functional::attention::packed::RowLayout;
+    use crate::functional::attention::packed::row_tests::{Case, cases};
     use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
-
-    async fn run_keys<S: AxisName>(device: &mut Device, texts: &[usize], maximum: usize) {
-        let packs = texts.iter().map(|&text| {
-            let model = Capacity::new(maximum).unwrap().pack(text).unwrap();
-            let sources = RequestRows::new(model.text_tokens())
-                .keys()
-                .map(|(_, _, query)| query)
-                .collect();
-            (key_layout::<S>(model), sources)
-        });
-        run::<live::Rows<41984>, S, live::Rows<1792>>(device, packs).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn h3_valid_runs_pack_exactly_and_clear_stale_keys() {
-        let _lease = crate::tests::DEVICE.lock().await;
-        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
-        run_keys::<live::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
-        run_keys::<live::Rows<19>>(&mut device, &[1202], 1202).await;
-    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn checked_join_split_preserve_addresses_and_work_guards() {
         let _lease = crate::tests::DEVICE.lock().await;
         type Transfers =
-            RowPlan<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>;
+            RowLayout<live::Rows<10496>, live::Rows<512>, live::Rows<112>, live::Rows<9328>>;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         let requests: Vec<_> = [77usize, 129, 2048, 1, 77]
             .into_iter()

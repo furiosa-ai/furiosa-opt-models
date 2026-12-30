@@ -8,34 +8,39 @@
 //! - Every launch is compiled for one envelope of rows; its rotary table, prompt chunks and work
 //!   items cover the context of its model's windows, [`Positions`].
 
+use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::full::paged;
+use crate::functional::attention::gqa::Cache;
+use crate::functional::linear::affine::Columns;
+use crate::functional::linear::lora;
+use crate::functional::linear::lora::Rank;
+use crate::functional::linear::query::matrix::Width;
+use crate::functional::normalization::Blocked;
+use crate::functional::rotary::group::TableIn;
+use crate::functional::rotary::{SplitHalf, group};
+use crate::functional::{embedding, rotary};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, tiles};
 use crate::models::decoder::{
     BaseModel, Chunks, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden,
     Intermediate, KvHeads, QueryHeads, QueryWidth, Windows,
 };
-use crate::modules::attention::{self, key_value};
-use crate::modules::language::{self, Selected};
+use crate::modules::attention::key_value;
+use crate::modules::language::Selected;
 use crate::modules::lora::Layer as Projections;
-use crate::ops::attention::full::paged;
-use crate::ops::attention::gqa::Cache;
-use crate::ops::embedding;
-use crate::ops::linear::affine::Columns;
-use crate::ops::linear::lora::{self, Rank};
-use crate::ops::linear::query::matrix::Width;
-use crate::ops::normalization::Blocked;
-use crate::ops::rotary::{
-    self, SplitHalf,
-    group::{self, TableIn},
-};
-use crate::ops::swiglu::GateUp;
-use crate::tensor::Chip;
+use crate::modules::{attention, language};
 use crate::tensor::cache::Blocks;
-use crate::tensor::live;
 use crate::tensor::memory::{Dram, Memory};
+use crate::tensor::{Chip, live};
 use furiosa_opt_std::prelude::*;
 
-// The rotary tiles of a launch's rows.
-axes![Slots = 8];
+/// The rotary tiles of a launch's rows: the keys', then the queries' where they are
+/// [`tempered`](Config::tempered).
+pub struct Slots<const C: Config>;
+
+impl<const C: Config> AxisName for Slots<C> {
+    const NAME: Ident = Ident::new("Slots");
+    const SIZE: usize = 8 * (1 + C.tempered as usize);
+}
 
 /// The rows of a launch; a runtime count of them is live.
 pub type Capacity = live::Rows<1024>;
@@ -54,6 +59,15 @@ pub struct Positions<const C: Config>;
 impl<const C: Config> AxisName for Positions<C> {
     const NAME: Ident = Ident::new("Positions");
     const SIZE: usize = Windows::<C>::SIZE * Cache::SIZE;
+}
+
+/// The rows of a rotation table over dimensions `C`: every position's, then where the queries are
+/// tempered every position's again, times its temperature.
+pub struct Rotations<const C: Config>;
+
+impl<const C: Config> AxisName for Rotations<C> {
+    const NAME: Ident = Ident::new("Rotations");
+    const SIZE: usize = Positions::<C>::SIZE * (1 + C.tempered as usize);
 }
 
 /// The wide waves of a launch over dimensions `C`: those its rows take when each attends the whole
@@ -92,7 +106,7 @@ pub type Operands<const C: Config> = key_value::Operands<
     Capacity,
     Reach,
     Sequences,
-    Slots,
+    Slots<C>,
     KvHeads,
     Groups<C>,
     Head,
@@ -101,7 +115,8 @@ pub type Operands<const C: Config> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-type Position<const C: Config> = SplitHalf<Head, TableIn<Positions<C>, rotary::Row<Head>>>;
+pub(crate) type Position<const C: Config> =
+    SplitHalf<Head, TableIn<Rotations<C>, rotary::Row<Head>>>;
 
 /// The base model over the body `B` of `N` layers `L`, with the rotary table its launches gather their
 /// rows' rotation from.

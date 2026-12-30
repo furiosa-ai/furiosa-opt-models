@@ -1,11 +1,11 @@
 //! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
+use furiosa_opt_kernels::functional::convolution::frames::Edge;
+use furiosa_opt_kernels::functional::convolution::input::{Latent, Lifted};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
     AmpBlock, AmpUnit, BigVGAN, BigVganStage, C8, C16, C32, C64, C128, C256, C512, Stage, Stages,
     input::{BiasLayout, C1024, Folded, K7, Layout},
 };
-use furiosa_opt_kernels::ops::convolution::frames::Edge;
-use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 

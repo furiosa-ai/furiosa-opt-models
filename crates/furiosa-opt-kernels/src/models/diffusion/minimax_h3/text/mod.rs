@@ -8,25 +8,24 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::{Silu, swiglu};
+use crate::functional::attention::geometry;
+use crate::functional::attention::gqa::causal::Causal;
+use crate::functional::linear::Blocked;
+use crate::functional::linear::sharded::Sharded;
+use crate::functional::normalization::{Chunk as NormChunk, PerRow, RmsNorm};
+use crate::functional::rotary::Rotary;
+use crate::functional::shape::Reshape;
+use crate::functional::{embedding, linear};
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
-use crate::modules::{attention, language::Backbone, parallel::RowParallel, transformer};
-use crate::ops::{
-    attention::{geometry, gqa::causal::Causal},
-    embedding,
-    linear::{self, Blocked, sharded::Sharded},
-    normalization::{Chunk as NormChunk, PerRow, RmsNorm},
-    pointwise::{activation::Silu, add::Add},
-    rotary::Rotary,
-    swiglu,
-};
-use crate::tensor::memory::Transfer;
-use crate::tensor::{
-    Parameter,
-    mapping::Reshape,
-    memory::{Dram, Memory},
-    parallel::{Parallel, Parallelism},
-};
+use crate::modules::language::Backbone;
+use crate::modules::parallel::RowParallel;
+use crate::modules::{attention, transformer};
+use crate::tensor::Parameter;
+use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 

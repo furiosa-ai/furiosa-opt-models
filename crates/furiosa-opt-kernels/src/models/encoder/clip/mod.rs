@@ -2,19 +2,18 @@
 //! the image encoder, and their pairwise logits.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
+use crate::functional::activation::QuickGelu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::attention::Attention;
+use crate::functional::attention::table::Offset;
+use crate::functional::embedding::Lookup;
+use crate::functional::linear::Coefficients;
+use crate::functional::normalization::LayerNorm;
+use crate::functional::normalization::Normalize;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::{attention, feedforward, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::lanes::Single;
-use crate::ops::{
-    embedding::Lookup,
-    index::table::Offset,
-    linear::Coefficients,
-    normalization::{LayerNorm, Normalize},
-    pointwise::{activation::QuickGelu, add::Add},
-};
-pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::Rows;
+use crate::primitives::hardware::layout::Single;
+use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;

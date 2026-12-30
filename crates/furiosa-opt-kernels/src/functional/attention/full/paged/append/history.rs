@@ -1,0 +1,929 @@
+use super::*;
+use crate::Module;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::embedding::gather::{Prefix, Read};
+use crate::primitives::contract::Nest;
+use crate::primitives::contramap::Columns;
+
+use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
+use std::marker::PhantomData;
+
+pub(super) type DmSlices<KvHeads> = m![KvHeads % 4, Cache / Block # 64];
+pub(super) type Tokens<KvHeads, Head> =
+    DmTensor<bf16, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block, Head]>;
+/// Each token's distance to the end of its keys, negative where it lies before the end.
+pub(super) type Distance<KvHeads> =
+    DmTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]>;
+/// Tokens tagged where their distance is not negative, across every head channel.
+pub(super) type Ended<KvHeads, Head> =
+    VrfTensor<i4, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block, Head]>;
+
+/// The panel axis of a `P`-wide block, and one panel's tile of each block owner.
+type Panels<P> = m![{ Symbol<<P as Panel>::Span> }];
+type PanelOf<P> = m![{ Symbol<<P as Panel>::Span> } = 1 # ({ Symbol<<P as Panel>::Span> })];
+type PanelSlot<P> = m![{ Symbol<<P as Panel>::Span> } = 1 #{!} ({ Symbol<<P as Panel>::Span> })];
+type KeyTile<Head, P> = m![{ PanelOf<P> }, Cache % 2, Head];
+type ValueTile<Head, P> = m![{ PanelOf<P> }, Cache % 16, Head % 16];
+type Keys<P> = m![{ Symbol<<P as Panel>::Keys> }];
+type PanelCount<P, W> = m![{ Symbol<<P as Panel>::Count<W>> }];
+type Tiles<T> = m![{ Symbol<T> }];
+pub(crate) type Group<KvHeads, Groups, Head, T> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<T> }, Rows % 8, Head],
+>;
+
+pub(crate) type InDm<KvHeads, Head, P> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    m![KvHeads % 4, { Keys<P> } % 128 / Block # 64],
+    m![{ Keys<P> } / 128, Block, KeyValue, Head],
+>;
+type Staged<KvHeads, Head, P> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    fresh::KeyStage<KvHeads>,
+    m![{ Panels<P> }, Cache % 2, Head],
+>;
+/// A value for every key of a `P`-wide block in each row of `T` query tiles.
+pub(crate) type Keyed<KvHeads, Groups, P, T> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<T> }, Rows % 8, { Keys<P> }],
+>;
+
+/// Each of `T` tiles' scaled scores over a `P`-wide block, one row of 128 keys per panel, in F32
+/// until their exponents, as a work item keeps them.
+pub(crate) type PanelScores<KvHeads, Groups, P, T> = DmTensor<
+    f32,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<T> }, Rows % 8, { Panels<P> }, Cache],
+>;
+/// Each of `T` tiles' weighted values of every panel of a `P`-wide block.
+pub(crate) type Partials<KvHeads, Groups, Head, P, T> = DmTensor<
+    f32,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
+>;
+
+/// The score windows of a `P`-wide block: its 512-key windows, or the block when it is narrower.
+struct ScoreWindows<P>(PhantomData<fn() -> P>);
+
+impl<P> Clone for ScoreWindows<P> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<P> std::fmt::Debug for ScoreWindows<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScoreWindows")
+    }
+}
+
+impl<P: Panel> AxisName for ScoreWindows<P> {
+    // Each count its own name, as `Whole` names each width's block count.
+    const NAME: Ident = match Self::SIZE {
+        1 => Ident::new("ScoreWindow"),
+        2 => Ident::new("ScoreWindows2"),
+        _ => Ident::new("ScoreWindows4"),
+    };
+    const SIZE: usize = {
+        let keys = <P::Keys as AxisName>::SIZE;
+        let window = <<P::Window as Panel>::Keys as AxisName>::SIZE;
+        assert!(window > 0, "score windows must not be empty");
+        assert!(
+            window <= Keys512::SIZE,
+            "score windows are at most 512 keys"
+        );
+        assert!(
+            keys % window == 0,
+            "score windows must partition their block"
+        );
+        let count = keys / window;
+        assert!(
+            count == 1 || count == 2 || count == 4,
+            "score window count must be 1, 2, or 4"
+        );
+        count
+    };
+}
+
+type Windowed<P> = m![{ Symbol<ScoreWindows<P>> }];
+type WindowSlot<P> = m![{ Symbol<ScoreWindows<P>> } = 1 #{!} ({ Symbol<ScoreWindows<P>> })];
+
+/// Where a 1024-key block's values wait: 16 keys of every head dimension a slice.
+type Runs<KvHeads> = m![KvHeads % 4, Span1024, Cache / 16];
+/// Sixteen head dimensions of every key of a 1024-key block.
+type Dims<KvHeads, Groups, Head> = TrfTensor<
+    bf16,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![Head % 8],
+    m![Head % 16 / 8, Span1024, Cache],
+>;
+type DimsTile<Head> = m![Head / 16 = 1 # 8, Head % 16, Cache % 16];
+type Weighted<KvHeads, Groups, Head, T> = DmTensor<
+    f32,
+    Chip,
+    Cluster<KvHeads>,
+    Slice<KvHeads, Groups>,
+    m![{ Tiles<T> }, Span128, Rows % 8, Head],
+>;
+
+/// The partial last panel's key mask: tagged where a key lies at or past the committed history.
+pub(crate) type TailMask<KvHeads, Groups> =
+    VrfTensor<i4, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]>;
+
+pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
+    context: &mut Device,
+    input: (
+        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        &HbmTensor<i32, Chip, m![Cache / Block]>,
+        &Value,
+    ),
+    at: usize,
+) -> (Tokens<KvHeads, Head>, Tokens<KvHeads, Head>) {
+    let (pool, entries, length) = input;
+    // The caller bounds every block offset by the pool and initializes the live prefix.
+    let packed: DmTensor<
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![Block, KeyValue, Head],
+    > = Module::forward(
+        pool.0,
+        &mut *context,
+        Prefix {
+            read: Read {
+                pool: pool.1,
+                indices: entries,
+                output: PhantomData,
+            },
+            lengths: length,
+            offset: (at * 128) as i32,
+            sparse: PhantomData::<m![Cache]>,
+        },
+    );
+    // SAFETY: entries are ordered by cache block, so each pool row is a Cache % Block row.
+    let rows = unsafe {
+        packed.view().reshape::<Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block, KeyValue, Head]>()
+    };
+    let mut keys = Tokens::<KvHeads, Head>::new();
+    let mut values = Tokens::<KvHeads, Head>::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.tile::<m![KeyValue], 1, m![Cache % Block, KeyValue = 1 # 2, Head]>(0),
+            keys.view_mut(),
+        ),
+    );
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.tile::<m![KeyValue], 1, m![Cache % Block, KeyValue = 1 # 2, Head]>(1),
+            values.view_mut(),
+        ),
+    );
+    (keys, values)
+}
+
+/// Whole history block `at` of width `P`, every row of it committed history: read whole, so no
+/// length is staged for it.
+pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>(
+    context: &mut Device,
+    (table, pool): (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)),
+    at: usize,
+) -> InDm<KvHeads, Head, P> {
+    // A whole block lies below h, so every gathered row is committed history.
+    Module::forward(
+        pool.0,
+        context,
+        Read {
+            pool: pool.1,
+            indices: &block_entries::<P, W>(table, at),
+            output: PhantomData,
+        },
+    )
+}
+
+/// History block `at` of width `P` up to the history's `length`: the rows past it are unspecified.
+pub(crate) fn gathered_prefix<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>(
+    context: &mut Device,
+    (table, pool, length): (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>), &Value),
+    at: usize,
+) -> InDm<KvHeads, Head, P> {
+    // The prefix reads committed history only; the table stays readable past it.
+    Module::forward(
+        pool.0,
+        context,
+        Prefix {
+            read: Read {
+                pool: pool.1,
+                indices: &block_entries::<P, W>(table, at),
+                output: PhantomData,
+            },
+            lengths: length,
+            offset: (at * P::Span::SIZE * Cache::SIZE) as i32,
+            sparse: PhantomData::<Keys<P>>,
+        },
+    )
+}
+
+/// The table's entries of block `at` of width `P`.
+fn block_entries<P: Panel, W: AxisName>(
+    table: &Table<W>,
+    at: usize,
+) -> HbmTensor<i32, Chip, m![{ Keys<P> } / Block]> {
+    // SAFETY: the table's rows, read as consecutive blocks of this width, keep the entry order;
+    // read in place, so no device copy of them makes the processor wait before checking them.
+    unsafe {
+        table
+                .view().reshape::<Chip, m![{ PanelCount<P, W> }, { Keys<P> } / Block]>()
+                .tile::<
+                    PanelCount<P, W>,
+                    1,
+                    m![{ PanelCount<P, W> } = 1 # ({ PanelCount<P, W> }), { Keys<P> } / Block],
+                >(at)
+                .alias()
+    }
+}
+
+/// Each of `T` tiles' probabilities over a `P`-wide block of staged keys, exponentiated against
+/// the tile's running lse. Each score window's scores stay F32 from their contraction to their
+/// exponents, so a block's scores take at most 512 F32 keys a row however wide the block.
+fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>(
+    context: &mut Device,
+    attention: &Attention<KvHeads, Groups, Head>,
+    keys: &Staged<KvHeads, Head, P>,
+    query: &Group<KvHeads, Groups, Head, T>,
+    running: &state::Running<KvHeads, Groups, T>,
+) -> Keyed<KvHeads, Groups, P, T> {
+    let fill = |context: &mut Device, s| {
+        fresh::fill_keys::<Groups, Head, _, _>(
+            context,
+            keys.view().tile::<Panels<P>, 1, KeyTile<Head, P>>(s),
+        )
+    };
+    let mut probabilities = Keyed::<KvHeads, Groups, P, T>::new();
+    // One fill closure serves every window: a closure made inside an unrolled loop does not
+    // lower.
+    #[unroll]
+    for w in 0..ScoreWindows::<P>::SIZE {
+        let first = w * <P::Window as Panel>::Span::SIZE;
+        let mut scores = PanelScores::<KvHeads, Groups, P::Window, T>::new();
+        // Each panel's fill is issued before the previous panel's contractions, so the two
+        // overlap.
+        let key = fill(context, first);
+        score_block::<P::Window, _, _, _, _, _, _>(
+            context,
+            attention,
+            (key, &fill, first),
+            query,
+            &mut scores,
+        );
+        // SAFETY: the panel axis is outer to Cache, so each row keeps every key in its window's
+        // order.
+        let rows = unsafe {
+            scores.view().reshape::<
+            Chip,
+            Cluster<KvHeads>,
+            Slice<KvHeads, Groups>,
+            m![{ Tiles<T> }, Rows % 8, { Keys<P::Window> }],
+        >()
+        };
+        #[unroll]
+        for t in 0..T::SIZE {
+            // The running lse replaces the block maximum as the shift: only a score 88 above
+            // overflows.
+            let top = state::operand(
+                context,
+                running
+                    .view()
+                    .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
+            );
+            // SAFETY: a window's keys are consecutive in each row, the windows in key order.
+            let slot = unsafe { probabilities.view_mut().reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
+                        m![{ Tiles<T> }, Rows % 8, { Windowed<P> }, { Keys<P::Window> }]>() }
+                    .tile::<m![{ Symbol<T> }], 1,
+                        m![{ TileSlot<T> }, Rows % 8, { Windowed<P> }, { Keys<P::Window> }]>(t)
+                    .tile::<Windowed<P>, 1,
+                        m![{ TileSlot<T> }, Rows % 8, { WindowSlot<P> }, { Keys<P::Window> }]>(w);
+            panel::exponents(context, (rows.clone(), &top), slot, t);
+        }
+    }
+    probabilities
+}
+
+/// Each tile row's total over a `P`-wide block of probabilities, one contraction against ones: a
+/// vector-engine sum takes a pass of four lanes a cycle per tile.
+pub(crate) fn totals<P: Panel, KvHeads: AxisName, Groups: AxisName, T: AxisName>(
+    context: &mut Device,
+    probabilities: &Keyed<KvHeads, Groups, P, T>,
+) -> state::Running<KvHeads, Groups, T> {
+    let mut ones = DmTensor::<
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Keys<P> } % 32],
+    >::new();
+    ones.view_mut()
+        .memset(const { bf16::from_f32(1.0) }, &mut context.sub);
+    let ones: TrfTensor<
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![1],
+        m![{ Keys<P> } % 32],
+    > = contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        context,
+        ones.view(),
+    );
+    let mut total = state::Running::<KvHeads, Groups, T>::new();
+    contract(
+        context,
+        Contract::<
+            state::Running<KvHeads, Groups, T>,
+            { Transport::Direct(Tu::Main) },
+            Nest<
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32, { Keys<P> } % 32 / 16],
+                    m![{ Keys<P> } % 16],
+                    m![{ Keys<P> } % 16],
+                    m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32],
+                    m![{ Keys<P> } % 32],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>,
+                Packets<m![{ Tiles<T> }, Rows % 8], m![1]>,
+                Packets<m![{ Tiles<T> }, Rows % 8], m![1 # 8]>,
+            >,
+        >::then(LaneMode::Sequential, |x| x.plain()),
+        (probabilities.view(), &ones, total.view_mut()),
+    );
+    total
+}
+
+/// Folds full history block `at` of width `P` into each of `T` query tiles' state: one gather
+/// and one register-file fill per panel serve every tile, and each tile normalizes one row.
+pub(crate) fn fold_block<
+    P: Panel,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    T: AxisName,
+    W: AxisName,
+>(
+    context: &mut Device,
+    attention: &Attention<KvHeads, Groups, Head>,
+    input: (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)),
+    at: usize,
+    query: &Group<KvHeads, Groups, Head, T>,
+    state: (
+        &mut state::Carry<KvHeads, Groups, Head, T>,
+        &mut state::Running<KvHeads, Groups, T>,
+    ),
+) {
+    let (carry, running) = state;
+    let in_dm = gathered::<P, _, _, _>(context, input, at);
+    // SAFETY: the gather's key digits relabelled as panel and in-panel row, in the same order.
+    let rows = unsafe {
+        in_dm.view().reshape::<
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![{ Panels<P> }, Cache % Block, KeyValue, Head],
+    >()
+    };
+    let mut keys = Staged::<KvHeads, Head, P>::new();
+    let mut values = DmTensor::<
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        fresh::ValueSlice<KvHeads, Head>,
+        m![{ Panels<P> }, Cache % 16, Head % 16],
+    >::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.clone()
+                .tile::<m![KeyValue], 1, m![{ Panels<P> }, Cache % Block, KeyValue = 1 # 2, Head]>(
+                    0,
+                ),
+            keys.view_mut(),
+        ),
+    );
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.tile::<m![KeyValue], 1, m![{ Panels<P> }, Cache % Block, KeyValue = 1 # 2, Head]>(
+                1,
+            ),
+            values.view_mut(),
+        ),
+    );
+    let probabilities = probabilities::<P, _, _, _, _>(context, attention, &keys, query, &*running);
+    let partials = weigh_block::<P, _, _, _, _, _>(
+        context,
+        |context: &mut Device, s| {
+            fresh::fill_values::<Groups, _, _, _>(
+                context,
+                values.view().tile::<Panels<P>, 1, ValueTile<Head, P>>(s),
+            )
+        },
+        &probabilities,
+    );
+    let total = totals::<P, _, _, _>(context, &probabilities);
+    state::absorb(context, (carry, running), &partials, &total);
+}
+
+/// [`FoldBlock`] for a 1024-key [`Gathered`] block, each value fill 16 head dimensions of every
+/// key, so each contraction sums the whole block and no per-panel partials remain.
+pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>(
+    context: &mut Device,
+    attention: &Attention<KvHeads, Groups, Head>,
+    in_dm: &InDm<KvHeads, Head, Wide>,
+    query: &Group<KvHeads, Groups, Head, T>,
+    state: (
+        &mut state::Carry<KvHeads, Groups, Head, T>,
+        &mut state::Running<KvHeads, Groups, T>,
+    ),
+) {
+    let (carry, running) = state;
+    // SAFETY: the gather's key digits relabelled as panel and in-panel row, in the same order.
+    let rows = unsafe {
+        in_dm.view().reshape::<
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![{ Panels<Wide> }, Cache % Block, KeyValue, Head],
+    >()
+    };
+    let mut keys = Staged::<KvHeads, Head, Wide>::new();
+    let mut values =
+        DmTensor::<bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, m![Cache % 16, Head]>::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.clone()
+                .tile::<m![KeyValue], 1, m![Span1024, Cache % Block, KeyValue = 1 # 2, Head]>(0),
+            keys.view_mut(),
+        ),
+    );
+    contramap::<_, { Transport::Tdma }, (), _>(
+        context,
+        (
+            rows.tile::<m![KeyValue], 1, m![Span1024, Cache % Block, KeyValue = 1 # 2, Head]>(1),
+            values.view_mut(),
+        ),
+    );
+    let mut transposed = DmTensor::<
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        Runs<KvHeads>,
+        m![Head / 16, Head % 16, Cache % 16],
+    >::new();
+    contramap::<
+        DmTensor<_, _, _, _, m![Head, Cache % 16]>,
+        { Transport::Te(Tu::Main) },
+        Columns<bf16, m![1], m![Head], m![Cache % 16]>,
+        _,
+    >(context, (values.view(), transposed.view_mut()));
+    let fill_dims =
+        |context: &mut Device,
+         values: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, DimsTile<Head>>|
+         -> Dims<KvHeads, Groups, Head> {
+            contramap::<
+                TrfTensor<_, _, _, _, _, _>,
+                { Transport::Switch(Tu::Sub) },
+                Packets<
+                    m![Head % 8, Head % 16 / 8, Span1024, Cache / 16],
+                    m![Cache % 16],
+                    m![Cache % 16],
+                    m![Head % 8, Head % 16 / 8],
+                    m![Cache % 16],
+                >,
+                _,
+            >(
+                context,
+                (
+                    values,
+                    SwitchConfig::Broadcast01 {
+                        slice1: 8,
+                        slice0: 8,
+                        time0: 1,
+                    },
+                ),
+            )
+        };
+    // The values transpose under the first window's key fill; the first value fill follows the
+    // softmax, whose key fills hold the register file until then.
+    let probabilities =
+        probabilities::<Wide, _, _, _, _>(context, attention, &keys, query, &*running);
+    let mut value = fill_dims(
+        context,
+        transposed
+            .view()
+            .tile::<m![Head / 16], 1, DimsTile<Head>>(0),
+    );
+    // SAFETY: the inverse relabel of the score rows.
+    let panels = unsafe {
+        probabilities.view().reshape::<
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Tiles<T> }, Rows % 8, Span1024, Cache],
+    >()
+    };
+    // Two rows of 16 keys a packet: the fetch reads 32 contiguous bytes a row, as fast as the
+    // DPE consumes them, where 8-key pieces halve the rate.
+    type Pairs<T> = Packets<
+        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Rows % 2],
+        m![Cache % 16],
+        m![Cache % 16],
+        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16],
+        m![Rows % 2, Cache % 16],
+    >;
+    type Products<Head, T> = Packets<
+        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Head % 16 / 8],
+        m![Rows % 2, Cache % 16],
+    >;
+    type Added<Head, T> = Packets<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8], m![Rows % 2]>;
+    type Sums<Head, T> = Packets<
+        m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8, Head % 8],
+        m![Rows % 2 # 8],
+        Turned<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 2, Rows % 2], m![Head % 2]>,
+    >;
+    let mut weighted = Weighted::<KvHeads, Groups, Head, T>::new();
+    // Every tile's probabilities over a 1024-key block times the block's head dimensions `d`,
+    // one contraction, into those dimensions of `weighted`.
+    let weigh_dims = |context: &mut Device,
+                      probabilities: &DmTensorView<
+        '_,
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Tiles<T> }, Rows % 8, Span1024, Cache],
+    >,
+                      value: &Dims<KvHeads, Groups, Head>,
+                      weighted: &mut Weighted<KvHeads, Groups, Head, T>,
+                      d: usize| {
+        contract(context, Contract::<
+                Weighted<KvHeads, Groups, Head, T>,
+                { Transport::Direct(Tu::Main) },
+                Nest<Pairs<T>, Products<Head, T>, Added<Head, T>, Sums<Head, T>>,
+            >::then(LaneMode::Sequential, |x| x.plain()), (
+                    probabilities.clone(),
+                    value,
+                    weighted.view_mut().tile::<m![Head / 16], 1,
+                        m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d),
+                ));
+    };
+    #[unroll]
+    for d in 1..Head::SIZE / 16 {
+        let next = fill_dims(
+            context,
+            transposed
+                .view()
+                .tile::<m![Head / 16], 1, DimsTile<Head>>(d),
+        );
+        weigh_dims(context, &panels, &value, &mut weighted, d - 1);
+        value = next;
+    }
+    weigh_dims(context, &panels, &value, &mut weighted, Head::SIZE / 16 - 1);
+    let total = totals::<Wide, _, _, _>(context, &probabilities);
+    state::absorb(context, (carry, running), &weighted, &total);
+}
+
+/// Panel `s`'s scaled scores of every tile of the group, one contraction for all tiles.
+pub(crate) fn score<
+    P: Panel,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    T: AxisName,
+    Q: M,
+>(
+    context: &mut Device,
+    attention: &Attention<KvHeads, Groups, Head>,
+    query: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+    key: &fresh::Keys<KvHeads, Groups, Head>,
+    scores: &mut PanelScores<KvHeads, Groups, P, T>,
+    s: usize,
+) {
+    score_tiles::<T, _, _, _, _, _>(
+        context,
+        attention,
+        query,
+        key,
+        scores
+            .view_mut()
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Rows % 8, { PanelSlot<P> }, Cache]>(s),
+    );
+}
+
+/// One panel's scaled scores of the `T` tiles `query` holds in F32, one contraction, into `scores`.
+pub(crate) fn score_tiles<
+    T: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: M,
+    E: M,
+>(
+    context: &mut Device,
+    attention: &Attention<KvHeads, Groups, Head>,
+    query: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+    key: &fresh::Keys<KvHeads, Groups, Head>,
+    scores: DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
+) {
+    contract(
+        context,
+        Contract::<
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            { Transport::Direct(Tu::Main) },
+            Nest<
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
+                    m![Head % 16],
+                    m![Head % 16],
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
+                    m![Rows % 2, Head % 16],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
+                    m![Rows % 2, Head % 16],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64], m![Rows % 2]>,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
+                    m![Cache % 8],
+                >,
+            >,
+        >::then(LaneMode::Interleaved, |x| {
+            x.plain().narrow().mul(attention.scale).widen()
+        }),
+        (query, key, scores),
+    );
+}
+
+/// Panel `s`'s probabilities times its values for every tile of the group, one contraction.
+pub(crate) fn weigh<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>(
+    context: &mut Device,
+    probabilities: &DmTensorView<
+        '_,
+        bf16,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Tiles<T> }, Rows % 8, { Panels<P> }, Cache],
+    >,
+    value: &fresh::Values<KvHeads, Groups, Head>,
+    partials: &mut DmTensor<
+        f32,
+        Chip,
+        Cluster<KvHeads>,
+        Slice<KvHeads, Groups>,
+        m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
+    >,
+    s: usize,
+) {
+    weigh_tiles::<T, _, _, _, _, _>(
+        context,
+        probabilities
+            .clone()
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Rows % 8, { PanelOf<P> }, Cache]>(s),
+        value,
+        partials
+            .view_mut()
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Rows % 8, Head]>(s),
+    );
+}
+
+/// One panel's probabilities of the `T` tiles `probabilities` holds times its values, one
+/// contraction, into `partials`.
+pub(crate) fn weigh_tiles<
+    T: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: M,
+    E: M,
+>(
+    context: &mut Device,
+    probabilities: DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+    value: &fresh::Values<KvHeads, Groups, Head>,
+    partials: DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
+) {
+    contract(
+        context,
+        Contract::<
+            DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![1]>,
+            { Transport::Direct(Tu::Main) },
+            Nest<
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
+                    m![Rows % 4 / 2, Cache % 8],
+                    m![Rows % 4 / 2, Cache % 8],
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8],
+                    m![Rows % 8 / 2, Cache % 8],
+                >,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
+                    m![Rows % 8 / 2, Cache % 8],
+                >,
+                Packets<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8], m![Rows % 8 / 2]>,
+                Packets<
+                    m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
+                    m![Rows % 8 / 2 # 8],
+                    Turned<m![{ Tiles<T> }, Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2]>,
+                >,
+            >,
+        >::then(LaneMode::Sequential, |x| x.plain()),
+        (probabilities, value, partials),
+    );
+}
+
+pub(crate) fn last_keys<KvHeads: AxisName, Groups: AxisName, W: AxisName>(
+    context: &mut Device,
+    length: &HbmTensor<i32, Chip, m![Cache]>,
+    slots: &SlotTable<W>,
+    at: usize,
+) -> TailMask<KvHeads, Groups> {
+    let length = contramap::<
+        DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(context, length);
+    let length: VrfTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> =
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            context,
+            length.view(),
+        );
+    let slots = contramap::<DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]>, { Transport::Tdma }, (), _>(context, slots
+            .view()
+            .tile::<m![{ Symbol<Chunks<W>> }], 1,
+                m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache]>(at));
+    let distance: DmTensor<i32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Cache]> =
+        zip_with(
+            context,
+            ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, length| x.sub_sat(length)),
+            (slots.view(), &length),
+        );
+    map(
+        context,
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Less(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]),
+        distance.view(),
+    )
+}
+
+/// `scores` with every key `mask` does not tag set to −∞.
+pub(crate) fn mask_scores<KvHeads: AxisName, Groups: AxisName>(
+    context: &mut Device,
+    scores: &Scores<KvHeads, Groups>,
+    mask: &TailMask<KvHeads, Groups>,
+) -> Scores<KvHeads, Groups> {
+    let mut output = Scores::<KvHeads, Groups>::new();
+    for row in 0..8 {
+        zip_with(
+            context,
+            ZipWith::<DmTensor<f32, _, _, _, m![Cache]>>::eights(|x, mask| {
+                x.tagged(mask)
+                    .and(Branched::imm(state::PRESENT, 0.0f32))
+                    .plus(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
+            }),
+            (
+                scores
+                    .view()
+                    .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 # 8, Cache]>(row),
+                mask,
+                output
+                    .view_mut()
+                    .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 #{!} 8, Cache]>(row),
+            ),
+        );
+    }
+    output
+}
+
+/// A partial last panel's keys and values in HBM, each token at or past the committed history
+/// zeroed: both read one mask.
+pub(crate) fn clean<KvHeads: AxisName, Head: AxisName, W: AxisName>(
+    context: &mut Device,
+    (key, value): (&Tokens<KvHeads, Head>, &Tokens<KvHeads, Head>),
+    input: (&SlotTable<W>, &HbmTensor<i32, Chip, m![Cache]>, usize),
+) -> (
+    HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]>,
+    HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]>,
+) {
+    let (slots, length, at) = input;
+    let length = contramap::<
+        DmTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(context, length);
+    let length: VrfTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]> =
+        contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            context,
+            length.view(),
+        );
+    let slots =
+            contramap::<DmTensor<i32, Chip, Cluster<KvHeads>, DmSlices<KvHeads>, m![Cache % Block]>, { Transport::Tdma }, (), _>(context, slots
+                .view()
+                .tile::<m![{ Symbol<Chunks<W>> }], 1,
+                    m![{ Symbol<Chunks<W>> } = 1 # ({ Symbol<Chunks<W>> }), Cache]>(at));
+    let distance: Distance<KvHeads> = zip_with(
+        context,
+        ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, length| x.sub_sat(length)),
+        (slots.view(), &length),
+    );
+    let ended = end::<Head, _>(context, &distance);
+    (zero(context, key, &ended), zero(context, value, &ended))
+}
+
+/// Tags each token whose distance is not negative, across every head channel.
+pub(super) fn end<Head: AxisName, KvHeads: AxisName>(
+    context: &mut Device,
+    distance: &Distance<KvHeads>,
+) -> Ended<KvHeads, Head> {
+    let distance: VrfTensor<
+        i32,
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![Cache % Block, 1 # 8],
+    > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        context,
+        distance.view(),
+    );
+    let mut zeros: DmTensor<
+        i32,
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![Cache % Block, Head],
+    > = DmTensor::new();
+    zeros.view_mut().memset(0, &mut context.sub);
+    let expanded: DmTensor<
+        i32,
+        Chip,
+        Cluster<KvHeads>,
+        DmSlices<KvHeads>,
+        m![Cache % Block, Head],
+    > = zip_with(
+        context,
+        ZipWith::<DmTensor<i32, _, _, _, _>>::words(|x, distance| x.add_sat(distance)),
+        (zeros.view(), &distance),
+    );
+    map(
+        context,
+        Map::<VrfTensor<i4, _, _, _, _>>::tags([
+            Cmp::Less(0i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]),
+        expanded.view(),
+    )
+}
+
+/// `tokens` in HBM, every token `ended` tags zero.
+pub(super) fn zero<KvHeads: AxisName, Head: AxisName>(
+    context: &mut Device,
+    tokens: &Tokens<KvHeads, Head>,
+    ended: &Ended<KvHeads, Head>,
+) -> HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]> {
+    let zeroed: Tokens<KvHeads, Head> = zip_with(
+        context,
+        ZipWith::<DmTensor<bf16, _, _, _, _>>::eights(|x, ended| {
+            x.tagged(ended).and(Branched::imm(state::PRESENT, 0.0f32))
+        }),
+        (tokens.view(), ended),
+    );
+    let mut output = HbmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(context, (zeroed.view(), output.view_mut()));
+    output
+}

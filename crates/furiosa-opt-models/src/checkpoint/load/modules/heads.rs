@@ -2,13 +2,13 @@
 
 use std::borrow::Cow;
 
+use furiosa_opt_kernels::functional::linear::Affine;
+use furiosa_opt_kernels::functional::linear::affine::COLUMNS;
+use furiosa_opt_kernels::functional::linear::argmax::Argmax;
+use furiosa_opt_kernels::functional::linear::lora::{GateUp, RANK, Term};
 use furiosa_opt_kernels::modules::feedforward::moe::TopK;
 use furiosa_opt_kernels::modules::language::{Classifier, Greedy};
 use furiosa_opt_kernels::modules::lora::Layer;
-use furiosa_opt_kernels::ops::linear::Affine;
-use furiosa_opt_kernels::ops::linear::affine::COLUMNS;
-use furiosa_opt_kernels::ops::linear::lora::{GateUp, RANK, Term};
-use furiosa_opt_kernels::ops::reduction::Argmax;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 

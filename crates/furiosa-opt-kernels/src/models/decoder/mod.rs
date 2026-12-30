@@ -6,39 +6,36 @@
 //!   shares; their fields carry Hugging Face's names, so a checkpoint loads into them by name.
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
-use crate::Module;
+use crate::functional::F32;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::activation::swiglu;
+use crate::functional::attention::Strategy;
+#[doc(inline)]
+pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
+#[doc(inline)]
+pub use crate::functional::attention::table::{BlockIndex, FIELDS};
+use crate::functional::linear;
+#[doc(inline)]
+pub use crate::functional::linear::affine::{COLUMNS, Columns};
+#[doc(inline)]
+pub use crate::functional::linear::lora::{RANK, Rank};
+use crate::functional::shape::Reshape;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::language::Greedy;
 #[doc(inline)]
 pub use crate::modules::lora::States;
-use crate::ops;
-use crate::ops::attention::Strategy;
-#[doc(inline)]
-pub use crate::ops::attention::full::paged::{Tiling, chunks::Masks};
-#[doc(inline)]
-pub use crate::ops::index::table::{BlockIndex, FIELDS};
-use crate::ops::lanes::Single;
-use crate::ops::linear;
-#[doc(inline)]
-pub use crate::ops::linear::affine::{COLUMNS, Columns};
-#[doc(inline)]
-pub use crate::ops::linear::lora::{RANK, Rank};
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::swiglu;
 use crate::tensor::Chip;
-use crate::tensor::live;
-use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Transfer;
-use crate::tensor::scalar::F32;
+use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 #[doc(hidden)]
 pub use schedule::launch::{
-    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Selection,
+    Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Rotations, Selection,
     Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows,
 };
 pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
-use std::fmt::{self, Debug};
+use std::fmt;
+use std::fmt::Debug;
 use std::marker::{ConstParamTy, PhantomData};
 
 pub mod bamba;
@@ -49,9 +46,11 @@ pub mod mamba;
 pub mod mamba2;
 pub mod mistral;
 pub mod mixtral;
+pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+pub mod rows;
 pub(crate) mod schedule;
 
 axes![KvHeads = 8, Head = 128, Chunks = 80];
@@ -74,6 +73,8 @@ pub struct Config {
     /// The windows of 512 cached keys a row attends at most.
     pub windows: usize,
     pub layers: usize,
+    /// Whether each query scales by its position's temperature, which its rotation then carries.
+    pub tempered: bool,
 }
 
 impl Config {
@@ -319,7 +320,7 @@ pub type NormalizedHeads<Projection, Count, Head, Norm> =
 
 /// Grouped-query attention of `Heads` key/value heads of `Head`, `Groups` query heads each, its
 /// scores multiplied by `SCALE` (FP32 bits), over the windows of history a call pages.
-pub type Attend<Heads, Groups, Head, const SCALE: usize> = ops::attention::Attention<
+pub type Attend<Heads, Groups, Head, const SCALE: usize> = functional::attention::Attention<
     PhantomData<(Heads, Groups, Head)>,
     F32<SCALE>,
     { Strategy::Windows },

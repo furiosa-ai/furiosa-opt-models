@@ -7,18 +7,18 @@
 
 use super::CrossDecoder;
 use crate::Module;
+use crate::functional::activation::Gelu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Scale;
+use crate::functional::attention::Attention;
+use crate::functional::convolution::{Bias, Convolution, Temporal, Transpose};
+use crate::functional::embedding::Lookup;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::LayerNorm;
 use crate::models::encoder::Unpositioned;
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::{
-    convolution::{Bias, Convolution, Temporal, Transpose},
-    embedding::Lookup,
-    index::{gather::Gather, scatter::Scatter},
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{activation::Gelu, add::Add, multiply::Scale},
-};
-pub use crate::tensor::memory::Ids;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

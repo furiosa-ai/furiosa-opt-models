@@ -6,28 +6,22 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::activation::{Silu, swiglu};
+use crate::functional::attention::table::ByteOffset;
+use crate::functional::attention::{geometry, latent};
+use crate::functional::linear::{Affine, Experts};
+use crate::functional::normalization::RmsNorm;
+use crate::functional::routing::Reduce;
+use crate::functional::shape::{Reshape, Split};
+use crate::functional::{embedding, rotary};
 use crate::models::decoder::mixtral::TopKRouter;
+use crate::modules::feedforward::glu::Glu;
 use crate::modules::feedforward::moe::TopK;
-use crate::modules::language;
 use crate::modules::transformer::PreNorm;
-use crate::modules::{attention, feedforward, feedforward::glu::Glu};
-use crate::ops::attention::geometry;
-use crate::ops::embedding;
-use crate::ops::index::table::ByteOffset;
-use crate::ops::lanes::Single;
-use crate::ops::moe::Reduce;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::swiglu;
-use crate::ops::{
-    attention::latent,
-    linear::{Affine, Experts},
-    normalization::RmsNorm,
-    rotary,
-};
-use crate::tensor::mapping::Reshape;
-use crate::tensor::mapping::Split;
+use crate::modules::{attention, feedforward, language};
+use crate::primitives::hardware::layout::Single;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -282,6 +276,3 @@ axes![
     ExpertCount = 64,
     Selected = 6
 ];
-
-/// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
-const EPSILON: usize = 1e-6_f32.to_bits() as usize;

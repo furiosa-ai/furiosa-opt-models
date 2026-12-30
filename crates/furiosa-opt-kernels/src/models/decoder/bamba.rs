@@ -4,23 +4,21 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
+use crate::functional;
+use crate::functional::activation::Silu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::attention::table::KeyValue;
+use crate::functional::embedding::Lookup;
+use crate::functional::embedding::gather::{Gather, RowStorage};
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::Rms;
+use crate::functional::rotary::prefix;
 use crate::models::decoder::{mamba, mamba2};
-use crate::modules::attention;
-use crate::modules::{feedforward::glu::Glu, language, transformer};
-use crate::ops::{
-    self,
-    embedding::Lookup,
-    index::{
-        gather::{Gather, RowStorage},
-        scatter::Scatter,
-        table::KeyValue,
-    },
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{activation::Silu, add::Add, multiply::Multiply},
-    recurrent::Length,
-    rotary::prefix,
-};
+use crate::modules::feedforward::glu::Glu;
+use crate::modules::recurrent::Length;
+use crate::modules::{attention, language, transformer};
 use crate::tensor::memory::Ids;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -63,7 +61,7 @@ pub type Attention = attention::Cached<
     prefix::Rotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
 >;
 

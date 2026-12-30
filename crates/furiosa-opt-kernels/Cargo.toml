@@ -16,6 +16,7 @@ furiosa-opt-std = { workspace = true }
 half = "2"
 
 [dev-dependencies]
+furiosa-opt-kernels = { path = ".", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 
 [features]

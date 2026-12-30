@@ -171,3 +171,11 @@ def test_verify_greedy_threads_cache_and_checks_ratio(tmp_path: Path) -> None:
     assert loads == 1
     cache.verify("m", [10, 11], [1, 1], revision="r", load_reference=load_ref, use_cache=True)
     assert loads == 1
+
+    def load_nan() -> FakeReference:
+        return FakeReference([[0.0, float("nan"), 1.0]])
+
+    broken = GreedyCache(tmp_path / "broken")
+    for _ in range(2):
+        with pytest.raises(AssertionError, match="nan"):
+            broken.verify("m", [10, 11], [1], load_reference=load_nan)

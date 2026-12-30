@@ -1,15 +1,13 @@
 //! Class-conditioned DDIM generation; noise and the complete timestep schedule are caller inputs.
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
+use crate::functional::activation::elementwise::guidance;
+use crate::functional::activation::elementwise::multiply::Scale;
+use crate::functional::activation::elementwise::rescale::Denormalize;
+use crate::functional::convolution::Double;
+use crate::models::diffusion::autoencoder_kl;
+use crate::modules::diffusion::{self, ddim};
 use crate::tensor::scalar::Scalar;
-use crate::{
-    models::diffusion::autoencoder_kl,
-    modules::diffusion::{self, ddim},
-    ops::{
-        convolution::Double,
-        pointwise::{guidance, multiply::Scale, rescale::Denormalize},
-    },
-};
 use furiosa_opt_std::prelude::*;
 
 /// Passes the caller's class conditioning directly to the denoiser.

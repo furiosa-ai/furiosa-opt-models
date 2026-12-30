@@ -1,23 +1,17 @@
-//! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU ops.
+//! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU functional.
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::ops::linear::modulation::{self, HeadModulation, Modulations, ShiftScale};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::output::{self, Output};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::panels::{self, Panels};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::qkv::{self, QkvProjection};
-use furiosa_opt_kernels::ops::linear::nvfp4::tiled::{Weights, mlp};
-use furiosa_opt_kernels::ops::linear::split::{
+use furiosa_opt_kernels::functional::activation::swiglu;
+use furiosa_opt_kernels::functional::linear::modulation::{
+    HeadModulation, Modulations, ShiftScale,
+};
+use furiosa_opt_kernels::functional::linear::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };
-use furiosa_opt_kernels::ops::linear::{Affine, Linear};
-use furiosa_opt_kernels::ops::swiglu::{
-    self,
-    spans::{self, Term, fp8::channel},
-};
+use furiosa_opt_kernels::functional::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::quantization::{
     Activations, ProjectionPart, Quantization, ScalePoint, Scaled, Shape,
 };
@@ -25,9 +19,8 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::load::decode::lay_out;
 use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
-use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_codes, nvfp4_scales};
+use crate::checkpoint::quantization::{nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
@@ -266,32 +259,6 @@ where
     }
 }
 
-// modulation::Projection
-
-impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B> Load
-    for modulation::Projection<In, W, Chips, L, T, B>
-where
-    T: Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>>,
-    B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "weight", |l| {
-                l.leaf(modulation_weight::<In, W, Chips, L>)
-            }))?;
-            let bias = children
-                .ask(l.field("bias", "bias", |l| l.leaf(modulation_bias::<W, Chips, L>)))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
 fn tiled_blocks_reader<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
@@ -338,105 +305,6 @@ where
                 extra: (extra, PhantomData),
             })
         })
-    }
-}
-
-// nvfp4::tiled::QkvProjection
-
-impl<H: AxisName, O: AxisName, X: Memory> Load for QkvProjection<H, O, X>
-where
-    Weights<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field(
-                "weights",
-                "",
-                Weights::<H, O, qkv::Stored<H, O>, qkv::StoredScales<H, O>, X>::load,
-            )
-            .map(|weights| Self { weights })
-        })
-    }
-}
-
-// nvfp4::tiled::Panels
-
-impl<I: AxisName, O: AxisName, X: Memory> Load for Panels<I, O, X>
-where
-    Weights<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field(
-                "weights",
-                "",
-                Weights::<I, O, panels::Stored<I, O>, panels::StoredScales<I, O>, X>::load,
-            )
-            .map(|weights| Self { weights })
-        })
-    }
-}
-
-// nvfp4::tiled::Output
-
-impl<I: AxisName, O: AxisName, X: Memory> Load for Output<I, O, X>
-where
-    Weights<I, O, output::Stored<I, O>, output::StoredScales<I, O>, X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field(
-                "weights",
-                "",
-                Weights::<I, O, output::Stored<I, O>, output::StoredScales<I, O>, X>::load,
-            )
-            .map(|weights| Self { weights })
-        })
-    }
-}
-
-// nvfp4::tiled::mlp::Down
-
-impl<I: AxisName, O: AxisName, X: Memory> Load for mlp::Down<I, O, X>
-where
-    Weights<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field(
-                "weights",
-                "",
-                Weights::<I, O, mlp::down::Stored<I, O>, mlp::down::StoredScales<I, O>, X>::load,
-            )
-            .map(|weights| Self { weights })
-        })
-    }
-}
-
-// nvfp4::tiled::mlp
-
-impl<H: AxisName, I: AxisName, X: Memory> Load
-    for swiglu::Mlp<H, I, mlp::GateUp<H, I, X>, mlp::Down<I, H, X>>
-where
-    swiglu::Down<I>: AxisName,
-    Panels<H, I, X>: Load,
-    mlp::Down<I, H, X>: Load,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_swiglu(
-            loader,
-            |l| {
-                l.strict(|l| {
-                    let mut children = Children::default();
-                    let gate_proj =
-                        children.ask(l.field("gate_proj", "gate_proj", Panels::load))?;
-                    let up_proj = children.ask(l.field("up_proj", "up_proj", Panels::load))?;
-                    let (gate_proj, up_proj) = children.node(gate_proj.zip(up_proj))?;
-                    Ok(mlp::GateUp { gate_proj, up_proj })
-                })
-            },
-            |l| l.field("down_proj", "down_proj", mlp::Down::load),
-        )
     }
 }
 
@@ -632,153 +500,6 @@ where
                         shape: PhantomData,
                     },
                 )
-            },
-        )
-    }
-}
-
-// swiglu::spans::fp8
-
-/// The values of `first`, then those of `second`.
-fn concatenated<D: Copy + 'static>(first: RawReader<D>, second: RawReader<D>) -> RawReader<D> {
-    Reader::new(move || Ok([first.read()?, second.read()?].concat()))
-}
-
-impl<H: AxisName, I: AxisName, X: Memory> Load
-    for swiglu::Mlp<H, I, spans::fp8::GateUpWeights<H, I, X>, spans::fp8::DownWeights<H, I, X>>
-where
-    swiglu::Down<I>: AxisName,
-    (
-        X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
-        X::Tensor<f32, Chip, m![Term, I]>,
-    ): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
-        HostReader<f32, m![{ Chip }, { m![Term, I] }]>,
-    )>,
-    (
-        X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
-        X::Tensor<f32, Chip, m![H]>,
-    ): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![H, I] }]>,
-        HostReader<f32, m![{ Chip }, { m![H] }]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_swiglu(
-            loader,
-            |l| {
-                let (codes, scales) = l.leaf(|l| {
-                    let mut children = Children::default();
-                    let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
-                        l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
-                    }))?;
-                    let up = children.ask(l.field("up_proj", "up_proj", |l| {
-                        l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
-                    }))?;
-                    let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
-                    Ok((
-                        concatenated(gate, up)
-                            .replicated::<Chip, m![{ Chip }, { m![Term, I, H] }]>(),
-                        concatenated(gates, ups)
-                            .replicated::<Chip, m![{ Chip }, { m![Term, I] }]>(),
-                    ))
-                })?;
-                Ok(spans::fp8::GateUpWeights(codes, scales))
-            },
-            |l| {
-                let (codes, scales) = l.leaf(|l| {
-                    let (codes, scales) = l.field("down_proj", "down_proj", |l| {
-                        l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
-                    })?;
-                    Ok((
-                        codes.replicated::<Chip, m![{ Chip }, { m![H, I] }]>(),
-                        scales.replicated::<Chip, m![{ Chip }, { m![H] }]>(),
-                    ))
-                })?;
-                Ok(spans::fp8::DownWeights(codes, scales))
-            },
-        )
-    }
-}
-
-// swiglu::spans::fp8::channel
-
-/// The panels of `N` times `B` inputs of `codes` from `offset` of each owner, on every chip.
-fn stored_panels<H: AxisName, I: AxisName, const B: usize, const N: usize>(
-    codes: RawReader<f8e4m3>,
-    offset: usize,
-) -> HostReader<f8e4m3, m![{ Chip }, { channel::Stored<H, B, N> }]> {
-    codes.map(move |codes| {
-        let layout = <m![{ Chip }, { channel::Stored<H, B, N> }]>::to_value();
-        HostTensor::try_from(lay_out(
-            channel::panels::<H, I, B, N>(&codes, offset),
-            &layout,
-        ))
-        .expect("layout preserves byte length")
-    })
-}
-
-impl<H: AxisName, I: AxisName, WF, SF, WD0, WD1, SD> Load
-    for swiglu::Mlp<
-        H,
-        I,
-        Scaled<WF, SF, { Quantization::Fp8Channel }, Shape<m![H], m![Term, I]>>,
-        Scaled<(WD0, WD1), SD, { Quantization::Fp8Channel }, Shape<m![I], m![H]>>,
-    >
-where
-    swiglu::Down<I>: AxisName,
-    (WF, SF): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
-        HostReader<bf16, m![{ Chip }, { m![Term, I] }]>,
-    )>,
-    (WD0, WD1, SD): Target<(
-        HostReader<f8e4m3, m![{ Chip }, { channel::Stored<H, 64, 3> }]>,
-        HostReader<f8e4m3, m![{ Chip }, { channel::Stored<H, 32, 1> }]>,
-        HostReader<bf16, m![{ Chip }, H]>,
-    )>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_swiglu(
-            loader,
-            |l| {
-                let (codes, scales) = l.leaf(|l| {
-                    let mut children = Children::default();
-                    let gate = children.ask(l.field("gate_proj", "gate_proj", |l| {
-                        l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
-                    }))?;
-                    let up = children.ask(l.field("up_proj", "up_proj", |l| {
-                        l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
-                    }))?;
-                    let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
-                    Ok((
-                        concatenated(gate, up)
-                            .replicated::<Chip, m![{ Chip }, { m![Term, I, H] }]>(),
-                        concatenated(gates, ups)
-                            .replicated::<Chip, m![{ Chip }, { m![Term, I] }]>(),
-                    ))
-                })?;
-                Ok(Scaled {
-                    codes,
-                    scales,
-                    extra: PhantomData,
-                })
-            },
-            |l| {
-                let (full, tail, scales) = l.leaf(|l| {
-                    let (codes, scales) = l.field("down_proj", "down_proj", |l| {
-                        l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
-                    })?;
-                    Ok((
-                        stored_panels::<H, I, 64, 3>(codes.clone(), 0),
-                        stored_panels::<H, I, 32, 1>(codes, 192),
-                        scales.replicated::<Chip, m![{ Chip }, H]>(),
-                    ))
-                })?;
-                Ok(Scaled {
-                    codes: (full, tail),
-                    scales,
-                    extra: PhantomData,
-                })
             },
         )
     }

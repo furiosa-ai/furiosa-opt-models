@@ -1,16 +1,17 @@
 //! The gated MLP: `down(activation(gate(x)) * up(x))`, three linears around an activation and a
 //! product.
 
-use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 
 use crate::Module;
-use crate::ops::index::panels::FeaturePanels;
-use crate::ops::linear::Affine;
-use crate::ops::linear::rows::{KeptOutputs, panels};
-use crate::ops::linear::sharded::Sharded;
-use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-use crate::tensor::{live::Live, memory::Memory};
+use crate::functional::activation::Silu;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::linear::Affine;
+use crate::functional::linear::panels::FeaturePanels;
+use crate::functional::linear::rows::{KeptOutputs, panels};
+use crate::functional::linear::sharded::Sharded;
+use crate::tensor::live::Live;
+use crate::tensor::memory::{Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
@@ -47,12 +48,12 @@ where
 }
 
 /// The gated features of sharded projections over prompt panels, one pass a panel.
-impl<I, O, WholeI, WholeO, H, R, T, C, Space, Down, Out>
+impl<I, O, WholeI, WholeO, H, R, T, C, X, Down, Out>
     Module<&Live<FeaturePanels<I, H, R, T, C>, R, T>>
     for Glu<
-        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Silu,
-        Affine<Sharded<I, O, WholeI, WholeO, C, Space>, ()>,
+        Affine<Sharded<I, O, WholeI, WholeO, C, X>, ()>,
         Multiply,
         Down,
     >
@@ -65,8 +66,8 @@ where
     R: AxisName,
     T: AxisName,
     C: M + 'static,
-    Space: Memory,
-    Space::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
+    X: Memory,
+    X::Tensor<bf16, C, m![O, I]>: Borrow<HbmTensor<bf16, C, m![O, I]>>,
     Down: for<'x> Module<
             &'x Live<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
             Output = Out,
@@ -100,12 +101,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::geometry::Hidden;
-    use crate::ops::lanes::{Lanes, Sixteen};
-    use crate::ops::linear::Groups;
-    use crate::ops::normalization::Spread;
-    use crate::ops::swiglu::Intermediate;
-    use crate::ops::swiglu::tests::{inputs, oracle, weights};
+    use crate::functional::activation::Silu;
+    use crate::functional::activation::swiglu::Intermediate;
+    use crate::functional::activation::swiglu::tests::{inputs, oracle, weights};
+    use crate::functional::attention::geometry::Hidden;
+    use crate::functional::linear::Groups;
+    use crate::functional::normalization::Spread;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::{Chip, scalar::Value};
@@ -173,8 +174,8 @@ mod tests {
             .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
             .await
             .unwrap();
-        let lanes = Lanes::<R>::SIZE;
         let groups = <Groups<R> as M>::SIZE;
+        let lanes = R::SIZE / groups;
         for live in [R::SIZE, R::SIZE - lanes + 1, (groups - 1) * lanes, 1] {
             let rows = count(live).to_hbm(&mut device.pdma).await.unwrap();
             let output = launch(projected, (&mut device, &mlp, &rows, &input))
@@ -198,12 +199,12 @@ mod tests {
     /// Each decoder width's MLP matches the oracle on sixteen rows.
     #[tokio::test(flavor = "current_thread")]
     async fn matches_the_oracle_at_every_width() {
-        check::<Hidden<1024>, Intermediate<3072>, Sixteen>().await;
-        check::<Hidden<2048>, Intermediate<6144>, Sixteen>().await;
-        check::<Hidden<2560>, Intermediate<9728>, Sixteen>().await;
-        check::<Hidden<4096>, Intermediate<12288>, Sixteen>().await;
-        check::<Hidden<4096>, Intermediate<14336>, Sixteen>().await;
-        check::<Hidden<5120>, Intermediate<25600>, Sixteen>().await;
+        check::<Hidden<1024>, Intermediate<3072>, Rows<16>>().await;
+        check::<Hidden<2048>, Intermediate<6144>, Rows<16>>().await;
+        check::<Hidden<2560>, Intermediate<9728>, Rows<16>>().await;
+        check::<Hidden<4096>, Intermediate<12288>, Rows<16>>().await;
+        check::<Hidden<4096>, Intermediate<14336>, Rows<16>>().await;
+        check::<Hidden<5120>, Intermediate<25600>, Rows<16>>().await;
     }
 
     /// Above sixteen rows every row group reaches the down projection and the groups stay apart.

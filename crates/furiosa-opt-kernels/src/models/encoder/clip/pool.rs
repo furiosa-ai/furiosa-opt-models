@@ -1,10 +1,8 @@
 //! Select the caller's pooling row, then apply the optional text projection.
 use crate::Module;
-use crate::ops::index::{
-    gather::{Gather, RowStorage},
-    table::Offset,
-};
-use crate::ops::lanes::Single;
+use crate::functional::attention::table::Offset;
+use crate::functional::embedding::gather::{Gather, RowStorage};
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::Rows;
 
 use furiosa_opt_std::prelude::*;

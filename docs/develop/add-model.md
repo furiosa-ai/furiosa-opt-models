@@ -9,7 +9,7 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 | Step | Where |
 |---|---|
-| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/ops/` |
+| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/functional/` |
 | [Define the composition](#define-the-composition) | `furiosa-opt-kernels/src/models/<model_kind>/<model_type>` |
 | [Check its config](#check-its-config) | [`furiosa-opt-models/src/checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/mod.rs) |
 | [Load its weights](#load-its-weights) | [`furiosa-opt-models/src/checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs) |
@@ -21,18 +21,19 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 ## Add missing leaf ops
 
-Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/ops/`.
-Otherwise, write each missing operation as a leaf, following [Writing a kernel](kernel.md), before the composition uses it.
+Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/functional/`.
+Otherwise, write each missing operation as a leaf over the primitives of `primitives/`, following [Writing a kernel](kernel.md), before the composition uses it.
 A leaf that lacks a kernel still lets the model compile and load, but its first launch fails, so add the leaf before the first run.
 
 ## Define the composition
 
-`furiosa-opt-kernels` has four modules, and each new item belongs to exactly one:
+`furiosa-opt-kernels` has five modules, and each new item belongs to exactly one:
 
 | Module | Holds |
 |---|---|
-| `tensor` | Data types that ops share: parameters, quantized forms, memories, live rows, caches |
-| `ops` | Leaf operations, the only code that touches hardware |
+| `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
+| `primitives` | The seven device primitives, the only code that runs a pass of a Tensor Unit |
+| `functional` | Leaf operations over the primitives |
 | `modules` | Blocks that several models compose, with no model constants |
 | `models` | Sized models |
 
@@ -72,12 +73,12 @@ Axes such as `Hidden<C>` and `QueryHeads<C>` take their sizes from the `Config` 
 Compose existing modules at those dimensions:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:composition"
 ```
 
 - Derive `DeviceSend` and `Transfer` on each struct the composition adds: `#[derive(DeviceSend, Transfer)]`. The first lets a launch take the struct, and the second moves its leaves between memories, so a model writes no transfer code.
 - Name fields as Hugging Face does, such as `lm_head`, so that they load under their own names.
-- A decoder runs in the order its family's schedule writes. One whose layers have a shape that no schedule runs yet needs that order written too ([Execution order](compose.md#execution-order)).
+- A decoder runs in the order a schedule writes. One whose layers have a shape that no schedule runs yet needs that order written too ([Execution order](compose.md#execution-order)).
 - A decoder that mixes attention with recurrent layers holds them as `language::HybridLayers { attention, recurrent }`, each kind in checkpoint order, and its `forward` runs them in the order the checkpoint interleaves them.
 
 ### Weights

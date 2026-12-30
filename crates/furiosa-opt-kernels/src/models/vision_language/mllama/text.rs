@@ -2,30 +2,23 @@
 use super::encoder;
 use super::*;
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::cast::Convert;
+use crate::functional::activation::elementwise::multiply::{Multiply, RowScale};
+use crate::functional::activation::{Silu, Tanh};
+use crate::functional::attention::Attention;
+use crate::functional::attention::full;
+use crate::functional::attention::table::{KeyValue, Read, Selection};
+use crate::functional::embedding::Lookup;
+use crate::functional::embedding::gather::RowStorage;
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::Rms;
+use crate::functional::normalization::adaptive::gated;
+use crate::functional::rotary;
 use crate::modules::attention;
 use crate::modules::{feedforward::glu::Glu, language, multimodal, residual, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::index::gather::RowStorage;
-use crate::ops::pointwise::cast::Convert;
-use crate::ops::{
-    attention::full,
-    embedding::Lookup,
-    index::{
-        scatter::Scatter,
-        table::{KeyValue, Read, Selection},
-    },
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{
-        activation::{Silu, Tanh},
-        add::Add,
-        gated,
-        multiply::{Multiply, RowScale},
-    },
-    rotary,
-};
-pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::Rows;
+use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 

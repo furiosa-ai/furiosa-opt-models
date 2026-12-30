@@ -1,24 +1,20 @@
-//! Checked prompt metadata, and the embedding and streamed layers that run a full prompt over it.
+//! A prompt's rows through the streamed layers: what a launch reads, checked on the host before its
+//! upload, and the launches of the embedding and of a layer.
 
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
+use crate::functional::attention::gqa::causal;
+use crate::functional::embedding::Ids;
+use crate::functional::embedding::scatter::Store;
+use crate::functional::linear::panels;
+use crate::functional::linear::panels::Count;
+use crate::functional::rotary::Rotation;
 use crate::modules::attention;
-use crate::ops::{
-    attention::gqa::causal,
-    embedding::Ids,
-    index::{
-        panels::{self, Count},
-        scatter::Store,
-    },
-    rotary::Rotation,
-};
-use crate::tensor::{
-    live::Live,
-    mapping::Packet,
-    memory::Dram,
-    parallel::{Parallel, Parallelism},
-    scalar::Value,
-};
+use crate::primitives::hardware::layout::Packet;
+use crate::tensor::live::Live;
+use crate::tensor::memory::Dram;
+use crate::tensor::parallel::{Parallel, Parallelism};
+use crate::tensor::scalar::Value;
 use crate::{Error, Module};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
@@ -67,6 +63,7 @@ impl Module<&Tokens> for text::Embedding<P, &Dram> {
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
+    #[inline]
     fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read_blocks(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
@@ -94,6 +91,7 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 
+    #[inline]
     fn forward(
         &self,
         device: &mut Device,
@@ -110,6 +108,16 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
     }
 }
 
+pub(super) type KeyPanel = crate::functional::attention::full::paged::chunks::Cache;
+
+type PanelCount = Count<ChunkRows, KeyPanel>;
+type Panels = m![PanelCount];
+type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
+type Work = Live<(), ChunkRows, KeyPanel>;
+type P = Parallel<4>;
+type Chips = <P as Parallelism>::Chip;
+type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
+
 pub struct Prepared {
     image: Vec<u8>,
     rows: usize,
@@ -123,6 +131,10 @@ impl fmt::Debug for Prepared {
             .finish_non_exhaustive()
     }
 }
+
+const WORD: usize = size_of::<i32>();
+const IDS: usize = Packet::<i32>::SIZE * WORD;
+const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
 
 impl Prepared {
     /// The fixed allocation for prompt metadata, including padding for a full panel.
@@ -164,26 +176,57 @@ impl Prepared {
     }
 }
 
-const WORD: usize = size_of::<i32>();
-const IDS: usize = Packet::<i32>::SIZE * WORD;
-const BYTES: usize = IDS + ChunkRows::SIZE * WORD;
-
-type KeyPanel = crate::ops::attention::full::paged::chunks::Cache;
-
-type PanelCount = Count<ChunkRows, KeyPanel>;
-type Panels = m![PanelCount];
-type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
-type Work = Live<(), ChunkRows, KeyPanel>;
-type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
-type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
     use text::Hidden as Width;
+
+    #[test]
+    fn encodes_panel_count_and_preserves_token_order() {
+        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
+            let tokens: Vec<i32> = (1..=rows as i32).collect();
+            let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
+            let word = |offset| {
+                i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
+            };
+
+            assert_eq!(word(0), panels);
+            for (row, expected) in tokens
+                .iter()
+                .copied()
+                .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
+                .enumerate()
+            {
+                assert_eq!(word(IDS + row * WORD), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn validates_formatted_tokens_before_device_allocation() {
+        for tokens in [
+            vec![0],
+            vec![(text::Vocabulary::SIZE - 1) as i32; DEFAULT_MAX_TEXT],
+        ] {
+            assert!(Prepared::new(&tokens, DEFAULT_MAX_TEXT).is_ok());
+        }
+        for (tokens, capacity) in [
+            (vec![], DEFAULT_MAX_TEXT),
+            (vec![-1], DEFAULT_MAX_TEXT),
+            (vec![text::Vocabulary::SIZE as i32], DEFAULT_MAX_TEXT),
+            (vec![0; DEFAULT_MAX_TEXT + 1], DEFAULT_MAX_TEXT),
+            (vec![0, 1], 1),
+            (vec![0], 0),
+            (vec![0], DEFAULT_MAX_TEXT + 1),
+        ] {
+            let error = Prepared::new(&tokens, capacity)
+                .err()
+                .expect("invalid text accepted");
+            assert!(matches!(error, Error::Invalid(_)));
+        }
+    }
 
     #[device(chip = 4)]
     fn embed_prompt(
@@ -266,53 +309,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// The image holds the panel count, then the tokens in order, then zeros.
-    #[test]
-    fn encodes_panel_count_and_preserves_token_order() {
-        for (rows, panels) in [(1, 1), (128, 1), (129, 2), (DEFAULT_MAX_TEXT, 16)] {
-            let tokens: Vec<i32> = (1..=rows as i32).collect();
-            let prompt = Prepared::new(&tokens, DEFAULT_MAX_TEXT).unwrap();
-            let word = |offset| {
-                i32::from_le_bytes(prompt.image()[offset..offset + WORD].try_into().unwrap())
-            };
-
-            assert_eq!(word(0), panels);
-            for (row, expected) in tokens
-                .iter()
-                .copied()
-                .chain(std::iter::repeat_n(0, DEFAULT_MAX_TEXT - rows))
-                .enumerate()
-            {
-                assert_eq!(word(IDS + row * WORD), expected);
-            }
-        }
-    }
-
-    /// Empty, out-of-vocabulary or oversized prompts and capacities out of range are refused.
-    #[test]
-    fn validates_formatted_tokens_before_device_allocation() {
-        for tokens in [
-            vec![0],
-            vec![(text::Vocabulary::SIZE - 1) as i32; DEFAULT_MAX_TEXT],
-        ] {
-            assert!(Prepared::new(&tokens, DEFAULT_MAX_TEXT).is_ok());
-        }
-        for (tokens, capacity) in [
-            (vec![], DEFAULT_MAX_TEXT),
-            (vec![-1], DEFAULT_MAX_TEXT),
-            (vec![text::Vocabulary::SIZE as i32], DEFAULT_MAX_TEXT),
-            (vec![0; DEFAULT_MAX_TEXT + 1], DEFAULT_MAX_TEXT),
-            (vec![0, 1], 1),
-            (vec![0], 0),
-            (vec![0], DEFAULT_MAX_TEXT + 1),
-        ] {
-            let error = Prepared::new(&tokens, capacity)
-                .err()
-                .expect("invalid text accepted");
-            assert!(matches!(error, Error::Invalid(_)));
         }
     }
 }

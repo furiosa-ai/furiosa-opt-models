@@ -10,22 +10,21 @@
 //! filters were checked and are bit-identical to `decoder.activation_post.upsample.filter`.
 //! Each activation loads its own filters, retaining stored differences in other checkpoints.
 
-use furiosa_opt_std::prelude::*;
-
 use super::embeddings::Chips;
 use crate::Module;
+use crate::functional::convolution;
+use crate::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
+use crate::functional::convolution::input::Lift;
+use crate::functional::convolution::output::{Lag, Lane, Term, Waveform};
+use crate::functional::convolution::residual::{Mean, Sum};
+use crate::functional::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
+use crate::functional::convolution::{Convolution, Produced, Reach, Split, transpose};
 use crate::modules::convolution::AntiAliased;
-use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
-use crate::ops::convolution::input::Lift;
-use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
-use crate::ops::convolution::residual::{Mean, Sum};
-use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
-use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
 use crate::tensor::memory::{Dram, Memory, Transfer};
-
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
-// The folded input's output axis must also name the first stage's input axis.
+use furiosa_opt_std::prelude::*;
 pub use input::{C1024, K7};
+// The folded input's output axis must also name the first stage's input axis.
 
 mod bigvgan;
 
@@ -174,7 +173,7 @@ pub type Head<C = Chips, X = Dram> = WaveformHead<
 >;
 
 /// Stereo latent rows, 207 live out of 208 allocated rows per channel.
-pub type Input<C = Chips> = crate::ops::convolution::input::Rows<Latent, C>;
+pub type Input<C = Chips> = crate::functional::convolution::input::Rows<Latent, C>;
 
 /// Stereo waveform, 165,600 live samples per channel in a 166,400-sample envelope.
 /// Consumers trim each channel to `Samples::SAMPLES`, rather than concatenate padding as audio.
@@ -190,19 +189,16 @@ pub mod input {
     //! No latent statistics transform is applied. The parent decoder supplies lifted rows and
     //! the physical audio checkpoint scope.
 
+    use crate::Module;
+    use crate::functional::convolution::frames::{Frames, Window, Zero};
+    use crate::functional::convolution::input::Lifted;
+    use crate::functional::convolution::{Bias, Coefficients, Convolution, Produced};
+    use crate::tensor::memory::{Dram, Memory, Transfer};
+    use crate::tensor::{Chip, Parameter};
     use core::borrow::Borrow;
     use core::fmt;
     use core::marker::PhantomData;
-
     use furiosa_opt_std::prelude::*;
-
-    use crate::Module;
-    use crate::ops::convolution::frames::{Frames, Window, Zero};
-    use crate::ops::convolution::input::Lifted;
-    use crate::ops::convolution::{Bias, Coefficients, Convolution, Produced};
-    use crate::tensor::Chip;
-    use crate::tensor::Parameter;
-    use crate::tensor::memory::{Dram, Memory, Transfer};
 
     /// The folded input convolution with both leaves in memory `X`, replicated on chips `C`.
     pub type Input<C = Chip, X = Dram> = Folded<

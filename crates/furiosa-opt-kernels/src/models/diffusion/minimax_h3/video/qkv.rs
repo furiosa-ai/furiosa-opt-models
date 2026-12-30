@@ -1,13 +1,12 @@
 //! Per-head `[query, key, value]` projection composition.
 
-use core::borrow::Borrow;
-use core::fmt;
-
 use super::{AttentionWidth, Chips, HeadWidth, Hidden, Major, Normalized};
 use crate::Module;
+use crate::functional::linear::PerHead;
 use crate::modules::attention;
-use crate::ops::linear::PerHead;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use core::borrow::Borrow;
+use core::fmt;
 use furiosa_opt_std::prelude::*;
 
 /// Three projections replicated on `C`, each retained in the memory selected by `X`.

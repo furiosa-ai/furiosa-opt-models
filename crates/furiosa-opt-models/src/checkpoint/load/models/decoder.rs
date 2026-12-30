@@ -2,11 +2,11 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::models::decoder::{Config, ForCausalLM, llama};
-use furiosa_opt_kernels::ops::rotary::{
+use furiosa_opt_kernels::functional::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
+use furiosa_opt_kernels::models::decoder::{Config, ForCausalLM, llama};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 

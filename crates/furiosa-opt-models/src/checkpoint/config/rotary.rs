@@ -5,7 +5,7 @@
 //! `rope_scaling`. Two spellings of one value must agree.
 
 use super::{Refusal, fixed, parse, positive};
-use furiosa_opt_kernels::ops::rotary::PairFrequencies;
+use furiosa_opt_kernels::functional::rotary::PairFrequencies;
 use furiosa_opt_std::prelude::AxisName;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};

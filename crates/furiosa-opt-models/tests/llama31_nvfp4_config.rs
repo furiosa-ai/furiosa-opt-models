@@ -54,7 +54,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
         (
             decoder::Options::new().kv_cache(Dtype::F8E4M3),
             "kv_cache",
-            "every implementation caches keys and values in BF16",
+            "the implementation caches keys and values in BF16",
         ),
         (
             decoder::Options::new().adapters(),

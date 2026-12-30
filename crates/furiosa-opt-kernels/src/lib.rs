@@ -5,7 +5,7 @@
 #![feature(proc_macro_hygiene, stmt_expr_attributes)]
 #![feature(inherent_associated_types)]
 #![feature(associated_type_defaults)]
-#![feature(adt_const_params)]
+#![feature(adt_const_params, unsized_const_params)]
 #![feature(const_trait_impl)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
@@ -17,11 +17,12 @@ extern crate self as furiosa_opt_kernels;
 mod error;
 mod module;
 pub use error::Error;
-pub use module::Module;
+pub use module::{Module, Scheduled, Sequential};
 
+pub mod functional;
 pub mod models;
 pub mod modules;
-pub mod ops;
+pub mod primitives;
 pub mod tensor;
 
 #[cfg(any(test, feature = "test-support"))]

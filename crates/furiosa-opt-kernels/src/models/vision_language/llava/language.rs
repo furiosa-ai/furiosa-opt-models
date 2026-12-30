@@ -1,21 +1,23 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::activation::{Silu, swiglu};
+use crate::functional::attention::geometry;
+use crate::functional::attention::gqa::Read;
+use crate::functional::embedding::Embedding;
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::RmsNorm;
+use crate::functional::rotary::Rotary;
+use crate::functional::shape::Reshape;
 use crate::models::decoder::ProjectedHeads;
+use crate::modules::feedforward::glu::Glu;
 use crate::modules::transformer::PreNorm;
-use crate::modules::{attention, feedforward::glu::Glu, language};
-use crate::ops::attention::gqa::Read;
-use crate::ops::embedding::Embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::lanes::Single;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu;
-use crate::ops::{attention::geometry, linear::Affine, normalization::RmsNorm};
+use crate::modules::{attention, language};
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::cache::Blocks;
-use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
 
 /// Token lookup, causal decoder stack, final normalization, and vocabulary head.
@@ -58,6 +60,7 @@ impl
 {
     type Output = HbmTensor<bf16, m![1], m![Queries, Head]>;
 
+    #[inline]
     fn forward(
         &self,
         _: &mut Device,

@@ -1,18 +1,16 @@
-//! [`Load`] implementations for convolution, reduction, and index ops.
+//! [`Load`] implementations for convolution, reduction, and index functional.
 
 use std::f64::consts::PI;
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::ops::convolution::activation::Snake;
-use furiosa_opt_kernels::ops::convolution::output::{Band, Lag, Lane, Term, Waveform};
-use furiosa_opt_kernels::ops::convolution::transpose::{
+use furiosa_opt_kernels::functional::convolution::activation::Snake;
+use furiosa_opt_kernels::functional::convolution::output::{Band, Lag, Lane, Term, Waveform};
+use furiosa_opt_kernels::functional::convolution::transpose::{
     Coefficients as TransposeCoefficients, ConvolutionTranspose,
 };
-use furiosa_opt_kernels::ops::convolution::{Coefficients, Convolution};
-use furiosa_opt_kernels::ops::index::scatter::{RegisterShape, Registers};
-use furiosa_opt_kernels::ops::index::table::{Derive, Grid, Pairs};
-use furiosa_opt_kernels::ops::reduction::Argmax;
-use furiosa_opt_kernels::tensor::memory::Memory;
+use furiosa_opt_kernels::functional::convolution::{Coefficients, Convolution};
+use furiosa_opt_kernels::functional::embedding::scatter::{RegisterShape, Registers};
+use furiosa_opt_kernels::functional::linear::argmax::Argmax;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
@@ -372,55 +370,14 @@ impl<
     }
 }
 
-// Derive
-
-impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
-where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
-            let values = (0..count).map(|at| value(at).map_or(0, |index| index as i32));
-            values.collect::<Vec<_>>().repeat(Chips::SIZE)
-        };
-        let row = Rows::SIZE;
-        loader.strict(|l| {
-            let iota = l.field("iota", "iota", |l| {
-                l.constant(|_| {
-                    Ok(Reader::ready(lanes(row * 8, &|at| {
-                        (at % 8 == 0).then_some(at / 8)
-                    })))
-                })
-            })?;
-            let grid = l.field("grid", "grid", |l| {
-                l.constant(|_| {
-                    Ok(Reader::ready(lanes(row * row * 8, &|at| {
-                        (at % 8 == 0).then_some(at / 8 / row)
-                    })))
-                })
-            })?;
-            let pairs = l.field("pairs", "pairs", |l| {
-                l.constant(|_| {
-                    Ok(Reader::ready(lanes(row * 8, &|at| {
-                        (at % 8 < 4).then_some(at % 8)
-                    })))
-                })
-            })?;
-            Ok(Self { iota, grid, pairs })
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoint::{Storage, Transfer, View, load_at, transfer};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::ops::convolution::frames::{
-        FrameRows, Frames, LEAD, Span, Stereo, Window,
+    use furiosa_opt_kernels::functional::convolution::frames::{
+        FrameRows, Frames, LEAD, Span, Stereo,
     };
     use furiosa_opt_kernels::tensor::Chip;
     use std::collections::BTreeMap;

@@ -15,11 +15,11 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::embedding::Factorized;
+use crate::functional::linear::{Affine, Linear};
+use crate::functional::normalization::{LayerNorm, UnitRmsNorm};
 use crate::modules::multimodal::{self, Coordinate};
-use crate::ops::embedding::Factorized;
-use crate::ops::linear::{Affine, Linear};
-use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
-use crate::ops::pointwise::add::Add;
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
 

@@ -3,18 +3,18 @@
 //! - The weights hold for [`Pixels`] of any extent; the defaults are the encoder and decoder of
 //!   RGB pixels and four latent channels.
 
-use crate::Module;
-use crate::modules::{self, convolution, residual};
-use crate::modules::{attention::Full, language};
-use crate::ops::attention;
-use crate::ops::image::Image;
-use crate::ops::{
-    convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample},
-    linear::Coefficients,
-    normalization::GroupNorm,
-    pointwise::{activation::Silu, add::Add},
-};
+use crate::functional::activation::Silu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::attention;
+use crate::functional::convolution::image::Image;
+use crate::functional::convolution::{Bias, Convolution, Flatten, Restore, Spatial, Upsample};
+use crate::functional::linear::Coefficients;
+use crate::functional::normalization::GroupNorm;
+use crate::modules::attention::Full;
+use crate::modules::{convolution, language, residual};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::scalar::Scalar;
+use crate::{Module, modules};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -523,8 +523,9 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Input<C, H, W>> for Mode {
             .view()
             .tile::<m![{ Symbol<Moments<C>> } / C], 1, m![{ Mean<C> }, H, W]>(0);
         let mut output = HbmTensor::<f32, m![1], m![{ Symbol<Moments<C>> } % C, H, W]>::new();
-        mean.to_hbm_view(&mut device.tdma, output.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(device, (mean, output.view_mut()));
         // Relabel the copied channel half after its original buffer extent is removed.
+        // SAFETY: the copied half holds `C` channels in order.
         unsafe { output.reshape::<m![1], m![C, H, W]>() }
     }
 }
@@ -532,8 +533,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Input<C, H, W>> for Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::DEVICE;
-    use crate::tests::forward;
+    use crate::tests::{DEVICE, forward};
 
     axes![Channels = 4, Height = 2, Width = 8];
 

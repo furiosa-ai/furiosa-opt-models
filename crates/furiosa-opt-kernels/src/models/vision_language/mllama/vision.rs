@@ -1,23 +1,18 @@
 //! Tiled image encoding with intermediate features projected into language width.
 use super::*;
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::{Gelu, Tanh};
+use crate::functional::attention::sequence::Sum;
+use crate::functional::convolution::image::{Grid, Mask, Merge, Pad};
+use crate::functional::linear::Affine;
+use crate::functional::normalization::LayerNorm;
+use crate::functional::normalization::adaptive::gated;
 use crate::models::encoder::Unpositioned;
-use crate::modules::vision::Class;
-use crate::modules::vision::Patch;
-use crate::modules::vision::{Captured, GatedPosition, PatchRows, Positions};
-use crate::modules::{attention, feedforward, residual::Weighted, transformer};
-use crate::ops::image::{Grid, Mask, Merge, Pad};
-use crate::ops::lanes::Single;
-use crate::ops::{
-    index::sequence::Sum,
-    linear::Affine,
-    normalization::LayerNorm,
-    pointwise::{
-        activation::{Gelu, Tanh},
-        add::Add,
-        gated,
-    },
-};
+use crate::modules::residual::Weighted;
+use crate::modules::vision::{Captured, Class, GatedPosition, Patch, PatchRows, Positions};
+use crate::modules::{attention, feedforward, transformer};
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::scalar::Scalar;
 use std::marker::PhantomData;
 
@@ -47,6 +42,7 @@ pub struct FinalNorm(pub Norm);
 impl Module<Features> for FinalNorm {
     type Output = Features;
 
+    #[inline]
     fn forward(&self, device: &mut Device, input: Features) -> Features {
         self.0.forward(device, &input)
     }
@@ -89,7 +85,7 @@ pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
     attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
-    crate::ops::attention::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
+    crate::functional::attention::Attention<PhantomData<VisionHeads>, Scalar<f32>>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;
 

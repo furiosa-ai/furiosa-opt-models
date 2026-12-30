@@ -7,18 +7,19 @@
 //! decoder parameters.
 
 #[doc(inline)]
-pub use crate::ops::index::packed::{RowInputs, RowPlan, Span};
+pub use crate::functional::attention::packed::{RowInputs, RowLayout, Span};
 #[doc(inline)]
-pub use crate::ops::rotary::Rotation;
+pub use crate::functional::rotary::Rotation;
 use crate::tensor::parallel::Parallel;
 
 pub mod audio;
+pub mod block;
 pub mod denoiser;
 pub mod embeddings;
-pub mod joint;
 pub mod packing;
 pub mod positions;
 pub mod request;
+mod schedule;
 pub mod text;
 pub mod transformer;
 pub mod video;

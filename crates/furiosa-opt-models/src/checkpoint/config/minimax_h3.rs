@@ -4,13 +4,13 @@ use super::{Refusal, fixed, parse, positive};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::models::diffusion::minimax_h3::video::tiling;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio, denoiser, embeddings, text, transformer, video,
-};
-use furiosa_opt_kernels::ops::{
+use furiosa_opt_kernels::functional::{
     attention::flash,
     convolution::frames::Stereo,
     linear::{modulation, split},
+};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    audio, denoiser, embeddings, text, transformer, video,
 };
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;

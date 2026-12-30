@@ -8,10 +8,10 @@
 //! return FP32 results.
 
 use super::Placement;
+use crate::functional::linear::split::{Sides, Stacked};
+use crate::functional::linear::{Linear, modulation, split};
+use crate::functional::normalization::adaptive;
 use crate::modules::diffusion;
-use crate::ops::linear::split::{Sides, Stacked};
-use crate::ops::linear::{Linear, modulation, split};
-use crate::ops::normalization::adaptive;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use crate::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::*;

@@ -2,11 +2,11 @@
 
 use std::marker::PhantomData;
 
+use furiosa_opt_kernels::functional::convolution::Convolution;
+use furiosa_opt_kernels::functional::convolution::activation::Snake;
+use furiosa_opt_kernels::functional::convolution::transpose::ConvolutionTranspose;
 use furiosa_opt_kernels::modules::convolution::AntiAliased;
 use furiosa_opt_kernels::modules::diffusion::Adaptive;
-use furiosa_opt_kernels::ops::convolution::Convolution;
-use furiosa_opt_kernels::ops::convolution::activation::Snake;
-use furiosa_opt_kernels::ops::convolution::transpose::ConvolutionTranspose;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use crate::Error;

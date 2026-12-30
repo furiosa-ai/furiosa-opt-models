@@ -595,10 +595,12 @@ class GreedyCache:
                         next_tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
                     top_val = expected.max()
                     top_id = int(expected.argmax())
+                    # `max` carries NaN, whose ratios compare to nothing: such a step has no top
+                    # token to store.
+                    assert math.isfinite(top_val), f"reference scores peak at {float(top_val)}"
                     probs = (expected - top_val).exp()
                     kept = (probs >= self.THRESHOLD).nonzero().flatten().tolist()
                     ratios = {str(int(idx)): float(probs[idx]) for idx in kept}
-                    _ = ratios.setdefault(str(top_id), 1.0)
                     computed[prefix_hash] = CachedStep(
                         top=top_id, threshold=self.THRESHOLD, ratios=ratios
                     )

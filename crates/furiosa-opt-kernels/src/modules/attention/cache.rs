@@ -7,15 +7,14 @@
 //!   calls the phases in that order.
 
 use super::{Attention, Context, History, Paged, Positioned};
-use crate::tensor::memory::Transfer;
-
 use crate::Module;
-use crate::ops::attention::full::paged;
-use crate::ops::index::scatter;
-use crate::ops::normalization::span::Spill;
+use crate::functional::attention::full::paged;
+use crate::functional::embedding::scatter;
+use crate::functional::normalization::span::Spill;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::Live;
+use crate::tensor::memory::Transfer;
 use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
 
@@ -345,7 +344,7 @@ where
     }
 }
 
-/// A cached attention whose layer holds its own write and read operands with a materializing reader.
+/// A cached attention whose layer holds its own write and read operands.
 impl<
     'x,
     'e,
@@ -367,13 +366,13 @@ impl<
 >
     Module<(
         &'x X,
-        (&'e P, &'e A),
+        (&'e P, A),
         &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
     )> for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
 where
     Self: Module<
             (
-                (((&'x X, &'e P), &'e A), ()),
+                (((&'x X, &'e P), A), ()),
                 &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
             ),
             Output = Out,
@@ -386,42 +385,11 @@ where
         device: &mut Device,
         (input, (positions, mask), state): (
             &'x X,
-            (&'e P, &'e A),
+            (&'e P, A),
             &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
         ),
     ) -> Self::Output {
         self.forward(device, ((((input, positions), mask), ()), state))
-    }
-}
-
-/// A cached paged attention whose layer holds its own write and read operands.
-impl<'x, 'e, 's, 'b, 'c, X, P, C, WriteOperand, ReadOperand, Qkv, Write, Attend, Project, Out>
-    Module<(
-        &'x X,
-        (&'e P, ()),
-        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-    )> for Attention<Qkv, KeyValue<Write, ()>, Attend, Project>
-where
-    Self: Module<
-            (
-                (((&'x X, &'e P), ()), ()),
-                &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-            ),
-            Output = Out,
-        >,
-{
-    type Output = Out;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, (positions, ()), state): (
-            &'x X,
-            (&'e P, ()),
-            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-        ),
-    ) -> Self::Output {
-        self.forward(device, ((((input, positions), ()), ()), state))
     }
 }
 

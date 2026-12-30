@@ -6,7 +6,8 @@
 //! envelope. Visibility instead describes the video/audio/text key prefix: K/V placement must
 //! use the packed key order from [`Packing::key_runs`], not query or upstream position order.
 
-use super::packing::{self, Packing};
+use super::packing;
+use super::packing::Packing;
 use crate::Error;
 use half::bf16;
 use std::mem::size_of;
@@ -21,7 +22,7 @@ const HALF: usize = HEAD / 2;
 /// Both rotation tables are row-major `[query_capacity, 128]`, one shared image to replicate
 /// across chips. `low` contains `[cos | sin]`, `high` contains `[-sin | cos]`. The first 48
 /// pairs rotate, with 16 frequencies per supplied axis; the last 16 pairs remain unchanged.
-/// This is the coefficient layout of `ops::rotary::Rotation<Head128>` after Q/K projection
+/// This is the coefficient layout of `functional::rotary::Rotation<Head128>` after Q/K projection
 /// weights and head-norm gains use `Rotary<Head128, Rotated96>::paired` ordering.
 ///
 /// Semantic tokens land at [`packing::Token::query_row`]. All modality padding, work guards,
@@ -133,8 +134,7 @@ impl Positions {
         [self.packing.capacity().query_capacity(), HEAD]
     }
 
-    #[cfg(test)]
-    fn low(&self) -> &[bf16] {
+    pub(super) fn low(&self) -> &[bf16] {
         &self.low
     }
 
@@ -149,7 +149,7 @@ impl Positions {
         (self.packing, [self.low, self.high], self.visibility)
     }
 
-    /// Row-major visibility image matching `ops::attention::flash::Visible`. Attention's runtime
+    /// Row-major visibility image matching `functional::attention::flash::Visible`. Attention's runtime
     /// key limit is `packing.key_count()`, not this allocation's full span count or query work.
     #[cfg(test)]
     fn visibility_shape(&self) -> [usize; 2] {

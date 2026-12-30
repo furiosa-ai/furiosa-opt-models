@@ -4,8 +4,9 @@ use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
+pub use crate::functional::routing as moe;
+
 pub mod glu;
-pub mod moe;
 
 /// Projects hidden values up, applies an activation and projects back down.
 #[derive(Clone, DeviceSend, Transfer)]

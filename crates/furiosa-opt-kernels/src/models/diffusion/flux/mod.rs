@@ -3,21 +3,16 @@
 //! - Checkpoints share the transformer and differ in `GUIDED`: a guidance-distilled one, which
 //!   declares `guidance_embeds`, embeds the guidance scale; a timestep-distilled one has none.
 use crate::Module;
+use crate::functional::activation::{NewGelu, Silu};
+use crate::functional::attention::Attention;
+use crate::functional::attention::{full, sequence};
+use crate::functional::convolution::image;
+use crate::functional::linear::Coefficients;
+use crate::functional::linear::modulation::{ScaleFirst, SplitGate, SplitGates, SplitModulation};
+use crate::functional::normalization::adaptive::gated;
+use crate::functional::rotary;
 use crate::modules::diffusion::AdaptiveNorm;
 use crate::modules::{attention, diffusion, feedforward};
-use crate::ops::attention::Attention;
-use crate::ops::image;
-use crate::ops::modulation::{ScaleFirst, SplitGate, SplitGates, SplitModulation};
-use crate::ops::{
-    attention::full,
-    index::sequence,
-    linear::Coefficients,
-    pointwise::{
-        activation::{NewGelu, Silu},
-        gated,
-    },
-    rotary,
-};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::backend::Runtime;

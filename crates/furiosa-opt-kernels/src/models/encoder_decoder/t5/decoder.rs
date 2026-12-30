@@ -1,17 +1,16 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
-use super::{Embedding, Ids, Linear, Mask, Norm, Positions};
-use crate::Module;
+use super::{Embedding, Linear, Mask, Norm, Positions};
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Scale;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::embedding::scatter::Scatter;
 use crate::models::encoder::Unpositioned;
-use crate::modules::attention::relative;
-use crate::modules::{attention, language, transformer};
-use crate::ops;
-use crate::ops::{
-    index::{gather::Gather, scatter::Scatter},
-    pointwise::{add::Add, multiply::Scale},
-};
-use crate::tensor::memory::Rows;
+use crate::modules::attention::{self, relative};
+use crate::modules::{language, transformer};
+use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
+use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -108,7 +107,7 @@ type Attention<Width, KvWidth, Heads> = attention::Cached<
     Unpositioned,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 
@@ -117,7 +116,7 @@ type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
     KeyValueProjection<Width, KvWidth>,
     Scatter,
     Gather,
-    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<KvWidth, Width>,
 >;
 

@@ -1,26 +1,20 @@
 //! DiT: class-conditioned latent prediction assembled into one device entry.
-use crate::Module;
-use crate::modules::diffusion::AdaptiveNorm;
+
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::{NewGelu, Silu};
+use crate::functional::convolution::image::{Grid, Image, SinCos, Unpatch};
+use crate::functional::embedding::Lookup;
+use crate::functional::linear::Coefficients;
+use crate::functional::linear::modulation::{SplitGates, SplitModulation};
+use crate::functional::normalization::adaptive::gated;
+use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::vision::Patch;
-use crate::modules::{attention, diffusion, feedforward, language};
-use crate::ops::image::{Grid, Image, SinCos, Unpatch};
-use crate::ops::modulation::{SplitGates, SplitModulation};
-use crate::ops::{
-    self,
-    embedding::Lookup,
-    linear::Coefficients,
-    pointwise::{
-        activation::{NewGelu, Silu},
-        add::Add,
-        gated,
-    },
-};
+use crate::modules::{attention, feedforward, language};
+pub use crate::primitives::hardware::layout::Single;
 use crate::tensor::scalar::Scalar;
+use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
-
-pub use crate::ops::lanes::Single;
-
 pub mod pipeline;
 
 /// Class-conditioned latent predictor with separate noise and variance channels.
@@ -102,7 +96,7 @@ pub type Linear<In, Out> = Coefficients<f32, In, Out, 1>;
 
 type Attention = attention::Full<
     attention::Projection<Linear<Hidden, Hidden>>,
-    ops::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<Heads>, Scalar<f32>>,
     Linear<Hidden, Hidden>,
 >;
 

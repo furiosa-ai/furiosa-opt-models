@@ -25,7 +25,6 @@ pub(crate) use request::{Prompt, Request};
 
 /// Joined text, audio and video rows of one chip.
 type JointRows = Rows<{ DEFAULT_GATHER_ROWS }>;
-type KeySpans = Rows<20>;
 type TextRows = Rows<512>;
 type AudioRows = Rows<128>;
 type VideoRows = Rows<9344>;

@@ -6,21 +6,19 @@
 //! - Heads have 64 features, and 32 relative-position buckets reach 128 positions.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::attention::Attention;
+use crate::functional::embedding::Lookup;
+use crate::functional::embedding::scatter::Store;
+use crate::functional::linear::Coefficients;
+use crate::functional::normalization::Rms;
 use crate::models::encoder::NormalizedEncoder;
 use crate::models::encoder::Unpositioned;
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu, transformer};
-use crate::ops::attention::Attention;
-use crate::ops::{
-    embedding::Lookup,
-    index::scatter::Store,
-    linear::Coefficients,
-    normalization::Rms,
-    pointwise::{add::Add, multiply::Multiply},
-};
-pub use crate::tensor::memory::Ids;
-use crate::tensor::memory::Rows;
+use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

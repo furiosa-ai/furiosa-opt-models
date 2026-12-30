@@ -11,18 +11,18 @@
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
 use crate::Module;
+use crate::functional::F32;
+use crate::functional::activation::SwiGlu;
+use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::full::UnitDivision;
+use crate::functional::attention::{Attention as Attend, single};
+use crate::functional::embedding::scatter::{RegisterShape, Registers, Run};
+use crate::functional::normalization::RmsNorm;
 use crate::modules::{attention, feedforward};
-use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
-use crate::ops::index::scatter::{RegisterShape, Registers, Run};
-use crate::ops::normalization::RmsNorm;
-use crate::ops::pointwise::SwiGlu;
-use crate::ops::swiglu::GateUp;
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-
 pub use input::{Hidden, Parts};
 use parameters::Bf16Rounded;
 pub use rotation::{Context, LayerContext};

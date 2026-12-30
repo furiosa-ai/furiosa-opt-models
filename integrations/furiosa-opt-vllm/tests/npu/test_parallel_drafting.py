@@ -316,8 +316,8 @@ def test_keeps_greedy(
     and Transformers' greedy tokens, and on copied text the target accepts drafts."""
     revision = INVENTORY.revisions[TARGET]
 
-    def check(results: list[RequestOutput]) -> None:
-        for result, expected in zip(results, _baseline, strict=False):
+    def check(results: list[RequestOutput], baseline: list[list[int]]) -> None:
+        for result, expected in zip(results, baseline, strict=True):
             assert result.prompt_token_ids is not None
             tokens = list(result.outputs[0].token_ids)
             assert tokens == expected
@@ -332,8 +332,10 @@ def test_keeps_greedy(
             )
 
     drafted, accepted = counter(llm, DRAFTED), counter(llm, ACCEPTED)
-    check(llm.generate(PROMPTS[:1], SamplingParams(temperature=0, max_tokens=LENGTH)))
+    check(
+        llm.generate(PROMPTS[:1], SamplingParams(temperature=0, max_tokens=LENGTH)), _baseline[:1]
+    )
     copied = counter(llm, ACCEPTED) - accepted, counter(llm, DRAFTED) - drafted
     print(f"ACCEPTANCE copy: {copied[0]:.0f}/{copied[1]:.0f} drafts")
     assert copied[1] > 0 and copied[0] > 0
-    check(llm.generate(PROMPTS, SamplingParams(temperature=0, max_tokens=LENGTH)))
+    check(llm.generate(PROMPTS, SamplingParams(temperature=0, max_tokens=LENGTH)), _baseline)

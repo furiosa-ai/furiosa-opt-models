@@ -4,26 +4,20 @@
 //!   SwiGLU experts, its top eight router probabilities renormalized.
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
+use crate::functional::activation::elementwise::add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::activation::{Silu, swiglu};
+use crate::functional::attention::{Attention, Strategy, geometry};
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::{Affine, Experts};
+use crate::functional::normalization::RmsNorm;
+use crate::functional::rotary::Rotary;
+use crate::functional::{F32, embedding};
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
-use crate::modules::feedforward::moe::TopK;
+use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::ops::attention::{Attention, Strategy};
-use crate::ops::embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::moe::Reduce;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::{
-    attention::geometry,
-    linear::{Affine, Experts},
-    normalization::RmsNorm,
-    swiglu,
-};
-use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -152,7 +146,7 @@ impl<const N: usize> AxisName for Queries<N> {
     const SIZE: usize = N;
 }
 
-pub type Vocabulary = crate::ops::attention::geometry::Vocabulary<151936>;
+pub type Vocabulary = crate::functional::attention::geometry::Vocabulary<151936>;
 
 #[derive(Clone, Debug)]
 pub struct ExpertCount<const N: usize = EXPERTS>;

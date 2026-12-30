@@ -2,9 +2,7 @@
 
 use super::components::Components;
 use super::request::{Prompt, Request};
-use super::{
-    AudioRows, HostParameters, Inputs, JointRows, VideoRows, audio, denoiser, layout, video,
-};
+use super::{AudioRows, HostParameters, Inputs, VideoRows, audio, denoiser, layout, video};
 use crate::checkpoint::Checkpoint;
 use crate::models::SHARED;
 use crate::models::diffusion::{Input, Latent, Output, Step};
@@ -12,8 +10,9 @@ use crate::registry::erased::HostTensors;
 use crate::tensor::{alias, dtype};
 use crate::{Dtype, Error, Memory, Tensor, device, host};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    block::HIDDEN_SHAPE,
     denoiser::DEPTH,
-    embeddings::{Chips, Condition, Latent as AudioLatent, Patch, Width},
+    embeddings::{Chips, Condition, Latent as AudioLatent, Patch},
     packing::{AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS},
 };
 use furiosa_opt_kernels::tensor::live::Rows;
@@ -182,8 +181,8 @@ impl Placed {
         let sample = state.upload(device, step, request.packing()).await?;
         let (hidden, time) = denoiser::embed(weights, device, request, text, &sample).await?;
         Ok((
-            Tensor::from_hbm(hidden, HIDDEN.to_vec())?,
-            Tensor::from_hbm(time, embedded_time().to_vec())?,
+            Tensor::from_hbm(hidden, HIDDEN_SHAPE.to_vec())?,
+            Tensor::from_hbm(time, TIME.to_vec())?,
         ))
     }
 
@@ -197,10 +196,10 @@ impl Placed {
         request: &Request,
     ) -> Result<Tensor, Error> {
         let weights = &self.components.denoiser;
-        let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
-        let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
-        let output = denoiser::block(weights, device, index, request, &time, input).await?;
-        Tensor::from_hbm(output, HIDDEN.to_vec())
+        let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
+        let time: denoiser::Time = placed(time, "time", &TIME)?;
+        let output = denoiser::block(weights, device, index, request, time, &input).await?;
+        Tensor::from_hbm(output, HIDDEN_SHAPE.to_vec())
     }
 
     /// Runs the final velocity heads over sharded hidden rows and the step's embedded timesteps.
@@ -212,10 +211,10 @@ impl Placed {
         request: &Request,
     ) -> Result<Output, Error> {
         let weights = &self.components.denoiser;
-        let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN)?;
-        let time: denoiser::EmbeddedTime = placed(time, "time", &embedded_time())?;
+        let input: denoiser::Hidden = placed(hidden, "hidden", &HIDDEN_SHAPE)?;
+        let time: denoiser::Time = placed(time, "time", &TIME)?;
         let mut state = self.state.lock().await;
-        let velocities = denoiser::head(weights, device, request, &time, &input).await?;
+        let velocities = denoiser::head(weights, device, request, time, &input).await?;
         state.finish(device, request.packing(), velocities).await
     }
 
@@ -418,14 +417,8 @@ fn rows<X: Memory>(
     }
 }
 
-/// The shape of a stage's joint hidden rows, one part a chip.
-const HIDDEN: [usize; 3] = [Chips::SIZE, JointRows::SIZE, Width::SIZE];
-
-/// The shape of a step's embedded timesteps, one copy a chip.
-fn embedded_time() -> [usize; 2] {
-    let values = denoiser::EmbeddedTime::size() / size_of::<f32>();
-    [Chips::SIZE, values / Chips::SIZE]
-}
+/// The shape of a step's timesteps, one copy a chip.
+const TIME: [usize; 2] = [Chips::SIZE, denoiser::TimeWords::SIZE];
 
 /// The placed output of an earlier stage, refused unless it is of `shape` and lies as that stage
 /// left it.

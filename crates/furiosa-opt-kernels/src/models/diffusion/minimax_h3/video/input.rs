@@ -6,16 +6,14 @@
 //! The bias remains FP32. No latent statistics transform is applied.
 //! Register and class-token rows belong to the parent tree.
 
+use crate::Module;
+use crate::functional::linear::{Affine, Unrounded};
+use crate::tensor::Chip;
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
-
-use crate::Module;
-use crate::ops::linear::{Affine, Unrounded};
-use crate::tensor::Chip;
-use crate::tensor::memory::{Dram, Memory, Transfer};
 
 /// The folded input projection with both leaves in memory `X`, replicated on chips `C`.
 pub type Input<C = Chip, X = Dram> =

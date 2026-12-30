@@ -3,16 +3,16 @@ use super::clip;
 use super::clip::Linear;
 use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
 use crate::Module;
+use crate::functional;
+use crate::functional::activation::NewGelu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::attention::table::Offset;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::normalization::Normalize;
 use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::residual::Residual;
 use crate::modules::vision::{self, Patch};
-use crate::ops;
-use crate::ops::lanes::Single;
-use crate::ops::{
-    index::{gather::Gather, table::Offset},
-    normalization::Normalize,
-    pointwise::{activation::NewGelu, add::Add},
-};
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -88,7 +88,7 @@ pub type VisionHead<D, I, A> = vision::Pool<
     Linear<D, D>,
     Linear<D, D>,
     Linear<D, D>,
-    ops::attention::Attention<PhantomData<A>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<A>, Scalar<f32>>,
     Linear<D, D>,
     Residual<Norm<D>, Mlp<D, I, NewGelu>, Add>,
 >;

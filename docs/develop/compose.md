@@ -3,7 +3,7 @@
 A model is a tree of modules that all implement one trait, `Module`.
 The tree also holds the model's weights, which load from a checkpoint by its field names.
 It runs on the device whole, or a tile of rows at a time.
-The worked example is Mistral NeMo ([`models/decoder/mistral.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/mistral.rs)); to add a model, see [Adding a model](add-model.md).
+The worked example is Mistral NeMo ([`models/decoder/mistral/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs)); to add a model, see [Adding a model](add-model.md).
 
 ## The `Module` contract
 
@@ -40,14 +40,20 @@ The shape of the API follows from four choices.
 
 | Kind | Location | Examples |
 |---|---|---|
-| Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
+| Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `Contramap`, `Map`, `ZipWith`, `Reduce`, `Contract`, `Scan`, `FlatMap` |
+| Leaf operation | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `Add`, `RmsNorm`, `Linear` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
-| Model definition | `models/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
+| Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
+| Schedule | `models/<kind>/<model_type>/schedule.rs`, crate-private [`models/<kind>/schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/mod.rs) where models share one | `Scheduled<M>` |
 
-- Only leaves touch hardware.
-- A leaf implements `Module<Args>` over only the operands it uses.
+Each kind names only the kinds above it and the types of `tensor/`, which all of them share and which hold data alone.
+
+- Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
+- A leaf operation composes primitives into one mathematical function, and implements `Module<Args>` over only the operands it uses. The leaves are grouped as `torch.nn.functional` groups its functions: activation, attention, convolution, embedding, linear, normalization, rotary, routing and shape.
+- Structural modules reach primitives only through leaf operations.
 - Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
-- A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
+- A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon. It says what is computed, and never names how it runs.
+- A schedule runs a whole model as one program ([Execution order](#execution-order)). A shared one knows sizes only through traits, and names no model's own schedule.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
 A structural module with named child roles is a composite, such as [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs), which computes `x + branch(norm(x))` from a norm, a branch and an add:
@@ -76,7 +82,7 @@ Nothing dispatches at run time.
 These choices are types or values:
 
 - **Weight form:** a weight stored quantized is a [`Scaled`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/quantization.rs), whose `Quantization` parameter says how its codes are restored to values, such as `Fp8Channel`, or `Nvfp4` with its scale applied `Early` or `Late`.
-- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`ops/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/attention/strategy.rs) that attention takes as a parameter).
+- **Strategy:** a value defined beside its operation (such as a contraction's tiling in [`functional/linear/tiling.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/linear/tiling.rs), or the [`Strategy`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/attention/strategy.rs) that attention takes as a parameter).
 - **Cache:** `Scatter` has an impl for each cache it writes into, such as a layer's paged blocks.
 - **Placement:** an alias of a model that runs on several chips takes `Parallel<N>`, tensor parallelism over `N` chips, as a type, so one alias yields the single-chip and the tensor-parallel model.
 - **Rows:** a launch compiles for an envelope of `R` rows, and [`Live<X, R>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) carries the rows a call fills. Leaves bound their loops by these live rows, so one envelope serves any row count up to `R`.
@@ -103,7 +109,7 @@ What fails the test goes elsewhere:
 NeMo stacks 40 pre-norm layers, normalizes, and projects to logits:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral.rs:composition"
+--8<-- "crates/furiosa-opt-kernels/src/models/decoder/mistral/mod.rs:composition"
 ```
 
 `MistralForCausalLM` composes the generic `language::Decoder` and `transformer::PreNorm` from NeMo's sized leaves.
@@ -146,18 +152,36 @@ A tree in `Storage`, `Host` or `Dram` is what a model root in `host::Storage`, `
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder runs instead in the order its family's schedule writes, kept in [`models/decoder/schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/mod.rs) apart from the tree and its leaves: a leaf computes, the schedule says when.
+A decoder, or any model with a schedule of its own, runs instead in an order written for the whole launch and kept apart from the tree: the tree says what is computed, the order says when.
+The order lies in the model type's `schedule.rs`, or in the crate-private `models/<kind>/schedule/` when several models run by it, and takes one of three forms:
+
+| Form | Where | Runs |
+|---|---|---|
+| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `schedule.rs`, such as [`qwen3/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/schedule.rs) | The whole model `M` as one flat device schedule for its sizes |
+| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order, as in [`gemma4/windowed.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/gemma4/windowed.rs) | The whole model `M` by its own `forward`, one module after the next |
+| The family's loop | [`models/decoder/schedule/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/tokenwise.rs) | Any pre-norm decoder whose layer has a `Cut`, in every projection form, and every decoder launch with adapters |
+
+### One schedule for a whole model
+
+`Scheduled<M>` wraps a finished model, never one of its layers or steps, and adds no weight: it loads under the same checkpoint names as `M`.
+Its `Module` impl takes the launch's arguments and writes the layers out as plain loops over leaf operations and primitives, so weights land, rows store and passes run across the borders of the tree's modules.
+`M` stays the definition of what the schedule must compute, and its own `forward` never reaches the schedule: a caller that wants it launches `Scheduled::of(&model)`.
+A family whose sizes differ only in axes and tiling writes the schedule once over a configuration trait, in `models/<kind>/schedule/` when more than one model type has such sizes, and each size fills in the types.
+
+### The family's loop
 
 Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
 `Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
 That work is a `Tokenwise`: the end of one part, a layer after its attention or the embedded rows, then the start of the next, a layer up to its attention's store or the final norm.
 A layer shape is cut at its attention, and its weights' landings are placed, only in its `Cut` impl, whose steps the `Tokenwise` impls run.
 
-- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the scheduler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
+### Rules for either form
+
+- **The order is written, not derived.** A schedule is one `forward` of plain loops, so the device compiler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
 - **A device loop cannot carry a struct whose fields it also reads apart.** A period loop that carries a staging struct and reads the struct's own stored rows is refused with `Loop inputs/outputs contain duplicate tensor indices`; keep the rows in a place of their own.
 - **A capture-free closure is not a value on the device.** Passing one is refused with `unsupported aggregate constant`; split the step around the work instead.
-- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, so only the launches that run it compile it.
+- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, or mark a `forward` over concrete types `#[inline]`, so only the launches that run it compile it. This also keeps the kernel library's own build short: a concrete `forward` without `#[inline]` compiles every layer of its model there.
 
 ## The model registry
 

@@ -5,16 +5,15 @@
 //! - The head reads the embedding's table, and the residual rows stay in FP32.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::cast::Convert as Cast;
+use crate::functional::activation::softplus::Softplus;
+use crate::functional::embedding::Lookup;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::Rms;
 use crate::modules::recurrent::Gate;
-use crate::modules::recurrent::{Convolution, InputProjection};
+use crate::modules::recurrent::{Convolution, InputProjection, SelectiveScan};
 use crate::modules::{language, recurrent, residual};
-use crate::ops::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

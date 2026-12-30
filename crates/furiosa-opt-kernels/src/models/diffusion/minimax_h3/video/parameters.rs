@@ -1,16 +1,16 @@
 //! Checkpoint conversions and compositions over existing video-decoder numerical leaves.
 
+use super::{EPSILON, Hidden};
+use crate::Module;
+use crate::functional::linear;
+use crate::functional::linear::Unrounded;
+use crate::functional::normalization::LayerNorm;
+use crate::functional::normalization::adaptive::gated;
+use crate::primitives::hardware::layout::Single;
+use crate::tensor::memory::{Dram, Memory, Transfer};
 use core::borrow::Borrow;
 use core::fmt;
 use core::marker::PhantomData;
-
-use super::{EPSILON, Hidden};
-use crate::Module;
-use crate::ops::lanes::Single;
-use crate::ops::linear::{self, Unrounded};
-use crate::ops::normalization::LayerNorm;
-use crate::ops::pointwise::gated;
-use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.

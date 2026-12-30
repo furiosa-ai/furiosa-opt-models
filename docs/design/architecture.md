@@ -130,14 +130,14 @@ A multi-component root also exposes views of its parts, such as the `Vae` of a `
 
 Pure device computation, with no checkpoint, host staging, serving or Python dependency.
 
-- **Four modules make up the crate.** `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches), `ops` the leaf operations, `modules` the blocks that compose them, and `models` the sized models.
+- **Five modules make up the crate.** `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches), `primitives` the seven device primitives, `functional` the leaf operations written over them, `modules` the blocks that compose those, and `models` the sized models. Each names only the ones before it.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
-- **Execution order is apart from the model tree.** `models/decoder/schedule/` is crate-internal and holds the order a family runs its layers in ([Execution order](../develop/compose.md#execution-order)).
+- **Execution order is apart from the model tree.** A model type's `schedule.rs` says how the model beside it runs, and the crate-internal `models/decoder/schedule/` holds what several models share ([Execution order](../develop/compose.md#execution-order)).
 
 Invariants:
 
 - Shapes, dtypes and mappings are checked at compile time. There is no CPU fallback.
-- Only leaf operations touch hardware ([Kinds of module](../develop/compose.md#kinds-of-module)).
+- Only `primitives` run a pass of a Tensor Unit ([Kinds of module](../develop/compose.md#kinds-of-module)).
 - Modules own weights and never state, so one loaded tree serves any number of requests.
 
 ## `furiosa-opt-models`
@@ -219,7 +219,7 @@ Compositions exist across model types, and a model runs once every part below ho
 
 | Part | Holds | Blocks when |
 | --- | --- | --- |
-| `ops/` of `furiosa-opt-kernels` | One kernel per operation | A leaf operation has no kernel |
+| `functional/` of `furiosa-opt-kernels` | One kernel per operation | A leaf operation has no kernel |
 | `modules/`, `models/` of `furiosa-opt-kernels` | Compositions, sized instances | No sized instance |
 | `checkpoint/` of `furiosa-opt-models` | The config checks and the load of each weight tree | The checkpoint is refused |
 | `registry/` of `furiosa-opt-models` | A `Candidate` for each `architecture` and size | The `architecture` is refused |

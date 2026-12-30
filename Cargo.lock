@@ -514,6 +514,7 @@ dependencies = [
 name = "furiosa-opt-kernels"
 version = "0.1.0"
 dependencies = [
+ "furiosa-opt-kernels",
  "furiosa-opt-kernels-macros",
  "furiosa-opt-std",
  "half",

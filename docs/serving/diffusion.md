@@ -141,13 +141,6 @@ hf download MiniMaxAI/MiniMax-H3 \
 #### furiosa-opt-models tests
 
 The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
-To run the four-chip attention and exchange case, make four free chips available before starting.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
-  -- --exact --test-threads 1
-```
 
 #### Framework generation
 

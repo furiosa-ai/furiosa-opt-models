@@ -5,13 +5,13 @@ use crate::Error;
 use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window};
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
 use crate::models::decoder::{Args, Calls, Held, Kind, Options};
-use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{
     self, Columns, llama, mistral,
-    qwen3::{self, BlockScaled, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B},
+    qwen3::{self, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled},
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
+use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 
 const LLAMA: Config = Config {
@@ -32,23 +32,18 @@ const UNTIED: Config = Config {
 };
 
 pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
-    quantized::<llama::ForCausalLM<false>, { llama::CONFIG }, { llama::DEPTH }>(
+    quantized::<Scheduled<llama::ForCausalLM>, { llama::CONFIG }, { llama::DEPTH }>(
         "LlamaForCausalLM",
         "8B",
-        llama_nvfp4::<false>,
+        llama_nvfp4,
     ),
-    quantized::<llama::ForCausalLM<true>, { llama::CONFIG }, { llama::DEPTH }>(
-        "LlamaForCausalLM",
-        "8B",
-        llama_nvfp4::<true>,
-    ),
-    quantized::<llama::TokenScaledForCausalLM, { llama::CONFIG }, { llama::DEPTH }>(
-        "LlamaForCausalLM",
-        "8B",
-        |source, _| {
-            admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(Quantization::Fp8Channel))
-        },
-    ),
+    quantized::<
+        Scheduled<llama::LlamaForCausalLM<{ llama::CONFIG }, llama::TokenScaled, { llama::DEPTH }>>,
+        { llama::CONFIG },
+        { llama::DEPTH },
+    >("LlamaForCausalLM", "8B", |source, _| {
+        admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(Quantization::Fp8Channel))
+    }),
     causal::<
         llama::LlamaForCausalLM<
             { llama::CONFIG },
@@ -91,7 +86,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "8B",
         |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Dense),
     ),
-    quantized::<qwen3::Qwen3ForCausalLM<QWEN3_8B, BlockScaled<QWEN3_8B>, 36, false>, QWEN3_8B, 36>(
+    quantized::<Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_8B, RowScaled, 36, false>>, QWEN3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
         |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Stored(Quantization::FP8_BLOCK)),
@@ -377,19 +372,9 @@ fn dense<const C: decoder::Config>(source: View<'_>, _: &Options) -> Result<(), 
     admit::<C>(source, config, Projections::Dense)
 }
 
-fn llama_nvfp4<const INVARIANT: bool>(source: View<'_>, options: &Options) -> Result<(), Error> {
-    admit::<{ llama::CONFIG }>(
-        source,
-        LLAMA,
-        Projections::Stored(Quantization::nvfp4(Activations::Bf16, ScalePoint::Late)),
-    )?;
-    if options.batch_invariant != INVARIANT {
-        return Err(Error::Unsupported {
-            name: "batch_invariant".into(),
-            reason: "another form of the projections serves the option".into(),
-        });
-    }
-    Ok(())
+fn llama_nvfp4(source: View<'_>, _: &Options) -> Result<(), Error> {
+    let stored = Quantization::nvfp4(Activations::Bf16, ScalePoint::Late);
+    admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(stored))
 }
 
 #[cfg(test)]

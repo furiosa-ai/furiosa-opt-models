@@ -1,4 +1,4 @@
-//! [`Load`](crate::checkpoint::Load) implementations for kernel ops.
+//! [`Load`](crate::checkpoint::Load) implementations for kernel functional.
 
 mod conv_misc;
 pub(super) mod linear;

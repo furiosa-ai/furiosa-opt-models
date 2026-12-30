@@ -6,16 +6,15 @@
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
 use crate::Module;
-use crate::modules::attention;
-use crate::modules::{language as text, multimodal};
-use crate::ops::attention::gqa::Read;
-use crate::ops::embedding;
-use crate::ops::index::{gather::Gather, table::Offset};
-use crate::ops::rotary::Rotation;
-use crate::tensor::mapping::Reshape;
-use furiosa_opt_std::prelude::*;
-
+use crate::functional::attention::gqa::Read;
+use crate::functional::attention::table::Offset;
+use crate::functional::embedding;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::rotary::Rotation;
+use crate::functional::shape::Reshape;
+use crate::modules::{attention, language as text, multimodal};
 use crate::tensor::cache::{Block, Blocks};
+use furiosa_opt_std::prelude::*;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
 pub mod language;

@@ -3,11 +3,13 @@
 
 use super::Context;
 use crate::Module;
+use crate::functional::attention::full::paged;
+use crate::functional::linear::query::Tile;
+use crate::functional::rotary;
+use crate::functional::rotary::{SplitHalf, group};
 use crate::modules::language::Selected;
-use crate::ops::attention::full::paged;
-use crate::ops::linear::query::Tile;
-use crate::ops::rotary::{self, SplitHalf, group};
-use crate::tensor::{Chip, live::Live};
+use crate::tensor::Chip;
+use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -72,7 +74,10 @@ where
     ) -> Self::Output {
         const {
             assert!(Reach::SIZE >= R::SIZE);
-            assert!(Slots::SIZE == R::SIZE.div_ceil(Tile::SIZE));
+            assert!(
+                Slots::SIZE == R::SIZE.div_ceil(Tile::SIZE)
+                    || Slots::SIZE == 2 * R::SIZE.div_ceil(Tile::SIZE)
+            );
         };
         let operands: &'a Operands<_, _, _, _, _, _, _, Waves, W> = operands;
         let work = operands.work.read::<R>();
@@ -80,15 +85,33 @@ where
             frequency: HbmTensor::new(),
             head: PhantomData,
         };
+        let live = live.count::<Tile>();
         Module::forward(
             self,
-            device,
+            &mut *device,
             group::Gather {
                 positions: &operands.batch.positions,
                 coefficients: &mut rotation.frequency,
-                live: live.count::<crate::ops::linear::query::Tile>(),
+                start: 0,
+                live,
             },
         );
+        // The queries' own rotations follow every position's in the table, and the keys' in the
+        // slots.
+        if const { Slots::SIZE > R::SIZE.div_ceil(Tile::SIZE) } {
+            let positions = group::Tempered::<F::Position>(PhantomData)
+                .forward(&mut *device, &operands.batch.positions);
+            Module::forward(
+                self,
+                &mut *device,
+                group::Gather {
+                    positions: &positions,
+                    coefficients: &mut rotation.frequency,
+                    start: const { R::SIZE.div_ceil(Tile::SIZE) },
+                    live,
+                },
+            );
+        }
         (
             Context {
                 positions: rotation,

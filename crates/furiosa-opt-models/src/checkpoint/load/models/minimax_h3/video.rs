@@ -3,6 +3,9 @@
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;
 
+use furiosa_opt_kernels::functional::linear::{Affine, PerHead};
+use furiosa_opt_kernels::functional::normalization::LayerNorm;
+use furiosa_opt_kernels::functional::rotary::Rotary;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
 };
@@ -18,9 +21,6 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     VideoEmbedding, VideoLayer,
 };
 use furiosa_opt_kernels::modules::attention;
-use furiosa_opt_kernels::ops::linear::{Affine, PerHead};
-use furiosa_opt_kernels::ops::normalization::LayerNorm;
-use furiosa_opt_kernels::ops::rotary::Rotary;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 

@@ -2,7 +2,7 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
-use crate::ops::image::Vector;
+use crate::functional::convolution::image::Vector;
 use furiosa_opt_std::prelude::*;
 
 /// A gated residual: normalizes with the modulation, runs the branch and gates its output in.

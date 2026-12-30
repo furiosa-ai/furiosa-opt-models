@@ -1,22 +1,18 @@
 //! The CLIP image encoder with independently callable feature readouts.
-use crate::Module;
-use crate::modules::vision::Patch;
-use crate::modules::{attention, feedforward, language, transformer, vision};
-use crate::ops;
-use crate::ops::image::{Grid, Image};
-use crate::ops::lanes::Single;
-use crate::ops::{
-    index::{
-        gather::Gather,
-        sequence::{Concat, Sum},
-        table::Offset,
-    },
-    linear::Coefficients,
-    normalization::LayerNorm,
-    pointwise::{activation::QuickGelu, add::Add},
-};
+use crate::functional::activation::QuickGelu;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::attention::sequence::{Concat, Sum};
+use crate::functional::attention::table::Offset;
+use crate::functional::convolution::image::{Grid, Image};
+use crate::functional::embedding::gather::Gather;
+use crate::functional::linear::Coefficients;
+use crate::functional::normalization::LayerNorm;
+use crate::modules::vision::{self, Patch};
+use crate::modules::{attention, feedforward, language, transformer};
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
+use crate::{Module, functional};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -94,7 +90,7 @@ pub type Layer<W, I, H, A> = transformer::PreNorm<Attention<W, H>, Mlp<W, I, A>,
 
 type Attention<W, H> = attention::Full<
     attention::Projection<Linear<W, W>>,
-    ops::attention::Attention<PhantomData<H>, Scalar<f32>>,
+    functional::attention::Attention<PhantomData<H>, Scalar<f32>>,
     Linear<W, W>,
 >;
 

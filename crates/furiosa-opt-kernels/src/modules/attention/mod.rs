@@ -13,7 +13,7 @@ use crate::Module;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
-mod cache;
+pub(crate) mod cache;
 mod cross;
 mod full;
 mod joint;

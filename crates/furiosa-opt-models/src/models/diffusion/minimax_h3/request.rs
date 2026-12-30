@@ -1,28 +1,32 @@
 //! What the denoising steps of one prompt share: a [`Prompt`] packs it on the host alone, and a
 //! [`Request`] holds it on the chips.
 
-use super::{AudioRows, JointRows, KeySpans, TextRows, VideoRows, condition, occupied};
+use super::{AudioRows, JointRows, TextRows, VideoRows, condition, occupied};
 use crate::{Error, Tensor};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    Rotation, RowInputs, RowPlan,
+    RowInputs,
+    block::{self, mapping},
     denoiser::Denoiser,
     embeddings::{Chips, Width},
-    packing::{Capacity, PARTS, Packing},
-    request::{self, BlockSpans, Envelope, KEY_RUNS, RotarySource, VisibleSource},
+    packing::{Capacity, Packing},
+    request,
 };
-use furiosa_opt_kernels::ops::{attention::flash, collective::Pieces};
 use furiosa_opt_kernels::tensor::{memory::Dram, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::sync::{Mutex, PoisonError};
 use tokio::sync::OnceCell;
 
+/// The longest prompt's packing, refused unless the compiled rows hold it.
+pub(super) fn longest() -> Result<Packing, Error> {
+    let capacity = Capacity::default();
+    let packing = capacity.pack(capacity.max_text())?;
+    Prepared::layout(packing)?;
+    Ok(packing)
+}
+
 /// One prompt packed on the host: the values its placement copies, and its encoded rows.
 pub(crate) struct Prompt {
-    packing: Packing,
-    blocks: BlockSpans<JointRows, KeySpans>,
-    rows: RowPlan<JointRows, TextRows, AudioRows, VideoRows>,
-    rotation: [RotarySource<JointRows>; 2],
-    visible: VisibleSource<KeySpans>,
+    prepared: Prepared,
     condition: Tensor,
 }
 
@@ -34,16 +38,8 @@ impl Prompt {
         theta: f32,
         condition: Tensor,
     ) -> Result<Self, Error> {
-        let envelope = Envelope::new(Capacity::default())?;
-        let prepared = Prepared::new(&envelope, packing, positions, theta)?;
-        let rows = *prepared.rows();
-        let (rotation, visible) = prepared.into_coefficients();
         Ok(Self {
-            packing,
-            blocks: BlockSpans::new(packing)?,
-            rows,
-            rotation,
-            visible,
+            prepared: Prepared::new(packing, positions, theta)?,
             condition,
         })
     }
@@ -52,28 +48,20 @@ impl Prompt {
     /// them.
     pub(crate) async fn to_device(&self, device: &mut Device) -> Result<Request, Error> {
         Ok(Request {
-            packing: self.packing,
-            inputs: self.upload(device).await?,
+            packing: self.prepared.packing(),
+            rows: Rows::upload(device, self.prepared.rows()).await?,
+            joint: self.prepared.upload_joint(device).await?,
             condition: Mutex::new(Some(self.condition.clone())),
             text: OnceCell::new(),
         })
-    }
-
-    async fn upload(&self, device: &mut Device) -> Result<Inputs, Error> {
-        let blocks = self.blocks.upload(device).await?;
-        let rows = RowInputs::upload(device, &self.rows).await?;
-        let [low, high] = &self.rotation;
-        let low = low.to_hbm(&mut device.pdma).await?;
-        let high = high.to_hbm(&mut device.pdma).await?;
-        let visible = self.visible.to_hbm(&mut device.pdma).await?;
-        Ok(Inputs::new(blocks, rows, Rotation { low, high }, visible))
     }
 }
 
 /// One prompt placed on the chips, which every denoising step of its request reads.
 pub(crate) struct Request {
     packing: Packing,
-    inputs: Inputs,
+    rows: Rows,
+    joint: block::Request,
     /// The encoded rows, released once they are refined: a step's memory does not count them.
     condition: Mutex<Option<Tensor>>,
     text: OnceCell<Text>,
@@ -84,8 +72,14 @@ impl Request {
         self.packing
     }
 
-    pub(super) fn inputs(&self) -> &Inputs {
-        &self.inputs
+    /// The rows each modality takes in the joint rows.
+    pub(super) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// What the joint blocks read of the request.
+    pub(super) fn joint(&self) -> &block::Request {
+        &self.joint
     }
 
     /// The prompt's rows, which `weights` refine on the first call.
@@ -117,26 +111,24 @@ impl Request {
 
     fn metadata_bytes(device: &Device) -> usize {
         let tables = [
-            Coefficients::size(),
-            Coefficients::size(),
-            flash::Visible::<KeySpans, Chips>::size(),
+            mapping::Rotation::size(),
+            mapping::Rotation::size(),
+            mapping::Visible::size(),
+            mapping::Keep::size(),
+            block::TimeHbm::size(),
         ];
         let counts = [Value::<Chips>::size(); COUNTS];
         occupied(device, tables.into_iter().chain(counts))
     }
 }
 
-pub(super) type Inputs = request::Inputs<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Prepared = request::Prepared<JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+pub(super) type Rows = RowInputs<JointRows, TextRows, AudioRows, VideoRows, Chips>;
+type Prepared = request::Prepared<JointRows, TextRows, AudioRows, VideoRows>;
 /// Refined text rows of each chip.
 pub(super) type Text = HbmTensor<bf16, Chips, m![TextRows, Width]>;
 
-type Coefficients =
-    HbmTensor<bf16, Chips, m![{ Symbol<Pieces<JointRows, PARTS>> }, { Symbol<flash::Head> }]>;
-
-/// Counts a request uploads one by one: 4 of spans, 1 of blocks, 4 of keys with 3 for each run,
-/// and 10 of rows.
-const COUNTS: usize = 19 + 3 * KEY_RUNS;
+/// Counts a request uploads one by one: 10 of rows and 3 of the joint blocks.
+const COUNTS: usize = 13;
 
 #[cfg(test)]
 mod tests {
@@ -148,8 +140,7 @@ mod tests {
     #[tokio::test]
     async fn reserves_placement_bytes() -> Result<(), Error> {
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 4, pes: 8 });
-        let envelope = Envelope::<JointRows, KeySpans>::new(Capacity::default())?;
-        let packing = envelope.check_maximum::<TextRows, AudioRows, VideoRows>()?;
+        let packing = longest()?;
         let positions = vec![[0.0; 3]; packing.key_count()];
         let shape = vec![packing.text_tokens(), Condition::SIZE];
         let condition = Tensor::<crate::device::Dram>::empty(&device, shape, Dtype::Bf16)?;

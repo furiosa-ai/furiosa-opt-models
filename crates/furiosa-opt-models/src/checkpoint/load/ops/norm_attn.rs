@@ -1,18 +1,14 @@
-//! [`Load`] implementations for normalization, embedding, and attention ops.
+//! [`Load`] implementations for normalization, embedding, and attention functional.
 
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::ops::attention::Packed;
-use furiosa_opt_kernels::ops::attention::full::{
-    HeadNorm, Joined as FullJoined, Joint, Projection, head,
-};
-use furiosa_opt_kernels::ops::embedding::Embedding;
-use furiosa_opt_kernels::ops::linear::Linear;
-use furiosa_opt_kernels::ops::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
-use furiosa_opt_kernels::ops::rotary::Rotary;
+use furiosa_opt_kernels::functional::attention::full::{HeadNorm, Joint, Projection, head};
+use furiosa_opt_kernels::functional::embedding::Embedding;
+use furiosa_opt_kernels::functional::linear::Linear;
+use furiosa_opt_kernels::functional::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
+use furiosa_opt_kernels::functional::rotary::Rotary;
 use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -20,7 +16,7 @@ use rayon::prelude::*;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
-use crate::tensor::{Dtype, TensorView, dtype};
+use crate::tensor::{Dtype, TensorView};
 
 // UnitRmsNorm
 
@@ -299,129 +295,6 @@ where
                 l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated))
             })
             .map(Self::new)
-        })
-    }
-}
-
-/// Projects the rows gathered from every chip, so each takes its own share of the heads.
-impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: AxisName> Load
-    for FullJoined<Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>>
-where
-    Linear<In, Joint<W>, Chips, T>:
-        Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("0", "", |l| {
-                l.field("0", "qkv_proj.weight", |l| {
-                    l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Sharded))
-                })
-            })
-            .map(|linear| Self(Projection::new(linear)))
-        })
-    }
-}
-
-fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<D, m![{ m![1] }, { S }]>, Error> {
-    let name = loader.name();
-    let parent = name.strip_suffix("weight").unwrap_or(&name);
-    let names = ["q_proj", "k_proj", "v_proj"].map(|part| format!("{parent}{part}.weight"));
-    names.iter().for_each(|part| loader.read(part));
-    let missing: Vec<String> = names
-        .iter()
-        .filter(|part| loader.source().header(part).is_none())
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        return Err(Error::Missing(missing));
-    }
-    let parts = names.map(|part| {
-        let (stored_dtype, shape) = loader.source().header(&part).expect("checked above");
-        (part, stored_dtype, shape)
-    });
-    let held = dtype::<D>().map_err(|error| Error::Unsupported {
-        name: parts[0].0.clone(),
-        reason: error.to_string(),
-    })?;
-    let width = parts[0].2.last().copied().unwrap_or(0);
-    for (part, _, shape) in &parts {
-        let invalid = |reason: String| Error::InvalidData {
-            name: part.clone(),
-            reason,
-        };
-        match shape {
-            [rows, columns] if rows % KvHeads::SIZE == 0 && *columns == width => {}
-            shape => {
-                return Err(invalid(format!(
-                    "shape {shape:?}, the leaf holds {} heads of rows of {width}",
-                    KvHeads::SIZE
-                )));
-            }
-        }
-    }
-    let rows: usize = parts.iter().map(|(_, _, shape)| shape[0]).sum();
-    if rows * width != <S as M>::SIZE {
-        return Err(Error::InvalidData {
-            name: parts[0].0.clone(),
-            reason: format!(
-                "{rows} rows of {width} joined, the leaf holds {} elements",
-                <S as M>::SIZE
-            ),
-        });
-    }
-    for (part, stored_dtype, _) in &parts {
-        match held {
-            Dtype::Bf16 => TensorView::admit_bf16(*stored_dtype, part)?,
-            _ if *stored_dtype == held => {}
-            _ => {
-                return Err(Error::InvalidData {
-                    name: part.clone(),
-                    reason: format!("stored as {stored_dtype}, the leaf holds {held}"),
-                });
-            }
-        }
-    }
-    let stored = parts.map(|(part, ..)| {
-        let entry = loader.stored(&part);
-        (part, entry)
-    });
-    Ok(Reader::new(move || {
-        let views: Vec<_> = stored.iter().map(|(_, entry)| entry.view()).collect();
-        let data = views
-            .iter()
-            .zip(&stored)
-            .map(|(view, (part, _))| match held {
-                Dtype::Bf16 => view.bf16(part),
-                _ => Ok(Cow::Borrowed(view.data())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let joined = (0..KvHeads::SIZE)
-            .flat_map(|block| {
-                data.iter().flat_map(move |bytes| {
-                    let stride = bytes.len() / KvHeads::SIZE;
-                    &bytes[block * stride..][..stride]
-                })
-            })
-            .copied()
-            .collect();
-        HostTensor::try_from(HostBuffer::from_vec(joined)).map_err(|error| Error::InvalidData {
-            name: stored[0].0.clone(),
-            reason: error.to_string(),
-        })
-    }))
-}
-
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
-    for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.leaf(join_packed::<KvHeads, S, D>)
-                .map(|tensor| Self(tensor, PhantomData))
         })
     }
 }

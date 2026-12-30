@@ -6,19 +6,18 @@
 
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
-use crate::modules::recurrent::RmsNormGated;
+use crate::functional::F32;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::clamp::Clamp;
+use crate::functional::activation::softplus::Softplus;
+use crate::functional::embedding::Lookup;
+use crate::functional::linear::Affine;
+use crate::functional::normalization::Rms;
 use crate::modules::recurrent::{
-    Channels, Convolution, ConvolutionWindow, InputProjection, Projected,
+    Channels, Convolution, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
+    SelectiveScan,
 };
 use crate::modules::{language, recurrent, residual};
-use crate::ops::{
-    embedding::Lookup,
-    linear::Affine,
-    normalization::Rms,
-    pointwise::{add::Add, clamp::Clamp, softplus::Softplus},
-    recurrent::SelectiveScan,
-};
-use crate::tensor::scalar::F32;
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 

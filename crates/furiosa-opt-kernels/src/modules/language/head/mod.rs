@@ -1,20 +1,19 @@
 //! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
 
-pub use readout::Selected;
-
 use crate::Module;
-use crate::ops::index::gather::Rows;
-use crate::ops::index::scatter::Store;
-use crate::ops::linear::affine;
-use crate::ops::linear::stream::{Columns, ToDm};
-use crate::ops::linear::{Affine, Biased};
-use crate::ops::normalization::span::Span;
-use crate::ops::normalization::{Blocked, Spread};
-use crate::ops::reduction::{self, Argmax};
+use crate::functional::embedding::gather::Rows;
+use crate::functional::embedding::scatter::Store;
+use crate::functional::linear::argmax::Argmax;
+use crate::functional::linear::stream::{Columns, land_columns, land_rows};
+use crate::functional::linear::{Affine, Biased, affine, argmax};
+use crate::functional::normalization::span::Span;
+use crate::functional::normalization::{Blocked, Spread};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
+pub use readout::Selected;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
@@ -217,30 +216,29 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
 
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
-pub(crate) type InDm<'a, H, V> = Greedy<
+pub(crate) type InDm<'a, H, V, Chips = Chip> = Greedy<
     H,
     V,
-    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>,
-    Argmax<V, Chip, Columns<H, V, i32>>,
+    Affine<&'a HbmTensor<bf16, Chips, m![V, H]>, Columns<H, V, f32, Chips>>,
+    Argmax<V, Chips, Columns<H, V, i32, Chips>>,
 >;
 
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
-type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
+type Tree<H, V, W, B, I, Chips = Chip> = Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>;
 
-impl<H: AxisName, V: AxisName, W, B, I> Tree<H, V, W, B, I>
+impl<H: AxisName, V: AxisName, W, B, I, Chips: M + 'static> Tree<H, V, W, B, I, Chips>
 where
-    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
-    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
-    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    W: Borrow<HbmTensor<bf16, Chips, m![V, H]>>,
+    B: Borrow<HbmTensor<f32, Chips, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chips, m![V]>>,
 {
     /// This head with its bias and indices written in data memory.
-    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V> {
-        let columns = ToDm::<H>(PhantomData);
+    pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V, Chips> {
         Greedy::new(
             Affine::new(
                 self.head.weight.borrow(),
-                columns.forward(&mut *device, self.head.bias.borrow()),
+                land_columns(device, self.head.bias.borrow()),
             ),
             self.argmax.to_dm(device),
         )
@@ -248,10 +246,12 @@ where
 }
 
 /// Each row's token; every row of the envelope is projected.
-impl<H: AxisName, V: AxisName, R: AxisName> Module<&Spread<H, R>> for InDm<'_, H, V> {
-    type Output = reduction::Selected<R>;
+impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H, R, Chips>>
+    for InDm<'_, H, V, Chips>
+{
+    type Output = argmax::Selected<R, Chips>;
 
-    fn forward(&self, device: &mut Device, input: &Spread<H, R>) -> reduction::Selected<R> {
+    fn forward(&self, device: &mut Device, input: &Spread<H, R, Chips>) -> Self::Output {
         let mut candidates = self.argmax.candidates::<R>();
         self.head.forward(&mut *device, (input, &mut candidates));
         self.argmax.forward(device, candidates)
@@ -268,7 +268,7 @@ where
     type Output = HbmTensor<i32, Chip, m![R]>;
 
     fn forward(&self, device: &mut Device, input: &mut Rows<'_, bf16, H, R>) -> Self::Output {
-        let hidden = ToDm::<H>(PhantomData).forward(&mut *device, &*input);
+        let hidden = land_rows(device, &*input);
         let tokens = self.to_dm(&mut *device).forward(&mut *device, &hidden);
         Store.forward(device, &tokens)
     }
@@ -298,11 +298,14 @@ impl<H: AxisName> Classifier<H> {
             let rows = selected.span(&mut *context, hidden, tile);
             let mut span = HbmTensor::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>::new();
             self.0.forward(&mut *context, (&rows, &mut span));
-            span.view().to_hbm_view(
-                &mut context.tdma,
-                scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
-                    Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> }
-                ]>(tile.start()),
+            contramap::<_, { Transport::Tdma }, (), _>(
+                context,
+                (
+                    span.view(),
+                    scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
+                        Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> }
+                    ]>(tile.start()),
+                ),
             );
         }
     }
@@ -322,8 +325,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::attention::geometry::Hidden as Width;
-    use crate::ops::lanes::Eight;
+    use crate::functional::attention::geometry::Hidden as Width;
     use crate::tensor::live::Rows;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -349,7 +351,7 @@ mod tests {
     /// pads a checkpoint that no head tiles exactly.
     #[tokio::test(flavor = "current_thread")]
     async fn selects_first_maximum() {
-        selects_first_maximum_of::<Padded, Eight>(LIVE).await;
+        selects_first_maximum_of::<Padded, Rows<8>>(LIVE).await;
         selects_first_maximum_of::<Padded, Rows<32>>(LIVE).await;
         selects_first_maximum_of::<Padded, Rows<64>>(LIVE).await;
         selects_first_maximum_of::<Compiled, Rows<16>>(128_256).await;

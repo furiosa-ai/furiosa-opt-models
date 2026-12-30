@@ -3,10 +3,10 @@
 
 use super::residual::Residual;
 use crate::Module;
-use crate::ops::convolution::activation::Snake;
-use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Window};
-use crate::ops::convolution::transpose::{ConvolutionTranspose, UpBand};
-use crate::ops::convolution::{Convolution, DownBand};
+use crate::functional::convolution::activation::Snake;
+use crate::functional::convolution::frames::{Blocked, Doubled, Frames, Pads, Window};
+use crate::functional::convolution::transpose::{ConvolutionTranspose, UpBand};
+use crate::functional::convolution::{Convolution, DownBand, frames};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 pub use attention::Reshaped;
@@ -152,14 +152,14 @@ where
         // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
         let activated: Blocked<bf16, C, S::Twice, X> = unsafe { activated.reshape() };
         let mut upsampled = Frames::<bf16, C, S::Twice, X>::new();
-        frames::FrameAxis::<S::Twice>::new().forward(&mut *device, (&activated, &mut upsampled));
-        frames::Edge.forward(&mut *device, (&mut upsampled, 2 * S::SAMPLES));
+        frames::store::<_, _, S::Twice, _>(&mut *device, &activated, &mut upsampled);
+        frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
         let filtered = self
             .down
             .forward(&mut *device, (&upsampled, PhantomData::<S>));
         let mut output = Frames::<bf16, C, S, X>::new();
-        frames::FrameAxis::<S>::new().forward(&mut *device, (&filtered, &mut output));
-        frames::Zero.forward(&mut *device, (&mut output, S::SAMPLES));
+        frames::store::<_, _, S, _>(&mut *device, &filtered, &mut output);
+        frames::Zero::fill(&mut *device, &mut output, S::SAMPLES);
         output
     }
 }

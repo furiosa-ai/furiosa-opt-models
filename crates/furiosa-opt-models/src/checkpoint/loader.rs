@@ -169,6 +169,17 @@ impl<'a> Loader<'a> {
         result
     }
 
+    /// Runs `visit` at the checkpoint name `name` beside the current one, under the same parent.
+    pub(crate) fn beside<R>(&mut self, name: &str, visit: impl FnOnce(&mut Self) -> R) -> R {
+        let path = &mut self.cursor.path;
+        let last =
+            (path.iter().rposition(|segment| !segment.is_empty())).expect("a name to replace");
+        let own = mem::replace(&mut path[last], name.into());
+        let result = visit(self);
+        self.cursor.path[last] = own;
+        result
+    }
+
     /// Runs `visit` for a field that may be a stack: its leaves store each layer under this field's
     /// segment and the layer's index, which [`Self::layers`] inserts.
     pub(crate) fn layered<R>(

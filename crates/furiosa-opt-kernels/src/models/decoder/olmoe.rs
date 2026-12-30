@@ -4,27 +4,22 @@
 //!   64 SwiGLU experts, weighed by their router probabilities as they are.
 
 use crate::Module;
+use crate::functional::F32;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::functional::activation::{Silu, swiglu};
+use crate::functional::attention::{Attention, Strategy, geometry};
+use crate::functional::embedding::Embedding;
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::{Affine, Experts};
+use crate::functional::normalization::RmsNorm;
+use crate::functional::rotary::Rotary;
+use crate::functional::shape::Reshape;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{RowHead, TopKRouter};
-use crate::modules::feedforward::moe::TopK;
+use crate::modules::feedforward::moe::{Reduce, TopK};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
-use crate::ops::attention::{Attention, Strategy};
-use crate::ops::embedding::Embedding;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::moe::Reduce;
-use crate::ops::pointwise::activation::Silu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::Multiply;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu;
-use crate::ops::{
-    attention::geometry,
-    linear::{Affine, Experts},
-    normalization::RmsNorm,
-};
-use crate::tensor::mapping::Reshape;
-use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

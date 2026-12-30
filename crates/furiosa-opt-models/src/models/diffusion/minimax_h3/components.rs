@@ -1,20 +1,13 @@
 //! The placed components of one pipeline; each request's state is owned by its caller.
 
-use super::request::{Prompt, Request};
-use super::{
-    AudioRows, HostParameters, Inputs, JointRows, KeySpans, TextRows, VideoRows, audio, condition,
-    denoiser, parameters, text, video,
-};
+use super::request::{self, Prompt, Request};
+use super::{HostParameters, Inputs, audio, condition, denoiser, parameters, text, video};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::transfer::{download, overwrite, replace, upload};
 use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    audio as model_audio,
-    denoiser::Denoiser,
-    embeddings::Condition,
-    packing::{Capacity, Packing},
-    request::Envelope,
+    audio as model_audio, denoiser::Denoiser, embeddings::Condition, packing::Packing,
     video as model_video,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -33,8 +26,7 @@ impl Components {
     /// Uploads host weights to `device`, primes entries, and gives the text encoder's resident
     /// layers the memory that calls leave.
     pub(super) fn place(host: HostParameters, device: &mut Device) -> Result<Self, Error> {
-        Envelope::<JointRows, KeySpans>::new(Capacity::default())?
-            .check_maximum::<TextRows, AudioRows, VideoRows>()?;
+        request::longest()?;
         let HostParameters {
             inputs,
             denoiser: host_denoiser,

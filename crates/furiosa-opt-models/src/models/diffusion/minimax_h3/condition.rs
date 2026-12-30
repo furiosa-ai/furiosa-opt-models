@@ -6,15 +6,15 @@ use crate::checkpoint::transfer::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
+use furiosa_opt_kernels::functional::{
+    attention::{flash, packed::Span},
+    embedding::gather::RowStorage,
+};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing},
     transformer,
-};
-use furiosa_opt_kernels::ops::{
-    attention::flash,
-    index::{gather::RowStorage, packed::Span},
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::{live::Rows, scalar::Value};

@@ -11,11 +11,11 @@ use crate::Error;
 use crate::checkpoint::transfer::{borrow, download, load_device, overwrite, replace};
 use crate::checkpoint::{Delta, Host};
 use crate::models::forward;
+use furiosa_opt_kernels::functional::attention::{flash::Span, single};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
-use furiosa_opt_kernels::ops::attention::{flash::Span, single};
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 use half::f16;

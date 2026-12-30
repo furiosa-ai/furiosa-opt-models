@@ -3,37 +3,43 @@
 //!
 //! - [`CatalogBody`] is the one body of [`Qwen3ForCausalLM`] every checkpoint format instantiates:
 //!   the format chooses only the six projections of its [`Layer`], [`Dense`], [`ChannelScaled`] or
-//!   [`BlockScaled`].
+//!   [`RowScaled`].
 //! - Its layers normalize each query and key head by [`HeadNorm`]; Llama's take them as projected.
 //! - Every model has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
-use std::marker::PhantomData;
-
+use crate::functional::F32;
+use crate::functional::activation::elementwise::add::Add;
+use crate::functional::activation::swiglu;
+use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::full;
+use crate::functional::attention::full::head::Replicated;
+use crate::functional::attention::full::paged;
+use crate::functional::attention::geometry::scale;
+use crate::functional::embedding::Embedding;
+use crate::functional::embedding::gather::Gather;
+use crate::functional::embedding::scatter::Scatter;
+use crate::functional::linear::{Affine, Linear, fp8, output, query};
+use crate::functional::normalization::RmsNorm;
+use crate::functional::normalization::span::Tiled;
+use crate::functional::rotary::Rotary;
+use crate::models::decoder;
 use crate::models::decoder::{
-    self, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth, Vocabulary,
+    Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth, Vocabulary,
     Windows,
 };
-use crate::modules::attention::{self, NormalizedQkv};
-use crate::modules::language::{self, Greedy};
+use crate::modules::attention::NormalizedQkv;
+use crate::modules::language::Greedy;
 use crate::modules::transformer::PreNorm;
-use crate::ops::attention::full::{self, head::Replicated, paged};
-use crate::ops::attention::geometry::scale;
-use crate::ops::embedding::Embedding;
-use crate::ops::index::gather::Gather;
-use crate::ops::index::scatter::Scatter;
-use crate::ops::linear::{Affine, Linear, fp8, output, query};
-use crate::ops::normalization::{RmsNorm, span::Tiled};
-use crate::ops::pointwise::add::Add;
-use crate::ops::rotary::Rotary;
-use crate::ops::swiglu::{self, GateUp, spans};
-use crate::tensor::Chip;
-use crate::tensor::Parameter;
-use crate::tensor::live;
+use crate::modules::{attention, language};
 use crate::tensor::memory::{Depth, Dram, Transfer};
-use crate::tensor::quantization::Cancelled;
-use crate::tensor::scalar::F32;
+use crate::tensor::{Chip, Parameter, live};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+mod schedule;
+
+pub use schedule::RowScaled;
 
 /// Qwen3's causal model of dimensions `C` and `N` layers `L`, its head tied when `TIED`.
 pub type Qwen3ForCausalLM<const C: Config, L, const N: usize, const TIED: bool> =
@@ -105,24 +111,6 @@ pub type ChannelScaled<const C: Config> = Layer<
     EPSILON,
 >;
 
-/// The layer of E4M3 weights with one scale per 128 x 128 block, over activations that quantize per
-/// 128 inputs at run time. The head norms cancel the queries' and keys' head scales, so only the
-/// values hold theirs.
-pub type BlockScaled<const C: Config> = Layer<
-    C,
-    Affine<query::fp8::WeightsIn<Hidden<C>, QueryHeads<C>, Head, Cancelled>, ()>,
-    Affine<query::fp8::WeightsIn<Hidden<C>, KvHeads, Head, Cancelled>, ()>,
-    Affine<
-        query::fp8::WeightsIn<Hidden<C>, KvHeads, Head, query::fp8::HeadScales<KvHeads, Head>>,
-        (),
-    >,
-    output::fp8::StoredIn<Hidden<C>, QueryWidth<C>>,
-    spans::fp8::GateUpWeights<Hidden<C>, Intermediate<C>>,
-    spans::fp8::DownWeights<Hidden<C>, Intermediate<C>>,
-    HeadNorm,
-    EPSILON,
->;
-
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
 pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
@@ -141,6 +129,7 @@ pub const QWEN3_0_6B: Config = Config {
     rotated: 128,
     windows: 256,
     layers: 28,
+    tempered: false,
 };
 
 pub const QWEN3_1_7B: Config = Config {
@@ -181,13 +170,13 @@ const SCALE: usize = scale(Head::SIZE);
 /// attends the whole context `C` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<const C: Config>() -> usize {
     assert!(C.kv_heads == KvHeads::SIZE && C.head_dim == Head::SIZE && C.rotated == C.head_dim);
-    paged::Plan::waves::<Groups<C>>(decoder::rows::<Windows<C>>(), decoder::Positions::<C>::SIZE)
+    paged::Packing::waves::<Groups<C>>(decoder::rows::<Windows<C>>(), decoder::Positions::<C>::SIZE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::index::table::FIELDS;
+    use crate::functional::attention::table::FIELDS;
 
     /// A call of a model's rows, each attending its whole compiled context, plans within the tiles
     /// the model's launch work is compiled for, under either tiling.

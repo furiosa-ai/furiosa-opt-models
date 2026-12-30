@@ -1,6 +1,7 @@
-//! The low-rank adapters a layer's projections run with, each projection's as `ops::linear::lora`
-//! adds them to its output.
+//! The low-rank adapters a layer's projections run with, each projection's as
+//! `functional::linear::lora` adds them to its output.
 
+pub use crate::functional::linear::lora::{Adapters, GateUp, RANK, Rank, Term};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 
