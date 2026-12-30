@@ -4,18 +4,17 @@ pub use super::Vocabulary;
 use super::{Gemma4ForCausalLM, ScaledEmbedding};
 use crate::Module;
 use crate::functional::F32;
-use crate::functional::activation::NewGelu;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::attention::{Attention, Strategy};
-use crate::functional::embedding::scatter::Scatter;
 use crate::functional::rotary::Rotation;
 use crate::models::decoder;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
 use crate::models::decoder::{ProjectedHeads, rows};
+use crate::modules::activation::NewGelu;
 use crate::modules::attention::Projection;
+use crate::modules::elementwise;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::indexing::Scatter;
 use crate::modules::language::{Embedding, Greedy};
 use crate::modules::linear::Linear;
 use crate::modules::normalization::{PerRow, RmsNorm, UnitRmsNorm};
@@ -69,7 +68,7 @@ pub mod full {
     pub type Windows = geometry::Windows<{ CONFIG.windows }>;
 }
 
-type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
 type Project<I, O> = Together<Linear<I, O>>;
 type Quantized<I, O> = Together<

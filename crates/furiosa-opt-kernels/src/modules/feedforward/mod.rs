@@ -1,12 +1,12 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
-pub use crate::functional::routing as moe;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod experts;
 pub mod glu;
+pub mod moe;
 pub(crate) mod span;
 
 /// Projects hidden values up, applies an activation and projects back down.

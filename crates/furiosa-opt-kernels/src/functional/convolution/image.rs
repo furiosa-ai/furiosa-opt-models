@@ -1,8 +1,6 @@
 //! FP32 feature rows and channel-first images, the patch grid an image is cut into, and the
 //! permuting copies between an image and its patch rows.
 
-use crate::Module;
-
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Rows;
@@ -41,187 +39,75 @@ pub struct ChannelLast;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChannelFirst;
 
-/// Rearrange CHW images into nonoverlapping row-major patches whose payload is packed in `Order`.
-#[derive(DeviceSend)]
-pub struct Pack<Width, PatchHeight, PatchWidth, Order = ChannelLast>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth, Order)>,
-);
-
-impl<Width, PatchHeight, PatchWidth, Order> Clone for Pack<Width, PatchHeight, PatchWidth, Order> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Width, PatchHeight, PatchWidth, Order> Copy for Pack<Width, PatchHeight, PatchWidth, Order> {}
-
-impl<
-    C: AxisName,
-    H: AxisName,
-    W: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
-{
-    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
-
-    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
-        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        todo!("NPU CHW to row-major patches; payload is patch-height, patch-width, channel")
-    }
-}
-
 /// One permuting copy: patch `(h, w)` of channel `c` at row `h * (W / PatchWidth) + w`, feature
 /// `(c * PatchHeight + ph) * PatchWidth + pw`.
-impl<
+pub fn patchify_channels<
     C: AxisName,
     H: AxisName,
     W: AxisName,
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
-> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
-{
-    type Output = Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width>;
-
-    fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
-        const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        let mut rows: Self::Output = HbmTensor::new();
-        // SAFETY: each patch's cells keep their addresses under the split image axes.
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (image.view(), unsafe {
-                rows.view_mut().reshape::<m![1], m![
-                    H / PatchHeight,
-                    W / PatchWidth,
-                    C,
-                    H % PatchHeight,
-                    W % PatchWidth
-                ]>()
-            }),
-        );
-        rows
-    }
-}
-
-/// Restore CHW images from row-major patches whose payload is packed in `Order`.
-#[derive(DeviceSend)]
-pub struct Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, Order = ChannelLast>(
-    pub PhantomData<(Channels, Height, Width, PatchHeight, PatchWidth, Order)>,
-);
-
-impl<Channels, Height, Width, PatchHeight, PatchWidth, Order> Clone
-    for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, Order>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Channels, Height, Width, PatchHeight, PatchWidth, Order> Copy
-    for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, Order>
-{
-}
-
-impl<Channels, Height, Width, PatchHeight, PatchWidth, Order> Default
-    for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, Order>
-{
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<
-    Channels: AxisName,
-    Height: AxisName,
-    Width: AxisName,
-    PatchHeight: AxisName,
-    PatchWidth: AxisName,
-    Packed: AxisName,
-> Module<&Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>>
-    for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelLast>
-{
-    type Output = Image<Channels, Height, Width>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
-    ) -> Self::Output {
-        const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        todo!("NPU row-major patches to CHW; payload is patch-height, patch-width, channel")
-    }
+>(
+    device: &mut Device,
+    image: &Image<C, H, W>,
+) -> Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> {
+    const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
+    let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = HbmTensor::new();
+    // SAFETY: each patch's cells keep their addresses under the split image axes.
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (image.view(), unsafe {
+            rows.view_mut().reshape::<m![1], m![
+                H / PatchHeight,
+                W / PatchWidth,
+                C,
+                H % PatchHeight,
+                W % PatchWidth
+            ]>()
+        }),
+    );
+    rows
 }
 
 /// The inverse of [`Pack`]'s permuting copy.
-impl<
+pub fn unpatchify_channels<
     Channels: AxisName,
     Height: AxisName,
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
-> Module<&Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>>
-    for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelFirst>
-{
-    type Output = Image<Channels, Height, Width>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
-    ) -> Self::Output {
-        const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
-        let mut image: Self::Output = HbmTensor::new();
-        // SAFETY: as for [`Pack`].
-        contramap::<_, { Transport::Tdma }, (), _>(
-            device,
-            (
-                unsafe {
-                    rows.view().reshape::<m![1], m![
-                        Height / PatchHeight,
-                        Width / PatchWidth,
-                        Channels,
-                        Height % PatchHeight,
-                        Width % PatchWidth
-                    ]>()
-                },
-                image.view_mut(),
-            ),
-        );
-        image
-    }
-}
-
-/// Zero-pad each tile's rows to Output, preserving the input rows.
-#[derive(DeviceSend)]
-pub struct Pad<Output>(pub PhantomData<Output>);
-
-/// Remove padded rows; columns are final features then feature-major, layer-minor captures.
-#[derive(DeviceSend)]
-pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
-
-/// Attention bias is zero for visible pairs and BF16 minimum when both endpoints are masked.
-/// Padded rows and rows of invalid tiles are masked.
-#[derive(DeviceSend)]
-pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
-
-/// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
-#[derive(DeviceSend)]
-pub struct SinCos<Width, PatchHeight, PatchWidth>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth)>,
-);
-
-impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, PatchWidth> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
+>(
+    device: &mut Device,
+    rows: &Rows<f32, Grid<Height, Width, PatchHeight, PatchWidth>, Packed>,
+) -> Image<Channels, Height, Width> {
+    const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
+    let mut image: Image<Channels, Height, Width> = HbmTensor::new();
+    // SAFETY: as for [`Pack`].
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            unsafe {
+                rows.view().reshape::<m![1], m![
+                    Height / PatchHeight,
+                    Width / PatchWidth,
+                    Channels,
+                    Height % PatchHeight,
+                    Width % PatchWidth
+                ]>()
+            },
+            image.view_mut(),
+        ),
+    );
+    image
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
+    use crate::modules::image::{Pack, Unpatch};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

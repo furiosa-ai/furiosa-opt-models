@@ -2,10 +2,10 @@
 use super::clip;
 use super::clip::Linear;
 use super::clip::vision::{Body, Layer, Mlp, NoNorm, Norm, Patches, RowNorm};
-use crate::functional::activation::NewGelu;
-use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention::table::Offset;
-use crate::functional::embedding::gather::Gather;
+use crate::modules::activation::NewGelu;
+use crate::modules::elementwise::Add;
+use crate::modules::indexing::Gather;
 use crate::modules::language::{self, Readout, SelectRow};
 use crate::modules::normalization::Normalize;
 use crate::modules::residual::Residual;

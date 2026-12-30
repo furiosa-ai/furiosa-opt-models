@@ -3,8 +3,8 @@
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
-use furiosa_opt_kernels::functional::convolution::activation::Snake;
-use furiosa_opt_kernels::modules::convolution::{AntiAliased, Convolution, ConvolutionTranspose};
+use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::snake::{AntiAliased, Snake};
+use furiosa_opt_kernels::modules::convolution::{Convolution, ConvolutionTranspose};
 use furiosa_opt_kernels::modules::diffusion::Adaptive;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 use std::marker::PhantomData;

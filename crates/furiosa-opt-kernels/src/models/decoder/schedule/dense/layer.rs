@@ -18,16 +18,15 @@ use super::{
     Mode, OutputS, QWidth, QueryS, Reach, Spec,
 };
 use crate::Module;
-use crate::functional::activation::elementwise::Convert;
 use crate::functional::activation::elementwise::add::add_held;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::functional::normalization::norm_parts;
 use crate::functional::{F32, attention};
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, SCALE};
 use crate::models::decoder::{Head, KvHeads};
+use crate::modules::elementwise::Convert;
+use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -159,7 +158,6 @@ where
                 },
                 key: &k_hbm,
                 value: &v_hbm,
-                read: &Gather,
             };
             let mut w_o = D::output_place();
             let mut attended = QRowsHbm::<D>::new();
@@ -357,7 +355,6 @@ where
                 },
                 key: &k_hbm,
                 value: &v_hbm,
-                read: &Gather,
             };
             let mut w_o = D::output_place();
             let mut attended = QRowsHbm::<D>::new();

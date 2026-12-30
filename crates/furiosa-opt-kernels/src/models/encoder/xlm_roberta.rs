@@ -1,9 +1,9 @@
 //! XLM-RoBERTa encoding with independently callable dense, ColBERT and sparse heads.
 use super::bert;
 use crate::Module;
-use crate::functional::activation::Relu;
-use crate::functional::activation::elementwise::cast::Convert as Cast;
-use crate::functional::embedding::gather::Gather;
+use crate::modules::activation::Relu;
+use crate::modules::elementwise::Convert as Cast;
+use crate::modules::indexing::Gather;
 use crate::modules::language;
 use crate::modules::language::ScatterMax;
 use crate::modules::linear::Affine;

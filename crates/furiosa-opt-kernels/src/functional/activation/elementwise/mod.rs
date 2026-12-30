@@ -1,25 +1,18 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use crate::primitives::Transport;
 use crate::primitives::hardware::engine::SLICES;
 pub(crate) use crate::primitives::hardware::layout::Flat;
-use crate::primitives::{ZipWith, contramap, zip_with};
+use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 pub use accumulate::{accumulate_sum, accumulate_tile};
-pub use add::Add;
 pub(crate) use add::zero;
-pub use cast::Convert;
-pub use multiply::Multiply;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 pub mod accumulate;
 pub mod add;
 pub mod cast;
 pub mod clamp;
-pub mod guidance;
 pub mod multiply;
 pub mod rescale;
 
@@ -66,7 +59,7 @@ type BatchMut<S> = m![
 ];
 type Slices<S> = m![{ Width<S> } % ({ Extent<S> }) / ({ Segment<S> }) # 256];
 pub(super) type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
-pub(super) type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
+pub(crate) type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 pub(super) type Registers<S, Chips = m![1]> =
     VrfTensor<f32, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 
@@ -212,19 +205,19 @@ const fn window(elements: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{add::Add, multiply::Multiply};
-    use crate::Module;
-    use crate::functional::activation::Silu;
-    use crate::functional::embedding::scatter::Store;
     use crate::functional::normalization::Spread;
     use crate::functional::normalization::tests::random;
+    use crate::modules::activation::Silu;
+    use crate::modules::elementwise::{Add, Multiply};
+    use crate::modules::indexing::Store;
     use crate::primitives::hardware::layout::Sixteen;
-    use crate::tensor;
     use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::{prelude::*, runtime::launch};
+    use crate::{Module, tensor};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     type Envelope = Rows<8>;
     type Row = m![Features];

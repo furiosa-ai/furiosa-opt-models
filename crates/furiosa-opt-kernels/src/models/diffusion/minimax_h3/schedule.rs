@@ -3,16 +3,14 @@
 //! - The clusters split a tile's rows and share every weight. A register of 64 rows meets each
 //!   weight, and the slices of 32 input parts sum their partials.
 
-use furiosa_opt_std::prelude::*;
-
 use super::block::mapping::*;
 use super::block::{BlockWeights, Enter, Leave, Request};
 use super::denoiser::Denoiser;
 use super::embeddings;
-use crate::functional::activation::Silu;
 use crate::functional::activation::elementwise::zero;
 use crate::functional::attention::packed::Timestep;
 use crate::functional::linear::register::project_rows;
+use crate::modules::activation::Silu;
 use crate::primitives::contramap::{AllGather, Columns};
 use crate::primitives::hardware::layout::SizeOf;
 use crate::primitives::hardware::ve::{Packets, Turned};
@@ -23,6 +21,7 @@ use crate::primitives::{
 };
 use crate::tensor::memory;
 use crate::{Module, Scheduled};
+use furiosa_opt_std::prelude::*;
 
 const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 const EPSILON: f32 = 1e-5;

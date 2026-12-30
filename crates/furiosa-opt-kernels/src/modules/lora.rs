@@ -14,8 +14,7 @@
 //! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Multiply;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::linear::Affine;
 use crate::tensor::Chip;
 use crate::tensor::live::Live;

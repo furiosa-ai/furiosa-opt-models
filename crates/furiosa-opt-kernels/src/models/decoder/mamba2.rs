@@ -7,9 +7,8 @@
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
 use crate::functional::F32;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::clamp::Clamp;
-use crate::functional::activation::softplus::Softplus;
+use crate::modules::activation::Softplus;
+use crate::modules::elementwise::{Add, Clamp};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;

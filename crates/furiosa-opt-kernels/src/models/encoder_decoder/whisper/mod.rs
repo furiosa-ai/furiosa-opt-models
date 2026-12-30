@@ -7,15 +7,13 @@
 
 use super::CrossDecoder;
 use crate::Module;
-use crate::functional::activation::Gelu;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Scale;
 use crate::functional::attention::Attention;
 use crate::functional::convolution::{Bias, Temporal};
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::models::encoder::Unpositioned;
+use crate::modules::activation::Gelu;
 use crate::modules::convolution::{Convolution, Transpose};
+use crate::modules::elementwise::{Add, Scale};
+use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;

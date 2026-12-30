@@ -12,6 +12,7 @@ pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
 
 mod block;
 mod denoiser;
+pub mod gated;
 mod modulation;
 mod pipeline;
 mod stream;

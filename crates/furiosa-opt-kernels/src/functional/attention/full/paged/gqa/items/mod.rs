@@ -194,7 +194,7 @@ impl<
         (
             &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
             Shape<Kv::Shape>,
-            (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
         ),
         &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
         (&H, &mut S),
@@ -212,7 +212,7 @@ where
             (
                 &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
                 Shape<Kv::Shape>,
-                (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+                Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
             ),
             &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
             (&H, &mut S),
@@ -260,7 +260,7 @@ where
             context,
             (
                 (query, attended),
-                (&items.slots, shape.slots, pool.1),
+                (&items.slots, shape.slots, pool),
                 ((boundary, state), 1),
             ),
         );
@@ -277,7 +277,6 @@ impl<Rows: AxisName> AxisName for ReachRows<Rows> {
 
 #[derive(Debug, DeviceSend)]
 pub struct PagedItems<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> {
-    gather: Gather,
     geometry: PhantomData<(KvHeads, Groups, Head)>,
 }
 
@@ -299,7 +298,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> De
 {
     fn default() -> Self {
         Self {
-            gather: Gather,
             geometry: PhantomData,
         }
     }
@@ -347,7 +345,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             device,
             (
                 &q_heads,
-                (items, shape, (&self.gather, pool)),
+                (items, shape, pool),
                 &mut out_reach,
                 (&boundary, &mut bstate),
             ),
@@ -553,13 +551,10 @@ impl<
                 (
                     items,
                     *shape,
-                    (
-                        &self.gather,
-                        Layer {
-                            blocks: &*pool.blocks,
-                            entry,
-                        },
-                    ),
+                    Layer {
+                        blocks: &*pool.blocks,
+                        entry,
+                    },
                 ),
                 &mut out_reach,
                 (&boundary, &mut bstate),
@@ -699,7 +694,7 @@ pub(crate) mod tests {
                 blocks: &*pool,
                 entry: 0,
             };
-            let input = (items, shape, (&Gather, layer));
+            let input = (items, shape, layer);
             Module::forward(
                 &attention,
                 &mut *device,

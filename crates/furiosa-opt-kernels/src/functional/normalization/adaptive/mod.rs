@@ -8,8 +8,6 @@ use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub mod gated;
-
 axes![Strip = 64];
 
 /// The tiles of a packed sequence.

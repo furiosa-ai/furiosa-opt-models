@@ -1,18 +1,17 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
 use super::{AXES, ConditionBatch, Head, Width};
 use crate::Module;
-use crate::functional::activation::NewGelu;
-use crate::functional::activation::elementwise::guidance;
-use crate::functional::activation::elementwise::multiply::Scale;
-use crate::functional::activation::elementwise::rescale::{Denormalize, Rescale};
 use crate::functional::attention::sequence::Sum;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
-use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Pack, Unpatch, Vector};
-use crate::models::diffusion::autoencoder_kl;
+use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Vector};
+use crate::models::diffusion::{autoencoder_kl, guidance};
 use crate::models::encoder::clip;
 use crate::models::encoder_decoder::t5;
+use crate::modules::activation::NewGelu;
 use crate::modules::diffusion::{self, flow_match};
+use crate::modules::elementwise::{Denormalize, Rescale, Scale};
+use crate::modules::image::{Pack, Unpatch};
 use crate::modules::rotary::Axial;
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;

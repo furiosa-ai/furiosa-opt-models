@@ -1,15 +1,16 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
-use crate::functional::attention::table::{ByteOffset, Offset};
+use crate::functional::attention::table;
+use crate::functional::attention::table::Offset;
 use crate::functional::linear::Groups;
 use crate::functional::normalization;
 use crate::functional::normalization::span::Owned;
 use crate::functional::normalization::{Blocked, Chunk, Part, Spread};
+use crate::primitives;
 use crate::primitives::hardware::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::live::Live;
 use crate::tensor::{Chip, live};
-use crate::{Module, primitives};
 use furiosa_opt_std::prelude::*;
 
 pub mod gather;
@@ -118,11 +119,7 @@ pub fn gather_ids<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Chips:
     ids: &HbmTensor<i32, Chips, Packets<Rows>>,
     weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>,
 ) -> Vectors<Hidden, Rows, Chips> {
-    let offsets = Module::forward(
-        &ByteOffset::<bf16, m![Hidden], m![Rows]>::default(),
-        &mut *device,
-        ids,
-    );
+    let offsets = table::byte_offsets::<bf16, m![Hidden], m![Rows], Rows, _>(&mut *device, ids);
     gather_tiles(device, &offsets, weight)
 }
 
@@ -157,11 +154,8 @@ pub(crate) fn gather_launch<
         }
         SPAN / 2 / slices
     };
-    let offsets = Module::forward(
-        &ByteOffset::<bf16, m![Hidden], Packets<Capacity>>::default(),
-        &mut *device,
-        ids,
-    );
+    let offsets =
+        table::byte_offsets::<bf16, m![Hidden], Packets<Capacity>, Capacity, _>(&mut *device, ids);
     let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = weight;
     let live = count.rows();
     for span in 0..live / SPAN {

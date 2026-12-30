@@ -3,13 +3,14 @@
 use crate::Module;
 use crate::functional::attention::flash;
 use crate::functional::attention::packed::{RowInputs, Span, Timestep, join_rows, trim};
-use crate::functional::embedding::gather::{Gather, RowStorage};
+use crate::functional::embedding::gather::RowStorage;
 use crate::models::diffusion::minimax_h3::{
     denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
     transformer,
 };
 use crate::modules::attention;
+use crate::modules::indexing::Gather;
 use crate::tensor::live::Rows;
 use crate::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;

@@ -1,60 +1,50 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
-use furiosa_opt_std::prelude::*;
-
 use super::elementwise::{Elements, Registers, Rows, Window};
-use crate::Module;
 use crate::primitives::hardware::ve::Own;
 use crate::primitives::{Map, Transport, contramap, map};
-use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
 
-/// `log(1 + exp(x))` for `x <= 20` and `x` above, preserving any input chip mapping.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Softplus;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Softplus
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    /// Each window's `max(log(1 + exp(min(x, 20))), x)` in FP32, in three DM round trips; the log
-    /// exceeds `x` exactly where `x` is at most the threshold.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-                &mut *device,
-                input.view(),
-            );
-            let held = map(
-                &mut *device,
-                Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.min(THRESHOLD)),
-                input.view(),
-            );
-            let grown = map(
-                &mut *device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.exp().add(1_f32)),
-                held.view(),
-            );
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
-                    x.narrow().ln().widen().max(&source)
-                }),
-                grown.view(),
-            )
-        })
-    }
+/// `ln(1 + exp(x))`, and `x` itself above the threshold, as torch computes it.
+pub fn softplus<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            input.view(),
+        );
+        let held = map(
+            &mut *device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| x.min(THRESHOLD)),
+            input.view(),
+        );
+        let grown = map(
+            &mut *device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.exp().add(1_f32)),
+            held.view(),
+        );
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
+                x.narrow().ln().widen().max(&source)
+            }),
+            grown.view(),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Softplus;
     use crate::Module;
+    use crate::modules::activation::Softplus;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::{prelude::*, runtime::launch};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     axes![Steps = 4096];
 

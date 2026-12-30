@@ -14,7 +14,6 @@ use crate::Module;
 use crate::functional::attention;
 use crate::functional::attention::gqa::Attended;
 use crate::functional::attention::table::FIELDS;
-use crate::functional::embedding::gather::Gather;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Blocks, Layer};
@@ -36,7 +35,7 @@ pub mod causal;
 pub mod chunks;
 mod gqa {
     use super::*;
-    use crate::functional::embedding::gather::{Gather, Prefix, Read};
+    use crate::functional::embedding::gather::{Prefix, Read};
     use crate::tensor::cache::{Block, KeyValue};
 
     pub(crate) mod items;
@@ -161,13 +160,11 @@ impl<
 }
 
 /// The history a scheduled step attends: the layer's range of the pool of committed and item
-/// rows' keys and values, and the launch rows' as the projection retains them; `read` reads the
-/// pool's blocks.
+/// rows' keys and values, and the launch rows' as the projection retains them.
 pub struct Retained<'a, Reach: AxisName, Heads: AxisName, Head: AxisName> {
     pub pool: Layer<&'a Blocks<Heads, Head>>,
     pub key: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
     pub value: &'a HbmTensor<bf16, Chip, m![Reach, Heads, Head]>,
-    pub read: &'a Gather,
 }
 
 /// A launch's query rows of each (KV head, group) and the rows attention returns.
@@ -230,7 +227,7 @@ where
             &mut *context,
             (
                 query,
-                (&work.work.items, work.shape, (history.read, history.pool)),
+                (&work.work.items, work.shape, history.pool),
                 &mut *attended,
                 (boundary, &mut *state),
             ),
@@ -242,7 +239,7 @@ where
             (
                 (query, history.key, history.value),
                 (&work.work.chunks, work.chunks),
-                (history.read, history.pool),
+                history.pool,
                 attended,
                 ((boundary, state), idle),
             ),
@@ -359,7 +356,7 @@ impl<
             &mut *context,
             (
                 &rows,
-                (&work.work.items, work.shape, (&Gather, pool)),
+                (&work.work.items, work.shape, pool),
                 &mut attended,
                 (&Idle, &mut ()),
             ),
@@ -441,7 +438,6 @@ impl<
             },
             key,
             value,
-            read: &Gather,
         };
         self.forward(context, (query, history, work))
     }
@@ -460,8 +456,9 @@ mod tests {
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
+    use gqa::items::tests as items;
     use gqa::items::tests::{
-        self as items, Heads as KvHeads, KEYS, LONG, QueryEights as Eights, QueryGroups as Groups,
+        Heads as KvHeads, KEYS, LONG, QueryEights as Eights, QueryGroups as Groups,
         QueryPairs as Pairs, QuerySingle as Single, QuerySixteens as Sixteens, Width as Head,
         stride,
     };

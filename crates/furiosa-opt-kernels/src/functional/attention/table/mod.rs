@@ -5,6 +5,7 @@ use crate::functional::attention::gqa::Cache;
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::linear::Groups;
 use crate::functional::scalar;
+use crate::primitives;
 use crate::primitives::hardware::layout::{
     BroadcastClusters as Cluster, BroadcastSlices, Packets, RowGroups as Layout, Single,
 };
@@ -12,9 +13,7 @@ use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::scalar::Value;
-use crate::{Module, primitives};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 const _: () = assert!(Cache::SIZE.is_power_of_two());
 
@@ -24,74 +23,45 @@ type OfValue = primitives::hardware::ve::Packets<m![1], m![1 # 8]>;
 /// Byte offset from the source allocation or tensor base.
 pub type Offset<Chips = m![1]> = HbmTensor<i32, Chips, m![Single]>;
 
-/// Convert a row index to the exact, nonnegative I32 byte offset of a row shaped `S` with elements
-/// `D`, laid out as `O`. The caller supplies indices whose product with the row size fits I32.
-#[derive(DeviceSend)]
-pub struct ByteOffset<D, S, O = m![Single]>(PhantomData<(D, S, O)>);
-
-impl<D, S, O> Clone for ByteOffset<D, S, O> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<D, S, O> Copy for ByteOffset<D, S, O> {}
-
-impl<D, S, O> Default for ByteOffset<D, S, O> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
 /// One index.
-impl<D: Scalar, S: M, O: M, Chips: M> Module<&HbmTensor<i32, Chips, m![1]>>
-    for ByteOffset<D, S, O>
-{
-    type Output = HbmTensor<i32, Chips, O>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
-        let input = scalar::packet(device, input);
-        let offset = map(
-            &mut *device,
-            Map::<scalar::Packet<i32, Chips>, OfValue>::words(|index| {
-                index.mul(const { (S::SIZE * D::BITS / 8) as i32 })
-            }),
-            input.view(),
-        );
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &offset)
-    }
+pub fn byte_offset<D: Scalar, S: M, O: M, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<i32, Chips, m![1]>,
+) -> HbmTensor<i32, Chips, O> {
+    let input = scalar::packet(device, input);
+    let offset = map(
+        &mut *device,
+        Map::<scalar::Packet<i32, Chips>, OfValue>::words(|index| {
+            index.mul(const { (S::SIZE * D::BITS / 8) as i32 })
+        }),
+        input.view(),
+    );
+    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offset)
 }
 
 /// The ids of `Rows` tokens, a packet of eight per row group.
-impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Module<&HbmTensor<i32, Chips, Packets<Rows>>>
-    for ByteOffset<D, S, O>
-{
-    type Output = HbmTensor<i32, Chips, O>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ids: &HbmTensor<i32, Chips, Packets<Rows>>,
-    ) -> Self::Output {
-        let ids = contramap::<
+pub fn byte_offsets<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M>(
+    device: &mut Device,
+    ids: &HbmTensor<i32, Chips, Packets<Rows>>,
+) -> HbmTensor<i32, Chips, O> {
+    let ids = contramap::<
+        DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, ids);
+    let offsets = map(
+        &mut *device,
+        Map::<
             DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, ids);
-        let offsets = map(
-            &mut *device,
-            Map::<
-                DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
-                primitives::hardware::ve::Packets<
-                    m![{ Groups<Rows> }],
-                    m![{ Layout<Rows>::Lanes } # 8],
-                >,
-            >::words(|id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 })),
-            ids.view(),
-        );
-        contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &offsets)
-    }
+            primitives::hardware::ve::Packets<
+                m![{ Groups<Rows> }],
+                m![{ Layout<Rows>::Lanes } # 8],
+            >,
+        >::words(|id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 })),
+        ids.view(),
+    );
+    contramap::<HbmTensor<i32, Chips, O>, { Transport::Tdma }, (), _>(device, &offsets)
 }
 
 pub type KeyValue<T> = (T, T);

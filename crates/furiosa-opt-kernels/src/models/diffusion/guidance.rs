@@ -1,13 +1,13 @@
 //! Classifier-free guidance over complete predictions or the channels preceding learned
 //! variance.
 
-use super::{Flat, Part, Window};
 use crate::Module;
+use crate::functional::activation::elementwise::{Flat, Part, Window};
 use crate::functional::scalar;
-
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use furiosa_opt_std::prelude::*;
-use std::{borrow::Borrow, marker::PhantomData};
+use std::borrow::Borrow;
+use std::marker::PhantomData;
 
 /// FP32 values of a sample or a prediction.
 type Values<S> = HbmTensor<f32, m![1], S>;
@@ -181,8 +181,7 @@ impl<Prediction: M + 'static, Sample: M + 'static> Module<&mut Context<Predictio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::DEVICE;
-    use crate::tests::forward;
+    use crate::tests::{DEVICE, forward};
     use furiosa_opt_std::runtime::launch;
 
     /// Guidance reads only the sample channels of a prediction that also holds learned variance

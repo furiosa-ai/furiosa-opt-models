@@ -6,13 +6,12 @@
 //! - Heads have 64 features, and 32 relative-position buckets reach 128 positions.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::attention::Attention;
-use crate::functional::embedding::scatter::Store;
 use crate::models::encoder::{NormalizedEncoder, Unpositioned};
 use crate::modules::attention::relative;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::indexing::Store;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::Rms;

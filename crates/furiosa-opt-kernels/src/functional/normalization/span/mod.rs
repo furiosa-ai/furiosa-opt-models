@@ -151,10 +151,10 @@ pub(crate) fn reach<Rows: AxisName>(rows: usize) -> usize {
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::activation::elementwise::add::Add;
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization::tests::random;
     use crate::functional::normalization::{Blocked, EPSILON};
+    use crate::modules::elementwise::Add;
     use crate::modules::normalization::RmsNorm;
     use crate::tensor::Parameter;
     use crate::tensor::live::tests::count;

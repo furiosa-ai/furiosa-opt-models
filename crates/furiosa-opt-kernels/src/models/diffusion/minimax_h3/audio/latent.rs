@@ -5,14 +5,14 @@
 //!   padding rows, which carries the projection's bias exactly at the edges too.
 //! - Parameter loading decides whether an input normalization is folded into the coefficients;
 //!   this operation only prepares the lifted rows.
-use furiosa_opt_std::prelude::*;
-
-use super::frames::{self, Frames, Pads, Stereo, Window};
 use crate::Module;
+use crate::functional::convolution::frames;
+use crate::functional::convolution::frames::{Frames, Pads, Stereo, Window};
 use crate::primitives::contramap::Columns;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::*;
 
 axes![Latent = 32, Halves = 2];
 

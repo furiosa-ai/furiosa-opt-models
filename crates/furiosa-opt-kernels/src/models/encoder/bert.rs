@@ -2,11 +2,10 @@
 
 use super::Unpositioned;
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::cast::Convert as Cast;
-use crate::functional::activation::{Gelu, Tanh};
 use crate::functional::attention::Attention;
-use crate::functional::embedding::gather::Gather;
+use crate::modules::activation::{Gelu, Tanh};
+use crate::modules::elementwise::{Add, Convert as Cast};
+use crate::modules::indexing::Gather;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;

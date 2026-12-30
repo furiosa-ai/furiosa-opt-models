@@ -1,12 +1,10 @@
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HbmBuffer;
 use std::marker::PhantomData;
 use std::{fmt, io};
 
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
-
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Attention};
-use crate::functional::embedding::gather::Gather;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
@@ -641,7 +639,7 @@ impl<
             &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
         ),
         (&Invocation<Sequences, W>, usize),
-        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        Layer<&Blocks<KvHeads, Head>>,
         &mut append::Output<KvHeads, Groups, Head, All>,
         ((&H, &mut S), usize),
     )> for Attention<KvHeads, Groups, Head>
@@ -660,7 +658,7 @@ where
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
             ),
             (&Invocation<Sequences, W>, usize),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            Layer<&Blocks<KvHeads, Head>>,
             &mut append::Output<KvHeads, Groups, Head, All>,
             ((&H, &mut S), usize),
         ),

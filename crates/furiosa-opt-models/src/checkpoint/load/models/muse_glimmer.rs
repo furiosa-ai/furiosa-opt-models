@@ -3,10 +3,10 @@
 
 use crate::Error;
 use crate::checkpoint::{Children, Load, Loader};
-use furiosa_opt_kernels::functional::activation::elementwise::multiply::Scale;
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{
     ForCausalLM, GatedAttention, ScaledQueryNorm,
 };
+use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::Readout;
 use furiosa_opt_kernels::modules::normalization::Rms;
 

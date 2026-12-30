@@ -15,8 +15,6 @@ use crate::Module;
 use crate::functional::activation::elementwise::add::add;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::fp8::descale::{descale, descale_part};
 use crate::functional::linear::scale::{
     encode, magnitude, magnitude_of_parts, quantize, scale_amax,
@@ -25,6 +23,7 @@ use crate::functional::normalization::norm_parts;
 use crate::functional::rotary::rotate;
 use crate::models::decoder::Head;
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, RotHbm};
+use crate::modules::indexing::Scatter;
 use crate::modules::rotary::Rotary;
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
@@ -186,7 +185,6 @@ where
                 },
                 key: &k_hbm,
                 value: &v_hbm,
-                read: &Gather,
             };
             let guest = Guest::<C, DEPTH> {
                 weight: &stack.self_attn.output,
@@ -429,7 +427,6 @@ where
                 },
                 key: &k_hbm,
                 value: &v_hbm,
-                read: &Gather,
             };
             let guest = Guest::<C, DEPTH> {
                 weight: &stack.self_attn.output,
@@ -672,7 +669,6 @@ where
                 },
                 key: &k_hbm,
                 value: &v_hbm,
-                read: &Gather,
             };
             let guest = Guest::<C, DEPTH> {
                 weight: &stack.self_attn.output,

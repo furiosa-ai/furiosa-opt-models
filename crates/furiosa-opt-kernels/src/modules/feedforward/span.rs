@@ -3,11 +3,11 @@
 //! rows a band at a time, through HBM, where their SwiGLU runs over rows.
 
 use crate::Module;
-use crate::functional::activation::SwiGlu;
 use crate::functional::activation::swiglu::GateUp;
 use crate::functional::linear::Matrix;
 use crate::functional::normalization::span::{Fill, Owned};
 use crate::functional::{Begin, normalization};
+use crate::modules::activation::SwiGlu;
 use crate::modules::linear::{Affine, Linear};
 use crate::modules::lora;
 use crate::primitives::{Transport, contramap};
@@ -389,12 +389,12 @@ where
 mod tests {
     use crate::Module;
     use crate::functional::Begin;
-    use crate::functional::activation::SwiGlu;
     use crate::functional::activation::swiglu::{GateUp, Intermediate};
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization::Blocked;
     use crate::functional::normalization::span::{Fill, Owned, Span, Spill};
     use crate::functional::normalization::tests::random;
+    use crate::modules::activation::SwiGlu;
     use crate::modules::feedforward::Mlp;
     use crate::modules::linear::Linear;
     use crate::tensor::live::Live;

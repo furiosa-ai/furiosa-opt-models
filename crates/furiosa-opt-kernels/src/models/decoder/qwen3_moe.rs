@@ -5,15 +5,15 @@
 //! - Queries and keys are normalized head by head, over 128-feature heads.
 
 use crate::functional::F32;
-use crate::functional::activation::elementwise::add;
-use crate::functional::activation::elementwise::multiply::Multiply;
-use crate::functional::activation::{Silu, swiglu};
+use crate::functional::activation::swiglu;
 use crate::functional::attention::{Attention, Strategy, geometry};
-use crate::functional::embedding::scatter::Scatter;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::mixtral::{NormalizedRouter, RowHead};
+use crate::modules::activation::Silu;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::moe::{Reduce, TopK};
+use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;
@@ -45,7 +45,7 @@ pub type Qwen3MoeForCausalLM<
         >,
         feedforward::Routed<Router<H, E, S>, ExpertMlp<H, I, E>, Reduce>,
         Norm<H>,
-        add::Add,
+        Add,
     >; N],
     Norm<H>,
     HeadProjection<H, V>,

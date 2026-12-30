@@ -8,21 +8,23 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::{Silu, swiglu};
+use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::causal::Causal;
-use crate::functional::linear::collective::{AllReduce, Part};
+use crate::functional::linear::collective::Part;
 use crate::functional::linear::sharded::Sharded;
 use crate::functional::normalization::Chunk as NormChunk;
-use crate::functional::shape::Reshape;
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
+use crate::modules::activation::Silu;
+use crate::modules::collective::AllReduce;
+use crate::modules::elementwise::Add;
 use crate::modules::language::Backbone;
 use crate::modules::linear::Blocked;
 use crate::modules::normalization::{PerRow, RmsNorm};
 use crate::modules::rotary::Rotary;
+use crate::modules::shape::Reshape;
 use crate::modules::{attention, language, linear, transformer};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};

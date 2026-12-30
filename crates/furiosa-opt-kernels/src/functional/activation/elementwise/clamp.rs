@@ -1,65 +1,41 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{Elements, Rows, Window};
-use crate::Module;
 use crate::functional::F32;
 use crate::primitives::hardware::ve::Own;
 use crate::primitives::{Map, map};
-use crate::tensor::memory::Transfer;
+use furiosa_opt_std::prelude::*;
 
-/// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
-#[derive(DeviceSend, Transfer)]
-pub struct Clamp<Lower, Upper>(pub PhantomData<(Lower, Upper)>);
-
-impl<Lower, Upper> Clone for Clamp<Lower, Upper> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Lower, Upper> Copy for Clamp<Lower, Upper> {}
-
-impl<Lower, Upper> Default for Clamp<Lower, Upper> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<
+/// `min(max(x, LOWER), UPPER)`, the bounds given as FP32 bits.
+pub fn clamp<
     D: CommitScalar<Lane = f32> + FetchCast<f32>,
     S: M + 'static,
     Chips: M,
     const LOWER: usize,
     const UPPER: usize,
-> Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    /// Each window raised to the lower bound, then lowered to the upper one, in one DM round trip.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
-                    x.max(f32::from(F32::<LOWER>)).min(f32::from(F32::<UPPER>))
-                }),
-                input.view(),
-            )
-        })
-    }
+>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>, Own<Elements<S>>>::on(|x| {
+                x.max(f32::from(F32::<LOWER>)).min(f32::from(F32::<UPPER>))
+            }),
+            input.view(),
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Clamp;
     use crate::Module;
     use crate::functional::F32;
+    use crate::modules::elementwise::Clamp;
     use crate::tests::DEVICE;
-    use furiosa_opt_std::{prelude::*, runtime::launch};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     axes![Features = 4096];
     type Unit = Clamp<F32<{ (-1.0f32).to_bits() as usize }>, F32<{ 1.0f32.to_bits() as usize }>>;

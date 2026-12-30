@@ -1,5 +1,6 @@
 use super::*;
 use crate::Module;
+use crate::functional::embedding::gather::gather_prefix;
 use crate::primitives::{Keyed, Transport, ZipWith, contramap, flat_map, zip_with};
 use crate::tensor::cache::Block;
 
@@ -26,7 +27,7 @@ impl<
         (
             &Wide<KvHeads, Head, Waves, Chips, Time>,
             Shape,
-            (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
         ),
         ((&H, &mut S), usize),
     )> for Attention<KvHeads, Groups, Head>
@@ -46,7 +47,7 @@ where
             (
                 &Wide<KvHeads, Head, Waves, Chips, Time>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+                Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
             ),
             ((&H, &mut S), usize),
         ),
@@ -56,7 +57,7 @@ where
             let tables = &items.tables;
             let indices = &row(&tables.entries, wave);
             let read = Read {
-                pool: pool.1,
+                pool: pool,
                 indices,
                 output: PhantomData,
             };
@@ -67,7 +68,7 @@ where
                 offset: 0,
                 sparse: PhantomData::<m![Time]>,
             };
-            pool.0.forward(&mut *context, prefix)
+            gather_prefix(&mut *context, prefix)
         };
         // Pair `pair`'s queries written in their half of `queries`: a column's query puts one
         // (head, group) row on a token slice, which its chain spreads over the column on chip.

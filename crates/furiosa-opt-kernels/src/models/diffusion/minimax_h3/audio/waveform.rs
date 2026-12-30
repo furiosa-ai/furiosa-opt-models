@@ -3,20 +3,18 @@
 //! Coefficients and inputs are BF16; products accumulate in FP32 before clipping to `[-1, 1]`.
 //! Each stereo channel retains its own contiguous span, including computed rows past the live
 //! samples. The caller supplies zeros in the input frame's padding rows.
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use super::frames;
-use super::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
-pub use super::{Band, Lag, Lane, Term};
 use crate::Module;
+use crate::functional::convolution::frames;
+use crate::functional::convolution::frames::{Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
+pub use crate::functional::convolution::{Band, Lag, Lane, Term};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Interleaved, Packets};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Seven taps into one channel, without bias, followed by a clamp to `[-1, 1]`.
 #[derive(DeviceSend, Transfer)]

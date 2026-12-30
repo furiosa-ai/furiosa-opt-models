@@ -7,7 +7,6 @@
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::functional::F32;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::attention::Strategy;
 #[doc(inline)]
 pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
@@ -15,7 +14,7 @@ pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
 pub use crate::functional::attention::table::{BlockIndex, FIELDS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
-use crate::functional::shape::Reshape;
+use crate::modules::elementwise::Multiply;
 #[doc(inline)]
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::linear::Affine;
@@ -23,6 +22,7 @@ use crate::modules::linear::Affine;
 pub use crate::modules::lora::States;
 #[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank};
+use crate::modules::shape::Reshape;
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::{Module, functional};

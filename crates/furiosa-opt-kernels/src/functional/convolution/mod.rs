@@ -32,11 +32,8 @@ use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Stereo, Window};
 use furiosa_opt_std::prelude::*;
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
-pub mod activation;
 pub mod frames;
 pub mod image;
-pub mod input;
-pub mod output;
 pub mod residual;
 pub(crate) mod tiling;
 pub mod transpose;

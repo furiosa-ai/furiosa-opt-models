@@ -4,7 +4,7 @@ pub(crate) mod group;
 pub mod prefix;
 
 use crate::Module;
-use crate::functional::activation::elementwise::cast::Convert;
+use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::linear::panels;
 use crate::functional::linear::query::Tile;
@@ -14,8 +14,8 @@ use crate::functional::rotary;
 use crate::functional::rotary::group::{Gather, Registers, Rotated, Rotations, Tempered};
 use crate::functional::rotary::normalized_heads::{Table, rotate_normalized_heads};
 use crate::functional::rotary::{
-    CoefficientRows, HeadSlice, HeadTile, Phases, Qkv, Rotation, RowAxis, ahead, rotate,
-    rotate_heads, rotate_intra, rotate_pair, rotate_rows, rotate_vrf,
+    CoefficientRows, HeadSlice, Phases, Qkv, Rotation, RowAxis, ahead, rotate, rotate_heads,
+    rotate_intra, rotate_pair, rotate_rows, rotate_vrf,
 };
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::hardware::layout;
@@ -358,7 +358,7 @@ impl<
         &Rotation<Rotated, Chip>,
     )> for Rotary<Head, Rotated, D, Chip>
 where
-    Convert<D>: Module<HeadTile<K, Head, bf16, Chip>, Output = HeadTile<K, Head, D, Chip>>,
+    bf16: ConvertTo<D>,
 {
     type Output = (
         HbmTensor<bf16, Chip, m![{ Q }, Head]>,

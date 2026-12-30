@@ -1,7 +1,7 @@
 //! Per-row normalization with learned feature scales and FP32 statistics: the rows' operand
 //! types, beside one file per norm.
 
-pub use adaptive::{Shift, gated};
+pub use adaptive::Shift;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub use gain::{Centered, Epsilon};

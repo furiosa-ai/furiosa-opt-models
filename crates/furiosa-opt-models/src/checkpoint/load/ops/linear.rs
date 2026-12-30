@@ -6,11 +6,11 @@ use crate::checkpoint::quantization::{nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::functional::activation::SwiGlu;
 use furiosa_opt_kernels::functional::linear::modulation::ShiftScale;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };
+use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::diffusion::HeadModulation;
 use furiosa_opt_kernels::modules::feedforward::Mlp;
 use furiosa_opt_kernels::modules::linear::{Affine, Linear};

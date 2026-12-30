@@ -6,20 +6,19 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add;
-use crate::functional::activation::elementwise::multiply::Multiply;
-use crate::functional::activation::{Silu, swiglu};
-use crate::functional::attention::table::ByteOffset;
+use crate::functional::activation::swiglu;
 use crate::functional::attention::{geometry, latent};
-use crate::functional::routing::Reduce;
-use crate::functional::shape::{Reshape, Split};
 use crate::models::decoder::mixtral::TopKRouter;
+use crate::modules::activation::Silu;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::feedforward::moe::TopK;
+use crate::modules::feedforward::moe::{Reduce, TopK};
+use crate::modules::indexing::ByteOffset;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::{Adjacent, Frequencies};
+use crate::modules::shape::{Reshape, Split};
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, feedforward, language};
 use crate::primitives::hardware::layout::Single;
@@ -33,17 +32,13 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
             attention::Latent<Projection, latent::Scatter, Attend, Output>,
             Mlp<DenseWidth>,
             Norm,
-            add::Add,
+            Add,
         >; DENSE_LAYERS],
         [PreNorm<
             attention::Latent<Projection, latent::Scatter, Attend, Output>,
-            feedforward::Moe<
-                feedforward::Routed<Router, ExpertMlp, Reduce>,
-                Mlp<SharedWidth>,
-                add::Add,
-            >,
+            feedforward::Moe<feedforward::Routed<Router, ExpertMlp, Reduce>, Mlp<SharedWidth>, Add>,
             Norm,
-            add::Add,
+            Add,
         >; LAYERS - DENSE_LAYERS],
     >,
     Norm,

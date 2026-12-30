@@ -1,32 +1,11 @@
 //! Every chip's part on every chip, the parts in chip order: chip-local vectors joined into one
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::{ChipMap, Part, Rows, Shard};
 use crate::primitives::{Transport, contramap};
-use crate::tensor::memory::Transfer;
-use crate::{Module, tensor::live::Live};
-
-/// Every chip's part on each of `N` chips, the parts in chip order.
-#[derive(DeviceSend, Transfer)]
-pub struct AllGather<const N: usize, Strategy = Whole>(PhantomData<Strategy>);
-
-impl<const N: usize, Strategy> Clone for AllGather<N, Strategy> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<const N: usize, Strategy> Copy for AllGather<N, Strategy> {}
-
-impl<const N: usize, Strategy> Default for AllGather<N, Strategy> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+use crate::tensor::live::Live;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 /// The rows of `N` chips' parts of `S` rows each, the parts in chip order.
 #[derive(Clone, Debug)]
@@ -73,188 +52,128 @@ pub struct Tiled<X, R, const P: usize, const T: usize, const K: usize, const HEA
     PhantomData<R>,
 );
 
-impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<1> {
-    type Output = HbmTensor<D, m![1], m![W]>;
-
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
-        input
-    }
-}
-
-/// One chip's rows of a launch already hold every column.
-impl<X, R> Module<Live<X, R>> for AllGather<1> {
-    type Output = Live<X, R>;
-
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
-        input
-    }
-}
-
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
-impl<D: MaterializableScalar, V: AxisName, const N: usize>
-    Module<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<N>
-{
-    type Output = HbmTensor<D, ChipMap<N>, m![V]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
-    ) -> Self::Output {
-        const {
-            assert!(V::SIZE == Part::<V, N>::SIZE * N);
-            assert!(Part::<V, N>::SIZE > 0 && Part::<V, N>::SIZE % 1024 == 0);
-        }
-        let input = contramap::<
-            DmTensor<
-                D,
-                ChipMap<N>,
-                m![1 # 2],
-                m![{ Symbol<Part<V, N>> } % 1024 / 4],
-                m![{ Symbol<Part<V, N>> } / 1024, { Symbol<Part<V, N>> } % 4],
-            >,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, &input);
-        let parts = contramap::<
-            DmTensor<
-                _,
-                Broadcast<N>,
-                m![1 # 2],
-                m![{ Symbol<Part<V, N>> } % 1024 / 4],
-                m![
-                    { Symbol<Shard<N>> }, { Symbol<Part<V, N>> } / 1024, { Symbol<Part<V, N>> } % 4
-                ],
-            >,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, &input);
-        let output = contramap::<
-            HbmTensor<_, _, m![{ Symbol<Shard<N>> }, { Symbol<Part<V, N>> }]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, &parts);
-        // SAFETY: contiguous [Shard, W] has index shard * W::SIZE + local, exactly V order.
-        // Both chip mappings have N slots; consuming the owner preserves exclusive ownership.
-        unsafe { output.reshape::<ChipMap<N>, m![V]>() }
+pub(crate) fn gather_parts<D: MaterializableScalar, V: AxisName, const N: usize>(
+    device: &mut Device,
+    input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
+) -> HbmTensor<D, ChipMap<N>, m![V]> {
+    const {
+        assert!(V::SIZE == Part::<V, N>::SIZE * N);
+        assert!(Part::<V, N>::SIZE > 0 && Part::<V, N>::SIZE % 1024 == 0);
     }
+    let input = contramap::<
+        DmTensor<
+            D,
+            ChipMap<N>,
+            m![1 # 2],
+            m![{ Symbol<Part<V, N>> } % 1024 / 4],
+            m![{ Symbol<Part<V, N>> } / 1024, { Symbol<Part<V, N>> } % 4],
+        >,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, &input);
+    let parts = contramap::<
+        DmTensor<
+            _,
+            Broadcast<N>,
+            m![1 # 2],
+            m![{ Symbol<Part<V, N>> } % 1024 / 4],
+            m![
+                { Symbol<Shard<N>> }, { Symbol<Part<V, N>> } / 1024, { Symbol<Part<V, N>> } % 4
+            ],
+        >,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, &input);
+    let output = contramap::<
+        HbmTensor<_, _, m![{ Symbol<Shard<N>> }, { Symbol<Part<V, N>> }]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, &parts);
+    // SAFETY: contiguous [Shard, W] has index shard * W::SIZE + local, exactly V order.
+    // Both chip mappings have N slots; consuming the owner preserves exclusive ownership.
+    unsafe { output.reshape::<ChipMap<N>, m![V]>() }
 }
 
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
-impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
-    Module<&'x Rows<D, N, S, W>> for AllGather<N>
-{
-    type Output = Rows<D, N, Pieces<S, N>, W>;
-
-    fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> =
-            HbmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), output.view_mut()));
-        // SAFETY: every chip holds the parts in chip order, each its rows in order.
-        unsafe { output.reshape() }
-    }
+pub(crate) fn gather_rows<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>(
+    device: &mut Device,
+    input: &Rows<D, N, S, W>,
+) -> Rows<D, N, Pieces<S, N>, W> {
+    let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> = HbmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), output.view_mut()));
+    // SAFETY: every chip holds the parts in chip order, each its rows in order.
+    unsafe { output.reshape() }
 }
 
-impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Rows<D, N, S, W>> for AllGather<N, InTiles<T, K, HEAD>>
-where
+/// The interval's rows of every chip, gathered in `K` tiles: `HEAD` rows, then `T` rows each.
+pub(crate) fn gather_tiles<
+    const N: usize,
+    const T: usize,
+    const K: usize,
+    const HEAD: usize,
     D: MaterializableScalar,
     S: AxisName,
     W: AxisName,
-    [Fresh<Tile<D, N, W, T>>; K]: Default,
-{
-    type Output = Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>;
-
-    fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
-        self.tiles(device, input, Live::all())
-    }
-}
-
-/// Gathers only the tiles that hold live rows. The gathered parts keep their capacity stride, so
-/// each part holds these live rows inside its own `S` rows; a partial tile may also carry padding.
-impl<'x, D, S, W, B, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Live<&Rows<D, N, S, W>, S, B>> for AllGather<N, InTiles<T, K, HEAD>>
+>(
+    device: &mut Device,
+    input: &Rows<D, N, S, W>,
+    interval: Live<(), S>,
+) -> Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>
 where
-    D: MaterializableScalar,
-    S: AxisName,
-    W: AxisName,
-    B: AxisName,
     [Fresh<Tile<D, N, W, T>>; K]: Default,
 {
-    type Output = Live<Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>, S, B>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<&Rows<D, N, S, W>, S, B>,
-    ) -> Self::Output {
-        input.with(self.tiles(device, input.value(), input.interval()))
+    const { assert!(K > 0 && HEAD > 0 && HEAD <= T && HEAD + (K - 1) * T == S::SIZE) };
+    type L<const T: usize> = Symbol<TileRows<T>>;
+    type Slots<const N: usize, W, const T: usize> = m![{ Symbol<Shard<N>> }, { L<T> }, W];
+    let mut tiles: [Fresh<Tile<D, N, W, T>>; K] = Default::default();
+    if interval.rows() > 0 && interval.start() < HEAD {
+        let source = input
+            .view()
+            .tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W]>(0)
+            .relabel::<ChipMap<N>, m![{ L<HEAD> } # S, W]>();
+        let target = tiles[0]
+            .0
+            .view_mut()
+            .relabel::<Broadcast<N>, Slots<N, W, T>>()
+            .tile::<m![{ L<T> }], HEAD, m![
+                { Symbol<Shard<N>> },
+                { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }),
+                W
+            ]>(0)
+            .relabel::<Broadcast<N>, m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W]>();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
     }
-}
-
-impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    AllGather<N, InTiles<T, K, HEAD>>
-{
-    fn tiles<D: MaterializableScalar, S: AxisName, W: AxisName>(
-        &self,
-        device: &mut Device,
-        input: &Rows<D, N, S, W>,
-        interval: Live<(), S>,
-    ) -> Tiled<Tile<D, N, W, T>, Pieces<S, N>, N, T, K, HEAD>
-    where
-        [Fresh<Tile<D, N, W, T>>; K]: Default,
-    {
-        const { assert!(K > 0 && HEAD > 0 && HEAD <= T && HEAD + (K - 1) * T == S::SIZE) };
-        type L<const T: usize> = Symbol<TileRows<T>>;
-        type Slots<const N: usize, W, const T: usize> = m![{ Symbol<Shard<N>> }, { L<T> }, W];
-        let mut tiles: [Fresh<Tile<D, N, W, T>>; K] = Default::default();
-        if interval.rows() > 0 && interval.start() < HEAD {
+    #[unroll]
+    for t in 0..K - 1 {
+        let begin = HEAD + T * t;
+        if interval.rows() > 0
+            && interval.start() < begin + T
+            && interval.start() + interval.rows() > begin
+        {
             let source = input
                 .view()
-                .tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W]>(0)
-                .relabel::<ChipMap<N>, m![{ L<HEAD> } # S, W]>();
-            let target = tiles[0]
+                .tile::<m![S], T, m![S = ({ L<T> }) # S, W]>(HEAD + T * t)
+                .relabel::<ChipMap<N>, m![{ L<T> } # S, W]>();
+            let target = tiles[t + 1]
                 .0
                 .view_mut()
-                .relabel::<Broadcast<N>, Slots<N, W, T>>()
-                .tile::<m![{ L<T> }], HEAD, m![
-                    { Symbol<Shard<N>> },
-                    { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }),
-                    W
-                ]>(0)
-                .relabel::<Broadcast<N>, m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W]>(
-                );
+                .relabel::<Broadcast<N>, Slots<N, W, T>>();
             contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
         }
-        #[unroll]
-        for t in 0..K - 1 {
-            let begin = HEAD + T * t;
-            if interval.rows() > 0
-                && interval.start() < begin + T
-                && interval.start() + interval.rows() > begin
-            {
-                let source = input
-                    .view()
-                    .tile::<m![S], T, m![S = ({ L<T> }) # S, W]>(HEAD + T * t)
-                    .relabel::<ChipMap<N>, m![{ L<T> } # S, W]>();
-                let target = tiles[t + 1]
-                    .0
-                    .view_mut()
-                    .relabel::<Broadcast<N>, Slots<N, W, T>>();
-                contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
-            }
-        }
-        Tiled(tiles, PhantomData)
     }
+    Tiled(tiles, PhantomData)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::linear::collective::tests::{Small, value};
+    use crate::modules::collective::AllGather;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

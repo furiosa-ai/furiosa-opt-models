@@ -5,14 +5,13 @@
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
 use crate::functional;
-use crate::functional::activation::Silu;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::attention::table::KeyValue;
-use crate::functional::embedding::gather::{Gather, RowStorage};
-use crate::functional::embedding::scatter::Scatter;
+use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder::{mamba, mamba2};
+use crate::modules::activation::Silu;
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;

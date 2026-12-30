@@ -5,9 +5,8 @@
 //! - The head reads the embedding's table, and the residual rows stay in FP32.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::cast::Convert as Cast;
-use crate::functional::activation::softplus::Softplus;
+use crate::modules::activation::Softplus;
+use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;

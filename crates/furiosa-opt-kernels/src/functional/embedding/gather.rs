@@ -1,14 +1,10 @@
 //! Rows gathered by byte offset or by position.
 
-use crate::Module;
-use crate::functional::attention::table;
-use crate::functional::attention::table::{Access, Offsets};
 use crate::primitives::hardware::layout::RowGroups as Layout;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -17,121 +13,85 @@ use std::marker::PhantomData;
 /// Runtime list of individually retained contiguous rows.
 pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m![Width]>>;
 
-/// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
-/// byte offsets, one lane group of at most eight rows a transfer, and the rows of a paged history.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Gather;
-
 type Selected<Chips, W, R, D> =
     DmTensor<D, Chips, m![1 # 2], m![{ Layout<R>::Lanes } # 256], m![W]>;
 type Indices<Chips, R> = HbmTensor<i32, Chips, m![{ Layout<R>::Lanes }]>;
 type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 
-impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<(&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)> for Gather
-{
-    type Output = HbmTensor<D, Chips, m![R, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, offsets): (&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>),
-    ) -> Self::Output {
-        if const { <Groups<R> as M>::SIZE == 1 } {
-            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
-            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-        } else {
-            let mut output = HbmTensor::new();
-            for group in 0..<Groups<R> as M>::SIZE {
-                let mut index: Indices<Chips, R> = HbmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(device, (offsets
-                    .view()
-                    .tile::<Groups<R>, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }]>(group), index.view_mut()));
-                let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        selected.view(),
-                        output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
-                    ),
-                );
-            }
-            output
+/// The rows of `input` at `offsets`, in the order of the offsets.
+pub fn gather_storage<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>(
+    device: &mut Device,
+    input: &RowStorage<W, D, Chips>,
+    offsets: &HbmTensor<i32, Chips, m![R]>,
+) -> HbmTensor<D, Chips, m![R, W]> {
+    if const { <Groups<R> as M>::SIZE == 1 } {
+        let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, offsets));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+    } else {
+        let mut output = HbmTensor::new();
+        for group in 0..<Groups<R> as M>::SIZE {
+            let mut index: Indices<Chips, R> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    offsets
+                        .view()
+                        .tile::<Groups<R>, 1, m![{ Layout<R>::Selected }, { Layout<R>::Lanes }]>(
+                            group,
+                        ),
+                    index.view_mut(),
+                ),
+            );
+            let selected = flat_map::<Selected<Chips, W, R, D>, (), _>(device, (input, &index));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    selected.view(),
+                    output.view_mut().tile::<Groups<R>, 1, Write<W, R>>(group),
+                ),
+            );
         }
-    }
-}
-
-impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<&(RowStorage<W, D, Chips>, HbmTensor<i32, Chips, m![R]>)> for Gather
-{
-    type Output = HbmTensor<D, Chips, m![R, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, offsets): &(RowStorage<W, D, Chips>, HbmTensor<i32, Chips, m![R]>),
-    ) -> Self::Output {
-        self.forward(device, (input, offsets))
+        output
     }
 }
 
 /// Rows of a dense table, the table's rows any mapping before its features.
-impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>
-    Module<(
-        &HbmTensor<D, Chips, m![{ R }, W]>,
-        &HbmTensor<i32, Chips, m![C]>,
-    )> for Gather
-{
-    type Output = HbmTensor<D, Chips, m![C, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, offsets): (
-            &HbmTensor<D, Chips, m![{ R }, W]>,
-            &HbmTensor<i32, Chips, m![C]>,
-        ),
-    ) -> Self::Output {
-        if const { <Groups<C> as M>::SIZE == 1 } {
+pub fn gather<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, m![{ R }, W]>,
+    offsets: &HbmTensor<i32, Chips, m![C]>,
+) -> HbmTensor<D, Chips, m![C, W]> {
+    if const { <Groups<C> as M>::SIZE == 1 } {
+        let selected =
+            flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
+    } else {
+        let mut output = HbmTensor::new();
+        for group in 0..<Groups<C> as M>::SIZE {
+            let mut index: Indices<Chips, C> = HbmTensor::new();
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    offsets
+                        .view()
+                        .tile::<Groups<C>, 1, m![{ Layout<C>::Selected }, { Layout<C>::Lanes }]>(
+                            group,
+                        ),
+                    index.view_mut(),
+                ),
+            );
             let selected =
-                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, offsets));
-            contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &selected)
-        } else {
-            let mut output = HbmTensor::new();
-            for group in 0..<Groups<C> as M>::SIZE {
-                let mut index: Indices<Chips, C> = HbmTensor::new();
-                contramap::<_, { Transport::Tdma }, (), _>(device, (offsets
-                    .view()
-                    .tile::<Groups<C>, 1, m![{ Layout<C>::Selected }, { Layout<C>::Lanes }]>(group), index.view_mut()));
-                let selected = flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(
-                    device,
-                    (input, &index),
-                );
-                contramap::<_, { Transport::Tdma }, (), _>(
-                    device,
-                    (
-                        selected.view(),
-                        output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
-                    ),
-                );
-            }
-            output
+                flat_map::<Selected<Chips, W, C, D>, Keyed<R, m![W]>, _>(device, (input, &index));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    selected.view(),
+                    output.view_mut().tile::<Groups<C>, 1, Write<W, C>>(group),
+                ),
+            );
         }
-    }
-}
-
-impl<W: AxisName, N: AxisName, C: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<&(HbmTensor<D, Chips, m![N, W]>, HbmTensor<i32, Chips, m![C]>)> for Gather
-{
-    type Output = HbmTensor<D, Chips, m![C, W]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (rows, offsets): &(HbmTensor<D, Chips, m![N, W]>, HbmTensor<i32, Chips, m![C]>),
-    ) -> Self::Output {
-        self.forward(device, (rows, offsets))
+        output
     }
 }
 
@@ -195,57 +155,6 @@ impl<D: MaterializableScalar, W: AxisName, R: AxisName, Chips: M + 'static>
     }
 }
 
-/// Key and value rows from caller-owned storage at independent byte offsets.
-impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<(
-        &table::KeyValue<RowStorage<Width, D, Chips>>,
-        &Offsets<Count, Chips>,
-    )> for Gather
-{
-    type Output = table::KeyValue<HbmTensor<D, Chips, m![Count, Width]>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (cache, offsets): (
-            &table::KeyValue<RowStorage<Width, D, Chips>>,
-            &Offsets<Count, Chips>,
-        ),
-    ) -> Self::Output {
-        (
-            self.forward(&mut *device, (&cache.0, &offsets.0)),
-            self.forward(device, (&cache.1, &offsets.1)),
-        )
-    }
-}
-
-impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<&Access<Width, Count, D, Chips>> for Gather
-{
-    type Output = table::KeyValue<HbmTensor<D, Chips, m![Count, Width]>>;
-
-    fn forward(&self, device: &mut Device, cache: &Access<Width, Count, D, Chips>) -> Self::Output {
-        self.forward(device, (&cache.0, &cache.1.0))
-    }
-}
-
-impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<(&RowStorage<W, D, Chips>, &Offsets<Q, Chips>)> for Gather
-{
-    type Output = table::KeyValue<HbmTensor<D, Chips, m![Q, W]>>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (storage, offsets): (&RowStorage<W, D, Chips>, &Offsets<Q, Chips>),
-    ) -> Self::Output {
-        (
-            self.forward(&mut *device, (storage, &offsets.0)),
-            self.forward(device, (storage, &offsets.1)),
-        )
-    }
-}
-
 pub struct Read<
     'a,
     Heads: AxisName,
@@ -271,7 +180,8 @@ pub struct Prefix<Read, Sparse: M, Lengths> {
     pub sparse: PhantomData<Sparse>,
 }
 
-impl<
+/// The blocks the read's indices name, laid out as its output.
+pub fn gather_heads<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -280,27 +190,22 @@ impl<
     I: M,
     Chips: M + 'static,
     D: MaterializableScalar,
-> Module<Read<'_, Heads, Head, C, S, E, I, Chips, D>> for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-    ) -> Self::Output {
-        // SAFETY: the caller supplies offsets in range of this layer's blocks.
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-            context,
-            (
-                unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-                indices,
-            ),
-        )
-    }
+>(
+    context: &mut Device,
+    Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
+) -> DmTensor<D, Chips, C, S, E> {
+    // SAFETY: the caller supplies offsets in range of this layer's blocks.
+    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+        context,
+        (
+            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            indices,
+        ),
+    )
 }
 
-impl<
+/// As [`gather_heads`], only up to each prefix length; what lies past it is unspecified.
+pub fn gather_prefix<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -311,38 +216,28 @@ impl<
     L: M,
     Chips: M + 'static,
     D: MaterializableScalar,
-> Module<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>>
-    for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        Prefix {
-            read: Read { pool, indices, .. },
-            lengths,
-            offset,
-            ..
-        }: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &HbmTensor<i32, Chips, L>,
-        >,
-    ) -> Self::Output {
-        // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-            context,
-            (
-                unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-                indices,
-                Lengths::<Sparse, _, true>::new(lengths, offset),
-            ),
-        )
-    }
+>(
+    context: &mut Device,
+    Prefix {
+        read: Read { pool, indices, .. },
+        lengths,
+        offset,
+        ..
+    }: Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>,
+) -> DmTensor<D, Chips, C, S, E> {
+    // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
+    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+        context,
+        (
+            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            indices,
+            Lengths::<Sparse, _, true>::new(lengths, offset),
+        ),
+    )
 }
 
-impl<
+/// As [`gather_prefix`], the lengths read from scratchpad memory.
+pub fn gather_scratch<
     Heads: AxisName,
     Head: AxisName,
     C: M,
@@ -355,47 +250,36 @@ impl<
     L: M,
     Chips: M + 'static,
     D: MaterializableScalar,
->
-    Module<
-        Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-        >,
-    > for Gather
-{
-    type Output = DmTensor<D, Chips, C, S, E>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        Prefix {
-            read: Read { pool, indices, .. },
-            lengths,
-            offset,
-            ..
-        }: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
-            Sparse,
-            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
-        >,
-    ) -> Self::Output {
-        // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
-        flat_map::<DmTensor<_, _, _, _, _>, (), _>(
-            context,
-            (
-                unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-                indices,
-                Lengths::<Sparse, _, true>::new(lengths, offset),
-            ),
-        )
-    }
+>(
+    context: &mut Device,
+    Prefix {
+        read: Read { pool, indices, .. },
+        lengths,
+        offset,
+        ..
+    }: Prefix<
+        Read<'_, Heads, Head, C, S, E, I, Chips, D>,
+        Sparse,
+        &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
+    >,
+) -> DmTensor<D, Chips, C, S, E> {
+    // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
+    flat_map::<DmTensor<_, _, _, _, _>, (), _>(
+        context,
+        (
+            unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
+            indices,
+            Lengths::<Sparse, _, true>::new(lengths, offset),
+        ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::attention::geometry::Hidden;
+    use crate::modules::indexing::Gather;
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
     use furiosa_opt_std::runtime::launch;
 

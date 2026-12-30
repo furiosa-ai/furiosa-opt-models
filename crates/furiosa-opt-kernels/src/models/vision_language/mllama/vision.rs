@@ -1,12 +1,13 @@
 //! Tiled image encoding with intermediate features projected into language width.
 use super::*;
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::{Gelu, Tanh};
 use crate::functional::attention::sequence::Sum;
-use crate::functional::convolution::image::{Grid, Mask, Merge, Pad};
-use crate::functional::normalization::adaptive::gated;
+use crate::functional::convolution::image::Grid;
 use crate::models::encoder::Unpositioned;
+use crate::modules::activation::{Gelu, Tanh};
+use crate::modules::diffusion::gated;
+use crate::modules::elementwise::Add;
+use crate::modules::image::{Mask, Merge, Pad};
 use crate::modules::linear::Affine;
 use crate::modules::normalization::LayerNorm;
 use crate::modules::residual::Weighted;

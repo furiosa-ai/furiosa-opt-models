@@ -3,8 +3,7 @@
 
 use crate::Module;
 use crate::functional::activation::elementwise::Flat;
-use crate::functional::activation::elementwise::cast::Convert;
-use crate::functional::activation::elementwise::multiply::QueryScale;
+use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::RowGroups;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::linear::Groups;
@@ -153,7 +152,7 @@ impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotate
 }
 
 /// Query and key head rows as attention projects them, for `Group` heads per key/value head.
-type HeadRows<Rows, Slice, Group, Head> =
+pub(crate) type HeadRows<Rows, Slice, Group, Head> =
     Live<DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Head]>, Rows>;
 
 /// Head rows of `input`, a rotation shared by every row turning the first `Rotated` features.
@@ -169,8 +168,7 @@ pub(crate) fn rotate_rows<
     rotation: &Rotation<Rotated, Chip>,
 ) -> HbmTensor<Out, Chip, m![{ Heads }, Head]>
 where
-    Convert<Out>:
-        Module<HeadTile<Heads, Head, bf16, Chip>, Output = HeadTile<Heads, Head, Out, Chip>>,
+    bf16: ConvertTo<Out>,
 {
     const {
         assert!(
@@ -334,7 +332,7 @@ where
     > = unsafe { output.reshape() };
     // SAFETY: join the existing consecutive halves without changing their scalar type.
     let heads: HeadTile<Heads, Head, bf16, Chip> = unsafe { heads.reshape() };
-    let heads = Convert::<Out>::default().forward(device, heads);
+    let heads = <bf16 as ConvertTo<Out>>::convert_to(device, heads);
     // SAFETY: recover the same consecutive halves after element conversion.
     let mut heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
         unsafe { heads.reshape() };
@@ -708,67 +706,55 @@ pub mod group {
 
 /// Each live row's queries times the FP32 temperature of its own position, rounded to BF16 once;
 /// the keys, and so the cache, keep their values.
-impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
-    crate::Module<(
-        (HeadRows<Rows, Slice, Query, Head>, K),
-        &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-    )> for QueryScale
-{
-    type Output = (HeadRows<Rows, Slice, Query, Head>, K);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((query, key), factors): (
-            (HeadRows<Rows, Slice, Query, Head>, K),
-            &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
-        ),
-    ) -> Self::Output {
-        type Grouped<Rows, Query, Head> = m![{ Groups<Rows> }, Query, Head];
-        let factors = contramap::<
-            DmTensor<f32, Chip, Cluster, Slice, m![{ Groups<Rows> }, 1 # 8]>,
-            { Transport::Tdma },
-            (),
+pub fn scale_live_queries<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>(
+    device: &mut Device,
+    (query, key): (HeadRows<Rows, Slice, Query, Head>, K),
+    factors: &HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
+) -> (HeadRows<Rows, Slice, Query, Head>, K) {
+    type Grouped<Rows, Query, Head> = m![{ Groups<Rows> }, Query, Head];
+    let factors = contramap::<
+        DmTensor<f32, Chip, Cluster, Slice, m![{ Groups<Rows> }, 1 # 8]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, factors);
+    let rows = query
+        .value()
+        .view()
+        .relabel::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>();
+    let mut scaled: DmTensor<bf16, Chip, Cluster, Slice, Grouped<Rows, Query, Head>> =
+        DmTensor::new();
+    for group in 0..query.count::<Lanes<Rows>>() {
+        type Place<Rows, Query, Head> = m![{ Layout<Rows>::SelectedMut }, Query, Head];
+        let factor = contramap::<
+            VrfTensor<f32, Chip, Cluster, Slice, m![1 # 8]>,
+            { Transport::Direct(Tu::Sub) },
+            Packets<m![1], m![1 # 8]>,
             _,
-        >(device, factors);
-        let rows = query
-            .value()
-            .view()
-            .relabel::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>();
-        let mut scaled: DmTensor<bf16, Chip, Cluster, Slice, Grouped<Rows, Query, Head>> =
-            DmTensor::new();
-        for group in 0..query.count::<Lanes<Rows>>() {
-            type Place<Rows, Query, Head> = m![{ Layout<Rows>::SelectedMut }, Query, Head];
-            let factor = contramap::<
-                VrfTensor<f32, Chip, Cluster, Slice, m![1 # 8]>,
-                { Transport::Direct(Tu::Sub) },
-                Packets<m![1], m![1 # 8]>,
-                _,
-            >(
-                &mut *device,
-                factors.view().tile::<Groups<Rows>, 1, m![
-                    { Layout<Rows>::Selected }, 1 # 8
+        >(
+            &mut *device,
+            factors.view().tile::<Groups<Rows>, 1, m![
+                { Layout<Rows>::Selected }, 1 # 8
+            ]>(group),
+        );
+        map(
+            &mut *device,
+            Map::<
+                DmTensor<bf16, Chip, Cluster, Slice, Place<Rows, Query, Head>>,
+                Packets<m![Query, Head / 8], m![Head % 8]>,
+            >::on(|x| x.narrow().mul(&factor).widen()),
+            (
+                rows.clone().tile::<Groups<Rows>, 1, m![
+                    { Layout<Rows>::Selected }, Query, Head
                 ]>(group),
-            );
-            map(
-                &mut *device,
-                Map::<
-                    DmTensor<bf16, Chip, Cluster, Slice, Place<Rows, Query, Head>>,
-                    Packets<m![Query, Head / 8], m![Head % 8]>,
-                >::on(|x| x.narrow().mul(&factor).widen()),
-                (
-                    rows.clone().tile::<Groups<Rows>, 1, m![
-                        { Layout<Rows>::Selected }, Query, Head
-                    ]>(group),
-                    scaled
-                        .view_mut()
-                        .tile::<Groups<Rows>, 1, Place<Rows, Query, Head>>(group),
-                ),
-            );
-        }
-        let value = scaled.relabel();
-        (query.with(value), key)
+                scaled
+                    .view_mut()
+                    .tile::<Groups<Rows>, 1, Place<Rows, Query, Head>>(group),
+            ),
+        );
     }
+    let value = scaled.relabel();
+    (query.with(value), key)
 }
 
 #[derive(Clone, Debug)]

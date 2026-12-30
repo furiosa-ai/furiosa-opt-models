@@ -1,7 +1,7 @@
 use super::partition::Geometry;
 use super::{Attended, Cache, Paged, Windowed, shard};
 use crate::Module;
-use crate::functional::activation::elementwise::cast::Convert;
+use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
@@ -82,8 +82,7 @@ impl<
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 where
-    Convert<bf16>:
-        Module<CacheTile<Heads, Head, D, Chip>, Output = CacheTile<Heads, Head, bf16, Chip>>,
+    D: ConvertTo<bf16>,
 {
     type Output = Query<Queries, Head, Chip>;
 
@@ -146,7 +145,7 @@ where
                         Lengths::<m![BlockIndex], _>::new(&lengths, 0),
                     ),
                 );
-                let in_dm = Convert::<bf16>::default().forward(device, in_dm);
+                let in_dm = D::convert_to(device, in_dm);
                 // Two consecutive blocks fill each shard's 32 token slots.
                 // SAFETY: two consecutive blocks fill each shard's 32 token slots.
                 let in_dm: DmTensor<

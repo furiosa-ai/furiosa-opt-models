@@ -1,19 +1,13 @@
-use std::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::Attention;
-use super::chunks::Query;
-use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
+use super::chunks::{Cache, Chunks, Epoch, Query, Record, Run, Runs, SlotTable};
 use crate::Module;
-use crate::functional::embedding::gather::Gather;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
-use crate::tensor::cache::Block;
-use crate::tensor::cache::KeyValue;
-use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::scalar::Value;
 use causal::causal_block;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
 mod causal;
 mod fresh;
@@ -916,7 +910,7 @@ pub(super) fn attend<
         Input<'_, KvHeads, Groups, Head, All, W>,
         &Epoch<'_, Sequences, W>,
     ),
-    pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+    pool: Layer<&Blocks<KvHeads, Head>>,
     output: &mut Output<KvHeads, Groups, Head, All>,
     ((boundary, state), keeps): ((&H, &mut S), usize),
 ) where
@@ -997,7 +991,7 @@ fn grouped<
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
     (pool, output): (
-        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        Layer<&Blocks<KvHeads, Head>>,
         &mut Output<KvHeads, Groups, Head, All>,
     ),
     (runs, last): Committed<'_, KvHeads, Head, W>,
@@ -1116,7 +1110,7 @@ fn attend_pairs<
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
     (pool, output): (
-        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        Layer<&Blocks<KvHeads, Head>>,
         &mut Output<KvHeads, Groups, Head, All>,
     ),
     ((runs, last), record): (Committed<'_, KvHeads, Head, W>, Record),
@@ -1191,7 +1185,7 @@ fn fold_history<
 >(
     context: &mut Device,
     input: &Input<'_, KvHeads, Groups, Head, All, W>,
-    pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+    pool: Layer<&Blocks<KvHeads, Head>>,
     (wide, (runs, last)): (Run, Committed<'_, KvHeads, Head, W>),
     (queries, carry, running): (
         &history::Group<KvHeads, Groups, Head, T>,
@@ -1407,7 +1401,8 @@ mod tests {
     use super::super::chunks::{self, Words};
     use super::*;
     use crate::tensor::cache::{Blocks, Layer};
-    use crate::tensor::live::{Rows, tests::count};
+    use crate::tensor::live::Rows;
+    use crate::tensor::live::tests::count;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     axes![KvHeads = 8, Groups = 4, Pairs = 2, Head = 128, Windows = 80];
@@ -1467,13 +1462,10 @@ mod tests {
                 },
                 &Epoch::new(&chunk.work, 0),
             ),
-            (
-                &Gather,
-                Layer {
-                    blocks: &*blocks,
-                    entry: 0,
-                },
-            ),
+            Layer {
+                blocks: &*blocks,
+                entry: 0,
+            },
             output,
             ((&super::super::Idle, &mut ()), 0),
         );

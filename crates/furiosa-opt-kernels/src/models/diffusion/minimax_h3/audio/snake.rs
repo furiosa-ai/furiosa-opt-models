@@ -1,19 +1,21 @@
 //! SnakeBeta over the fixed-point copy of an up-sampled signal: `u + sin^2(alpha u) / beta`, with
 //! the sine argument reduced to one period exactly in fixed point.
-use core::borrow::Borrow;
-use core::f32::consts::TAU;
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
-use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
-use super::transpose::INTEGER;
 use crate::Module;
+use crate::functional::convolution::frames::{
+    Blocked, Blocks, Doubled, Frames, Pads, Phase, Row, Stereo, Upsampled, Window,
+};
+use crate::functional::convolution::transpose::{INTEGER, UpBand};
+use crate::functional::convolution::{DownBand, frames};
+use crate::modules::convolution::{Convolution, ConvolutionTranspose};
 use crate::primitives::hardware::ve::{Packets, cos_first};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
+use core::borrow::Borrow;
+use core::f32::consts::TAU;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.
@@ -86,5 +88,73 @@ where
             ),
             (fixed.view(), fixed.view(), ()),
         )
+    }
+}
+
+/// `down(snake(up(x)))` by two from checkpoint `upsample.filter`, `downsample.lowpass.filter` and
+/// `act`: `input` repeats its edge samples over its padding rows, the result's are zero.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct AntiAliased<
+    C: AxisName,
+    X: M = Chip,
+    U = UpBand<X>,
+    D = DownBand<X>,
+    I = HbmTensor<i32, X, m![C]>,
+    F = HbmTensor<f32, X, m![C]>,
+> {
+    pub up: ConvolutionTranspose<U, (), 2>,
+    pub snake: Snake<C, X, I, F>,
+    pub down: Convolution<D, (), 2>,
+}
+
+impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Doubled, X: M, U, B, I, F>
+    Module<&'x Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+where
+    U: Borrow<UpBand<X>>,
+    B: Borrow<DownBand<X>>,
+    I: Borrow<HbmTensor<i32, X, m![C]>>,
+    F: Borrow<HbmTensor<f32, X, m![C]>>,
+{
+    type Output = Frames<bf16, C, S, X>;
+
+    fn forward(&self, device: &mut Device, input: &'x Frames<D, C, S, X>) -> Self::Output {
+        const {
+            assert!(
+                S::Twice::SIZE == 2 * S::SIZE
+                    && S::Twice::BLOCK == 2 * S::BLOCK
+                    && S::Twice::SAMPLES == 2 * S::SAMPLES
+            )
+        };
+        let fixed = self.up.forward(&mut *device, input);
+        let activated = self.snake.forward(&mut *device, &fixed);
+        // SAFETY: two phases of a block's rows are the doubled span's rows of that block.
+        let activated: Blocked<bf16, C, S::Twice, X> = unsafe { activated.reshape() };
+        let mut upsampled = Frames::<bf16, C, S::Twice, X>::new();
+        frames::store::<_, _, S::Twice, _>(&mut *device, &activated, &mut upsampled);
+        frames::Edge::fill(&mut *device, &mut upsampled, 2 * S::SAMPLES);
+        let filtered = self
+            .down
+            .forward(&mut *device, (&upsampled, PhantomData::<S>));
+        let mut output = Frames::<bf16, C, S, X>::new();
+        frames::store::<_, _, S, _>(&mut *device, &filtered, &mut output);
+        frames::Zero::fill(&mut *device, &mut output, S::SAMPLES);
+        output
+    }
+}
+
+/// Residual branches receive a reference to their input, which may already borrow its frame.
+impl<'x, 'a, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Doubled, X: M, U, B, I, F>
+    Module<&'x &'a Frames<D, C, S, X>> for AntiAliased<C, X, U, B, I, F>
+where
+    U: Borrow<UpBand<X>>,
+    B: Borrow<DownBand<X>>,
+    I: Borrow<HbmTensor<i32, X, m![C]>>,
+    F: Borrow<HbmTensor<f32, X, m![C]>>,
+{
+    type Output = Frames<bf16, C, S, X>;
+
+    fn forward(&self, device: &mut Device, input: &'x &'a Frames<D, C, S, X>) -> Self::Output {
+        self.forward(device, *input)
     }
 }

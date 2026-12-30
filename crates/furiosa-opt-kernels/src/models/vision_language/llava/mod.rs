@@ -8,9 +8,9 @@
 use crate::Module;
 use crate::functional::attention::gqa::Read;
 use crate::functional::attention::table::Offset;
-use crate::functional::embedding::gather::Gather;
 use crate::functional::rotary::Rotation;
-use crate::functional::shape::Reshape;
+use crate::modules::indexing::Gather;
+use crate::modules::shape::Reshape;
 use crate::modules::{attention, language as text, multimodal};
 use crate::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;

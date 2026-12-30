@@ -2,11 +2,11 @@
 
 use super::language::Hidden;
 use crate::Module;
-use crate::functional::activation::Gelu;
-use crate::functional::activation::elementwise::cast::Convert as Cast;
-use crate::functional::embedding::gather::Gather;
 use crate::models::encoder::clip::vision;
+use crate::modules::activation::Gelu;
+use crate::modules::elementwise::Convert as Cast;
 use crate::modules::feedforward::Mlp;
+use crate::modules::indexing::Gather;
 use crate::modules::language::SelectRow;
 use crate::modules::linear::Affine;
 use crate::tensor::memory::Rows;

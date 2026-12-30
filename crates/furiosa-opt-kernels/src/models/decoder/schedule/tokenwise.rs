@@ -28,11 +28,7 @@
 
 use super::launch::Slots;
 use crate::Module;
-use crate::functional::activation::SwiGlu;
-use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention::full::paged::Retained;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::query;
 use crate::functional::linear::query::Tile;
 use crate::functional::linear::query::group::{Group, TilePair, Tiles};
@@ -47,8 +43,11 @@ use crate::models::decoder::{
     Capacity, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden as Width,
     KvHeads, QueryHeads, Reach, Sequences, qwen3,
 };
+use crate::modules::activation::SwiGlu;
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
+use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
+use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::{Backbone, Call, Classifier, Selected};
 use crate::modules::linear::query::{Launch, Next};
 use crate::modules::lora::States;
@@ -850,7 +849,6 @@ where
                 pool: pool.read(),
                 key: &places.stored.retained.0,
                 value: &places.stored.retained.1,
-                read: &stage.read,
             };
             let rows = (&places.stored.queries, &history, &context.read);
             // The down projection's first panel lands while the attention's last history is in

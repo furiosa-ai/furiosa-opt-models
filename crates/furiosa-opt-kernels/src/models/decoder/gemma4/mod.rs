@@ -5,17 +5,18 @@
 //!   and every default are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::activation::elementwise::{add, multiply};
-use crate::functional::activation::{NewGelu, Tanh, swiglu};
+use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
 use crate::functional::attention::table::History;
-use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::fp8::ChannelScaled;
 use crate::models::decoder;
+use crate::modules::activation::{NewGelu, Tanh};
+use crate::modules::elementwise::Add;
+use crate::modules::indexing::Scatter;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::{RmsNorm, UnitRmsNorm};
 use crate::modules::rotary::Rotary;
-use crate::modules::{attention, language, transformer};
+use crate::modules::{attention, elementwise, language, transformer};
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
@@ -42,7 +43,7 @@ pub type Model<const S: usize = SLIDING, const F: usize = FULL> = Gemma4ForCausa
     (),
     decoder::FeedForward<Nvfp4<Hidden, Intermediate>, NewGelu, Nvfp4<Intermediate, Hidden>>,
     RmsNorm<Hidden>,
-    add::Add,
+    Add,
     Scale,
     Head<Vocabulary, Hidden>,
     S,
@@ -346,7 +347,7 @@ type Nvfp4<In, Out> = Affine<
     (),
 >;
 
-type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
+type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
 type Chip = m![1];
 

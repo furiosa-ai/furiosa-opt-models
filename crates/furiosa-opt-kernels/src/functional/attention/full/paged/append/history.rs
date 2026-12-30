@@ -1,10 +1,7 @@
 use super::*;
-use crate::Module;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::gather::{Prefix, Read};
+use crate::functional::embedding::gather::{Prefix, Read, gather_heads, gather_prefix};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
-
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
 use std::marker::PhantomData;
@@ -150,7 +147,7 @@ pub(crate) type TailMask<KvHeads, Groups> =
 pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
     context: &mut Device,
     input: (
-        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        Layer<&Blocks<KvHeads, Head>>,
         &HbmTensor<i32, Chip, m![Cache / Block]>,
         &Value,
     ),
@@ -164,12 +161,11 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
         Cluster<KvHeads>,
         DmSlices<KvHeads>,
         m![Block, KeyValue, Head],
-    > = Module::forward(
-        pool.0,
+    > = gather_prefix(
         &mut *context,
         Prefix {
             read: Read {
-                pool: pool.1,
+                pool: pool,
                 indices: entries,
                 output: PhantomData,
             },
@@ -205,15 +201,14 @@ pub(crate) fn last_panel<KvHeads: AxisName, Head: AxisName>(
 /// length is staged for it.
 pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>(
     context: &mut Device,
-    (table, pool): (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)),
+    (table, pool): (&Table<W>, Layer<&Blocks<KvHeads, Head>>),
     at: usize,
 ) -> InDm<KvHeads, Head, P> {
     // A whole block lies below h, so every gathered row is committed history.
-    Module::forward(
-        pool.0,
+    gather_heads(
         context,
         Read {
-            pool: pool.1,
+            pool: pool,
             indices: &block_entries::<P, W>(table, at),
             output: PhantomData,
         },
@@ -223,16 +218,15 @@ pub(crate) fn gathered<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>
 /// History block `at` of width `P` up to the history's `length`: the rows past it are unspecified.
 pub(crate) fn gathered_prefix<P: Panel, KvHeads: AxisName, Head: AxisName, W: AxisName>(
     context: &mut Device,
-    (table, pool, length): (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>), &Value),
+    (table, pool, length): (&Table<W>, Layer<&Blocks<KvHeads, Head>>, &Value),
     at: usize,
 ) -> InDm<KvHeads, Head, P> {
     // The prefix reads committed history only; the table stays readable past it.
-    Module::forward(
-        pool.0,
+    gather_prefix(
         context,
         Prefix {
             read: Read {
-                pool: pool.1,
+                pool: pool,
                 indices: &block_entries::<P, W>(table, at),
                 output: PhantomData,
             },
@@ -390,7 +384,7 @@ pub(crate) fn fold_block<
 >(
     context: &mut Device,
     attention: &Attention<KvHeads, Groups, Head>,
-    input: (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)),
+    input: (&Table<W>, Layer<&Blocks<KvHeads, Head>>),
     at: usize,
     query: &Group<KvHeads, Groups, Head, T>,
     state: (

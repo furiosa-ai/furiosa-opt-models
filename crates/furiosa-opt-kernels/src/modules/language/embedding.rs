@@ -1,12 +1,12 @@
 //! Input embeddings that add segment, position, condition or n-gram features to token embeddings.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::attention::table::{ByteOffset, Offset};
+use crate::functional::attention::table::Offset;
 use crate::functional::embedding;
-use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::{Ids, Launch, Vectors, reorder};
 use crate::functional::normalization::Spread;
+use crate::modules::elementwise::Add;
+use crate::modules::indexing::{ByteOffset, Gather};
 use crate::primitives::hardware::layout::Packets;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;

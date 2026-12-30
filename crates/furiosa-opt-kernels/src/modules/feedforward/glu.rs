@@ -2,11 +2,11 @@
 //! product.
 
 use crate::Module;
-use crate::functional::activation::Silu;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::linear::rows::{KeptOutputs, panels};
 use crate::functional::linear::sharded::Sharded;
+use crate::modules::activation::Silu;
+use crate::modules::elementwise::Multiply;
 use crate::modules::linear::Affine;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
@@ -100,12 +100,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functional::activation::Silu;
     use crate::functional::activation::swiglu::Intermediate;
     use crate::functional::activation::swiglu::tests::{inputs, oracle, weights};
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::linear::Groups;
     use crate::functional::normalization::Spread;
+    use crate::modules::activation::Silu;
     use crate::tensor::Chip;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};

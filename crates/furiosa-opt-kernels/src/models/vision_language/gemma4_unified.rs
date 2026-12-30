@@ -13,7 +13,7 @@
 //!   `model.embed_vision.*`, `model.embed_audio.*`, the language model ignored.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
+use crate::modules::elementwise::Add;
 use crate::modules::language::Factorized;
 use crate::modules::linear::{Affine, Linear};
 use crate::modules::multimodal::{self, Coordinate};

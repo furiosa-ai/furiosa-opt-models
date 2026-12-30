@@ -8,13 +8,12 @@
 
 use crate::Module;
 use crate::functional::attention::gqa::{Cache, Read};
-use crate::functional::attention::table::{BlockIndex, ByteOffset};
+use crate::functional::attention::table::BlockIndex;
 use crate::functional::embedding::Ids;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::{Scatter, Store};
 use crate::functional::normalization::Spread;
 use crate::functional::rotary::Rotation;
 use crate::modules::attention;
+use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};
 use crate::modules::language::{Argmax, Embedding, Greedy};
 use crate::modules::linear::{Affine, Linear};
 use crate::modules::rotary::Rotary;

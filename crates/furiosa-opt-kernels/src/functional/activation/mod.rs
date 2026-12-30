@@ -1,24 +1,16 @@
 //! Activation functions, each one function of one element, the gated MLP's SwiGLU, and the
 //! elementwise arithmetic they share.
 
-use crate::Module;
 use crate::functional::attention::packed::Timestep;
 use crate::functional::normalization::Spread;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
-use crate::tensor::memory::Transfer;
 use elementwise::{Flat, Registers, Rows, Window};
 use furiosa_opt_std::prelude::*;
-pub use softplus::Softplus;
 
 pub mod elementwise;
 pub mod softplus;
 pub mod swiglu;
-
-/// `silu(gate) * up` of rows packed as their gate features followed by their up features.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct SwiGlu;
 
 /// Elementwise activation selected by a model's configuration.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,187 +29,133 @@ pub enum Activation {
 
 type FlatE<E> = m![{ Symbol<Flat<E>> }];
 
-/// max(x, 0) on a single-chip tensor or arbitrary DM layout.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Relu;
-
-impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
-        todo!("NPU rectified linear unit")
-    }
+/// `x * sigmoid(1.702 * x)`.
+pub fn quick_gelu<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    S: M + 'static,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.stash().mul(1.702_f32).sigmoid().mul1(Stash)),
+            input.view(),
+        )
+    })
 }
 
-/// x * sigmoid(1.702 * x) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
-pub struct QuickGelu;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for QuickGelu
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    /// Each window's `x * sigmoid(1.702 x)` in FP32, `x` held in the stash.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.stash().mul(1.702_f32).sigmoid().mul1(Stash)),
-                input.view(),
-            )
-        })
-    }
+/// The Gaussian error linear unit.
+pub fn gelu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            input.view(),
+        );
+        let erf = map(
+            &mut *device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.mul(core::f32::consts::FRAC_1_SQRT_2).erf()),
+            input.view(),
+        );
+        zip_with(
+            device,
+            ZipWith::<Rows<f32, S, Chips>>::on(|erf, x| erf.add(1_f32).mul(x).mul1(0.5_f32)),
+            (erf.view(), &source),
+        )
+    })
 }
 
-/// Exact x * Phi(x) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
-pub struct Gelu;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Gelu
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    /// Each window's `x / 2 * (1 + erf(x / sqrt(2)))` in FP32, in two DM round trips: the error
-    /// function, then its product with `x`.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            let source = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
-                &mut *device,
-                input.view(),
-            );
-            let erf = map(
-                &mut *device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.mul(core::f32::consts::FRAC_1_SQRT_2).erf()),
-                input.view(),
-            );
-            zip_with(
-                device,
-                ZipWith::<Rows<f32, S, Chips>>::on(|erf, x| erf.add(1_f32).mul(x).mul1(0.5_f32)),
-                (erf.view(), &source),
-            )
-        })
-    }
+/// The tanh approximation of GELU.
+pub fn new_gelu<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    S: M + 'static,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| new_gelu_rows(device, &input))
 }
 
-/// Tanh GELU approximation on a single-chip tensor, with coefficient 0.044715.
-#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
-pub struct NewGelu;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for NewGelu
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| new_gelu_rows(device, &input))
-    }
+/// `x * sigmoid(x)`.
+pub fn silu<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+            input.view(),
+        )
+    })
 }
 
-/// x * sigmoid(x), preserving any input chip mapping.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Silu;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Silu
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
-                input.view(),
-            )
-        })
-    }
+/// The logistic function.
+pub fn sigmoid<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.sigmoid()),
+            input.view(),
+        )
+    })
 }
 
-/// 1 / (1 + exp(-x)), preserving any input chip mapping.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
-pub struct Sigmoid;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
-    Module<&HbmTensor<D, Chips, S>> for Sigmoid
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.sigmoid()),
-                input.view(),
-            )
-        })
-    }
-}
-
-/// Hyperbolic tangent on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend, Transfer)]
-pub struct Tanh;
-
-impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, S>> for Tanh
-{
-    type Output = HbmTensor<D, Chips, S>;
-
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            map(
-                device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.tanh()),
-                input.view(),
-            )
-        })
-    }
+/// The hyperbolic tangent.
+pub fn tanh<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>(
+    device: &mut Device,
+    input: &HbmTensor<D, Chips, S>,
+) -> HbmTensor<D, Chips, S> {
+    Window::<S>::map(device, input, |device, input| {
+        map(
+            device,
+            Map::<Rows<f32, S, Chips>>::on(|x| x.tanh()),
+            input.view(),
+        )
+    })
 }
 
 /// `x * sigmoid(x)` of every row of one launch in feature slices, in FP32, rounded to BF16 once;
 /// the result keeps their live rows.
-impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W, R, Chips>, R>>
-    for Silu
-{
-    type Output = Live<Spread<W, R, Chips>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<Spread<W, R, Chips>, R>,
-    ) -> Self::Output {
-        let value = map(
-            device,
-            Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
-            input.value().view(),
-        );
-        input.with(value)
-    }
+pub fn silu_rows<W: AxisName, R: AxisName, Chips: M + 'static>(
+    device: &mut Device,
+    input: &Live<Spread<W, R, Chips>, R>,
+) -> Live<Spread<W, R, Chips>, R> {
+    let value = map(
+        device,
+        Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
+        input.value().view(),
+    );
+    input.with(value)
 }
 
 /// `bf16(silu(t))` of each timestep's time embedding, FP32 inside and rounded once.
-impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, In]>> for Silu {
-    type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        time: HbmTensorView<'_, f32, Chips, m![Timestep, In]>,
-    ) -> Self::Output {
-        let in_dm = contramap::<
-            DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
-            { Transport::Tdma },
-            (),
-            _,
-        >(device, time);
-        map(
-            device,
-            Map::<Self::Output>::on(|x| x.stash().sigmoid().mul(Stash)),
-            in_dm.view(),
-        )
-    }
+pub fn silu_time<In: AxisName, Chips: M>(
+    device: &mut Device,
+    time: HbmTensorView<'_, f32, Chips, m![Timestep, In]>,
+) -> DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]> {
+    let in_dm = contramap::<
+        DmTensor<f32, Chips, m![2], m![1 # 256], m![Timestep, In]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, time);
+    map(
+        device,
+        Map::<DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>>::on(|x| {
+            x.stash().sigmoid().mul(Stash)
+        }),
+        in_dm.view(),
+    )
 }
 
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))` in FP32 over three DM round trips:
@@ -266,8 +204,8 @@ fn new_gelu_rows<D: CommitScalar<Lane = f32> + FetchCast<f32>, X: M, C: M, S: M,
 
 #[cfg(test)]
 mod tests {
-    use super::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
     use crate::Module;
+    use crate::modules::activation::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

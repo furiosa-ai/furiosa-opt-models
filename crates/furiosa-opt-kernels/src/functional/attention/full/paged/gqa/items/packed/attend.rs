@@ -1,5 +1,6 @@
 use super::*;
 use crate::Module;
+use crate::functional::embedding::gather::gather_prefix;
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::cache::Block;
 
@@ -24,7 +25,7 @@ impl<
         (
             &Packed<KvHeads, Head, Chips>,
             Shape,
-            (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+            Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
         ),
         ((&H, &mut S), usize),
     )> for Attention<KvHeads, Groups, Head>
@@ -44,7 +45,7 @@ where
             (
                 &Packed<KvHeads, Head, Chips>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>),
+                Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
             ),
             ((&H, &mut S), usize),
         ),
@@ -55,7 +56,7 @@ where
             let tables = &items.tables;
             let indices = &row(&tables.entries, wave);
             let read = Read {
-                pool: pool.1,
+                pool: pool,
                 indices,
                 output: PhantomData,
             };
@@ -70,7 +71,7 @@ where
                 Kv,
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
                 Chips,
-            > = pool.0.forward(&mut *context, prefix);
+            > = gather_prefix(&mut *context, prefix);
             // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
             unsafe { in_dm.reshape() }
         };

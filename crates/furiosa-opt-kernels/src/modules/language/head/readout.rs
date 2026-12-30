@@ -2,9 +2,9 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::functional::embedding::scatter::Store;
 use crate::functional::normalization::span::{Fill, Selection, Span};
 use crate::functional::normalization::{Blocked, Spread};
+use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};

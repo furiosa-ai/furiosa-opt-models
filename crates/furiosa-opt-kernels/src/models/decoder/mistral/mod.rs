@@ -1,12 +1,13 @@
 //! Mistral's dense decoder of separate query, key and value projections, sized by its [`CONFIG`];
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::{Silu, swiglu};
+use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
-use crate::functional::embedding::scatter::Scatter;
 use crate::models::decoder;
 use crate::models::decoder::{Config, ProjectedHeads};
+use crate::modules::activation::Silu;
+use crate::modules::elementwise::Add;
+use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear::scaled::TensorScaled;
 use crate::modules::normalization::RmsNorm;

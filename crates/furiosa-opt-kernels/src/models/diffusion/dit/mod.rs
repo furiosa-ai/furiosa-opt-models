@@ -1,11 +1,12 @@
 //! DiT: class-conditioned latent prediction assembled into one device entry.
 
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::{NewGelu, Silu};
-use crate::functional::convolution::image::{Grid, Image, SinCos, Unpatch};
-use crate::functional::normalization::adaptive::gated;
+use crate::functional::convolution::image::{Grid, Image};
+use crate::modules::activation::{NewGelu, Silu};
+use crate::modules::diffusion::gated;
 use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::diffusion::{SplitGates, SplitModulation};
+use crate::modules::elementwise::Add;
+use crate::modules::image::{SinCos, Unpatch};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::vision::Patch;

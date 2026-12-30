@@ -14,12 +14,13 @@ use super::embeddings::Chips;
 use crate::Module;
 use crate::functional::convolution;
 use crate::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
-use crate::functional::convolution::input::Lift;
-use crate::functional::convolution::output::{Lag, Lane, Term, Waveform};
-use crate::functional::convolution::residual::{Mean, Sum};
 use crate::functional::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
 use crate::functional::convolution::{Produced, Reach, Split, transpose};
-use crate::modules::convolution::{AntiAliased, Convolution, ConvolutionTranspose};
+use crate::models::diffusion::minimax_h3::audio::latent::Lift;
+use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
+use crate::models::diffusion::minimax_h3::audio::waveform::{Lag, Lane, Term, Waveform};
+use crate::modules::convolution::residual::{Mean, Sum};
+use crate::modules::convolution::{Convolution, ConvolutionTranspose};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_std::prelude::*;
@@ -27,6 +28,9 @@ pub use input::{C1024, K7};
 // The folded input's output axis must also name the first stage's input axis.
 
 mod bigvgan;
+pub mod latent;
+pub mod snake;
+pub mod waveform;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py
 /// The upstream audio-decoder component contract, bound to the stereo latent geometry below.
@@ -172,7 +176,8 @@ pub type Head<C = Chips, X = Dram> = WaveformHead<
 >;
 
 /// Stereo latent channels, 207 live samples out of 208 allocated in each.
-pub type Input<C = Chips> = crate::functional::convolution::input::Channels<Latent, C>;
+pub type Input<C = Chips> =
+    crate::models::diffusion::minimax_h3::audio::latent::Channels<Latent, C>;
 
 /// Stereo waveform, 165,600 live samples per channel in a 166,400-sample envelope.
 /// Consumers trim each channel to `Samples::SAMPLES`, rather than concatenate padding as audio.
@@ -190,8 +195,8 @@ pub mod input {
 
     use crate::Module;
     use crate::functional::convolution::frames::{Frames, Window, Zero};
-    use crate::functional::convolution::input::Lifted;
     use crate::functional::convolution::{Bias, Coefficients, Produced};
+    use crate::models::diffusion::minimax_h3::audio::latent::Lifted;
     use crate::modules::convolution::Convolution;
     use crate::tensor::memory::{Dram, Memory, Transfer};
     use crate::tensor::{Chip, Parameter};

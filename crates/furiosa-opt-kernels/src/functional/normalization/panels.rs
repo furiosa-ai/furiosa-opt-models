@@ -4,44 +4,14 @@ use super::{Blocked, Chunk, Element, Spread};
 use crate::Module;
 use crate::functional::linear::panels::{Count, FeaturePanels, read, read_heads};
 use crate::functional::rotary::NormalizedHeads;
-use crate::functional::shape::Reshape;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
 /// Projected heads in the feature-block layout read directly by normalization.
 pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
-    HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
+    pub(crate) HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
 );
-
-impl<O, Heads, Head, R, T, C> Module<Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>>
-    for Reshape<m![Heads, Head]>
-where
-    O: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    R: AxisName,
-    T: AxisName,
-    C: M,
-{
-    type Output = Live<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        input: Live<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
-    ) -> Self::Output {
-        const {
-            assert!(O::SIZE == Heads::SIZE * Head::SIZE);
-            assert!(Head::SIZE.is_multiple_of(Chunk::<Head>::SIZE));
-        }
-        let work = input.with(());
-        // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
-        work.with(ProjectedHeads(unsafe {
-            input.into_value().into_inner().reshape()
-        }))
-    }
-}
 
 pub(crate) type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type N<R, T> = Symbol<Count<R, T>>;
@@ -143,6 +113,7 @@ mod tests {
     use crate::functional::linear::rows::panels::blocked;
     use crate::functional::normalization::EPSILON;
     use crate::modules::normalization::UnitRmsNorm;
+    use crate::modules::shape::Reshape;
     use crate::tensor::Parameter;
     use furiosa_opt_std::runtime::launch;
 

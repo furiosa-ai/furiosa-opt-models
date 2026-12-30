@@ -15,14 +15,14 @@ use crate::functional::attention::full::paged::causal::{
     land_positions, load_heads, resident, share_heads, streamed,
 };
 use crate::functional::attention::full::paged::{PagedItems, causal, read_items_shape};
-use crate::functional::embedding::scatter::{Scatter, Store};
-use crate::functional::linear;
 use crate::functional::linear::scale::{encode, encode_by_product, encode_chunks};
 use crate::functional::normalization::Spread;
 use crate::functional::normalization::moments::{inv_norm, square_sum};
 use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
+use crate::modules::collective;
+use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
 use crate::primitives::contramap::{AllGather, Permute};
 use crate::primitives::hardware::layout::Tile;
@@ -108,7 +108,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
         for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
             let half = lookup(device, &hidden, selected, at);
             let half = Store.forward(device, &half);
-            let halves = linear::collective::AllGather::<2>::default().forward(device, &half);
+            let halves = collective::AllGather::<2>::default().forward(device, &half);
             // SAFETY: both chips hold the first half of every row, then the second one.
             let halves = unsafe {
                 halves

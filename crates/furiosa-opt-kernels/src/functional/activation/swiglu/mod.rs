@@ -6,8 +6,6 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
-use crate::Module;
-use crate::functional::activation::SwiGlu;
 use crate::functional::activation::elementwise::Flat;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Interleave;
@@ -15,7 +13,7 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-mod rows;
+pub(crate) mod rows;
 
 /// Intermediate feature axis shared by dense feed-forward implementations.
 #[derive(Clone, Debug)]
@@ -37,24 +35,6 @@ impl<I: AxisName> AxisName for GateUp<I> {
 
 // Gate then up in the packed projection.
 axes![Term = 2];
-
-/// Rows in HBM, a tile of rows at a time; as for rows on chip, the SiLU of the gate rounds to
-/// BF16 before it multiplies the up half.
-impl<'x, I: AxisName, R: AxisName, Chips: M>
-    Module<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
-{
-    type Output = HbmTensor<bf16, Chips, m![R, I]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
-    ) -> HbmTensor<bf16, Chips, m![R, I]> {
-        let mut output = HbmTensor::new();
-        Module::forward(&SwiGlu, device, (input, &mut output));
-        output
-    }
-}
 
 #[derive(Clone, Debug)]
 struct SwiGluVrf<E>(PhantomData<E>);
@@ -81,34 +61,6 @@ struct Run<E>(PhantomData<E>);
 impl<E: M + 'static> AxisName for Run<E> {
     const NAME: Ident = Ident::new("Run");
     const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
-}
-
-impl<
-    'a,
-    'b,
-    D: CommitScalar<Lane = f32> + FetchCast<f32>,
-    Chips: M,
-    Cluster: M,
-    Slice: M,
-    Elem: M + 'static,
->
-    Module<(
-        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-    )> for SwiGlu
-{
-    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (gate, up): (
-            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
-            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
-        ),
-    ) -> Self::Output {
-        swiglu::<{ Tu::Main }, _, _, _, _, _>(device, gate, up)
-    }
 }
 
 pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M>(
@@ -284,6 +236,7 @@ pub(crate) mod tests {
     use crate::Module;
     use crate::functional::attention::geometry::Hidden;
     use crate::functional::normalization;
+    use crate::modules::activation::SwiGlu;
     use crate::modules::feedforward::Mlp;
     use crate::modules::linear::Linear;
     use crate::tensor::live::Rows;

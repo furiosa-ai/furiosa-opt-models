@@ -1,12 +1,10 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
 use super::{Embedding, Linear, Mask, Norm, Positions};
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Scale;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::models::encoder::Unpositioned;
 use crate::modules::attention::{self, relative};
+use crate::modules::elementwise::{Add, Scale};
+use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::{language, transformer};
 use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;

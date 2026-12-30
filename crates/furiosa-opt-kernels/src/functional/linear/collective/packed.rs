@@ -1,11 +1,9 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use super::{AllReduce, ChipMap, rounds};
-use crate::Module;
-use crate::functional::activation::elementwise::add::Add;
+use super::{ChipMap, rounds};
+use crate::functional::activation::elementwise::add::add_interleaved;
 use crate::functional::activation::elementwise::cast::convert;
 use crate::functional::linear::panels::Count;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Term;
 use crate::primitives::{Transport, contramap};
@@ -17,30 +15,22 @@ pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     Live<Hidden<R, W, N>, R, B>,
 );
 
-impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Module<Live<Hidden<R, W, N>, R, B>>
-    for AllReduce<N>
-{
-    type Output = Partial<R, W, B, N>;
-
-    fn forward(&self, _: &mut Device, input: Live<Hidden<R, W, N>, R, B>) -> Self::Output {
-        Partial(input)
-    }
+/// The chips' partial rows, whose sum [`add_partial`] takes with the residual.
+pub fn reduce_packed<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
+    _: &mut Device,
+    input: Live<Hidden<R, W, N>, R, B>,
+) -> Partial<R, W, B, N> {
+    Partial(input)
 }
 
 /// Residual and partial operands must share the same prefix block count; `residual` supplies it.
-impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Module<(&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>)> for Add
-{
-    type Output = Live<Hidden<R, W, N>, R, B>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (residual, partial): (&'x Live<Hidden<R, W, N>, R, B>, &'z Partial<R, W, B, N>),
-    ) -> Self::Output {
-        let work = residual.with((residual.value(), partial.0.value()));
-        residual.with(add_packed(device, &work))
-    }
+pub fn add_partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
+    device: &mut Device,
+    residual: &Live<Hidden<R, W, N>, R, B>,
+    partial: &Partial<R, W, B, N>,
+) -> Live<Hidden<R, W, N>, R, B> {
+    let work = residual.with((residual.value(), partial.0.value()));
+    residual.with(add_packed(device, &work))
 }
 
 type Tile = Rows<32>;
@@ -52,7 +42,7 @@ type Elements<W> = m![Tile % 4, W % 128];
 type Time<W> = m![Tile % 4, W % 128 / 8];
 type Lanes<W> = m![W % 8];
 type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
-type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+pub(crate) type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 
 /// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
 fn add_packed<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>(
@@ -102,7 +92,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         >(&mut *device, tile.view());
         #[unroll]
         for round in 0..const { rounds(N) } {
-            sum = AllReduce::<N>::round(device, sum, round);
+            sum = super::round::<N, _, _, _>(device, sum, round);
         }
         let rounded: Packed<bf16, W, N> = convert(device, sum);
         let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(
@@ -110,9 +100,10 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
             residual.tile::<m![{ Passes<R> }], 1, RowTile<R, W>>(pass),
         );
         let added: Packed<bf16, W, N> =
-            Add::of::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _, _>(
+            add_interleaved::<m![Tile % 4], m![W % 128 / 8], Lanes<W>, Term, _, _, _, _, _>(
                 device,
-                (&residual, &rounded),
+                &residual,
+                &rounded,
                 (),
             );
         // SAFETY: the output keeps the same row-major order as the input.

@@ -2,10 +2,10 @@
 //! the image encoder, and their pairwise logits.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-use crate::functional::activation::QuickGelu;
-use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention::Attention;
 use crate::functional::attention::table::Offset;
+use crate::modules::activation::QuickGelu;
+use crate::modules::elementwise::Add;
 use crate::modules::language::Lookup;
 use crate::modules::language::{self, FeatureHead, Readout};
 use crate::modules::linear::Coefficients;

@@ -1,7 +1,9 @@
-//! The gated residual: a branch, times a gate, added to the residual stream.
+//! A sum whose second term a gate scales.
 
 use crate::Module;
+use crate::functional::activation::elementwise::add::add_gated;
 use crate::functional::convolution::image::Vector;
+use crate::primitives::hardware::layout::Single;
 use crate::tensor::memory::{Rows, Transfer};
 use furiosa_opt_std::prelude::*;
 
@@ -40,5 +42,28 @@ impl<D: Scalar, W: AxisName, R: AxisName>
         ),
     ) -> Self::Output {
         todo!("NPU residual addition with a broadcast scalar gate")
+    }
+}
+
+/// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out.
+impl<W: AxisName, R: AxisName, Chips: M>
+    Module<(
+        &HbmTensor<f32, Chips, m![R, W]>,
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &HbmTensor<f32, Chips, m![Single, W]>,
+    )> for Add
+{
+    type Output = HbmTensor<f32, Chips, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, branch, gate): (
+            &HbmTensor<f32, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<f32, Chips, m![Single, W]>,
+        ),
+    ) -> Self::Output {
+        add_gated(device, input, branch, gate)
     }
 }

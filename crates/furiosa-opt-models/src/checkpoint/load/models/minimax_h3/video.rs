@@ -7,7 +7,6 @@ use crate::checkpoint::load::quantization::round_f32;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::functional::activation::SwiGlu;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::input::{
     BiasLayout as InputBiasLayout, Folded, Layout as InputLayout,
 };
@@ -21,6 +20,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     AttentionWidth, EPSILON, HeadWidth, Heads, Hidden, Parts, Rotated, VideoDecoder,
     VideoEmbedding, VideoLayer,
 };
+use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::attention;
 use furiosa_opt_kernels::modules::feedforward::Mlp;
 use furiosa_opt_kernels::modules::linear::{Affine, PerHead};

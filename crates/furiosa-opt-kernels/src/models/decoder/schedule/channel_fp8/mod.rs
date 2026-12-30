@@ -3,17 +3,15 @@
 
 use crate::Module;
 use crate::functional::F32;
-use crate::functional::activation::Silu;
-use crate::functional::activation::elementwise::add::Add;
-use crate::functional::activation::elementwise::multiply::Multiply;
 use crate::functional::attention::full;
-use crate::functional::embedding::gather::Gather;
-use crate::functional::embedding::scatter::Scatter;
 use crate::models::decoder;
 use crate::models::decoder::schedule::serve::{Axes, Norm, SCALE};
 use crate::models::decoder::{Head, KvHeads};
+use crate::modules::activation::Silu;
 use crate::modules::attention::{Cached, Projection};
+use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
+use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;

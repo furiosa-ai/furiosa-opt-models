@@ -2,7 +2,7 @@
 
 use super::{EPSILON, Hidden};
 use crate::Module;
-use crate::functional::normalization::adaptive::gated;
+use crate::modules::diffusion::gated;
 use crate::modules::linear::{Affine, Unrounded};
 use crate::modules::normalization::LayerNorm;
 use crate::primitives::hardware::layout::Single;

@@ -4,10 +4,15 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+pub mod activation;
 pub mod attention;
+pub mod collective;
 pub mod convolution;
 pub mod diffusion;
+pub mod elementwise;
 pub mod feedforward;
+pub mod image;
+pub mod indexing;
 pub mod language;
 pub mod linear;
 pub mod lora;
@@ -16,5 +21,6 @@ pub mod normalization;
 pub mod recurrent;
 pub mod residual;
 pub mod rotary;
+pub mod shape;
 pub mod transformer;
 pub mod vision;

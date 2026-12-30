@@ -3,13 +3,13 @@
 //! - The weights hold for [`Pixels`] of any extent; the defaults are the encoder and decoder of
 //!   RGB pixels and four latent channels.
 
-use crate::functional::activation::Silu;
-use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention;
 use crate::functional::convolution::image::Image;
 use crate::functional::convolution::{Bias, Spatial};
+use crate::modules::activation::Silu;
 use crate::modules::attention::Full;
 use crate::modules::convolution::{Convolution, Flatten, Restore, Upsample};
+use crate::modules::elementwise::Add;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::GroupNorm;
 use crate::modules::{convolution, language, residual};

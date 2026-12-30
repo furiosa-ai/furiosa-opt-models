@@ -835,7 +835,7 @@ where
         device: &mut Device,
         time: &'x HbmTensor<f32, X, m![R, 1 # 8]>,
     ) -> Self::Output {
-        use crate::functional::activation::Silu;
+        use crate::modules::activation::Silu;
         type Each = m![Strip % 32 # 256];
         type Tiles<X> = DmTensor<f32, X, Half, Each, m![Part, Frequency]>;
         let frequencies: &HbmTensor<f32, X, m![Frequency]> = self.frequencies.borrow();

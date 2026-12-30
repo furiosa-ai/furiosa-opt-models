@@ -4,10 +4,10 @@
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::functional::activation::elementwise::multiply::Scale;
 use furiosa_opt_kernels::models::decoder::gemma4::windowed::{ByKey, ForCausalLM};
 use furiosa_opt_kernels::models::decoder::gemma4::{Layers, ScaledEmbedding, ScaledLayer};
 use furiosa_opt_kernels::models::decoder::rows::Together;
+use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::{Embedding, Readout};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
