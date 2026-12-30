@@ -131,19 +131,20 @@ async fn attends_rows_whose_first_waves_are_empty() {
     let blocks = (0..HISTORIES)
         .flat_map(|history| (0..LONG / Block::SIZE).map(move |block| (history, block)))
         .chain((HISTORIES..HISTORIES + Row::SIZE / 2).map(|history| (history, 0)));
-    let mut tokens = Vec::new();
-    for (history, block) in blocks {
-        let values = (0..Record::SIZE).map(|at| {
-            let (head, kind) = (at / Head::SIZE % 8, at / (8 * Head::SIZE) % 2);
-            let token = block * Block::SIZE + at / (16 * Head::SIZE);
-            f8e4m3::from_f32(record(history, token, kind, head))
-        });
-        let block = HostTensor::<f8e4m3, Record>::from_vec(values);
-        tokens.push(block.to_hbm(&mut device.pdma).await.unwrap());
-    }
-    let cache = Cache {
-        tokens: tokens.into_iter().collect(),
-    };
+    let records: Vec<_> = blocks
+        .flat_map(|(history, block)| {
+            (0..Record::SIZE).map(move |at| {
+                let (head, kind) = (at / Head::SIZE % 8, at / (8 * Head::SIZE) % 2);
+                let token = block * Block::SIZE + at / (16 * Head::SIZE);
+                f8e4m3::from_f32(record(history, token, kind, head))
+            })
+        })
+        .collect();
+    let storage = HostBufferSlice::from(&f8e4m3::to_buf(&records))
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let cache = Cache::from_buffers([storage]).unwrap();
     let queries = (0..Queries::SIZE).map(|at| {
         let (row, lane) = (at / Channels::SIZE, at % Channels::SIZE / Head::SIZE);
         bf16::from_f32(query(row, lane / 2, lane % 2))

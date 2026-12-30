@@ -29,7 +29,8 @@ pub struct Entry<'a, D: MaterializableScalar, Chip: M, Table: M> {
 impl<'a, D: MaterializableScalar, Chip: M, Table: M> Entry<'a, D, Chip, Table> {
     /// # Safety
     ///
-    /// Every offset looked up in the entry names a row of it: the hardware does not check.
+    /// The stack's tables follow one another in memory, and every offset looked up in the entry
+    /// names a row of it: the hardware steps from table to table and checks no offset.
     pub const unsafe fn unchecked(stack: &'a Stack<D, Chip, Table>, at: usize) -> Self {
         Self { stack, at }
     }
