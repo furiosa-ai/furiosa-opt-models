@@ -202,9 +202,20 @@ def load_clarifications() -> dict[tuple[str, str], dict[str, str]]:
     return clarifications
 
 
-def verify_license_evidence(clarification: dict[str, str]) -> None:
-    """Fetch and verify the exact license text cited by a manual clarification."""
+_verified_license_evidence: dict[tuple[str, str, str, str], tuple[str, bytes]] = {}
+
+
+def verified_license_evidence(clarification: dict[str, str]) -> tuple[str, bytes]:
+    """Fetch and verify exact upstream license text and its archive filename."""
     source_url = clarification.get("artifact-url", clarification["evidence-url"])
+    cache_key = (
+        source_url,
+        clarification.get("artifact-sha256", ""),
+        clarification.get("evidence-file", ""),
+        clarification["evidence-sha256"],
+    )
+    if cache_key in _verified_license_evidence:
+        return _verified_license_evidence[cache_key]
     parts = urlsplit(source_url)
     download_url = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
     request = urllib.request.Request(
@@ -219,16 +230,33 @@ def verify_license_evidence(clarification: dict[str, str]) -> None:
         evidence_file = clarification.get("evidence-file")
         if not evidence_file:
             raise ValueError("archive license evidence requires evidence-file")
+        evidence_path = Path(evidence_file)
+        if evidence_path.is_absolute() or ".." in evidence_path.parts:
+            raise ValueError("unsafe archive license evidence path")
         with tarfile.open(fileobj=io.BytesIO(artifact), mode="r:*") as source:
             member = source.extractfile(evidence_file)
             if member is None:
                 raise ValueError(f"license file {evidence_file!r} is missing from {download_url}")
             license_text = member.read()
+        filename = evidence_path.name
     else:
         license_text = artifact
+        filename = Path(parts.path).name
+        if filename in {"", ".", ".."}:
+            raise ValueError("license evidence URL must end in a filename")
 
     if hashlib.sha256(license_text).hexdigest() != clarification["evidence-sha256"]:
         raise ValueError(f"license evidence digest changed: {clarification['evidence-url']}")
+    if not license_text.strip():
+        raise ValueError("license evidence file is empty")
+    result = filename, license_text
+    _verified_license_evidence[cache_key] = result
+    return result
+
+
+def verify_license_evidence(clarification: dict[str, str]) -> None:
+    """Verify license evidence without retaining its text."""
+    verified_license_evidence(clarification)
 
 
 def main() -> int:

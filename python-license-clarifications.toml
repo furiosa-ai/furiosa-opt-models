@@ -153,6 +153,62 @@ evidence-url = "https://raw.githubusercontent.com/bastibe/python-soundfile/0.14.
 evidence-sha256 = "0dd2e411fed553ba891845077e5a32c5b726d1bbc46ff31a2118ae1ccf816752"
 
 [[clarification]]
+name = "sentencepiece"
+version = "0.2.1"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/google/sentencepiece/v0.2.1/LICENSE"
+evidence-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[[clarification]]
+name = "sentencepiece"
+version = "0.2.3"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/google/sentencepiece/v0.2.3/LICENSE"
+evidence-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[[clarification]]
+name = "kernels"
+version = "0.16.1"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/kernels/v0.16.1/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[clarification]]
+name = "kernels"
+version = "0.19.3"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/kernels/v0.19.3/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[clarification]]
+name = "tokenizers"
+version = "0.22.2"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/tokenizers/v0.22.2/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[clarification]]
+name = "tokenizers"
+version = "0.23.3"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/tokenizers/v0.23.3/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+
+[[clarification]]
+name = "torchaudio"
+version = "2.11.1+cpu"
+expression = "BSD-2-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/pytorch/audio/v2.11.1/LICENSE"
+evidence-sha256 = "93a58861a858cc108e6b6b833e08e76e8b2a66339e4a8007c8a5a8c1ff9c40d6"
+
+[[clarification]]
 name = "torchvision"
 version = "0.28.0"
 expression = "BSD-3-Clause"

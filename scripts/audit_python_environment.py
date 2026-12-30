@@ -27,6 +27,7 @@ from audit_python_license_metadata import (
     project_manifests,
     pypi_info,
     verify_license_evidence,
+    verified_license_evidence,
 )
 from license_expression import get_spdx_licensing
 
@@ -74,21 +75,25 @@ def audit_distribution(
     clarification = clarifications.get(key)
     source_reviewed = False
     legacy_expression = False
+    legacy_source = None
 
     if not expression:
         _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
         if info:
             expression = info.get("license_expression")
-        if not expression:
-            legacy = distribution.metadata.get("License")
-            if legacy:
-                try:
-                    get_spdx_licensing().parse(legacy, validate=True)
-                except Exception:
-                    pass
-                else:
-                    expression = legacy
-                    legacy_expression = True
+        for source, legacy in (
+            ("exact PyPI", info.get("license") if info else None),
+            ("installed", distribution.metadata.get("License")),
+        ):
+            if expression or not legacy:
+                continue
+            try:
+                get_spdx_licensing().parse(legacy, validate=True)
+            except Exception:
+                continue
+            expression = legacy
+            legacy_expression = True
+            legacy_source = source
         if not expression and clarification:
             try:
                 verify_license_evidence(clarification)
@@ -113,7 +118,7 @@ def audit_distribution(
     status = "Source-reviewed" if source_reviewed else "SPDX match"
     detail = expression
     if legacy_expression:
-        detail += "; source installed SPDX License metadata"
+        detail += f"; source {legacy_source} legacy License metadata"
     if source_reviewed and clarification:
         detail += (
             f"; source {clarification['evidence-url']} (SHA-256 {clarification['evidence-sha256']})"
@@ -269,6 +274,9 @@ def write_license_artifacts(
                     "version": package["version"],
                     "license_expression": package["license_expression"],
                     "license_files": files,
+                    "source_reviewed_license_evidence": package.get(
+                        "source_reviewed_license_evidence"
+                    ),
                 }
             )
         notices.writestr(
@@ -406,12 +414,51 @@ def main() -> int:
         (normalized(name), version): (status, detail) for name, version, status, detail in rows
     }
     license_result_by_key = dict(result_by_key)
+    source_material_clarifications = set()
+    source_material_evidence = {}
     for distribution in installed_distributions:
         declared = distribution.metadata.get_all("License-File") or []
         name = distribution.metadata.get("Name") or "unknown"
         version = distribution.version
+        key = normalized(name), version
         material, missing, metadata_declared = license_material(distribution)
-        material_by_distribution[id(distribution)] = material
+        clarification = clarifications.get(key)
+        license_status, license_detail = license_result_by_key.get(
+            key, ("Unresolved", "license expression was not resolved")
+        )
+        expression = None
+        if license_status in {"SPDX match", "Source-reviewed"}:
+            expression = license_detail.split("; source ", maxsplit=1)[0]
+        if (
+            not metadata_declared
+            and not missing
+            and not material
+            and clarification
+            and expression == clarification["expression"]
+            and license_status in {"SPDX match", "Source-reviewed"}
+        ):
+            try:
+                filename, license_text = verified_license_evidence(clarification)
+            except (OSError, tarfile.TarError, ValueError) as failure:
+                rows.append(
+                    (
+                        name,
+                        version,
+                        "Unresolved",
+                        f"source-reviewed license material could not be retained: {failure}",
+                    )
+                )
+            else:
+                source_path = f"source-reviewed/{filename}"
+                material = [(source_path, license_text)]
+                material_by_distribution[id(distribution)] = material
+                source_material_clarifications.add(key)
+                source_material_evidence[key] = {
+                    "url": clarification["evidence-url"],
+                    "sha256": clarification["evidence-sha256"],
+                }
+        else:
+            material_by_distribution[id(distribution)] = material
         if metadata_declared:
             checked_notice_files += len(declared) - len(missing)
             rows.extend(
@@ -456,7 +503,7 @@ def main() -> int:
         without_license_metadata.append((name, version, expression, material))
     rows.sort(key=lambda row: (normalized(row[0]), row[1]))
     installed = {(normalized(name), version) for name, version, _, _ in rows}
-    verified = {
+    verified = source_material_clarifications | {
         (normalized(name), version)
         for name, version, status, _ in rows
         if status == "Source-reviewed"
@@ -497,6 +544,12 @@ def main() -> int:
             expression = license_detail.split(" has no choice in deny.toml", maxsplit=1)[0]
         declared = distribution.metadata.get_all("License-File") or []
         material = material_by_distribution.get(id(distribution), [])
+        source_evidence = source_material_evidence.get((key, version))
+        if source_evidence and source_evidence["url"] not in detail:
+            detail += (
+                f"; retained license text from {source_evidence['url']} "
+                f"(SHA-256 {source_evidence['sha256']})"
+            )
         package_rows.append(
             {
                 "name": name,
@@ -506,7 +559,14 @@ def main() -> int:
                 "audit_detail": detail,
                 "first_party": key in internal_projects,
                 "license_file_metadata": declared,
-                "license_material_source": "License-File metadata" if declared else "discovered",
+                "license_material_source": (
+                    "License-File metadata"
+                    if declared
+                    else "source-reviewed upstream LICENSE"
+                    if (key, version) in source_material_clarifications
+                    else "discovered"
+                ),
+                "source_reviewed_license_evidence": source_evidence,
                 "_license_material": material,
             }
         )
