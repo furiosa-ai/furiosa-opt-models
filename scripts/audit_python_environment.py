@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
+import json
 import os
+import platform
 import re
 import sys
 import tarfile
 import tomllib
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from audit_python_license_metadata import (
     ROOT,
@@ -91,41 +95,56 @@ def audit_distribution(
     return name, version, status, detail
 
 
-def missing_license_files(
+def license_material(
     distribution: importlib.metadata.Distribution,
-) -> list[str]:
-    """Verify that every upstream-declared License-File survives installation."""
+) -> tuple[list[tuple[str, bytes]], list[str], bool]:
+    """Collect exact installed license files and report missing or empty declarations."""
     declared = distribution.metadata.get_all("License-File") or []
-    if not declared:
-        return []
-    installed = {path.as_posix() for path in distribution.files or ()}
-    missing = []
-    for license_file in declared:
-        suffixes = (
-            f".dist-info/{license_file}",
-            f".dist-info/licenses/{license_file}",
-        )
-        if not any(path.endswith(suffix) for path in installed for suffix in suffixes):
-            missing.append(license_file)
-    return missing
+    files = distribution.files or ()
+    material: list[tuple[str, bytes]] = []
+    missing: list[str] = []
+    if declared:
+        for license_file in declared:
+            suffixes = (
+                f".dist-info/{license_file}",
+                f".dist-info/licenses/{license_file}",
+            )
+            matching = [
+                path
+                for path in files
+                if any(path.as_posix().endswith(suffix) for suffix in suffixes)
+            ]
+            if not matching:
+                missing.append(f"{license_file} (missing)")
+                continue
+            for path in matching:
+                try:
+                    content = distribution.locate_file(path).read_bytes()
+                except OSError:
+                    missing.append(f"{license_file} at {path.as_posix()} (unreadable)")
+                    continue
+                if not content.strip():
+                    missing.append(f"{license_file} at {path.as_posix()} (empty)")
+                    continue
+                material.append((path.as_posix(), content))
 
-
-def installed_license_material(
-    distribution: importlib.metadata.Distribution,
-) -> list[str]:
-    """Find license or notice files included in an installed distribution."""
     prefixes = ("license", "notice", "copying", "copyright")
-    material = []
-    for path in distribution.files or ():
+    known_paths = {path for path, _ in material}
+    for path in files:
         if not path.name.casefold().startswith(prefixes):
             continue
-        try:
-            installed = distribution.locate_file(path)
-            if installed.is_file() and installed.stat().st_size:
-                material.append(path.as_posix())
-        except OSError:
+        if path.as_posix() in known_paths:
             continue
-    return sorted(material)
+        try:
+            content = distribution.locate_file(path).read_bytes()
+        except OSError:
+            missing.append(f"{path.as_posix()} (unreadable)")
+            continue
+        if not content.strip():
+            missing.append(f"{path.as_posix()} (empty)")
+            continue
+        material.append((path.as_posix(), content))
+    return sorted(material, key=lambda item: item[0]), missing, bool(declared)
 
 
 def requires_license_material(expression: str, licensing) -> bool | None:
@@ -146,6 +165,72 @@ def requires_license_material(expression: str, licensing) -> bool | None:
     return requires(parsed)
 
 
+def archive_path(package: str, version: str, relative_path: str) -> str:
+    """Create a safe, unique path for one package's notice in the bundle."""
+    path = PurePosixPath(relative_path)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"unsafe license file path {relative_path!r}")
+    return f"licenses/{normalized(package)}/{version}/{path.as_posix()}"
+
+
+def write_license_artifacts(
+    json_path: Path,
+    notices_path: Path,
+    label: str,
+    python_version: str,
+    package_rows: list[dict],
+) -> None:
+    """Write a machine-readable closure report and a zip of exact license texts."""
+    notices_path.parent.mkdir(parents=True, exist_ok=True)
+    notice_manifest = {
+        "schema": "https://furiosa.ai/schemas/python-license-notices/v1",
+        "profile": label,
+        "packages": [],
+    }
+    with zipfile.ZipFile(notices_path, "w", compression=zipfile.ZIP_DEFLATED) as notices:
+        for package in package_rows:
+            files = []
+            for path, content in package.pop("_license_material"):
+                bundle_path = archive_path(package["name"], package["version"], path)
+                notices.writestr(bundle_path, content)
+                files.append(
+                    {
+                        "path": path,
+                        "bundle_path": bundle_path,
+                        "size_bytes": len(content),
+                        "sha256": hashlib.sha256(content).hexdigest(),
+                    }
+                )
+            package["license_files"] = files
+            notice_manifest["packages"].append(
+                {
+                    "name": package["name"],
+                    "version": package["version"],
+                    "license_expression": package["license_expression"],
+                    "license_files": files,
+                }
+            )
+        notices.writestr(
+            "manifest.json",
+            json.dumps(notice_manifest, indent=2, sort_keys=True) + "\n",
+        )
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "schema": "https://furiosa.ai/schemas/python-dependency-licenses/v1",
+        "profile": label,
+        "python_version": python_version,
+        "platform": {"system": platform.system(), "machine": platform.machine()},
+        "packages": package_rows,
+        "notices_archive": {
+            "filename": notices_path.name,
+            "size_bytes": notices_path.stat().st_size,
+            "sha256": hashlib.sha256(notices_path.read_bytes()).hexdigest(),
+        },
+    }
+    json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -154,22 +239,33 @@ def main() -> int:
         help="virtual environment to scan; omit to scan this interpreter",
     )
     parser.add_argument("--label", default="installed", help="name shown in the audit report")
+    parser.add_argument("--python-version", help="exact interpreter version used for the profile")
+    parser.add_argument("--json-output", type=Path)
+    parser.add_argument("--notices-output", type=Path)
     arguments = parser.parse_args()
+    if (arguments.json_output is None) != (arguments.notices_output is None):
+        parser.error("--json-output and --notices-output must be provided together")
 
     policy = tomllib.loads((ROOT / "deny.toml").read_text())
     allowed = set(policy["licenses"]["allow"])
     clarifications = load_clarifications()
     internal_projects = set()
+    internal_project_licenses = {}
     for path in project_manifests():
         project = tomllib.loads(path.read_text()).get("project", {})
         if project.get("name"):
-            internal_projects.add(normalized(project["name"]))
+            name = normalized(project["name"])
+            internal_projects.add(name)
+            if isinstance(project.get("license"), str):
+                internal_project_licenses[name] = project["license"]
     packages: dict[str, importlib.metadata.Distribution] = {}
+    installed_distributions = []
     duplicates: list[tuple[str, str]] = []
     for distribution in distributions(arguments.environment):
         name = distribution.metadata.get("Name")
-        if not name or normalized(name) in internal_projects:
+        if not name:
             continue
+        installed_distributions.append(distribution)
         key = normalized(name)
         if key in packages:
             duplicates.append((name, distribution.version))
@@ -180,28 +276,44 @@ def main() -> int:
         rows = list(
             workers.map(
                 lambda package: audit_distribution(package, allowed, clarifications, licensing),
-                packages.values(),
+                (
+                    package
+                    for package in installed_distributions
+                    if normalized(package.metadata["Name"]) not in internal_projects
+                ),
             )
         )
+    for package in installed_distributions:
+        name = normalized(package.metadata["Name"])
+        if name not in internal_projects:
+            continue
+        expected = internal_project_licenses.get(name)
+        actual = package.metadata.get("License-Expression") or package.metadata.get("License")
+        status = "SPDX match" if expected and actual == expected else "Unresolved"
+        detail = expected if status == "SPDX match" else f"expected {expected!r}, found {actual!r}"
+        rows.append((package.metadata.get("Name") or name, package.version, status, detail))
     rows.extend(
         (name, version, "Unresolved", "multiple installed distributions share this package name")
         for name, version in duplicates
     )
     notice_files = sum(
         len(distribution.metadata.get_all("License-File") or [])
-        for distribution in packages.values()
+        for distribution in installed_distributions
     )
     checked_notice_files = 0
     without_license_metadata = []
+    material_by_distribution = {}
     result_by_key = {
         (normalized(name), version): (status, detail) for name, version, status, detail in rows
     }
-    for distribution in packages.values():
+    license_result_by_key = dict(result_by_key)
+    for distribution in installed_distributions:
         declared = distribution.metadata.get_all("License-File") or []
         name = distribution.metadata.get("Name") or "unknown"
         version = distribution.version
-        if declared:
-            missing = missing_license_files(distribution)
+        material, missing, metadata_declared = license_material(distribution)
+        material_by_distribution[id(distribution)] = material
+        if metadata_declared:
             checked_notice_files += len(declared) - len(missing)
             rows.extend(
                 (
@@ -215,15 +327,21 @@ def main() -> int:
             )
             continue
 
-        status, detail = result_by_key.get(
+        license_status, detail = license_result_by_key.get(
             (normalized(name), version), ("Unresolved", "license expression was not resolved")
         )
-        expression = detail.split("; source ", maxsplit=1)[0]
-        material = installed_license_material(distribution)
-        notice_requirement = requires_license_material(expression, licensing)
-        if not material and notice_requirement is not False:
+        expression = None
+        if license_status in {"SPDX match", "Source-reviewed"}:
+            expression = detail.split("; source ", maxsplit=1)[0]
+        elif license_status == "SPDX mismatch":
+            expression = detail.split(" has no choice in deny.toml", maxsplit=1)[0]
+        notice_expression = expression or detail
+        notice_requirement = requires_license_material(notice_expression, licensing)
+        if missing or (not material and notice_requirement is not False):
             reason = (
-                f"license {expression!r} requires retained license/notice material"
+                f"license/notice file is not usable: {', '.join(missing)}"
+                if missing
+                else f"license {notice_expression!r} requires retained license/notice material"
                 if notice_requirement
                 else "license/notice obligations are unknown"
             )
@@ -254,12 +372,58 @@ def main() -> int:
         for name, version in sorted(stale)
     )
     failed = any(status in {"Unresolved", "SPDX mismatch"} for _, _, status, _ in rows)
+    result_by_key = {}
+    for name, version, status, detail in rows:
+        key = normalized(name), version
+        current = result_by_key.get(key)
+        if current is None or status in {"Unresolved", "SPDX mismatch"}:
+            result_by_key[key] = status, detail
+
+    package_rows = []
+    for distribution in sorted(
+        installed_distributions,
+        key=lambda item: (normalized(item.metadata["Name"]), item.version),
+    ):
+        key = normalized(distribution.metadata["Name"])
+        name = distribution.metadata.get("Name") or key
+        version = distribution.version
+        status, detail = result_by_key.get((key, version), ("Unresolved", "license not audited"))
+        license_status, license_detail = license_result_by_key.get(
+            (key, version), ("Unresolved", "license expression was not resolved")
+        )
+        expression = None
+        if license_status in {"SPDX match", "Source-reviewed"}:
+            expression = license_detail.split("; source ", maxsplit=1)[0]
+        elif license_status == "SPDX mismatch":
+            expression = license_detail.split(" has no choice in deny.toml", maxsplit=1)[0]
+        declared = distribution.metadata.get_all("License-File") or []
+        material = material_by_distribution.get(id(distribution), [])
+        package_rows.append(
+            {
+                "name": name,
+                "version": version,
+                "license_expression": expression,
+                "license_status": status,
+                "audit_detail": detail,
+                "first_party": key in internal_projects,
+                "license_file_metadata": declared,
+                "license_material_source": "License-File metadata" if declared else "discovered",
+                "_license_material": material,
+            }
+        )
+    if arguments.json_output is not None:
+        write_license_artifacts(
+            arguments.json_output,
+            arguments.notices_output,
+            arguments.label,
+            arguments.python_version or sys.version.split()[0],
+            package_rows,
+        )
 
     lines = [
         f"# Python dependency closure: {arguments.label}",
         "",
-        "This report scans every installed third-party distribution in the exact isolated"
-        " environment.",
+        "This report scans every installed distribution in the exact isolated environment.",
         "License expressions come from installed/PyPI metadata or exact source-reviewed"
         " clarifications.",
         "Unknown, invalid, stale, or disallowed expressions fail CI.",
@@ -292,8 +456,8 @@ def main() -> int:
         for name, version, expression, material in sorted(
             without_license_metadata, key=lambda row: (normalized(row[0]), row[1])
         ):
-            files = ", ".join(f"`{path}`" for path in material) or "None"
-            expression = re.sub(r"\s+", " ", expression).replace("|", "\\|")
+            files = ", ".join(f"`{path}`" for path, _ in material) or "None"
+            expression = re.sub(r"\s+", " ", expression or "Unresolved").replace("|", "\\|")
             lines.append(f"| `{name}` | `{version}` | {expression} | {files} |")
     report = "\n".join(lines) + "\n"
     print(report, end="")

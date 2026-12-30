@@ -204,3 +204,164 @@ jobs:
             expect=$([[ $enabled == true ]] && echo success:true || echo skipped:)
             [[ $outcome:$completed == "$expect" ]] || { echo "::error::$suite: got $outcome:$completed, expected $expect." >&2; exit 1; }
           done
+
+  python-license-plan:
+    if: inputs.run-vllm || inputs.run-sglang
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Read declared CPython support ranges
+        id: matrix
+        env:
+          RUN_VLLM: ${{ inputs.run-vllm }}
+          RUN_SGLANG: ${{ inputs.run-sglang }}
+        run: |
+          frameworks=()
+          if [[ $RUN_VLLM == true ]]; then frameworks+=(--framework vllm); fi
+          if [[ $RUN_SGLANG == true ]]; then frameworks+=(--framework sglang); fi
+          echo "matrix=$(python3 scripts/python_license_matrix.py "${frameworks[@]}")" >> "$GITHUB_OUTPUT"
+
+  python-license:
+    if: inputs.run-vllm || inputs.run-sglang
+    needs: python-license-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs['python-license-plan'].outputs.matrix) }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+        with: {ref: '${{ inputs.ref }}'}
+
+      - name: Set up audit tooling
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
+      - name: Download tested wheels
+        uses: actions/download-artifact@v4
+        with: {name: build-wheel, path: products}
+
+      - name: Install and audit ${{ matrix.framework }} Python ${{ matrix.python }} profile
+        uses: ./.github/actions/setup/python-suite
+        timeout-minutes: 170
+        with:
+          framework: ${{ matrix.framework }}
+          suite: license
+          python-version: ${{ matrix.python }}
+
+      - name: Verify dependency report and notices archive
+        if: always()
+        env:
+          AUDIT_DIR: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-py${{ matrix.python }}
+          EXPECTED_PROFILE: ${{ matrix.framework }}-cpython-${{ matrix.python }}-linux-x86_64
+        run: |
+          python3 - "$AUDIT_DIR" "$EXPECTED_PROFILE" <<'PY'
+          import hashlib
+          import json
+          import re
+          import sys
+          import zipfile
+          from collections import Counter
+          from pathlib import Path
+          from pathlib import PurePosixPath
+
+          directory = Path(sys.argv[1])
+          profile = sys.argv[2]
+          report_path = directory / "dependencies.json"
+          notices_path = directory / "THIRD-PARTY-NOTICES.zip"
+          if not report_path.is_file() or report_path.stat().st_size == 0:
+              raise SystemExit(f"missing or empty dependency report: {report_path}")
+          if not notices_path.is_file() or notices_path.stat().st_size == 0:
+              raise SystemExit(f"missing or empty notices archive: {notices_path}")
+
+          report = json.loads(report_path.read_text())
+          if report.get("profile") != profile or not report.get("packages"):
+              raise SystemExit(f"incomplete dependency report for {profile}")
+          expected_python = profile.split("-cpython-", 1)[1].split("-linux", 1)[0]
+          if report.get("python_version") != expected_python:
+              raise SystemExit("dependency report Python version does not match matrix profile")
+          if report.get("platform") != {"system": "Linux", "machine": "x86_64"}:
+              raise SystemExit("dependency report platform does not match Linux x86_64 profile")
+          archive = report.get("notices_archive", {})
+          if archive.get("size_bytes") != notices_path.stat().st_size:
+              raise SystemExit("notices archive size does not match dependency report")
+          if archive.get("sha256") != hashlib.sha256(notices_path.read_bytes()).hexdigest():
+              raise SystemExit("notices archive checksum does not match dependency report")
+
+          with zipfile.ZipFile(notices_path) as notices:
+              if notices.testzip() is not None:
+                  raise SystemExit("notices archive contains a corrupt member")
+              manifest = json.loads(notices.read("manifest.json"))
+              if manifest.get("profile") != profile:
+                  raise SystemExit("notices archive profile does not match dependency report")
+              report_packages = Counter(
+                  (package["name"], package["version"]) for package in report["packages"]
+              )
+              notice_packages = Counter(
+                  (package["name"], package["version"]) for package in manifest["packages"]
+              )
+              if report_packages != notice_packages:
+                  raise SystemExit("notices archive package inventory is incomplete")
+              report_notices = Counter(
+                  (
+                      package["name"],
+                      package["version"],
+                      json.dumps(package["license_files"], sort_keys=True),
+                  )
+                  for package in report["packages"]
+              )
+              manifest_notices = Counter(
+                  (
+                      package["name"],
+                      package["version"],
+                      json.dumps(package["license_files"], sort_keys=True),
+                  )
+                  for package in manifest["packages"]
+              )
+              if report_notices != manifest_notices:
+                  raise SystemExit("dependency report and notices archive file inventories differ")
+              expected_members = {"manifest.json"}
+              for package in manifest["packages"]:
+                  for license_file in package["license_files"]:
+                      bundle_path = license_file["bundle_path"]
+                      parsed_path = PurePosixPath(bundle_path)
+                      package_path = re.sub(r"[-_.]+", "-", package["name"]).lower()
+                      expected_prefix = f"licenses/{package_path}/{package['version']}/"
+                      if (
+                          parsed_path.is_absolute()
+                          or ".." in parsed_path.parts
+                          or not bundle_path.startswith(expected_prefix)
+                          or parsed_path.as_posix() != bundle_path
+                      ):
+                          raise SystemExit(f"unsafe bundled license path: {bundle_path}")
+                      expected_members.add(bundle_path)
+                      content = notices.read(bundle_path)
+                      if not content.strip():
+                          raise SystemExit(f"empty bundled license: {bundle_path}")
+                      if len(content) != license_file["size_bytes"]:
+                          raise SystemExit(f"license size mismatch: {bundle_path}")
+                      if hashlib.sha256(content).hexdigest() != license_file["sha256"]:
+                          raise SystemExit(f"license checksum mismatch: {bundle_path}")
+              actual_members = notices.namelist()
+              if len(actual_members) != len(set(actual_members)):
+                  raise SystemExit("notices archive contains duplicate members")
+              if set(actual_members) != expected_members:
+                  raise SystemExit("notices archive contains missing or unreferenced members")
+          PY
+
+      - name: Retain resolved dependency report and notices
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-license-${{ matrix.framework }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/python-license-audit/${{ matrix.framework }}-py${{ matrix.python }}/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 90

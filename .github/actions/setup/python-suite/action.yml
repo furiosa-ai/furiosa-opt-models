@@ -6,15 +6,18 @@ inputs:
     description: Target package name (`engine`, `vllm`, `sglang`, or space-separated frameworks to run concurrently).
     required: true
   suite:
-    description: Suite tier (`cpu` or `npu`).
+    description: Suite tier (`cpu`, `npu`, or `license`).
     required: true
+  python-version:
+    description: CPython version for the isolated framework environment.
+    default: '3.11'
   scope:
     description: '`pr` or `nightly`.'
     default: pr
 
 outputs:
   completed:
-    description: Set to `true` only after every pytest suite exits cleanly.
+    description: Set to `true` only after the requested test suite or license audit completes.
     value: ${{ steps.run.outputs.completed }}
 
 runs:
@@ -26,10 +29,11 @@ runs:
       env:
         FRAMEWORKS: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
         SCOPE: ${{ inputs.scope }}
         UV_TORCH_BACKEND: cpu
       run: |
-        [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
+        [[ $SUITE =~ ^(cpu|npu|license)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu, npu, or license)." >&2; exit 1; }
         read -ra frameworks <<< "$FRAMEWORKS"
         (( ${#frameworks[@]} > 0 )) || { echo "::error::Expected at least one framework." >&2; exit 1; }
 
@@ -37,9 +41,13 @@ runs:
           local fw=$1 workers=$2
           local profile="test,diffusion"
           export UV_PRERELEASE=if-necessary-or-explicit
+          if [[ $SUITE == license && $fw == engine ]]; then
+            echo "::error::The license profile requires vllm or sglang." >&2
+            return 1
+          fi
 
           local venv=".venv-$fw" target packages=()
-          uv venv --python 3.11 "$venv"
+          uv venv --python "$PYTHON_VERSION" "$venv"
 
           if [[ $fw == engine ]]; then
             uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
@@ -99,16 +107,17 @@ runs:
             python -c 'import cv2'
           fi
 
-          local flags=(-v)
-          if [[ $SUITE == npu ]]; then
-            export HF_HUB_OFFLINE=1
-            flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
-            if [[ $SCOPE == nightly ]]; then
-              flags+=(--all-models)
+          if [[ $SUITE != license ]]; then
+            local flags=(-v)
+            if [[ $SUITE == npu ]]; then
+              export HF_HUB_OFFLINE=1
+              flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
+              if [[ $SCOPE == nightly ]]; then
+                flags+=(--all-models)
+              fi
             fi
+            pytest "${flags[@]}" "$target"
           fi
-
-          pytest "${flags[@]}" "$target"
         }
 
         if (( ${#frameworks[@]} == 1 )); then
@@ -144,8 +153,19 @@ runs:
         fi
 
         for fw in "${frameworks[@]}"; do
+          audit_args=(--environment "$PWD/.venv-$fw" --label "$fw-test-profile")
+          if [[ $SUITE == license ]]; then
+            audit_dir="$RUNNER_TEMP/python-license-audit/$fw-py$PYTHON_VERSION"
+            mkdir -p "$audit_dir"
+            audit_args=(
+              --environment "$PWD/.venv-$fw"
+              --label "$fw-cpython-$PYTHON_VERSION-linux-x86_64"
+              --python-version "$PYTHON_VERSION"
+              --json-output "$audit_dir/dependencies.json"
+              --notices-output "$audit_dir/THIRD-PARTY-NOTICES.zip"
+            )
+          fi
           uv run --locked --only-group dev \
-            python scripts/audit_python_environment.py \
-              --environment "$PWD/.venv-$fw" --label "$fw-test-profile"
+            python scripts/audit_python_environment.py "${audit_args[@]}"
         done
         echo "completed=true" >> "$GITHUB_OUTPUT"
