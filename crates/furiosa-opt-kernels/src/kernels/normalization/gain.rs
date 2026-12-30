@@ -1,7 +1,7 @@
 //! Unit gain for an RMS norm whose epsilon is data.
 
 use super::{Chunk, Cluster, FeatureSlices, Spread, rms_norm};
-use crate::primitives::hardware::layout::Tile;
+use crate::primitives::layout::Tile;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;

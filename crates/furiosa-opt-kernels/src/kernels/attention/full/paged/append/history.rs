@@ -2,7 +2,7 @@ use super::*;
 use crate::kernels::embedding::gather::{Prefix, Read, gather_heads, gather_prefix};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
 use std::marker::PhantomData;
 

@@ -1,7 +1,7 @@
 use super::{Chip, KeyValue, TileGroups};
 use crate::kernels::attention::table::{BlockCounts, BlockIndex};
 use crate::kernels::linear;
-use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout};
+use crate::primitives::layout::{Lanes, RowGroups as Layout};
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::live::Live;
@@ -552,7 +552,7 @@ mod tests {
     use crate::kernels::attention::tests::{Blocks, Chunks, Head, KvHeads};
     use crate::kernels::normalization::tests::random;
     use crate::modules::attention::dot_product::windowed::Windowed;
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::cache::Block;
     use crate::tensor::live::Rows;

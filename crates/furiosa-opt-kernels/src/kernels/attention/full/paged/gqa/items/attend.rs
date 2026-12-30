@@ -1,7 +1,7 @@
 use super::*;
 use crate::primitives::Prefix;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Looked, Packets, Turned};
+use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,

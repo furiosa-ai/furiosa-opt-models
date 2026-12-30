@@ -2,8 +2,8 @@
 
 use super::Matrix;
 use super::kernel::{Contraction, Tiling};
-pub(super) use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
-use crate::primitives::hardware::ve::Turned;
+pub(super) use crate::primitives::layout::BroadcastClusters as Cluster;
+use crate::primitives::order::Turned;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{

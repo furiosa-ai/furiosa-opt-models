@@ -6,7 +6,7 @@ use crate::kernels::linear::Groups;
 use crate::kernels::normalization;
 use crate::kernels::normalization::{Blocked, Chunk, FeatureSlices, Part, Spread};
 use crate::primitives;
-use crate::primitives::hardware::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
+use crate::primitives::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::live::Live;
 use crate::tensor::{Chip, live};
@@ -189,7 +189,7 @@ pub(crate) fn gather_launch<
                 m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> }],
             >,
             { Transport::Direct(Tu::Main) },
-            primitives::hardware::ve::Packets<
+            primitives::order::Packets<
                 m![{ Part<Hidden> }, Span % { P }, { normalization::Offset<Hidden> } / 16],
                 m![Hidden % 16],
             >,
@@ -338,7 +338,7 @@ mod tests {
     use crate::Module;
     use crate::kernels::normalization::{Blocked, RowMajor};
     use crate::modules::language::Embedding;
-    use crate::primitives::hardware::layout::{Eight, Packets, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Packets, Single, Sixteen};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
     use crate::tensor::live::Live;

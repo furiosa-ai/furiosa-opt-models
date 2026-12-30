@@ -3,8 +3,8 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::kernels::activation::elementwise::Flat;
-use crate::primitives::hardware::layout::same_mapping;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::same_mapping;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, map, reduce};
 

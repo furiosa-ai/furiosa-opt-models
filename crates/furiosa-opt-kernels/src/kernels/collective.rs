@@ -3,7 +3,7 @@
 //! for another chip's rows.
 
 use crate::kernels::activation::elementwise::add::add_views;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
 use furiosa_opt_std::prelude::*;
 pub use gather::{InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};

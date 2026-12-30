@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::score::head_mut;
 use super::*;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 

@@ -3,8 +3,8 @@
 use crate::kernels::attention;
 use crate::kernels::linear::argmax::Selected;
 use crate::kernels::normalization::{Chunk, RowMajor, Spread};
-use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout, Single, Tile};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::{Lanes, RowGroups as Layout, Single, Tile};
+use crate::primitives::order::Packets;
 use crate::primitives::{Entry, Keyed, Map, Transport, contramap, flat_map, map};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::Live;
@@ -882,7 +882,7 @@ mod tests {
     use crate::kernels::attention::tests::{Blocks, Head, KvHeads};
     use crate::kernels::normalization::tests::random;
     use crate::modules::indexing::{Scatter, Store};
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::tensor::live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;

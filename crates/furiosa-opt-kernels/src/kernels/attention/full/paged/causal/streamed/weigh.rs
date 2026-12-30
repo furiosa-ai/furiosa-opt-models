@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Routed};
+use crate::primitives::order::{Packets, Routed};
 use crate::primitives::{Contract, Transport, ZipWith, contract, contramap, zip_with};
 
 /// Weights `exp(scale * score - peak)` of the keys each query sees.

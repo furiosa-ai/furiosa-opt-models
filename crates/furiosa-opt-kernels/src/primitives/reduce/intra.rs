@@ -16,8 +16,8 @@ use crate::primitives::hardware::ve::{
 /// Axis `Axis` reduced to one value for each of `Rows`, the lanes of a packet too.
 ///
 /// - The destination stores `Kept` of the eight places a row has, or lays the rows as
-///   [`Dense`](crate::primitives::hardware::ve::Dense) or
-///   [`Turned`](crate::primitives::hardware::ve::Turned).
+///   [`Dense`](crate::primitives::order::Dense) or
+///   [`Turned`](crate::primitives::order::Turned).
 /// - `Reach` is `()` for a reduction within a slice. With `Everywhere`, the slices that the
 ///   destination does not tell apart then combine theirs, so all of them hold the result.
 ///

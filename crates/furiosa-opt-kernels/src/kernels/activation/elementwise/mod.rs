@@ -2,7 +2,7 @@
 //! source element type.
 
 use crate::primitives::hardware::engine::SLICES;
-pub(crate) use crate::primitives::hardware::layout::Flat;
+pub(crate) use crate::primitives::layout::Flat;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 pub use accumulate::{accumulate_sum, accumulate_tile};
 pub(crate) use add::zero;
@@ -210,7 +210,7 @@ mod tests {
     use crate::modules::activation::Silu;
     use crate::modules::elementwise::{Add, Multiply};
     use crate::modules::indexing::Store;
-    use crate::primitives::hardware::layout::Sixteen;
+    use crate::primitives::layout::Sixteen;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};

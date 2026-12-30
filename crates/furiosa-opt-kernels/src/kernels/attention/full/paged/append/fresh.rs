@@ -2,7 +2,7 @@ use super::*;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
 
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];

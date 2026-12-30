@@ -6,7 +6,7 @@ use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use crate::Module;
 use crate::kernels::quantization::nvfp4::{Group, Quantization};
 use crate::kernels::scalar;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};

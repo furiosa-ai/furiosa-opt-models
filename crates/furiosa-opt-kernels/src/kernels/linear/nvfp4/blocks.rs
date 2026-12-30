@@ -12,8 +12,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::hardware::layout::Flat;
-use crate::primitives::hardware::ve::{Looked, Packets, Turned};
+use crate::primitives::layout::Flat;
+use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
 
 /// Rows that the lanes of a register hold.

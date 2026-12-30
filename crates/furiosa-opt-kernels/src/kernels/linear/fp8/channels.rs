@@ -7,7 +7,7 @@
 
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::hardware::ve::{Looked, Packets, Turned};
+use crate::primitives::order::{Looked, Packets, Turned};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::quantization::{Quantization, Scaled};
 use furiosa_opt_std::prelude::*;

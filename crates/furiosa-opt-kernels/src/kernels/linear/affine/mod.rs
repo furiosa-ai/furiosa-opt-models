@@ -3,7 +3,7 @@
 use crate::kernels::embedding::gather;
 use crate::kernels::normalization;
 use crate::kernels::normalization::{Cluster, FeatureSlices};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use furiosa_opt_std::prelude::*;

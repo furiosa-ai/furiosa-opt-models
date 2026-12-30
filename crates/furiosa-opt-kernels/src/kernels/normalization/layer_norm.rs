@@ -1,7 +1,7 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
 use super::{Operand, Tile, TileRows};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;

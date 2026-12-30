@@ -4,7 +4,7 @@ use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::kernels::activation::elementwise::cast::convert;
 use crate::kernels::scalar;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
@@ -187,7 +187,7 @@ mod tests {
     use crate::kernels::normalization::tests::random;
     use crate::kernels::normalization::{RowMajor, Spread};
     use crate::modules::linear::scaled::TensorScaled;
-    use crate::primitives::hardware::layout::Sixteen;
+    use crate::primitives::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;

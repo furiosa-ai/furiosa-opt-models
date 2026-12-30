@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Contract, Transport, contract};
 
 /// Sums a span's values and ones by the weights of head `.0.1`.

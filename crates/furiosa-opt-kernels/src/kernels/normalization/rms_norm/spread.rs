@@ -5,7 +5,7 @@ use super::super::{
 };
 use super::share;
 use crate::kernels::scalar;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::stage::Way::Way4;

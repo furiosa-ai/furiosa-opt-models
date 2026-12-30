@@ -3,7 +3,7 @@
 use super::{
     CoefficientRows, Lines, OutputHalf, Rotation, Row, TileCoefficients, rotate_tile, tiles,
 };
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;

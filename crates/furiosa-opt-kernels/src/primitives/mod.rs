@@ -19,9 +19,11 @@
 //! Stage functions compose inside one pass: `|x| x.mul(inverse).mul1(gain)` is still one command.
 //!
 //! A pass whose order is not that of its destination names its
-//! [`Packets`](hardware::ve::Packets), and one that `Main` does not run, its unit.
+//! [`Packets`](order::Packets), and one that `Main` does not run, its unit.
 //!
-//! [`hardware`] is what the seven are written over. Only a primitive, and no op, runs a pass of it.
+//! A caller takes from [`hardware`], which the seven are written over, two vocabularies: [`order`],
+//! how a pass reads and lays its packets, and [`layout`], how a tensor lies in the memories. Only a
+//! primitive runs a pass.
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
@@ -31,6 +33,7 @@ pub(crate) use contramap::Contramap;
 pub use contramap::contramap;
 pub use flat_map::{Entry, Keyed, Lengths, flat_map};
 pub use hardware::engine::{Prefix, Transport};
+pub use hardware::layout;
 pub use map::{Map, map};
 pub use reduce::{Reduce, reduce};
 pub use scan::scan;
@@ -44,6 +47,12 @@ mod map;
 pub mod reduce;
 mod scan;
 pub mod zip_with;
+
+/// The order in which a pass reads its packets, and how it lays them where it ends.
+pub mod order {
+    pub use super::hardware::ve::{Dense, Packets, Turned};
+    pub(crate) use super::hardware::ve::{Interleaved, Looked, Narrowed, Own, ReadAs, Routed};
+}
 
 mod command {
     use furiosa_opt_std::prelude::Device;

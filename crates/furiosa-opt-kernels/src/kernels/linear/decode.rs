@@ -6,7 +6,7 @@ use super::sharded::Sharded;
 use super::tiling;
 use crate::kernels::scalar;
 use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Looked, Packets};
+use crate::primitives::order::{Looked, Packets};
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::memory::Memory;
@@ -312,7 +312,7 @@ mod tests {
     use crate::kernels::attention::geometry;
     use crate::kernels::normalization::tests::random;
     use crate::kernels::normalization::{RowMajor, Spread};
-    use crate::primitives::hardware::layout::Sixteen;
+    use crate::primitives::layout::Sixteen;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;

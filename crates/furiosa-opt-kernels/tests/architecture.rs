@@ -270,6 +270,7 @@ fn model(path: &str) -> Option<&str> {
 fn computes(code: &str) -> bool {
     code.replace("primitives::{Transport,contramap}", "")
         .replace("primitives::hardware::layout", "")
+        .replace("primitives::layout", "")
         .contains("primitives")
 }
 

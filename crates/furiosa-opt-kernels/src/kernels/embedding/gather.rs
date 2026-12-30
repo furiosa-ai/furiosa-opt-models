@@ -1,7 +1,7 @@
 //! Rows gathered by byte offset or by position.
 
 use crate::kernels::normalization::{Blocked, Offset, Spread};
-use crate::primitives::hardware::layout::RowGroups as Layout;
+use crate::primitives::layout::RowGroups as Layout;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
@@ -334,7 +334,7 @@ mod tests {
     use crate::Module;
     use crate::kernels::attention::geometry::Hidden;
     use crate::modules::indexing::Gather;
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Single, Sixteen};
     use furiosa_opt_std::runtime::launch;
 
     #[device(chip = 1)]

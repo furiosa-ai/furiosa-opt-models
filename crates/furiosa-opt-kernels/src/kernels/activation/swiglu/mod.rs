@@ -7,7 +7,7 @@
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
 use crate::kernels::activation::elementwise::Flat;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use core::marker::PhantomData;

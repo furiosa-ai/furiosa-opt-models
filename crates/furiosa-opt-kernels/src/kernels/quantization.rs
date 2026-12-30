@@ -7,8 +7,8 @@ use furiosa_opt_std::prelude::*;
 
 use crate::kernels::activation::elementwise::Flat;
 use crate::kernels::activation::elementwise::cast::Finite;
-use crate::primitives::hardware::layout::{AxisFactor, same_mapping};
-use crate::primitives::hardware::ve::{Dense, Packets};
+use crate::primitives::layout::{AxisFactor, same_mapping};
+use crate::primitives::order::{Dense, Packets};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
     Command, Contramap, Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,

@@ -5,7 +5,7 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 
 /// Gives every slice the key positions of a span.
 pub fn spread_positions<Chips: M + 'static, KvHeads: AxisName>(

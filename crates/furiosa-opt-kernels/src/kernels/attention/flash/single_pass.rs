@@ -22,7 +22,7 @@ use super::{
 };
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::direct;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
     Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,

@@ -6,7 +6,7 @@
 use furiosa_opt_kernels::primitives::Prefix;
 use furiosa_opt_kernels::primitives::contract::Nest;
 use furiosa_opt_kernels::primitives::contramap::{Fill, upload};
-use furiosa_opt_kernels::primitives::hardware::ve::{Dense, Packets, Turned};
+use furiosa_opt_kernels::primitives::order::{Dense, Packets, Turned};
 use furiosa_opt_kernels::primitives::reduce::{Across, Along, Down, Slices};
 use furiosa_opt_kernels::primitives::zip_with::{Interleave, Unzip};
 use furiosa_opt_kernels::primitives::{
@@ -755,7 +755,7 @@ async fn uploads_the_values_of_a_host() {
 mod eights {
     use super::{Chip, Clusters, Dm, Dram, load, open};
     use furiosa_opt_kernels::primitives::contramap::Columns;
-    use furiosa_opt_kernels::primitives::hardware::ve::{Packets, Turned};
+    use furiosa_opt_kernels::primitives::order::{Packets, Turned};
     use furiosa_opt_kernels::primitives::reduce::Slices;
     use furiosa_opt_kernels::primitives::zip_with::Interleave;
     use furiosa_opt_kernels::primitives::{

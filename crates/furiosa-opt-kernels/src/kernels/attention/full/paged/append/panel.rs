@@ -2,7 +2,7 @@ use furiosa_opt_std::prelude;
 
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, map, reduce, zip_with,

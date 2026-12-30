@@ -6,10 +6,8 @@ use crate::kernels::linear::stream::{self, Block, Column, Columns, Logits, PassR
 use crate::kernels::scalar;
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::hardware::layout::{
-    BroadcastClusters as Cluster, RowGroups as Layout, Single,
-};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::{BroadcastClusters as Cluster, RowGroups as Layout, Single};
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Down, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Chip;

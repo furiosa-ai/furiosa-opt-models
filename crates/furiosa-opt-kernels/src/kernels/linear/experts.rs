@@ -8,7 +8,7 @@
 use crate::kernels::linear::kernel;
 use crate::kernels::normalization::{Chunk, FeatureSlices};
 use crate::kernels::scalar;
-use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
+use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::{Chip, live};
 use furiosa_opt_std::prelude::*;
@@ -195,7 +195,7 @@ mod tests {
     use crate::Module;
     use crate::kernels::normalization::tests::random;
     use crate::modules::feedforward::experts::Experts;
-    use crate::primitives::hardware::layout::Eight;
+    use crate::primitives::layout::Eight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

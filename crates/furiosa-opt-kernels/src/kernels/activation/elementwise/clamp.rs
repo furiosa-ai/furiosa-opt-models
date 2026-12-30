@@ -1,7 +1,7 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
 use super::{Elements, Rows, Window};
-use crate::primitives::hardware::ve::Own;
+use crate::primitives::order::Own;
 use crate::primitives::{Map, map};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;

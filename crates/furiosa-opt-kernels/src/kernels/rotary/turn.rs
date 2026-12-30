@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::Rotation;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::zip_with::{Between, Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 

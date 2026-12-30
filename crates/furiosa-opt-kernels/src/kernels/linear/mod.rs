@@ -1,6 +1,6 @@
 //! BF16 row projections and affine parameter forms.
 
-use crate::primitives::hardware::layout::Lanes;
+use crate::primitives::layout::Lanes;
 pub use affine::Bias;
 pub(crate) use decode::Matrix;
 use furiosa_opt_std::prelude::*;
@@ -40,7 +40,7 @@ pub(crate) mod tests {
     use crate::kernels::normalization::RowMajor;
     use crate::kernels::normalization::tests::{blocked, random as values};
     use crate::modules::linear::Linear;
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;

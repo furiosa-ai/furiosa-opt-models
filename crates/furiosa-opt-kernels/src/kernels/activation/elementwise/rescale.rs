@@ -1,7 +1,7 @@
 //! Affine maps of each element: a scale and a shift, and decoded image values into [0, 1].
 
 use super::{Elements, Rows, Window};
-use crate::primitives::hardware::ve::Own;
+use crate::primitives::order::Own;
 use crate::primitives::{Map, map};
 use furiosa_opt_std::prelude::*;
 

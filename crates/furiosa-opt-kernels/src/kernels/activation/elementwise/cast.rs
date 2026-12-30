@@ -1,8 +1,8 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
 use super::Flat;
-use crate::primitives::hardware::layout;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout;
+use crate::primitives::order::Packets;
 use crate::primitives::{Map, map};
 use furiosa_opt_std::prelude::*;
 

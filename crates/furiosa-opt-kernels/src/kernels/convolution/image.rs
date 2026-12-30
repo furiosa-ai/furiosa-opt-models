@@ -1,7 +1,7 @@
 //! FP32 feature rows and channel-first images, the patch grid an image is cut into, and the
 //! permuting copies between an image and its patch rows.
 
-use crate::primitives::hardware::layout::Single;
+use crate::primitives::layout::Single;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;

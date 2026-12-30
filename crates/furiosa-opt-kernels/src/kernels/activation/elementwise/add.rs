@@ -4,8 +4,8 @@ use super::{Flat, Registers, Rows, Window};
 use crate::kernels::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
-use crate::primitives::hardware::layout::Single;
 use crate::primitives::hardware::ve::{Own, Packets, Sink};
+use crate::primitives::layout::Single;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use furiosa_opt_std::prelude::*;
@@ -303,7 +303,7 @@ mod tests {
     use crate::kernels::normalization::{RowMajor, Spread};
     use crate::modules::diffusion::gated;
     use crate::modules::elementwise::Add;
-    use crate::primitives::hardware::layout::{Eight, Single};
+    use crate::primitives::layout::{Eight, Single};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Chip;
     use crate::tests::DEVICE;

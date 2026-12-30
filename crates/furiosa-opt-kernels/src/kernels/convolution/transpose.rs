@@ -11,7 +11,7 @@ use super::frames::{Blocks, Frames, Groups, LEAD, Phase, Stereo, Window};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
+use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::{Chip, Parameter};
 use core::marker::PhantomData;

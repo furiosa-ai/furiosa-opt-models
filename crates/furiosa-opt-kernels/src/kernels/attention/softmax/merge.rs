@@ -10,7 +10,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Down, Everywhere};
 use crate::primitives::{Map, Reduce, ZipWith, map, reduce, zip_with};
 

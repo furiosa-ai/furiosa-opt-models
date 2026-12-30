@@ -2,10 +2,8 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::layout::{
-    BroadcastClusters as Cluster, BroadcastSlices as Slices,
-};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
+use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::{Chip, scalar::Value};
 

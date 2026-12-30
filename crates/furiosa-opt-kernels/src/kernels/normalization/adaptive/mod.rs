@@ -2,7 +2,7 @@
 
 use crate::kernels::normalization::rms_norm::share;
 use crate::kernels::shape::packed::Rows;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;

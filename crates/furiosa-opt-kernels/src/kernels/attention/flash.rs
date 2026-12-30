@@ -17,7 +17,7 @@ use crate::Error;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::ve::{Narrowed, Packets, Routed, Turned};
+use crate::primitives::order::{Narrowed, Packets, Routed, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
@@ -1372,7 +1372,7 @@ mod tests {
     use crate::kernels::attention::{Flash, Strategy};
     use crate::kernels::normalization::tests::random;
     use crate::modules::attention::dot_product::Attention;
-    use crate::primitives::hardware::layout::Single;
+    use crate::primitives::layout::Single;
     use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;

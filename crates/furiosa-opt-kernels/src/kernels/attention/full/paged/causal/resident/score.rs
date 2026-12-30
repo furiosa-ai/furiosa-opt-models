@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Routed};
+use crate::primitives::order::{Packets, Routed};
 use crate::primitives::{Contract, Transport, contract, contramap};
 
 /// A query pair's rows, once for each half of the keys, in every slice that holds keys.

@@ -1,7 +1,7 @@
 use super::{Cache, partition, shard};
 use crate::kernels::activation::elementwise::cast::ConvertTo;
 use crate::kernels::attention::table::{BlockCounts, BlockIndex};
-use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
+use crate::primitives::layout::BroadcastClusters as Cluster;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue};

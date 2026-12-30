@@ -19,7 +19,7 @@ use super::{Matrix, tiling};
 use crate::primitives;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
 pub(crate) use live::Projection as LiveProjection;
 

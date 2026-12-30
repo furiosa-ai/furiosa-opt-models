@@ -128,7 +128,7 @@ where
 ///
 /// `Order` is what the mappings do not say, and `()` where they say all:
 ///
-/// - the [`Packets`](super::hardware::ve::Packets) of a pass of a Tensor Unit, where they are not
+/// - the [`Packets`](super::order::Packets) of a pass of a Tensor Unit, where they are not
 ///   those of `Dst`;
 /// - how [`Transport::Te`] turns them, as [`Columns`] or [`Transposed`];
 /// - which chip or cluster a DMA reads, which no mapping names. The round of an unrolled loop picks

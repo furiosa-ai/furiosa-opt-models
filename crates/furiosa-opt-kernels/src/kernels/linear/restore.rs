@@ -2,7 +2,7 @@
 
 use crate::kernels::activation::elementwise::Flat;
 
-use crate::primitives::hardware::ve::{Looked, Packets};
+use crate::primitives::order::{Looked, Packets};
 use crate::primitives::{Map, Transport, contramap, map};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;

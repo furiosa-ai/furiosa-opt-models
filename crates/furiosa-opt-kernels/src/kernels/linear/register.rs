@@ -8,7 +8,7 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Transport, contract};
 
 /// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.

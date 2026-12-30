@@ -1,7 +1,7 @@
 //! RoPE for head panels already present in the norm's SRAM layout.
 
 use super::{CoefficientRows, Half, OutputHalf, Rotation, Row};
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::zip_with::Unzip;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use core::marker::PhantomData;

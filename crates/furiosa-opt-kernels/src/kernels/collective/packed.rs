@@ -4,7 +4,7 @@ use crate::kernels::activation::elementwise::add::add_interleaved;
 use crate::kernels::activation::elementwise::cast::convert;
 use crate::kernels::collective::{ChipMap, rounds};
 use crate::kernels::linear::panels::Count;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::{Live, Rows};
 use furiosa_opt_std::prelude::*;

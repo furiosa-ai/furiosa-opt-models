@@ -3,7 +3,7 @@ use furiosa_opt_std::prelude::*;
 use crate::kernels::attention::softmax::merge::merge;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Transposed;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{
     Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,

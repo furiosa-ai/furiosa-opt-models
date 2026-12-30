@@ -4,7 +4,7 @@ use core::borrow::Borrow;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::order::Packets;
 use crate::primitives::{Transport, contramap};
 
 use super::super::{Chunk, Cluster, FeatureSlices};

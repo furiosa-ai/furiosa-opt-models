@@ -40,7 +40,7 @@ pub(crate) type Text<const LIVE: usize, const ROWS: usize> = packed::Span<LIVE, 
 
 /// Head rows of a row sequence in HBM.
 pub(crate) mod heads {
-    use crate::primitives::hardware::ve::Packets;
+    use crate::primitives::order::Packets;
     use crate::primitives::reduce::Along;
     use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
     use crate::tensor::live::Live;
@@ -168,7 +168,7 @@ pub(crate) mod heads {
     pub(crate) mod tiles {
         use super::H;
 
-        use crate::primitives::hardware::ve::Packets;
+        use crate::primitives::order::Packets;
         use crate::primitives::reduce::Along;
         use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
         use crate::tensor::live::Live;

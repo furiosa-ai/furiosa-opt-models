@@ -1,10 +1,10 @@
 //! The scales that a contraction of FP8 codes leaves to a pass of its own.
 
-use crate::primitives::hardware::layout::SizeOf;
+use crate::primitives::layout::SizeOf;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Map, map};
 
 /// A slice's sums, of `Lane` rows in each of `RowGroups`.

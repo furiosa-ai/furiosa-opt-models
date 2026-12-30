@@ -1,7 +1,7 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
 use super::elementwise::{Elements, Registers, Rows, Window};
-use crate::primitives::hardware::ve::Own;
+use crate::primitives::order::Own;
 use crate::primitives::{Map, Transport, contramap, map};
 use furiosa_opt_std::prelude::*;
 

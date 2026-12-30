@@ -27,7 +27,7 @@ mod tests {
     use crate::kernels::normalization::RowMajor;
     use crate::kernels::normalization::tests::{random, residual};
     use crate::modules::normalization::RmsNorm;
-    use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::layout::{Eight, Single, Sixteen};
     use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
     use crate::tests::DEVICE;

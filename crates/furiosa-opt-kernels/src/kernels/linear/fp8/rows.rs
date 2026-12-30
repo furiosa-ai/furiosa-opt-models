@@ -15,8 +15,8 @@ use furiosa_opt_std::prelude::*;
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
-use crate::primitives::hardware::layout::Eight;
-use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::layout::Eight;
+use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
@@ -575,7 +575,7 @@ mod tests {
     use super::super::block::tests::{hash, integers, layout, powers, reference};
     use super::*;
     use crate::Module;
-    use crate::primitives::hardware::layout::Eight;
+    use crate::primitives::layout::Eight;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 

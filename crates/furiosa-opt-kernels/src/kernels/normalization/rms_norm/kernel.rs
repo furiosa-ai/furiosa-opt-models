@@ -3,8 +3,8 @@
 use super::gain::{Learned, whole_lanes};
 use super::share;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::hardware::layout::Flat;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::layout::Flat;
+use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
 use crate::primitives::{Map, Reduce, map, reduce};
 use core::marker::PhantomData;

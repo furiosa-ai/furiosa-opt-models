@@ -23,8 +23,8 @@
 use crate::kernels::convolution::image::Grid;
 use crate::kernels::linear;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::layout::Single;
-use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
+use crate::primitives::layout::Single;
+use crate::primitives::order::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::{Chip, Parameter};
 use core::marker::PhantomData;

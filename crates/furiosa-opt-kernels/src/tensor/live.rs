@@ -287,7 +287,7 @@ impl<X, R: AxisName, B: AxisName> Live<X, R, B> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::primitives::hardware::layout::{Eight, Sixteen};
+    use crate::primitives::layout::{Eight, Sixteen};
 
     /// Whole blocks refuse nonaligned and oversized host counts instead of rounding them.
     #[test]

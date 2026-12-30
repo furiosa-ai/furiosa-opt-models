@@ -6,7 +6,7 @@ use crate::kernels::embedding::gather::RowStorage;
 use crate::kernels::linear::Groups;
 use crate::kernels::scalar;
 use crate::primitives;
-use crate::primitives::hardware::layout::{
+use crate::primitives::layout::{
     BroadcastClusters as Cluster, BroadcastSlices, Packets, RowGroups as Layout, Single,
 };
 use crate::primitives::{Map, Transport, contramap, map};
@@ -17,7 +17,7 @@ use furiosa_opt_std::prelude::*;
 const _: () = assert!(Cache::SIZE.is_power_of_two());
 
 /// A value repeated over one packet.
-type OfValue = primitives::hardware::ve::Packets<m![1], m![1 # 8]>;
+type OfValue = primitives::order::Packets<m![1], m![1 # 8]>;
 
 /// Byte offset from the source allocation or tensor base.
 pub type Offset<Chips = m![1]> = HbmTensor<i32, Chips, m![Single]>;
@@ -107,10 +107,7 @@ pub fn byte_offsets<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M>(
         &mut *device,
         Map::<
             DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>>,
-            primitives::hardware::ve::Packets<
-                m![{ Groups<Rows> }],
-                m![{ Layout<Rows>::Lanes } # 8],
-            >,
+            primitives::order::Packets<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>,
         >::words(|id| id.mul(const { (S::SIZE * D::BITS / 8) as i32 })),
         ids.view(),
     );
