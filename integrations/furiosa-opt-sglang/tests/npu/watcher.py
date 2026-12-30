@@ -30,10 +30,8 @@ def register() -> None:
         ratio: float,
         size: int,
         page_size: int,
-        *,
-        coalescing: bool = False,
     ) -> None:
-        init(self, cache, ratio, size, page_size, coalescing=coalescing)
+        init(self, cache, ratio, size, page_size)
         device = cache.accelerator
         source = engine.Tensor.empty([SCRATCH], "uint8", device=device)
         target = engine.Tensor.empty([SCRATCH * cache.pages.chips], "uint8")
