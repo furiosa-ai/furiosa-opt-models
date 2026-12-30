@@ -69,9 +69,7 @@ def check_wheels(products: Path) -> None:
                 f"{wheel_files[0]} must not depend on stock {framework}; install the "
                 f"{profile['profile']} profile before the plugin"
             )
-        vendor_dependencies = sorted(
-            item.name for item in declared if is_vendor_runtime(item.name)
-        )
+        vendor_dependencies = sorted(item.name for item in declared if is_vendor_runtime(item.name))
         if vendor_dependencies:
             raise SystemExit(f"{wheel_files[0]} declares vendor runtimes: {vendor_dependencies}")
 
@@ -81,9 +79,7 @@ def check_wheels(products: Path) -> None:
         if framework == "sglang":
             compressed = names.get("compressed-tensors")
             if compressed is None or str(compressed.specifier) != "==0.18.0":
-                raise SystemExit(
-                    f"{wheel_files[0]} must require compressed-tensors==0.18.0"
-                )
+                raise SystemExit(f"{wheel_files[0]} must require compressed-tensors==0.18.0")
             xgrammar = names.get("xgrammar")
             if (
                 xgrammar is None
@@ -91,9 +87,7 @@ def check_wheels(products: Path) -> None:
                 or xgrammar.marker is not None
             ):
                 raise SystemExit(f"{wheel_files[0]} must require xgrammar==0.2.7 by default")
-        print(
-            f"{wheel_files[0]} leaves {framework} to the documented {profile['profile']} profile"
-        )
+        print(f"{wheel_files[0]} leaves {framework} to the documented {profile['profile']} profile")
 
 
 def check_environment(framework: str) -> None:

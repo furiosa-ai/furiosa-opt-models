@@ -150,9 +150,7 @@ def test_defaults_grammar_backend_to_none(monkeypatch: pytest.MonkeyPatch) -> No
     )
     monkeypatch.setattr(model_overrides, "model_config_of", lambda _: config)
     monkeypatch.setattr("furiosa_opt_sglang.decoder.config.options", lambda *args, **kwargs: {})
-    monkeypatch.setattr(
-        "furiosa_opt_sglang.decoder.config.verify_checkpoint", lambda *args: None
-    )
+    monkeypatch.setattr("furiosa_opt_sglang.decoder.config.verify_checkpoint", lambda *args: None)
     arguments = prepare_server_args(
         [
             "--model-path",
