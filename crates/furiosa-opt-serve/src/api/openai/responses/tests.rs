@@ -666,11 +666,6 @@ async fn forced_strict_and_unknown_tools_are_explicitly_rejected() {
         ));
         assert!(probe.calls.lock().unwrap().is_empty());
     }
-    let strict_chat_tool = json!({"type":"function","function":{"name":"weather","strict":true}});
-    assert!(matches!(
-        super::super::input::chat_tools(Some(vec![strict_chat_tool])),
-        Err(ServeError::Unsupported(_))
-    ));
 }
 
 #[tokio::test]

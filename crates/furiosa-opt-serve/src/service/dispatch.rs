@@ -4,10 +4,7 @@ use crate::metrics::{record_task_input_tokens, record_task_outcome};
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 

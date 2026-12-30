@@ -13,7 +13,7 @@ use axum::{
     Json,
     body::Body,
     extract::{State, rejection::JsonRejection},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -430,6 +430,7 @@ const fn default_classification_activation() -> bool {
 #[cfg(test)]
 mod wire_conformance_fixtures {
     use super::*;
+    use axum::http::StatusCode;
     use serde_json::Value;
 
     const EMBEDDING_REQUEST: &str = include_str!("../../../fixtures/http/embeddings.request.json");

@@ -349,3 +349,12 @@ async fn pinned_completion_sse_fixture_matches_choice_order_and_usage() {
         fixture["events"].as_array().unwrap().as_slice()
     );
 }
+
+#[test]
+fn strict_chat_tools_are_explicitly_rejected() {
+    let strict_chat_tool = json!({"type":"function","function":{"name":"weather","strict":true}});
+    assert!(matches!(
+        input::chat_tools(Some(vec![strict_chat_tool])),
+        Err(ServeError::Unsupported(_))
+    ));
+}

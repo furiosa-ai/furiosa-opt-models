@@ -6,8 +6,7 @@ use super::generation::{
 use crate::{
     RequestId, ServeError,
     request::{
-        ChatConversationMessage, ChatFunctionDefinition, ChatMessage, ChatToolDefinition,
-        ContentPart, Prompt,
+        ChatConversationMessage, ChatFunctionDefinition, ChatMessage, ChatToolDefinition, Prompt,
     },
 };
 use serde_json::Value;
@@ -45,8 +44,7 @@ pub(super) fn function_tools(
             )));
         }
         if function.parameters == false
-            || tool
-                .function
+            || function
                 .parameters
                 .get("type")
                 .is_some_and(|kind| match kind {

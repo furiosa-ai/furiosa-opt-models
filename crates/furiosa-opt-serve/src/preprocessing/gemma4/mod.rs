@@ -11,6 +11,7 @@ use std::{fs, path::Path};
 mod audio_processing;
 mod image_processing;
 use audio_processing::process_audio;
+#[cfg(test)]
 pub(super) use audio_processing::process_audio_bytes;
 use image_processing::process_image;
 #[cfg(test)]

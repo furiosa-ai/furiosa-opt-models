@@ -7,7 +7,6 @@ use super::instance::DecoderGroupInstance;
 
 impl DecoderGroupInstance {
     /// Run one frontend-planned batch and commit its leases after tracked completion.
-
     pub(crate) async fn run_step(
         &mut self,
         batch: DecoderBatch,

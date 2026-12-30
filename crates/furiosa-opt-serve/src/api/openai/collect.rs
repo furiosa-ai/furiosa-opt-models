@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use crate::{RequestId, error::ServeError, request::GenerationEvent, service::GenerationStream};
 
 use super::{
-    generation::{CompletionUsage, ToolResponseContext, finish_reason_name},
+    generation::{AssistantToolCall, CompletionUsage, ToolResponseContext, finish_reason_name},
     input::parse_tool_output,
 };
 
@@ -31,7 +31,7 @@ struct ChoiceAccumulator {
 pub(super) struct ParsedAssistant {
     pub(super) reasoning_content: Option<String>,
     pub(super) content: Option<String>,
-    pub(super) tool_calls: Vec<super::AssistantToolCall>,
+    pub(super) tool_calls: Vec<AssistantToolCall>,
     pub(super) finish_reason: &'static str,
 }
 

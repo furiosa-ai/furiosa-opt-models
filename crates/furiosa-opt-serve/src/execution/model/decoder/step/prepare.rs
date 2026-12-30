@@ -129,8 +129,7 @@ pub(super) fn reserve_cache(
         .calls
         .iter_mut()
         .zip(&plan.calls)
-        .enumerate()
-        .map(|(index, (call, call_plan))| (call.lease.request_pages_mut(), call_plan.extent));
+        .map(|(call, call_plan)| (call.lease.request_pages_mut(), call_plan.extent));
     request_cache.grow_batch_for_tokens(reservations)
 }
 
@@ -146,8 +145,7 @@ pub(super) async fn upload_requests(
         .calls
         .iter()
         .zip(&plan.calls)
-        .enumerate()
-        .map(|(index, (call, call_plan))| {
+        .map(|(call, call_plan)| {
             let rows = instance.rows_for_tokens(
                 request_cache,
                 call.lease.request_pages(),

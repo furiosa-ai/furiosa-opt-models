@@ -130,7 +130,6 @@ impl DecoderInstance {
         validate_batch(batch, cache, self.profile).map(|_| ())
     }
     /// Run one frontend-planned batch and commit leases only after output collection succeeds.
-
     pub(crate) async fn run_step(
         &mut self,
         device: &mut Device,

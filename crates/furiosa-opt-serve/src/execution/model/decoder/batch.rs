@@ -132,11 +132,7 @@ impl DecoderCall {
     /// Recover the sequence identity and lease for completion or retry.
     pub fn into_parts(self) -> DecoderCallParts {
         let Self {
-            sequence_id,
-            lease,
-            input_start: _,
-            token_ids: _,
-            ..
+            sequence_id, lease, ..
         } = self;
         DecoderCallParts { sequence_id, lease }
     }
