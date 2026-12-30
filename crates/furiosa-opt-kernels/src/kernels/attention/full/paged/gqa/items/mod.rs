@@ -260,18 +260,18 @@ pub(crate) fn run_items<
     Head: AxisName,
     Waves: AxisName,
     Rows: AxisName,
-    Queries: AxisName,
+    Queries: M + 'static,
     Chips: M + 'static,
     Kv: Records,
     Time: AxisName,
     const SCALE: usize,
 >(
     device: &mut Device,
-    query: &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+    query: &HbmTensor<bf16, Chips, m![Rows, { Queries }]>,
     pool: Layer<&Blocks<KvHeads, Head, Block, Kv, Chips>>,
     items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
     shape: Shape<Kv::Shape>,
-) -> HbmTensor<bf16, Chips, m![Rows, Queries]> {
+) -> HbmTensor<bf16, Chips, m![Rows, { Queries }]> {
     const {
         assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
         assert!(Groups::SIZE <= 4);
@@ -297,15 +297,13 @@ pub(crate) fn run_items<
             &mut |_: &mut Device| {},
         ),
     );
-    // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
-    let out_pad: HbmTensor<bf16, Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]> = unsafe {
+    // SAFETY: nothing writes the attended rows, of which those past `Rows` are the sinks.
+    unsafe {
         out_reach
             .view()
-            .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]>()
+            .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { Queries }]>()
             .alias()
-    };
-    // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
-    unsafe { out_pad.view().alias() }
+    }
 }
 
 /// As [`run_items`], the query's heads an axis of their own and the history a layer's of the pool.
@@ -330,52 +328,16 @@ pub(crate) fn attend_heads<
     ),
     layer: usize,
 ) -> HbmTensor<bf16, Chips, m![Rows, { LocalQ }, Head]> {
-    const {
-        assert!(LocalQ::SIZE == KvHeads::SIZE * Groups::SIZE);
-        assert!(Groups::SIZE <= 4);
-    }
-    // SAFETY: nothing writes the query.
-    let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
-        query
-            .view()
-            .relabel::<Chips, m![Rows, KvHeads, Groups, Head]>()
-            .alias()
-    };
-    let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> = HbmTensor::new();
-    let att: Scoring<KvHeads, Groups, Head> = Scoring {
-        heads: PhantomData,
-        scale: f32::from_bits(SCALE as u32),
-    };
-    let entry = layer * pool.stride;
-    att.items(
+    run_items::<_, _, _, _, _, m![{ LocalQ }, Head], _, _, _, SCALE>(
         device,
-        (
-            &q_heads,
-            (
-                items,
-                *shape,
-                Layer {
-                    blocks: &*pool.blocks,
-                    entry,
-                },
-            ),
-            &mut out_reach,
-            &mut |_: &mut Device| {},
-        ),
-    );
-    // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
-    let out_pad: HbmTensor<
-        bf16,
-        Chips,
-        m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head],
-    > = unsafe {
-        out_reach
-            .view()
-            .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), { LocalQ }, Head]>()
-            .alias()
-    };
-    // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
-    unsafe { out_pad.view().alias() }
+        query,
+        Layer {
+            blocks: &*pool.blocks,
+            entry: layer * pool.stride,
+        },
+        items,
+        *shape,
+    )
 }
 
 /// Reads launch-constant item loop counts once outside a multi-layer loop.
