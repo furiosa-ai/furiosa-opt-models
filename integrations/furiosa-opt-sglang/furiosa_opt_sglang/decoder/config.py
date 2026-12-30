@@ -439,9 +439,8 @@ def sequence_classifier(model_config: ModelConfig) -> bool:
 def verify_ids(ids: Sequence[int], vocabulary: int) -> None:
     """Refuse token IDs outside `vocabulary`: the engine never reads an ID, and one past its table
     reads other device memory."""
-    import furiosa_opt_models as engine
-
-    engine.decoder.validate_token_ids(ids, vocabulary)
+    if any(not 0 <= id < vocabulary for id in ids):
+        raise ValueError(f"token IDs must lie in the vocabulary of {vocabulary} tokens")
 
 
 def validate_request(

@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm.decoder import inputs
-from furiosa_opt_vllm.decoder.inputs import Rows, State, partition_calls
+from furiosa_opt_vllm.decoder.inputs import Rows, State, Step, partition_calls
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -348,3 +349,59 @@ def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyP
         )
     ) == [Rows(["a", "a"], [4, 5]), Rows(["b"], [2])]
     assert calls == [[(2, 4, [[7, 9], [3, 4, 5]]), (1, 2, [[1], [6, 8]])]]
+
+
+def test_prepares_one_call_from_primitive_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One preparation bridge preserves rows, cache groups, Keep ranges and adapters."""
+    device, adapter, metadata, operand, output = (object() for _ in range(5))
+    requests = {
+        "a": SimpleNamespace(block_ids=[[7, 9], [3, 4]], num_computed_tokens=4),
+        "b": SimpleNamespace(block_ids=[[1], [6, 8]], num_computed_tokens=2),
+    }
+    calls = []
+
+    def prepare(given, placed, sequences, caches):
+        assert given is model and placed is device and caches == [cache]
+        calls.append(sequences)
+        return metadata
+
+    def forward(given, tokens, packed, caches):
+        assert given is device and tokens is operand and packed is metadata and caches == [cache]
+        return output
+
+    model, cache = SimpleNamespace(forward=forward), object()
+    step = Step(
+        SimpleNamespace(active=model, device=device),
+        [cache],
+        {"a": adapter},
+        SimpleNamespace(requests=requests),
+        None,
+    )
+    monkeypatch.setattr(inputs, "prepare_paged", prepare)
+    monkeypatch.setattr(Step, "operand", lambda self, rows: operand)
+    monkeypatch.setattr(engine.decoder, "Input", SimpleNamespace(ids=lambda tokens: tokens))
+    monkeypatch.setattr(engine.decoder, "Sequence", None)
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    assert step.run(Rows(["a", "a", "b"], [4, 5, 2]), [False, True, True]) is output
+    assert calls == [
+        [
+            (2, 4, requests["a"].block_ids, engine.decoder.Keep.Range(1, 2), adapter),
+            (1, 2, requests["b"].block_ids, engine.decoder.Keep.Range(0, 1), None),
+        ]
+    ]
+    assert [request.num_computed_tokens for request in requests.values()] == [6, 3]
+
+
+def test_uploads_ids_through_one_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The adapter delegates validation and upload together without intermediate native tensors."""
+    device, output = object(), object()
+    calls = []
+
+    def upload(ids, vocabulary, given):
+        calls.append((ids, vocabulary, given))
+        return output
+
+    monkeypatch.setattr(inputs, "upload_token_ids", upload)
+    monkeypatch.setattr(engine, "Tensor", None)
+    assert inputs.upload([1, 3], 4, device) is output
+    assert calls == [([1, 3], 4, device)]

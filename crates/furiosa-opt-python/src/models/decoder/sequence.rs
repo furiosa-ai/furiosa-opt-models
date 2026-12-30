@@ -110,6 +110,29 @@ impl Sequence {
 }
 
 impl Sequence {
+    /// The default paged input of a call, composed without Python sequence or table objects.
+    pub(crate) fn paged(
+        len: usize,
+        past: usize,
+        cache: Vec<Vec<u32>>,
+        keep: &Keep,
+        adapter: Option<&Adapter>,
+    ) -> Result<decoder::Sequence, Error> {
+        Ok(decoder::Sequence {
+            len: NonZeroUsize::new(len)
+                .ok_or_else(|| models::Error::InvalidInput("request has no tokens".into()))?,
+            past,
+            cache: cache
+                .into_iter()
+                .map(decoder::cache::Table::Paged)
+                .collect(),
+            position: decoder::Position::Sequential,
+            mask: decoder::Mask::Causal,
+            keep: keep.into(),
+            adapter: adapter.map(Adapter::as_device).transpose()?,
+        })
+    }
+
     /// This sequence as a call reads it.
     pub(super) fn read(&self) -> Result<decoder::Sequence, Error> {
         Ok(decoder::Sequence {
@@ -278,6 +301,34 @@ impl From<&Keep> for decoder::Keep {
 mod tests {
     use super::*;
     use pyo3::types::PyDict;
+
+    /// Primitive paged construction preserves the mirrored Sequence defaults and every Keep form.
+    #[test]
+    fn paged_inputs_preserve_sequence_defaults_and_kept_rows() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "decoder").unwrap();
+            super::super::register(&module).unwrap();
+            let cache = PyModule::new(py, "cache").unwrap();
+            super::super::cache::register(&cache).unwrap();
+            module.add_submodule(&cache).unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("decoder", module).unwrap();
+            let sequences = py.eval(c"[decoder.Sequence(3, 4, [decoder.cache.Table.Paged([0, 1])], keep=keep) for keep in (decoder.Keep.Nothing(), decoder.Keep.Last(), decoder.Keep.All(), decoder.Keep.Range(1, 3))]", Some(&scope), None).unwrap().extract::<Vec<PyRef<'_, Sequence>>>().unwrap();
+            for sequence in sequences {
+                let expected = sequence.read().unwrap();
+                let paged = Sequence::paged(3, 4, vec![vec![0, 1]], &sequence.keep, None).unwrap();
+                assert_eq!(
+                    (paged.len, paged.past, paged.cache, paged.keep),
+                    (expected.len, expected.past, expected.cache, expected.keep)
+                );
+                assert!(matches!(paged.position, decoder::Position::Sequential));
+                assert!(matches!(paged.mask, decoder::Mask::Causal));
+                assert!(paged.adapter.is_none());
+            }
+            assert!(Sequence::paged(0, 0, vec![], &Keep::Last {}, None).is_err());
+        });
+    }
 
     /// Kept rows compare by content, match as variants and print as the calls that build them.
     #[test]

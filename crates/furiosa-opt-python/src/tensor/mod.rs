@@ -397,7 +397,7 @@ impl Tensor {
     ///     RuntimeError: The transfer fails.
     #[pyo3(signature = (device, out=None))]
     #[gen_stub(override_return_type(type_repr = "Tensor[device.Dram] | Submitted"))]
-    fn to_device(
+    pub(crate) fn to_device(
         &self,
         py: Python<'_>,
         device: &Device,

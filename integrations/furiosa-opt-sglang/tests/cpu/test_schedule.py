@@ -52,29 +52,24 @@ def test_partitions_one_primitive_batch_before_building_calls(
 ) -> None:
     """One bridge receives page IDs for the full step; execution keeps its original row mapping."""
     spec, device, storage, output = object(), object(), object(), object()
-    bridged, packed, uploaded, tables = [], [], [], []
-    table = engine.decoder.cache.Table.Paged
+    bridged, packed, uploaded = [], [], []
 
     def partition(given, sequences):
-        assert given is spec and not tables and not packed
+        assert given is spec and not packed
         bridged.append(sequences)
         return [range(2), range(2, 4)]
 
-    def paged(blocks):
-        tables.append(blocks)
-        return table(blocks)
-
-    def metadata(sequences, caches):
-        assert caches == [storage]
+    def prepare(model, given, sequences, caches):
+        assert model is loaded and given is device and caches == [storage]
         packed.append(sequences)
-        return SimpleNamespace(to_device=lambda given: (given, len(packed)))
+        return len(packed)
 
     def upload(ids, vocabulary, given):
         assert vocabulary == 16 and given is device
         uploaded.append(ids)
         return ids
 
-    loaded = SimpleNamespace(spec=spec, metadata=metadata, forward=lambda *args: output)
+    loaded = SimpleNamespace(spec=spec, forward=lambda *args: output)
     runner = SimpleNamespace(
         model=SimpleNamespace(
             decoder=SimpleNamespace(
@@ -88,25 +83,46 @@ def test_partitions_one_primitive_batch_before_building_calls(
         reqs=[SimpleNamespace(kv=SimpleNamespace(req_pool_idx=i)) for i in range(2)]
     )
     monkeypatch.setattr(inputs, "partition_paged", partition)
+    monkeypatch.setattr(inputs, "prepare_paged", prepare)
     monkeypatch.setattr(inputs, "upload", upload)
-    monkeypatch.setattr(engine.decoder.cache, "Table", SimpleNamespace(Paged=paged))
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    monkeypatch.setattr(engine.decoder, "Sequence", None)
     monkeypatch.setattr(engine.decoder, "Input", SimpleNamespace(ids=lambda ids: ids))
     snapshot = Inputs(((4, 5, 6), (7,)), (0, 2))
     result = list(inputs.forward(runner, batch, snapshot, every=every, feed={}))
     assert bridged == [[(3, 0, [[0, 1]]), (1, 2, [[0, 2]])]]
-    assert tables == [[0, 1], [0, 2]]
     assert uploaded == [[4, 5], [6, 7]]
-    assert [[(row.len, row.past) for row in call] for call in packed] == [
+    assert [[row[:2] for row in call] for call in packed] == [
         [(2, 0)],
         [(1, 2), (1, 2)],
     ]
+    assert [[row[2] for row in call] for call in packed] == [
+        [[[0, 1]]],
+        [[[0, 1]], [[0, 2]]],
+    ]
+    assert all(row[4] is None for call in packed for row in call)
     if every:
         assert result == [([(0, 0), (0, 1)], output), ([(0, 2), (1, 0)], output)]
-        assert all(row.keep == engine.decoder.Keep.All() for call in packed for row in call)
+        assert all(row[3] == engine.decoder.Keep.All() for call in packed for row in call)
     else:
         assert result == [([], output), ([(0, 2), (1, 0)], output)]
-        assert packed[0][0].keep == engine.decoder.Keep.Nothing()
-        assert all(row.keep == engine.decoder.Keep.Last() for row in packed[1])
+        assert packed[0][0][3] == engine.decoder.Keep.Nothing()
+        assert all(row[3] == engine.decoder.Keep.Last() for row in packed[1])
+
+
+def test_uploads_ids_through_one_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The adapter delegates validation and upload together without intermediate native tensors."""
+    device, output = object(), object()
+    calls = []
+
+    def upload(ids, vocabulary, given):
+        calls.append((ids, vocabulary, given))
+        return output
+
+    monkeypatch.setattr(inputs, "upload_token_ids", upload)
+    monkeypatch.setattr(engine, "Tensor", None)
+    assert inputs.upload([1, 3], 4, device) is output
+    assert calls == [([1, 3], 4, device)]
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:
