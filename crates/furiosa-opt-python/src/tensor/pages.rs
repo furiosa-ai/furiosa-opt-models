@@ -356,6 +356,7 @@ impl PageCopies {
         &mut self,
         py: Python<'_>,
         device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
         host: &Tensor,
         count: usize,
         pages: Vec<(i64, Vec<(i64, i64)>)>,
@@ -370,6 +371,7 @@ impl PageCopies {
         &mut self,
         py: Python<'_>,
         device: &Device,
+        #[gen_stub(override_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram]", imports = ("furiosa_opt_models",)))]
         host: &Tensor,
         count: usize,
         pages: Vec<(i64, Vec<(i64, i64)>)>,

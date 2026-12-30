@@ -94,11 +94,11 @@ class PagePool:
         for pool, page in pages:
             selected.setdefault(id(pool), (pool, set()))[1].add(page)
         with ExitStack() as accesses:
-            for _, (pool, pages) in sorted(selected.items()):
-                ordered = sorted(pages)
+            for _, (pool, indices) in sorted(selected.items()):
+                ordered = sorted(indices)
                 held = pool.page_buffers(ordered)
-                for page in held:
-                    accesses.enter_context(page.access())
+                for buffer in held:
+                    accesses.enter_context(buffer.access())
             yield
 
     def buffer(self, index: int) -> _Page:

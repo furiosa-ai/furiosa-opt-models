@@ -296,7 +296,7 @@ class PageCopies:
     def copy_in(
         self,
         device: furiosa_opt_models.Device,
-        host: furiosa_opt_models.Tensor,
+        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
         count: int,
         pages: collections.abc.Sequence[tuple[int, collections.abc.Sequence[tuple[int, int]]]],
         owner: typing.Any,
@@ -306,7 +306,7 @@ class PageCopies:
     def copy_out(
         self,
         device: furiosa_opt_models.Device,
-        host: furiosa_opt_models.Tensor,
+        host: furiosa_opt_models.Tensor[furiosa_opt_models.host.Dram],
         count: int,
         pages: collections.abc.Sequence[tuple[int, collections.abc.Sequence[tuple[int, int]]]],
         owner: typing.Any,
