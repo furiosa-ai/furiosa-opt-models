@@ -165,20 +165,19 @@ impl<W: Operand<true>, T: Operand, const ELEM_BYTES: usize> Packet<W, T, ELEM_BY
     }
 }
 
-/// Inputs of an unsplit packet: a DPE chunk, or a flit where a slice's `K` is not whole chunks
-/// and only split packets run.
+/// Inputs of an unsplit packet: `MOST`, or the most that divide a slice's `K` where only split
+/// packets run.
 #[derive(Clone, Debug)]
-pub(super) struct Unsplit<K, const ELEM_BYTES: usize>(PhantomData<fn() -> K>);
+pub(super) struct Unsplit<K, const MOST: usize>(PhantomData<fn() -> K>);
 
-impl<K: M + 'static, const ELEM_BYTES: usize> AxisName for Unsplit<K, ELEM_BYTES> {
+impl<K: M + 'static, const MOST: usize> AxisName for Unsplit<K, MOST> {
     const NAME: Ident = Ident::new("Unsplit");
     const SIZE: usize = {
-        let chunk = DPE_CHUNK_BYTES / ELEM_BYTES;
-        if K::SIZE.is_multiple_of(chunk) {
-            chunk
-        } else {
-            chunk / 2
+        let mut inputs = MOST;
+        while !K::SIZE.is_multiple_of(inputs) {
+            inputs /= 2;
         }
+        inputs
     };
 }
 

@@ -5,8 +5,8 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::{FP8_BYTES, FPo, K, OutSlice, Pk, Po, TrfRows};
-use crate::primitives::contract::Operand;
 use crate::primitives::contract::layout::{Packet, Unsplit};
+use crate::primitives::contract::{DPE_CHUNK_BYTES, Operand};
 
 #[derive(Clone, Debug)]
 struct SplitK<W, T>(PhantomData<fn() -> (W, T)>);
@@ -188,27 +188,30 @@ impl<
             .contract_lane::<Time, Lane>(LaneMode::Interleaved)
     }
 
-    fn rows<'l, Time: M>(
+    fn rows<'l, Sums: M>(
         self,
         main: &'l mut TuContext<{ Tu::Main }>,
-    ) -> ContractTensor<'l, { Tu::Main }, f32, Chips, Cluster, Slice, Time, Lane>
+    ) -> ContractTensor<'l, { Tu::Main }, f32, Chips, Cluster, Slice, Sums, Lane>
     where
         Self: 'l,
     {
-        type Chunk<E> = Symbol<Unsplit<K<E>, FP8_BYTES>>;
+        type Chunk<E> = Symbol<Unsplit<K<E>, DPE_CHUNK_BYTES>>;
+        type Flit<E> = Symbol<Unsplit<K<E>, { DPE_CHUNK_BYTES / 2 }>>;
+        type Time<W, E> = m![{ OutSlice<W> }, { K<E> } / ({ Flit<E> })];
+        type Packet<E> = m![{ K<E> } % ({ Flit<E> }) # 32];
         main.begin(self.weight)
-            .fetch::<m![{ OutSlice<WeightElem> }, { K<TrfElem> } / 32], m![{ K<TrfElem> } % 32]>()
-            .collect::<m![{ OutSlice<WeightElem> }, { K<TrfElem> } / 32], m![{ K<TrfElem> } % 32]>()
+            .fetch::<Time<WeightElem, TrfElem>, Packet<TrfElem>>()
+            .collect::<Time<WeightElem, TrfElem>, Packet<TrfElem>>()
             .contract_outer::<
                 m![{ OutSlice<WeightElem> }, { K<TrfElem> } / ({ Chunk<TrfElem> }), { TrfRows<TrfElem> }],
-                m![{ K<TrfElem> } % ({ Chunk<TrfElem> })],
+                m![{ K<TrfElem> } % ({ Chunk<TrfElem> }) # 64],
                 _,
                 _,
                 _,
             >(self.act)
             .contract_packet::<m![1]>()
             .contract_time::<m![{ OutSlice<WeightElem> }, { TrfRows<TrfElem> }]>()
-            .contract_lane::<Time, Lane>(
+            .contract_lane::<Sums, Lane>(
                 LaneMode::Interleaved,
             )
     }
