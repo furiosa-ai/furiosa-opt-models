@@ -210,13 +210,6 @@ evidence-sha256 = "93a58861a858cc108e6b6b833e08e76e8b2a66339e4a8007c8a5a8c1ff9c4
 
 [[clarification]]
 name = "torchvision"
-version = "0.28.0"
-expression = "BSD-3-Clause"
-evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.28.0/LICENSE"
-evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
-
-[[clarification]]
-name = "torchvision"
 version = "0.28.0+cpu"
 expression = "BSD-3-Clause"
 scope = "environment"
