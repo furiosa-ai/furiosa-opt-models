@@ -9,7 +9,9 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import RLock
-from typing import Protocol, TypeAlias, TypeVar
+from typing import Protocol, TypeAlias, TypeVar, cast
+
+from typing_extensions import Buffer
 
 import furiosa_opt_models as models
 
@@ -50,6 +52,12 @@ def settle(transfers: Iterable[PendingTransfer]) -> BaseException | None:
             if failure is None:
                 failure = error
     return failure
+
+
+def _host_view(tensor: models.Tensor[models.host.Dram]) -> memoryview:
+    # Native Tensor.__getbuffer__ is omitted from the generic generated stub. Restrict this
+    # boundary to host tensors; memoryview still enforces the native export and ownership checks.
+    return memoryview(cast(Buffer, tensor))
 
 
 @dataclass(frozen=True)
@@ -131,7 +139,7 @@ class PagePool:
         self._storage = models.Tensor.empty([buffer_bytes * buffer_count], "uint8")
         if not self._storage.is_pinned:
             raise RuntimeError("KV storage adapters require page-locked host memory")
-        with memoryview(self._storage) as view:
+        with _host_view(self._storage) as view:
             self._address = ctypes.addressof(ctypes.c_ubyte.from_buffer(view))
         self._regions: tuple[tuple[int, int], ...] | None = None
 
@@ -189,7 +197,7 @@ class _Page:
     @contextmanager
     def access(self) -> Iterator[memoryview]:
         """Export page bytes only for the duration of a storage operation."""
-        with self.pool.storage_access(), memoryview(self.tensor) as view:
+        with self.pool.storage_access(), _host_view(self.tensor) as view:
             yield view
 
 
