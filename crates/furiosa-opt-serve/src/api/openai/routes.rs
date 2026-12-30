@@ -158,13 +158,14 @@ pub(crate) async fn chat_completions(
             .with_adapter(wire.adapter),
     );
     let created = unix_seconds();
+    let cancel_on_drop = cancel.clone().drop_guard();
     let generation = engine
         .generate_choices(request, choice_count, cancel.clone())
         .await?;
     if streaming {
         Ok(stream_response(
             generation,
-            cancel.clone(),
+            cancel_on_drop.disarm(),
             ChatCompletionStream::new(
                 model,
                 created,
@@ -176,7 +177,7 @@ pub(crate) async fn chat_completions(
             choice_count,
         ))
     } else {
-        let _cancel_on_drop = cancel.clone().drop_guard();
+        let _cancel_on_drop = cancel_on_drop;
         let mut completion = collect_response(
             generation,
             model,
@@ -260,6 +261,7 @@ pub(crate) async fn completions(
         .with_adapter(wire.adapter);
     let created = unix_seconds();
     let cancel = CancellationToken::new();
+    let cancel_on_drop = cancel.clone().drop_guard();
     let generation = engine
         .generate_prompt_batch(
             model.clone(),
@@ -272,13 +274,13 @@ pub(crate) async fn completions(
     if streaming {
         Ok(stream_response(
             generation,
-            cancel.clone(),
+            cancel_on_drop.disarm(),
             TextCompletionStream::new(model, created, choice_count, echo_prefixes),
             include_usage,
             output_count,
         ))
     } else {
-        let _cancel_on_drop = cancel.clone().drop_guard();
+        let _cancel_on_drop = cancel_on_drop;
         let mut completion =
             collect_text_completion(generation, model, created, output_count).await?;
         for choice in &mut completion.choices {

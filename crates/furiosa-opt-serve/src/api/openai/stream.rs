@@ -278,18 +278,25 @@ pub(super) fn stream_response<F: StreamFormat>(
     include_usage: bool,
     choice_count: usize,
 ) -> Response {
+    let cancel_on_drop = cancel.clone().drop_guard();
     stream = crate::api::http::relay_generation_stream(stream, cancel, choice_count);
     let events = async_stream::stream! {
+        let _cancel_on_drop = cancel_on_drop;
         let mut failed = false;
+        let mut started = false;
         let mut finished = std::collections::HashSet::new();
         let mut usage = None;
         while let Some(item) = stream.next().await {
             let values = match item {
                 Ok(GenerationEvent::Started { id }) => {
-                    Ok(format.started(&id).into_iter().collect::<Vec<_>>())
+                    if std::mem::replace(&mut started, true) || !finished.is_empty() || usage.is_some() {
+                        Err(ServeError::Internal("generation emitted an invalid started event".into()))
+                    } else {
+                        Ok(format.started(&id).into_iter().collect::<Vec<_>>())
+                    }
                 }
                 Ok(GenerationEvent::Delta { choice, text, .. }) => {
-                    if choice >= choice_count || finished.contains(&choice) {
+                    if !started || usage.is_some() || choice >= choice_count || finished.contains(&choice) {
                         Err(ServeError::Internal(format!(
                             "generation returned invalid or finished choice {choice}"
                         )))
@@ -303,17 +310,17 @@ pub(super) fn stream_response<F: StreamFormat>(
                     completion_tokens,
                     ..
                 }) => {
-                    if usage.replace((prompt_tokens, completion_tokens)).is_some() {
+                    if !started || finished.len() != choice_count || usage.replace((prompt_tokens, completion_tokens)).is_some() {
                         failed = true;
                         yield error_sse(&ServeError::Internal(
-                            "generation emitted usage more than once".into(),
+                            "generation emitted invalid or duplicate usage".into(),
                         ));
                         break;
                     }
                     continue;
                 }
                 Ok(GenerationEvent::Finished { choice, reason }) => {
-                    if choice >= choice_count || !finished.insert(choice) {
+                    if !started || usage.is_some() || choice >= choice_count || !finished.insert(choice) {
                         Err(ServeError::Internal(format!(
                             "generation finished invalid choice {choice} more than once"
                         )))
@@ -348,7 +355,7 @@ pub(super) fn stream_response<F: StreamFormat>(
                 break;
             }
         }
-        if !failed && finished.len() == choice_count {
+        if !failed && started && finished.len() == choice_count && usage.is_some() {
             if include_usage {
                 if let Some((prompt_tokens, completion_tokens)) = usage {
                     let value = format.usage(prompt_tokens, completion_tokens);
@@ -364,7 +371,7 @@ pub(super) fn stream_response<F: StreamFormat>(
             yield Ok(Event::default().data("[DONE]"));
         } else if !failed {
             let error = ServeError::Internal(format!(
-                "generation stream ended after {} of {choice_count} choices finished",
+                "generation stream ended without start/usage or after {} of {choice_count} choices finished",
                 finished.len()
             ));
             yield error_sse(&error);
@@ -387,4 +394,88 @@ fn error_sse(error: &ServeError) -> std::io::Result<Event> {
     });
     let data = serde_json::to_string(&body).map_err(std::io::Error::other)?;
     Ok(Event::default().data(data))
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn chat_collect_and_stream_reject_missing_or_out_of_order_lifecycle_events() {
+        let started = GenerationEvent::Started {
+            id: RequestId::new(),
+        };
+        let delta = GenerationEvent::Delta {
+            choice: 0,
+            token_ids: vec![1],
+            text: "hello".into(),
+        };
+        let finished = GenerationEvent::Finished {
+            choice: 0,
+            reason: FinishReason::Stop,
+        };
+        let usage = GenerationEvent::Usage {
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            completion_tokens: 1,
+        };
+        let cases = [
+            vec![
+                delta.clone(),
+                started.clone(),
+                finished.clone(),
+                usage.clone(),
+            ],
+            vec![started.clone(), usage.clone(), finished.clone()],
+            vec![started.clone(), finished.clone()],
+            vec![
+                started.clone(),
+                started.clone(),
+                finished.clone(),
+                usage.clone(),
+            ],
+            vec![started.clone(), finished.clone(), delta, usage.clone()],
+            vec![started, finished, usage.clone(), usage],
+        ];
+        for events in cases {
+            let collected = super::super::collect::collect_response(
+                Box::pin(futures_util::stream::iter(
+                    events.clone().into_iter().map(Ok),
+                )),
+                "fixture".into(),
+                0,
+                1,
+                None,
+            )
+            .await;
+            assert!(matches!(collected, Err(ServeError::Internal(_))));
+            let response = stream_response(
+                Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))),
+                CancellationToken::new(),
+                ChatCompletionStream::new("fixture".into(), 0, 1, None, None),
+                true,
+                1,
+            );
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("server_error"));
+            assert!(!text.contains("[DONE]"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_unpolled_chat_stream_cancels_generation() {
+        let cancel = CancellationToken::new();
+        let response = stream_response(
+            Box::pin(futures_util::stream::empty()),
+            cancel.clone(),
+            ChatCompletionStream::new("fixture".into(), 0, 1, None, None),
+            false,
+            1,
+        );
+        assert!(!cancel.is_cancelled());
+        drop(response);
+        assert!(cancel.is_cancelled());
+    }
 }

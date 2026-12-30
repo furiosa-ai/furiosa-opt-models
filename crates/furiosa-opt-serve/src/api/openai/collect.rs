@@ -10,16 +10,17 @@ use super::{
     input::parse_tool_output,
 };
 
-struct CollectedGeneration {
-    id: RequestId,
-    choices: Vec<CollectedChoice>,
-    usage: CompletionUsage,
+pub(super) struct CollectedGeneration {
+    pub(super) id: RequestId,
+    pub(super) choices: Vec<CollectedChoice>,
+    pub(super) usage: CompletionUsage,
+    pub(super) cached_tokens: usize,
 }
 
-struct CollectedChoice {
-    index: usize,
-    text: String,
-    finish_reason: &'static str,
+pub(super) struct CollectedChoice {
+    pub(super) index: usize,
+    pub(super) text: String,
+    pub(super) finish_reason: &'static str,
 }
 
 #[derive(Default)]
@@ -39,36 +40,7 @@ pub(super) async fn collect_response(
     let choices = generated
         .choices
         .into_iter()
-        .map(|choice| {
-            let (reasoning_content, text) = match tool_context.and_then(|context| context.reasoning)
-            {
-                Some(parser) => {
-                    let (reasoning, content) = parser.split(&choice.text, true);
-                    (Some(reasoning), content)
-                }
-                None => (None, choice.text),
-            };
-            let tool_calls = parse_tool_output(&text, tool_context)?;
-            let (content, tool_calls, finish_reason) = match tool_calls {
-                Some(tool_calls) => (
-                    tool_context.and_then(|context| context.parser.content(&text)),
-                    tool_calls,
-                    "tool_calls",
-                ),
-                None => (Some(text), Vec::new(), choice.finish_reason),
-            };
-            Ok(ChatCompletionChoice {
-                index: choice.index,
-                message: AssistantMessage {
-                    role: "assistant",
-                    reasoning_content,
-                    content,
-                    tool_calls,
-                },
-                logprobs: None,
-                finish_reason,
-            })
-        })
+        .map(|choice| assistant_choice(choice, tool_context))
         .collect::<Result<Vec<_>, ServeError>>()?;
     Ok(ChatCompletion {
         id: chat_id(&generated.id),
@@ -77,6 +49,39 @@ pub(super) async fn collect_response(
         model,
         usage: generated.usage,
         choices,
+    })
+}
+
+pub(super) fn assistant_choice(
+    choice: CollectedChoice,
+    tool_context: Option<&ToolResponseContext>,
+) -> Result<ChatCompletionChoice, ServeError> {
+    let (reasoning_content, text) = match tool_context.and_then(|context| context.reasoning) {
+        Some(parser) => {
+            let (reasoning, content) = parser.split(&choice.text, true);
+            (Some(reasoning), content)
+        }
+        None => (None, choice.text),
+    };
+    let tool_calls = parse_tool_output(&text, tool_context)?;
+    let (content, tool_calls, finish_reason) = match tool_calls {
+        Some(tool_calls) => (
+            tool_context.and_then(|context| context.parser.content(&text)),
+            tool_calls,
+            "tool_calls",
+        ),
+        None => (Some(text), Vec::new(), choice.finish_reason),
+    };
+    Ok(ChatCompletionChoice {
+        index: choice.index,
+        message: AssistantMessage {
+            role: "assistant",
+            reasoning_content,
+            content,
+            tool_calls,
+        },
+        logprobs: None,
+        finish_reason,
     })
 }
 
@@ -107,7 +112,7 @@ pub(super) async fn collect_text_completion(
     })
 }
 
-async fn collect_generations(
+pub(super) async fn collect_generations(
     mut stream: GenerationStream,
     choice_count: usize,
 ) -> Result<CollectedGeneration, ServeError> {
@@ -132,9 +137,9 @@ async fn collect_generations(
                 text: delta,
                 ..
             } => {
-                if usage.is_some() {
+                if !started || usage.is_some() {
                     return Err(ServeError::Internal(
-                        "generation emitted a delta after usage".into(),
+                        "generation emitted a delta before start or after usage".into(),
                     ));
                 }
                 let choice = choices.get_mut(index).ok_or_else(|| {
@@ -150,15 +155,23 @@ async fn collect_generations(
             }
             GenerationEvent::Usage {
                 prompt_tokens,
+                cached_tokens,
                 completion_tokens,
-                ..
             } => {
+                if !started || choices.iter().any(|choice| choice.finish_reason.is_none()) {
+                    return Err(ServeError::Internal(
+                        "generation emitted usage before every choice finished".into(),
+                    ));
+                }
                 if usage
-                    .replace(CompletionUsage {
-                        prompt_tokens,
-                        completion_tokens,
-                        total_tokens: prompt_tokens.saturating_add(completion_tokens),
-                    })
+                    .replace((
+                        CompletionUsage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                        },
+                        cached_tokens,
+                    ))
                     .is_some()
                 {
                     return Err(ServeError::Internal(
@@ -171,9 +184,9 @@ async fn collect_generations(
                 choice: index,
                 reason,
             } => {
-                if usage.is_some() {
+                if !started || usage.is_some() {
                     return Err(ServeError::Internal(
-                        "generation emitted a finish after usage".into(),
+                        "generation emitted a finish before start or after usage".into(),
                     ));
                 }
                 let choice = choices.get_mut(index).ok_or_else(|| {
@@ -202,7 +215,7 @@ async fn collect_generations(
             "generation stream ended without a started event".into(),
         ));
     }
-    let usage = usage
+    let (usage, cached_tokens) = usage
         .ok_or_else(|| ServeError::Internal("generation stream ended without usage".into()))?;
     let choices = choices
         .into_iter()
@@ -219,5 +232,10 @@ async fn collect_generations(
             })
         })
         .collect::<Result<Vec<_>, ServeError>>()?;
-    Ok(CollectedGeneration { id, choices, usage })
+    Ok(CollectedGeneration {
+        id,
+        choices,
+        usage,
+        cached_tokens,
+    })
 }

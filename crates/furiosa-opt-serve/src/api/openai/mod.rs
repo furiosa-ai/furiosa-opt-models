@@ -28,10 +28,12 @@ const VLLM_COMPLETION_DEFAULT_MAX_TOKENS: usize = 16;
 
 mod collect;
 mod input;
+mod responses;
 mod routes;
 mod stream;
 mod tasks;
 
+pub(crate) use responses::create_response;
 pub(crate) use routes::{chat_completions, completions};
 pub(crate) use tasks::{classify, embeddings, generate_video, models, rerank};
 

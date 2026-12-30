@@ -57,13 +57,16 @@ pub(crate) mod test_support {
         mut config: ServeConfig,
         executor: Arc<dyn GenerationExecutor>,
     ) -> ServeEngine {
-        assert!(config.models.is_empty());
-        config.models.push(
-            serde_json::from_value(serde_json::json!({
-                "alias": "transport-fixture", "checkpoint": "transport-fixture",
-            }))
-            .unwrap(),
-        );
+        if config.models.is_empty() {
+            config.models.push(
+                serde_json::from_value(serde_json::json!({
+                    "alias": "transport-fixture", "checkpoint": "transport-fixture",
+                }))
+                .unwrap(),
+            );
+        }
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models[0].alias, "transport-fixture");
         let mut tasks = TaskExecutors::default();
         tasks
             .register(

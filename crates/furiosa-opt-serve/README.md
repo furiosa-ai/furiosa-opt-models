@@ -136,12 +136,37 @@ The HTTP API exposes task routes and operational endpoints; typed Rust methods c
 | Health and operations | `GET /health`, `GET /ready`, `GET /metrics` |
 | Model discovery | `GET /v1/models` |
 | Generation | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/native/generate` |
+| Stateless text Responses | `POST /v1/responses` |
 | Embeddings | `POST /v1/embeddings` |
 | Model management | `POST /v1/models/{model}/control` |
 | Scoring | `POST /v1/rerank`, `POST /classify` |
 | Media | `POST /v1/encode`, `POST /v1/videos/sync` |
 
 The OpenAI-compatible API preserves its documented request and response fields, and unsupported fields fail validation.
+
+### Responses API
+
+`POST /v1/responses` exposes foreground, stateless generation and automatic function tools through the same `ServeEngine::generate` path. Its request, response, and streaming contracts follow the Responses wire shapes in the pinned vLLM 0.31.0 and SGLang 0.5.22 frontends; supported fields are listed below, and other features return explicit errors.
+
+```json
+{
+  "model": "qwen3",
+  "input": "Explain paged attention briefly.",
+  "instructions": "Use plain language.",
+  "max_output_tokens": 128,
+  "store": false
+}
+```
+
+`input` accepts a string or a nonempty array of messages with `role` and `content`, plus an optional `type: "message"`. Content accepts strings or nonempty `input_text`/`output_text` part arrays. Completed/incomplete message IDs and empty output annotations are accepted for replay without server-side lookup. Messages preserve their order through the shared chat adapter; `instructions` prepends a system message. Supported message roles are system, developer, user, and assistant. Omitted `max_output_tokens` uses the same 128-token default as chat completions. Optional `user`, `adapter`, and `request_id` use existing request metadata. The pinned framework extensions `stop`, `stop_token_ids`, `include_stop_str_in_output`, `ignore_eos`, and `skip_special_tokens` use the same stopping controls as Chat Completions.
+
+Flat function `tools` accept name, description, parameters, and `strict: false`. Automatic calls require a configured model tool parser and use the same parser as Chat Completions; `parallel_tool_calls` controls whether multiple calls are accepted. Responses emit `function_call` items with IDs, call IDs, names, and JSON argument strings. Input history accepts `function_call` and text `function_call_output` items, merging assistant function calls into the shared chat representation. `tool_choice: "none"` disables tools; `"auto"` is the default. Forced/named calls and `strict: true` require constrained model generation and are rejected by both protocols.
+
+The response contains a `resp_` ID, an assistant `message` with `output_text`, and input/output/total token usage including cached input tokens. A stop produces `status: "completed"`; the output limit produces `status: "incomplete"` and `incomplete_details.reason: "max_output_tokens"`, preserving the generated text. Generation failures use the existing HTTP error envelope. Disconnect cancellation reaches the same generation request.
+
+With `stream: true`, named SSE events carry matching `type` and monotonically increasing `sequence_number` fields: `response.created`, `response.in_progress`, message/content-part additions, `response.output_text.delta`, text/content/item completion, and `response.completed` or `response.incomplete`. Function items emit argument delta/done events; tool-aware output is buffered until the shared parser validates it, as in Chat Completions. The terminal response matches the non-streaming response, including usage. Mid-stream failures emit `error` and `response.failed`, retaining emitted partial text; Responses streams have no `[DONE]` marker. Dropping the response cancels generation even before the first body poll. Chat Completions keeps its own chunk format, optional usage chunk, and `[DONE]` terminator; both protocols enforce start, finish, and usage ordering.
+
+Explicit `store: false` is required because the upstream schemas default to storage. The service has no persistent response/conversation API, so storage, previous-response/conversation references, retrieval/cancel routes, and background work are unavailable; clients provide their history on each request. Decoder media overrides and constrained formats require unsupported native model paths. Reasoning requests and configured reasoning profiles are rejected unless `chat_template_kwargs.enable_thinking` explicitly disables thinking: the generation API reports total output tokens but cannot attribute reasoning tokens accurately for Responses usage; Chat Completions retains its existing reasoning-text support. Automatic truncation, include expansions, metadata, and other fields are rejected. Sampling and template extensions use the same validation as Chat Completions: defaults are greedy, `top_k: 1` can also select greedy output, and non-greedy penalties, masks, and logprobs fail explicitly. Supported no-op forms include `background: false`, empty `include`, `truncation: "disabled"`, and `text: {"format": {"type": "text"}}`.
 
 Non-loopback HTTP binds require an environment-backed API key. The server uses plain HTTP, so deployments terminate TLS at a trusted proxy; configured health and readiness routes bypass authentication, and metrics remain protected.
 

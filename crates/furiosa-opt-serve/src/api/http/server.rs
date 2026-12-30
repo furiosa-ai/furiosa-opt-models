@@ -93,6 +93,7 @@ impl ServeEngine {
                 post(crate::api::openai::chat_completions),
             )
             .route("/v1/completions", post(crate::api::openai::completions))
+            .route("/v1/responses", post(crate::api::openai::create_response))
             .route("/v1/native/generate", post(native_generate))
             .route("/v1/embeddings", post(embeddings))
             .route("/v1/rerank", post(rerank))
@@ -288,6 +289,7 @@ fn metrics_route(path: &str) -> &'static str {
         "/v1/models" => "models",
         "/v1/chat/completions" => "chat_completions",
         "/v1/completions" => "completions",
+        "/v1/responses" => "responses",
         "/v1/native/generate" => "native_generate",
         "/v1/embeddings" => "embeddings",
         "/v1/rerank" => "rerank",

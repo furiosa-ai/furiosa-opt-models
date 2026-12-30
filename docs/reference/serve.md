@@ -22,4 +22,6 @@ Callers can transfer preopened devices with `ServeEngineBuilder::with_devices`; 
 
 The [crate README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) owns deployment, HTTP/CLI interfaces, and architecture guidance. [Serving](../serving/index.md) owns frontend feature availability; these reference pages describe interfaces and options.
 
+`POST /v1/responses` exposes stateless text generation with non-streaming and SSE responses through the existing service API. Its [supported fields and wire contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md#responses-api) require explicit `store: false` and reject unsupported protocol features before model admission. The adapter is defined in [responses/mod.rs](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/src/api/openai/responses/mod.rs).
+
 `inspect_config` validates native model roots without loading them onto devices. `inspect` reports the same model metadata, configured checkpoint revision, and supported tasks of actual registered executors. The service keeps no separate engine registry or capability manifest. Model windows, row limits, and prompt slots come from native decoder specifications; request limits remain frontend configuration.

@@ -166,6 +166,9 @@ pub(super) fn chat_tools(
                 "tools entries must have type=function".into(),
             ));
         }
+        if tool.function.strict == Some(true) {
+            return Err(ServeError::Unsupported("strict function schemas require constrained generation, which this greedy frontend does not support".into()));
+        }
         let name = tool.function.name.trim();
         if name != tool.function.name
             || name.is_empty()
