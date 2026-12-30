@@ -10,7 +10,7 @@ pub use fetch::Packets;
 pub(crate) use fetch::{Interleaved, Looked, Own, ReadAs, Routed};
 pub(in crate::primitives) use fetch::{Order, Plain, read};
 pub use layout::{Dense, Turned};
-pub(crate) use layout::{Lays, Narrowed, Target};
+pub(crate) use layout::{Lays, Narrowed, VeOutput};
 pub(in crate::primitives) use stages::{
     Both, Eights, Fours, Halves, Joined, Quarter, Quarters, Rounds, Split, Stages, Tags, Untagged,
     run, tagging,

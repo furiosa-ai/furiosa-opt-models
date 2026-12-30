@@ -10,7 +10,7 @@ use super::ZipWith;
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
     Alone, Both, Call, Eight, Eights, Fours, Halves, Joined, Packets, Quarters, Rounds, Split,
-    Stages, Target, Twice, run,
+    Stages, Twice, VeOutput, run,
 };
 
 /// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
@@ -193,7 +193,7 @@ where
             ),
             Sink = K,
         >,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -270,7 +270,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

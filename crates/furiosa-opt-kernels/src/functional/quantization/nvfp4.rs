@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::cast::Finite;
-use crate::primitives::hardware::ve::{Dense, Packets, Target};
+use crate::primitives::hardware::ve::{Dense, Packets, VeOutput};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
 
@@ -131,7 +131,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         sink: To,
     ) -> To::Output
     where
-        To: Target<Elem> + CommitTarget<bf16, X, C, S, <To as Target<Elem>>::Element>,
+        To: VeOutput<Elem> + CommitTarget<bf16, X, C, S, <To as VeOutput<Elem>>::Element>,
     {
         map(
             device,

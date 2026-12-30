@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use super::{Converted, Map};
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Eights, Looked, Order, Packets, Stages, Target,
+    Alone, Call, Eight, Eights, Looked, Order, Packets, Stages, VeOutput,
 };
 
 impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
@@ -78,7 +78,7 @@ impl<'a, Args, K, R, In, Code, Out, X, C, S, Source, Elem, O, F> Command<Args>
     for Map<DmTensor<Out, X, C, S, Elem>, Looked<Code, O>, { Tu::Main }, F>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + TableLookupCast<Code>,
     Code: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,

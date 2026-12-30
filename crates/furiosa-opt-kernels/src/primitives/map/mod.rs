@@ -8,7 +8,7 @@ use super::hardware::layout::Packet as Flit;
 use super::hardware::ve::{
     Alone, Call, Eight, Eights, Fours, Lays, Order, Own, Packets, Plain, Quarter, Stages, read, run,
 };
-use crate::primitives::hardware::ve::Target;
+use crate::primitives::hardware::ve::VeOutput;
 
 mod table;
 
@@ -200,7 +200,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -332,7 +332,7 @@ impl<'a, const T: Tu, Args, K, R, In, Out, X, C, S, Source, Elem, Time, Packet, 
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<f32>,
     Out: MaterializableScalar,
     f32: CastEngineCast<Out>,

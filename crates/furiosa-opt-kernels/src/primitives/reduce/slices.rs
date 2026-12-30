@@ -12,7 +12,7 @@ use super::intra::Left;
 use super::{Reduce, Span};
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Four, Lays, Order, Packets, Past8, Stages, Target, read, run,
+    Alone, Call, Eight, Four, Lays, Order, Packets, Past8, Stages, VeOutput, read, run,
 };
 
 /// An axis held a value a slice, read in `Order`: the slices that the destination does not tell
@@ -207,7 +207,7 @@ impl<'a, const T: Tu, const BY: ReduceOp, Args, K, R, In, Out, X, C, S, To, Sour
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

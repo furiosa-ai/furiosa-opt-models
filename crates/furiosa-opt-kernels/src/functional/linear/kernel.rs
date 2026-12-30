@@ -6,7 +6,7 @@ use crate::functional::normalization::Part;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::hardware::layout::RowGroups as Layout;
-use crate::primitives::hardware::ve::{Packets, Routed, Target, Turned};
+use crate::primitives::hardware::ve::{Packets, Routed, Turned, VeOutput};
 use crate::primitives::hardware::{layout, ve};
 use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::live::Live;
@@ -704,7 +704,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     ) -> K::Output
     where
         D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
-        K: Target<Elem> + CommitTarget<f32, X, C, S, <K as Target<Elem>>::Element>,
+        K: VeOutput<Elem> + CommitTarget<f32, X, C, S, <K as VeOutput<Elem>>::Element>,
     {
         contract(
             device,
@@ -762,7 +762,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             Stashed,
             ORDER,
         >,
-        K: Target<Elem> + CommitTarget<T, X, C, To, <K as Target<Elem>>::Element>,
+        K: VeOutput<Elem> + CommitTarget<T, X, C, To, <K as VeOutput<Elem>>::Element>,
     {
         contract(
             device,

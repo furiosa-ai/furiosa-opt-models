@@ -5,7 +5,7 @@ use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
 use crate::primitives::hardware::layout::Single;
-use crate::primitives::hardware::ve::{Own, Packets, Target};
+use crate::primitives::hardware::ve::{Own, Packets, VeOutput};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use furiosa_opt_std::prelude::*;
@@ -24,8 +24,8 @@ pub(crate) fn add_interleaved<Time: M, Run: M, Chip: M, Cluster: M, Slice: M, El
     sink: Out,
 ) -> Out::Output
 where
-    Out: Target<Element>
-        + CommitTarget<bf16, Chip, Cluster, Slice, <Out as Target<Element>>::Element>,
+    Out: VeOutput<Element>
+        + CommitTarget<bf16, Chip, Cluster, Slice, <Out as VeOutput<Element>>::Element>,
 {
     zip_with(
         device,

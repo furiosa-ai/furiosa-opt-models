@@ -14,21 +14,21 @@ pub struct Turned<Time, Kept>(PhantomData<fn() -> (Time, Kept)>);
 pub(crate) struct Narrowed<Kept>(PhantomData<fn() -> Kept>);
 
 /// Where a pass ends: a view keeps its own element, whatever `Elem` the pass reads its order from.
-pub(crate) trait Target<Elem> {
+pub(crate) trait VeOutput<Elem> {
     type Element: M;
 }
 
-impl<Elem: M> Target<Elem> for () {
+impl<Elem: M> VeOutput<Elem> for () {
     type Element = Elem;
 }
 
-impl<D: Scalar, Chip: M, Cluster: M, Slice: M, Element: M, Elem> Target<Elem>
+impl<D: Scalar, Chip: M, Cluster: M, Slice: M, Element: M, Elem> VeOutput<Elem>
     for DmTensorViewMut<'_, D, Chip, Cluster, Slice, Element>
 {
     type Element = Element;
 }
 
-impl<Place: Target<Elem>, Row: M, Elem> Target<Elem> for (Place, Leading<Row>) {
+impl<Place: VeOutput<Elem>, Row: M, Elem> VeOutput<Elem> for (Place, Leading<Row>) {
     type Element = Place::Element;
 }
 
@@ -40,7 +40,7 @@ pub(crate) trait Lays<D: CommitScalar, Packet: M> {
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>;
+        S: VeOutput<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as VeOutput<Elem>>::Element>;
 }
 
 impl<D: CommitScalar, Packet: M, Kept: M> Lays<D, Packet> for Kept {
@@ -50,7 +50,7 @@ impl<D: CommitScalar, Packet: M, Kept: M> Lays<D, Packet> for Kept {
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
+        S: VeOutput<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as VeOutput<Elem>>::Element>,
     {
         stream.trim_as::<D, Kept>().commit_to(sink)
     }
@@ -63,7 +63,7 @@ impl<D: CommitScalar> Lays<D, m![1 # 8]> for Dense {
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
+        S: VeOutput<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as VeOutput<Elem>>::Element>,
     {
         stream.pack_as::<D>().commit_to(sink)
     }
@@ -76,7 +76,7 @@ impl<D: CommitScalar, Packet: M, Turn: M, Kept: M> Lays<D, Packet> for Turned<Tu
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
+        S: VeOutput<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as VeOutput<Elem>>::Element>,
     {
         stream.turn_as::<D, Turn, Kept>().commit_to(sink)
     }
@@ -92,7 +92,7 @@ where
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
+        S: VeOutput<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as VeOutput<Elem>>::Element>,
     {
         stream
             .commit_trim::<Kept>()

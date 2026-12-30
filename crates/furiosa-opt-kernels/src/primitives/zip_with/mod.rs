@@ -11,7 +11,7 @@ use super::hardware::ve::{
     Beside, Call, Eight, Eights, Fetched, Fours, Lays, Order, Own, Packets, Plain, Quarter, Rounds,
     Stages, Twice, Untagged, run,
 };
-use crate::primitives::hardware::ve::Target;
+use crate::primitives::hardware::ve::VeOutput;
 pub use streams::{Between, Interleave, Term, Unzip};
 
 mod streams;
@@ -121,7 +121,7 @@ impl<
 where
     Device: AsMut<TuContext<T>>,
     Args: Call<Beside, Inputs = (DmTensorView<'a, In, X, C, S, Source>, Held), Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,
@@ -193,7 +193,7 @@ where
     Device: AsMut<TuContext<T>>,
     Args:
         Call<Twice, Inputs = (DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, Held), Sink = K>,
-    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
     Out: CommitScalar,
     X: M,

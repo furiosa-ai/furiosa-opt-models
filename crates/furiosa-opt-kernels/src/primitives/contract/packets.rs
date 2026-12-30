@@ -9,7 +9,7 @@ use super::Contract;
 use super::streams::Streams;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Prefix, Transport};
-use crate::primitives::hardware::ve::{Fetched, Lays, Packets, Past8, Target};
+use crate::primitives::hardware::ve::{Fetched, Lays, Packets, Past8, VeOutput};
 
 /// The packets of a [`Contract`], each an order of its packets in time and of one packet's values:
 ///
@@ -143,7 +143,7 @@ impl<
 where
     Input: Streams<'a, BY, Stream, X, C, S>,
     D: Scalar + ContractionWeight<Input::Element> + Cast<f32>,
-    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, S, <K as VeOutput<Elem>>::Element, Output = R>,
     Out: CommitScalar<Lane = f32>,
     X: M,
     C: M,
@@ -239,7 +239,7 @@ impl<
 where
     Input: Streams<'a, BY, Stream, X, C, S>,
     D: Scalar + ContractionWeight<Input::Element> + Cast<f32>,
-    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element, Output = R>,
     Out: CommitScalar,
     X: M,
     C: M,

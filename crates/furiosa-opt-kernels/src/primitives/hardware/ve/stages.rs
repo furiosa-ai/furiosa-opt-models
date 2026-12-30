@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::stage::{
 use furiosa_opt_std::prelude::*;
 
 use super::stream::{Eight, Fetched, Stream};
-use super::{Alone, Beside, Lays, Order, Target, read};
+use super::{Alone, Beside, Lays, Order, VeOutput, read};
 
 /// The comparisons that tag every value of a stream of `D`, if it takes any.
 pub(crate) type Tags<D> = Option<[Cmp<D>; 4]>;
@@ -345,7 +345,7 @@ where
     O: Order<In>,
     Kept: Lays<Out, Lanes>,
     B: Stages<T, X, C, S, O::Time, O::Packet, To, Rows, Lanes, Out::Lane, Held>,
-    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element>,
+    K: VeOutput<Elem> + CommitTarget<Out, X, C, To, <K as VeOutput<Elem>>::Element>,
     In: MaterializableScalar + FetchCast<B::As>,
     Out: CommitScalar,
     X: M,
