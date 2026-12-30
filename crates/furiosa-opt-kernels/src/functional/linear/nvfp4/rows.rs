@@ -341,7 +341,7 @@ where
 /// `value` in every slice's vector registers: written in one slice a cluster, then copied by the
 /// switch ring, far cheaper than a DMA into each slice.
 #[inline]
-fn broadcast(
+pub(super) fn broadcast(
     device: &mut Device,
     value: &TensorScale,
 ) -> VrfTensor<f32, Chip, m![2], m![256], m![1 # 8]> {

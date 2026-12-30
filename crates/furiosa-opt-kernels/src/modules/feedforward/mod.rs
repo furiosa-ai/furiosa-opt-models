@@ -1,8 +1,11 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
+use crate::functional::linear::nvfp4::panels::{self, Rows};
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use crate::tensor::quantization::{InputScales, Quantization};
+use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 
 pub mod experts;
 pub mod glu;
@@ -117,5 +120,16 @@ where
         let routed = self.routed.forward(&mut *device, input);
         let shared = self.shared.forward(&mut *device, input);
         self.add.forward(device, (&routed, &shared))
+    }
+}
+
+/// A projection of a launch's live rows by a weight in panels.
+impl<I: AxisName, O: AxisName, R: AxisName, const Q: Quantization>
+    Module<(Live<(), R>, &Rows<R, I>)> for panels::Weight<I, O, Q, InputScales>
+{
+    type Output = Rows<R, O>;
+
+    fn forward(&self, device: &mut Device, input: (Live<(), R>, &Rows<R, I>)) -> Rows<R, O> {
+        panels::forward(device, self, input)
     }
 }

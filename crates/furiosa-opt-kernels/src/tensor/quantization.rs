@@ -166,6 +166,16 @@ pub struct Cancelled;
 /// 8-byte SRAM word. A checkpoint's block scale repeats over the four-row tiles of its block.
 pub type BlockScales<In, Out> = m![In / 256, Out / 4, In % 256 / 128];
 
+/// The inputs of a panel of [`CodePanels`].
+pub const PANEL: usize = 128;
+
+/// E2M1 codes a panel of 128 inputs after another, each of every output row: a slice that holds some
+/// outputs over some panels reads one run a panel.
+pub type CodePanels<In, Out> = m![In / 128, Out, In % 128];
+
+/// The E4M3 scales of each 16 inputs of [`CodePanels`], in its order.
+pub type ScalePanels<In, Out> = m![In / 128, Out, In % 128 / 16];
+
 /// One scale for each `GROUP` consecutive inputs of an output row.
 pub type GroupScales<In, Out, const GROUP: usize = 16> = m![Out, In / { GROUP }];
 
