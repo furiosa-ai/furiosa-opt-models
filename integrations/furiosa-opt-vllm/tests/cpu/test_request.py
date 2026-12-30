@@ -11,6 +11,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder import inputs
 from furiosa_opt_vllm.decoder.inputs import Rows, State, partition_calls
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
@@ -321,3 +322,29 @@ def test_partitions_shared_prefix_dependencies(spec: engine.decoder.Spec) -> Non
             {"writer": [[0]], "reader": [[0, 1]]},
         )
     ) == [Rows(["writer"] * count, list(range(count))), Rows(["reader"], [count])]
+
+
+def test_passes_a_step_to_one_primitive_batch_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Partitioning constructs no native sequences or tables; the bridge receives the full step."""
+    spec = object()
+    calls = []
+
+    def partition(given, sequences):
+        assert given is spec
+        calls.append(sequences)
+        return [range(2), range(2, 3)]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("partitioning constructed a native sequence or table")
+
+    monkeypatch.setattr(inputs, "partition_paged", partition)
+    monkeypatch.setattr(engine.decoder, "Sequence", unexpected)
+    monkeypatch.setattr(engine.decoder.cache, "Table", None)
+    assert list(
+        partition_calls(
+            {"empty": range(0), "a": range(4, 6), "b": range(2, 3)},
+            spec,
+            {"a": [[7, 9], [3, 4, 5]], "b": [[1], [6, 8]]},
+        )
+    ) == [Rows(["a", "a"], [4, 5]), Rows(["b"], [2])]
+    assert calls == [[(2, 4, [[7, 9], [3, 4, 5]]), (1, 2, [[1], [6, 8]])]]

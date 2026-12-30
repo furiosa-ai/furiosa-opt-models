@@ -21,6 +21,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
+from furiosa_opt_models._common import partition_paged
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -295,15 +296,9 @@ def partition_calls(
     limits, separating dependent physical cache blocks."""
     pending = [(req_id, at) for req_id, rows in positions.items() for at in rows]
     sequences = [
-        engine.decoder.Sequence(
-            len(rows),
-            rows.start,
-            list(map(engine.decoder.cache.Table.Paged, blocks[req_id])),
-        )
-        for req_id, rows in positions.items()
-        if rows
+        (len(rows), rows.start, blocks[req_id]) for req_id, rows in positions.items() if rows
     ]
-    for call in spec.partition(sequences):
+    for call in partition_paged(spec, sequences):
         yield Rows(
             [req_id for req_id, _ in pending[call.start : call.stop]],
             [position for _, position in pending[call.start : call.stop]],

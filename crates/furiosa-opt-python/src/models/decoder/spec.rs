@@ -12,7 +12,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 #[gen_stub_pyclass]
 #[pyclass(frozen, eq, module = "furiosa_opt_models.decoder")]
 #[derive(PartialEq)]
-pub(crate) struct Spec(pub(super) decoder::Spec);
+pub(crate) struct Spec(pub(crate) decoder::Spec);
 
 #[gen_stub_pymethods]
 #[pymethods]

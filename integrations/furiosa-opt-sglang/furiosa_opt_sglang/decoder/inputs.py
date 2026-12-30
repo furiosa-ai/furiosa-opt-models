@@ -22,6 +22,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
+from furiosa_opt_models._common import partition_paged
 from furiosa_opt_sglang.decoder.cache import RELEASED
 from furiosa_opt_sglang.decoder.config import verify_ids
 
@@ -164,18 +165,19 @@ def forward(
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
-    tables = [
-        engine.decoder.cache.Table.Paged(
-            (pool.req_to_token[req.kv.req_pool_idx, : past + len(tokens) : block] // block).tolist()
-        )
+    blocks = [
+        (pool.req_to_token[req.kv.req_pool_idx, : past + len(tokens) : block] // block).tolist()
         for req, tokens, past in zip(batch.reqs, inputs, snapshot.cached, strict=True)
     ]
-    step_sequences = [
-        engine.decoder.Sequence(len(tokens), past, [table])
-        for tokens, past, table in zip(inputs, snapshot.cached, tables, strict=True)
-    ]
-    limits = loaded.spec
-    for call in limits.partition(step_sequences):
+    calls = partition_paged(
+        loaded.spec,
+        [
+            (len(tokens), past, [table])
+            for tokens, past, table in zip(inputs, snapshot.cached, blocks, strict=True)
+        ],
+    )
+    tables = [engine.decoder.cache.Table.Paged(table) for table in blocks]
+    for call in calls:
         rows = queries[call.start : call.stop]
         sequences: list[engine.decoder.Sequence] = []
         kept: list[tuple[int, int]] = []

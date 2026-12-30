@@ -30,6 +30,7 @@ use pyo3_stub_gen::{StubGenConfig, StubInfo};
 use std::io::{self, ErrorKind};
 
 mod checkpoint;
+mod common;
 mod models;
 mod tensor;
 
@@ -60,6 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", tensor::memory::host::register)?;
     add_submodule(module, package, "device", tensor::memory::device::register)?;
     add_submodule(module, package, "checkpoint", checkpoint::register)?;
+    add_submodule(module, package, "_common", common::register)?;
     let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");
     add_submodule(&decoder, &parent, "cache", models::decoder::cache::register)?;
