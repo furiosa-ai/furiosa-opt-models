@@ -40,19 +40,20 @@ The shape of the API follows from four choices.
 
 | Kind | Location | Examples |
 |---|---|---|
-| Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `Contramap`, `Map`, `ZipWith`, `Reduce`, `Contract`, `Scan`, `FlatMap` |
+| Primitive | [`primitives/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/primitives/mod.rs) | `contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`, with `Fill`, `upload` and `Sink` |
 | Leaf operation | [`kernels/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/mod.rs) | `Add`, `RmsNorm`, `Linear` |
-| Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu`, `clamp`, `top_k` |
+| Function | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `gelu_tanh`, `clamp`, `topk` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
 | Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
 | Schedule | `models/<kind>/<model_type>/schedule.rs` | `Scheduled<M>` |
 
-Each kind names only the kinds above it and the types of `tensor/`, which all of them share and which hold data alone.
+The layers depend in the order `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`: each names only the ones before it.
+`tensor/` sits under all of them and holds only the data types they share.
 
 - Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
-- A leaf operation is a `pub fn` that composes primitives into one mathematical function. The functions are grouped as `torch.nn.functional` groups its own: activation, attention, convolution, embedding, linear, normalization, rotary, routing and shape. A leaf holds no state and no weight.
-- A function is a leaf operation re-exported under `functional`, for the callers that hold tensors alone. A leaf with a register of the Tensor Unit in its signature stays in `kernels`, for the leaves and the schedules that fill the register.
-- A module is a `torch.nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. Modules compute only through functions, and so does a model outside its schedule; `tests/architecture.rs` of the crate lists the ones that do not yet.
+- A leaf operation is a `pub fn` that composes primitives into one mathematical function. It holds no state and no weight, and names no raw device unit.
+- A function is a leaf operation re-exported under `functional` under its `torch.nn.functional` name, for the callers that hold tensors alone. The groups follow `torch.nn.functional`: activation, attention, collective, convolution, elementwise, embedding, linear, normalization, quantization, rotary, routing and shape. A leaf with a register of the Tensor Unit in its signature stays in `kernels`, for the leaves and the schedules that fill the register.
+- A module is a `torch.nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. It names no `crate::kernels`; it reaches the operations through `functional`, and `tests/architecture.rs` checks it.
 - Modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon. It says what is computed, and never names how it runs.
 - A schedule runs a whole model as one flat program ([Execution order](#execution-order)). It names only the model beside it.

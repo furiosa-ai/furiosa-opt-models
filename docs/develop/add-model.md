@@ -11,7 +11,7 @@ A new size of a served model reuses its kernels if they compile at its dimension
 |---|---|
 | [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/kernels/` |
 | [Define the composition](#define-the-composition) | `furiosa-opt-kernels/src/models/<model_kind>/<model_type>` |
-| [Check its config](#check-its-config) | [`furiosa-opt-models/src/checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/mod.rs) |
+| [Check its config](#check-its-config) | [`furiosa-opt-models/src/checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/mod.rs), in `common`, `decoder`, `encoder` or `diffusion` |
 | [Load its weights](#load-its-weights) | [`furiosa-opt-models/src/checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs) |
 | [Register it](#register-it) | [`furiosa-opt-models/src/registry/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/mod.rs) |
 | [Pack its calls](#pack-its-calls), for a new kind of call | `furiosa-opt-models/src/models/<decoder, encoder or diffusion>/` |
@@ -27,23 +27,23 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 
 ## Define the composition
 
-`furiosa-opt-kernels` has six modules, and each new item belongs to exactly one:
+`furiosa-opt-kernels` has six layers in strict dependency order, `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`, and each new item belongs to exactly one:
 
-| Module | Holds |
+| Layer | Holds |
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
-| `primitives` | The seven device primitives, the only code that runs a pass of a Tensor Unit |
-| `kernels` | Leaf operations over the primitives |
-| `functional` | The leaf operations a module calls: re-exports of `kernels`, none with a register in its signature |
-| `modules` | Blocks that several models compose, with no model constants |
+| `primitives` | The seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`; the only code that runs a pass of a Tensor Unit |
+| `kernels` | Tiled device programs over the primitives, with no raw device unit |
+| `functional` | The `torch.nn.functional` names of `kernels`: re-exports only, with no register, transport or `unsafe` |
+| `modules` | `torch.nn.Module` mirrors that several models compose: no `crate::kernels`, no model constants |
 | `models` | Sized models |
 
 ### Where the file goes
 
 Three rules fix a model's place in `models/`:
 
-1. **A directory directly under `models/` is a `model_kind`.** There are five: `decoder`, `encoder`, `encoder_decoder`, `vision_language` and `diffusion`. A block that several models share goes to `modules`, never beside them.
-2. **A model's module is named by its upstream.** Use the `model_type` of its Hugging Face config as it is, such as `qwen3_moe`, or for a Diffusers model its `_class_name` in snake case, such as `autoencoder_kl`. A model that needs one file is `<model_type>.rs`, and a larger one `<model_type>/mod.rs`.
+1. **A directory directly under `models/` is a `model_kind`.** There are five: `decoder`, `encoder`, `encoder_decoder`, `vision_language` and `diffusion`. A block that several models of other kinds share goes to `modules`. The shared decoder programs, `dense.rs` and `channel_scaled.rs`, stay in `models/decoder/` beside the decoders that run them.
+2. **A model's module is named by its upstream.** Use the `model_type` of its Hugging Face config as it is, such as `qwen3_moe`, or for a Diffusers model its `_class_name` in snake case, such as `autoencoder_kl`. Every model is a directory `<model_type>/` holding `mod.rs`, its composition, and `schedule.rs`, its flat program.
 3. **The kernels name no checkpoint size.** They state dimensions, and a name such as `8B` appears in the registry alone. Weight formats are types inside the model, never part of its name either.
 
 ### Dimensions
@@ -165,6 +165,8 @@ This is where a size gets its name:
 
 Exactly one candidate must accept a checkpoint: `check` reads the config and tensor names, and two candidates that both accept one are an error.
 [`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) has a constructor for each way a decoder is launched (`adapted`, `plain` and `launched`), so a row names only the model type, its architecture, its size and its check.
+
+The registry alone chooses how a model runs: `Sequential<M>` walks its tree, or `Scheduled<M>` runs its `schedule.rs` ([Execution order](compose.md#execution-order)).
 
 The model's type ends here.
 [`registry::erased`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/erased.rs) pairs its parameters with the function that runs its calls as a `Model`, and a root holds that behind the `Erased` trait.

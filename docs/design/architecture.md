@@ -130,7 +130,13 @@ A multi-component root also exposes views of its parts, such as the `Vae` of a `
 
 Pure device computation, with no checkpoint, host staging, serving or Python dependency.
 
-- **Six modules make up the crate.** `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches), `primitives` the seven device primitives, `kernels` the leaf operations written over them, `functional` the ones among them that hold no register, `modules` the blocks that compose those, and `models` the sized models. Each names only the ones before it.
+- **Six layers make up the crate, in strict dependency order: `tensor` < `primitives` < `kernels` < `functional` < `modules` < `models`.** A layer names only the layers before it, and [`tests/architecture.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/tests/architecture.rs) enforces the order.
+  - `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches) and runs nothing.
+  - `primitives` holds the seven atomic operations (`contramap`, `map`, `zip_with`, `reduce`, `contract`, `scan`, `flat_map`), with `Fill`, `upload` and `Sink`. They are the only code that runs a pass of a Tensor Unit.
+  - `kernels` holds the tiled device programs over the primitives, with no raw device unit.
+  - `functional` re-exports those kernels under their `torch.nn.functional` names, with no register, transport or `unsafe`.
+  - `modules` mirrors `torch.nn.Module`, and names no `crate::kernels`.
+  - `models` holds the sized models: one `<model_kind>/<model_type>/` each, with its `mod.rs` and `schedule.rs`.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Execution order is apart from the model tree.** A model runs as a `Sequential` walk of its tree or as a `Scheduled` flat program from its own `schedule.rs`, and `registry/` picks the form ([Execution order](../develop/compose.md#execution-order)).
 
@@ -148,8 +154,8 @@ Opens a checkpoint, chooses a model for it, moves its weights between [memories]
 
 - **`Checkpoint` is plain data:** JSON documents under their Hugging Face file names, and named stored tensors. It names no architecture, and a caller may build one from tensors already in memory.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
-- **`checkpoint::Load`** maps a checkpoint to the weight tree of a model in `host::Storage`. It checks each tensor's name, dtype and shape and records how the leaf reads it, without copying weight bytes.
-- **`checkpoint::tree`** carries out the [transitions](#transitions) leaf by leaf: packing, sharding, tied storage, stacked layers and online quantization.
+- **`checkpoint::Load`** maps a checkpoint to the weight tree of a model in `host::Storage`. Its impls sit in `checkpoint/load/`, filed as module, quantization or model loads. It checks each tensor's name, dtype and shape and records how the leaf reads it, without copying weight bytes.
+- **`checkpoint::tree`** carries out the [transitions](#transitions) leaf by leaf: packing, sharding, tied storage, stacked layers and online quantization. Its `source`, `memory` and `motion` files hold the reads, the memory each leaf lies in, and the writes between them.
 
 Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs)).
 
@@ -165,6 +171,8 @@ Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/fur
 - **Decoder:** `CausalLM`, `Decoder` and `Classifier` take an `Input` of token IDs, or of embeddings in place of some, and the call's [metadata](#metadata). Each `Sequence` of the metadata names its cached positions, a `cache::Table` for each cache, the rows to keep and its `Adapter`.
 - **Cache:** one `Cache` stores the layers of one `cache::Spec`, either paged blocks of keys and values or recurrent states, back to back in one HBM allocation. A hybrid model lists several specs, and a call takes one cache for each.
   A cache allocates its layers or shares tensors the framework owns (`from_layers`), and exposes them for offload and RDMA.
+- **Decoder launches:** the three launch forms of a decoder, `dense`, `windowed` and `chunked`, implement one `Launches` trait.
+- **Shared parameters:** decoder, encoder and diffusion models hold their weights in one `Parameters<W>` type.
 - **Encoder:** `Vision` and `Audio` turn `Image` and `Clip` inputs into rows of the language model's width.
 - **Diffusion:** a `Diffusion` holds several components that share its memory. `Text` encodes token IDs, a `Denoiser` maps a `Step` (`time` and `Latent`) to an `Output` and exposes its `embed`, `blocks` and `head` stages, and a `Vae` decodes latents.
 - **Asynchronous execution:** buffer dependencies order launches on the device, so a call takes the output of the one before without a host stall. A `Tensor` copy between a host and a device is `Prepared` work, as [metadata](#metadata) is.
