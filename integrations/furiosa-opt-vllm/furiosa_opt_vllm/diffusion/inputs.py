@@ -51,7 +51,7 @@ class Step:
         refiner_packed_seq_params: Packed,
         update_mask: torch.Tensor,
         update_audio_mask: torch.Tensor | None = None,
-        skip_mask_out_condition: bool = False,
+        skip_mask_out_condition: object = False,
         video_token_layout: VideoTokenLayout | None = None,
         rope_table: torch.Tensor | None = None,
     ) -> Self:
@@ -121,7 +121,7 @@ class Step:
             if grid != GRID or start != int(video[0]):
                 raise ValueError(
                     f"video layout must describe {WIDTH}x{HEIGHT}, {FRAMES} frames "
-                    "with no reference spans"
+                    + "with no reference spans"
                 )
 
         shown = rows(img_pos_for_infer_output_info, "img_pos_for_infer_output_info")
@@ -152,7 +152,7 @@ class Step:
         ):
             raise ValueError(
                 "compiled transformer requires video/audio tags 0/2, encoder text tags 0 or 1, "
-                "and one timestep per media modality"
+                + "and one timestep per media modality"
             )
         return cls(
             condition=prompt_embeds,
