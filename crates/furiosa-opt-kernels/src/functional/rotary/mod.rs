@@ -241,18 +241,20 @@ impl<R: AxisName> PairFrequencies<R> {
 /// The rotation as a projection applies it a wave group at a time: coefficient tables gathered
 /// by position and written beside the projected heads.
 pub mod group {
-    use crate::functional::linear::query::Tile;
-    use crate::primitives::contract::Nest;
+
     use crate::primitives::contramap::Transposed;
     use crate::primitives::hardware::layout::{BroadcastClusters, BroadcastSlices};
     use crate::primitives::hardware::ve::Packets;
-    use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
-    use crate::tensor::Chip;
+    use crate::primitives::{Map, Transport, contramap, map};
     use crate::tensor::memory::{Dram, Memory};
+    use crate::tensor::{Chip, live};
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
 
     axes![InputHalf = 2, OutputHalf = 2];
+
+    /// The rows whose coefficients a gather moves at once.
+    pub(crate) type Tile = live::Rows<128>;
 
     pub type Table<Position, Half> =
         HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
@@ -285,55 +287,6 @@ pub mod group {
 
     pub(crate) type Rotation<S, Half> =
         HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
-    pub(crate) type Coefficients<C, P, Half> =
-        DmTensor<bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>;
-    pub(crate) type Registers<C, P, Half> =
-        TrfTensor<bf16, Chip, C, P, m![OutputHalf], m![Tile % 8, InputHalf, Half]>;
-    /// Rows of `Local` heads rotated in the slices `P` of clusters `C`, each head's halves apart.
-    pub(crate) type Rotated<C, P, Local, Half> =
-        DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, OutputHalf, Half]>;
-
-    /// A rotation's coefficients in data memory, owned or borrowed: the view [`load_rotation`] reads.
-    pub(crate) trait Coefficient {
-        type Cluster: M;
-        type Slice: M;
-        type Half: AxisName;
-        fn view(
-            &self,
-        ) -> DmTensorView<
-            '_,
-            bf16,
-            Chip,
-            Self::Cluster,
-            Self::Slice,
-            m![OutputHalf, Tile % 8, InputHalf, { Symbol<Self::Half> }],
-        >;
-    }
-
-    impl<Rotated: M, Chips: M, Half: AxisName> Coefficient for Coefficients<Rotated, Chips, Half> {
-        type Cluster = Rotated;
-        type Slice = Chips;
-        type Half = Half;
-        fn view(
-            &self,
-        ) -> DmTensorView<'_, bf16, Chip, Rotated, Chips, m![OutputHalf, Tile % 8, InputHalf, Half]>
-        {
-            self.view()
-        }
-    }
-
-    impl<C: M, P: M, Half: AxisName> Coefficient
-        for DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]>
-    {
-        type Cluster = C;
-        type Slice = P;
-        type Half = Half;
-        fn view(
-            &self,
-        ) -> DmTensorView<'_, bf16, Chip, C, P, m![OutputHalf, Tile % 8, InputHalf, Half]> {
-            self.clone()
-        }
-    }
 
     /// Where the queries' own rotations of rows' positions lie in a table of `Position` rows, whose
     /// second half holds them.
@@ -345,60 +298,6 @@ pub mod group {
         /// The slot the first tile's coefficients go to.
         pub(crate) start: usize,
         pub(crate) live: usize,
-    }
-
-    /// Head rows of a tile turned by the coefficients of `table` beside them.
-    pub(crate) fn turn<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>(
-        context: &mut Device,
-        normalized: &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
-        table: &Registers<C, P, Half>,
-    ) -> Rotated<C, P, Local, Half> {
-        const { assert!(Head::SIZE == 2 * Half::SIZE) };
-        // SAFETY: Head preserves contiguous InputHalf and Half coordinates.
-        let normalized = unsafe {
-            normalized
-                .view()
-                .reshape::<Chip, C, P, m![{ Local }, Tile % 8, InputHalf, Half]>()
-        };
-        contract(
-            context,
-            Contract::<
-                Rotated<C, P, Local, Half>,
-                { Transport::Direct(Tu::Main) },
-                Nest<
-                    Packets<
-                        m![{ Local }, Tile % 8, Half / 32, InputHalf, Half % 32 / 16],
-                        m![Half % 16],
-                        m![Half % 16],
-                        m![{ Local }, Tile % 8, Half / 32, InputHalf],
-                        m![Half % 32],
-                    >,
-                    Packets<m![{ Local }, Tile % 8, Half / 32, InputHalf], m![Half % 32]>,
-                    Packets<m![{ Local }, Tile % 8, Half / 32], m![Half % 32]>,
-                    Packets<
-                        m![{ Local }, Tile % 8, Half / 32, OutputHalf, Half % 32 / 8],
-                        m![Half % 8],
-                    >,
-                >,
-            >::new(LaneMode::Sequential),
-            (normalized, table, ()),
-        )
-    }
-
-    /// `coefficients` filled into the register file.
-    pub(crate) fn load<F: Coefficient>(
-        device: &mut Device,
-        coefficients: &F,
-    ) -> Registers<F::Cluster, F::Slice, F::Half> {
-        contramap::<
-            TrfTensor<_, _, _, _, _, _>,
-            { Transport::Direct(Tu::Sub) },
-            Packets<
-                m![OutputHalf, Tile % 8, InputHalf, { Symbol<F::Half> } / 16],
-                m![{ Symbol<F::Half> } % 16],
-            >,
-            _,
-        >(device, coefficients.view())
     }
 
     /// Each position moved into the second half of a table of `Position` rows.

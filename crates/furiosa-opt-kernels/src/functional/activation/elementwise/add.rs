@@ -1,15 +1,13 @@
 //! Elementwise sums, in FP32 and rounded once.
 
 use super::{Flat, Registers, Rows, Window};
-use crate::functional::normalization::span::Owned;
 use crate::functional::normalization::{
-    Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows, span,
+    Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::hardware::ve::{Own, Packets, Target};
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Map, Prefix, Transport, ZipWith, contramap, map, zip_with};
-use crate::tensor::live::Live;
+use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use furiosa_opt_std::prelude::*;
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
@@ -102,32 +100,6 @@ pub fn add_spread<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>(
         Map::<Spread<Hidden, Rows, Chips>, Own<Element<Hidden, Rows>>>::on(|x| x.plus(&rhs)),
         lhs.view(),
     )
-}
-
-/// The live rows of each cluster's half, capped at the half; the sum keeps the terms' live rows.
-pub fn add_spans<Width: AxisName, Rows: AxisName, R: AxisName, Chips: M + 'static>(
-    context: &mut Device,
-    lhs: &Live<Owned<Width, Rows, Chips>, R>,
-    rhs: &Live<Owned<Width, Rows, Chips>, R>,
-) -> Live<Owned<Width, Rows, Chips>, R> {
-    let reach = span::reach::<Rows>(lhs.rows());
-    let mut sum = Owned::<Width, Rows, Chips>::new();
-    type Groups<Rows> = m![Rows % (Rows / 2) / 8];
-    zip_with(
-        context,
-        ZipWith::<
-            Owned<Width, Rows, Chips>,
-            Interleave<Groups<Rows>, m![Rows % 8, { Offset<Width> } / 8]>,
-        >::eights(|pair, ()| pair.zip_add()),
-        (
-            lhs.value().view(),
-            rhs.value().view(),
-            (),
-            sum.view_mut(),
-            Prefix::<Groups<Rows>>::new(reach.div_ceil(8)),
-        ),
-    );
-    lhs.with(sum)
 }
 
 // --8<-- [end:add]

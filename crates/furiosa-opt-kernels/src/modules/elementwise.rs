@@ -5,7 +5,6 @@ use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::activation::elementwise::multiply::scale_elements;
 use crate::functional::activation::elementwise::{Rows, add, cast, clamp, multiply, rescale};
 use crate::functional::normalization::Spread;
-use crate::functional::normalization::span::Owned;
 use crate::functional::rotary::HeadRows;
 use crate::functional::{F32, rotary};
 use crate::primitives::hardware::layout::Single;
@@ -106,26 +105,6 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
         ),
     ) -> Self::Output {
         lhs.with(self.forward(device, (lhs.value(), rhs.value())))
-    }
-}
-
-impl<Width: AxisName, Rows: AxisName, R: AxisName, Chips: M + 'static>
-    Module<(
-        &Live<Owned<Width, Rows, Chips>, R>,
-        &Live<Owned<Width, Rows, Chips>, R>,
-    )> for Add
-{
-    type Output = Live<Owned<Width, Rows, Chips>, R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (lhs, rhs): (
-            &Live<Owned<Width, Rows, Chips>, R>,
-            &Live<Owned<Width, Rows, Chips>, R>,
-        ),
-    ) -> Self::Output {
-        add::add_spans(device, lhs, rhs)
     }
 }
 

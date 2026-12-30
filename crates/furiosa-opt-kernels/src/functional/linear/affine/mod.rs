@@ -9,8 +9,6 @@ use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with}
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-pub mod query;
-
 /// Relabel a feature axis as the projection's input coordinate.
 #[derive(Clone, Debug)]
 pub struct Inputs<A>(PhantomData<A>);

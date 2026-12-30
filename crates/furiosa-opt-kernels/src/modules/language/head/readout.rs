@@ -2,7 +2,7 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::functional::normalization::span::{Fill, Selection, Span};
+use crate::functional::embedding::gather::{Span, gather_span, gather_tile};
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
@@ -28,11 +28,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
         hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
         tile: Live<(), Capacity>,
     ) -> HbmTensor<bf16, Chip, m![Span, Width]> {
-        let selection = Selection {
-            hidden,
-            rows: &self.rows,
-        };
-        let rows = Fill.forward(&mut *context, (&selection, tile));
+        let rows = gather_span(&mut *context, hidden, &self.rows, tile);
         Store.forward(&mut *context, &rows)
     }
 
@@ -80,15 +76,12 @@ where
         // Read after the rows: waiting for the read drains the DMA queue, retiring at once every
         // transfer the rows left pending, whose completion ids and memory the head reuses.
         let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
             let head = self.to_dm(&mut *context);
             let read = Reader {
-                selection: &selection,
+                hidden,
+                rows: &selected.rows,
                 head: &head,
                 tile,
             };
@@ -106,7 +99,8 @@ where
 
 /// Reads the tokens of one span of the selected rows, a tile at a time.
 struct Reader<'a, Width: AxisName, V: AxisName, Capacity: AxisName> {
-    selection: &'a Selection<'a, Width, Capacity>,
+    hidden: &'a HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+    rows: &'a HbmTensor<i32, Chip, m![Capacity]>,
     head: &'a InDm<'a, Width, V>,
     tile: Live<(), Capacity>,
 }
@@ -120,7 +114,8 @@ impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capa
         tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
         index: usize,
     ) {
-        let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
+        let rows: Spread<Width, R> =
+            gather_tile(&mut *device, self.hidden, self.rows, self.tile, index);
         let selected = self.head.forward(&mut *device, &rows);
         Store.forward(
             device,

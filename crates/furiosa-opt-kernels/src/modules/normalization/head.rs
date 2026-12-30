@@ -2,16 +2,12 @@
 
 use crate::Module;
 use crate::functional::attention::Rows;
-use crate::functional::attention::full::head::{Replicated, Scale};
+use crate::functional::attention::full::heads;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::attention::full::heads::tiles::Major;
-use crate::functional::attention::full::{head, heads};
-use crate::functional::normalization::Scaled;
-use crate::functional::{Begin, F32, normalization};
-use crate::primitives::{Transport, contramap};
+use crate::functional::normalization;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{Chip, Parameter};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -177,102 +173,6 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: 
     }
 }
 
-/// A head norm whose gain the checkpoint stores, and the same norm with the gain written.
-pub(crate) type Stored<Head, const EPSILON: usize> =
-    HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
-
-pub(crate) type Staged<Head, const EPSILON: usize> =
-    HeadNorm<Head, Chip, Scale<Head>, F32<EPSILON>>;
-
-/// The head norm's gain written, as a front's norm writes it before any rows arrive.
-impl<Head: AxisName, Cap: AxisName, const EPSILON: usize> Module<(Begin<()>, Live<(), Cap>)>
-    for Stored<Head, EPSILON>
-{
-    type Output = Staged<Head, EPSILON>;
-
-    fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), Cap>)) -> Self::Output {
-        head_pass(device, self)
-    }
-}
-
-/// An absent head norm, `()`, writes nothing before the rows arrive...
-impl<Cap: AxisName> Module<(Begin<()>, Live<(), Cap>)> for () {
-    type Output = ();
-
-    fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), Cap>)) {}
-}
-
-/// ...and leaves the head rows of a group's tiles as projected.
-impl<C: M, P: M, R: M, Cap: AxisName> Module<(DmTensor<bf16, Chip, C, P, R>, Live<(), Cap>)>
-    for ()
-{
-    type Output = DmTensor<bf16, Chip, C, P, R>;
-
-    fn forward(
-        &self,
-        _: &mut Device,
-        (rows, _): (DmTensor<bf16, Chip, C, P, R>, Live<(), Cap>),
-    ) -> Self::Output {
-        rows
-    }
-}
-
-impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
-    Module<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>> for Staged<Head, EPSILON>
-{
-    type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>,
-    ) -> Self::Output {
-        head::normalize_heads(device, rows, &self.weight, &self.epsilon)
-    }
-}
-
-impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize>
-    Module<(
-        DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>,
-        Live<(), Cap>,
-    )> for Staged<Head, EPSILON>
-{
-    type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (rows, _): (
-            DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>,
-            Live<(), Cap>,
-        ),
-    ) -> Self::Output {
-        self.forward(device, rows)
-    }
-}
-
-/// Rows of `L` heads of `K` rows each known up to a factor of each row and head, normalized as
-/// they are stored: the factor cancels but in epsilon.
-impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize>
-    Module<(
-        Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>,
-        Live<(), Cap>,
-    )> for Staged<Head, EPSILON>
-{
-    type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (rows, _): (
-            Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>,
-            Live<(), Cap>,
-        ),
-    ) -> Self::Output {
-        self.forward(device, rows.cancel())
-    }
-}
-
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
 pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
     rows: Live<X, R, T>,
@@ -294,20 +194,5 @@ impl<X, R: AxisName, T: AxisName, Norm> DeferredHeadNorm<X, R, T, Norm> {
 
     pub(crate) fn norm(&self) -> &Norm {
         &self.norm
-    }
-}
-
-/// A head norm with its replicated gain written once in DM, where its forward reads it.
-pub(crate) fn head_pass<Head: AxisName, const EPSILON: usize>(
-    device: &mut Device,
-    norm: &Stored<Head, EPSILON>,
-) -> Staged<Head, EPSILON> {
-    HeadNorm {
-        weight: contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-            device,
-            norm.weight.tensor(),
-        ),
-        epsilon: F32,
-        head: PhantomData,
     }
 }

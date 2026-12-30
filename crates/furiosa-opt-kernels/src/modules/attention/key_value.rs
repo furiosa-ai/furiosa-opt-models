@@ -4,9 +4,9 @@
 use super::Context;
 use crate::Module;
 use crate::functional::attention::full::paged;
-use crate::functional::linear::query::Tile;
 use crate::functional::rotary;
 use crate::functional::rotary::group;
+use crate::functional::rotary::group::Tile;
 use crate::modules::language::Selected;
 use crate::modules::rotary::SplitHalf;
 use crate::tensor::Chip;

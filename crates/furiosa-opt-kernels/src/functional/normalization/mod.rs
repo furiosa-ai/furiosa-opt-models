@@ -14,7 +14,6 @@ pub(crate) mod layer_norm;
 pub mod moments;
 pub mod panels;
 pub(crate) mod rms_norm;
-pub(crate) mod span;
 pub(crate) mod tiling;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.

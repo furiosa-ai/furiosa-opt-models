@@ -2,7 +2,6 @@
 
 pub use final_norm::FinalNorm;
 pub use layer_norm::{GroupNorm, LayerNorm, Normalize};
-pub(crate) use rms_norm::stage_gain;
 pub use rms_norm::{PerRow, Rms, RmsNorm, UnitRmsNorm};
 
 mod final_norm;

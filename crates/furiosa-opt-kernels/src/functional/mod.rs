@@ -20,10 +20,6 @@ pub mod routing;
 pub(crate) mod scalar;
 pub mod shape;
 
-/// A module's input taken up to its first boundary, where it returns its state; given back, the
-/// state runs the next step, and the state types refuse any other order at compile time.
-pub(crate) struct Begin<T>(pub(crate) T);
-
 /// An FP32 fixed when the kernel compiles, as its bits: a score multiplier or a norm epsilon.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct F32<const BITS: usize>;

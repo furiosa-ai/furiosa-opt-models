@@ -2,9 +2,9 @@
 
 use crate::Module;
 use crate::functional::embedding::gather::Rows;
+use crate::functional::embedding::gather::Span;
 use crate::functional::linear::stream::{Columns, land_columns, land_rows};
 use crate::functional::linear::{self, affine};
-use crate::functional::normalization::span::Span;
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::modules::language::Argmax;

@@ -25,7 +25,7 @@ use crate::models::decoder::{
 };
 use crate::modules::attention::key_value;
 use crate::modules::language::{Backbone, Embedding, Normalized, Selected, Stacked};
-use crate::modules::linear::query::Width;
+use crate::modules::linear::HeadWidth;
 use crate::modules::lora::{Layer as Projections, Rank};
 use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::SplitHalf;
@@ -168,9 +168,9 @@ pub type Adapter<const C: Config, const LAYERS: usize, X> = [Terms<C, X>; LAYERS
 /// One layer's terms of an [`Adapter`]: the updates of its query, key, value and output projections
 /// and of its feed-forward's packed gate/up and down projections.
 pub type Terms<const C: Config, X> = Projections<
-    Factors<Rank<1>, Hidden<C>, Width<QueryHeads<C>, Head>, X>,
-    Factors<Rank<1>, Hidden<C>, Width<KvHeads, Head>, X>,
-    Factors<Rank<1>, Hidden<C>, Width<KvHeads, Head>, X>,
+    Factors<Rank<1>, Hidden<C>, HeadWidth<QueryHeads<C>, Head>, X>,
+    Factors<Rank<1>, Hidden<C>, HeadWidth<KvHeads, Head>, X>,
+    Factors<Rank<1>, Hidden<C>, HeadWidth<KvHeads, Head>, X>,
     Factors<Rank<1>, QueryWidth<C>, Hidden<C>, X>,
     lora::GateUp<Factors<Rank<2>, Hidden<C>, GateUp<Intermediate<C>>, X>>,
     Factors<Rank<1>, Intermediate<C>, Hidden<C>, X>,
@@ -193,9 +193,9 @@ pub type Selections<const N: usize> = ([Selection<Rank<1>>; N], [Selection<Rank<
 /// What each layer's projections run with in a call of `N` adapters of dimensions `C`: each
 /// adapter's term of the projection, and its selection of the launch's rows.
 pub type Adapted<'t, const C: Config, const N: usize> = Projections<
-    Projected<'t, Width<QueryHeads<C>, Head>, Hidden<C>, Rank<1>, N>,
-    Projected<'t, Width<KvHeads, Head>, Hidden<C>, Rank<1>, N>,
-    Projected<'t, Width<KvHeads, Head>, Hidden<C>, Rank<1>, N>,
+    Projected<'t, HeadWidth<QueryHeads<C>, Head>, Hidden<C>, Rank<1>, N>,
+    Projected<'t, HeadWidth<KvHeads, Head>, Hidden<C>, Rank<1>, N>,
+    Projected<'t, HeadWidth<KvHeads, Head>, Hidden<C>, Rank<1>, N>,
     Projected<'t, Hidden<C>, QueryWidth<C>, Rank<1>, N>,
     Projected<'t, GateUp<Intermediate<C>>, Hidden<C>, Rank<2>, N>,
     Projected<'t, Hidden<C>, Intermediate<C>, Rank<1>, N>,
@@ -517,7 +517,7 @@ pub(crate) fn split_rotary<const C: Config, const SHIFT: usize>(
     live: Live<(), Capacity>,
 ) -> (RotHbm, RotHbm) {
     type Half = rotary::Row<Head>;
-    type Tile = crate::functional::linear::query::Tile;
+    type Tile = crate::functional::rotary::group::Tile;
     type Tiles = m![{ Symbol<Capacity> } / Tile];
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;

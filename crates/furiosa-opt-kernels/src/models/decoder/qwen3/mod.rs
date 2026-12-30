@@ -30,11 +30,11 @@ use crate::modules::elementwise::Add;
 use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::{Embedding, Greedy};
-use crate::modules::linear::{Affine, Linear, output, query};
+use crate::modules::linear::{Affine, Linear};
 use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
-use crate::modules::{attention, language};
+use crate::modules::{attention, language, linear};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, Transfer};
@@ -101,10 +101,14 @@ pub type Dense<const C: Config, H = HeadNorm, const E: usize = EPSILON> = Layer<
 /// The layer of E4M3 weights with one FP32 scale per output channel.
 pub type ChannelScaled<const C: Config> = Layer<
     C,
-    query::ChannelScaled<Hidden<C>, QueryHeads<C>, Head>,
-    query::ChannelScaled<Hidden<C>, KvHeads, Head>,
-    query::ChannelScaled<Hidden<C>, KvHeads, Head>,
-    output::ChannelScaled<QueryWidth<C>, Hidden<C>>,
+    ScaledHeads<Hidden<C>, QueryHeads<C>>,
+    ScaledHeads<Hidden<C>, KvHeads>,
+    ScaledHeads<Hidden<C>, KvHeads>,
+    Parameter<
+        m![{ Symbol<Hidden<C>> }, { Symbol<QueryWidth<C>> }],
+        Chip,
+        fp8::ChannelScaled<QueryWidth<C>, Hidden<C>>,
+    >,
     Linear<
         Hidden<C>,
         GateUp<Intermediate<C>>,
@@ -115,6 +119,10 @@ pub type ChannelScaled<const C: Config> = Layer<
     HeadNorm,
     EPSILON,
 >;
+
+/// A projection's channel-scaled weight: `Count` heads of rows over `In` inputs.
+type ScaledHeads<In, Count> =
+    Parameter<m![Count, Head, In], Chip, fp8::ChannelScaled<In, linear::HeadWidth<Count, Head>>>;
 
 /// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
 /// the first maximum of each row's scores.
@@ -190,7 +198,7 @@ type Rows<Width> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, Width]>;
 type Lines<Width> = HbmTensor<bf16, Chip, m![RowTile, Width]>;
 
 /// The features of `Count` heads together.
-type HeadWidth<Count> = query::Width<Count, Head>;
+type HeadWidth<Count> = linear::HeadWidth<Count, Head>;
 
 /// A projection of dense heads: the live rows of a tile.
 impl<'x, In: AxisName, Count: AxisName>

@@ -1,9 +1,11 @@
 //! Rows gathered by byte offset or by position.
 
+use crate::functional::normalization::{Blocked, Offset, Spread};
 use crate::primitives::hardware::layout::RowGroups as Layout;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
+use crate::tensor::live;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
@@ -272,6 +274,58 @@ pub fn gather_scratch<
             Lengths::<Sparse, _, true>::new(lengths, offset),
         ),
     )
+}
+
+/// The rows of one span a head reads at once.
+pub(crate) type Span = live::Rows<512>;
+
+/// Tile `index` of `R` rows of the `rows` of `tile`, counted from its first row, among a launch's
+/// `hidden` rows, each at its blocked byte offset, in the feature slices a head reads.
+pub fn gather_tile<Hidden: AxisName, Capacity: AxisName, R: AxisName>(
+    device: &mut Device,
+    hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+    rows: &HbmTensor<i32, Chip, m![Capacity]>,
+    tile: Live<(), Capacity>,
+    index: usize,
+) -> Spread<Hidden, R> {
+    let mut offsets = HbmTensor::<i32, Chip, m![R]>::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            rows.view()
+                .tile::<m![Capacity / R], 1, m![Capacity / R = 1 # (Capacity / R), Capacity % R]>(
+                    tile.start() / R::SIZE + index,
+                ),
+            offsets.view_mut(),
+        ),
+    );
+    flat_map::<Spread<Hidden, R>, Keyed<m![Capacity], m![Hidden]>, _>(device, (hidden, &offsets))
+}
+
+/// The span `tile` of the same rows, gathered a wave of 128 at a time.
+pub fn gather_span<Hidden: AxisName, Capacity: AxisName>(
+    device: &mut Device,
+    hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+    rows: &HbmTensor<i32, Chip, m![Capacity]>,
+    tile: Live<(), Capacity>,
+) -> Spread<Hidden, Span> {
+    type Wave = live::Rows<128>;
+    const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
+    let mut span: Spread<Hidden, Span> = DmTensor::new();
+    let (_, waves) = tile.groups::<Wave>();
+    for wave in 0..waves {
+        let gathered = gather_tile::<_, _, Wave>(&mut *device, hidden, rows, tile, wave);
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (
+                gathered.view(),
+                span.view_mut().tile::<m![Span / Wave], 1, m![
+                    Span / Wave = 1 #{!} (Span / Wave), Span % Wave, { Offset<Hidden> }
+                ]>(wave),
+            ),
+        );
+    }
+    span
 }
 
 #[cfg(test)]

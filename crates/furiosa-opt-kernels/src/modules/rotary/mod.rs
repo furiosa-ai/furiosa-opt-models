@@ -4,11 +4,10 @@ use crate::Module;
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::linear::panels;
-use crate::functional::linear::query::Tile;
 use crate::functional::normalization::Spread;
 use crate::functional::normalization::panels::{ProjectedHeads, blocked_heads, row_heads};
 use crate::functional::rotary;
-use crate::functional::rotary::group::{Gather, Registers, Rotated, Rotations, Tempered};
+use crate::functional::rotary::group::{Gather, Rotations, Tempered};
 use crate::functional::rotary::normalized_heads::{Table, rotate_normalized_heads};
 use crate::functional::rotary::{
     CoefficientRows, HeadSlice, Phases, Qkv, Rotation, RowAxis, ahead, rotate, rotate_heads,
@@ -22,7 +21,6 @@ use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) mod group;
 pub mod prefix;
 
 /// Query and key operands must share the same prefix block count; `query` supplies it.
@@ -476,41 +474,6 @@ impl<D: Scalar, Head: AxisName, Q: AxisName, K: AxisName, R: AxisName>
         todo!(
             "NPU half-split per-head rotary: angle=position*frequency, FP32 sine/cosine and products, source-dtype output"
         )
-    }
-}
-
-impl<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>
-    Module<&DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>>
-    for SplitHalf<Head, Registers<C, P, Half>>
-{
-    type Output = Rotated<C, P, Local, Half>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        normalized: &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
-    ) -> Self::Output {
-        rotary::group::turn(device, normalized, &self.frequency)
-    }
-}
-
-impl<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>
-    Module<(
-        &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
-        &SplitHalf<Head, Registers<C, P, Half>>,
-    )> for Rotary<Head>
-{
-    type Output = Rotated<C, P, Local, Half>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (normalized, rotation): (
-            &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
-            &SplitHalf<Head, Registers<C, P, Half>>,
-        ),
-    ) -> Self::Output {
-        rotation.forward(device, normalized)
     }
 }
 

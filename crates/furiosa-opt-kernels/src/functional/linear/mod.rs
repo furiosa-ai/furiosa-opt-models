@@ -1,7 +1,7 @@
 //! BF16 row projections and affine parameter forms.
 
 use crate::primitives::hardware::layout::Lanes;
-pub use affine::{Bias, query};
+pub use affine::Bias;
 pub(crate) use decode::Matrix;
 use furiosa_opt_std::prelude::*;
 pub(crate) use rows::Projection;

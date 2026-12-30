@@ -1,32 +1,12 @@
-//! The tiles an RMS norm's rows run in, budgeted against a slice's vector registers: the inverse
-//! of each row of a tile, the gain, and what the preceding residual add still holds.
+//! The slices an RMS norm spreads a row over, budgeted against a slice's vector registers.
 
 use crate::primitives::hardware::engine::VRF;
-use furiosa_opt_std::prelude::M;
 
-/// VRF bytes of one row's inverse: eight FP32 lanes.
+/// VRF bytes of one row's scalar: eight FP32 lanes.
 const ROW: usize = 8 * 4;
-
-/// VRF bytes the preceding residual add can still hold when a norm starts: one flit.
-const OPERAND: usize = 32;
 
 /// VRF bytes a pass with register operands keeps for its register cache.
 const CACHE: usize = 1024;
-
-/// Rows per tile when tiles alternate, so two inverses fit beside the gain of `E` features and
-/// the operand.
-pub(crate) const fn capacity<E: M>() -> usize {
-    (VRF - OPERAND - E::SIZE * 4) / (2 * ROW)
-}
-
-/// Full tiles of `T` rows before the last one; none when a single inverse holds every row.
-pub(crate) const fn whole<T: M, E: M>() -> usize {
-    if OPERAND + E::SIZE * 4 + T::SIZE * ROW <= VRF {
-        0
-    } else {
-        (T::SIZE - 1) / capacity::<E>()
-    }
-}
 
 /// Slices a row of `width` features spans in a norm over HBM rows that keeps `vectors` feature
 /// vectors and two row scalars in registers: the fewest, four or more, of whole 16-feature packets.

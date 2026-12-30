@@ -7,14 +7,13 @@ use crate::functional::normalization::panels::{Rows, normalize};
 use crate::functional::normalization::rms_norm::kernel::{by_part, whole};
 use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, norm_rows};
 use crate::functional::normalization::rms_norm::{EPSILON, SliceReduce, spread};
-use crate::functional::normalization::span::{FEW, Owned, Scale, Span, normalize_span, reach};
 use crate::functional::normalization::{Chunk, Learned, Spread, gain};
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::{Transport, contramap};
+use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use crate::tensor::{Chip, Parameter};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -298,45 +297,4 @@ where
     ) -> Self::Output {
         spread::rms_norm::<D, Width, R, EPSILON, Chips, T>(device, input, self.weight.tensor())
     }
-}
-
-/// A norm whose gain is in HBM writes it to DM for each span it normalizes.
-impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
-    for super::RmsNorm<Width, EPSILON, Chip>
-{
-    type Output = Live<Owned<Width, Span>, R>;
-
-    fn forward(&self, context: &mut Device, rows: &Live<Owned<Width, Span>, R>) -> Self::Output {
-        let staged = stage_gain(context, self);
-        staged.forward(context, rows)
-    }
-}
-
-/// The live rows of each cluster's half of a span, capped at the half; the norm keeps them.
-impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
-    for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
-{
-    type Output = Live<Owned<Width, Span>, R>;
-
-    fn forward(&self, context: &mut Device, rows: &Live<Owned<Width, Span>, R>) -> Self::Output {
-        normalize_span::<_, EPSILON, _>(
-            context,
-            rows,
-            reach::<Span>(rows.rows()) <= FEW,
-            self.weight(),
-        )
-    }
-}
-
-/// A norm with its retained gain written once in DM, where its forward on a span's rows reads it.
-pub(crate) fn stage_gain<Width: AxisName, const EPSILON: usize>(
-    device: &mut Device,
-    norm: &RmsNorm<Width, EPSILON, Chip>,
-) -> RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>> {
-    RmsNorm::new(contramap::<
-        DmTensor<_, _, _, _, _>,
-        { Transport::Tdma },
-        (),
-        _,
-    >(device, norm.weight().tensor()))
 }

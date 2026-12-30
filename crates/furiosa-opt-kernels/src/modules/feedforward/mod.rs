@@ -7,7 +7,6 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 pub mod experts;
 pub mod glu;
 pub mod moe;
-pub(crate) mod span;
 
 /// Projects hidden values up, applies an activation and projects back down.
 #[derive(Clone, DeviceSend, Transfer)]

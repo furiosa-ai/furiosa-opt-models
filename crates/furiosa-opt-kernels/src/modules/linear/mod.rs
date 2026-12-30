@@ -30,9 +30,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub mod joint;
-pub mod output;
 mod quantized;
-pub mod query;
 pub mod scaled;
 
 /// Projection coefficients in the device form a projection computes with.
@@ -49,6 +47,15 @@ impl<Matrix, Offset> Affine<Matrix, Offset> {
     pub fn new(weight: Matrix, bias: Offset) -> Self {
         Self { weight, bias }
     }
+}
+
+/// The output features of `Heads` heads of `Head` features, as the contraction's one output axis.
+#[derive(Clone, Debug)]
+pub struct HeadWidth<Heads, Head>(PhantomData<(Heads, Head)>);
+
+impl<Heads: AxisName, Head: AxisName> AxisName for HeadWidth<Heads, Head> {
+    const NAME: Ident = Ident::new("HeadWidth");
+    const SIZE: usize = Heads::SIZE * Head::SIZE;
 }
 
 /// Dense [output, input] coefficients with zero or one per-output bias tensor.

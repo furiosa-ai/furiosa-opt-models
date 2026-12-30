@@ -13,12 +13,6 @@ pub struct Backbone<Embedding, Body> {
     pub body: Body,
 }
 
-/// Supplied hidden rows are the complete embedding subtree's output, including its scale.
-#[derive(DeviceSend)]
-pub(crate) struct Embedded<X> {
-    pub(crate) hidden: X,
-}
-
 /// A borrowed input embeds by reference before entering the body.
 impl<'x, I, X, Y, BodyState, Embedding, Body, Env> Module<(&'x I, Env, BodyState)>
     for Backbone<Embedding, Body>
@@ -45,23 +39,6 @@ where
 
     fn forward(&self, device: &mut Device, (input, env, body): ((K, I), Env, BodyState)) -> Y {
         let hidden = self.embedding.forward(&mut *device, input);
-        self.body.forward(device, (hidden, env, body))
-    }
-}
-
-/// Supplied rows skip the embedding.
-impl<X, Y, BodyState, Embedding, Body, Env> Module<(Embedded<X>, Env, BodyState)>
-    for Backbone<Embedding, Body>
-where
-    Body: Module<(X, Env, BodyState), Output = Y>,
-{
-    type Output = Y;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (Embedded { hidden }, env, body): (Embedded<X>, Env, BodyState),
-    ) -> Y {
         self.body.forward(device, (hidden, env, body))
     }
 }
@@ -163,10 +140,10 @@ mod tests {
         }
     }
 
-    /// An ID and the post-scale row its embedding makes enter one normalized backbone and leave it
-    /// as the same row, each pass through the body's layers recording its effect.
+    /// An ID's row passes the embedding, every layer of the body and the norm, each layer recording
+    /// its effect.
     #[test]
-    fn accepts_ids_and_embedded_rows() {
+    fn runs_the_embedding_then_the_body() {
         let _lease = DEVICE.blocking_lock();
         let device =
             &mut crate::tests::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
@@ -178,13 +155,8 @@ mod tests {
             Norm(2),
         );
         let mut state = [0, 0];
-        let Hidden(ids) = model.forward(&mut *device, (&Id(0), (), &mut state));
-        let Hidden(embedded) =
-            model.forward(device, (Embedded { hidden: Hidden(21) }, (), &mut state));
-        assert_eq!(
-            (ids, embedded),
-            ((7 * 3 + 5 + 11) * 2, (7 * 3 + 5 + 11) * 2)
-        );
-        assert_eq!(state, [2, 2]);
+        let Hidden(row) = model.forward(device, (&Id(0), (), &mut state));
+        assert_eq!(row, (7 * 3 + 5 + 11) * 2);
+        assert_eq!(state, [1, 1]);
     }
 }

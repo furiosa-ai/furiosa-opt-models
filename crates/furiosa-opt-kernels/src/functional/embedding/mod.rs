@@ -4,8 +4,7 @@ use crate::functional::attention::table;
 use crate::functional::attention::table::Offset;
 use crate::functional::linear::Groups;
 use crate::functional::normalization;
-use crate::functional::normalization::span::Owned;
-use crate::functional::normalization::{Blocked, Chunk, Part, Spread};
+use crate::functional::normalization::{Blocked, Chunk, FeatureSlices, Part, Spread};
 use crate::primitives;
 use crate::primitives::hardware::layout::{Clusters, Lanes, Packets, RowGroups as Layout};
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
@@ -195,7 +194,14 @@ pub(crate) fn gather_launch<
             >,
             _,
         >(&mut *device, whole.view());
-        let mut rows = Owned::<Hidden, Span, Chips>::new();
+        // Each cluster's half of the rows, a chunk of features a slice.
+        let mut rows = DmTensor::<
+            bf16,
+            Chips,
+            m![Span / (Span / 2)],
+            FeatureSlices<Hidden>,
+            m![Span % (Span / 2), { normalization::Offset<Hidden> }],
+        >::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (embedded.view(), rows.view_mut()));
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
