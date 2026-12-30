@@ -336,12 +336,19 @@ jobs:
       - name: Check Python stubs against the wheel
         run: |
           uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints.txt"
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy pytest
-          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" 'ray[serve]==2.61.0' 'ai-dynamo==1.8.0'
-          uv pip install --no-deps products/*.whl
+          uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
+          uv pip install --no-deps products/furiosa_opt_models-*.whl
 
           python -m mypy.stubtest furiosa_opt_models
-          python -m pytest crates/furiosa-opt-serve/python/tests
+
+      - name: Test the optional Ray routing wheel in an isolated environment
+        run: |
+          ray_venv="$RUNNER_TEMP/ray-routing-tests"
+          ray_wheel=$(realpath products/furiosa_opt_serve_ray-*.whl)
+          uv venv --python 3.11 "$ray_venv"
+          uv pip install --python "$ray_venv/bin/python" \
+            "furiosa-opt-serve-ray[test] @ file://$ray_wheel"
+          "$ray_venv/bin/python" -m pytest crates/furiosa-opt-serve/python/tests
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
