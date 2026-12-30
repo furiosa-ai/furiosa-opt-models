@@ -1,12 +1,10 @@
 //! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
 
 use crate::Module;
-use crate::functional::embedding::gather::Rows;
 use crate::functional::embedding::gather::Span;
-use crate::functional::linear::stream::{Columns, land_columns, land_rows};
+use crate::functional::linear::stream::{Columns, land_columns};
 use crate::functional::linear::{self, affine};
 use crate::functional::normalization::{Blocked, Spread};
-use crate::modules::indexing::Store;
 use crate::modules::language::Argmax;
 use crate::modules::linear::{Affine, Biased};
 use crate::primitives::{Transport, contramap};
@@ -257,22 +255,6 @@ impl<H: AxisName, V: AxisName, R: AxisName, Chips: M + 'static> Module<&Spread<H
         let mut candidates = self.argmax.candidates::<R>();
         self.head.forward(&mut *device, (input, &mut candidates));
         self.argmax.forward(device, candidates)
-    }
-}
-
-impl<H: AxisName, V: AxisName, R: AxisName, W, B, I> Module<&mut Rows<'_, bf16, H, R>>
-    for Tree<H, V, W, B, I>
-where
-    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
-    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
-    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
-{
-    type Output = HbmTensor<i32, Chip, m![R]>;
-
-    fn forward(&self, device: &mut Device, input: &mut Rows<'_, bf16, H, R>) -> Self::Output {
-        let hidden = land_rows(device, &*input);
-        let tokens = self.to_dm(&mut *device).forward(&mut *device, &hidden);
-        Store.forward(device, &tokens)
     }
 }
 

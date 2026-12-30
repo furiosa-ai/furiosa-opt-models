@@ -7,7 +7,6 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
-use crate::functional::embedding::gather;
 use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization;
@@ -300,21 +299,6 @@ pub(crate) fn score<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>(
     });
 }
 
-/// Each row's scores of the padded vocabulary, as a borrowed tree's head projects them; every row
-/// of the envelope is projected.
-pub(crate) fn score_rows<'w, H: AxisName, V: AxisName, R: AxisName>(
-    device: &mut Device,
-    input: &mut gather::Rows<'_, bf16, H, R>,
-    weight: &'w HbmTensor<bf16, Chip, m![V, H]>,
-    bias: &'w HbmTensor<f32, Chip, m![V]>,
-) -> HbmTensor<f32, Chip, m![R, V]> {
-    let hidden = land_rows(device, &*input);
-    let bias = land_columns::<H, _, _, _>(device, bias);
-    let mut scores = HbmTensor::new();
-    score(device, &hidden, &mut scores, weight, &bias);
-    scores
-}
-
 /// Writes a per-vocabulary vector in DM as columns.
 pub(crate) fn land_columns<
     Hidden: AxisName,
@@ -326,15 +310,6 @@ pub(crate) fn land_columns<
     vector: &HbmTensor<D, Chips, m![V]>,
 ) -> Columns<Hidden, V, D, Chips> {
     contramap::<Columns<Hidden, V, D, Chips>, { Transport::Tdma }, (), _>(device, vector.view())
-}
-
-/// Writes a call's live rows in DM, spread over their feature slices, the later rows unspecified.
-pub(crate) fn land_rows<Hidden: AxisName, R: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    input: &gather::Rows<'_, bf16, Hidden, R, Chips>,
-) -> Spread<Hidden, R, Chips> {
-    let (hidden, _) = input.stage(device);
-    contramap::<Spread<Hidden, R, Chips>, { Transport::Tdma }, (), _>(device, &hidden)
 }
 
 /// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.

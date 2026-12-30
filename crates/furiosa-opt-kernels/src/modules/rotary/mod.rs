@@ -499,32 +499,6 @@ impl<Head: AxisName, Half: AxisName, All: AxisName, S: AxisName, F: Rotations<Ha
     }
 }
 
-impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, R: AxisName>
-    crate::Module<(
-        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
-        &'b Rotation<Head, Chips, R>,
-    )> for Rotary<Head, Head, bf16, Chips>
-{
-    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, rotation): (
-            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
-            &'b Rotation<Head, Chips, R>,
-        ),
-    ) -> Self::Output {
-        const {
-            assert!(
-                RowElem::Tile::SIZE == R::SIZE,
-                "intra-slice Rotary row count must match Rotation rows"
-            );
-        }
-        rotate_intra(device, input, &rotation.low, &rotation.high, 0)
-    }
-}
-
 impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
     crate::Module<(
         &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,

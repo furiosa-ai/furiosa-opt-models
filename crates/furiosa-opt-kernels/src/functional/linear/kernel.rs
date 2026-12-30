@@ -1254,27 +1254,6 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
     }
 }
 
-/// Row group `at` of a projection's rows.
-pub(crate) fn group<In: AxisName, Out: AxisName, Rows: AxisName>(
-    projected: &Result<In, Out, Rows>,
-    at: usize,
-) -> DmTensorView<
-    '_,
-    bf16,
-    m![1],
-    Cluster<In, Out>,
-    Reduced<In, Out>,
-    m![
-        { SlabIndex<In, Out> },
-        { Layout<Rows>::Selected },
-        { Layout<Rows>::Lanes },
-        Out % ({ Block<In, Out> }) / 4,
-        Out % 4
-    ],
-> {
-    projected.view().tile::<Layout<Rows>::Groups, 1, _>(at)
-}
-
 fn project<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source>(
     device: &mut Device,
     input: V,

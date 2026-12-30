@@ -152,6 +152,10 @@ impl<'i, 'a, 's, 'b>
     type Output = ();
 
     #[inline]
+    #[expect(
+        clippy::redundant_closure,
+        reason = "the device compiler takes a closure, not a function's name"
+    )]
     fn forward(
         &self,
         device: &mut Device,
@@ -165,7 +169,7 @@ impl<'i, 'a, 's, 'b>
             device,
             (&model.body, &model.rotary_emb),
             (input, embedded, blocks),
-            forward,
+            |device, layers, hidden, launch| forward(device, layers, hidden, launch),
         );
         lm_head.read(device, &rows, selected, tokens);
     }

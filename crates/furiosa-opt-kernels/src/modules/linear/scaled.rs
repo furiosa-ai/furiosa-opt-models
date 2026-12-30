@@ -1,6 +1,4 @@
 use crate::Module;
-use crate::functional::attention::output::{Read, read};
-use crate::functional::attention::{gqa, output};
 use crate::functional::linear::fp8::{Scale, Vector, block};
 use crate::functional::linear::nvfp4::rows::{Rows, Staged};
 use crate::functional::linear::nvfp4::{Half, rows};
@@ -97,71 +95,6 @@ where
         input: &HbmTensor<bf16, Chip, m![Heads, Head]>,
     ) -> Self::Output {
         Affine::new(self, ()).forward(device, input)
-    }
-}
-
-impl<
-    'x,
-    Hidden: AxisName,
-    QWidth: AxisName,
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for Scaled<
-        HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>,
-        HbmTensor<f32, Chip, m![Hidden, 1 # 8]>,
-        { Quantization::Fp8Channel },
-    >
-{
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        output::project_scaled(device, input, &self)
-    }
-}
-
-/// The block-scaled output projection of every live row's attention, each row read as one row of
-/// `QWidth` as the BF16 projection reads it.
-impl<
-    'x,
-    Hidden: AxisName,
-    QWidth: AxisName,
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const Q: Quantization,
-    Extra,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
-    for Scaled<
-        HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<QWidth, Hidden>>,
-        Q,
-        Extra,
-    >
-where
-    Self: Module<
-            (
-                Live<PhantomData<Rows>, Rows>,
-                Read<'x, QWidth, Rows, KvHeads>,
-            ),
-            Output = Live<Spread<Hidden, Rows>, Rows>,
-        >,
-{
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        self.forward(device, read::<QWidth, _, _, _, _>(input))
     }
 }
 

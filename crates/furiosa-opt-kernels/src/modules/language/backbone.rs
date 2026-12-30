@@ -43,46 +43,6 @@ where
     }
 }
 
-impl<'s, 'x, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<(&'x I, Env, &'s mut EmbeddingState, &'s mut BodyState)> for Backbone<Embedding, Body>
-where
-    Embedding: Module<(&'x I, Env, &'s mut EmbeddingState), Output = X>,
-    Body: Module<(X, Env, &'s mut BodyState), Output = Y>,
-{
-    type Output = Y;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, embedding, body): (&'x I, Env, &'s mut EmbeddingState, &'s mut BodyState),
-    ) -> Y {
-        let hidden = self
-            .embedding
-            .forward(&mut *device, (input, env, embedding));
-        self.body.forward(device, (hidden, env, body))
-    }
-}
-
-impl<'s, K, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<((K, I), Env, &'s mut EmbeddingState, &'s mut BodyState)> for Backbone<Embedding, Body>
-where
-    Embedding: Module<((K, I), Env, &'s mut EmbeddingState), Output = X>,
-    Body: Module<(X, Env, &'s mut BodyState), Output = Y>,
-{
-    type Output = Y;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, embedding, body): ((K, I), Env, &'s mut EmbeddingState, &'s mut BodyState),
-    ) -> Y {
-        let hidden = self
-            .embedding
-            .forward(&mut *device, (input, env, embedding));
-        self.body.forward(device, (hidden, env, body))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

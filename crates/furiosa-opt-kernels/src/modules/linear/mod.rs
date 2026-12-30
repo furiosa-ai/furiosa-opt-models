@@ -2,10 +2,6 @@
 //! functions each runs over rows on chip or in HBM.
 
 use crate::Module;
-use crate::functional::attention::gqa;
-use crate::functional::attention::output::project_dense;
-use crate::functional::embedding::gather;
-use crate::functional::linear;
 use crate::functional::linear::affine::{Bias, Context, Inputs, Outputs, Weights};
 use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::grouped::{Grouped, Layout};
@@ -22,9 +18,9 @@ use crate::functional::linear::{
 use crate::functional::normalization::Spread;
 use crate::primitives::hardware::layout;
 use crate::primitives::{Transport, contramap};
+use crate::tensor::Parameter;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
-use crate::tensor::{Chip, Parameter};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -752,20 +748,6 @@ where
     }
 }
 
-impl<'w, H: AxisName, V: AxisName, R: AxisName> Module<&mut gather::Rows<'_, bf16, H, R>>
-    for Affine<&'w HbmTensor<bf16, Chip, m![V, H]>, &'w HbmTensor<f32, Chip, m![V]>>
-{
-    type Output = HbmTensor<f32, Chip, m![R, V]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &mut gather::Rows<'_, bf16, H, R>,
-    ) -> Self::Output {
-        stream::score_rows(device, input, self.weight, self.bias)
-    }
-}
-
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M + 'static, X: Memory>
     Module<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
@@ -856,30 +838,5 @@ where
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output)).with(output)
-    }
-}
-
-impl<
-    'x,
-    Hidden: AxisName,
-    QWidth: AxisName,
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Matrix,
-> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>> for Affine<Matrix, ()>
-where
-    Matrix: linear::Matrix<Chip, In = QWidth, Out = Hidden>
-        + Borrow<HbmTensor<bf16, Chip, m![Hidden, QWidth]>>,
-{
-    type Output = Live<Spread<Hidden, Rows>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
-    ) -> Self::Output {
-        project_dense(device, input, &self.weight)
     }
 }
