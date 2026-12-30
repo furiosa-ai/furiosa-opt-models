@@ -38,8 +38,11 @@ def distributions(environment: Path | None) -> list[importlib.metadata.Distribut
     path = environment.resolve()
     site_packages = sorted(
         {
-            *path.glob("lib/python*/site-packages"),
-            *path.glob("lib64/python*/site-packages"),
+            candidate.resolve()
+            for candidate in (
+                *path.glob("lib/python*/site-packages"),
+                *path.glob("lib64/python*/site-packages"),
+            )
         }
     )
     if not site_packages:
@@ -51,7 +54,6 @@ def audit_distribution(
     distribution: importlib.metadata.Distribution,
     allowed: set[str],
     clarifications: dict[tuple[str, str], dict[str, str]],
-    licensing,
 ) -> tuple[str, str, str, str]:
     """Return one exact installed package's audit result."""
     name = distribution.metadata.get("Name") or "unknown"
@@ -81,7 +83,7 @@ def audit_distribution(
             return name, version, "Unresolved", detail
 
     try:
-        parsed = licensing.parse(expression, validate=True)
+        parsed = get_spdx_licensing().parse(expression, validate=True)
     except Exception as error:
         return name, version, "Unresolved", f"invalid SPDX expression {expression!r}: {error}"
     if not expression_is_allowed(parsed, allowed):
@@ -271,11 +273,10 @@ def main() -> int:
             duplicates.append((name, distribution.version))
         packages[key] = distribution
 
-    licensing = get_spdx_licensing()
     with ThreadPoolExecutor(max_workers=12) as workers:
         rows = list(
             workers.map(
-                lambda package: audit_distribution(package, allowed, clarifications, licensing),
+                lambda package: audit_distribution(package, allowed, clarifications),
                 (
                     package
                     for package in installed_distributions
@@ -283,6 +284,7 @@ def main() -> int:
                 ),
             )
         )
+    licensing = get_spdx_licensing()
     for package in installed_distributions:
         name = normalized(package.metadata["Name"])
         if name not in internal_projects:

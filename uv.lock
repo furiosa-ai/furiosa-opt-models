@@ -297,6 +297,7 @@ source = { virtual = "." }
 build = [
     { name = "license-expression" },
     { name = "maturin" },
+    { name = "packaging" },
     { name = "uv-build" },
 ]
 dev = [
@@ -318,6 +319,7 @@ dev = [
 build = [
     { name = "license-expression", specifier = "==30.4.4" },
     { name = "maturin", specifier = ">=1.9.4,<2" },
+    { name = "packaging", specifier = ">=24,<27" },
     { name = "uv-build", specifier = ">=0.11,<0.12" },
 ]
 dev = [

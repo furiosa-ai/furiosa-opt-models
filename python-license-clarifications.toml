@@ -25,6 +25,17 @@ evidence-url = "https://raw.githubusercontent.com/detachhead/basedpyright/v1.40.
 evidence-sha256 = "f7c936bc43f132b08497ac952e9376cbc102e5eedb4bf6ec902ea8442bd9c68d"
 
 [[clarification]]
+name = "boolean.py"
+version = "5.0"
+expression = "BSD-2-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/boolean.py/5.0/#files"
+evidence-file = "boolean_py-5.0/LICENSE.txt"
+evidence-sha256 = "5ea0cdf8cfc824b446cccf597ff6518c3607a659e9804bc75f1261f9c6ac4ada"
+artifact-url = "https://files.pythonhosted.org/packages/c4/cf/85379f13b76f3a69bca86b60237978af17d6aa0bc5998978c3b8cf05abb2/boolean_py-5.0.tar.gz"
+artifact-sha256 = "60cbc4bad079753721d32649545505362c754e121570ada4658b852a3a318d95"
+
+[[clarification]]
 name = "cache-dit"
 version = "1.5.1"
 expression = "Apache-2.0"
@@ -47,10 +58,13 @@ evidence-sha256 = "f9e2070c247517b1ddf65f7b11b393484a18da91a958fd18a97bd0f241c31
 
 [[clarification]]
 name = "huggingface-hub"
-version = "2.8.0"
+version = "2.9.0"
 expression = "Apache-2.0"
-evidence-url = "https://raw.githubusercontent.com/huggingface/huggingface_hub/v2.8.0/LICENSE"
+evidence-url = "https://pypi.org/project/huggingface-hub/2.9.0/#files"
+evidence-file = "huggingface_hub-2.9.0/LICENSE"
 evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+artifact-url = "https://files.pythonhosted.org/packages/35/cd/354955ee4d70891dbca64a31c77fdf0b22cb7eed2e19598f657a3f885562/huggingface_hub-2.9.0.tar.gz"
+artifact-sha256 = "08e97630ce5248b617c0a686a3be71763c64a2722e985866a8100efccb8ea68e"
 
 [[clarification]]
 name = "imageio"
@@ -65,6 +79,16 @@ version = "0.5.1"
 expression = "BSD-2-Clause"
 evidence-url = "https://raw.githubusercontent.com/imageio/imageio-ffmpeg/v0.5.1/LICENSE"
 evidence-sha256 = "9c9be921bb50efe46473ce89135b037061df5ccdcae97cbf84ace18b0fa89dce"
+
+[[clarification]]
+name = "license-expression"
+version = "30.4.4"
+expression = "Apache-2.0"
+evidence-url = "https://pypi.org/project/license-expression/30.4.4/#files"
+evidence-file = "license_expression-30.4.4/apache-2.0.LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+artifact-url = "https://files.pythonhosted.org/packages/40/71/d89bb0e71b1415453980fd32315f2a037aad9f7f70f695c7cec7035feb13/license_expression-30.4.4.tar.gz"
+artifact-sha256 = "73448f0aacd8d0808895bdc4b2c8e01a8d67646e4188f887375398c761f340fd"
 
 [[clarification]]
 name = "mkdocs-macros-plugin"
