@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol, TypeAlias, TypeVar, cast
@@ -87,19 +87,10 @@ class PagePool:
         return self._buffer_bytes
 
     @staticmethod
-    @contextmanager
-    def access_pages(pages: Iterable[tuple[PagePool, int]]) -> Iterator[None]:
+    def access_pages(pages: Iterable[tuple[PagePool, int]]) -> AbstractContextManager[None]:
         """Acquire unique pages in allocation/page order, rolling back on failure."""
-        selected: dict[int, tuple[PagePool, set[int]]] = {}
-        for pool, page in pages:
-            selected.setdefault(id(pool), (pool, set()))[1].add(page)
-        with ExitStack() as accesses:
-            for _, (pool, indices) in sorted(selected.items()):
-                ordered = sorted(indices)
-                held = pool.page_buffers(ordered)
-                for buffer in held:
-                    accesses.enter_context(buffer.access())
-            yield
+        # Keep generator decoration off the staticmethod so stubtest preserves its descriptor.
+        return _access_pages(pages)
 
     def buffer(self, index: int) -> _Page:
         return _Page(self, self._allocation.buffer(index))
@@ -131,3 +122,17 @@ class _Page:
         """Export page bytes only for the duration of a storage operation."""
         with self.pool.storage_access(), _host_view(self.tensor) as view:
             yield view
+
+
+@contextmanager
+def _access_pages(pages: Iterable[tuple[PagePool, int]]) -> Iterator[None]:
+    selected: dict[int, tuple[PagePool, set[int]]] = {}
+    for pool, page in pages:
+        selected.setdefault(id(pool), (pool, set()))[1].add(page)
+    with ExitStack() as accesses:
+        for _, (pool, indices) in sorted(selected.items()):
+            ordered = sorted(indices)
+            held = pool.page_buffers(ordered)
+            for buffer in held:
+                accesses.enter_context(buffer.access())
+        yield
