@@ -1,4 +1,4 @@
-"""Opt-in H3 external-reference and native callback contracts.
+"""Opt-in external-reference and native callback contracts.
 
 Run this module with --checkpoint PATH (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
@@ -22,9 +22,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from tests.integrations.conftest import Device, Inventory
-from tests.integrations.diffusion import JIT_SCRIPT_DEPRECATION
-from tests.integrations.diffusion import checkpoint as resolve_checkpoint
+from tests.integrations.conftest import INVENTORY, Device
 from torch import nn
 
 from furiosa_opt_vllm.diffusion.inputs import CHIPS, Step
@@ -35,14 +33,12 @@ if TYPE_CHECKING:
 
     import furiosa_opt_models as engine
 
-pytestmark = [
-    pytest.mark.local_checkpoint,
-    pytest.mark.model(name="MiniMaxAI/MiniMax-H3"),
-    pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION),
-]
+MODEL = "MiniMaxAI/MiniMax-H3"
 
-REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
-CHECKPOINT = f"MiniMaxAI/MiniMax-H3@{REVISION} (FL2VA/)"
+pytestmark = pytest.mark.checkpoint(id=MODEL, source="local")
+
+REVISION = INVENTORY.revisions[MODEL]
+CHECKPOINT = f"{MODEL}@{REVISION} (FL2VA/)"
 REFERENCE_TAG = f"MiniMaxAI--MiniMax-H3@{REVISION[:7]}"
 REFERENCE_HASHES = {
     "inputs.safetensors": "ddefe6201e29e3e6a23bbaa214d125573f68efd21eadb6a65a4f355e86cc8ca3",
@@ -66,8 +62,7 @@ FRAMES, WAVEFORM = (0.975045, 0.2231), (0.970748, 0.2419)
 
 
 @dataclass(repr=False)
-class H3Reference:
-    checkpoint: Path
+class Captured:
     inputs: dict[str, torch.Tensor]
     outputs: dict[str, torch.Tensor]
 
@@ -103,19 +98,8 @@ def reference_tag() -> str:
 
 
 @pytest.fixture(scope="module")
-def h3_reference(reference: Path, local_checkpoint: Path) -> H3Reference:
-    checkpoint = local_checkpoint
-    if not (checkpoint / "model_index.json").is_file():
-        checkpoint /= "FL2VA"
-    if not checkpoint.is_dir():
-        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
-    # Check an available Hub snapshot identity; copied local directories still undergo the
-    # engine's full component-schema and strict weight validation when loaded below.
-    for parent in (checkpoint, *checkpoint.parents):
-        if parent.parent.name == "snapshots" and parent.name != REVISION:
-            pytest.fail("local H3 snapshot revision differs from the reference", pytrace=False)
-    inputs, outputs = read_reference(reference)
-    return H3Reference(checkpoint, inputs, outputs)
+def captured(reference: Path) -> Captured:
+    return Captured(*read_reference(reference))
 
 
 def read_reference(reference: Path) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -125,29 +109,29 @@ def read_reference(reference: Path) -> tuple[dict[str, torch.Tensor], dict[str, 
     try:
         manifest = json.loads((reference / "manifest.json").read_text())
         if not isinstance(manifest, dict) or not isinstance(manifest.get("workload"), dict):
-            raise ValueError("expected an H3 reference manifest")
+            raise ValueError("expected a reference manifest")
         if manifest["checkpoint"] != CHECKPOINT:
             pytest.fail(
-                "H3 reference checkpoint identity differs from the selected FL2VA revision",
+                "reference checkpoint identity differs from the selected FL2VA revision",
                 pytrace=False,
             )
         workload = manifest["workload"]
         if any(workload.get(key) != value for key, value in REFERENCE_WORKLOAD.items()):
-            pytest.fail("H3 reference workload differs from the recorded request", pytrace=False)
+            pytest.fail("reference workload differs from the recorded request", pytrace=False)
         for name, expected in REFERENCE_HASHES.items():
             with (reference / name).open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if digest != expected or manifest["sha256"][name] != expected:
-                pytest.fail(f"H3 reference differs from the pinned capture: {name}", pytrace=False)
+                pytest.fail(f"reference differs from the pinned capture: {name}", pytrace=False)
         inputs = load_file(reference / "inputs.safetensors")
         outputs = load_file(reference / "outputs.safetensors")
     except (OSError, ValueError, KeyError, TypeError, SafetensorError):
         pytest.fail(
-            "H3 reference requires a valid manifest and its two hashed tensor files",
+            "reference requires a valid manifest and its two hashed tensor files",
             pytrace=False,
         )
     if set(inputs) != {"text_embeddings", "text_tags"} or set(outputs) != {"frames", "waveform"}:
-        pytest.fail("H3 reference has unexpected input/output tensor names", pytrace=False)
+        pytest.fail("reference has unexpected input/output tensor names", pytrace=False)
     _ = tensor(inputs["text_embeddings"], (77, 5120), torch.bfloat16, "text embeddings")
     _ = tensor(inputs["text_tags"], (77,), torch.int64, "text tags")
     _ = tensor(outputs["frames"], (5, 768, 1344, 3), torch.uint8, "reference frames")
@@ -173,9 +157,7 @@ def test_rejects_replaced_reference_with_matching_manifest(tmp_path: Path) -> No
 
 
 @pytest.fixture(scope="module")
-def h3_distributed(
-    local_checkpoint: Path, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[None]:
+def distributed(checkpoint: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
     import huggingface_hub.constants
     import vllm.platforms
     import vllm_omni.platforms
@@ -190,8 +172,8 @@ def h3_distributed(
 
     from furiosa_opt_vllm.diffusion.platform import Platform
 
-    _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
-    rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
+    del checkpoint  # Validated before the device opens.
+    rendezvous = tmp_path_factory.mktemp("distributed") / "rendezvous"
     with ExitStack() as stack:
         environment = stack.enter_context(pytest.MonkeyPatch.context())
         device = stack.enter_context(Device.open(CHIPS))
@@ -223,7 +205,7 @@ def h3_distributed(
 
 
 @pytest.fixture(scope="module")
-def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
+def loaded(checkpoint: Path, distributed: None) -> Iterator[Loaded]:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
@@ -232,8 +214,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from furiosa_opt_vllm.diffusion.config import directory
     from furiosa_opt_vllm.diffusion.runner import Adapter, Runner, compose, construct
 
-    del h3_distributed
-    checkpoint = resolve_checkpoint(local_checkpoint)
+    del distributed
     configuration = OmniDiffusionConfig(
         model=str(checkpoint),
         model_class_name="MiniMaxH3Pipeline",
@@ -249,7 +230,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     runner.load_model()
     model = runner.pipeline
     if not isinstance(model, MiniMaxH3Pipeline):
-        pytest.fail("Runner did not load the H3 framework pipeline", pytrace=False)
+        pytest.fail("Runner did not load the framework pipeline", pytrace=False)
     # Composition replaced the modules described by the upstream pipeline's annotations.
     views: list[Adapter] = []
     for view in (
@@ -270,7 +251,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
         pytest.fail("Runner components are not the public diffusion native bindings", pytrace=False)
     device = views[0].npu
     if any(view.npu is not device for view in views):
-        pytest.fail("H3 adapters do not share the pipeline's device", pytrace=False)
+        pytest.fail("adapters do not share the pipeline's device", pytrace=False)
     loaded = Loaded(model, transformer, text, video, audio, device)
     # Preserve recorded()'s external-conditioning path while retaining the same owner's
     # text view for component checks. This constructs a framework wrapper, not another engine.
@@ -288,7 +269,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     }
     wrapper = compose(construct(external, directory(external), components), components, device)
     if not isinstance(wrapper, MiniMaxH3Pipeline):
-        pytest.fail("external-conditioning wrapper is not an H3 pipeline", pytrace=False)
+        pytest.fail("external-conditioning wrapper is another pipeline", pytrace=False)
     loaded.model = wrapper
     runner.pipeline = wrapper
     del model, views
@@ -333,32 +314,28 @@ def compare(
         pytest.fail(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", pytrace=False)
 
 
-@pytest.mark.local_checkpoint
-@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
-def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
+def test_raw_reference(loaded: Loaded, captured: Captured) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
-    request = recorded(h3_reference.inputs)
+    request = recorded(captured.inputs)
     with torch.inference_mode():
-        _ = h3_pipeline.model.prepare_encode(request)
+        _ = loaded.model.prepare_encode(request)
         for _ in range(50):
-            noise = h3_pipeline.model.denoise_step(
-                InputBatch.make_batch([request]), states=[request]
-            )
+            noise = loaded.model.denoise_step(InputBatch.make_batch([request]), states=[request])
             if not isinstance(noise, torch.Tensor) or not bool(torch.isfinite(noise).all()):
-                pytest.fail("H3 denoising returned no finite noise tensor", pytrace=False)
-            h3_pipeline.model.step_scheduler(request, noise)
-        output = h3_pipeline.model.post_decode(request).output
+                pytest.fail("denoising returned no finite noise tensor", pytrace=False)
+            loaded.model.step_scheduler(request, noise)
+        output = loaded.model.post_decode(request).output
     if not isinstance(output, tuple) or len(output) != 2:
-        pytest.fail("H3 raw request returned no video/audio pair", pytrace=False)
+        pytest.fail("raw request returned no video/audio pair", pytrace=False)
     video = tensor(output[0], (1, 124, 768, 1344, 3), torch.uint8, "generated video")
     waveform = tensor(output[1], (1, 2, 165600), torch.float32, "generated waveform")
-    compare(video[0, CAPTURED], h3_reference.outputs["frames"], FRAMES, "video")
-    compare(waveform, h3_reference.outputs["waveform"], WAVEFORM, "audio")
+    compare(video[0, CAPTURED], captured.outputs["frames"], FRAMES, "video")
+    compare(waveform, captured.outputs["waveform"], WAVEFORM, "audio")
 
 
 @pytest.fixture(scope="module")
-def h3_forward(h3_pipeline: Loaded) -> Forward:
+def forward(loaded: Loaded) -> Forward:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
     # Lifecycle checks need valid operands, not an external numerical reference.
@@ -373,7 +350,7 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
     def capture(module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
         del module
         if args:
-            pytest.fail("H3 transformer no longer receives keyword arguments", pytrace=False)
+            pytest.fail("the transformer no longer receives keyword arguments", pytrace=False)
         prompt = tensor(kwargs.get("prompt_embeds"), (77, 5120), torch.bfloat16, "forward prompt")
         if not torch.equal(prompt, inputs["text_embeddings"]):
             pytest.fail("Omni did not preserve the supplied conditioning", pytrace=False)
@@ -381,10 +358,10 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
 
     request = recorded(inputs)
     with torch.inference_mode():
-        _ = h3_pipeline.model.prepare_encode(request)
-        handle = h3_pipeline.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
+        _ = loaded.model.prepare_encode(request)
+        handle = loaded.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
         try:
-            _ = h3_pipeline.model.denoise_step(InputBatch.make_batch([request]), states=[request])
+            _ = loaded.model.denoise_step(InputBatch.make_batch([request]), states=[request])
         finally:
             handle.remove()
     if not captured.kwargs:
@@ -392,15 +369,13 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
     return captured
 
 
-@pytest.mark.local_checkpoint
-@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
-def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward) -> None:
+def test_submodules_match_full_denoiser(loaded: Loaded, forward: Forward) -> None:
     """Running `embed -> blocks[0..N] -> head` over device tensors matches `Denoiser.forward`."""
     import furiosa_opt_models as engine
     from furiosa_opt_vllm.diffusion.runner import to_step, upload
 
-    native, device = h3_pipeline.transformer, h3_pipeline.device
-    step = Step.parse(**h3_forward.kwargs)
+    native, device = loaded.transformer, loaded.device
+    step = Step.parse(**forward.kwargs)
     prompt = engine.diffusion.Input(
         condition=upload(step.condition, device),
         position=engine.Tensor.from_dlpack(step.position),
@@ -419,13 +394,13 @@ def test_submodules_match_full_denoiser(h3_pipeline: Loaded, h3_forward: Forward
         actual_host = left.to_host(device).numpy()
         expected_host = right.to_host(device).numpy()
         if not bool(np.isfinite(actual_host).all()):
-            pytest.fail("native H3 submodule path returned a nonfinite tensor", pytrace=False)
+            pytest.fail("native submodule path returned a nonfinite tensor", pytrace=False)
         if not np.array_equal(actual_host, expected_host):
             pytest.fail("embed -> blocks -> head diverged from Denoiser.forward", pytrace=False)
 
     tokens = engine.Tensor([1], dtype="int32").to_device(device)
     _ = tensor(
-        torch.from_dlpack(h3_pipeline.text.forward(device, tokens).to_host(device)),
+        torch.from_dlpack(loaded.text.forward(device, tokens).to_host(device)),
         (1, 5120),
         torch.bfloat16,
         "text encoder",

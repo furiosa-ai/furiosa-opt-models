@@ -13,7 +13,18 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path, PurePath
-from typing import ClassVar, Final, Literal, NotRequired, TypedDict, TypeVar, cast, final
+from typing import (
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TypedDict,
+    TypeVar,
+    cast,
+    final,
+)
 
 import pytest
 
@@ -154,6 +165,19 @@ class Row(TypedDict):
     thinking: NotRequired[bool]
     tools: NotRequired[str]
     quantization: NotRequired[dict[str, list[str]]]
+    precision_witness: NotRequired[bool]
+
+
+class Media(TypedDict):
+    """The one video and audio stream a generation returns."""
+
+    height: int
+    width: int
+    frames: int
+    fps: int
+    sample_rate: int
+    channels: int
+    samples: int
 
 
 class Fixture(TypedDict):
@@ -163,6 +187,12 @@ class Fixture(TypedDict):
     revision: str
     type: NotRequired[Literal["model", "dataset"]]
     download: NotRequired[list[str]]
+    # The served part of a composite repository, whose `model_index.json` alone has `marker`.
+    subfolder: NotRequired[str]
+    marker: NotRequired[str]
+    # A generation request, and what it returns.
+    request: NotRequired[dict[str, Any]]
+    media: NotRequired[Media]
 
 
 @dataclass(frozen=True)
@@ -196,29 +226,40 @@ class Inventory:
 
     def snapshot(self, checkpoint: str) -> str:
         """The cached snapshot directory of `checkpoint` at its pinned revision and patterns."""
-        repo_type: Literal["model", "dataset"]
-        entry: Row | Fixture
-        for row in self.models:
-            if row["id"] == checkpoint:
-                repo_type, entry = "model", row
-                break
-        else:
-            for fixture in self.fixtures:
-                if fixture["id"] == checkpoint:
-                    repo_type, entry = fixture.get("type", "model"), fixture
-                    break
-            else:
-                raise KeyError(checkpoint)
+        entry = self.entry(checkpoint)
         import huggingface_hub
 
         patterns = entry.get("download")
         download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
         return download(
             checkpoint,
-            repo_type=repo_type,
+            repo_type=entry.get("type", "model"),
             revision=entry["revision"],
             allow_patterns=list(patterns) if patterns is not None else None,
         )
+
+    def local(self, checkpoint: str, selected: Path) -> Path:
+        """The served directory of `checkpoint` in its local copy `selected`, by the caller's own
+        path: an overlay's symlinks stay unresolved."""
+        entry, path = self.entry(checkpoint), Path(os.path.abspath(selected))
+        if (subfolder := entry.get("subfolder")) is not None:
+            index = path / "model_index.json"
+            fields = json.loads(index.read_text()) if index.is_file() else {}
+            if entry["marker"] not in fields:
+                path /= subfolder
+        if not path.is_dir():
+            raise ValueError(f"{checkpoint} has no {path.name} directory at {path}")
+        for parent in (path, *path.parents):
+            if parent.parent.name == "snapshots" and parent.name != entry["revision"]:
+                raise ValueError(f"{checkpoint} pins revision {entry['revision']}, not {parent}")
+        return path
+
+    def entry(self, checkpoint: str) -> Row | Fixture:
+        """The model row or fixture of `checkpoint`."""
+        for entry in (*self.models, *self.fixtures):
+            if entry["id"] == checkpoint:
+                return entry
+        raise KeyError(checkpoint)
 
     def row(self, checkpoint: str) -> Row:
         """The model row of `checkpoint`."""
@@ -255,11 +296,6 @@ INVENTORY: Final = Inventory.load()
 class Session:
     """The options a pytest run was started with."""
 
-    PRECISION_WITNESSES: ClassVar[tuple[str, ...]] = (
-        "Qwen/Qwen3-0.6B",
-        "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-    )
-
     all_models: bool = False
     references: Path = field(
         default_factory=lambda: (
@@ -285,9 +321,12 @@ class Session:
         return list(first.values())
 
     def precision_witnesses(self) -> list[Row]:
-        """All precision witnesses (BF16, FP8) under `--all-models`, else BF16 alone."""
-        ids = self.PRECISION_WITNESSES if self.all_models else self.PRECISION_WITNESSES[:1]
-        return [INVENTORY.row(checkpoint) for checkpoint in ids]
+        """The row of each precision (BF16, FP8) under `--all-models`, else of BF16 alone."""
+        return [
+            row
+            for row in INVENTORY.models
+            if row.get("precision_witness") and (self.all_models or not row.get("quantization"))
+        ]
 
 
 @final
@@ -407,6 +446,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Directory of reference outputs (default: XDG cache furiosa-opt-models/references)",
     )
+    group.addoption(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="local copy of the checkpoint for tests marked checkpoint(id=..., source='local')",
+    )
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -419,9 +465,70 @@ def pytest_configure(config: pytest.Config) -> None:
         _ = config.pluginmanager.register(GroupOrder(), name=GroupOrder.NAME)
 
 
+KINDS: Final = ("decoder", "encoder", "diffusion")
+
+
+def axes(path: Path) -> list[pytest.MarkDecorator]:
+    """The tier, framework and model kind that the directory of the test file `path` states."""
+    if not path.is_relative_to(REPO_ROOT):
+        return []
+    match path.relative_to(REPO_ROOT).parts:
+        case ("integrations", plugin, "tests", tier, directory, _):
+            framework = plugin.removeprefix("furiosa-opt-")
+            marks = [getattr(pytest.mark, tier), getattr(pytest.mark, framework)]
+            return [*marks, pytest.mark.kind(name=directory)] if directory in KINDS else marks
+        case _:
+            return [pytest.mark.cpu]
+
+
+class Checkpoint(NamedTuple):
+    """A `checkpoint` mark: the inventory entry a test opens, from the Hub's cache or a local
+    copy."""
+
+    id: str
+    source: Literal["hub", "local"] = "hub"
+
+    @classmethod
+    def of(cls, node: pytest.Item | pytest.Collector) -> Checkpoint | None:
+        """The mark closest to `node`, or none."""
+        mark = node.get_closest_marker("checkpoint")
+        if mark is None:
+            return None
+        checkpoint = cls(*mark.args, **mark.kwargs)
+        _ = INVENTORY.entry(checkpoint.id)
+        if checkpoint.source not in ("hub", "local"):
+            raise ValueError(f"checkpoint mark `source` is hub or local, not {checkpoint.source!r}")
+        return checkpoint
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        for mark in axes(item.path):
+            item.add_marker(mark)
+        checkpoint = Checkpoint.of(item)
+        if (
+            checkpoint is not None
+            and checkpoint.source == "local"
+            and item.config.getoption("--checkpoint") is None
+        ):
+            item.add_marker(pytest.mark.skip(reason="requires --checkpoint PATH"))
     GroupOrder.assign(items)
+
+
+@pytest.fixture(scope="module")
+def checkpoint(request: pytest.FixtureRequest) -> Path:
+    """The directory of the checkpoint that the module's `checkpoint` mark names."""
+    marked = Checkpoint.of(request.node)
+    if marked is None:
+        pytest.fail("the `checkpoint` fixture needs a module-level checkpoint mark", pytrace=False)
+    if marked.source == "hub":
+        return Path(INVENTORY.snapshot(marked.id))
+    selected: Path = request.config.getoption("--checkpoint")
+    try:
+        return INVENTORY.local(marked.id, selected)
+    except ValueError as error:
+        pytest.fail(str(error), pytrace=False)
 
 
 @pytest.hookimpl(wrapper=True)

@@ -14,7 +14,7 @@ dev = [
     "mkdocstrings-python>=1.16",
     "mypy>=1.18",
     "numpy>=2",
-    "pytest>=8",
+    "pytest>=8.3",
     "ruff>=0.14",
 ]
 
@@ -59,10 +59,13 @@ docstring-code-format = true
 addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["tests"]
 markers = [
-    "model(name): identifies the model exercised by a test",
-    "local_checkpoint: requires an explicitly supplied local composite checkpoint",
-    "cpu: runs without a framework installation or device",
+    "cpu: runs on the host alone (from the test's directory)",
+    "npu: opens RNGD devices (from the test's directory)",
+    "vllm: tests the vLLM plugin (from the test's directory)",
+    "sglang: tests the SGLang plugin (from the test's directory)",
+    "kind(name): the kind of model it runs: decoder, encoder or diffusion (from the test's directory)",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
+    "checkpoint(id, source='hub'): the inventory entry its `checkpoint` fixture opens; `local` reads --checkpoint",
 ]
 pythonpath = ["."]
 filterwarnings = [
@@ -70,6 +73,8 @@ filterwarnings = [
     "ignore:max_rollback_tokens is deprecated:DeprecationWarning:xgrammar.*",
     "ignore:Only CUDA.*support.*currently:UserWarning:sglang.*",
     "ignore:`torch.jit.script_method` is deprecated:DeprecationWarning:torch.*",
+    # Checkpoint code of a diffusion pipeline still scripts its VAE.
+    'ignore:^`torch\.jit\.script` is deprecated\. Please switch to:DeprecationWarning',
     # SGLang's quantization layers import FlashInfer kernels that use renamed CUTLASS DSL names.
     "ignore:cutlass.utils.* is deprecated:DeprecationWarning:flashinfer.*",
     # FastAPI imports OpenTelemetry's `_logs` module, which OpenTelemetry 1.46 deprecates.

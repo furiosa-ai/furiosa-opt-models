@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from support import Options
 
 
-@pytest.mark.feature("Data parallelism")
+@pytest.mark.feature(name="Data parallelism")
 @pytest.mark.parametrize(
     "row",
     [INVENTORY.row("Qwen/Qwen3-0.6B")],
@@ -51,8 +51,8 @@ def test_replicas_preserve_tokens(options: "Options") -> None:
     assert asyncio.run(generate()) == [list(tokens) for tokens in expected]
 
 
-@pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Tensor parallelism over a compiled chip count")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 @pytest.mark.parametrize(
     "row",
     [INVENTORY.row("Qwen/Qwen3-0.6B")],

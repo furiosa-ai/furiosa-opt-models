@@ -19,7 +19,7 @@ MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", INVENTORY.revisions["Q
         "attn_dp_size",
     ],
 )
-@pytest.mark.feature("Pipeline, expert and context parallelism", when="unsupported")
+@pytest.mark.feature(name="Pipeline, expert and context parallelism", when="unsupported")
 def test_refuses_parallelism_at_startup(option: str) -> None:
     from sglang.srt.server_args import prepare_server_args
 
@@ -40,7 +40,7 @@ def test_refuses_parallelism_derived_from_another_option() -> None:
         arguments.resolve_once()
 
 
-@pytest.mark.feature("Tensor parallelism over a compiled chip count")
+@pytest.mark.feature(name="Tensor parallelism over a compiled chip count")
 def test_drives_tensor_ranks_from_one_scheduler() -> None:
     """A tensor degree starts one scheduler, which reads that degree from the operator's options."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -52,8 +52,8 @@ def test_drives_tensor_ranks_from_one_scheduler() -> None:
     assert arguments.tp_size == 2
 
 
-@pytest.mark.feature("Data parallelism")
-@pytest.mark.feature("Tensor parallelism over a compiled chip count")
+@pytest.mark.feature(name="Data parallelism")
+@pytest.mark.feature(name="Tensor parallelism over a compiled chip count")
 def test_starts_one_scheduler_per_data_parallel_replica() -> None:
     """Data-parallel replicas start one scheduler each, every one over the tensor degree's chips."""
     from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -68,7 +68,7 @@ def test_starts_one_scheduler_per_data_parallel_replica() -> None:
     assert view.gpu_id_step == 2
 
 
-@pytest.mark.feature("Data parallelism")
+@pytest.mark.feature(name="Data parallelism")
 def test_refuses_replica_spacing() -> None:
     """An operator's spacing of the replicas' chips is refused: the platform spaces them by the
     tensor degree."""
@@ -80,7 +80,7 @@ def test_refuses_replica_spacing() -> None:
         arguments.resolve_once()
 
 
-@pytest.mark.feature("Data parallelism")
+@pytest.mark.feature(name="Data parallelism")
 def test_refuses_speculation() -> None:
     """Data-parallel replicas with speculative decoding are refused by name and reason."""
     from sglang.srt.server_args import prepare_server_args

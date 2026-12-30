@@ -13,7 +13,7 @@ TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "amd/PARD-Qwen3-0.6B"
 
 
-@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
+@pytest.mark.feature(name="Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 @pytest.mark.parametrize("disjoint", [False, True], ids=["colocated", "separate-draft-chip"])
 def test_replaces_mask_rows_after_acceptance_and_rejection(disjoint: bool) -> None:
     """Replay accepted and rejected drafts on NPU, including on a separate draft chip."""

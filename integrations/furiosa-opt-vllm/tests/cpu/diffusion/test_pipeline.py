@@ -4,14 +4,14 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
-from tests.integrations.conftest import Inventory
+from tests.integrations.conftest import INVENTORY
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.diffusion.config import directory, fetch
 from furiosa_opt_vllm.diffusion.runner import build
 
-REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
+REVISION = INVENTORY.revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.fixture

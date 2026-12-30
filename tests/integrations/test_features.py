@@ -26,8 +26,6 @@ from tests.integrations.features import (
     When,
 )
 
-pytestmark = pytest.mark.cpu
-
 FRAMEWORKS: Final = ("vLLM", "SGLang")
 ROOTS: Final[dict[str, Path]] = {
     "vLLM": REPO_ROOT / "integrations/furiosa-opt-vllm/tests",
@@ -39,9 +37,7 @@ ROOTS: Final[dict[str, Path]] = {
 class WitnessScanner:
     """AST scanner for static/dynamic feature-mark declarations in integration test files."""
 
-    SKIP_MARKS: Final = frozenset(
-        {"pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.local_checkpoint"}
-    )
+    SKIP_MARKS: Final = frozenset({"pytest.mark.skip", "pytest.mark.skipif"})
 
     @classmethod
     def scan(
@@ -145,14 +141,16 @@ class WitnessScanner:
             )
             if mark_name in cls.SKIP_MARKS:
                 return True
-            if (
-                isinstance(sub, ast.Call)
-                and ast.unparse(sub.func) == "pytest.mark.xfail"
-                and any(
-                    kw.arg == "run"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is False
-                    for kw in sub.keywords
+            # A local checkpoint skips its test unless the command names one.
+            if isinstance(sub, ast.Call) and any(
+                ast.unparse(sub.func) == f"pytest.mark.{mark}"
+                and kw.arg == option
+                and isinstance(kw.value, ast.Constant)
+                and kw.value.value == value
+                for kw in sub.keywords
+                for mark, option, value in (
+                    ("xfail", "run", False),
+                    ("checkpoint", "source", "local"),
                 )
             ):
                 return True
@@ -160,18 +158,20 @@ class WitnessScanner:
 
     @staticmethod
     def extract_feature_call(node: ast.Call, path: Path) -> tuple[str, When]:
-        assert len(node.args) == 1 and len(node.keywords) <= 1, f"Invalid feature mark: {path}"
-        argument = node.args[0]
-        assert isinstance(argument, ast.Constant) and isinstance(argument.value, str), path
-        when_value: object = "supported"
-        if node.keywords:
-            keyword = node.keywords[0]
-            assert keyword.arg == "when" and isinstance(keyword.value, ast.Constant), (
-                f"Invalid feature mark: {path}"
-            )
-            when_value = keyword.value.value
-            assert when_value in WHEN, f"Invalid feature mark: {path}"
-        return argument.value, FeatureTable.parse_when(when_value)
+        given = {
+            keyword.arg: keyword.value.value
+            for keyword in node.keywords
+            if isinstance(keyword.value, ast.Constant)
+        }
+        name, when = given.get("name"), given.get("when", "supported")
+        assert (
+            not node.args
+            and len(given) == len(node.keywords)
+            and given.keys() <= {"name", "when"}
+            and isinstance(name, str)
+            and when in WHEN
+        ), f"Invalid feature mark: {path}"
+        return name, FeatureTable.parse_when(when)
 
     @classmethod
     def feature_calls(cls, node: ast.AST, path: Path) -> list[tuple[str, When]]:
@@ -239,7 +239,9 @@ def test_follows_table(framework: str, when: When | None, request: pytest.Fixtur
     for name, support in table.items():
         item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
         item.add_marker(
-            pytest.mark.feature(name) if when is None else pytest.mark.feature(name, when=when)
+            pytest.mark.feature(name=name)
+            if when is None
+            else pytest.mark.feature(name=name, when=when)
         )
         table.mark([item])
         skip = item.get_closest_marker("skip")
@@ -261,7 +263,7 @@ def test_refuses_invalid_when(framework: str, request: pytest.FixtureRequest) ->
     """Unknown `when` values fail at collection rather than silently falling through."""
     module = pytest.Module.from_parent(request.session, path=Path(__file__))
     item = pytest.Function.from_parent(module, name="contract", callobj=lambda: None)
-    item.add_marker(pytest.mark.feature("Text generation", when="invalid"))
+    item.add_marker(pytest.mark.feature(name="Text generation", when="invalid"))
     with pytest.raises(ValueError, match="when"):
         FeatureTable.load(framework).mark([item])
 
@@ -284,29 +286,33 @@ def test_ast_witness_excludes_skips_empty_literals_and_dynamic_dimensions() -> N
     source = """
 import pytest
 
-@pytest.mark.parametrize("a", [pytest.param(1, marks=pytest.mark.feature("Supported"))])
-@pytest.mark.parametrize("b", [pytest.param(2, marks=pytest.mark.feature("Unsupported"))])
+@pytest.mark.parametrize("a", [pytest.param(1, marks=pytest.mark.feature(name="Supported"))])
+@pytest.mark.parametrize("b", [pytest.param(2, marks=pytest.mark.feature(name="Unsupported"))])
 def test_blocked_by_second_dimension(a, b):
     pass
 
 @pytest.mark.parametrize(
     "c",
-    [pytest.param(1, marks=[pytest.mark.feature("Supported"), pytest.mark.skip(reason="off")])],
+    [
+        pytest.param(
+            1, marks=[pytest.mark.feature(name="Supported"), pytest.mark.skip(reason="off")]
+        )
+    ],
 )
 def test_skipped_param(c):
     pass
 
-@pytest.mark.feature("Supported")
+@pytest.mark.feature(name="Supported")
 @pytest.mark.parametrize("d", [])
 def test_empty_literal(d):
     pass
 
-@pytest.mark.feature("Supported")
+@pytest.mark.feature(name="Supported")
 @pytest.mark.parametrize("e", [r for r in []])
 def test_dynamic_empty_comprehension(e):
     pass
 
-@pytest.mark.feature("Supported")
+@pytest.mark.feature(name="Supported")
 @pytest.mark.parametrize("f", [*empty_rows()])
 def test_starred_dynamic_dimension(f):
     pass
@@ -325,25 +331,27 @@ def test_dynamic_requires_eligible_static() -> None:
     source = """
 import pytest
 
-@pytest.mark.feature("f")
+@pytest.mark.feature(name="f")
 @pytest.mark.parametrize("a", items)
 @pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.skip(reason="off"))])
 def test_dynamic_with_skipped_static(a, b):
     pass
 
-@pytest.mark.feature("f")
+@pytest.mark.feature(name="f")
 @pytest.mark.parametrize("a", items)
-@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.feature("u"))])
+@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.feature(name="u"))])
 def test_dynamic_with_unsupported_static(a, b):
     pass
 
-@pytest.mark.feature("f")
+@pytest.mark.feature(name="f")
 @pytest.mark.parametrize("a", items)
-@pytest.mark.parametrize("b", [pytest.param(1, marks=pytest.mark.feature("f", when="unsupported"))])
+@pytest.mark.parametrize(
+    "b", [pytest.param(1, marks=pytest.mark.feature(name="f", when="unsupported"))]
+)
 def test_dynamic_with_inactive_when_static(a, b):
     pass
 
-@pytest.mark.feature("f", when="unsupported")
+@pytest.mark.feature(name="f", when="unsupported")
 @pytest.mark.parametrize("a", items)
 @pytest.mark.parametrize("b", [1])
 def test_dynamic_with_when_unsupported_function(a, b):
@@ -456,7 +464,7 @@ ROWS = {rows!r}
 
 def row_param(row):
     marks = (
-        [pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        [pytest.mark.feature(name="Quantized checkpoints (FP8, NVFP4)")]
         if row.get("quantization")
         else []
     )
@@ -473,7 +481,7 @@ def pytest_collection_modifyitems(items):
     target = suite / "test_sample.py"
     _ = conftest.write_text(rows_code)
     _ = target.write_text(
-        'import pytest\n@pytest.mark.feature("Text generation")\ndef test_greedy(row): pass\n'
+        'import pytest\n@pytest.mark.feature(name="Text generation")\ndef test_greedy(row): pass\n'
     )
 
     items = Collector.collect([target], tmp_path / "good.json", cwd=suite)
@@ -494,8 +502,8 @@ def pytest_collection_modifyitems(items):
     _ = conftest.write_text(rows_code)
     _ = target.write_text(
         """import pytest
-@pytest.mark.feature("Text generation")
-@pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")
+@pytest.mark.feature(name="Text generation")
+@pytest.mark.feature(name="Quantized checkpoints (FP8, NVFP4)")
 def test_greedy(row): pass
 """
     )
@@ -514,7 +522,7 @@ def test_rejects_ineligible_witnesses(tmp_path: Path) -> None:
     conftest = suite / "conftest.py"
     target = suite / "test_sample.py"
     _ = target.write_text(
-        'import pytest\n@pytest.mark.feature("Text generation")\ndef test_greedy(row): pass\n'
+        'import pytest\n@pytest.mark.feature(name="Text generation")\ndef test_greedy(row): pass\n'
     )
 
     quantized_ids = sorted(INVENTORY.quantized())
@@ -531,7 +539,7 @@ def row_param(row):
     if row is None:
         return pytest.param(None, id="none")
     marks = (
-        [pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        [pytest.mark.feature(name="Quantized checkpoints (FP8, NVFP4)")]
         if row.get("quantization")
         else []
     )

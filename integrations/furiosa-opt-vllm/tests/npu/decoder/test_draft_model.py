@@ -310,7 +310,7 @@ def counter(llm: LLM, name: str) -> float:
     )
 
 
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_keeps_greedy(llm: LLM, _baseline: list[list[int]], pytestconfig: pytest.Config) -> None:
     """Drafts keep the target's greedy tokens: the bits of the same engine's tokens without drafts,
     alone and batched with another request, and Transformers' greedy tokens."""
@@ -336,7 +336,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[list[int]], pytestconfig: pytest
     assert accepted > 0
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""
     _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))

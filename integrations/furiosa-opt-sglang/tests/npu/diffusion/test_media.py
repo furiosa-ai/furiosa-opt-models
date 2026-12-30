@@ -1,41 +1,42 @@
-"""Opt-in end-to-end MiniMax H3 generation through SGLang Diffusion."""
+"""Opt-in full FL2VA text-to-video-and-audio generation through SGLang Diffusion."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Final
 
 import pytest
-from tests.integrations.conftest import Device
-from tests.integrations.diffusion import PROFILE, assert_generated_media, checkpoint, t2va_request
+from tests.integrations import media
+from tests.integrations.conftest import INVENTORY, Device
+
+from furiosa_opt_sglang.diffusion.inputs import CHIPS
+
+MODEL: Final = "MiniMaxAI/MiniMax-H3"
+
+pytestmark = pytest.mark.checkpoint(id=MODEL, source="local")
 
 
-@pytest.mark.local_checkpoint
-@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
-def test_t2va_generation(
-    local_checkpoint: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = checkpoint(local_checkpoint)
-
+def test_t2va_generation(checkpoint: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = INVENTORY.entry(MODEL)
+    expected = entry["media"]
     monkeypatch.setenv("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
     monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "furiosa_opt_sglang.diffusion")
 
     from sglang.multimodal_gen.runtime.entrypoints.diffusion_generator import DiffGenerator
 
-    with Device.open(4) as device, device.bind():
+    with Device.open(CHIPS) as device, device.bind():
         generator = DiffGenerator.from_pretrained(
-            model_path=str(path),
+            model_path=str(checkpoint),
             backend="sglang",
             num_gpus=1,
             batching_max_size=1,
         )
         try:
-            result = generator.generate(t2va_request())
+            result = generator.generate(dict(entry["request"]))
         finally:
             generator.shutdown()
     assert result is not None
-    assert result.size == PROFILE
+    assert result.size == (expected["height"], expected["width"], expected["frames"])
     # DiffGenerator validates finalized media before returning its file-path result.
     assert result.output_file_path is not None
-    output = Path(result.output_file_path)
-    assert_generated_media(output)
+    media.check(Path(result.output_file_path), expected)

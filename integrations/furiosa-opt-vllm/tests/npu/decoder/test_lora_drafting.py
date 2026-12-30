@@ -63,7 +63,7 @@ def llm(request: pytest.FixtureRequest) -> Generator["LLM"]:
             _ = gc.collect()
 
 
-@pytest.mark.feature("LoRA")
+@pytest.mark.feature(name="LoRA")
 def test_drafted_requests_match_peft(llm: "LLM", adapters: dict[str, Path]) -> None:
     """In one call of the base model and three adapters, the drafter proposes and the target
     accepts drafts, and each request generates the greedy tokens of Transformers with its adapter

@@ -102,7 +102,7 @@ def row_param(row: Row) -> ParameterSet:
     """Inventory `row` as a pytest parameter, marking quantized checkpoints on that row alone."""
     return pytest.param(
         row,
-        marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+        marks=[pytest.mark.feature(name="Quantized checkpoints (FP8, NVFP4)")]
         if row.get("quantization")
         else [],
         id=row["id"],

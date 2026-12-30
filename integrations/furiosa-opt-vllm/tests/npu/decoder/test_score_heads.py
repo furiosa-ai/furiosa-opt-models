@@ -156,7 +156,7 @@ def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, l
 
 
 @heads
-@pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature(name="Classification and rewards from a score head")
 def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     import torch
 
@@ -173,7 +173,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
 
 
 @heads
-@pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature(name="Classification and rewards from a score head")
 def test_activates(served: Served) -> None:
     import torch
 
@@ -245,7 +245,7 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "head", [CALIBRATED._replace(task="token_classify")], ids=["tokens"], scope="module"
 )
-@pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature(name="Classification and rewards from a score head")
 def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
     import torch
     from vllm import PoolingParams

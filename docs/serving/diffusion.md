@@ -128,8 +128,8 @@ Lifecycle support in other models does not establish H3 support.
 
 ### Tests
 
-H3 device tests use the `model(name="MiniMaxAI/MiniMax-H3")` marker for selection and the generic `local_checkpoint` marker for local inputs.
-They run only when `--checkpoint PATH` is supplied and require four free chips. The checkpoint option is registered by the selected NPU suite; include its test path in the command.
+The device tests carry the `checkpoint(id="MiniMaxAI/MiniMax-H3", source="local")` mark, which selects them and names the inventory entry they open.
+They run only when `--checkpoint PATH` is supplied, with the pinned snapshot or its `FL2VA` directory, and require four free chips.
 Download the pinned checkpoint once and reuse its Hugging Face cache:
 
 ```bash
@@ -151,7 +151,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
     Install the `diffusion` extra:
 
     ```bash
-    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+    python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
       integrations/furiosa-opt-vllm/tests/npu/diffusion/test_media.py
     ```
 
@@ -160,7 +160,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
     Install the `diffusion` extra:
 
     ```bash
-    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+    python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
       integrations/furiosa-opt-sglang/tests/npu/diffusion/test_media.py
     ```
 
@@ -169,7 +169,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and composable submodule equivalence checks. It uses vLLM as a conditioning harness and requires the `diffusion` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
-python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+python -m pytest -m 'checkpoint(id="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/diffusion/test_native.py
 ```
 

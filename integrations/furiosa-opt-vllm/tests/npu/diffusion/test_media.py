@@ -3,35 +3,30 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Final
 
 import pytest
-from tests.integrations.conftest import Device
-from tests.integrations.diffusion import (
-    FPS,
-    JIT_SCRIPT_DEPRECATION,
-    PROFILE,
-    assert_generated_media,
-    checkpoint,
-    t2va_request,
-)
+from tests.integrations import media
+from tests.integrations.conftest import INVENTORY, Device
 
 from furiosa_opt_vllm.diffusion.inputs import CHIPS
 
+MODEL: Final = "MiniMaxAI/MiniMax-H3"
 
-@pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION)
-@pytest.mark.local_checkpoint
-@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
-def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:
+pytestmark = pytest.mark.checkpoint(id=MODEL, source="local")
+
+
+def test_t2va_generation(checkpoint: Path, tmp_path: Path) -> None:
     from vllm_omni.entrypoints.omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    path = checkpoint(local_checkpoint)
-    request = t2va_request()
+    entry = INVENTORY.entry(MODEL)
+    request, expected = entry["request"], entry["media"]
     sampling = OmniDiffusionSamplingParams(
-        height=PROFILE[0],
-        width=PROFILE[1],
-        num_frames=PROFILE[2],
-        fps=FPS,
+        height=expected["height"],
+        width=expected["width"],
+        num_frames=expected["frames"],
+        fps=expected["fps"],
         num_inference_steps=request["num_inference_steps"],
         seed=request["seed"],
         output_type="np",
@@ -45,7 +40,7 @@ def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:
     )
     with Device.open(CHIPS) as device, device.bind():
         generator = Omni(
-            model=str(path),
+            model=str(checkpoint),
             model_class_name="MiniMaxH3Pipeline",
             task_type="t2va",
             trust_remote_code=True,
@@ -64,4 +59,4 @@ def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:
     assert isinstance(videos[0], bytes) and videos[0]
     output = tmp_path / "generated.mp4"
     output.write_bytes(videos[0])
-    assert_generated_media(output)
+    media.check(output, expected)

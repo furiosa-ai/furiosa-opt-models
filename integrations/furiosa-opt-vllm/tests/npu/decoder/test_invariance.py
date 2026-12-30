@@ -80,7 +80,7 @@ def bits(embedding: list[float]) -> bytes:
     return array("d", embedding).tobytes()
 
 
-@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature(name="Batch invariance")
 @pytest.mark.parametrize("llm", ["generate"], indirect=True)
 @COMPOSITIONS
 def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
@@ -93,7 +93,7 @@ def test_tokens_keep_bits(llm: LLM, before: str, after: str) -> None:
     assert outputs[at].outputs[0].token_ids == alone[0].outputs[0].token_ids
 
 
-@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature(name="Batch invariance")
 @pytest.mark.parametrize("llm", ["pooling"], indirect=True)
 @COMPOSITIONS
 def test_embedding_keeps_bits(llm: LLM, before: str, after: str) -> None:

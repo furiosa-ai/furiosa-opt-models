@@ -102,7 +102,7 @@ def prompt(medium: Medium) -> list[dict[str, object]]:
     return [{"role": "user", "content": [medium.item, question]}]
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 def test_encoder_embeds_each_item_as_transformers_does(
     model: str, revision: str, media: dict[str, Medium]
@@ -197,7 +197,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
         check(rows, model, revision, audio, "audio")
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 @pytest.mark.parametrize("name", ["stop_sign", "baby_reading", "mary_had_lamb"])
 def test_encoder_instance_saves_transformers_rows(

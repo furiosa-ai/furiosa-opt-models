@@ -111,15 +111,15 @@ def batched(llm: LLM, prompt: TokensPrompt, banana: int) -> tuple[list[int], lis
     return list(targeted.outputs[0].token_ids), list(plain.outputs[0].token_ids)
 
 
-@pytest.mark.feature("Custom logits processors")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Custom logits processors")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_generates_target(batched: tuple[list[int], list[int]], banana: int) -> None:
     """A custom processor forces its requested token for every generated position."""
     targeted, _ = batched
     assert targeted == [banana] * LENGTH
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_keeps_plain(batched: tuple[list[int], list[int]], llm: LLM, prompt: TokensPrompt) -> None:
     """A custom processor leaves an untargeted request's answer unchanged."""
     _, plain = batched

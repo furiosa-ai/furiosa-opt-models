@@ -57,7 +57,7 @@ YARN: Final = Scaling(
 LINEAR: Final = Scaling(rope_parameters=Rope(rope_type="linear", factor=3.2, rope_theta=THETA))
 
 
-@pytest.mark.feature("Context extension past the trained length")
+@pytest.mark.feature(name="Context extension past the trained length")
 def test_refuses_extension_at_startup(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> None:
@@ -101,7 +101,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     metafunc.parametrize(("scaling", "source", "reference_scaling"), cases)
 
 
-@pytest.mark.feature("Context extension past the trained length")
+@pytest.mark.feature(name="Context extension past the trained length")
 def test_extended_context_matches_transformers(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,

@@ -1,4 +1,4 @@
-"""SGLang Diffusion routes MiniMax H3 to the plugin, which refuses what the engine cannot run."""
+"""SGLang routes the checkpoint to the plugin, which refuses what the engine cannot run."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ import torch
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from tests.integrations.conftest import Inventory
-from tests.integrations.diffusion import t2va_request
+from tests.integrations.conftest import INVENTORY
 
 import furiosa_opt_sglang.diffusion  # noqa: F401
 from furiosa_opt_sglang import Refused
@@ -26,6 +25,7 @@ from furiosa_opt_sglang.diffusion.config import (
 )
 
 MODEL = "MiniMaxAI/MiniMax-H3"
+REQUEST = INVENTORY.entry(MODEL)["request"]
 
 
 @pytest.fixture(autouse=True)
@@ -94,7 +94,7 @@ for path in sys.argv[1:]:
 def test_pins_the_served_revision() -> None:
     options = arguments(component_attention_backends="transformer=fa")
     normalize_and_validate_options(options)
-    assert options.revision == Inventory.load().revisions[MODEL]
+    assert options.revision == INVENTORY.revisions[MODEL]
 
 
 @pytest.mark.parametrize(
@@ -171,14 +171,14 @@ def test_refuses_options(options: dict[str, object], option: str, reason: str) -
 )
 def test_refuses_requests(change: dict[str, Any], option: str, reason: str) -> None:
     """A request the engine compiled no call for is refused before its prompt is encoded."""
-    request = MiniMaxH3SamplingParams(**(t2va_request() | change))
+    request = MiniMaxH3SamplingParams(**(REQUEST | change))
     with pytest.raises(Refused, match=reason) as refused:
         admit(prepare_request(arguments(), request))
     assert refused.value.option == option
 
 
 def test_admits_the_served_request() -> None:
-    admit(prepare_request(arguments(), MiniMaxH3SamplingParams(**t2va_request())))
+    admit(prepare_request(arguments(), MiniMaxH3SamplingParams(**REQUEST)))
 
 
 def test_postprocesses_as_the_checkpoint_declares() -> None:

@@ -6,27 +6,26 @@ import gc
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Final
 
 import pytest
 import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
-from tests.integrations.conftest import INVENTORY, Device
+from tests.integrations.conftest import Device
 
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 from furiosa_opt_sglang.encoder.runner import Media
 
-MODEL: Final = "unsloth/gemma-4-12b-it-NVFP4"
+pytestmark = pytest.mark.checkpoint(id="unsloth/gemma-4-12b-it-NVFP4")
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
-def test_encoder_matches_transformers() -> None:
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
+def test_encoder_matches_transformers(checkpoint: Path) -> None:
     """The adapter filters padding and returns live BF16 rows matching Transformers' embedders."""
     from transformers import AutoConfig
 
     import furiosa_opt_models as engine
 
-    directory = INVENTORY.snapshot(MODEL)
+    directory = str(checkpoint)
     config = AutoConfig.from_pretrained(directory)
 
     def run() -> tuple[

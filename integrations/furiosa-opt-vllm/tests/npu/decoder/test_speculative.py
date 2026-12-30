@@ -118,7 +118,7 @@ def counter(llm: LLM, name: str) -> float:
 
 
 @drafters
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_keeps_greedy(llm: LLM, prompt: str, _baseline: list[int]) -> None:
     """Accepted drafts leave the greedy output unchanged."""
     before = counter(llm, ACCEPTED)
@@ -128,7 +128,7 @@ def test_keeps_greedy(llm: LLM, prompt: str, _baseline: list[int]) -> None:
 
 
 @drafters
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_sampling_finishes(llm: LLM, prompt: str) -> None:
     """Random rejection sampling completes a seeded request with a cached prompt."""
     _ = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=1))
@@ -137,7 +137,7 @@ def test_sampling_finishes(llm: LLM, prompt: str) -> None:
 
 
 @pytest.mark.parametrize("drafter", [SUFFIX], ids=["suffix"], scope="module")
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_suffix_reuses_responses(llm: LLM, tokenizer: "PreTrainedTokenizerBase") -> None:
     """A repeated request drafts from the response cached for the first while it follows it."""
     # Its answer is not in the question, so the prompt cannot draft the repeat.

@@ -86,6 +86,21 @@ Public exports of the installed `furiosa_opt_models` wheel are checked against i
 Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
 Shared test infrastructure lives in `tests/integrations/` and enforces that every plugin test file sits in one of those directories and that no two of a plugin share a basename.
 
+### Marks { #marks }
+
+A test is classified along independent axes, each stated in one place, so that no two can disagree:
+
+| Axis | Mark | Stated by |
+| --- | --- | --- |
+| Tier | `cpu`, `npu` | The test's directory |
+| Framework | `vllm`, `sglang` | The plugin that holds the test |
+| Model kind | `kind(name=...)` | The test's directory: `decoder/`, `encoder/` or `diffusion/` |
+| Serving feature | `feature(name=..., when=...)` | The test, by a row of the [feature table](../serving/index.md#feature-support) |
+
+`tests/integrations/conftest.py` derives the first three at collection, so a test never writes them.
+A module that opens one fixed checkpoint names it with `checkpoint(id=...)` and takes the `checkpoint` fixture, which finds it through the model inventory; `source="local"` reads the copy that `--checkpoint` names and skips the test without one.
+Marks take keyword arguments, which `-m` selects by.
+
 ### Hardware
 
 Never annotate tests with static chip-count marks or statically partition chips per worker.

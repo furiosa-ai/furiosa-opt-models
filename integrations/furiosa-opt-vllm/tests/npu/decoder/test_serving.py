@@ -56,8 +56,8 @@ def serving(request: pytest.FixtureRequest) -> list[str]:
 @pytest.mark.parametrize(
     "choice", ["required", {"type": "function", "function": {"name": "weather"}}]
 )
-@pytest.mark.feature("Tool calling and reasoning outputs")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Tool calling and reasoning outputs")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_calls_tool(server: str, row: Row, choice: object) -> None:
     """A required or named tool choice returns one call of the tool, with its required arguments."""
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -83,7 +83,7 @@ def test_calls_tool(server: str, row: Row, choice: object) -> None:
 
 
 @pytest.mark.parametrize("serving", [METRICS_FLAGS], ids=["metrics"], indirect=True, scope="module")
-@pytest.mark.feature("Per-request metrics")
+@pytest.mark.feature(name="Per-request metrics")
 def test_reports_metrics(server: str, row: Row) -> None:
     """Each response carries its own first-token time and decode rate."""
     from vllm.entrypoints.openai.chat_completion.protocol import (

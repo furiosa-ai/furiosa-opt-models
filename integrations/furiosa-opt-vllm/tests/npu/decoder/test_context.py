@@ -30,7 +30,7 @@ def prompt(tokenizer: "PreTrainedTokenizerBase") -> list[int]:
     return ids
 
 
-@pytest.mark.feature("Context extension past the trained length")
+@pytest.mark.feature(name="Context extension past the trained length")
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -95,7 +95,7 @@ def test_extended_context_matches_transformers(
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Long contexts, up to the compiled window")
+@pytest.mark.feature(name="Long contexts, up to the compiled window")
 def test_bounds_context_by_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """A context one position past the decoder's window stops startup, while the window serves."""
     from vllm import SamplingParams

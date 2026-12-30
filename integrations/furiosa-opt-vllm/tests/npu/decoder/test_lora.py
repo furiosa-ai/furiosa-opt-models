@@ -74,7 +74,7 @@ def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
             context = torch.cat([context, torch.tensor([[token]])], dim=-1)
 
 
-@pytest.mark.feature("LoRA")
+@pytest.mark.feature(name="LoRA")
 def test_adapted_requests_match_peft(llm: "LLM", adapters: dict[str, Path]) -> None:
     """In one call of the base model and three adapters, more than the slots hold, each request
     generates the greedy tokens of Transformers with its adapter merged by PEFT."""
@@ -90,7 +90,7 @@ def test_adapted_requests_match_peft(llm: "LLM", adapters: dict[str, Path]) -> N
     assert len({tuple(tokens) for tokens in generated}) == len(generated)
 
 
-@pytest.mark.feature("LoRA")
+@pytest.mark.feature(name="LoRA")
 def test_loads_and_unloads(llm: "LLM", adapters: dict[str, Path], tmp_path: Path) -> None:
     """vLLM's add, pin, list and remove calls keep an adapter's tokens: an adapter removed and
     named again, and a copy under another ID, generate the tokens it generated first."""
@@ -112,7 +112,7 @@ def test_loads_and_unloads(llm: "LLM", adapters: dict[str, Path], tmp_path: Path
     assert copied == first
 
 
-@pytest.mark.feature("LoRA")
+@pytest.mark.feature(name="LoRA")
 def test_reloads_in_place(llm: "LLM", adapters: dict[str, Path], tmp_path: Path) -> None:
     """A request that loads its adapter in place replaces the adapter of its ID: it generates the
     greedy tokens of the new checkpoint merged by PEFT, as do the next requests of the ID, and a
@@ -138,7 +138,7 @@ def test_reloads_in_place(llm: "LLM", adapters: dict[str, Path], tmp_path: Path)
         _ = engine.remove_lora(7)
 
 
-@pytest.mark.feature("LoRA")
+@pytest.mark.feature(name="LoRA")
 def test_refuses_loads_past_pinned_slots(llm: "LLM", adapters: dict[str, Path]) -> None:
     """With both slots holding pinned adapters, as vLLM pins one in its host cache and its active
     slots, loading another is refused and changes nothing, though the host cache could unload an

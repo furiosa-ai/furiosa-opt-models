@@ -107,12 +107,13 @@ class FeatureTable(Mapping[str, Support]):
             for mark in item.iter_markers("feature"):
                 args: Sequence[object] = mark.args
                 kwargs: Mapping[str, object] = mark.kwargs
-                if len(args) != 1 or not isinstance(args[0], str):
-                    raise ValueError(f"feature mark expects one feature name, got {args!r}")
-                unknown = set(kwargs) - {"when"}
+                name = kwargs.get("name")
+                # `-m` selects by keyword arguments alone.
+                if args or not isinstance(name, str):
+                    raise ValueError(f"feature mark takes its feature as `name=`, got {mark!r}")
+                unknown = set(kwargs) - {"name", "when"}
                 if unknown:
                     raise ValueError(f"feature mark accepts only `when`, got {sorted(unknown)!r}")
-                name = args[0]
                 when = self.parse_when(kwargs.get("when", "supported"))
                 support = self[name]
                 if when == "supported" and not support.supported:
@@ -155,9 +156,9 @@ class Collector:
             row_id = row_map.get("id") if row_map is not None else None
             quantized = bool(row_map.get("quantization")) if row_map is not None else False
             marks = [
-                mark.args[0]
+                mark.kwargs["name"]
                 for mark in item.iter_markers("feature")
-                if mark.args and isinstance(mark.args[0], str)
+                if isinstance(mark.kwargs.get("name"), str)
             ]
             skipped = (
                 item.get_closest_marker("skip") is not None

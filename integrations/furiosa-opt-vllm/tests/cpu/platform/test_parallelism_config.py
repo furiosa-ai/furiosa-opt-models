@@ -7,7 +7,7 @@ from tests.integrations.conftest import INVENTORY
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Pipeline, expert and context parallelism", when="unsupported")
+@pytest.mark.feature(name="Pipeline, expert and context parallelism", when="unsupported")
 @pytest.mark.parametrize(
     ("options", "refused"),
     [
@@ -33,7 +33,7 @@ def test_refuses_parallelism_at_startup(options: dict[str, Any], refused: str) -
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Data parallelism")
+@pytest.mark.feature(name="Data parallelism")
 def test_runs_each_data_parallel_replica_in_one_process() -> None:
     """A dense model's data-parallel replicas each run one engine process over its own chips."""
     from vllm.engine.arg_utils import EngineArgs

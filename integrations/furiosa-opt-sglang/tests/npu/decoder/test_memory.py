@@ -58,7 +58,7 @@ def tokens(server: Callable[..., HTTPResponse]) -> list[int]:
         return Generation.model_validate_json(response.read()).output_ids
 
 
-@pytest.mark.feature("Reload weights")
+@pytest.mark.feature(name="Reload weights")
 def test_reloads_served_checkpoint(server: Callable[..., HTTPResponse]) -> None:
     """Reloading the same checkpoint preserves greedy token IDs."""
     before = tokens(server)

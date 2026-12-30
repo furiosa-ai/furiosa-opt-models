@@ -39,9 +39,17 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `Device.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
 See the feature's serving guide for any additional test setup and model-specific inputs.
+
+`-m` narrows a run along four [axes](../design/testing.md#marks), which combine:
+
+```bash
+python -m pytest integrations/furiosa-opt-vllm/tests -m 'cpu and kind(name="diffusion")'
+python -m pytest integrations/furiosa-opt-vllm/tests -m 'feature(name="Automatic prefix caching")'
+```
+
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
-Shared test setup lives in `tests/integrations/`, in `conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
+Shared test setup lives in `tests/integrations/`: chip leases, inventory and reference selection, checkpoints, and feature marks are common to both frameworks.
 `support.py` in the vLLM plugin's `tests/` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
 Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 

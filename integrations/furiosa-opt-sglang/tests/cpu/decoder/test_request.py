@@ -118,7 +118,7 @@ def test_refuses_token_ids_outside_the_vocabulary(
         validate_request(manager, request, ids)
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
+@pytest.mark.feature(name="Multimodal inputs (images, video, audio)", when="unsupported")
 @pytest.mark.parametrize(
     ("request_input", "option"),
     [
@@ -148,7 +148,9 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"temperature": 0.8},
             "top_k",
             f"requires temperature 0 or top_k 1: {REFUSED}",
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="top_k",
         ),
         *(
@@ -157,7 +159,7 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 field,
                 REFUSED,
                 marks=pytest.mark.feature(
-                    "Sampling, logprobs and logit controls", when="unsupported"
+                    name="Sampling, logprobs and logit controls", when="unsupported"
                 ),
                 id=field,
             )
@@ -175,7 +177,7 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
                 {field: value},
                 field,
                 REFUSED,
-                marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+                marks=pytest.mark.feature(name="Structured outputs", when="unsupported"),
                 id=field,
             )
             for field, value in (
@@ -189,7 +191,7 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"watermark": {"enabled": True}},
             "watermark",
             REFUSED,
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
+            marks=pytest.mark.feature(name="Watermarking", when="unsupported"),
             id="watermark",
         ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
@@ -197,12 +199,14 @@ REFUSED = "serves only greedy decoding, without logprobs or logit changes"
             {"logit_bias": {}},
             "logit_bias",
             REFUSED,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="logit_bias-empty",
         ),
     ],
 )
-@pytest.mark.feature("Text generation")
+@pytest.mark.feature(name="Text generation")
 def test_refuses_sampling(
     manager: TokenizerManager, sampling: dict[str, Value], option: str, requirement: str
 ) -> None:
@@ -214,8 +218,8 @@ def test_refuses_sampling(
     assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
-@pytest.mark.feature("Text generation")
-@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
+@pytest.mark.feature(name="Text generation")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls", when="unsupported")
 def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
     """The server's preferred sampling counts where a request leaves a parameter out."""
     manager.preferred_sampling_params = {"temperature": 0.7}
@@ -231,22 +235,26 @@ def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
         pytest.param(
             "custom_logit_processor",
             "processor",
-            marks=pytest.mark.feature("Custom logits processors", when="unsupported"),
+            marks=pytest.mark.feature(name="Custom logits processors", when="unsupported"),
         ),
         pytest.param(
             "return_logprob",
             True,
             marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+                pytest.mark.feature(name="Text generation"),
+                pytest.mark.feature(
+                    name="Sampling, logprobs and logit controls", when="unsupported"
+                ),
             ],
         ),
         pytest.param(
             "return_sampling_mask",
             True,
             marks=[
-                pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+                pytest.mark.feature(name="Text generation"),
+                pytest.mark.feature(
+                    name="Sampling, logprobs and logit controls", when="unsupported"
+                ),
             ],
         ),
     ],
@@ -269,7 +277,7 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     ],
     ids=["generation", "embedding"],
 )
-@pytest.mark.feature("Prompt embeddings", when="unsupported")
+@pytest.mark.feature(name="Prompt embeddings", when="unsupported")
 def test_refuses_input_embeddings(
     manager: TokenizerManager, request_input: GenerateReqInput | EmbeddingReqInput
 ) -> None:
@@ -307,7 +315,7 @@ OVERRIDE = PositionalEmbeds(embeds=torch.zeros((1, 8)), positions=[0])
     ],
     ids=["generation", "embedding", "embedding-unresolved"],
 )
-@pytest.mark.feature("Prompt embeddings", when="unsupported")
+@pytest.mark.feature(name="Prompt embeddings", when="unsupported")
 def test_refuses_embedding_overrides(
     manager: TokenizerManager, request_input: GenerateReqInput | EmbeddingReqInput, option: str
 ) -> None:

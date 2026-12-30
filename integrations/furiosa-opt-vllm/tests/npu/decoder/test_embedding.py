@@ -56,7 +56,7 @@ def llm(options: dict[str, Any]) -> Generator["LLM"]:
         yield llm
 
 
-@pytest.mark.feature("Embeddings")
+@pytest.mark.feature(name="Embeddings")
 def test_embeddings_match_transformers(llm: "LLM", expected: "torch.Tensor") -> None:
     import torch
 

@@ -18,7 +18,7 @@ NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementati
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Context extension past the trained length")
+@pytest.mark.feature(name="Context extension past the trained length")
 def test_refuses_extension(served: Path) -> None:
     """Startup names the model for a rotary scaling override the engine does not compute."""
     arguments = EngineArgs(
@@ -32,7 +32,7 @@ def test_refuses_extension(served: Path) -> None:
     assert refusal(arguments) == "model"
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
+@pytest.mark.feature(name="Multimodal inputs (images, video, audio)", when="unsupported")
 def test_refuses_multimodal(tmp_path: Path) -> None:
     """A load of a vision-language checkpoint whole is refused before any weight is read, since the
     engine lists only its media encoder; a load of the media encoder alone is admitted."""

@@ -30,7 +30,7 @@ class Row(TypedDict):
     flags: NotRequired[list[str]]
 
 
-@pytest.mark.feature("Long contexts, up to the compiled window")
+@pytest.mark.feature(name="Long contexts, up to the compiled window")
 @pytest.mark.parametrize(
     "server",
     [DEFAULT | {"flags": ["--context-length", "2048", "--enable-deterministic-inference"]}],
@@ -55,8 +55,8 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
     assert answers == expected
 
 
-@pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Tensor parallelism over a compiled chip count")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 @pytest.mark.parametrize("row", [DEFAULT], ids=[DEFAULT["id"]])
 def test_preserves_tokens(tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: Row) -> None:
     """TP2 and TP1 greedy tokens are mutually top-five-close from their first differing token."""
@@ -159,8 +159,8 @@ def pooled(
     return [(bits(item["pooled_hidden_state"]), bits(item["embedding"])) for item in items]
 
 
-@pytest.mark.feature("Batch invariance")
-@pytest.mark.feature("Text generation")
+@pytest.mark.feature(name="Batch invariance")
+@pytest.mark.feature(name="Text generation")
 @COMPOSITIONS
 def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
     """Invariant attention preserves each prompt's greedy tokens across batch compositions."""
@@ -175,7 +175,7 @@ def test_tokens_keep_bits(server: Callable[..., HTTPResponse], before: str, afte
         assert [item["output_ids"] for item in json.load(response)] == alone
 
 
-@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature(name="Batch invariance")
 @pytest.mark.parametrize("server", [POOLING], indirect=True, ids=["deterministic"])
 @COMPOSITIONS
 def test_embedding_keeps_bits(server: Callable[..., HTTPResponse], before: str, after: str) -> None:
@@ -188,7 +188,7 @@ def test_embedding_keeps_bits(server: Callable[..., HTTPResponse], before: str, 
     assert pooled(server, prompts)[at] == alone
 
 
-@pytest.mark.feature("Batch invariance")
+@pytest.mark.feature(name="Batch invariance")
 @pytest.mark.parametrize("server", [POOLING], indirect=True, ids=["deterministic"])
 def test_cached_prefix_keeps_bits(server: Callable[..., HTTPResponse]) -> None:
     """A request whose prefix the radix cache holds from its prefill beside a long prompt's last
@@ -231,7 +231,7 @@ def swapped(files: Path, tokens: tuple[int, int]) -> Generator[None]:
         _ = shutil.copyfile(original, files / original.name)
 
 
-@pytest.mark.feature("Sleep mode")
+@pytest.mark.feature(name="Sleep mode")
 @pytest.mark.parametrize("backup", [False, True], ids=["files", "host-copy"])
 def test_resumes_the_served_weights(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, files: Path, backup: bool
@@ -288,7 +288,7 @@ def test_resumes_the_served_weights(
                 assert changed == other
 
 
-@pytest.mark.feature("Sleep mode")
+@pytest.mark.feature(name="Sleep mode")
 def test_releases_the_memory_of_each_tag(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, monkeypatch: pytest.MonkeyPatch
 ) -> None:

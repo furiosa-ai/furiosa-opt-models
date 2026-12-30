@@ -81,7 +81,7 @@ def reference(checkpoint: str) -> PreTrainedModel:
     return model
 
 
-@pytest.mark.feature("Online quantization")
+@pytest.mark.feature(name="Online quantization")
 def test_generates_as_the_checkpoint_quantized_by_vllm(
     llm: LLM, reference: PreTrainedModel, tokenizer: PreTrainedTokenizerBase
 ) -> None:

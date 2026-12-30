@@ -16,40 +16,194 @@ from typing import NamedTuple, cast
 
 import pytest
 
-from tests.integrations import checkpoints, conftest
-from tests.integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Session
+from tests.integrations import conftest
+from tests.integrations.conftest import (
+    INVENTORY,
+    REPO_ROOT,
+    Device,
+    GroupOrder,
+    Inventory,
+    Session,
+)
 
-pytestmark = pytest.mark.cpu
+PROFILE = {
+    "id": "org/composite",
+    "revision": "a" * 40,
+    "subfolder": "PART",
+    "marker": "_release",
+}
 
 
-def test_checkpoint_option_preserves_local_paths(tmp_path: Path) -> None:
-    """Explicit local inputs preserve the caller's cache-overlay namespace."""
-    alias = tmp_path / "checkpoint-link"
-    alias.symlink_to(tmp_path, target_is_directory=True)
-    for selected in (tmp_path, alias):
-        config = pytest.Config.fromdictargs(
-            {},
-            [str(tmp_path), "-p", "tests.integrations.checkpoints", "--checkpoint", str(selected)],
-        )
-        assert config.getoption("--checkpoint") == selected
-        assert checkpoints.checkpoint_path(config) == selected.absolute()
-    missing = pytest.Config.fromdictargs(
-        {}, [str(tmp_path), "-p", "tests.integrations.checkpoints"]
+def test_local_checkpoint_selects_its_subfolder(tmp_path: Path) -> None:
+    """A copy of the repository or of the served part alone both resolve to the part, under the
+    caller's own path, and a snapshot of another revision is refused."""
+    inventory = Inventory({}, (), (cast("conftest.Fixture", PROFILE),))
+    root = tmp_path / "composite"
+    part = root / "PART"
+    part.mkdir(parents=True)
+    (root / "model_index.json").write_text(json.dumps({"_class_name": "Modular"}))
+    (part / "model_index.json").write_text(json.dumps({"_release": {"partition": "part"}}))
+    alias = tmp_path / "link"
+    alias.symlink_to(root, target_is_directory=True)
+    assert inventory.local("org/composite", root) == part
+    assert inventory.local("org/composite", part) == part
+    assert inventory.local("org/composite", alias) == alias / "PART"
+
+    with pytest.raises(ValueError, match="no PART directory"):
+        _ = inventory.local("org/composite", tmp_path)
+    stale = tmp_path / "snapshots" / ("b" * 40)
+    (stale / "PART").mkdir(parents=True)
+    with pytest.raises(ValueError, match="pins revision a+"):
+        _ = inventory.local("org/composite", stale)
+
+
+def collect(*args: str) -> subprocess.CompletedProcess[str]:
+    """Pytest's collection of `args` in a process of its own."""
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            *args,
+        ],
+        env=os.environ | {"PYTHONPATH": str(REPO_ROOT)},
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    with pytest.raises(pytest.fail.Exception, match="--checkpoint PATH"):
-        checkpoints.checkpoint_path(missing)
 
 
-def test_h3_checkpoint_selects_release_profile(tmp_path: Path) -> None:
-    from tests.integrations.diffusion import checkpoint
+@pytest.mark.parametrize(
+    ("path", "marks"),
+    [
+        (
+            "integrations/furiosa-opt-vllm/tests/npu/diffusion/test_media.py",
+            [pytest.mark.npu, pytest.mark.vllm, pytest.mark.kind(name="diffusion")],
+        ),
+        (
+            "integrations/furiosa-opt-sglang/tests/cpu/platform/test_platform.py",
+            [pytest.mark.cpu, pytest.mark.sglang],
+        ),
+        ("tests/integrations/test_reference.py", [pytest.mark.cpu]),
+    ],
+    ids=["model-kind", "platform", "harness"],
+)
+def test_path_gives_tier_framework_and_kind(path: str, marks: list[pytest.MarkDecorator]) -> None:
+    """The directory of a test is the one place that states its tier, framework and kind."""
+    assert conftest.axes(REPO_ROOT / path) == marks
 
-    root = tmp_path / "MiniMax-H3"
-    profile = root / "FL2VA"
-    profile.mkdir(parents=True)
-    (root / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}))
-    (profile / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
-    assert checkpoint(root) == profile
-    assert checkpoint(profile) == profile
+
+def test_only_the_path_marks_an_axis() -> None:
+    """No test repeats by hand what its path states, or names a checkpoint outside the one mark."""
+    derived = re.compile(r"pytest\.mark\.(cpu|npu|vllm|sglang|kind|model|local_checkpoint)\b")
+    repeated = [
+        f"{path.relative_to(REPO_ROOT)}: {found.group(0)}"
+        for root in ("integrations", "tests")
+        for path in sorted((REPO_ROOT / root).rglob("*.py"))
+        if path != Path(__file__) and path.name != "conftest.py"
+        for found in derived.finditer(path.read_text())
+    ]
+    assert not repeated, repeated
+
+
+def test_selects_by_axis_and_keyword(tmp_path: Path) -> None:
+    """`-m` selects by a derived axis, and by the keyword a mark names its feature or checkpoint
+    with."""
+    harness = "tests/integrations/test_reference.py"
+    assert collect(harness, "-m", "cpu").returncode == 0
+    assert collect(harness, "-m", "npu").returncode == pytest.ExitCode.NO_TESTS_COLLECTED
+
+    suite = tmp_path / "test_marked.py"
+    _ = suite.write_text(
+        dedent(
+            """
+            import pytest
+
+            @pytest.mark.feature(name="Text generation")
+            def test_generates(): pass
+
+            @pytest.mark.checkpoint(id="Qwen/Qwen3-0.6B")
+            def test_loads(): pass
+            """
+        )
+    )
+    config = ("-c", "pyproject.toml", "--rootdir", ".", "-p", "tests.integrations.conftest")
+    for expression, chosen in (
+        ('feature(name="Text generation")', "test_generates"),
+        ('checkpoint(id="Qwen/Qwen3-0.6B")', "test_loads"),
+    ):
+        result = collect(str(suite), *config, "-m", expression)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert chosen in result.stdout and "1/2 tests collected" in result.stdout
+
+
+def test_local_source_waits_for_a_checkpoint(tmp_path: Path) -> None:
+    """A test of a local checkpoint is skipped until `--checkpoint` names one, then opens it."""
+    selected = tmp_path / "snapshot"
+    selected.mkdir()
+    _ = (tmp_path / "test_local.py").write_text(
+        dedent(
+            """
+            import pytest
+
+            pytestmark = pytest.mark.checkpoint(id="Qwen/Qwen3-0.6B", source="local")
+
+            def test_opens(checkpoint):
+                assert checkpoint.name == "snapshot"
+            """
+        )
+    )
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(tmp_path / "test_local.py"),
+                "-q",
+                "-rs",
+                "-o",
+                "addopts=",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "tests.integrations.conftest",
+                *args,
+            ],
+            env=os.environ | {"PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    assert "1 skipped" in run() and "requires --checkpoint PATH" in run()
+    assert "1 passed" in run("--checkpoint", str(selected))
+
+
+def test_every_environment_selects_marks_by_keyword() -> None:
+    """Keyword selection of marks needs pytest 8.3."""
+    projects = [
+        "pyproject.toml",
+        *(f"integrations/furiosa-opt-{name}/pyproject.toml" for name in BINDINGS),
+    ]
+    for project in projects:
+        assert '"pytest>=8.3' in (REPO_ROOT / project).read_text(), project
+
+
+def test_precision_witnesses_follow_the_inventory() -> None:
+    """The inventory states which row stands for each precision: BF16 alone by default."""
+    marked = [row for row in INVENTORY.models if row.get("precision_witness")]
+    assert Session(all_models=True).precision_witnesses() == marked
+    assert Session().precision_witnesses() == [row for row in marked if not row.get("quantization")]
+    assert len(Session().precision_witnesses()) == 1 < len(marked)
 
 
 class SampleTuple(NamedTuple):

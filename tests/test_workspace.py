@@ -7,10 +7,6 @@ import tomllib
 from pathlib import Path
 from typing import Final, cast
 
-import pytest
-
-pytestmark = pytest.mark.cpu
-
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
 TEST_CMD: Final = re.compile(r"\bcargo\s+(?:test|furiosa-opt\s+nextest\s+archive)\b([^\n]+)")
 PACKAGE_FLAG: Final = re.compile(r"(?:-p|--package)(?:\s+|=)([A-Za-z0-9_-]+)")

@@ -12,8 +12,6 @@ import pytest
 from tests.integrations.conftest import REPO_ROOT, Session
 from tests.integrations.reference import GreedyCache, Reference
 
-pytestmark = pytest.mark.cpu
-
 
 @final
 class FakeTokenizer:

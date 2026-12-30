@@ -77,25 +77,25 @@ def test_separate_prefixes_follow_the_format(tmp_path: Path) -> None:
         pytest.param(
             ["--enable-lora"],
             "enable_lora",
-            marks=pytest.mark.feature("LoRA", when="unsupported"),
+            marks=pytest.mark.feature(name="LoRA", when="unsupported"),
         ),
         (["--lora-paths", "adapter=/nonexistent"], "lora_paths"),
         pytest.param(
             ["--speculative-algorithm", "EAGLE"],
             "speculative_algorithm",
             marks=pytest.mark.feature(
-                "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)"
+                name="Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)"
             ),
         ),
         pytest.param(
             ["--quantization", "awq"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization", when="unsupported"),
+            marks=pytest.mark.feature(name="Online quantization", when="unsupported"),
         ),
         pytest.param(
             ["--quantization", "fp8"],
             "quantization",
-            marks=pytest.mark.feature("Online quantization", when="unsupported"),
+            marks=pytest.mark.feature(name="Online quantization", when="unsupported"),
             id="fp8",
         ),
         (["--quantization-param-path", "/nonexistent"], "quantization_param_path"),
@@ -110,7 +110,7 @@ def test_separate_prefixes_follow_the_format(tmp_path: Path) -> None:
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                name="Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
                 when="unsupported",
             ),
         ),
@@ -122,13 +122,13 @@ def test_separate_prefixes_follow_the_format(tmp_path: Path) -> None:
         pytest.param(
             ["--enable-watermark"],
             "enable_watermark",
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
+            marks=pytest.mark.feature(name="Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
             ["--reasoning-parser", "qwen3", "--enable-strict-thinking"],
             "enable_strict_thinking",
-            marks=pytest.mark.feature("Tool calling and reasoning outputs"),
+            marks=pytest.mark.feature(name="Tool calling and reasoning outputs"),
             id="strict-thinking",
         ),
     ],
@@ -246,7 +246,7 @@ def test_admits_own_method(model: str, quantization: str | None, override: list[
     assert arguments.disable_radix_cache is True
 
 
-@pytest.mark.feature("FP8 KV cache", when="unsupported")
+@pytest.mark.feature(name="FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
@@ -453,7 +453,7 @@ HOST_POOL = ("--enable-hierarchical-cache", "--hicache-ratio", "2")
     ],
     ids=["storage", "buffer-only", "io-backend", "layout", "memory-saver"],
 )
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, requirement: str) -> None:
     """Hierarchical cache options the engine's host pool would ignore are refused by name and
     reason."""
@@ -472,7 +472,7 @@ def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, require
     assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
     """SGLang sizes a host pool by the host memory only for the device pools it builds itself, so
     the engine's needs a ratio or a size."""
@@ -493,7 +493,7 @@ def test_refuses_sizing_hierarchical_cache_by_host_memory() -> None:
     )
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_recurrent_offloading() -> None:
     """The recurrent policy refuses a host tier that stores attention pages, not state."""
     arguments = prepare_server_args(
@@ -513,7 +513,7 @@ def test_refuses_recurrent_offloading() -> None:
 @pytest.mark.parametrize(
     "size", [("--hicache-ratio", "2"), ("--hicache-size", "4")], ids=["ratio", "size"]
 )
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None:
     """A hierarchical cache sized by a ratio or a size starts."""
     arguments = prepare_server_args(
@@ -585,7 +585,7 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
         "sleep",
     ],
 )
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: str) -> None:
     """Speculative options outside one chain a request are refused by name and reason."""
     arguments = prepare_server_args(
@@ -602,7 +602,7 @@ def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: s
     assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
-@pytest.mark.feature("Context extension past the trained length")
+@pytest.mark.feature(name="Context extension past the trained length")
 def test_refuses_extension() -> None:
     """The engine refuses a rotary scaling it does not compute before reading a weight."""
     config = AutoConfig.from_pretrained(
@@ -644,7 +644,7 @@ def test_refuses_a_quantization_the_engine_does_not_serve(stored: Path) -> None:
     ],
     ids=["bf16", "awq"],
 )
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_a_draft_quantization_other_than_its_own(
     quantization: str, declared: dict[str, object], reason: str, stored: Path
 ) -> None:
@@ -672,7 +672,7 @@ def test_refuses_a_draft_quantization_other_than_its_own(
     assert reason in error.value.requirement
 
 
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_a_draft_the_engine_does_not_serve(stored: Path) -> None:
     """Startup refuses a draft quantized only by its hf_quant_config.json, before a draft weight
     downloads."""
@@ -697,7 +697,7 @@ def test_refuses_a_draft_the_engine_does_not_serve(stored: Path) -> None:
 @pytest.mark.parametrize(
     "quantization", [(), ("--speculative-draft-model-quantization", "unquant")]
 )
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_accepts_a_stored_draft(quantization: tuple[str, ...], stored: Path) -> None:
     """A BF16 draft loads as stored, unset or with `unquant`."""
     arguments = prepare_server_args(

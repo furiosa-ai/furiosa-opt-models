@@ -112,7 +112,7 @@ def served(rows: Sequence[Mapping[str, Any]]) -> list[Any]:
     return [
         pytest.param(
             row,
-            marks=[pytest.mark.feature("Quantized checkpoints (FP8, NVFP4)")]
+            marks=[pytest.mark.feature(name="Quantized checkpoints (FP8, NVFP4)")]
             if row.get("quantization")
             else [],
             id=row["id"],
@@ -382,7 +382,7 @@ def chips() -> Generator[Chips, None, None]:
     held.stop()
 
 
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize("row", ENCODERS)
 def test_encoder_only_server_passes_media_health_check(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: dict[str, object]
@@ -456,7 +456,7 @@ def test_translates_shared_options(flags: list[str], kept: list[str]) -> None:
     indirect=True,
     ids=["dp2"],
 )
-@pytest.mark.feature("Data parallelism")
+@pytest.mark.feature(name="Data parallelism")
 def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
     """Two data-parallel replicas, each on its own chip and taking requests in turn, answer one
     prompt with the same greedy tokens."""
@@ -503,7 +503,7 @@ def speculative_baseline(
 
 
 @pytest.mark.parametrize("algorithm", ["ngram", "standalone"])
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
@@ -529,7 +529,7 @@ def test_speculative_parity(
     assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
 
 
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_parallel_draft_parity(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
@@ -567,7 +567,7 @@ def test_parallel_draft_parity(
         ),
     ],
 )
-@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+@pytest.mark.feature(name="Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_checkpoints(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
@@ -590,37 +590,45 @@ GREEDY = "serves only greedy decoding, without logprobs or logit changes"
         pytest.param(
             {"sampling_params": {"temperature": 0.8}},
             f"requires temperature 0 or top_k 1: {GREEDY}",
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="sampling",
         ),
         pytest.param(
             {"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}},
             GREEDY,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="penalty",
         ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
         pytest.param(
             {"sampling_params": {"temperature": 0, "logit_bias": {}}},
             GREEDY,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="empty-bias",
         ),
         pytest.param(
             {"sampling_params": {"temperature": 0, "regex": " (Paris|Rome)"}},
             GREEDY,
-            marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+            marks=pytest.mark.feature(name="Structured outputs", when="unsupported"),
             id="grammar",
         ),
         pytest.param(
             {"sampling_params": {"temperature": 0}, "return_logprob": True},
             GREEDY,
-            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            marks=pytest.mark.feature(
+                name="Sampling, logprobs and logit controls", when="unsupported"
+            ),
             id="logprobs",
         ),
     ],
 )
-@pytest.mark.feature("Text generation")
+@pytest.mark.feature(name="Text generation")
 def test_refuses_scored_requests(
     server: Callable[..., HTTPResponse], body: dict[str, object], requirement: str
 ) -> None:
@@ -644,20 +652,20 @@ def test_refuses_scored_requests(
         pytest.param(
             DEFAULT | {"flags": ["--enable-watermark"]},
             "serves no watermarking, which samples from scores the engine does not return",
-            marks=pytest.mark.feature("Watermarking", when="unsupported"),
+            marks=pytest.mark.feature(name="Watermarking", when="unsupported"),
             id="watermark",
         ),
         pytest.param(
             DEFAULT | {"serve": [CACHE_DTYPE, "fp8_e4m3"]},
             "kv_cache: unsupported, the implementation caches keys and values in BF16",
-            marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
+            marks=pytest.mark.feature(name="FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, the Qwen3ForCausalLM 0.6B implementation runs on 1 chips, not 2",
             marks=pytest.mark.feature(
-                "Tensor parallelism over a compiled chip count", when="unsupported"
+                name="Tensor parallelism over a compiled chip count", when="unsupported"
             ),
             id="tensor-parallel",
         ),
@@ -683,7 +691,7 @@ def test_refuses_at_startup(
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 
-@pytest.mark.feature("Long contexts, up to the compiled window")
+@pytest.mark.feature(name="Long contexts, up to the compiled window")
 def test_bounds_context_by_the_window(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -712,12 +720,12 @@ def test_bounds_context_by_the_window(
         pytest.param(
             DEFAULT | {"flags": ["--enable-deterministic-inference"]},
             id="deterministic",
-            marks=pytest.mark.feature("Batch invariance"),
+            marks=pytest.mark.feature(name="Batch invariance"),
         ),
     ],
     indirect=True,
 )
-@pytest.mark.feature("Automatic prefix caching")
+@pytest.mark.feature(name="Automatic prefix caching")
 def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
     prompt = "Explain briefly. " * 20 + "The capital of France is"
     body = {"text": prompt, "sampling_params": {"temperature": 0, "max_new_tokens": 4}}
@@ -729,7 +737,7 @@ def test_prefix_cache(server: Callable[..., HTTPResponse]) -> None:
     assert second["meta_info"]["cached_tokens"] > 0
 
 
-@pytest.mark.feature("Text generation")
+@pytest.mark.feature(name="Text generation")
 def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     """Greedy token output agrees with the reference within BF16 top-score rounding."""
     from tests.integrations.reference import GreedyCache, Reference
@@ -839,7 +847,7 @@ def generate(
         return GENERATED.validate_json(response.read())
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_reloads_evicted_prefix(
     chips: Chips,
     tmp_path_factory: pytest.TempPathFactory,
@@ -872,7 +880,7 @@ WRITE_BACK: Final = (
 )
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_reloads_reallocated_host_pages(
     chips: Chips, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
@@ -909,7 +917,7 @@ def test_reloads_reallocated_host_pages(
     indirect=True,
     ids=lambda row: row["id"],
 )
-@pytest.mark.feature("Prompt embeddings")
+@pytest.mark.feature(name="Prompt embeddings")
 def test_embedding_inputs(server: Callable[..., HTTPResponse]) -> None:
     from huggingface_hub import snapshot_download
     from safetensors import safe_open
@@ -960,8 +968,8 @@ def test_chat_completion(server: Callable[..., HTTPResponse]) -> None:
     indirect=True,
     ids=["overlap", "serial"],
 )
-@pytest.mark.feature("Structured outputs")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Structured outputs")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_follows_grammar(server: Callable[..., HTTPResponse]) -> None:
     """Constrained decoding keeps the answer inside a regex and a JSON schema."""
     params = {"temperature": 0, "max_new_tokens": 16}
@@ -983,7 +991,7 @@ def test_follows_grammar(server: Callable[..., HTTPResponse]) -> None:
         assert set(json.loads(json.load(response)["text"])) == {"city"}
 
 
-@pytest.mark.feature("Per-request metrics")
+@pytest.mark.feature(name="Per-request metrics")
 def test_reports_latency(server: Callable[..., HTTPResponse]) -> None:
     """Each finished request reports its own end-to-end latency and token count."""
     params = {"temperature": 0, "max_new_tokens": 4, "ignore_eos": True}
@@ -996,7 +1004,7 @@ def test_reports_latency(server: Callable[..., HTTPResponse]) -> None:
 
 
 @pytest.mark.parametrize("server", [PARSING], indirect=True, ids=lambda row: row["id"])
-@pytest.mark.feature("Tool calling and reasoning outputs")
+@pytest.mark.feature(name="Tool calling and reasoning outputs")
 def test_calls_tools(server: Callable[..., HTTPResponse]) -> None:
     """A request offering a tool returns the call the model writes, parsed into the tool's name and
     the arguments its schema requires."""
@@ -1028,7 +1036,7 @@ def test_calls_tools(server: Callable[..., HTTPResponse]) -> None:
 
 
 @pytest.mark.parametrize("server", [PARSING], indirect=True, ids=lambda row: row["id"])
-@pytest.mark.feature("Tool calling and reasoning outputs")
+@pytest.mark.feature(name="Tool calling and reasoning outputs")
 def test_separates_reasoning(server: Callable[..., HTTPResponse]) -> None:
     """The reasoning parser returns the thinking apart from the answer."""
     body = {
@@ -1045,8 +1053,8 @@ def test_separates_reasoning(server: Callable[..., HTTPResponse]) -> None:
 
 
 @pytest.mark.parametrize("server", [WATERMARKED], indirect=True, ids=lambda row: row["id"])
-@pytest.mark.feature("Watermarking")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Watermarking")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     """SGLang's detector finds the server key in a watermarked answer and not in a plain one."""
     from sglang.srt.sampling.watermarking.detector import WatermarkDetector
@@ -1069,7 +1077,7 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     assert p_values[True] < 1e-3 <= p_values[False]
 
 
-@pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature(name="Classification and rewards from a score head")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
     import torch
@@ -1103,7 +1111,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     ],
     ids=["dimensions", "pooled-hidden"],
 )
-@pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature(name="Classification and rewards from a score head")
 def test_refuses_embedding_options_for_score_head(
     server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
 ) -> None:
@@ -1126,7 +1134,7 @@ def test_refuses_embedding_options_for_score_head(
         assert len(json.load(response)) == len(PROMPTS)
 
 
-@pytest.mark.feature("Reranking")
+@pytest.mark.feature(name="Reranking")
 def test_reranks_with_score_head(server: Callable[..., HTTPResponse]) -> None:
     """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
     import torch
@@ -1166,8 +1174,8 @@ def test_reranks_with_score_head(server: Callable[..., HTTPResponse]) -> None:
 
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])
-@pytest.mark.feature("Custom logits processors")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Custom logits processors")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_applies_logit_processor(server: Callable[..., HTTPResponse]) -> None:
     """A request's custom logit processor reaches the step's scores: a disallowed greedy token is
     never chosen, and a request without the processor keeps it."""
@@ -1217,7 +1225,7 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
     with server(
         "/generate",
@@ -1262,7 +1270,7 @@ def embed(server: Callable[..., HTTPResponse], **options: object) -> "torch.Tens
         return torch.tensor([item["embedding"] for item in json.load(response)["data"]])
 
 
-@pytest.mark.feature("Embeddings")
+@pytest.mark.feature(name="Embeddings")
 def test_embeddings_match_transformers(
     server: Callable[..., HTTPResponse], reference: "torch.Tensor"
 ) -> None:
@@ -1308,8 +1316,8 @@ def test_dimensions_truncate_and_normalize(
 
 
 @pytest.mark.parametrize("server", RERANKING, indirect=True, ids=lambda row: row["id"])
-@pytest.mark.feature("Reranking")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature(name="Reranking")
+@pytest.mark.feature(name="Sampling, logprobs and logit controls")
 def test_reranking_ranks_relevant_document_first(server: Callable[..., HTTPResponse]) -> None:
     """The relevant document ranks first, and a repeated request, whose prompts the cache holds,
     ranks and scores the documents as the first does, up to rounding."""

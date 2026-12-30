@@ -115,7 +115,7 @@ def test_refuses_unserved_requests(
 @pytest.mark.parametrize(
     ("option", "value"), [("tensor_parallel_size", 2), ("quantization", "fp8_per_tensor")]
 )
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 def test_refuses_encoder_only_load_options(tmp_path: Path, option: str, value: object) -> None:
     """An encoder-only instance loads a BF16 checkpoint's own weights on rank 0's chip alone."""
     config = AutoConfig.from_pretrained(
@@ -136,7 +136,7 @@ def test_refuses_encoder_only_load_options(tmp_path: Path, option: str, value: o
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> None:
     """Encoder-only startup refuses an architecture before checkpoint verification."""
     from transformers import LlavaConfig
@@ -158,7 +158,7 @@ def test_refuses_encoder_only_without_a_registered_adapter(tmp_path: Path) -> No
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
-@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
+@pytest.mark.feature(name="Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 def test_refuses_unbuilt_methods(name: str) -> None:
     """Admission refuses every speculative method vLLM names but ngram, suffix and a draft model."""
     with pytest.raises(Refused) as error:
@@ -287,7 +287,7 @@ def test_inherits_settings(
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("FP8 KV cache", when="unsupported")
+@pytest.mark.feature(name="FP8 KV cache", when="unsupported")
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: CacheDType, served: Path) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
@@ -350,7 +350,7 @@ def test_refuses_recurrent_models(hybrid: Path) -> None:
     assert refusal(arguments) == "speculative_config"
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_offloading_recurrent_state(hybrid: Path) -> None:
     """Offloading moves the attention cache the engine holds, not the state vLLM holds."""
     arguments = EngineArgs(model=str(hybrid), dtype="bfloat16", kv_offloading_size=1)
@@ -362,7 +362,7 @@ def test_refuses_offloading_recurrent_state(hybrid: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_offloading_on_an_encoder_only_instance(tmp_path: Path) -> None:
     """An encoder-only instance runs a checkpoint's media encoder alone, which caches no
     attention."""
@@ -393,7 +393,7 @@ class DecoderOption(TypedDict, total=False):
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.feature(name="Disaggregated encoder and encoder caches")
 @pytest.mark.parametrize(
     ("overrides", "env", "option"),
     [
@@ -435,7 +435,7 @@ def test_refuses_decoder(
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_simple_offloading(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """vLLM's simple CPU offloading connector copies through CUDA tensors."""
     monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "1")
@@ -507,7 +507,7 @@ def connector(name: str, module: str | None = None) -> KVTransferConfig:
     ],
     ids=["size", "size-and-options", "connector"],
 )
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_offloads_through_the_rngd_connector(
     ignored: Ignored, options: dict[str, object], served: Path
 ) -> None:
@@ -594,7 +594,7 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "sleep",
     ],
 )
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, served: Path) -> None:
     """Startup refuses the offloading settings the plugin's connector cannot serve on the device,
     naming the option and the reason."""
@@ -610,7 +610,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
         pytest.param(
             Ignored(quantization="fp8"),
             "quantization",
-            marks=pytest.mark.feature("Online quantization"),
+            marks=pytest.mark.feature(name="Online quantization"),
         ),
         (Ignored(cpu_offload_gb=1), "cpu_offload_gb"),
         (Ignored(offload_group_size=2), "offload_group_size"),
@@ -624,7 +624,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "kv_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
+                name="Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache)",
                 when="unsupported",
             ),
         ),
@@ -636,7 +636,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "ec_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated encoder and encoder caches", when="unsupported"
+                name="Disaggregated encoder and encoder caches", when="unsupported"
             ),
         ),
         pytest.param(
@@ -647,7 +647,7 @@ def test_refuses_offloading(ignored: Ignored, option: str, requirement: str, ser
             ),
             "ec_transfer_config",
             marks=pytest.mark.feature(
-                "Disaggregated encoder and encoder caches", when="unsupported"
+                name="Disaggregated encoder and encoder caches", when="unsupported"
             ),
         ),
     ],
@@ -664,7 +664,7 @@ class Online(TypedDict, total=False):
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Online quantization")
+@pytest.mark.feature(name="Online quantization")
 @pytest.mark.parametrize(
     "settings",
     [
@@ -682,7 +682,7 @@ def test_quantizes_online(settings: Online, served: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Online quantization")
+@pytest.mark.feature(name="Online quantization")
 @pytest.mark.parametrize(
     ("settings", "option"),
     [
@@ -724,7 +724,7 @@ def test_refuses_online_quantization(settings: Online, option: str, served: Path
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("Online quantization")
+@pytest.mark.feature(name="Online quantization")
 def test_refuses_an_unquantizable_checkpoint_before_its_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

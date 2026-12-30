@@ -117,7 +117,7 @@ def loaded(url: str) -> float:
     )
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_serves_evicted_prefix_from_host_memory(tokenizer: PreTrainedTokenizerBase) -> None:
     """An evicted prompt reloads from host memory and matches a resident device cache answer."""
     first, *others = (ask(tokenizer, people) for people in NOTES)
@@ -144,7 +144,7 @@ def generate(llm: LLM, prompt: list[int]) -> RequestOutput:
     return output
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_reloads_part_of_a_chunk(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -192,7 +192,7 @@ def sequential(offloading: float | None = None) -> AbstractContextManager[LLM]:
     )
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_reuses_blocks_once_their_store_ends(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -231,7 +231,7 @@ def test_reuses_blocks_once_their_store_ends(
         assert any(pending), pending
 
 
-@pytest.mark.feature("KV cache offloading")
+@pytest.mark.feature(name="KV cache offloading")
 def test_keeps_preempted_requests(
     tokenizer: PreTrainedTokenizerBase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
