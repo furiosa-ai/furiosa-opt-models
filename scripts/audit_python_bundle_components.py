@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import importlib.metadata
 import re
@@ -139,6 +140,12 @@ def _obligations(expression: str | None, licensing) -> list[str]:
             "preserve the LGPL license and notices",
             "provide component source and relinking materials required for on-prem redistribution",
         ]
+    if "GCC-exception-3.1" in expression:
+        return [
+            "preserve the GPL and GCC Runtime Library Exception notices",
+            "provide the corresponding GCC runtime library source when redistributing it",
+            "the GCC Runtime Library Exception does not relicense unrelated application code",
+        ]
     return ["preserve the component license text and required copyright notices"]
 
 
@@ -148,100 +155,246 @@ def audit_bundled_components(
     licensing,
     archive_path,
 ) -> tuple[list[dict], list[tuple[str, str, str, str]]]:
-    """Audit libsndfile and codecs bundled by python-soundfile wheels."""
+    """Audit license inventories for native libraries bundled in Python wheels."""
     components = []
     errors = []
     for distribution in distributions:
-        if normalized(distribution.metadata.get("Name", "")) != "soundfile":
+        name = normalized(distribution.metadata.get("Name", ""))
+        if name == "scipy":
+            scipy_components, scipy_errors = _audit_scipy_components(
+                distribution, allowed, licensing, archive_path
+            )
+            components.extend(scipy_components)
+            errors.extend(scipy_errors)
+        elif name == "soundfile":
+            soundfile_components, soundfile_errors = _audit_soundfile_components(
+                distribution, allowed, licensing, archive_path
+            )
+            components.extend(soundfile_components)
+            errors.extend(soundfile_errors)
+    return components, errors
+
+
+def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
+    """Audit libsndfile and codecs bundled by python-soundfile wheels."""
+    components = []
+    errors = []
+    files = {item.as_posix(): item for item in distribution.files or ()}
+    binary_paths = sorted(
+        path
+        for path in files
+        if path.startswith("_soundfile_data/libsndfile_")
+        and PurePosixPath(path).suffix in {".so", ".dylib", ".dll"}
+    )
+    if not binary_paths:
+        return components, errors
+
+    copying_path = "_soundfile_data/COPYING"
+    try:
+        copying = distribution.locate_file(files[copying_path]).read_text()
+    except (KeyError, OSError, UnicodeError):
+        copying = ""
+    copying_version = re.search(
+        r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version\s+([0-9.]+)", copying
+    )
+    copying_expression = None
+    if copying_version:
+        version = copying_version.group(1)
+        later = bool(re.search(r"or any later version", copying, re.IGNORECASE))
+        copying_expression = f"LGPL-{version}-{'or-later' if later else 'only'}"
+
+    base, error = _component(
+        distribution=distribution,
+        name="libsndfile",
+        expression=copying_expression,
+        license_paths=[copying_path],
+        evidence_paths=[],
+        binary_paths=binary_paths,
+        version="bundled",
+        allowed=allowed,
+        licensing=licensing,
+        archive_path=archive_path,
+        detail=(
+            None
+            if copying_expression
+            else "bundled libsndfile license text is missing or unrecognized"
+        ),
+    )
+    components.append(base)
+    if error:
+        errors.append(error)
+
+    notes_path = "licensing/license_notes.md"
+    try:
+        notes = distribution.locate_file(files[notes_path]).read_text()
+    except (KeyError, OSError, UnicodeError):
+        notes = ""
+    if not notes:
+        missing, error = _component(
+            distribution=distribution,
+            name="bundled codec inventory",
+            expression=None,
+            license_paths=[],
+            evidence_paths=[],
+            binary_paths=binary_paths,
+            version="unknown",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+            detail="the wheel bundles codec code but has no per-component license inventory",
+        )
+        components.append(missing)
+        errors.append(error)
+        return components, errors
+
+    sections = re.split(r"(?m)^##\s+([^\n]+)\s*$", notes)
+    for index in range(1, len(sections), 2):
+        name = sections[index].strip()
+        section = sections[index + 1]
+        license_match = re.search(r"(?m)^License:\s*(.+?)\s*$", section)
+        raw_expression = license_match.group(1) if license_match else None
+        expression = _spdx_expression(raw_expression) if raw_expression else None
+        item, error = _component(
+            distribution=distribution,
+            name=name,
+            expression=expression,
+            license_paths=[],
+            evidence_paths=[notes_path],
+            binary_paths=binary_paths,
+            version="as-bundled",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+        )
+        components.append(item)
+        if error:
+            errors.append(error)
+    return components, errors
+
+
+def _audit_scipy_components(distribution, allowed, licensing, archive_path):
+    """Audit native components listed by the SciPy wheel's combined LICENSE.txt."""
+    components = []
+    errors = []
+    files = {item.as_posix(): item for item in distribution.files or ()}
+    bundled_paths = sorted(
+        path
+        for path in files
+        if path.startswith("scipy.libs/")
+        and any(extension in PurePosixPath(path).name for extension in (".so", ".dylib", ".dll"))
+    )
+    license_paths = sorted(
+        path
+        for path in files
+        if path.endswith(".dist-info/LICENSE.txt")
+        and path.startswith("scipy-")
+    )
+    if len(license_paths) != 1:
+        item, error = _component(
+            distribution=distribution,
+            name="bundled library inventory",
+            expression=None,
+            license_paths=[],
+            evidence_paths=[],
+            binary_paths=bundled_paths,
+            version="unknown",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+            detail=(
+                "the wheel must contain exactly one dist-info LICENSE.txt to identify bundled "
+                "native library terms"
+            ),
+        )
+        components.append(item)
+        errors.append(error)
+        return components, errors
+
+    license_path = license_paths[0]
+    try:
+        license_text = distribution.locate_file(files[license_path]).read_text()
+    except (OSError, UnicodeError):
+        license_text = ""
+    entries = list(re.finditer(r"(?m)^Name:\s*(.+?)\s*$", license_text))
+    if not entries:
+        item, error = _component(
+            distribution=distribution,
+            name="bundled library inventory",
+            expression=None,
+            license_paths=[license_path],
+            evidence_paths=[],
+            binary_paths=bundled_paths,
+            version="unknown",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+            detail="the SciPy license file has no parseable bundled-component inventory",
+        )
+        components.append(item)
+        errors.append(error)
+        return components, errors
+
+    covered_paths = set()
+    for index, match in enumerate(entries):
+        end = entries[index + 1].start() if index + 1 < len(entries) else len(license_text)
+        block = license_text[match.end() : end]
+        name = match.group(1).strip()
+        files_match = re.search(r"(?m)^Files:\s*(.+?)\s*$", block)
+        license_match = re.search(r"(?m)^License:\s*(.+?)\s*$", block)
+        if files_match is None:
             continue
-        files = {item.as_posix(): item for item in distribution.files or ()}
+        patterns = [pattern.strip() for pattern in re.split(r"[,;]", files_match.group(1))]
         binary_paths = sorted(
             path
-            for path in files
-            if path.startswith("_soundfile_data/libsndfile_")
-            and PurePosixPath(path).suffix in {".so", ".dylib", ".dll"}
+            for path in bundled_paths
+            if any(
+                fnmatch.fnmatchcase(path, pattern)
+                or (pattern.endswith(".so") and fnmatch.fnmatchcase(path, f"{pattern}*"))
+                for pattern in patterns
+            )
         )
         if not binary_paths:
             continue
-
-        copying_path = "_soundfile_data/COPYING"
-        try:
-            copying = distribution.locate_file(files[copying_path]).read_text()
-        except (KeyError, OSError, UnicodeError):
-            copying = ""
-        copying_version = re.search(
-            r"GNU LESSER GENERAL PUBLIC LICENSE\s+Version\s+([0-9.]+)", copying
-        )
-        copying_expression = None
-        if copying_version:
-            version = copying_version.group(1)
-            later = bool(re.search(r"or any later version", copying, re.IGNORECASE))
-            copying_expression = f"LGPL-{version}-{'or-later' if later else 'only'}"
-
-        base, error = _component(
+        covered_paths.update(binary_paths)
+        expression = license_match.group(1).strip() if license_match else None
+        item, error = _component(
             distribution=distribution,
-            name="libsndfile",
-            expression=copying_expression,
-            license_paths=[copying_path],
-            evidence_paths=[],
+            name=name,
+            expression=expression,
+            license_paths=[license_path],
+            evidence_paths=[license_path],
             binary_paths=binary_paths,
-            version="bundled",
+            version="as-bundled",
             allowed=allowed,
             licensing=licensing,
             archive_path=archive_path,
             detail=(
                 None
-                if copying_expression
-                else "bundled libsndfile license text is missing or unrecognized"
+                if license_match
+                else "the SciPy bundled-component entry has no license expression"
             ),
         )
-        components.append(base)
+        components.append(item)
         if error:
             errors.append(error)
-
-        notes_path = "licensing/license_notes.md"
-        try:
-            notes = distribution.locate_file(files[notes_path]).read_text()
-        except (KeyError, OSError, UnicodeError):
-            notes = ""
-        if not notes:
-            missing, error = _component(
-                distribution=distribution,
-                name="bundled codec inventory",
-                expression=None,
-                license_paths=[],
-                evidence_paths=[],
-                binary_paths=binary_paths,
-                version="unknown",
-                allowed=allowed,
-                licensing=licensing,
-                archive_path=archive_path,
-                detail="the wheel bundles codec code but has no per-component license inventory",
-            )
-            components.append(missing)
-            errors.append(error)
-            continue
-
-        sections = re.split(r"(?m)^##\s+([^\n]+)\s*$", notes)
-        for index in range(1, len(sections), 2):
-            name = sections[index].strip()
-            section = sections[index + 1]
-            license_match = re.search(r"(?m)^License:\s*(.+?)\s*$", section)
-            raw_expression = license_match.group(1) if license_match else None
-            expression = _spdx_expression(raw_expression) if raw_expression else None
-            item, error = _component(
-                distribution=distribution,
-                name=name,
-                expression=expression,
-                license_paths=[],
-                evidence_paths=[notes_path],
-                binary_paths=binary_paths,
-                version="as-bundled",
-                allowed=allowed,
-                licensing=licensing,
-                archive_path=archive_path,
-            )
-            components.append(item)
-            if error:
-                errors.append(error)
+    uncovered_paths = sorted(set(bundled_paths) - covered_paths)
+    if uncovered_paths:
+        item, error = _component(
+            distribution=distribution,
+            name="unclassified bundled libraries",
+            expression=None,
+            license_paths=[license_path],
+            evidence_paths=[license_path],
+            binary_paths=uncovered_paths,
+            version="unknown",
+            allowed=allowed,
+            licensing=licensing,
+            archive_path=archive_path,
+            detail=(
+                "the SciPy license inventory does not classify these bundled libraries: "
+                + ", ".join(uncovered_paths)
+            ),
+        )
+        components.append(item)
+        errors.append(error)
     return components, errors

@@ -407,6 +407,14 @@ artifact-url = "https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179ab
 artifact-sha256 = "f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed"
 
 [[clarification]]
+name = "scipy"
+version = "1.17.1"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/scipy/scipy/v1.17.1/LICENSE.txt"
+evidence-sha256 = "221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94"
+
+[[clarification]]
 name = "six"
 version = "1.17.0"
 expression = "MIT"

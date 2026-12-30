@@ -13,6 +13,8 @@ allow = [
     "Artistic-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # OSI-approved BSD variant with notice and non-endorsement conditions.
+    "BSD-3-Clause-Open-MPI",
     "BSL-1.0",
     "BlueOak-1.0.0",
     "CC-BY-3.0",
