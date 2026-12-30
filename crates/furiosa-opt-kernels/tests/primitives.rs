@@ -5,6 +5,7 @@
 
 use furiosa_opt_kernels::primitives::Prefix;
 use furiosa_opt_kernels::primitives::contract::Nest;
+use furiosa_opt_kernels::primitives::contramap::{Fill, upload};
 use furiosa_opt_kernels::primitives::hardware::ve::{Dense, Packets, Turned};
 use furiosa_opt_kernels::primitives::reduce::{Across, Along, Down, Slices};
 use furiosa_opt_kernels::primitives::zip_with::{Interleave, Unzip};
@@ -663,6 +664,90 @@ async fn copies_and_gathers_into_parts() {
         if place < LIVE {
             assert_eq!(row(&few, place), row(&table, from), "live gathered {place}");
         }
+    }
+}
+
+type Filled = (
+    Table<f32>,
+    Table<bf16>,
+    Table<i32>,
+    Table<bf16>,
+    Table<f32>,
+    Table<f8e4m3>,
+);
+
+#[device(chip = 1)]
+fn fills(device: &mut Device, table: &Table<f32>) -> Filled {
+    const ONE: u32 = bf16::from_f32(1.0).to_bits() as u32;
+    const FILL: Transport = Transport::Direct(Tu::Sub);
+    type One = m![Row = 1 #{!} 64, Value];
+    let floor = contramap::<Whole<f32>, { FILL }, (), _>(device, Fill::<{ FLOOR.to_bits() }>);
+    let ones = contramap::<Whole<bf16>, { FILL }, (), _>(device, Fill::<ONE>);
+    let mut marks = contramap::<Whole<i32>, { FILL }, (), _>(device, Fill::<1>);
+    contramap::<DmTensor<_, _, _, _, _>, { FILL }, (), _>(
+        device,
+        (
+            Fill::<{ -7_i32 as u32 }>,
+            marks.view_mut().tile::<m![Row], 1, One>(LIVE),
+        ),
+    );
+    let source = contramap::<Whole<f32>, { Transport::Tdma }, (), _>(device, table);
+    let rounded = map(device, Map::<Whole<bf16>>::cast(), source.view());
+    let narrow = map(device, Map::<Whole<f8e4m3>>::round(), source);
+    let source = contramap::<Whole<f32>, { Transport::Tdma }, (), _>(device, table);
+    let same = map(device, Map::<Whole<f32>>::round(), source);
+    (
+        floor.to_hbm(&mut device.tdma),
+        ones.to_hbm(&mut device.tdma),
+        marks.to_hbm(&mut device.tdma),
+        rounded.to_hbm(&mut device.tdma),
+        same.to_hbm(&mut device.tdma),
+        narrow.to_hbm(&mut device.tdma),
+    )
+}
+
+/// A constant fills a tensor of its own or a part of one, and a tensor rounds to what stores it.
+#[tokio::test(flavor = "current_thread")]
+async fn fills_a_tensor_or_a_part_and_rounds() {
+    let mut device = open(fills.topology());
+    let table: Vec<f32> = (0..64 * 128)
+        .map(|at| ((at * 37) % 1031) as f32 / 257.0 - 2.0)
+        .collect();
+    let input = store(&mut device, table.clone()).await;
+    let results = launch(fills, (&mut device, &input)).await.unwrap();
+    assert_eq!(load(&mut device, results.0).await, [FLOOR; 64 * 128]);
+    let one = bf16::from_f32(1.0);
+    assert_eq!(load(&mut device, results.1).await, [one; 64 * 128]);
+    let marks = load(&mut device, results.2).await;
+    let rounded = load(&mut device, results.3).await;
+    let same = load(&mut device, results.4).await;
+    let narrow = load(&mut device, results.5).await;
+    for (at, &value) in table.iter().enumerate() {
+        let mark = if at / 128 == LIVE { -7 } else { 1 };
+        assert_eq!(marks[at], mark, "mark, place {at}");
+        assert_eq!(rounded[at], bf16::from_f32(value), "cast, place {at}");
+        assert_eq!(same[at], value, "FP32, place {at}");
+        assert_eq!(narrow[at], f8e4m3::from_f32(value), "FP8, place {at}");
+    }
+}
+
+/// A host's values reach HBM in the order that the tensor there has.
+#[tokio::test(flavor = "current_thread")]
+async fn uploads_the_values_of_a_host() {
+    let mut device = open(fills.topology());
+    let table = integers(64 * 128, 3);
+    let host = HostTensor::<i32, m![Row, Value]>::from_vec(table.clone());
+    let same: Table<i32> = upload(&mut device, &host).await.unwrap();
+    let turned: Dram<i32, m![Value, Row]> = upload(&mut device, &host).await.unwrap();
+    assert_eq!(load(&mut device, same).await, table);
+    let turned = load(&mut device, turned).await;
+    for (at, &value) in table.iter().enumerate() {
+        let (row, column) = (at / 128, at % 128);
+        assert_eq!(
+            turned[column * 64 + row],
+            value,
+            "row {row}, value {column}"
+        );
     }
 }
 

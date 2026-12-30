@@ -7,7 +7,9 @@ use furiosa_opt_std::prelude::*;
 pub(crate) use collective::AllGather;
 pub(crate) use direct::direct;
 pub(crate) use exchange::{ClusterSwap, Permute};
+pub use fill::Fill;
 pub use transpose::{Columns, Transposed};
+pub use upload::upload;
 
 use super::Command;
 use super::hardware::engine::Transport;
@@ -19,8 +21,10 @@ mod collective;
 mod direct;
 mod dma;
 mod exchange;
+mod fill;
 mod route;
 mod transpose;
+mod upload;
 
 pub(super) type PktTime<D, E> = m![{ E } / ({ Symbol<Packet<D>> })];
 pub(super) type PktElem<D, E> = m![{ E } % ({ Symbol<Packet<D>> })];
@@ -131,7 +135,7 @@ where
 ///   the chips in `args` instead.
 ///
 /// `args` is the source, then its place in a tensor, a [`Prefix`](super::Prefix) of its rows or the
-/// route of its switch.
+/// route of its switch. A [`Fill`] stands where a source does, for one value in every place.
 pub fn contramap<Dst, const BY: Transport, Order, Args>(
     device: &mut Device,
     args: Args,

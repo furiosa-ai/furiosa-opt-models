@@ -10,6 +10,7 @@ use super::hardware::ve::{
 };
 use crate::primitives::hardware::ve::VeOutput;
 
+mod round;
 mod table;
 
 /// A pass of `UNIT` that ends in `Dst`, and the function of every value that it computes.
