@@ -5,11 +5,9 @@ use crate::models::Adapter;
 use crate::models::decoder::{self as binding, Cache, Keep, Metadata, Sequence, Spec};
 use crate::tensor::{Device, Tensor};
 use furiosa_opt_models::{self as models, decoder};
-use pyo3::exceptions::PyOverflowError;
 use pyo3::prelude::*;
 use pyo3::types::PyRange;
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
-use std::ops::Range;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(partition_paged, module)?)?;
@@ -42,7 +40,7 @@ fn partition_paged<'py>(
             .collect::<Result<Vec<_>, Error>>()?;
         spec.partition(&sequences).map_err(Error::from)
     })?;
-    ranges(py, calls)
+    binding::ranges(py, calls)
 }
 
 /// Validate `ids`, form their I32 tensor and upload it to `device` in one binding call.
@@ -95,23 +93,6 @@ fn prepare_paged(
         })
         .collect::<Result<Vec<_>, _>>()?;
     binding::prepare_paged(py, model, device, &sequences, &caches)
-}
-
-/// Convert flat Rust row ranges to Python ranges for either partition interface.
-pub(crate) fn ranges<'py>(
-    py: Python<'py>,
-    calls: Vec<Range<usize>>,
-) -> Result<Vec<Bound<'py, PyRange>>, Error> {
-    calls
-        .into_iter()
-        .map(|rows| {
-            let bound = |at| {
-                isize::try_from(at)
-                    .map_err(|_| PyOverflowError::new_err("step row index exceeds Python's range"))
-            };
-            Ok(PyRange::new(py, bound(rows.start)?, bound(rows.end)?)?)
-        })
-        .collect()
 }
 
 fn token_ids(ids: Vec<i64>, vocabulary: usize) -> Result<Tensor, Error> {

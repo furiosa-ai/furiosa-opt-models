@@ -35,6 +35,7 @@ pub(crate) use causal::CausalLM;
 pub(crate) use classifier::Classifier;
 use input::Input;
 pub(crate) use metadata::Metadata;
+pub(crate) use partition::ranges;
 pub(crate) use sequence::{Keep, Sequence};
 use sequence::{Mask, Position};
 use spec::AdapterLimits;
