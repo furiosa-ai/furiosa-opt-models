@@ -31,9 +31,7 @@ impl Diffusion<host::Storage> {
     /// Validate `checkpoint`'s diffusion pipeline architecture and component documents and
     /// `options` without opening a device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        let source = checkpoint.view();
-        let listed = registry::select(registry::DIFFUSIONS, source, &options)?;
-        minimax_h3::Inputs::read(source)?;
+        let listed = registry::select(registry::DIFFUSIONS, checkpoint.view(), &options)?;
         let pipeline = Pipeline {
             spec: Spec {
                 architecture: listed.architecture,
@@ -438,4 +436,54 @@ impl<X> fmt::Debug for Shared<X> {
 enum Conditioning {
     Host(Arc<minimax_h3::Prompt>),
     Dram(Arc<minimax_h3::Request>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::config::diffusion::minimax_h3::tests::documents;
+    use furiosa_opt_std::prelude::Topology;
+
+    /// A pipeline refuses another placement before it reads a weight, names the weights its
+    /// checkpoint lacks, and takes no overwrite while a view of it lives.
+    #[test]
+    fn refuses_a_pipeline_it_cannot_place_or_write() {
+        // An unoptimized build moves the trees through frames larger than a test thread's stack.
+        let refuse = std::thread::Builder::new().stack_size(64 << 20);
+        let refused = refuse.spawn(check_refusals).unwrap().join().unwrap();
+        refused.unwrap();
+    }
+
+    fn check_refusals() -> Result<(), Error> {
+        let source = documents();
+        let stored = Diffusion::<host::Storage>::new(&source, Options::new())?;
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        assert!(matches!(
+            stored.to_device(&mut device),
+            Err(Error::Unsupported { name, .. }) if name == "placement"
+        ));
+        assert!(matches!(
+            stored.to_host(),
+            Err(Error::Missing(names))
+                if names.iter().all(|name| name.starts_with("text_encoder.model.language_model."))
+        ));
+        let mut pipeline = stored.kind.with_view();
+        assert!(matches!(
+            pipeline.0.overwrite(&mut device, (&BTreeMap::<_, Tensor<host::Storage>>::new()).into()),
+            Err(Error::InvalidInput(reason)) if reason == crate::models::SHARED
+        ));
+        drop(pipeline.1);
+        Ok(())
+    }
+
+    impl Pipeline {
+        /// This pipeline and a view of it.
+        fn with_view(self) -> (Self, Shared<host::Storage>) {
+            let shared = Shared {
+                parameters: Arc::clone(&self.parameters),
+                _memory: PhantomData,
+            };
+            (self, shared)
+        }
+    }
 }

@@ -4,7 +4,7 @@
 //! A checkpoint spells one spectrum as `rope_parameters`, or as `rope_theta` beside
 //! `rope_scaling`. Two spellings of one value must agree.
 
-use super::{Refusal, fixed, parse, positive};
+use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use furiosa_opt_kernels::kernels::activation::elementwise::multiply::Temperature;
 use furiosa_opt_kernels::kernels::rotary::PairFrequencies;
 use furiosa_opt_std::prelude::AxisName;

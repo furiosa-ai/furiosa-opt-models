@@ -2,6 +2,9 @@
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
+use crate::checkpoint::config::diffusion::minimax_h3::{
+    CLIP_FRAMES, LATENT_CHANNELS as CHANNELS, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
+};
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_std::prelude::*;
 use video::{Parts, TOKENS};
@@ -114,18 +117,12 @@ pub(super) const TILE_SHAPE: [usize; 4] = [
     TILE_SIZE,
     TILE_SIZE,
 ];
-pub(crate) const CLIP_FRAMES: usize = 17;
-pub(crate) const TILE_SIZE: usize = 256;
-pub(crate) const MIN_OVERLAP: usize = 64;
-pub(crate) const SPATIAL_RATIO: usize = 16;
-pub(crate) const TEMPORAL_RATIO: usize = 4;
 
 pub(super) const CLIPS: usize = (LATENT_TIME - TILE_SHAPE[1] / TEMPORAL_RATIO) / CLIP_STRIDE + 1;
 pub(super) const KEPT_FRAMES: std::ops::Range<usize> = PRE_PADDING..CLIP_STRIDE * TEMPORAL_RATIO;
 pub(super) const FADE_FRAMES: std::ops::Range<usize> =
     CLIP_STRIDE * TEMPORAL_RATIO + PRE_PADDING..TILE_SHAPE[1];
 
-const CHANNELS: usize = 24;
 const LATENT_TIME: usize = 37;
 const LATENT_HEIGHT: usize = 48;
 const LATENT_WIDTH: usize = 84;

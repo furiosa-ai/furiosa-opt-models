@@ -2,7 +2,7 @@
 //!
 //! Only the schemes a served model stores are read; every other one is unsupported.
 
-use super::{Refusal, fixed, parse};
+use crate::checkpoint::config::{Refusal, fixed, parse};
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
 use serde::Deserialize;
 use serde_json::{Map, Value};

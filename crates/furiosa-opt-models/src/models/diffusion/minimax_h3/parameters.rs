@@ -1,7 +1,7 @@
 //! Host-staged weight trees for H3's denoiser, media decoders, and text encoder.
 
 use crate::Error;
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::checkpoint::transfer::{replace_host, share_host, stage};
 use crate::checkpoint::{self, Children, Host, Load, Loader, Storage, View};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
@@ -129,5 +129,64 @@ impl HostParameters {
                 text,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::config::diffusion::minimax_h3::{check, tests::documents};
+    use crate::{Dtype, Tensor, host};
+    use std::collections::BTreeMap;
+
+    /// An update reads the weights of any component without a document, passes over those no
+    /// component reads, and refuses a name or a shape the pipeline does not hold.
+    #[test]
+    fn parses_an_update_of_some_weights() {
+        // An unoptimized build moves the trees through frames larger than a test thread's stack.
+        let parse = std::thread::Builder::new().stack_size(64 << 20);
+        let parsed = parse.spawn(check_update).unwrap().join().unwrap();
+        parsed.unwrap();
+    }
+
+    fn check_update() -> Result<(), Error> {
+        let inputs = check(documents().view())?;
+        let parse = |name: &str, shape: &[usize]| {
+            let bytes = vec![0; Dtype::Bf16.size() * shape.iter().product::<usize>()];
+            let stored =
+                Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), Dtype::Bf16).unwrap();
+            let updates = BTreeMap::from([(name.to_owned(), stored)]);
+            Delta::from_inputs(View::from_tensors(&updates), &inputs)
+        };
+        let gate = "video_vae.source.decoder.transformer_blocks.0.norm1.weight";
+        let delta = parse(gate, &[2048])?;
+        assert!(delta.video.layers[0].norm1.weight.tensor.is_some());
+        assert!(delta.video.layers[1].norm1.weight.tensor.is_none());
+        for ignored in [
+            "transformer.rope.inv_freq",
+            "video_vae.source.encoder.weight",
+            "video_vae.source.quant_conv.weight",
+            "video_vae.source.decoder.mask_token",
+            "audio_vae.encoder.weight",
+            "audio_vae.pre_block.weight",
+            "audio_vae.logs_proj.weight",
+            "audio_vae.mean_proj.weight",
+            "text_encoder.lm_head.weight",
+            "text_encoder.model.visual.weight",
+            "text_encoder.model.language_model.layers.63.weight",
+        ] {
+            parse(ignored, &[1])?;
+        }
+        for unread in ["video_vae.decoder.weight", "transformer.other", "other"] {
+            assert!(matches!(
+                parse(unread, &[1]),
+                Err(Error::Unexpected(names)) if names == [unread]
+            ));
+        }
+        assert!(matches!(
+            parse(gate, &[1024]),
+            Err(Error::InvalidData { name, .. }) if name == gate
+        ));
+        Ok(())
     }
 }

@@ -1,28 +1,29 @@
-//! Decoder admission checks the checkpoint against the compiled shape and attention policy.
+//! What the config of a decoder whose layers all attend alike must declare.
 
-use super::quantization::QuantConfig;
-use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, View};
+use crate::checkpoint::View;
+use crate::checkpoint::config::common::{projections::Projections, rotary::Rotary};
+use crate::checkpoint::config::{Refusal, fixed, parse};
 use furiosa_opt_kernels::models::decoder::{self, Head};
-use furiosa_opt_kernels::tensor::quantization::Quantization;
 use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
 
-pub(crate) struct Config {
-    pub(crate) epsilon: usize,
-    pub(crate) tied: bool,
-    pub(crate) window: Window,
-    pub(crate) rotary: Spectrum,
+/// What a model compiles beside its dimensions.
+pub(super) struct Config {
+    /// The FP32 bits of its norms' epsilon.
+    pub(super) epsilon: usize,
+    pub(super) tied: bool,
+    pub(super) window: Window,
+    pub(super) rotary: Spectrum,
 }
 
-pub(crate) enum Window {
+/// How a config says that no layer attends a sliding window.
+pub(super) enum Window {
     Disabled,
     Absent,
 }
 
-pub(crate) enum Spectrum {
+pub(super) enum Spectrum {
     Unscaled,
     Configured,
 }
@@ -51,7 +52,21 @@ struct Fields {
 }
 
 impl Config {
-    pub(crate) fn check<const C: decoder::Config>(&self, document: &Value) -> Result<(), Refusal> {
+    /// Refuses `source` unless its config declares this one of dimensions `C` and it stores
+    /// `projections`, but for the modules `excluded` names.
+    pub(super) fn check<const C: decoder::Config>(
+        &self,
+        source: View<'_>,
+        projections: Projections,
+        excluded: &[&str],
+    ) -> Result<(), Error> {
+        self.fields::<C>(source.config())
+            .map_err(|refusal| refusal.at(source.config_name()))?;
+        projections.admits(source, excluded)
+    }
+
+    /// Refuses a language model's fields other than these of dimensions `C`.
+    pub(super) fn fields<const C: decoder::Config>(&self, document: &Value) -> Result<(), Refusal> {
         let fields: Fields = parse(document)?;
         // Transformers derives an absent `head_dim` from the hidden width.
         let head = fields
@@ -113,113 +128,6 @@ impl Config {
     }
 }
 
-/// The weights a decoder's projections read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Projections {
-    /// BF16 weights as stored.
-    Dense,
-    /// BF16 weights that the load quantizes.
-    AtLoad,
-    /// Weights the checkpoint stores quantized.
-    Stored(Quantization),
-}
-
-impl Projections {
-    /// Refuses `source` unless it holds these weights and its load quantizes them as they need.
-    pub(crate) fn admits(self, source: View<'_>) -> Result<(), Error> {
-        const DECLARED: &str = "config.json:quantization_config";
-        let declared = source
-            .declaration()?
-            .map(QuantConfig::parse)
-            .transpose()
-            .map_err(|refusal| refusal.at(DECLARED))?;
-        let unsupported = |name: &str, reason: String| {
-            Err(Error::Unsupported {
-                name: name.into(),
-                reason,
-            })
-        };
-        let stored = declared.as_ref().map(|declared| declared.quantization);
-        match (self, stored, source.quantization()) {
-            (Self::Dense, None, None) | (Self::AtLoad, None, Some(_)) => return Ok(()),
-            (Self::Stored(compiled), Some(found), None) if compiled == found => {}
-            (_, Some(found), _) => {
-                return unsupported(DECLARED, format!("found {found:?}, compiled {self:?}"));
-            }
-            (Self::Stored(_), None, None) => {
-                return unsupported(DECLARED, format!("found none, compiled {self:?}"));
-            }
-            (_, None, Some(_)) => {
-                return unsupported(
-                    "quantization",
-                    format!("the load quantizes the checkpoint, compiled {self:?}"),
-                );
-            }
-            (Self::AtLoad, None, None) => {
-                return unsupported(
-                    "quantization",
-                    format!("the load reads the checkpoint as stored, compiled {self:?}"),
-                );
-            }
-        }
-        let Some(declared) = declared else {
-            return Ok(());
-        };
-        // A block-scaled head is quantized too; the other forms leave it in BF16.
-        let (excluded, kv_cache): (&[&str], _) = match declared.quantization {
-            Quantization::Fp8Block { .. } => (&[], false),
-            Quantization::Fp8Tensor | Quantization::Fp8Channel => (&["lm_head"], false),
-            Quantization::Nvfp4 { .. } => (&["lm_head"], true),
-        };
-        let found: Vec<_> = declared.excluded.iter().map(String::as_str).collect();
-        fixed("excluded modules", found.as_slice(), excluded)
-            .and_then(|()| fixed("kv_cache_scheme", declared.kv_cache, kv_cache))
-            .map_err(|refusal| refusal.at(DECLARED))
-    }
-}
-
-/// The language model's fields: a nested `text_config`, which takes the whole model's quantization
-/// and tying where it names none, else the document.
-pub(crate) fn language(document: &Value) -> Result<Cow<'_, Value>, Refusal> {
-    let mut text = match document.get("text_config") {
-        None | Some(Value::Null) => return Ok(Cow::Borrowed(document)),
-        Some(Value::Object(text)) => text.clone(),
-        Some(other) => {
-            return Err(Refusal::Invalid(format!(
-                "text_config: expected an object, found {other}"
-            )));
-        }
-    };
-    for field in ["quantization_config", "tie_word_embeddings"] {
-        let outer = document.get(field).filter(|value| !value.is_null());
-        let inner = text.get(field).filter(|value| !value.is_null());
-        if let (Some(outer), None) = (outer, inner) {
-            text.insert(field.to_owned(), outer.clone());
-        }
-    }
-    Ok(Cow::Owned(Value::Object(text)))
-}
-
-/// `checkpoint` with its [`language`] fields as its config: untied where a nested one declares no
-/// tying, as its class defaults.
-pub(crate) fn nested(mut checkpoint: Checkpoint) -> Result<Checkpoint, Error> {
-    const NAME: &str = "config.json";
-    let Some(config) = checkpoint.configs.get_mut(NAME) else {
-        return Ok(checkpoint);
-    };
-    let text = match language(config).map_err(|refusal| refusal.at(NAME))? {
-        Cow::Borrowed(_) => return Ok(checkpoint),
-        Cow::Owned(mut text) => {
-            if let Some(fields) = text.as_object_mut() {
-                fields.entry("tie_word_embeddings").or_insert(false.into());
-            }
-            text
-        }
-    };
-    *config = text;
-    Ok(checkpoint)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +153,7 @@ mod tests {
             window: Window::Absent,
             rotary: Spectrum::Unscaled,
         };
-        let check = |config: &Value| compiled.check::<CONFIG>(config);
+        let check = |config: &Value| compiled.fields::<CONFIG>(config);
         check(&published()).unwrap();
         for (field, value) in [
             ("hidden_size", json!(2048)),

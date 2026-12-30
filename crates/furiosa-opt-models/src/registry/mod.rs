@@ -17,7 +17,7 @@ pub(crate) use diffusion::DIFFUSIONS;
 pub(crate) use encoder::{AUDIO_ENCODERS, VISION_ENCODERS};
 
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::{View, pipeline};
 use crate::models::Options;
 use serde_json::Value;
 
@@ -111,7 +111,7 @@ pub(crate) fn select<Asked: AsRef<Options>, Calls>(
 /// the pipeline of its `model_index.json`.
 fn architectures(source: View<'_>) -> Result<Vec<&str>, Error> {
     let config = source.config();
-    let index = source.document("model_index.json");
+    let index = source.document(pipeline::INDEX);
     let names: Vec<&str> = config["architectures"]
         .as_array()
         .into_iter()

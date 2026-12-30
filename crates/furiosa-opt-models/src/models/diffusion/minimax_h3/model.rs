@@ -5,8 +5,9 @@ use super::packing::{
     AUDIO_TOKENS, Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Packing, VIDEO_TOKENS,
 };
 use super::request::{Prompt, Request};
-use super::{AudioRows, HostParameters, Inputs, VideoRows, audio, denoiser, layout, video};
+use super::{AudioRows, HostParameters, VideoRows, audio, denoiser, layout, video};
 use crate::checkpoint::Checkpoint;
+use crate::checkpoint::config::diffusion::minimax_h3 as config;
 use crate::models::SHARED;
 use crate::models::diffusion::{Input, Latent, Output, Step};
 use crate::registry::erased::HostTensors;
@@ -56,7 +57,7 @@ impl Model {
 
     fn read(checkpoint: &Checkpoint) -> Result<HostParameters, Error> {
         let source = checkpoint.view();
-        HostParameters::from_inputs(source, Inputs::read(source)?)
+        HostParameters::from_inputs(source, config::check(source)?)
     }
 
     pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {

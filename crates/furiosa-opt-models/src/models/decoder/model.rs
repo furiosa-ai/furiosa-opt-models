@@ -86,7 +86,7 @@ impl<const K: Kind> Model<K, host::Storage> {
                 listed,
                 batch_invariant: options.batch_invariant,
                 root: (calls.open)(
-                    config::decoder::nested(checkpoint.clone())?,
+                    config::common::language::nested(checkpoint.clone())?,
                     listed.scope,
                     options.quantization,
                 ),

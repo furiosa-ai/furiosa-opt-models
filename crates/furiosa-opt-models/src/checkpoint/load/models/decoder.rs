@@ -1,7 +1,7 @@
 //! [`Load`] implementations for decoder root structs and config-derived rotary tables.
 
 use crate::Error;
-use crate::checkpoint::config::rotary::Rotary;
+use crate::checkpoint::config::common::rotary::Rotary;
 use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;

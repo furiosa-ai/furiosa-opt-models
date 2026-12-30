@@ -3,7 +3,7 @@
 use super::{occupied, replicate};
 use crate::Error;
 use crate::checkpoint::Host;
-use crate::checkpoint::config::minimax_h3::TextEncoder;
+use crate::checkpoint::config::diffusion::minimax_h3::TextEncoder;
 use crate::checkpoint::transfer::{
     borrow, download, load_device, overwrite, overwrite_host, replace, replace_host, share_host,
     upload,

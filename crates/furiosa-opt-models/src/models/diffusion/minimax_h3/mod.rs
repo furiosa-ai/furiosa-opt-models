@@ -1,7 +1,5 @@
 //! H3 execution on the pipeline's original four-chip device context.
 
-pub(crate) use crate::checkpoint::config::minimax_h3::Inputs;
-
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_std::prelude::*;

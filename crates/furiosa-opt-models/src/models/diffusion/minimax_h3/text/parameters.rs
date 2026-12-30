@@ -2,7 +2,7 @@
 
 use super::{DEFAULT_MAX_TEXT, text};
 use crate::Error;
-use crate::checkpoint::config::minimax_h3::Inputs;
+use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
 use crate::checkpoint::transfer::{replace_host, share_host, stage};
 use crate::checkpoint::{Host, Load, Loader, Storage};
 

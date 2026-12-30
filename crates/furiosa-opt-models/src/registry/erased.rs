@@ -131,9 +131,10 @@ mod tests {
     use crate::Error;
     use crate::checkpoint::Checkpoint;
     use crate::tensor::{Dtype, Tensor};
+    use furiosa_opt_kernels::tensor::quantization::{Quantization, Scaled, Shape};
     use furiosa_opt_std::prelude::*;
 
-    axes![Width = 8];
+    axes![Width = 8, Height = 8];
     type Leaf = HbmTensor<f32, m![1], m![Width]>;
 
     impl Arguments for () {
@@ -193,5 +194,61 @@ mod tests {
         ));
         drop(next);
         model.overwrite(&mut device, (&staged).into())
+    }
+
+    /// A write that fails tears the weights, which then refuse every use; a replacement that fails
+    /// leaves the weights it was built from as they were.
+    #[test]
+    fn refuses_weights_a_failed_write_tore() -> Result<(), Error> {
+        type Channels = Scaled<
+            HbmTensor<f8e4m3, m![1], m![Height, Width]>,
+            HbmTensor<f32, m![1], m![Height]>,
+            { Quantization::Fp8Channel },
+            Shape<m![Width], m![Height]>,
+        >;
+        let stored = |bytes: Vec<u8>, shape: [usize; 2], dtype| {
+            Tensor::<host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)
+        };
+        let scales =
+            |scale: f32| stored(scale.to_le_bytes().repeat(Height::SIZE), [8, 1], Dtype::F32);
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let tensors = BTreeMap::from([
+            (
+                "weight".to_owned(),
+                stored(vec![1; 64], [8, 8], Dtype::F8E4M3)?,
+            ),
+            ("weight_scale".to_owned(), scales(1.0)?),
+        ]);
+        let checkpoint = Checkpoint {
+            tensors: tensors.clone(),
+            ..Default::default()
+        };
+        let mut parameters =
+            Parameters::<Channels>::new(checkpoint, "", None).to_device(&mut device)?;
+        let mut refused = tensors.clone();
+        refused.insert("weight_scale".into(), scales(0.0)?);
+        assert!(matches!(
+            parameters.replace(Some(&mut device), (&refused).into()),
+            Err(Error::InvalidData { name, .. }) if name == "weight_scale"
+        ));
+        parameters.loaded()?;
+        assert!(matches!(
+            parameters.overwrite(&mut device, (&refused).into()),
+            Err(Error::InvalidData { name, .. }) if name == "weight_scale"
+        ));
+        let torn = |error: Option<Error>| {
+            matches!(error, Some(Error::Device(furiosa_opt_std::Error::Poisoned)))
+        };
+        assert!(torn(parameters.loaded().err()));
+        assert!(torn(parameters.to_host(Some(&mut device)).err()));
+        assert!(torn(
+            parameters
+                .replace(Some(&mut device), (&tensors).into())
+                .err()
+        ));
+        assert!(torn(
+            parameters.overwrite(&mut device, (&tensors).into()).err()
+        ));
+        Ok(())
     }
 }

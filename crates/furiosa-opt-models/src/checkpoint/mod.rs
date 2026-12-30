@@ -25,6 +25,7 @@ mod tuple;
 
 pub(crate) mod config;
 pub(crate) mod load;
+pub(crate) mod pipeline;
 pub(crate) mod quantization;
 pub(crate) mod transfer;
 
@@ -46,9 +47,6 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, TensorView, host};
-
-/// The document that makes a folder a pipeline's.
-const PIPELINE: &str = "model_index.json";
 
 /// The configs and stored tensors of one model or pipeline, as plain data.
 #[derive(Clone, Default)]
@@ -100,7 +98,7 @@ pub fn configs(dir: impl AsRef<Path>) -> Result<BTreeMap<String, Value>, Error> 
             .flat_map(|folder| {
                 ["config.json", "metadata.json"].map(|name| format!("{folder}/{name}"))
             })
-            .chain([PIPELINE.to_owned()])
+            .chain([pipeline::INDEX.to_owned()])
             .collect(),
     };
     names
@@ -184,7 +182,7 @@ fn components(dir: &Path) -> Result<Option<Vec<String>>, Error> {
         });
         Ok(nested.collect::<Result<Vec<_>, Error>>()?.concat())
     }
-    match dir.join(PIPELINE).try_exists()? {
+    match dir.join(pipeline::INDEX).try_exists()? {
         true => below(dir, "").map(Some),
         false => Ok(None),
     }
@@ -675,5 +673,29 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A bare infinity is an infinite float wherever a value stands, and one inside text or a
+    /// longer word is no number; a bare `NaN` is refused.
+    #[test]
+    fn reads_the_infinities_python_writes() {
+        let read = |text: &str| parse_json(text.as_bytes());
+        let floats = |value: &Value| super::config::parse::<Vec<f64>>(value).unwrap();
+        let found = read(r#"{"a": [-Infinity, 1.5, Infinity ], "b":Infinity}"#).unwrap();
+        assert_eq!(floats(&found["a"]), [f64::NEG_INFINITY, 1.5, f64::INFINITY]);
+        assert_eq!(super::config::parse::<f64>(&found["b"]), Ok(f64::INFINITY));
+        let text = r#"{"Infinity": "-Infinity, \"Infinity\"", "b": ["Infinity"]}"#;
+        let expected = json!({"Infinity": "-Infinity, \"Infinity\"", "b": ["Infinity"]});
+        assert_eq!(read(text).unwrap(), expected);
+        for refused in [
+            "NaN",
+            "[NaN]",
+            "[Infinity2]",
+            "[+Infinity]",
+            "[--Infinity]",
+            "{Infinity: 1}",
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
     }
 }

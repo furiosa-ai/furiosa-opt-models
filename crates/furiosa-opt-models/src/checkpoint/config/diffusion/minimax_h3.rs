@@ -1,9 +1,9 @@
-//! What the documents of a MiniMax H3 pipeline must declare, and where its components lie.
+//! What the documents of a MiniMax H3 pipeline must declare.
 
-use super::{Refusal, fixed, parse, positive};
 use crate::Error;
 use crate::checkpoint::View;
-use crate::models::diffusion::minimax_h3::video::tiling;
+use crate::checkpoint::config::{Refusal, fixed, parse, positive};
+use crate::checkpoint::pipeline::{self, Component, INDEX};
 use furiosa_opt_kernels::kernels::attention::flash;
 use furiosa_opt_kernels::kernels::convolution::frames::Stereo;
 use furiosa_opt_kernels::kernels::linear::modulation;
@@ -14,10 +14,17 @@ use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::Value;
 use std::num::NonZeroUsize;
-use std::path::{Component as PathComponent, Path};
 
-/// The pipeline's own document, which declares its components.
-const INDEX: &str = "model_index.json";
+/// The channels of a video latent.
+pub(crate) const LATENT_CHANNELS: usize = 24;
+/// Pixels a side of one tile that the video decoder decodes, and those it shares with the next.
+pub(crate) const TILE_SIZE: usize = 256;
+pub(crate) const MIN_OVERLAP: usize = 64;
+/// Frames of one clip that the video decoder decodes.
+pub(crate) const CLIP_FRAMES: usize = 17;
+/// Pixels a side and frames of one latent.
+pub(crate) const SPATIAL_RATIO: usize = 16;
+pub(crate) const TEMPORAL_RATIO: usize = 4;
 
 /// The shifts of the noise schedules, which the pipeline declares instead of a scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -140,7 +147,7 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
             read.ffn_hidden_size,
             transformer::Expanded::SIZE,
         ),
-        ("latents_dim", read.latents_dim, tiling::LATENT_SHAPE[1]),
+        ("latents_dim", read.latents_dim, LATENT_CHANNELS),
         (
             "audio_latents_dim",
             read.audio_latents_dim,
@@ -289,7 +296,7 @@ impl TextEncoder {
 }
 
 /// Checks the video wrapper's config and reads its latent statistics.
-fn video(config: &Value) -> Result<Statistics<24>, Refusal> {
+fn video(config: &Value) -> Result<Statistics<LATENT_CHANNELS>, Refusal> {
     #[derive(Deserialize)]
     struct Wrapper {
         latent_channels: usize,
@@ -298,14 +305,14 @@ fn video(config: &Value) -> Result<Statistics<24>, Refusal> {
         vae_clip_length: usize,
     }
     let read: Wrapper = parse(config)?;
-    fixed("latent_channels", read.latent_channels, 24)?;
-    fixed("vae_tile_size", read.vae_tile_size, tiling::TILE_SIZE)?;
+    fixed("latent_channels", read.latent_channels, LATENT_CHANNELS)?;
+    fixed("vae_tile_size", read.vae_tile_size, TILE_SIZE)?;
     fixed(
         "vae_tile_overlap_min",
         read.vae_tile_overlap_min,
-        tiling::MIN_OVERLAP,
+        MIN_OVERLAP,
     )?;
-    fixed("vae_clip_length", read.vae_clip_length, tiling::CLIP_FRAMES)?;
+    fixed("vae_clip_length", read.vae_clip_length, CLIP_FRAMES)?;
     Statistics::read(config)
 }
 
@@ -337,9 +344,9 @@ fn video_source(config: &Value) -> Result<(), Refusal> {
     }
     let read: Source = parse(config)?;
     fixed("use_vit_decoder", read.use_vit_decoder, true)?;
-    fixed("embed_dim", read.embed_dim, tiling::LATENT_SHAPE[1])?;
-    fixed("vae_ratio", read.vae_ratio, tiling::SPATIAL_RATIO)?;
-    fixed("vae_ratio_t", read.vae_ratio_t, tiling::TEMPORAL_RATIO)?;
+    fixed("embed_dim", read.embed_dim, LATENT_CHANNELS)?;
+    fixed("vae_ratio", read.vae_ratio, SPATIAL_RATIO)?;
+    fixed("vae_ratio_t", read.vae_ratio_t, TEMPORAL_RATIO)?;
     fixed("pixel_norm_type", read.pixel_norm_type.as_str(), "imagenet")?;
     fixed("quantization_config", read.quantization_config, None)?;
     let decoder = read.vit_decoder_kwargs;
@@ -416,25 +423,6 @@ fn audio_source(document: &Value) -> Result<(), Refusal> {
     checked().map_err(|refusal: Refusal| refusal.under("metadata.kwargs"))
 }
 
-/// A component's folder and weight prefix in the checkpoint, both from the checkpoint root and with
-/// the wrapper's `source_path`, if any, under the folder.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Component {
-    /// The folder of the wrapper's documents.
-    folder: String,
-    /// The folder of the weights and the documents beside them.
-    weights: String,
-    /// The prefix of the weights' tensor names.
-    pub(crate) prefix: String,
-}
-
-impl Component {
-    /// The document that configures the wrapper.
-    pub(crate) fn config_name(&self) -> String {
-        format!("{}/config.json", self.folder)
-    }
-}
-
 /// The components, resolved from the index declarations and the wrapper configs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -451,47 +439,44 @@ pub(crate) struct Inputs {
     /// The transformer's rotary base.
     pub(crate) rope_theta: f32,
     pub(crate) text_encoder: TextEncoder,
-    pub(crate) video: Statistics<24>,
+    pub(crate) video: Statistics<LATENT_CHANNELS>,
     pub(crate) audio: Statistics<32>,
     pub(crate) layout: Layout,
 }
 
-impl Inputs {
-    /// Checks the pipeline index, each component's `config.json`, and the documents beside the
-    /// video and audio weights.
-    pub(crate) fn read(source: View<'_>) -> Result<Self, Error> {
-        let layout = Layout {
-            transformer: component(source, "transformer", "MiniMaxH3DiTModel")?,
-            text_encoder: component(source, "text_encoder", "MiniMaxH3Qwen3VLHFEncoder")?,
-            video_vae: component(source, "video_vae", "MiniMaxH3VideoVAE")?,
-            audio_vae: component(source, "audio_vae", "MiniMaxH3AudioVAE")?,
-        };
-        let inputs = Self {
-            shifts: checked(source, INDEX, shifts)?,
-            rope_theta: checked(source, &layout.transformer.config_name(), transformer)?,
-            text_encoder: checked(
-                source,
-                &layout.text_encoder.config_name(),
-                TextEncoder::read,
-            )?,
-            video: checked(source, &layout.video_vae.config_name(), video)?,
-            audio: checked(source, &layout.audio_vae.config_name(), audio)?,
-            layout,
-        };
-        let weights = |component: &Component, name: &str| format!("{}/{name}", component.weights);
-        let layout = &inputs.layout;
-        checked(
+/// Checks the pipeline index, each component's `config.json`, and the documents beside the video and
+/// audio weights.
+pub(crate) fn check(source: View<'_>) -> Result<Inputs, Error> {
+    let layout = Layout {
+        transformer: Component::read(source, "transformer", "MiniMaxH3DiTModel")?,
+        text_encoder: Component::read(source, "text_encoder", "MiniMaxH3Qwen3VLHFEncoder")?,
+        video_vae: Component::read(source, "video_vae", "MiniMaxH3VideoVAE")?,
+        audio_vae: Component::read(source, "audio_vae", "MiniMaxH3AudioVAE")?,
+    };
+    let inputs = Inputs {
+        shifts: checked(source, INDEX, shifts)?,
+        rope_theta: checked(source, &layout.transformer.config_name(), transformer)?,
+        text_encoder: checked(
             source,
-            &weights(&layout.video_vae, "config.json"),
-            video_source,
-        )?;
-        checked(
-            source,
-            &weights(&layout.audio_vae, "metadata.json"),
-            audio_source,
-        )?;
-        Ok(inputs)
-    }
+            &layout.text_encoder.config_name(),
+            TextEncoder::read,
+        )?,
+        video: checked(source, &layout.video_vae.config_name(), video)?,
+        audio: checked(source, &layout.audio_vae.config_name(), audio)?,
+        layout,
+    };
+    let layout = &inputs.layout;
+    checked(
+        source,
+        &layout.video_vae.weights_name("config.json"),
+        video_source,
+    )?;
+    checked(
+        source,
+        &layout.audio_vae.weights_name("metadata.json"),
+        audio_source,
+    )?;
+    Ok(inputs)
 }
 
 /// What `read` takes from the document `name`.
@@ -500,108 +485,18 @@ fn checked<T>(
     name: &str,
     read: fn(&Value) -> Result<T, Refusal>,
 ) -> Result<T, Error> {
-    read(object(source, name)?).map_err(|refusal| refusal.at(name))
+    read(pipeline::object(source, name)?).map_err(|refusal| refusal.at(name))
 }
 
-fn component(source: View<'_>, name: &str, class: &str) -> Result<Component, Error> {
-    let key = format!("{INDEX}:{name}");
-    let value = object(source, INDEX)?
-        .get(name)
-        .filter(|v| !v.is_null())
-        .ok_or_else(|| Error::Missing(vec![key.clone()]))?;
-    let array = value
-        .as_array()
-        .ok_or_else(|| invalid_load(&key, "expected a component declaration array"))?;
-    if array.iter().all(Value::is_null) {
-        return Err(Error::Missing(vec![key]));
-    }
-    let folder = match array.as_slice() {
-        [Value::String(_), Value::String(found)] if found == class => name,
-        [Value::String(_), Value::String(found), Value::Object(spec)] if found == class => spec
-            .get("subfolder")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_load(&key, "modular component requires a string subfolder"))?,
-        [Value::String(_), Value::String(found), ..] if found != class => {
-            return Err(invalid_load(
-                &key,
-                format!("expected {class}, found {found}"),
-            ));
-        }
-        _ => {
-            return Err(invalid_load(
-                &key,
-                "expected [library, class] or [library, class, {subfolder}]",
-            ));
-        }
-    };
-    single_entry(folder, &key)?;
-    let config_name = format!("{folder}/config.json");
-    let subfolder = object(source, &config_name)?
-        .get("source_path")
-        .map(|value| {
-            let name = format!("{config_name}:source_path");
-            let entry = value
-                .as_str()
-                .ok_or_else(|| invalid_load(&name, "expected one filename"))?;
-            single_entry(entry, &name)?;
-            Ok::<_, Error>(entry)
-        })
-        .transpose()?;
-    let nested = |separator: &str| {
-        subfolder.map_or_else(
-            || folder.to_owned(),
-            |subfolder| format!("{folder}{separator}{subfolder}"),
-        )
-    };
-    Ok(Component {
-        folder: folder.to_owned(),
-        weights: nested("/"),
-        prefix: nested("."),
-    })
-}
-
-fn single_entry(entry: &str, name: &str) -> Result<(), Error> {
-    let mut components = Path::new(entry).components();
-    if !matches!(components.next(), Some(PathComponent::Normal(_)))
-        || components.next().is_some()
-        || Path::new(entry)
-            .file_name()
-            .is_none_or(|file| file != entry)
-    {
-        return Err(invalid_load(
-            name,
-            "expected one normal filename, without parent, absolute or nested paths",
-        ));
-    }
-    Ok(())
-}
-
-/// The document `name` of `source`, refused unless it is an object.
-fn object<'a>(source: View<'a>, name: &str) -> Result<&'a Value, Error> {
-    let document = source
-        .document(name)
-        .ok_or_else(|| Error::Missing(vec![name.to_owned()]))?;
-    if !document.is_object() {
-        return Err(invalid_load(name, "expected a configuration object"));
-    }
-    Ok(document)
-}
-
-fn invalid_load(name: &str, reason: impl Into<String>) -> Error {
-    Error::InvalidData {
-        name: name.into(),
-        reason: reason.into(),
-    }
-}
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::checkpoint::Checkpoint;
     use serde_json::json;
     use std::fmt::Debug;
 
     /// Synthetic configuration values only: no weights, outputs or captured latent statistics.
-    fn documents() -> Checkpoint {
+    pub(crate) fn documents() -> Checkpoint {
         let index = json!({
             "_class_name": "MiniMaxH3Pipeline",
             "_minimax_h3": {"schema_version": 1, "partition": "fl2va",
@@ -664,7 +559,7 @@ mod tests {
     fn edited(name: &str, edit: impl FnOnce(&mut Value)) -> Result<Inputs, Error> {
         let mut checkpoint = documents();
         edit(checkpoint.configs.get_mut(name).unwrap());
-        Inputs::read(checkpoint.view())
+        check(checkpoint.view())
     }
 
     /// Moves the document `from` of `checkpoint` to `to`.
@@ -887,7 +782,7 @@ mod tests {
     /// The published pipeline gives each component's weights under the folder that stores them.
     #[test]
     fn reads_the_weights_at_their_stored_prefixes() {
-        let inputs = Inputs::read(documents().view()).unwrap();
+        let inputs = check(documents().view()).unwrap();
         let layout = &inputs.layout;
         assert_eq!(layout.transformer.prefix, "transformer");
         assert_eq!(layout.text_encoder.prefix, "text_encoder");
@@ -914,7 +809,7 @@ mod tests {
         for name in documents().configs.keys() {
             let mut checkpoint = documents();
             checkpoint.configs.remove(name);
-            let error = Inputs::read(checkpoint.view()).unwrap_err();
+            let error = check(checkpoint.view()).unwrap_err();
             assert!(matches!(error, Error::Missing(_)));
             assert_eq!(&error_name(error), name);
         }
@@ -984,7 +879,7 @@ mod tests {
         ] {
             checkpoint.configs.get_mut(name).unwrap()[key] = value;
         }
-        let inputs = Inputs::read(checkpoint.view()).unwrap();
+        let inputs = check(checkpoint.view()).unwrap();
         assert_eq!(inputs.layout.video_vae.prefix, "video.weights");
         assert_eq!(inputs.layout.audio_vae.prefix, "audio_vae.weights");
         // Metadata beside the wrapper does not stand in for the one beside the weights.
@@ -993,7 +888,7 @@ mod tests {
             "audio_vae/weights/metadata.json",
             "audio_vae/metadata.json",
         );
-        let error = Inputs::read(checkpoint.view()).unwrap_err();
+        let error = check(checkpoint.view()).unwrap_err();
         assert!(matches!(error, Error::Missing(_)));
         assert_eq!(error_name(error), "audio_vae/weights/metadata.json");
     }

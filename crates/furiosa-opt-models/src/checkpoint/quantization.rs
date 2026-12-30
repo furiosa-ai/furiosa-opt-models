@@ -17,7 +17,7 @@ use furiosa_opt_kernels::tensor::quantization::{CodePanels, PANEL, ScalePanels};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
-use super::config::quantization::QuantConfig;
+use super::config::common::quantization::QuantConfig;
 use super::{Checkpoint, Children, Loader, Reader, View};
 use crate::Error;
 use crate::tensor::{Dtype, TensorView};

@@ -2,7 +2,9 @@
 //! embedding width, the position table, a merged patch of 3 x 16 x 16 pixels pooled 3 x 3, and the
 //! audio frame.
 
-use super::{Refusal, fixed, parse};
+use crate::Error;
+use crate::checkpoint::View;
+use crate::checkpoint::config::{Refusal, fixed, parse};
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
     Embed, Positions, Samples, Text,
 };
@@ -38,7 +40,12 @@ struct Audio {
     rms_norm_eps: f64,
 }
 
-pub(crate) fn gemma4_unified(config: &Value) -> Result<(), Refusal> {
+/// Checks the widths of a Gemma 4 checkpoint's media paths.
+pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
+    fields(source.config()).map_err(|refusal| refusal.at(source.config_name()))
+}
+
+fn fields(config: &Value) -> Result<(), Refusal> {
     let Config {
         model_type,
         text_config: text,
@@ -78,4 +85,41 @@ pub(crate) fn gemma4_unified(config: &Value) -> Result<(), Refusal> {
         1e-6,
     )?;
     fixed("audio_config.rms_norm_eps", audio.rms_norm_eps as f32, 1e-6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check;
+    use crate::Error;
+    use crate::checkpoint::Checkpoint;
+    use serde_json::json;
+
+    /// The encoder serves a checkpoint of its widths, and refuses one of other widths.
+    #[test]
+    fn reads_a_config_of_its_widths() {
+        let config = |hidden: usize| -> Checkpoint {
+            Checkpoint {
+                configs: [(
+                    "config.json".into(),
+                    json!({
+                        "model_type": "gemma4_unified",
+                        "text_config": {"hidden_size": hidden},
+                        "vision_config": {
+                            "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
+                            "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
+                        },
+                        "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
+                    }),
+                )]
+                .into(),
+                ..Default::default()
+            }
+        };
+        check(config(3840).view()).unwrap();
+        let other = check(config(2560).view());
+        assert!(
+            matches!(&other, Err(Error::Unsupported { name, .. }) if name == "config.json"),
+            "{other:?}"
+        );
+    }
 }
