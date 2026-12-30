@@ -203,10 +203,9 @@ where
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
-    decoder::Adapter<C, N, Dram>:
-        Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    decoder::Terms<C, Dram>: Transfer<In<Dram> = decoder::Terms<C, Dram>> + Send + Sync + 'static,
+    <decoder::Terms<C, Dram> as Transfer>::In<Storage>: Load,
+    <decoder::Terms<C, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D: Module<
@@ -269,10 +268,9 @@ where
     [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Values<C>>, Output = ()>,
-    decoder::Adapter<C, N, Dram>:
-        Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    decoder::Terms<C, Dram>: Transfer<In<Dram> = decoder::Terms<C, Dram>> + Send + Sync + 'static,
+    <decoder::Terms<C, Dram> as Transfer>::In<Storage>: Load,
+    <decoder::Terms<C, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D: Module<
