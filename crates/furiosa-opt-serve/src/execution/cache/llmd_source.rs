@@ -46,7 +46,7 @@ impl LlmdEventPublisher {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name(format!(
-                "opt-serve-kv-events-{pod_id}-{}",
+                "furiosa-opt-serve-kv-events-{pod_id}-{}",
                 initial.data_parallel_rank
             ))
             .spawn(move || {

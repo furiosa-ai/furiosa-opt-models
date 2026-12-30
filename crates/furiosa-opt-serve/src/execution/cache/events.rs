@@ -65,7 +65,7 @@ struct JournalState {
     batches: VecDeque<PrefixEventBatch>,
 }
 
-/// Framework-neutral event cursor for one opt-serve data-parallel group.
+/// Framework-neutral event cursor for one furiosa-opt-serve data-parallel group.
 ///
 /// The event journal is only a bounded replay buffer. The authoritative snapshot
 /// is rebuilt from the PrefixIndex under `PagedCacheInner`'s mutex, so it does not

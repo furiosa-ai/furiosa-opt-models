@@ -22,7 +22,7 @@ with warnings.catch_warnings():
 from furiosa_opt_serve_ray.lifecycle import mark_prefill_completed_on_first_output
 from furiosa_opt_serve_ray.registry import create_worker_sequence_event_publisher
 from furiosa_opt_serve_ray.request_router import (
-    OptServeKVRequestRouter,
+    FuriosaOptServeKVRequestRouter,
     selection_worker_id,
 )
 
@@ -177,7 +177,7 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
             _Replica(SimpleNamespace(unique_id="replica-a")),
             _Replica(SimpleNamespace(unique_id="replica-b")),
         ]
-        router = OptServeKVRequestRouter.__new__(OptServeKVRequestRouter)
+        router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
         recorder = _RecordingSelectionService(service)
         router._service = recorder
         router._registry = _Registry(workers)

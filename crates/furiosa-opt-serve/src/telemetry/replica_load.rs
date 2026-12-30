@@ -1,4 +1,4 @@
-//! Queue, token, and KV-cache load semantics for the opt-serve exporter.
+//! Queue, token, and KV-cache load semantics exported by furiosa-opt-serve.
 
 include!(concat!(env!("OUT_DIR"), "/replica_load_metric_names.rs"));
 

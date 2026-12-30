@@ -1,4 +1,4 @@
-"""Ray actor registry for opt-serve KV event and renderer endpoints."""
+"""Ray actor registry for furiosa-opt-serve KV event and renderer endpoints."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ class _KVEventSourceRegistry:
             "dp_rank",
         )
         if not replica_id or any(key not in metadata for key in required):
-            raise ValueError("replica ID and complete opt-serve KV event metadata are required")
+            raise ValueError(
+                "replica ID and complete furiosa-opt-serve KV event metadata are required"
+            )
         if not all(
             isinstance(metadata[name], str) and metadata[name]
             for name in ("api_base_url", "model_name", "checkpoint_identity")
@@ -33,7 +35,7 @@ class _KVEventSourceRegistry:
             raise ValueError("API base URL and model name must be nonempty strings")
         parsed = urlsplit(metadata["api_base_url"])
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("opt-serve API base URL must be absolute HTTP(S)")
+            raise ValueError("furiosa-opt-serve API base URL must be absolute HTTP(S)")
         for name in ("event_endpoint", "replay_endpoint", "worker_sequence_endpoint"):
             endpoint = urlsplit(metadata[name])
             if endpoint.scheme != "tcp" or not endpoint.netloc:
@@ -97,7 +99,7 @@ async def register_replica_kv_event_source(
     dp_rank: int = 0,
     namespace: str,
 ) -> None:
-    """Register the endpoint metadata for one live opt-serve replica."""
+    """Register the endpoint metadata for one live furiosa-opt-serve replica."""
 
     import ray
 
@@ -154,12 +156,12 @@ def create_worker_sequence_event_publisher(
     dp_rank: int = 0,
     bind_endpoint: str = "tcp://*:*",
 ) -> Any:
-    """Create Dynamo's native worker lifecycle publisher for this replica."""
+    """Create AI-Dynamo's native worker lifecycle publisher for this replica."""
 
     try:
         from dynamo.llm import WorkerSequenceEventPublisher
     except ImportError as error:
-        raise RuntimeError("install furiosa-opt-serve-ray[serve] with ai-dynamo==1.8.0") from error
+        raise RuntimeError("install furiosa-opt-serve-ray with ai-dynamo==1.8.0") from error
     from .request_router import selection_worker_id
 
     return WorkerSequenceEventPublisher(

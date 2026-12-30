@@ -1,4 +1,4 @@
-"""Ray Serve adapter for opt-serve's exact native KV prefix events."""
+"""Ray Serve adapter for furiosa-opt-serve's exact native KV prefix events."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ try:
 except ImportError:  # Keep package metadata and parser imports usable without Ray.
 
     class RequestRouter:
-        """Import-time stub; deployments require the pinned optional Ray extra."""
+        """Import-time stub; deployments require the declared Ray runtime dependency."""
 
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ def replica_key(replica: Any) -> str:
 
 
 def selection_worker_id(replica_id: str) -> int:
-    """Map an incarnation ID to a stable Dynamo worker ID."""
+    """Map an incarnation ID to a stable AI-Dynamo worker ID."""
 
     digest = hashlib.blake2b(replica_id.encode(), digest_size=8).digest()
     return int.from_bytes(digest, byteorder="big", signed=False)
@@ -67,7 +67,7 @@ def _post_json(
     with urllib.request.urlopen(request, timeout=timeout_s) as response:
         value = json.loads(response.read())
     if not isinstance(value, dict):
-        raise ValueError("opt-serve tokenization response must be an object")
+        raise ValueError("furiosa-opt-serve tokenization response must be an object")
     return value
 
 
@@ -75,21 +75,21 @@ def _cache_salt_identity(cache_salt: str) -> tuple[str, str]:
     try:
         value = json.loads(cache_salt)
     except json.JSONDecodeError as error:
-        raise ValueError("opt-serve returned an invalid canonical cache salt") from error
+        raise ValueError("furiosa-opt-serve returned an invalid canonical cache salt") from error
     if (
         not isinstance(value, list)
         or len(value) != 2
         or any(not isinstance(part, str) for part in value)
     ):
-        raise ValueError("opt-serve cache salt must encode checkpoint identity and tenant")
+        raise ValueError("furiosa-opt-serve cache salt must encode checkpoint identity and tenant")
     return value[0], value[1]
 
 
-class OptServeKVRequestRouter(RequestRouter):
-    """Route to opt-serve replicas through Dynamo's upstream SelectionService.
+class FuriosaOptServeKVRequestRouter(RequestRouter):
+    """Route to furiosa-opt-serve replicas through AI-Dynamo's SelectionService.
 
     This adapter supplies canonical token IDs and source lifecycle metadata;
-    Dynamo owns prefix hashing, overlap scoring, load scoring, and reservation.
+    AI-Dynamo owns prefix hashing, overlap scoring, load scoring, and reservation.
     The deployment passes one standard Chat Completions object as ``request``.
     """
 
@@ -114,9 +114,7 @@ class OptServeKVRequestRouter(RequestRouter):
         try:
             from dynamo.llm import SelectionService
         except ImportError as error:
-            raise RuntimeError(
-                "install furiosa-opt-serve-ray[serve] with ai-dynamo==1.8.0"
-            ) from error
+            raise RuntimeError("install furiosa-opt-serve-ray with ai-dynamo==1.8.0") from error
         import ray
 
         self._service = SelectionService(
@@ -148,12 +146,18 @@ class OptServeKVRequestRouter(RequestRouter):
         }
         await self._registry.prune.remote(list(current))
         if not current:
-            raise RuntimeError("no candidate opt-serve replicas have registered KV event sources")
+            raise RuntimeError(
+                "no candidate furiosa-opt-serve replicas have registered KV event sources"
+            )
         for _, (_, metadata) in current.items():
             if metadata["model_name"] != self._model_name:
-                raise RuntimeError("Ray candidates disagree with the configured opt-serve model")
+                raise RuntimeError(
+                    "Ray candidates disagree with the configured furiosa-opt-serve model"
+                )
             if int(metadata["dp_rank"]) != 0:
-                raise RuntimeError("Ray KV-aware routing supports opt-serve data_parallel_size=1")
+                raise RuntimeError(
+                    "Ray KV-aware routing supports furiosa-opt-serve data_parallel_size=1"
+                )
         if len({metadata["checkpoint_identity"] for _, metadata in current.values()}) != 1:
             raise RuntimeError("Ray candidates must serve the same pinned checkpoint identity")
 
@@ -174,7 +178,9 @@ class OptServeKVRequestRouter(RequestRouter):
                 if worker_id is None:
                     worker_id = selection_worker_id(replica_id)
                     if worker_id in ids or worker_id in self._worker_ids.values():
-                        raise RuntimeError("Ray replica IDs produced a Dynamo worker ID collision")
+                        raise RuntimeError(
+                            "Ray replica IDs produced an AI-Dynamo worker ID collision"
+                        )
                     self._worker_ids[replica_id] = worker_id
                 ids.add(worker_id)
                 if self._worker_metadata.get(replica_id) == metadata:
@@ -220,11 +226,11 @@ class OptServeKVRequestRouter(RequestRouter):
             body = pending_request.args[0]
         if not isinstance(body, Mapping):
             raise ValueError(
-                "Ray opt-serve routing requires a Chat Completions mapping in `request`"
+                "Ray furiosa-opt-serve routing requires a Chat Completions mapping in `request`"
             )
         if body.get("stream") is not True:
             raise ValueError(
-                "Ray opt-serve KV routing requires streaming responses for "
+                "Ray furiosa-opt-serve KV routing requires streaming responses for "
                 "token-load lifecycle tracking"
             )
 
@@ -246,13 +252,13 @@ class OptServeKVRequestRouter(RequestRouter):
                     or not tokens
                     or any(not isinstance(token, int) or token < 0 for token in tokens)
                 ):
-                    raise ValueError("opt-serve returned invalid prompt token IDs")
+                    raise ValueError("furiosa-opt-serve returned invalid prompt token IDs")
                 if not isinstance(salt, str) or not salt:
-                    raise ValueError("opt-serve returned an empty cache salt")
+                    raise ValueError("furiosa-opt-serve returned an empty cache salt")
                 checkpoint_identity, tenant = _cache_salt_identity(salt)
                 if checkpoint_identity != metadata["checkpoint_identity"]:
                     raise ValueError(
-                        "opt-serve cache salt disagrees with registered checkpoint identity"
+                        "furiosa-opt-serve cache salt disagrees with registered checkpoint identity"
                     )
                 if any(
                     worker["checkpoint_identity"] != checkpoint_identity
@@ -263,15 +269,21 @@ class OptServeKVRequestRouter(RequestRouter):
                 if request_tenant is None:
                     request_tenant = "default"
                 if not isinstance(request_tenant, str) or tenant != request_tenant:
-                    raise ValueError("opt-serve cache salt disagrees with the request tenant")
+                    raise ValueError(
+                        "furiosa-opt-serve cache salt disagrees with the request tenant"
+                    )
                 self._prepared[request_id] = (tuple(tokens), salt, dict(body))
                 while len(self._prepared) > 4096:
                     self._prepared.popitem(last=False)
                 return tokens, salt, dict(body)
             except Exception as error:
                 last_error = error
-                logger.warning("opt-serve prompt renderer %s failed", replica_id, exc_info=True)
-        raise RuntimeError("no live opt-serve replica could render the request") from last_error
+                logger.warning(
+                    "furiosa-opt-serve prompt renderer %s failed", replica_id, exc_info=True
+                )
+        raise RuntimeError(
+            "no live furiosa-opt-serve replica could render the request"
+        ) from last_error
 
     async def choose_replicas(
         self,
@@ -281,7 +293,7 @@ class OptServeKVRequestRouter(RequestRouter):
         if not candidate_replicas:
             return []
         if pending_request is None:
-            raise ValueError("KV-aware opt-serve routing requires a pending request")
+            raise ValueError("KV-aware furiosa-opt-serve routing requires a pending request")
 
         current = await self._sync_workers(candidate_replicas)
         internal_id = str(pending_request.metadata.internal_request_id)
@@ -341,7 +353,7 @@ class OptServeKVRequestRouter(RequestRouter):
         )
         chosen_replica = current[chosen_replica_id][0]
         # Ray passes RequestRouter kwargs to the selected Serve deployment. The
-        # backend wrapper consumes these only for the private opt-serve route.
+        # backend wrapper consumes these only for the private furiosa-opt-serve route.
         pending_request.kwargs["request_token_ids"] = token_ids
         pending_request.kwargs["cache_salt"] = cache_salt
         pending_request.kwargs["opt_serve_selection_id"] = internal_id
@@ -360,7 +372,7 @@ class OptServeKVRequestRouter(RequestRouter):
         try:
             await self._service.free_reservation(request_id)
         except Exception:
-            logger.exception("could not free abandoned Dynamo reservation %s", request_id)
+            logger.exception("could not free abandoned AI-Dynamo reservation %s", request_id)
 
     def on_request_completed(self, replica_id: Any, internal_request_id: str) -> None:
         request_id = str(internal_request_id)
@@ -373,11 +385,11 @@ class OptServeKVRequestRouter(RequestRouter):
             task = asyncio.ensure_future(self._service.free_reservation(request_id))
             task.add_done_callback(_log_task_error)
         except RuntimeError:
-            logger.exception("could not schedule Dynamo reservation cleanup")
+            logger.exception("could not schedule AI-Dynamo reservation cleanup")
 
 
 def _log_task_error(task: asyncio.Task[Any]) -> None:
     try:
         task.result()
     except Exception:
-        logger.exception("Dynamo request reservation cleanup failed")
+        logger.exception("AI-Dynamo request reservation cleanup failed")

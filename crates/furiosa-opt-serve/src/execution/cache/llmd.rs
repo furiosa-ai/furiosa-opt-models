@@ -493,7 +493,9 @@ mod tests {
             block_size: 2,
         });
         let encoded = encode_batch(1.5, &[event], 0, [0x5a; 16], EventWireProfile::Llmd).unwrap();
-        let expected = decode_hex(include_str!("../../../testdata/llmd-v1.1-vllm-event.hex"));
+        let expected = decode_hex(include_str!(
+            "../../../tests/fixtures/llmd-v1.1-vllm-event.hex"
+        ));
         assert_eq!(encoded, expected);
     }
 

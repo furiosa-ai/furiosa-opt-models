@@ -1,51 +1,51 @@
 # furiosa-opt-serve-ray
 
-`furiosa-opt-serve-ray` is an optional plain Ray Serve `RequestRouter` for opt-serve replicas. It sends canonical prompt token IDs and cache identity to NVIDIA AI-Dynamo's `SelectionService` 1.8.0, which owns KV-prefix overlap scoring, active token-load scoring, worker reservations, and worker lifecycle events.
+`furiosa-opt-serve-ray` is a separately installable adapter wheel for Ray Serve without Ray Serve LLM. It sends canonical prompt token IDs and cache identity to AI-Dynamo's upstream `SelectionService` 1.8.0, which owns KV-prefix overlap scoring, active token-load scoring, worker reservations, and worker lifecycle events.
 
-This adapter is custom plain-Serve glue. It is not Ray's stock `KVAwareRouter`, which is part of Ray Serve LLM and expects Ray's LLMServer token channel and vLLM worker-event integration. It also does not use Ray's `PrefixCacheAffinityRouter`, whose prefix tree tracks prompt text history rather than engine cache state.
+This adapter is custom glue for Ray Serve without Ray Serve LLM. It is not Ray's stock `KVAwareRouter`, which is part of Ray Serve LLM and expects Ray's LLMServer token channel and vLLM worker-event integration. It also does not use Ray's `PrefixCacheAffinityRouter`, whose prefix tree tracks prompt text history rather than engine cache state.
 
 ## Install and support
 
-Install the optional extra in the Ray ingress and opt-serve proxy environment:
+Install the adapter wheel in the Ray ingress and furiosa-opt-serve proxy environment:
 
 ```sh
-pip install 'furiosa-opt-serve-ray[serve]'
+pip install furiosa-opt-serve-ray
 ```
 
-The supported profile pins `ray[serve]==2.61.0` and `ai-dynamo==1.8.0`. Its base runtime adds a substantial dependency set including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`. The optional extra does not install `ray[llm]`, vLLM, SGLang, or Ray's vLLM 0.34 stack.
+The supported profile pins `ray[serve]==2.61.0` and `ai-dynamo==1.8.0`. The adapter wheel declares these runtime dependencies because its router requires both packages. AI-Dynamo's `SelectionService` supplies the upstream KV-aware scoring, reservation, and lifecycle APIs reused by the adapter; the adapter does not implement a competing scorer. The runtime adds a substantial dependency set including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`. It does not install `ray[llm]`, vLLM, SGLang, or Ray's vLLM 0.34 stack.
 
-The adapter currently supports one text Chat Completions profile per routing group: one checkpoint revision, default tenant or authenticated `user`, no LoRA/adapters, no tools, no multimodal messages, and opt-serve data parallel size one. Stream responses so the first output token can mark the upstream reservation's prefill-to-decode transition. Tensor parallelism inside one opt-serve process is compatible. Device placement stays with Ray/Kubernetes scheduling.
+The adapter currently supports one text Chat Completions profile per routing group: one checkpoint revision, default tenant or authenticated `user`, no LoRA/adapters, no tools, no multimodal messages, and furiosa-opt-serve data parallel size one. Stream responses so the first output token can mark the upstream reservation's prefill-to-decode transition. Tensor parallelism inside one furiosa-opt-serve process is compatible. Device placement stays with Ray/Kubernetes scheduling.
 
 AI-Dynamo's worker-sequence subscriber requires its local replica-sync service. The router chooses an ephemeral TCP port when `replica_sync_port` is omitted; set a port explicitly when the deployment requires controlled port allocation. No replica-sync peers are required for one router service.
 
 ## Replica lifecycle
 
-Start a named endpoint registry once from the Ray driver. Each replica registers the API URL, its Dynamo KV-event publisher, the replay endpoint, and a `WorkerSequenceEventPublisher` endpoint. The worker ID is derived from Ray's unique replica ID. The selection service consumes opt-serve's native block events and the worker sequence events; missing or stale candidate IDs are pruned when Ray asks the router to choose replicas.
+Start a named endpoint registry once from the Ray driver. Each replica registers the API URL, its AI-Dynamo KV-event publisher, the replay endpoint, and a `WorkerSequenceEventPublisher` endpoint. The worker ID is derived from Ray's unique replica ID. The SelectionService consumes furiosa-opt-serve's native block events and the worker sequence events; missing or stale candidate IDs are pruned when Ray asks the router to choose replicas.
 
-The replica proxy must forward the router's private fields to opt-serve's private route and mark prefill complete on the first generated SSE delta. Ray Serve's public completion callback frees the reservation after the response finishes.
+The replica proxy must forward the router's private fields to furiosa-opt-serve's private route and mark prefill complete on the first generated SSE delta. Ray Serve's public completion callback frees the reservation after the response finishes.
 
 ```python
 from ray import serve
 from ray.serve.config import RequestRouterConfig
 
 from furiosa_opt_serve_ray import (
-    OptServeKVRequestRouter,
+    FuriosaOptServeKVRequestRouter,
     create_worker_sequence_event_publisher,
     mark_prefill_completed_on_first_output,
     register_replica_kv_event_source,
     start_ray_kv_event_registry,
 )
 
-REGISTRY = "opt-serve-kv-events"
+REGISTRY = "furiosa-opt-serve-kv-events"
 NAMESPACE = "serve"
-MODEL = "public-model"
+MODEL = "chat-model"
 
 start_ray_kv_event_registry(REGISTRY, namespace=NAMESPACE)
 
 
 @serve.deployment(
     request_router_config=RequestRouterConfig(
-        request_router_class=OptServeKVRequestRouter,
+        request_router_class=FuriosaOptServeKVRequestRouter,
         request_router_kwargs={
             "registry_name": REGISTRY,
             "registry_namespace": NAMESPACE,
@@ -53,7 +53,7 @@ start_ray_kv_event_registry(REGISTRY, namespace=NAMESPACE)
         },
     )
 )
-class OptServeReplica:
+class FuriosaOptServeReplica:
     async def __init__(self):
         self.replica_id = serve.get_replica_context().replica_id
         self.worker_events = create_worker_sequence_event_publisher(
@@ -102,10 +102,10 @@ class OptServeReplica:
                 yield chunk
 ```
 
-The proxy's HTTP client setup, authentication, SSE response headers, and reachable socket addresses are deployment-specific. Use the same API key as the opt-serve server when authentication is enabled; `OptServeKVRequestRouter` accepts an `api_key` setting for its private tokenizer call. The code above shows the integration boundary, not a standalone Ray application.
+The proxy's HTTP client setup, authentication, SSE response headers, and reachable socket addresses are deployment-specific. Use the same API key as the furiosa-opt-serve server when authentication is enabled; `FuriosaOptServeKVRequestRouter` accepts an `api_key` setting for its private tokenizer call. The code above shows the integration boundary, not a standalone Ray application.
 
-Opt-serve's KV publisher config provides four distinct endpoints: the llm-d vLLM-compatible PUB stream and snapshot REP, plus Dynamo's tagged PUB stream and ROUTER replay endpoint. Use a separate endpoint set per replica. Dynamo's separate worker sequence PUB carries prefill completion; request completion is freed through Ray's `RequestRouter.on_request_completed` callback. Stale KV state is bounded by the native cache event removal/replay protocol and Dynamo's worker removal when Ray's candidate set changes.
+furiosa-opt-serve's KV publisher config provides four distinct endpoints: the llm-d vLLM-compatible PUB stream and snapshot REP, plus AI-Dynamo's tagged PUB stream and ROUTER replay endpoint. Use a separate endpoint set per replica. AI-Dynamo's separate worker sequence PUB carries prefill completion; request completion is freed through Ray's `RequestRouter.on_request_completed` callback. Stale KV state is bounded by the native cache event removal/replay protocol and AI-Dynamo's worker removal when Ray's candidate set changes.
 
-The adapter uses the same SelectionService calls and event index as Ray's upstream KVAware tracker. It forwards the opt-serve renderer's exact token IDs and canonical cache salt, then passes the resulting replica selection through without a second score. The cache salt is `[checkpoint identity, tenant]`; default tenant is `default`. Any deployment that bypasses the SSE phase helper retains a reservation until completion and does not meet the supported load-lifecycle profile.
+The adapter uses the same SelectionService calls and event index as Ray's upstream KVAware tracker. It forwards the furiosa-opt-serve renderer's exact token IDs and canonical cache salt, then passes the resulting replica selection through without a second score. The cache salt is `[checkpoint identity, tenant]`; default tenant is `default`. Any deployment that bypasses the SSE phase helper retains a reservation until completion and does not meet the supported load-lifecycle profile.
 
 See [replica selection](../../../docs/serving/replica-selection.md) for llm-d and Ray protocol details and the exact boundaries from model sharding.

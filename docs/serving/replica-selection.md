@@ -1,12 +1,12 @@
 # Replica selection
 
-Replica routers choose among servers that are already running. They do not place NPUs or shard model weights. Opt-serve can use decoder tensor parallelism across chips inside one instance. Its native API refuses decoder pipeline parallelism. Data-parallel groups are independent local execution groups.
+Replica routers choose among servers that are already running. They do not place NPUs or shard model weights. furiosa-opt-serve can use decoder tensor parallelism across chips inside one instance. Its native API refuses decoder pipeline parallelism. Data-parallel groups are independent local execution groups.
 
 ## Load telemetry
 
-`furiosa-opt-serve` owns the opt-serve load metrics. The metric names live in `crates/furiosa-opt-serve/telemetry/replica_load_metrics.toml`, and its Rust build generates the exporter constants from that manifest.
+furiosa-opt-serve owns the replica-load metrics. Their names live in `crates/furiosa-opt-serve/telemetry/replica_load_metrics.toml`, and the Rust build generates exporter constants from that manifest.
 
-| Signal | opt-serve series | Labels and meaning |
+| Signal | furiosa-opt-serve series | Labels and meaning |
 | --- | --- | --- |
 | Queued requests | `furiosa_opt_serve_replica_queued_requests` | `model`, `dp_group`; sum groups for one endpoint |
 | Running requests | `furiosa_opt_serve_replica_running_requests` | `model`, `dp_group`; sum groups for one endpoint |
@@ -17,11 +17,11 @@ Replica routers choose among servers that are already running. They do not place
 
 The names follow Prometheus metric naming guidance. They use an application prefix and underscores; colons are reserved for recording rules. The vLLM and SGLang adapters keep their upstream names at the integration boundary.
 
-Cache utilization measures capacity pressure. It does not say whether a particular prompt is cached. Opt-serve's prefix-hit counters report local reuse totals, not per-replica cache contents.
+Cache utilization measures capacity pressure. It does not say whether a particular prompt is cached. furiosa-opt-serve's prefix-hit counters report local reuse totals, not per-replica cache contents.
 
 ## llm-d Endpoint Picker
 
-llm-d EPP is an Envoy external processing service. Its metrics data source can scrape opt-serve `/metrics` and its built-in `core-metrics-extractor` can map opt-serve queue and cache-utilization signals to the standard EPP attributes:
+llm-d EPP is an Envoy external processing service. Its metrics data source can scrape furiosa-opt-serve `/metrics` and its built-in `core-metrics-extractor` can map furiosa-opt-serve queue and cache-utilization signals to the standard EPP attributes:
 
 ```yaml
 apiVersion: llm-d.ai/v1
@@ -57,52 +57,52 @@ schedulingProfiles:
         weight: 1
 ```
 
-llm-d v1.1 can index opt-serve's live prefix residency through its existing vLLM event adapter and snapshot recovery protocol. The publisher emits vLLM MessagePack `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` batches, a per-publisher sequence, and authoritative snapshots. Its shared fixture is decoded by llm-d v1.1's public `VLLMAdapter`, then checked against llm-d's request-side token block hashing.
+llm-d v1.1 can index furiosa-opt-serve's live prefix residency through its existing vLLM event adapter and snapshot recovery protocol. The publisher emits vLLM MessagePack `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` batches, a per-publisher sequence, and authoritative snapshots. Its shared fixture is decoded by llm-d v1.1's public `VLLMAdapter`, then checked against llm-d's request-side token block hashing.
 
 ```toml
 [[models]]
-alias = "public-model"
+alias = "chat-model"
 checkpoint = "./checkpoint"
 data_parallel = 1
 
 [models.kv_event_publisher]
-pod_id = "opt-serve-0"
+pod_id = "furiosa-opt-serve-0"
 pub_bind_address = "tcp://0.0.0.0:5557"
 snapshot_bind_address = "tcp://0.0.0.0:5558"
 ```
 
-For data-parallel rank `r`, opt-serve binds each event socket at its configured base port plus `r`. The llm-d `kv-events-source` discovers the llm-d live and snapshot sockets, decodes standard event batches, and loads a full snapshot on attachment or recovery. It does not use the Dynamo sockets. The Ray adapter consumes the separate Dynamo PUB stream and ROUTER replay socket. Its current supported profile requires data parallel size one. The following fragment uses llm-d v1.1's plugin structure:
+For data-parallel rank `r`, furiosa-opt-serve binds each event socket at its configured base port plus `r`. The llm-d `kv-events-source` discovers the llm-d live and snapshot sockets, decodes standard event batches, and loads a full snapshot on attachment or recovery. It does not use the AI-Dynamo sockets. The Ray adapter consumes the separate AI-Dynamo PUB stream and ROUTER replay socket. Its current supported profile requires data parallel size one. The following fragment uses llm-d v1.1's plugin structure:
 
 ```yaml
 plugins:
   - type: kv-events-source
-    name: opt-serve-events
+    name: furiosa-opt-serve-events
     parameters:
       podDiscoveryConfig:
-        podLabelSelector: app=opt-serve
+        podLabelSelector: app=furiosa-opt-serve
         socketPort: 5557
         snapshotSocketPort: 5558
   - type: token-producer
-    name: opt-serve-tokenizer
+    name: furiosa-opt-serve-tokenizer
     parameters:
       backend: vllm
-      modelName: public-model
+      modelName: chat-model
       vllm:
         url: http://token-renderer:8000
   - type: forward-prompt-token-ids
-    name: opt-serve-token-forwarder
+    name: furiosa-opt-serve-token-forwarder
     parameters:
       minTokens: 0
   - type: precise-prefix-cache-producer
-    name: opt-serve-prefix
+    name: furiosa-opt-serve-prefix
     parameters:
-      kvEventsSourceRef: opt-serve-events
+      kvEventsSourceRef: furiosa-opt-serve-events
       tokenProcessorConfig:
         blockSizeTokens: 16
   - type: prefix-cache-scorer
-    name: opt-serve-prefix-score
+    name: furiosa-opt-serve-prefix-score
     parameters:
-      prefixMatchInfoProducerName: opt-serve-prefix
+      prefixMatchInfoProducerName: furiosa-opt-serve-prefix
   - type: decode-filter
   - type: max-score-picker
   - type: single-profile-handler
@@ -113,62 +113,62 @@ schedulingProfiles:
     plugins:
       - pluginRef: decode-filter
       - pluginRef: max-score-picker
-      - pluginRef: opt-serve-prefix-score
+      - pluginRef: furiosa-opt-serve-prefix-score
         weight: 10
 ```
 
-The request side must use the exact token IDs opt-serve caches. The llm-d v1.1 `token-producer` uses the configured vLLM `/render` endpoint, and `forward-prompt-token-ids` puts those rendered IDs into `kv_transfer_params.prompt_token_ids` before the request reaches opt-serve. The renderer must use the same checkpoint revision, tokenizer, and chat template; its model name and the request's resolved `TargetModel` must match the public model alias in the event topic. This forwarder is an experimental llm-d plugin and requires starting EPP with `--allow-experimental-plugins`.
+The request side must use the exact token IDs furiosa-opt-serve caches. The llm-d v1.1 `token-producer` uses the configured vLLM `/render` endpoint, and `forward-prompt-token-ids` puts those rendered IDs into `kv_transfer_params.prompt_token_ids` before the request reaches furiosa-opt-serve. The renderer must use the same checkpoint revision, tokenizer, and chat template; its model name and the request's resolved `TargetModel` must match the public model alias in the event topic. This forwarder is an experimental llm-d plugin and requires starting EPP with `--allow-experimental-plugins`.
 
-This profile serves one aggregated opt-serve endpoint and does not configure a P/D sidecar or KV-transfer connector. With llm-d v1.1's `bodyFieldsSanitizationPolicy: strip`, caller-supplied `kv_transfer_params` are removed before plugins run; the token forwarder then creates the object with only `prompt_token_ids`. llm-d's forwarder preserves other transfer fields when they are present, so opt-serve rejects such fields instead of silently accepting an unsupported P/D request.
+This profile serves one aggregated furiosa-opt-serve endpoint and does not configure a P/D sidecar or KV-transfer connector. With llm-d v1.1's `bodyFieldsSanitizationPolicy: strip`, caller-supplied `kv_transfer_params` are removed before plugins run; the token forwarder then creates the object with only `prompt_token_ids`. llm-d's forwarder preserves other transfer fields when they are present, so furiosa-opt-serve rejects such fields instead of silently accepting an unsupported P/D request.
 
-Opt-serve's native cache identity is `(model alias, CheckpointSnapshot.identity(), RequestContext::tenant(), adapter)`. llm-d separates the model alias as its `TargetModel` and reads `cache_salt` from the request body. The event publisher emits the compact JSON string `[checkpoint identity, tenant]` as the first block's `extra_keys` value. The stock EPP config does not derive this salt; place the stdlib-only proxy documented in `integrations/furiosa-opt-serve-cache-salt/README.md` after authentication and before Envoy/EPP. It pins one model alias and revision, then derives the salt from the authenticated request's `user` field. Use `CheckpointSnapshot.identity()` exactly: a local checkpoint resolves to its canonical `file://` path, and a Hub checkpoint resolves to `hf://<owner>/<model>@<pinned commit SHA>`. For requests without an explicit tenant, opt-serve uses `default`; llm-d must therefore receive the salt `[checkpoint identity, "default"]`. A salt mismatch is rejected by the private opt-serve route before cache lookup.
+furiosa-opt-serve's native cache identity is `(model alias, CheckpointSnapshot.identity(), RequestContext::tenant(), adapter)`. llm-d separates the model alias as its `TargetModel` and reads `cache_salt` from the request body. The event publisher emits the compact JSON string `[checkpoint identity, tenant]` as the first block's `extra_keys` value. The stock EPP config does not derive this salt; place the stdlib-only proxy documented in `integrations/furiosa-opt-serve-cache-salt/README.md` after authentication and before Envoy/EPP. It pins one model alias and revision, then derives the salt from the authenticated request's `user` field. Use `CheckpointSnapshot.identity()` exactly: a local checkpoint resolves to its canonical `file://` path, and a Hub checkpoint resolves to `hf://<owner>/<model>@<pinned commit SHA>`. For requests without an explicit tenant, furiosa-opt-serve uses `default`; llm-d must therefore receive the salt `[checkpoint identity, "default"]`. A salt mismatch is rejected by the private furiosa-opt-serve route before cache lookup.
 
-Configure Envoy to forward the EPP-selected request to opt-serve's private `/internal/llm-d/v1/chat/completions` route. It removes `cache_salt` and `kv_transfer_params` before decoding the strict Chat Completions body, uses the forwarded token IDs as the engine prompt, and rejects a salt that does not match the resolved checkpoint identity and `user` tenant (`default` when absent). The ordinary `/v1/chat/completions` route continues to reject these integration fields. Protect the internal route with the existing API key or network policy and allow only the trusted EPP path to call it. The exact profile is text-only with no adapter; multimodal feature and LoRA request parity are not part of this contract.
+Configure Envoy to forward the EPP-selected request to furiosa-opt-serve's private `/internal/llm-d/v1/chat/completions` route. It removes `cache_salt` and `kv_transfer_params` before decoding the strict Chat Completions body, uses the forwarded token IDs as the engine prompt, and rejects a salt that does not match the resolved checkpoint identity and `user` tenant (`default` when absent). The ordinary `/v1/chat/completions` route continues to reject these integration fields. Protect the internal route with the existing API key or network policy and allow only the trusted EPP path to call it. The exact profile is text-only with no adapter; multimodal feature and LoRA request parity are not part of this contract.
 
-The event adapter preserves opt-serve's native prefix blocks and lets llm-d v1.1 own external replica indexing and scoring. Opt-serve's native `PagedCache::probe_prefix` and `DpRouter` remain responsible for local data-parallel group selection. The metrics path remains usable independently when the trusted token and cache-salt fields are unavailable.
+The event adapter preserves furiosa-opt-serve's native prefix blocks and lets llm-d v1.1 own external replica indexing and scoring. furiosa-opt-serve's native `PagedCache::probe_prefix` and `DpRouter` remain responsible for local data-parallel group selection. The metrics path remains usable independently when the trusted token and cache-salt fields are unavailable.
 
 ## Ray Serve
 
-The optional `furiosa-opt-serve-ray` wheel connects plain Ray Serve to opt-serve's real cache events through NVIDIA AI-Dynamo's `SelectionService` 1.8.0. The adapter delegates block hashing, prefix-overlap plus active-token-load scoring, reservation, worker registration, and lifecycle updates to that upstream service. It does not add another score or prefix index.
+The separately installable `furiosa-opt-serve-ray` wheel connects Ray Serve without Ray Serve LLM to furiosa-opt-serve's real cache events through AI-Dynamo's upstream `SelectionService` 1.8.0. The adapter delegates block hashing, prefix-overlap plus active-token-load scoring, reservation, worker registration, and lifecycle updates to that upstream service. It does not add another score or prefix index.
 
-This adapter is a custom plain-Ray `RequestRouter`, not Ray's stock `KVAwareRouter`. Stock `KVAwareRouter` is a Ray Serve LLM integration that receives token IDs through Ray's token channel and subscribes to engine worker events through `KVTokenTracker`. Plain Serve does not expose that LLMServer protocol for an external opt-serve process. The adapter instead calls opt-serve's private tokenizer route and forwards its exact IDs to the selected replica. It reuses the same pinned Dynamo `SelectionService` scoring and reservation core used by Ray's `KVTokenTracker`.
+This adapter is a custom `RequestRouter` for Ray Serve without Ray Serve LLM, not Ray's stock `KVAwareRouter`. Stock `KVAwareRouter` is a Ray Serve LLM integration that receives token IDs through Ray's token channel and subscribes to engine worker events through `KVTokenTracker`. Ray Serve without Ray Serve LLM does not expose that LLMServer protocol for an external furiosa-opt-serve process. The adapter instead calls furiosa-opt-serve's private tokenizer route and forwards its exact IDs to the selected replica. It reuses the same pinned AI-Dynamo `SelectionService` scoring and reservation core used by Ray's `KVTokenTracker`.
 
-Ray's stock `PrefixCacheAffinityRouter` remains available for plain Serve, but it is a separate approximate policy: it keeps prompt-text history after dispatch and cannot observe engine eviction, the cache namespace, or whether the KV blocks still exist. It is not part of this exact event-backed adapter.
+Ray's stock `PrefixCacheAffinityRouter` remains available for Ray Serve without Ray Serve LLM, but it is a separate approximate policy: it keeps prompt-text history after dispatch and cannot observe engine eviction, the cache namespace, or whether the KV blocks still exist. It is not part of this exact event-backed adapter.
 
-Install the optional integration with Ray Serve 2.61.0 and AI-Dynamo 1.8.0:
+Install the adapter wheel, which declares Ray Serve 2.61.0 and AI-Dynamo 1.8.0 as runtime dependencies:
 
 ```sh
-pip install 'furiosa-opt-serve-ray[serve]'
+pip install 'furiosa-opt-serve-ray'
 ```
 
 ### Request and cache identity
 
-Before selecting a replica, the router calls `/internal/ray/v1/tokenize` on an available candidate. The opt-serve tokenizer and chat template produce the exact prompt token IDs; the same request body, IDs, and salt are forwarded to `/internal/ray/v1/chat/completions` on the selected replica. The private request route strips the integration fields before applying the strict public Chat Completions parser. It leaves the public `/v1/chat/completions` schema unchanged.
+Before selecting a replica, the router calls `/internal/ray/v1/tokenize` on an available candidate. The furiosa-opt-serve tokenizer and chat template produce the exact prompt token IDs; the same request body, IDs, and salt are forwarded to `/internal/ray/v1/chat/completions` on the selected replica. The private request route strips the integration fields before applying the strict public Chat Completions parser. It leaves the public `/v1/chat/completions` schema unchanged.
 
-The cache salt is opt-serve's canonical `[checkpoint identity, tenant]` namespace. The default tenant is `default`; deployments should use the authenticated standard Chat Completions `user` field for tenant isolation. The Ray event serializer tags this value as `dynamo-cache-salt:<salt>` in `extra_keys` and also emits Dynamo's top-level `cache_salt`. The llm-d serializer remains its own profile: it sends the raw salt in vLLM `extra_keys` and serves its snapshot protocol. Both profiles project the same native PrefixIndex journal without maintaining a second index.
+The cache salt is furiosa-opt-serve's canonical `[checkpoint identity, tenant]` namespace. The default tenant is `default`; deployments should use the authenticated standard Chat Completions `user` field for tenant isolation. The Ray event serializer tags this value as `dynamo-cache-salt:<salt>` in `extra_keys` and also emits AI-Dynamo's top-level `cache_salt`. The llm-d serializer remains its own profile: it sends the raw salt in vLLM `extra_keys` and serves its snapshot protocol. Both profiles project the same native PrefixIndex journal without maintaining a second index.
 
 ### Request lifecycle and supported profile
 
-Each live Serve replica registers its API URL, Dynamo KV PUB and replay endpoints, and a Dynamo `WorkerSequenceEventPublisher`. `OptServeKVRequestRouter` uses Ray's public candidate replica IDs to update the SelectionService worker set; removed replicas are deregistered and their indexed KV state is removed by the upstream service. The event PUB carries native block stores/removals, reset events, and the tagged cache namespace. The replay ROUTER provides ordered recovery after a sequence gap.
+Each live Serve replica registers its API URL, AI-Dynamo KV PUB and replay endpoints, and an AI-Dynamo `WorkerSequenceEventPublisher`. `FuriosaOptServeKVRequestRouter` uses Ray's public candidate replica IDs to update the SelectionService worker set; removed replicas are deregistered and their indexed KV state is removed by the upstream service. The event PUB carries native block stores/removals, reset events, and the tagged cache namespace. The replay ROUTER provides ordered recovery after a sequence gap.
 
 Set the two optional Ray publisher fields only when enabling the Ray adapter:
 
 ```toml
 [models.kv_event_publisher]
-pod_id = "opt-serve-replica-a"
+pod_id = "furiosa-opt-serve-replica-a"
 pub_bind_address = "tcp://0.0.0.0:5557"
 snapshot_bind_address = "tcp://0.0.0.0:5558"
 dynamo_pub_bind_address = "tcp://0.0.0.0:5560"
 replay_bind_address = "tcp://0.0.0.0:5561"
 ```
 
-The Dynamo event pair is optional and must appear together. Keep the existing two-field llm-d config when only llm-d consumes events. Ray endpoints need to be reachable from the router and unique per replica.
+The AI-Dynamo event pair is optional and must appear together. Keep the existing two-field llm-d config when only llm-d consumes events. Ray endpoints need to be reachable from the router and unique per replica.
 
-The proxy streams the private opt-serve response. `mark_prefill_completed_on_first_output` watches the first generated SSE delta and publishes Dynamo's worker prefill-complete lifecycle event. Ray Serve's public `RequestRouter.on_request_completed` callback frees the reservation. Requests must use streaming so SelectionService sees the same prefill-to-decode reservation transition as Ray's upstream `KVTokenTracker`. If a replica proxy skips the lifecycle helper, its reservation is held conservatively until completion and the request is outside this parity profile.
+The proxy streams the private furiosa-opt-serve response. `mark_prefill_completed_on_first_output` watches the first generated SSE delta and publishes AI-Dynamo's worker prefill-complete lifecycle event. Ray Serve's public `RequestRouter.on_request_completed` callback frees the reservation. Requests must use streaming so SelectionService sees the same prefill-to-decode reservation transition as Ray's upstream `KVTokenTracker`. If a replica proxy skips the lifecycle helper, its reservation is held conservatively until completion and the request is outside this parity profile.
 
-The verified profile is Ray Serve 2.61.0, AI-Dynamo 1.8.0, one model revision and routing group, text Chat Completions, default tenant or authenticated `user`, no LoRA/adapters or tools, and data parallel size one. Multi-tenant namespaces are supported through the canonical salt. Tensor parallelism inside one opt-serve process remains supported. Multimodal, LoRA, session affinity, and opt-serve DP rank aggregation have not been validated for this adapter. AI-Dynamo brings a substantial base runtime, including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`; this optional wheel does not install `ray[llm]`, vLLM, or SGLang.
+The verified profile is Ray Serve 2.61.0, AI-Dynamo 1.8.0, one model revision and routing group, text Chat Completions, default tenant or authenticated `user`, no LoRA/adapters or tools, and data parallel size one. Multi-tenant namespaces are supported through the canonical salt. Tensor parallelism inside one furiosa-opt-serve process remains supported. Multimodal, LoRA, session affinity, and furiosa-opt-serve DP rank aggregation have not been validated for this adapter. AI-Dynamo brings a substantial base runtime, including `aiohttp`, `aisim`, Kubernetes clients, `msgspec`, `pyzmq`, Redis, Transformers, and `zstandard`; the separate adapter wheel does not install `ray[llm]`, vLLM, or SGLang.
 
-Ray Serve LLM's SGLang engine support is a separate engine integration and does not make stock Ray `KVAwareRouter` accept SGLang or external opt-serve events. This PR's Ray adapter targets plain Ray Serve with opt-serve replicas only.
+Ray Serve LLM's SGLang engine support is a separate engine integration and does not make stock Ray `KVAwareRouter` accept SGLang or external furiosa-opt-serve events. This PR's Ray adapter targets Ray Serve without Ray Serve LLM, with furiosa-opt-serve replicas only.
 
 ## Upstream references
 

@@ -5,15 +5,18 @@ build-backend = "uv_build"
 [project]
 name = "furiosa-opt-serve-ray"
 version = "0.1.0"
-description = "Optional Ray Serve KV-aware adapter for opt-serve"
+description = "Ray Serve KV-aware adapter for furiosa-opt-serve"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11,<3.15"
-dependencies = []
+dependencies = ["ray[serve]==2.61.0", "ai-dynamo==1.8.0"]
 
 [project.optional-dependencies]
-serve = ["ray[serve]==2.61.0", "ai-dynamo==1.8.0"]
-test = ["pytest>=8,<9.2", "ray[serve]==2.61.0", "ai-dynamo==1.8.0"]
+test = ["pytest>=8,<9.2"]
 
 [tool.uv.build-backend]
 module-root = ""
+
+[tool.uv]
+# The checked-in lock covers the CI/test profile, not every wheel installation platform.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.11'"]

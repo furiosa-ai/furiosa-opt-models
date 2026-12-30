@@ -888,13 +888,13 @@ mod tests {
     #[test]
     fn external_event_identity_maps_revision_and_tenant_without_changing_native_scope() {
         let namespace = request_namespace(
-            "public-model:file://checkpoint-revision",
-            "public-model",
+            "chat-model:file://checkpoint-revision",
+            "chat-model",
             "tenant-a",
             Some("adapter-a"),
         );
         let identity = namespace.event_identity().unwrap();
-        assert_eq!(identity.model_name, "public-model");
+        assert_eq!(identity.model_name, "chat-model");
         assert_eq!(
             identity.llmd_cache_salt,
             "[\"file://checkpoint-revision\",\"tenant-a\"]"

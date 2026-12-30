@@ -109,7 +109,7 @@ func TestDocumentedEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
 	ctx := context.Background()
 	for _, endpoint := range []*fwkdl.ModelServer{light, heavy} {
 		if err := source.Dispatch(ctx, endpoint); err != nil {
-			t.Fatalf("scrape opt-serve metrics for %s: %v", endpoint.GetMetadata().MetricsHost, err)
+		t.Fatalf("scrape furiosa-opt-serve metrics for %s: %v", endpoint.GetMetadata().MetricsHost, err)
 		}
 	}
 	assertMetrics(t, light, 1, 2, 3072)
@@ -121,7 +121,7 @@ func TestDocumentedEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
 	endpoints := []fwksched.Endpoint{lightScoringEndpoint, heavyScoringEndpoint}
 	scores := scorer.Score(ctx, nil, endpoints)
 	if len(scores) != len(endpoints) || scores[lightScoringEndpoint] <= scores[heavyScoringEndpoint] {
-		t.Fatalf("expected the less-utilized opt-serve endpoint to rank first, scores=%v", scores)
+		t.Fatalf("expected the less-utilized furiosa-opt-serve endpoint to rank first, scores=%v", scores)
 	}
 	selected := endpoints[0]
 	if scores[endpoints[1]] > scores[selected] {
@@ -133,7 +133,7 @@ func TestDocumentedEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
 }
 
 func TestOptServeEventMatchesPinnedLLMDVLLMConsumerAndRequestHash(t *testing.T) {
-	fixturePath := filepath.Join("..", "..", "crates", "furiosa-opt-serve", "testdata", "llmd-v1.1-vllm-event.hex")
+	fixturePath := filepath.Join("..", "..", "..", "crates", "furiosa-opt-serve", "tests", "fixtures", "llmd-v1.1-vllm-event.hex")
 	fixture, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("read shared Rust event fixture: %v", err)
@@ -149,7 +149,7 @@ func TestOptServeEventMatchesPinnedLLMDVLLMConsumerAndRequestHash(t *testing.T) 
 		Payload:  payload,
 	})
 	if err != nil {
-		t.Fatalf("decode opt-serve event with llm-d v1.1 VLLMAdapter: %v", err)
+		t.Fatalf("decode furiosa-opt-serve event with llm-d v1.1 VLLMAdapter: %v", err)
 	}
 	if podID != "opt-serve-0" || model != "model-alias" {
 		t.Fatalf("decoded event identity = (%q, %q), want (opt-serve-0, model-alias)", podID, model)
@@ -250,7 +250,7 @@ func (endpoint scoringEndpoint) Clone() fwkdl.AttributeMap {
 
 func readDocumentedConfig(t *testing.T) endpointPickerConfig {
 	t.Helper()
-	path := filepath.Join("..", "..", "docs", "serving", "replica-selection.md")
+	path := filepath.Join("..", "..", "..", "docs", "serving", "replica-selection.md")
 	doc, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read replica-selection documentation: %v", err)

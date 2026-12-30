@@ -11,8 +11,10 @@ pub(crate) async fn chat_completions(
     chat_completions_inner(engine, wire, None, None).await
 }
 
-/// The plain-Ray adapter forwards exact opt-serve-rendered token IDs on this
-/// private route so the public OpenAI Chat Completions schema remains unchanged.
+/// Ray Serve without Ray Serve LLM forwards exact furiosa-opt-serve token IDs
+/// and cache identity in this private Chat Completions envelope. This handler
+/// strips the envelope and delegates to the same core as the public route, so
+/// the OpenAI Chat Completions schema remains unchanged.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RayChatCompletionRequest {
@@ -53,7 +55,7 @@ pub(crate) struct RayTokenizedPrompt {
     cache_salt: String,
 }
 
-/// Render plain text chat with the loaded Rust tokenizer so Ray and opt-serve
+/// Render text chat with the loaded Rust tokenizer so Ray and furiosa-opt-serve
 /// score exactly the same token and cache-namespace inputs.
 pub(crate) async fn ray_tokenize_chat_completion(
     axum::extract::State(engine): axum::extract::State<ServingEngine>,
@@ -116,7 +118,7 @@ fn parse_llmd_chat_completion(
         })?;
     if transfer.len() != 1 {
         return Err(ServeError::InvalidRequest(
-            "opt-serve accepts only prompt_token_ids in kv_transfer_params".into(),
+            "furiosa-opt-serve accepts only prompt_token_ids in kv_transfer_params".into(),
         ));
     }
     let token_ids = transfer.remove("prompt_token_ids").ok_or_else(|| {

@@ -1,4 +1,4 @@
-"""Ray Serve routing adapter for opt-serve's native KV prefix state."""
+"""Ray Serve routing adapter for furiosa-opt-serve's native KV prefix state."""
 
 from .lifecycle import mark_prefill_completed_on_first_output
 from .registry import (
@@ -9,10 +9,10 @@ from .registry import (
     start_ray_kv_event_registry,
     stop_ray_kv_event_registry,
 )
-from .request_router import OptServeKVRequestRouter, selection_worker_id
+from .request_router import FuriosaOptServeKVRequestRouter, selection_worker_id
 
 __all__ = [
-    "OptServeKVRequestRouter",
+    "FuriosaOptServeKVRequestRouter",
     "create_worker_sequence_event_publisher",
     "mark_prefill_completed_on_first_output",
     "register_replica_kv_event_source",

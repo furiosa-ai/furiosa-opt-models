@@ -1,4 +1,4 @@
-"""Forward opt-serve response phase changes to Dynamo's native tracker."""
+"""Forward furiosa-opt-serve response phase changes to AI-Dynamo's native tracker."""
 
 from __future__ import annotations
 
@@ -65,8 +65,8 @@ async def mark_prefill_completed_on_first_output(
 ) -> AsyncIterator[bytes]:
     """Mark prefill completion on the first generated SSE delta and pass bytes through.
 
-    Call this around the byte stream from opt-serve's private Ray route. The
-    native Dynamo publisher uses a nonblocking send. Reservation release remains
+    Call this around the byte stream from furiosa-opt-serve's private Ray route. The
+    native AI-Dynamo publisher uses a nonblocking send. Reservation release remains
     tied to Ray Serve's public request-completion callback.
     """
 
@@ -78,5 +78,5 @@ async def mark_prefill_completed_on_first_output(
             except Exception:
                 # Preserve the generated response. A missed phase event leaves
                 # a conservative reservation until Ray reports completion.
-                logger.exception("failed to publish Dynamo prefill completion")
+                logger.exception("failed to publish AI-Dynamo prefill completion")
         yield chunk

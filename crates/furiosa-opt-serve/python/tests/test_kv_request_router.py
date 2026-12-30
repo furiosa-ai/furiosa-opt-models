@@ -17,7 +17,7 @@ with warnings.catch_warnings():
     from ray.serve.request_router import RequestRouter
 
 from furiosa_opt_serve_ray.request_router import (
-    OptServeKVRequestRouter,
+    FuriosaOptServeKVRequestRouter,
     selection_worker_id,
 )
 
@@ -85,7 +85,7 @@ class _PendingRequest:
 
 
 def _router(workers, chosen_worker_id):
-    router = OptServeKVRequestRouter.__new__(OptServeKVRequestRouter)
+    router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
     router._service = _SelectionService(chosen_worker_id)
     router._registry = _Registry(workers)
     router._model_name = "model-revision-a"
@@ -109,7 +109,7 @@ def test_initialize_state_enables_selection_service_worker_publishers(monkeypatc
     registry = object()
     monkeypatch.setattr(dynamo.llm, "SelectionService", SelectionService)
     monkeypatch.setattr(ray, "get_actor", lambda _name, *, namespace: registry)
-    router = OptServeKVRequestRouter.__new__(OptServeKVRequestRouter)
+    router = FuriosaOptServeKVRequestRouter.__new__(FuriosaOptServeKVRequestRouter)
 
     router.initialize_state(
         registry_name="registry",

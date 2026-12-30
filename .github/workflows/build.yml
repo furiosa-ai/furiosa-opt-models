@@ -125,13 +125,13 @@ jobs:
       - name: Set up Go for the pinned llm-d test module
         uses: actions/setup-go@v6
         with:
-          go-version-file: integrations/furiosa-opt-serve-llmd/go.mod
+          go-version-file: integrations/tests/llm-d-epp/go.mod
 
-      - name: Test opt-serve metrics with llm-d EPP plugins
-        working-directory: integrations/furiosa-opt-serve-llmd
+      - name: Test furiosa-opt-serve metrics with llm-d EPP plugins
+        working-directory: integrations/tests/llm-d-epp
         run: go test -mod=readonly ./...
 
-      - name: Test opt-serve llm-d cache-salt proxy
+      - name: Test furiosa-opt-serve llm-d cache-salt proxy
         working-directory: integrations/furiosa-opt-serve-cache-salt
         run: go test ./...
 
@@ -344,10 +344,14 @@ jobs:
       - name: Test the optional Ray routing wheel in an isolated environment
         run: |
           ray_venv="$RUNNER_TEMP/ray-routing-tests"
+          ray_requirements="$RUNNER_TEMP/ray-routing-requirements.txt"
           ray_wheel=$(realpath products/furiosa_opt_serve_ray-*.whl)
+          uv export --project crates/furiosa-opt-serve/python --locked \
+            --extra test --no-emit-project -o "$ray_requirements"
           uv venv --python 3.11 "$ray_venv"
-          uv pip install --python "$ray_venv/bin/python" \
-            "furiosa-opt-serve-ray[test] @ file://$ray_wheel"
+          uv pip install --python "$ray_venv/bin/python" --require-hashes \
+            -r "$ray_requirements"
+          uv pip install --python "$ray_venv/bin/python" --no-deps "$ray_wheel"
           "$ray_venv/bin/python" -m pytest crates/furiosa-opt-serve/python/tests
 
       - name: Save kernels
