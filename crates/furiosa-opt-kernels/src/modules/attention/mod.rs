@@ -1,5 +1,5 @@
 //! Attention: a `Qkv` child projects one call's queries, keys and values, a `Cache` child stores
-//! them and returns the history, an `Attend` child attends over it and an output child projects it.
+//! them and returns the history, an attend child attends over it and an output child projects it.
 
 use crate::Module;
 use crate::tensor::memory::Transfer;
@@ -26,39 +26,33 @@ mod positioned;
 pub mod relative;
 mod stored;
 
-/// Attends queries over the history a cache stage returns; a trait beside `Module`, as each kind
-/// of history (`History`, `Paged`) flattens into a different attend op input.
-pub(crate) trait Attend<Query, History> {
-    type Output;
-
-    fn attend(&self, device: &mut Device, input: (&Query, History)) -> Self::Output;
-}
-
 /// Keys and values read from the cache, with what attention reads besides them.
 pub struct History<K, V, C>(pub K, pub V, pub C);
 
 /// A layer's cache with the read operand that selects each row's history inside it.
 pub struct Paged<C, R>(C, R);
 
-impl<Q, K, V, C, O, M> Attend<Q, History<K, V, C>> for M
+/// A query attended over keys and values read from the cache.
+impl<Q, K, V, C: Copy, O, Attend> Module<(&Q, &Attend)> for History<K, V, C>
 where
-    M: for<'a> Module<(&'a Q, &'a K, &'a V, C), Output = O>,
+    Attend: for<'a> Module<(&'a Q, &'a K, &'a V, C), Output = O>,
 {
     type Output = O;
 
-    fn attend(&self, device: &mut Device, (query, history): (&Q, History<K, V, C>)) -> O {
-        self.forward(device, (query, &history.0, &history.1, history.2))
+    fn forward(&self, device: &mut Device, (query, attend): (&Q, &Attend)) -> O {
+        attend.forward(device, (query, &self.0, &self.1, self.2))
     }
 }
 
-impl<Q, C, R, O, M> Attend<Q, Paged<C, R>> for M
+/// A query attended over the cache where it lies.
+impl<Q, C: Copy, R: Copy, O, Attend> Module<(&Q, &Attend)> for Paged<C, R>
 where
-    M: for<'a> Module<(&'a Q, C, R), Output = O>,
+    Attend: for<'a> Module<(&'a Q, C, R), Output = O>,
 {
     type Output = O;
 
-    fn attend(&self, device: &mut Device, (query, history): (&Q, Paged<C, R>)) -> O {
-        self.forward(device, (query, history.0, history.1))
+    fn forward(&self, device: &mut Device, (query, attend): (&Q, &Attend)) -> O {
+        attend.forward(device, (query, self.0, self.1))
     }
 }
 
@@ -157,52 +151,25 @@ pub struct Attention<Qkv, Cache, Attend, Project> {
     pub output: Project,
 }
 
-/// Projects `input`, takes the queries and history from the cache stage given `context`, attends,
-/// and projects under the routing `mask` or `()`; the state belongs to the cache stage.
-impl<I, C, M, O, Y, R, H, CacheState, Qkv, Cache, A, Project> Module<(((I, C), M), CacheState)>
-    for Attention<Qkv, Cache, A, Project>
+/// Projects `input`, takes the queries and history from the cache stage given `context`, attends
+/// and projects; the state belongs to the cache stage.
+impl<I, C, O, X, Y, Q, H, CacheState, Qkv, Cache, Attend, Project> Module<((I, C), CacheState)>
+    for Attention<Qkv, Cache, Attend, Project>
 where
-    Qkv: Module<I, Output = Y>,
-    Cache: Module<((Y, C), CacheState), Output = (R, H)>,
-    A: Attend<R, H>,
-    M: Routing<Project, A::Output, Output = O>,
+    Qkv: Module<I, Output = X>,
+    Cache: Module<((X, C), CacheState), Output = (Q, H)>,
+    H: for<'a> Module<(&'a Q, &'a Attend), Output = Y>,
+    Project: for<'a> Module<&'a Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (((input, context), mask), cache): (((I, C), M), CacheState),
-    ) -> O {
+    fn forward(&self, device: &mut Device, ((input, context), cache): ((I, C), CacheState)) -> O {
         let projected = self.qkv.forward(&mut *device, input);
         let (query, history) = self
             .cache
             .forward(&mut *device, ((projected, context), cache));
-        let hidden = self.attend.attend(&mut *device, (&query, history));
-        mask.project(device, &self.output, &hidden)
-    }
-}
-
-/// The output projection reads the attended values alone, or with a routing mask.
-trait Routing<Project, Hidden> {
-    type Output;
-
-    fn project(self, device: &mut Device, output: &Project, hidden: &Hidden) -> Self::Output;
-}
-
-impl<P: for<'x> Module<&'x Y, Output = O>, Y, O> Routing<P, Y> for () {
-    type Output = O;
-
-    fn project(self, device: &mut Device, output: &P, hidden: &Y) -> O {
-        output.forward(device, hidden)
-    }
-}
-
-impl<M, P: for<'a, 'b> Module<(&'a Y, &'b M), Output = O>, Y, O> Routing<P, Y> for &M {
-    type Output = O;
-
-    fn project(self, device: &mut Device, output: &P, hidden: &Y) -> O {
-        output.forward(device, (hidden, self))
+        let hidden = history.forward(&mut *device, (&query, &self.attend));
+        self.output.forward(device, &hidden)
     }
 }
 
@@ -320,7 +287,7 @@ mod tests {
             output: Accumulate(10, &out),
         };
         let mut cache = 0;
-        let output = attention.forward(device, (((&7, (&(), &())), ()), &mut &mut cache));
+        let output = attention.forward(device, ((&7, (&(), &())), &mut &mut cache));
         assert_eq!(
             (output, (q.get(), k.get(), v.get()), cache, out.get()),
             (79455, (7, 114, 1021), 1135, 79455)

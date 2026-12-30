@@ -32,7 +32,7 @@ type Eights<W> = Packets<m![Strip % 8, W % 128 / 8], m![W % 8]>;
 pub type Shift<W, Chips = m![1]> = (HbmTensor<bf16, Chips, m![W]>, HbmTensor<bf16, Chips, m![W]>);
 
 /// A written per-feature vector, widened.
-pub(crate) fn widened<Width: AxisName, X: M>(
+fn widened<Width: AxisName, X: M>(
     device: &mut Device,
     in_dm: &Feature<bf16, Width, X>,
 ) -> Operand<Width, X> {

@@ -12,12 +12,12 @@ pub type Cross<Q, K, W, R, A, P> = Attention<Q, Stored<K, W, R>, A, P>;
 impl<'x, 'e, X, E, C, S, Qkv, Projection, Attend, Project, Out> Module<(&'x X, (&'e E, C), S)>
     for Attention<Qkv, Source<Projection>, Attend, Project>
 where
-    Self: Module<(((&'x X, (&'e E, C)), ()), S), Output = Out>,
+    Self: Module<((&'x X, (&'e E, C)), S), Output = Out>,
 {
     type Output = Out;
 
     fn forward(&self, device: &mut Device, (input, env, state): (&'x X, (&'e E, C), S)) -> Out {
-        self.forward(device, (((input, env), ()), state))
+        self.forward(device, ((input, env), state))
     }
 }
 
@@ -26,11 +26,11 @@ where
 impl<'x, X, E, S, Qkv, Projection, Write, Read, Attend, Project, Out> Module<(&'x X, E, S)>
     for Attention<Qkv, Stored<Projection, Write, Read>, Attend, Project>
 where
-    Self: Module<(((&'x X, E), ()), S), Output = Out>,
+    Self: Module<((&'x X, E), S), Output = Out>,
 {
     type Output = Out;
 
     fn forward(&self, device: &mut Device, (input, env, state): (&'x X, E, S)) -> Out {
-        self.forward(device, (((input, env), ()), state))
+        self.forward(device, ((input, env), state))
     }
 }

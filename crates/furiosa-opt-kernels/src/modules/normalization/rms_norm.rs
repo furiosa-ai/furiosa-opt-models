@@ -4,11 +4,10 @@ use crate::Module;
 use crate::functional::linear::panels::FeaturePanels;
 use crate::functional::normalization::gain::{Epsilon, Gain};
 use crate::functional::normalization::panels::{Rows, normalize};
-use crate::functional::normalization::rms_norm::kernel::{by_part, whole};
+use crate::functional::normalization::rms_norm::kernel::whole;
 use crate::functional::normalization::rms_norm::rows::{Parts, Wholes, norm_rows};
-use crate::functional::normalization::rms_norm::{EPSILON, SliceReduce, spread};
+use crate::functional::normalization::rms_norm::{EPSILON, Learned, SliceReduce, spread};
 use crate::functional::normalization::{Chunk, Spread, gain};
-use crate::kernels::normalization::Learned;
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::{Transport, contramap};
@@ -226,7 +225,7 @@ impl<
         device: &mut Device,
         rows: &'a Parts<D, X, C, S, Rows, Width, Part>,
     ) -> Self::Output {
-        by_part::<{ Tu::Main }, EPSILON, _, _, _, _, _, _, _>(device, rows, &self.weight)
+        self.weight.normalize::<EPSILON, _, _>(device, rows)
     }
 }
 

@@ -28,10 +28,10 @@ pub mod panels {
 
 pub mod rms_norm {
     pub use crate::kernels::normalization::rms_norm::EPSILON;
-    pub(crate) use crate::kernels::normalization::rms_norm::SliceReduce;
+    pub(crate) use crate::kernels::normalization::rms_norm::{Learned, SliceReduce};
 
     pub(crate) mod kernel {
-        pub(crate) use crate::kernels::normalization::rms_norm::kernel::{by_part, whole};
+        pub(crate) use crate::kernels::normalization::rms_norm::kernel::whole;
     }
 
     pub(crate) mod rows {

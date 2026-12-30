@@ -1,6 +1,6 @@
 //! A norm of rows in data memory on either unit: a row whole in its slice, or in parts across slices.
 
-use super::gain::{Learned, whole_lanes};
+use super::gain::whole_lanes;
 use super::share;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::layout::Flat;
@@ -113,12 +113,12 @@ fn inverse<X: M, C: M, S: M, Rows: M>(
     ), squares)
 }
 
-/// Rows held in parts across slices, whose squares the slices sum.
+/// Rows held in parts across slices, whose squares the slices sum, times a `gain` read after them.
 #[inline]
 pub(crate) fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows, Part>(
     device: &mut Device,
     rows: &DmTensor<D, X, C, S, m![{ Rows }, Width % ({ Part })]>,
-    gain: &impl Learned<Width, X, C, S, Part>,
+    gain: impl FnOnce(&mut Device) -> VrfTensor<f32, X, C, S, m![Width % ({ Part })]>,
 ) -> DmTensor<bf16, X, C, S, m![{ Rows }, Width % ({ Part })]>
 where
     Device: AsMut<TuContext<T>>,
@@ -151,7 +151,7 @@ where
     );
     // SAFETY: every slice of a group holds the same reduced square.
     let squares: RowSquares<X, C, S, Rows> = unsafe { squares.reshape() };
-    divide::<8, T, _, _, _, _, Rows, _>(device, rows, &squares, |device| gain.lanes(device))
+    divide::<8, T, _, _, _, _, Rows, _>(device, rows, &squares, gain)
 }
 
 /// Rows each whole in a slice.

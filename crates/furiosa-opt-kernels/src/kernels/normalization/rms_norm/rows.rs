@@ -1,6 +1,7 @@
 //! Norms of rows in data memory: a row whole in its slice, or a `Part` of it in each.
 
 use super::SliceReduce;
+use super::gain::part_lanes;
 use super::kernel::{by_part, whole};
 use furiosa_opt_std::prelude::*;
 
@@ -35,7 +36,7 @@ where
     }
     // SAFETY: as many clusters, each holding the gain its own rows take.
     let gain = unsafe { gain.view().reshape::<X, C, S, m![Width % ({ Part })]>() };
-    by_part::<UNIT, EPSILON, _, _, _, _, _, _, _>(device, rows, &gain)
+    by_part::<UNIT, EPSILON, _, _, _, _, _, _, _>(device, rows, |device| part_lanes(device, gain))
 }
 
 /// [`norm_parts`] of rows that each lie whole in a slice, beside the whole gain.

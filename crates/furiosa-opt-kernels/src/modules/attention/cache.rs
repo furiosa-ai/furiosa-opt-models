@@ -160,11 +160,8 @@ where
     Self: Module<
             (
                 (
-                    (
-                        (&'x X, &'e PositionOperand),
-                        (&'e WriteOperand, &'e ReadOperand, &'e AttendOperand),
-                    ),
-                    (),
+                    (&'x X, &'e PositionOperand),
+                    (&'e WriteOperand, &'e ReadOperand, &'e AttendOperand),
                 ),
                 &'s mut &'b mut C,
             ),
@@ -186,10 +183,7 @@ where
         ),
     ) -> Self::Output {
         let operands = (&context.write, &context.read, mask);
-        self.forward(
-            device,
-            ((((input, &context.positions), operands), ()), state),
-        )
+        self.forward(device, (((input, &context.positions), operands), state))
     }
 }
 
@@ -221,7 +215,7 @@ impl<
 where
     Self: Module<
             (
-                (((&'x X, &'e P), A), ()),
+                ((&'x X, &'e P), A),
                 &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
             ),
             Output = Out,
@@ -238,7 +232,7 @@ where
             &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
         ),
     ) -> Self::Output {
-        self.forward(device, ((((input, positions), mask), ()), state))
+        self.forward(device, (((input, positions), mask), state))
     }
 }
 
@@ -253,11 +247,8 @@ where
     Self: Module<
             (
                 (
-                    (
-                        (&'x X, &'e PositionOperand),
-                        (&'e WriteOperand, &'e ReadOperand),
-                    ),
-                    (),
+                    (&'x X, &'e PositionOperand),
+                    (&'e WriteOperand, &'e ReadOperand),
                 ),
                 S,
             ),
@@ -276,9 +267,6 @@ where
         ),
     ) -> Self::Output {
         let operands = (&context.write, &context.read);
-        self.forward(
-            device,
-            ((((input, &context.positions), operands), ()), state),
-        )
+        self.forward(device, (((input, &context.positions), operands), state))
     }
 }

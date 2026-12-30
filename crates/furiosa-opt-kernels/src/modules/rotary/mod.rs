@@ -13,7 +13,6 @@ use crate::functional::rotary::{
     CoefficientRows, HeadSlice, Phases, Qkv, Rotation, RowAxis, ahead, rotate, rotate_heads,
     rotate_intra, rotate_pair, rotate_rows,
 };
-use crate::kernels::rotary::rotate_vrf;
 use crate::modules::normalization::head::DeferredHeadNorm;
 use crate::primitives::hardware::layout;
 use crate::tensor::Chip;
@@ -608,59 +607,5 @@ impl<
         ),
     ) -> Self::Output {
         rotary::rotate_parts(device, input, rotation)
-    }
-}
-
-impl<
-    'a,
-    'b,
-    'c,
-    Head: AxisName,
-    Rotated: AxisName,
-    Chips: M,
-    C: M,
-    S: M,
-    Elem: M + 'static,
-    VrfE: M + 'static,
->
-    crate::Module<(
-        &'a DmTensor<bf16, Chips, C, S, Elem>,
-        &'b VrfTensor<f32, Chips, C, S, VrfE>,
-        &'c VrfTensor<f32, Chips, C, S, VrfE>,
-    )> for Rotary<Head, Rotated, bf16, Chips>
-{
-    type Output = DmTensor<bf16, Chips, C, S, Elem>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        args: (
-            &'a DmTensor<bf16, Chips, C, S, Elem>,
-            &'b VrfTensor<f32, Chips, C, S, VrfE>,
-            &'c VrfTensor<f32, Chips, C, S, VrfE>,
-        ),
-    ) -> Self::Output {
-        let (input, low, high) = args;
-        type Rows<E, H> = m![{ E } / H];
-        const {
-            let (rows, tail) = Elem::CONST
-                .try_split_tail(Head::SIZE)
-                .expect("a whole tail");
-            assert!(
-                tail.eq(Symbol::<Head>::CONST),
-                "VRF Rotary input must end with Head axis"
-            );
-            assert!(
-                Elem::CONST.eq(rows.concat(Symbol::<Head>::CONST)),
-                "VRF Rotary input must factor cleanly into [Rows, Head]"
-            );
-        }
-        let view = input
-            .view()
-            .relabel::<Chips, C, S, m![{ Rows<Elem, Head> }, Head]>();
-        let out = rotate_vrf::<{ Tu::Main }, Head, Rotated, _, _, _, Rows<Elem, Head>, VrfE>(
-            device, view, low, high,
-        );
-        out.relabel()
     }
 }

@@ -2,9 +2,8 @@
 
 use crate::Module;
 use crate::functional::normalization::adaptive;
-use crate::functional::normalization::adaptive::{Feature, Shift};
+use crate::functional::normalization::adaptive::Shift;
 use crate::functional::shape::packed::Rows;
-use crate::kernels::normalization::adaptive::{Operand, widened};
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -20,16 +19,6 @@ pub struct FinalNorm<
     T = HbmTensor<bf16, X, m![Width]>,
 > {
     pub weight: Parameter<m![Width], X, T>,
-}
-
-impl<Width: AxisName, const EPSILON: usize, X: M, T> Module<&Feature<bf16, Width, X>>
-    for FinalNorm<Width, EPSILON, X, T>
-{
-    type Output = Operand<Width, X>;
-
-    fn forward(&self, device: &mut Device, in_dm: &Feature<bf16, Width, X>) -> Self::Output {
-        widened(device, in_dm)
-    }
 }
 
 impl<'x, 's, R: AxisName, Width: AxisName, const EPSILON: usize, X: M, T>
