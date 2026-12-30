@@ -44,16 +44,16 @@ The shape of the API follows from four choices.
 | Leaf operation | [`functional/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) | `Add`, `RmsNorm`, `Linear` |
 | Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Backbone`, `HybridLayers` |
 | Model definition | `models/<kind>/<model_type>/` | `mistral::MistralForCausalLM`, `qwen3::CatalogBody` |
-| Schedule | `models/<kind>/<model_type>/schedule.rs`, crate-private [`models/<kind>/schedule/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/mod.rs) where models share one | `Scheduled<M>` |
+| Schedule | `models/<kind>/<model_type>/schedule.rs` | `Scheduled<M>` |
 
 Each kind names only the kinds above it and the types of `tensor/`, which all of them share and which hold data alone.
 
 - Only primitives run a pass of a Tensor Unit: a primitive is one transfer, contraction or vector-engine pass, or a loop of them, and knows no model function.
-- A leaf operation composes primitives into one mathematical function, and implements `Module<Args>` over only the operands it uses. The leaves are grouped as `torch.nn.functional` groups its functions: activation, attention, convolution, embedding, linear, normalization, rotary, routing and shape.
-- Structural modules reach primitives only through leaf operations.
-- Structural modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
+- A leaf operation is a `pub fn` that composes primitives into one mathematical function. The functions are grouped as `torch.nn.functional` groups its own: activation, attention, convolution, embedding, linear, normalization, rotary, routing and shape. A leaf holds no state and no weight.
+- A module is a `torch.nn.Module` mirror: it owns its weights and implements `Module<Args>` over only the operands it uses. Modules reach primitives only through leaf operations.
+- Modules hold no model constants; they take their children as type parameters. An array `[L; N]` stacks one kind of layer, and runs as a device loop with one copy of its code; a model whose layers differ holds one collection of each kind and orders them in its `forward`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon. It says what is computed, and never names how it runs.
-- A schedule runs a whole model as one program ([Execution order](#execution-order)). A shared one knows sizes only through traits, and names no model's own schedule.
+- A schedule runs a whole model as one flat program ([Execution order](#execution-order)). It names only the model beside it.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
 A structural module with named child roles is a composite, such as [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs), which computes `x + branch(norm(x))` from a norm, a branch and an add:
@@ -152,30 +152,27 @@ A tree in `Storage`, `Host` or `Dram` is what a model root in `host::Storage`, `
 ## Execution order
 
 `forward` runs a module's whole output before the next module starts.
-A decoder, or any model with a schedule of its own, runs instead in an order written for the whole launch and kept apart from the tree: the tree says what is computed, the order says when.
-The order lies in the model type's `schedule.rs`, or in the crate-private `models/<kind>/schedule/` when several models run by it, and takes one of three forms:
+A model that runs in another order says so in its type, and the tree says what is computed while the order says when.
+A model's order takes one of two forms, chosen by the [registry](#the-model-registry) and never by a runtime switch:
 
 | Form | Where | Runs |
 |---|---|---|
-| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `schedule.rs`, such as [`qwen3/schedule.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/qwen3/schedule.rs) | The whole model `M` as one flat device schedule for its sizes |
-| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order, as in [`gemma4/windowed.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/gemma4/windowed.rs) | The whole model `M` by its own `forward`, one module after the next |
-| The family's loop | [`models/decoder/schedule/tokenwise.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/schedule/tokenwise.rs) | Any pre-norm decoder whose layer has a `Cut`, in every projection form, and every decoder launch with adapters |
+| [`Sequential<M>`](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | Nowhere: the tree is the order | The whole model `M` by its own `forward`, one module after the next |
+| [`Scheduled<M>`](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) | The model type's `models/<kind>/<model_type>/schedule.rs` | The whole model `M` as one flat device schedule for its sizes |
+
+Both are `Module`s over the same arguments as `M`, and both are [transparent](https://github.com/furiosa-ai/furiosa-opt-kernels/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/module.rs) wrappers: `Sequential::of(&model)` and `Scheduled::of(&model)` view the model in place, with no weight copied.
 
 ### One schedule for a whole model
 
 `Scheduled<M>` wraps a finished model, never one of its layers or steps, and adds no weight: it loads under the same checkpoint names as `M`.
 Its `Module` impl takes the launch's arguments and writes the layers out as plain loops over leaf operations and primitives, so weights land, rows store and passes run across the borders of the tree's modules.
-`M` stays the definition of what the schedule must compute, and its own `forward` never reaches the schedule: a caller that wants it launches `Scheduled::of(&model)`.
-A family whose sizes differ only in axes and tiling writes the schedule once over a configuration trait, in `models/<kind>/schedule/` when more than one model type has such sizes, and each size fills in the types.
+`M` stays the definition of what the schedule must compute.
 
-### The family's loop
+Each model type writes its schedule in its own `schedule.rs` beside `mod.rs`.
+A schedule uses only the flat primitive and leaf calls and `device.scope(...)`, and holds no shared helper module, trait or mode switch that other models must learn.
+Which form runs a checkpoint is decided once, in `registry/`, and nowhere else.
 
-Attention is a decoder's only step that reads other tokens' rows, so a launch's row tiles meet only there.
-`Decoder` runs the loops: the first layer's stores over the embedded tiles, then each layer's attention once and, tile by tile, the work up to the next layer's store or the head.
-That work is a `Tokenwise`: the end of one part, a layer after its attention or the embedded rows, then the start of the next, a layer up to its attention's store or the final norm.
-A layer shape is cut at its attention, and its weights' landings are placed, only in its `Cut` impl, whose steps the `Tokenwise` impls run.
-
-### Rules for either form
+### Rules for a schedule
 
 - **The order is written, not derived.** A schedule is one `forward` of plain loops, so the device compiler gets the order a reader sees. Polled streams kept the order in node state, and the device compile spent minutes on its branches.
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
