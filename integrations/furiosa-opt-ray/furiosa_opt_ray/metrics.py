@@ -1,4 +1,4 @@
-"""Prometheus profiles for the opt-serve, vLLM, and SGLang frontends."""
+"""Parse opt-serve's shared replica-load metrics for the Ray adapter."""
 
 from __future__ import annotations
 
@@ -12,23 +12,8 @@ from furiosa_opt_models.telemetry import replica_load_metric_names
 
 
 @dataclass(frozen=True)
-class MetricProfile:
-    """Frontend-specific metric names mapped to one replica-load contract."""
-
-    queued_requests: str
-    running_requests: str
-    kv_cache_usage_ratio: str
-    reserved_tokens: str | None = None
-    model_label: str | None = None
-    cache_model_label: str | None = None
-
-
-@dataclass(frozen=True)
 class ReplicaMetrics:
-    """Ray-local snapshot using the shared replica-load signal meanings.
-
-    `reserved_tokens` is `None` when the selected frontend does not export it.
-    """
+    """Ray-local opt-serve snapshot using shared replica-load signal meanings."""
 
     queued_requests: int
     running_requests: int
@@ -37,55 +22,20 @@ class ReplicaMetrics:
 
 
 (
-    _REPLICA_QUEUED_REQUESTS_METRIC,
-    _REPLICA_RUNNING_REQUESTS_METRIC,
-    _REPLICA_RESERVED_TOKENS_METRIC,
-    _KV_CACHE_USAGE_RATIO_METRIC,
+    REPLICA_QUEUED_REQUESTS_METRIC,
+    REPLICA_RUNNING_REQUESTS_METRIC,
+    REPLICA_RESERVED_TOKENS_METRIC,
+    KV_CACHE_USAGE_RATIO_METRIC,
 ) = replica_load_metric_names()
 
 
-OPT_SERVE_PROFILE = MetricProfile(
-    queued_requests=_REPLICA_QUEUED_REQUESTS_METRIC,
-    running_requests=_REPLICA_RUNNING_REQUESTS_METRIC,
-    reserved_tokens=_REPLICA_RESERVED_TOKENS_METRIC,
-    kv_cache_usage_ratio=_KV_CACHE_USAGE_RATIO_METRIC,
-    model_label="model",
-)
-
-VLLM_PROFILE = MetricProfile(
-    queued_requests="vllm:num_requests_waiting",
-    running_requests="vllm:num_requests_running",
-    kv_cache_usage_ratio="vllm:kv_cache_usage_perc",
-    model_label="model_name",
-    cache_model_label="model_name",
-)
-
-SGLANG_LOADS_PROFILE = MetricProfile(
-    queued_requests="sglang_num_waiting_reqs",
-    running_requests="sglang_num_running_reqs",
-    kv_cache_usage_ratio="sglang_token_usage",
-)
-
-METRIC_PROFILES = {
-    "opt-serve": OPT_SERVE_PROFILE,
-    "vllm": VLLM_PROFILE,
-    "sglang-loads": SGLANG_LOADS_PROFILE,
-}
-
-
-def _profile_values(
-    exposition: str,
-    profile: MetricProfile,
-    *,
-    model: str | None,
-) -> dict[str, list[float]]:
+def _metric_values(exposition: str, *, model: str | None) -> dict[str, list[float]]:
     labels = {
-        profile.queued_requests: profile.model_label,
-        profile.running_requests: profile.model_label,
-        profile.kv_cache_usage_ratio: profile.cache_model_label,
+        REPLICA_QUEUED_REQUESTS_METRIC: "model",
+        REPLICA_RUNNING_REQUESTS_METRIC: "model",
+        REPLICA_RESERVED_TOKENS_METRIC: "model",
+        KV_CACHE_USAGE_RATIO_METRIC: None,
     }
-    if profile.reserved_tokens is not None:
-        labels[profile.reserved_tokens] = profile.model_label
     values = {name: [] for name in labels}
     for family in text_string_to_metric_families(exposition):
         for sample in family.samples:
@@ -113,39 +63,32 @@ def _request_count(value: float, metric_name: str) -> int:
     return int(value)
 
 
-def parse_replica_metrics(
-    exposition: str,
-    profile: MetricProfile,
-    *,
-    model: str | None = None,
-) -> ReplicaMetrics | None:
-    """Map one frontend's Prometheus exposition into common load signals.
+def parse_replica_metrics(exposition: str, *, model: str | None = None) -> ReplicaMetrics | None:
+    """Parse one opt-serve Prometheus exposition into the shared load signals.
 
-    Queue, running, and token series are summed across ranks/groups. Cache usage
-    uses the most occupied series, which describes the process closest to its
-    capacity. Reserved-token telemetry is optional; this repository's
-    opt-serve profile exports it, while the vLLM and SGLang profiles do not.
-    This parser does not consume KV events.
+    Queue, running, and reserved-token series are summed across data-parallel
+    groups. Cache usage is a process-wide gauge. This parser does not consume KV
+    events or expose profiles for engines covered by Ray's native routers.
     """
 
-    values = _profile_values(exposition, profile, model=model)
-    queued = _sum(values[profile.queued_requests])
-    running = _sum(values[profile.running_requests])
-    token_values = values.get(profile.reserved_tokens, [])
-    cache_values = values[profile.kv_cache_usage_ratio]
+    values = _metric_values(exposition, model=model)
+    queued = _sum(values[REPLICA_QUEUED_REQUESTS_METRIC])
+    running = _sum(values[REPLICA_RUNNING_REQUESTS_METRIC])
+    token_values = values[REPLICA_RESERVED_TOKENS_METRIC]
+    cache_values = values[KV_CACHE_USAGE_RATIO_METRIC]
 
     if queued is None or running is None or not cache_values:
         return None
     cache_usage = max(cache_values)
     if cache_usage > 1:
-        raise ValueError(f"metric {profile.kv_cache_usage_ratio!r} must be a fraction in [0, 1]")
+        raise ValueError(f"metric {KV_CACHE_USAGE_RATIO_METRIC!r} must be a fraction in [0, 1]")
     token_load = _sum(token_values)
     return ReplicaMetrics(
-        queued_requests=_request_count(queued, profile.queued_requests),
-        running_requests=_request_count(running, profile.running_requests),
+        queued_requests=_request_count(queued, REPLICA_QUEUED_REQUESTS_METRIC),
+        running_requests=_request_count(running, REPLICA_RUNNING_REQUESTS_METRIC),
         reserved_tokens=(
-            _request_count(token_load, profile.reserved_tokens)
-            if token_load is not None and profile.reserved_tokens is not None
+            _request_count(token_load, REPLICA_RESERVED_TOKENS_METRIC)
+            if token_load is not None
             else None
         ),
         kv_cache_usage_ratio=cache_usage,

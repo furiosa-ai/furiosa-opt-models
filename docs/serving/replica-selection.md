@@ -70,7 +70,7 @@ llm-d EPP integrates with Envoy using ext-proc and owns endpoint scoring. Use it
 
 Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Ray Serve LLM has a separate SGLang engine integration through `SGLangServer`; current Ray docs mark community SGLang support as early development. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
 
-`furiosa-opt-ray` is optional when a deployment wants an explicit weighted policy over backend metrics, especially for `opt-serve` signals that Ray does not collect itself. Its public `RequestRouter` ranks by queued requests, running requests, reserved tokens when exported, and KV-cache utilization. It can apply the same metrics score to opt-serve, vLLM, and SGLang, but is not required for basic Ray balancing or the built-in LLM prefix/KV-aware policies. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
+Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs. Ray's router API does not define how to find a replica's metrics URL, so the deployment must provide an endpoint resolver:
 
 ```python
 from ray import serve
@@ -89,7 +89,6 @@ from ray import serve
                     "replica-2": "http://10.0.0.12:8080/metrics",
                 }
             },
-            "metrics_profile": "opt-serve",
             "model": "Qwen/Qwen3-8B",
         },
     }
@@ -97,20 +96,20 @@ from ray import serve
 class ModelServer: ...
 ```
 
-The included static resolver is suitable for fixed replica sets. Autoscaled deployments must provide a resolver that follows Ray replica creation and removal and returns each live replica's metrics URL. Use `/metrics` for `opt-serve` and `vllm`; `sglang-loads` must use `/v1/loads?format=prometheus&include=core`.
+The included static resolver is suitable for fixed replica sets. Autoscaled deployments must provide a resolver that follows Ray replica creation and removal and returns each live opt-serve replica's `/metrics` URL.
 
-Choose the profile that matches each frontend:
+Use the Ray routing path that matches each frontend:
 
-- `opt-serve` reads the shared `furiosa_opt_models_*` metrics, including the reserved-token gauge.
-- `vllm` reads vLLM's native `/metrics` queue, running-request, and cache-utilization metrics. This profile has no reserved-token gauge.
-- `sglang-loads` reads queue and cache-utilization values per data-parallel rank. This profile has no reserved-token gauge.
+- `opt-serve` can use `furiosa-opt-ray` to route from shared `furiosa_opt_models_*` metrics, including reserved-token load.
+- vLLM can use Ray's built-in queue and prompt-prefix routing. Current Ray upstream also has the vLLM event-based `KVAwareRouter` for block-aware routing.
+- SGLang can use Ray's built-in queue and prompt-prefix routing with its `SGLangServer` engine integration; Ray documents community SGLang support as early development.
 
-The adapter aggregates and scores metrics as follows:
+The opt-serve adapter aggregates and scores metrics as follows:
 
-- It sums request counts and exported reserved tokens across data-parallel groups or ranks.
-- It uses the highest reported cache-utilization value for the replica.
+- It sums request counts and reserved tokens across data-parallel groups.
+- It reads process-wide KV-cache utilization.
 - Its lower-is-better score is a configurable weighted sum of queued requests, running requests, reserved tokens divided by a token unit, and cache utilization. Weights default to 1 and the token unit defaults to 1024.
-- A frontend without a reserved-token gauge contributes no reserved-token load. The vLLM and SGLang profiles do not read KV events, so they do not provide exact prefix locality.
+- This adapter does not consume KV events or provide exact prefix locality.
 
 Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific event path:
 
@@ -118,4 +117,12 @@ Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific event path:
 - The vLLM deployment must publish ZeroMQ KV events and provide a replay endpoint.
 - Ray's SGLang engine integration does not supply this vLLM event protocol, and there is no opt-serve event adapter. `furiosa-opt-ray` does not implement KV-event routing.
 
-References: [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html), [Ray Serve LLM's `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html), [Ray Serve LLM's SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html), [Ray's `KVAwareRouter`](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_aware_router.py), [Ray's vLLM KV-event adapter](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/vllm/kv_events.py), [llm-d metrics extractor](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md), and [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/main/pkg/kvevents/engineadapter/README.md).
+References:
+
+- [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html)
+- [Ray Serve LLM's `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html)
+- [Ray Serve LLM's SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html)
+- [Ray's `KVAwareRouter`](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_aware_router.py)
+- [Ray's vLLM KV-event adapter](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/vllm/kv_events.py)
+- [llm-d metrics extractor](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md)
+- [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/main/pkg/kvevents/engineadapter/README.md)

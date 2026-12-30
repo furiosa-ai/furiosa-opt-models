@@ -12,8 +12,6 @@ from typing import Any, Protocol
 from urllib.request import urlopen
 
 from .metrics import (
-    METRIC_PROFILES,
-    MetricProfile,
     ReplicaMetrics,
     parse_replica_metrics,
     replica_load_score,
@@ -31,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class MetricsEndpointResolver(Protocol):
-    """Resolve a Ray candidate replica to its frontend's Prometheus URL."""
+    """Resolve a Ray candidate replica to its opt-serve Prometheus URL."""
 
     def resolve(self, replica: Any) -> str | None:
         """Return a complete metrics URL or `None` when the replica is unknown."""
@@ -74,12 +72,10 @@ def _fetch_metrics(url: str, timeout_s: float) -> str:
 
 
 class ReplicaMetricsRequestRouter(RequestRouter):
-    """Rank Ray Serve replicas by queue, running, and cache-utilization metrics.
+    """Rank replicas using opt-serve's backend-owned load metrics.
 
-    Reserved-token load contributes only when the selected frontend exports it.
-
-    The endpoint resolver owns the mapping from Ray replica IDs to frontend
-    metrics URLs and must follow replica lifecycle when the deployment scales.
+    The endpoint resolver owns the mapping from Ray replica IDs to metrics URLs
+    and must follow replica lifecycle when the deployment scales.
     The router scores outside the model server, so routing policy never changes
     backend execution or NPU placement.
     """
@@ -89,7 +85,6 @@ class ReplicaMetricsRequestRouter(RequestRouter):
         *,
         endpoint_resolver_class_path: str,
         endpoint_resolver_kwargs: Mapping[str, Any] | None = None,
-        metrics_profile: str | Mapping[str, str | None] = "opt-serve",
         model: str | None = None,
         scrape_ttl_s: float = 0.1,
         scrape_timeout_s: float = 0.25,
@@ -104,13 +99,6 @@ class ReplicaMetricsRequestRouter(RequestRouter):
 
         if scrape_ttl_s < 0 or scrape_timeout_s <= 0 or stale_metrics_ttl_s < 0:
             raise ValueError("scrape TTLs must be non-negative and timeout must be positive")
-        if isinstance(metrics_profile, str):
-            try:
-                self._profile = METRIC_PROFILES[metrics_profile]
-            except KeyError as error:
-                raise ValueError(f"unknown metrics profile {metrics_profile!r}") from error
-        else:
-            self._profile = MetricProfile(**metrics_profile)
         self._resolver = _load_resolver(
             endpoint_resolver_class_path,
             endpoint_resolver_kwargs or {},
@@ -153,7 +141,7 @@ class ReplicaMetricsRequestRouter(RequestRouter):
                     url,
                     self._scrape_timeout_s,
                 )
-                parsed = parse_replica_metrics(exposition, self._profile, model=self._model)
+                parsed = parse_replica_metrics(exposition, model=self._model)
                 if parsed is None:
                     return None
                 self._metrics_cache[key] = (time.monotonic(), parsed)
