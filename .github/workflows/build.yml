@@ -319,6 +319,7 @@ jobs:
           done
 
           python scripts/check_wheel_licenses.py products
+          python scripts/check_framework_install_profile.py products
 
       - name: Check Python stubs against the wheel
         run: |

@@ -1,6 +1,6 @@
 # Installation
 
-This page installs the compiler and then the vLLM or SGLang plugin.
+This page installs a serving framework profile, the compiler, and the vLLM or SGLang plugin.
 Installing a plugin also builds furiosa-opt-models and compiles every model function.
 
 ## Prerequisites
@@ -8,8 +8,7 @@ Installing a plugin also builds furiosa-opt-models and compiles every model func
 - Linux on x86_64.
 - One or more RNGD devices with the RNGD driver of Furiosa SDK 2026.4 or later, installed as described in [Installing Prerequisites](https://developer.furiosa.ai/latest/en/get_started/prerequisites.html); `ls /dev/rngd` then lists the device nodes. The SDK documentation lists driver and firmware versions.
 - Access to `/dev/dma_heap/system` for the serving user, which only root has by default; a udev rule such as `SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="<group>", MODE="0660"` grants it.
-- For the vLLM plugin: Python `{{ vllm_project["requires-python"] }}` and glibc 2.39 or later, such as Ubuntu 24.04, because the plugin depends on vLLM's CPU wheel, which is built for `manylinux_2_39`.
-- For the vLLM plugin: a C compiler, such as `sudo apt install gcc`. vLLM's CPU build samples on the host with triton-cpu and `torch.compile` kernels, which it compiles on first use.
+- For the vLLM plugin: Python `{{ vllm_project["requires-python"] }}` and the build tools required by vLLM's source distribution.
 - For the SGLang plugin: Python `{{ sglang_project["requires-python"] }}`.
 - [uv](https://docs.astral.sh/uv/), [rustup](https://rustup.rs/), and the aarch64 toolchain the compiler links the NPU programs with, which it does not ship: `sudo apt install gcc-aarch64-linux-gnu libc6-dev-arm64-cross`.
 
@@ -18,8 +17,8 @@ Installing a plugin also builds furiosa-opt-models and compiles every model func
 | Component | Version |
 | --- | --- |
 | RNGD driver | Furiosa SDK 2026.4 or later |
-| vLLM plugin `furiosa-opt-vllm` {{ vllm_project.version }} | vLLM {{ vllm_version }}, Python `{{ vllm_project["requires-python"] }}` |
-| SGLang plugin `furiosa-opt-sglang` {{ sglang_project.version }} | SGLang {{ sglang_version }}, Python `{{ sglang_project["requires-python"] }}` |
+| vLLM plugin `furiosa-opt-vllm` {{ vllm_project.version }} | vLLM {{ vllm_version }} `empty` profile, Python `{{ vllm_project["requires-python"] }}` |
+| SGLang plugin `furiosa-opt-sglang` {{ sglang_project.version }} | SGLang {{ sglang_version }} `srt_empty` profile, Python `{{ sglang_project["requires-python"] }}` |
 | Compiler | The `cargo-furiosa-opt` snapshot of furiosa-opt-preview [`{{ std_rev[:9] }}`](https://github.com/furiosa-ai/furiosa-opt-preview/commit/{{ std_rev }}), which [`Cargo.toml`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/Cargo.toml) pins |
 
 ## Install the compiler
@@ -49,31 +48,34 @@ Run the install commands of the next sections from the repository root.
 
 <!-- --8<-- [start:vllm] -->
 ```bash
+VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE={{ vllm_version }} \
+  uv pip install --torch-backend cpu --no-binary vllm "vllm=={{ vllm_version }}"
 CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-vllm
 ```
 <!-- --8<-- [end:vllm] -->
 
-Installation registers the platform plugin with vLLM.
+The source build uses vLLM's `empty` target, which installs its framework code without the CPU backend dependency set that includes Intel OpenMP. `--torch-backend cpu` installs CPU PyTorch for framework-side tensors; the plugin package does not declare vLLM, so its installation cannot replace this build with another framework wheel. Installation registers the platform plugin with vLLM.
 The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
-The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/), whose torch comes from PyTorch's CPU index.
 
 ### SGLang
 
 <!-- --8<-- [start:sglang] -->
 ```bash
-CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./integrations/furiosa-opt-sglang
+git clone --depth 1 --branch v{{ sglang_version }} https://github.com/sgl-project/sglang.git /tmp/sglang
+cp /tmp/sglang/python/pyproject_other.toml /tmp/sglang/python/pyproject.toml
+uv pip install --torch-backend cpu -e "/tmp/sglang/python[srt_empty]"
+CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furiosa-opt-sglang
 ```
 <!-- --8<-- [end:sglang] -->
 
-Installation registers the platform and worker through SGLang's plugin entry points.
-The plugin requires CPU torch for framework operations; furiosa-opt-models owns RNGD execution and memory.
+SGLang's upstream `srt_empty` profile omits CUDA runtime dependencies and `xgrammar`; it follows the device-agnostic profile used for out-of-tree plugins such as [SGLang TorchTPU](https://github.com/sgl-project/sglang-torchtpu). The Furiosa plugin adds the CPU PyTorch and `compressed-tensors` dependencies it needs. SGLang otherwise defaults the grammar backend to `xgrammar`, so the plugin sets it to `none`; the plugin refuses structured-output options before scheduling and does not offer that feature. The plugin package does not declare SGLang, so its installation cannot replace the separately installed framework profile. Installation registers the platform and worker through SGLang's plugin entry points; furiosa-opt-models owns RNGD execution and memory.
+
+Both plugins use the CPU PyTorch 2.13.0 wheel selected by `--torch-backend cpu`. Its wheel metadata has no CUDA or NVIDIA runtime dependencies. The wheel includes the BSL-1.0 license for SLEEF; its complete license file stays in the PyTorch wheel and must be preserved if that wheel is redistributed.
 The `diffusion` extra installs SGLang's native [diffusion serving](../serving/diffusion.md) APIs:
 
 ```bash
-CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu './integrations/furiosa-opt-sglang[diffusion]'
+CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu './integrations/furiosa-opt-sglang[diffusion]'
 ```
-
-`--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 
 ## Verify the installation
 

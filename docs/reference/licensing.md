@@ -4,7 +4,7 @@ The repository's original source code is licensed under Apache-2.0, which permit
 
 ## Rust dependency policy
 
-CI runs `cargo-deny` over the Cargo workspace's non-development dependency graph with all features enabled. It rejects unknown license expressions and unapproved sources. `deny.toml` is the single SPDX policy source for both Rust and Python checks. It allows Apache-2.0 and commonly used permissive licenses such as MIT, ISC, BSD, CC0, and Zlib, which permit proprietary commercial products subject to their license-specific conditions. It also allows MPL-2.0 under its file-level source obligations. Cargo-about's temporary report configuration is generated from this policy; third-party license texts are retained in the wheel inventory.
+CI runs `cargo-deny` over the Cargo workspace's non-development dependency graph with all features enabled. It rejects unknown license expressions and unapproved sources. `deny.toml` is the single SPDX policy source for both Rust and Python checks. It allows Apache-2.0 and commonly used permissive licenses such as MIT, ISC, BSD, Boost Software License 1.0, CC0, and Zlib, which permit proprietary commercial products subject to their license-specific conditions. It also allows MPL-2.0 under its file-level source obligations. Cargo-about's temporary report configuration is generated from this policy; third-party license texts are retained in the wheel inventory.
 
 The engine wheel includes `LICENSE`, `NOTICE`, and a generated `THIRD-PARTY-LICENSES.md`; the vLLM and SGLang plugin wheels include `LICENSE` and `NOTICE`. Apache-2.0 does not require a project to create a `NOTICE` file, but this repository has one with its copyright and attribution, so each wheel preserves it. The root files are the source of truth; package copies are synchronized and CI checks the wheel contents against them. The engine inventory excludes test-only dependencies and comes from its locked Rust runtime/build dependency graph, includes license texts, and records each crate's version and source reference.
 
@@ -12,7 +12,13 @@ After changing the Rust dependency graph or an accepted license clarification, r
 
 MPL-2.0 is a file-level copyleft license that permits commercial redistribution and proprietary larger works. Distributors must preserve the MPL notice and make the covered source available to recipients. If an MPL-covered file is modified, that file and its modifications must remain available under MPL-2.0; unrelated product source may remain proprietary. This file-level obligation applies only to MPL-covered files and does not relicense surrounding product code.
 
+Boost Software License 1.0 permits commercial use, proprietary modifications, and distribution. Preserve its complete license notice when redistributing the covered component.
+
 The dependency inventory distinguishes runtime/build dependencies from development-only dependencies. Licenses used only by tests or development tools are not presented as bundled runtime terms.
+
+## Go dependency audit
+
+When the repository contains Go modules, CI discovers every `go.mod`, requires a non-empty adjacent `go.sum`, and runs `go-licenses` over each module's `./...` package graph with test imports included. The scanner runs in read-only module mode and derives its allowed SPDX license names from `deny.toml`. This covers Go dependencies imported by module code and tests; it does not imply that test-only dependencies are shipped. If a Go binary or library is distributed, its release process must separately include the notices and source offers required by the exact dependency licenses.
 
 ## Python dependency audit boundary
 
@@ -20,7 +26,7 @@ CI queries PyPI's SPDX `License-Expression` metadata for direct Python requireme
 
 For a version range, this metadata check evaluates the newest non-yanked release matching each declared constraint; it does not claim that every version in the range has been reviewed or that the result is the exact version in a released product. A release audit must use its resolved package lock or bill of materials.
 
-This check covers direct declarations only, not transitive Python dependencies. Supported installation profiles are listed in [Installation](../getting-started/installation.md#prerequisites): Linux x86_64, with each plugin's Python range declared in its `pyproject.toml`. The CI license step checks metadata candidates for declared requirements; runtime suites currently exercise CPython 3.11 on Linux x86_64. The repository `uv.lock` covers development tools and does not lock serving runtime profiles. Those framework dependencies are ranges and extras resolved by downstream installations. A complete product audit needs a release-specific lock or BOM for each supported framework, Python, and platform profile, then a license scan of every resolved package. The current gate does not claim transitive closure coverage for those unpinned profiles.
+This check covers direct declarations only, not transitive Python dependencies. Supported installation profiles are listed in [Installation](../getting-started/installation.md#prerequisites): Linux x86_64, with each plugin's Python range declared in its `pyproject.toml`. The CI license step checks metadata candidates for declared requirements; runtime suites currently exercise CPython 3.11 on Linux x86_64. The repository `uv.lock` covers development tools and does not lock serving runtime profiles. The serving frameworks are installed separately using their device-agnostic `empty` and `srt_empty` profiles, so the plugin wheels do not ask a resolver to select a CUDA framework distribution. A release audit still needs a release-specific lock or BOM for each supported framework, Python, and platform profile, then a license scan of every resolved package. The current gate does not claim transitive closure coverage for those unpinned profiles.
 
 ## What is outside these checks
 

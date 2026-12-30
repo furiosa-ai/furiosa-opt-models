@@ -1,7 +1,6 @@
 """Page variables read from the plugin manifests and the workspace, so versions have one owner."""
 
 import json
-import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -53,10 +52,15 @@ def define_env(env: Any) -> None:
     env.variables["model_types"] = model_types(env.conf["nav"])
     for plugin in ("vllm", "sglang"):
         manifest = root / f"integrations/furiosa-opt-{plugin}/pyproject.toml"
-        project = tomllib.loads(manifest.read_text())["project"]
+        metadata = tomllib.loads(manifest.read_text())
+        project = metadata["project"]
+        framework = metadata["tool"]["furiosa-opt"]["framework"]
+        if framework["name"] != plugin:
+            raise ValueError(
+                f"{manifest} names framework {framework['name']!r}, expected {plugin!r}"
+            )
         env.variables[f"{plugin}_project"] = project
-        pin = next(d for d in project["dependencies"] if d.startswith(plugin))
-        env.variables[f"{plugin}_version"] = re.search(r"(\d+\.\d+\.\d+)", pin).group(1)
+        env.variables[f"{plugin}_version"] = framework["version"]
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     env.variables["std_rev"] = workspace["workspace"]["dependencies"]["furiosa-opt-std"]["rev"]
     summary = root / "docs/theme/data/nightly.json"

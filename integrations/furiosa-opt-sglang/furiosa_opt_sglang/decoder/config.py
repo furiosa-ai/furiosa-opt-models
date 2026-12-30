@@ -156,6 +156,11 @@ SERVED: Final = (
     Contract.off("enable_flexkv"),
     Contract.off("enable_unified_cache_external_linker"),
     Contract.off("prefill_only_disable_kv_cache"),
+    Contract(
+        "grammar_backend",
+        one_of(None, "none"),
+        "does not support structured outputs; use --grammar-backend none",
+    ),
     # Of SGLang's EPD roles the engine runs only registered encoder-only media producers.
     Contract.off("language_only"),
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of

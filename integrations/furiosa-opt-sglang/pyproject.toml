@@ -12,10 +12,11 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "furiosa-opt-models",
-    "sglang==0.5.22",
+    "compressed-tensors==0.18.0",
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
+    "torch==2.13.0",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +41,11 @@ furiosa = "furiosa_opt_sglang:register"
 
 [tool.uv.build-backend]
 module-root = ""
+
+[tool.furiosa-opt.framework]
+name = "sglang"
+version = "0.5.22"
+profile = "srt_empty"
 
 [tool.uv.sources]
 furiosa-opt-models = { path = "../../crates/furiosa-opt-python" }

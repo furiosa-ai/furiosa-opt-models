@@ -35,11 +35,7 @@ runs:
 
         run_framework() {
           local fw=$1 workers=$2
-          if [[ $fw == sglang ]]; then
-            export UV_PRERELEASE=allow
-          else
-            export UV_PRERELEASE=if-necessary-or-explicit
-          fi
+          export UV_PRERELEASE=if-necessary-or-explicit
 
           local venv=".venv-$fw" target packages=()
           uv venv --python 3.11 "$venv"
@@ -54,6 +50,26 @@ runs:
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
             [[ -f $wheel ]] || { echo "::error::Expected one wheel matching products/furiosa_opt_${fw}-*.whl." >&2; exit 1; }
+            local framework_version
+            framework_version=$("$venv/bin/python" - "$fw" <<'PY'
+        import pathlib, sys, tomllib
+        framework = sys.argv[1]
+        manifest = pathlib.Path(f"integrations/furiosa-opt-{framework}/pyproject.toml")
+        print(tomllib.loads(manifest.read_text())["tool"]["furiosa-opt"]["framework"]["version"])
+        PY
+            )
+            if [[ $fw == vllm ]]; then
+              VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE="$framework_version" \
+                uv pip install --python "$venv/bin/python" --torch-backend cpu \
+                  --no-binary vllm "vllm==$framework_version"
+            else
+              local sglang_source="$RUNNER_TEMP/sglang-$framework_version"
+              git clone --quiet --depth 1 --branch "v$framework_version" \
+                https://github.com/sgl-project/sglang.git "$sglang_source"
+              cp "$sglang_source/python/pyproject_other.toml" "$sglang_source/python/pyproject.toml"
+              uv pip install --python "$venv/bin/python" --torch-backend cpu \
+                -e "$sglang_source/python[srt_empty]"
+            fi
             uv pip install --python "$venv/bin/python" products/furiosa_opt_models-*.whl "${wheel}[test]"
             target="integrations/furiosa-opt-${fw}/tests/$SUITE"
             packages=(furiosa_opt_models "furiosa_opt_${fw}")
@@ -69,6 +85,10 @@ runs:
             if not path.is_relative_to(venv):
                 raise SystemExit(f"::error::{name} imported from {path}, outside venv {venv}")
         PY
+
+          if [[ $fw != engine ]]; then
+            "$venv/bin/python" scripts/check_framework_install_profile.py --environment "$fw"
+          fi
 
           if [[ $fw == vllm ]]; then
             python -c 'import cv2'

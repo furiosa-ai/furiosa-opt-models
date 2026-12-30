@@ -88,11 +88,11 @@ evidence-url = "https://raw.githubusercontent.com/pytest-dev/pytest-timeout/2.4.
 evidence-sha256 = "1e66470a1b2dbf6395b236bb2c14a4fbd563812101447558d317d2cd4281cece"
 
 [[clarification]]
-name = "sglang"
-version = "0.5.22"
+name = "compressed-tensors"
+version = "0.18.0"
 expression = "Apache-2.0"
-evidence-url = "https://raw.githubusercontent.com/sgl-project/sglang/v0.5.22/LICENSE"
-evidence-sha256 = "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747"
+evidence-url = "https://raw.githubusercontent.com/vllm-project/compressed-tensors/0.18.0/LICENSE"
+evidence-sha256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 
 [[clarification]]
 name = "transformers"
