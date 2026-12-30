@@ -5,6 +5,7 @@ import builtins
 import collections.abc
 import dataclasses
 import os
+import pathlib
 import typing
 
 import numpy
@@ -241,6 +242,7 @@ class CausalLM(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,
+        rows: builtins.int | None = None,
     ) -> CausalLM[host.Storage]:
         r"""
         Select and validate a model from `checkpoint`'s config and options, reading no parameters
@@ -416,6 +418,7 @@ class Classifier(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,
+        rows: builtins.int | None = None,
     ) -> Classifier[host.Storage]:
         r"""
         Select and validate a model from `checkpoint`'s config and options, reading no parameters
@@ -591,6 +594,7 @@ class Decoder(typing.Generic[_M]):
         batch_invariant: builtins.bool = False,
         quantization: Quantization | None = None,
         adapters: builtins.bool = False,
+        rows: builtins.int | None = None,
     ) -> Decoder[host.Storage]:
         r"""
         Select and validate a model from `checkpoint`'s config and options, reading no parameters
@@ -776,33 +780,59 @@ class Device:
             RuntimeError: The chips are taken or fail to open.
         """
     def to_device(
-        self, pairs: collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]
+        self,
+        pairs: collections.abc.Sequence[
+            tuple[Tensor[host.Dram], Tensor[device.Dram] | tuple[decoder.cache.Pages, int]]
+        ],
+        *,
+        bulk: builtins.bool = False,
     ) -> Submitted:
         r"""
-        Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
-        holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
-        count.
+        Copy each `(host, target)` pair on this device in one batch; return once submitted. A target
+        is a tensor, of which `host` holds the bytes on every chip in turn, so `target.nbytes` times
+        the chip count, or `(pages, block)`, of which `host` holds `len(pages)` bytes; the copy
+        writes no other byte, and a block of one chip on that chip alone.
+
+        Args:
+            pairs: Host tensors with the device tensors, or the blocks of `Pages`, each fills.
+            bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
+                batch that raises may have copied some of them. Each part runs after the calls
+                submitted before that part, also those other threads submit meanwhile, and checks for
+                exports again, so one that begins between parts raises `BufferError`.
 
         Raises:
             TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
             BufferError: A `memoryview` or another export of a host tensor's memory is held.
-            ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
+            ValueError: A tensor lies on another device, a pair has unequal host and chip lengths,
+                or the pages hold no such block.
             RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
                 later failure.
         """
     def to_host(
-        self, pairs: collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]
+        self,
+        pairs: collections.abc.Sequence[
+            tuple[Tensor[device.Dram] | tuple[decoder.cache.Pages, int], Tensor[host.Dram]]
+        ],
+        *,
+        bulk: builtins.bool = False,
     ) -> Submitted:
         r"""
-        Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
-        holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
-        count.
+        Copy each `(source, host)` pair on this device in one batch; return once submitted. A source
+        is a tensor, of which `host` holds the bytes on every chip in turn, so `source.nbytes` times
+        the chip count, or `(pages, block)`, of which `host` holds `len(pages)` bytes.
+
+        Args:
+            pairs: Device tensors, or blocks of `Pages`, with the host tensors each fills.
+            bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
+                batch that raises may have copied some of them. Each part runs after the calls
+                submitted before that part, also those other threads submit meanwhile, and checks for
+                exports again, so one that begins between parts raises `BufferError`.
 
         Raises:
             TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
             BufferError: A `memoryview` or another export of a host tensor's memory is held.
             ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
-                or two host tensors overlap.
+                the pages hold no such block, or two host tensors overlap.
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
                 the `Submitted` handle raises a later failure.
         """
@@ -1229,6 +1259,38 @@ class Tensor(typing.Generic[_M]):
 
         Raises:
             TypeError: This tensor is not in `host.Storage`.
+        """
+    def read_from_file(
+        self: Tensor[host.Dram],
+        path: builtins.str | os.PathLike | pathlib.Path,
+        offset: builtins.int,
+        size: builtins.int,
+    ) -> None:
+        r"""
+        Read `size` bytes at `offset` of the file `path` into this host tensor. Other threads and
+        transfers use the tensor's memory while the file is read.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            ValueError: `size` is not the tensor's `nbytes`.
+            BufferError: A `memoryview` or another export of the bytes is held.
+            OSError: Opening or reading `path` fails.
+        """
+    def write_to_file(
+        self: Tensor[host.Dram],
+        path: builtins.str | os.PathLike | pathlib.Path,
+        offset: builtins.int = 0,
+    ) -> None:
+        r"""
+        Write this host tensor's bytes to `path` from byte `offset` of the file on, which is created
+        when missing and keeps its other bytes. Other threads and transfers use the tensor's memory
+        while the file is written.
+
+        Raises:
+            TypeError: This tensor is not in `host.Dram`.
+            BufferError: A `memoryview` or another export of the bytes is held.
+            OSError: Opening or writing `path` fails.
+            RuntimeError: A copy that wrote the bytes failed.
         """
     def __dlpack__(
         self: Tensor[host.Dram],

@@ -98,8 +98,12 @@ submitted.wait()
 1. The first cached layer's entries, a `uint8` tensor `[count, entry_bytes]` in `device.Dram`.
 2. `to_host` copies the first chip's values. The batched `device.to_host(pairs)` copies every chip's in turn, into a host tensor of `layer.nbytes` for each chip.
 
+A batched `device.to_host(pairs, bulk=True)` or `device.to_device(pairs, bulk=True)`, such as a cache offload on another thread, submits its pairs in parts and lets every waiting call go ahead of the next part.
+In place of a device tensor, a pair takes `(pages, block)`, one block of every layer of a cache, where `pages = cache.pages(0)` and the host tensor holds `len(pages)` bytes.
+`host.write_to_file(path, offset)` and `host.read_from_file(path, offset, size)` move the bytes of a `Tensor` in `host.Dram` to and from a file, and other calls and copies run meanwhile.
+
 `torch.from_dlpack(tensor)` or `np.from_dlpack(tensor)` shares the memory of a `Tensor` in `host.Dram`, and so does `memoryview(tensor)`: each reads and writes the bytes in place once the copies on them ended.
-While such an export is held, a copy from or into that memory raises `BufferError`, and so does `numpy()` or another export of the same bytes; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
+While such an export is held, a copy from or into that memory raises `BufferError`, and so does `numpy()`, a file move or another export of the same bytes; drop the exported tensor first, or release a view with `with memoryview(host) as view:`.
 NumPy has no `bfloat16`, so `tensor.numpy()` copies those values as `float32` instead.
 `torch.frombuffer(host)` keeps no export, so give it `memoryview(host)` to have the tensor hold one.
 

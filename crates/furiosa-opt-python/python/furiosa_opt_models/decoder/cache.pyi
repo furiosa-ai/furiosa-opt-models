@@ -11,6 +11,8 @@ import furiosa_opt_models
 
 __all__ = [
     "Cache",
+    "Pages",
+    "Role",
     "Spec",
     "Table",
     "Window",
@@ -43,12 +45,19 @@ class Cache:
         Each layer's entries as uint8 `[count, entry_bytes]`, in spec order, for host snapshots of
         assigned entries; a copy to the host waits for the calls submitted before it that write them.
         """
+    @property
+    def run(self) -> builtins.int:
+        r"""
+        Block IDs each chip holds of its own in a partitioned cache; every chip holds all `count`
+        entries of another one.
+        """
     def __new__(cls, spec: Spec, device: furiosa_opt_models.Device, count: builtins.int) -> Cache:
         r"""
         Allocate `count` entries of every layer `spec` lists on `device`.
 
         Raises:
-            ValueError: `count` is zero or more than the spec's `capacity`.
+            ValueError: `count` is zero or more than the spec's `capacity`, or not the pages of a
+                partitioned one.
             RuntimeError: The allocation fails.
         """
     @staticmethod
@@ -59,7 +68,8 @@ class Cache:
         r"""
         A cache on the storage of `layers`, which it shares: a uint8 `[count, entry_bytes]` tensor
         for each layer of `spec`, in its order, all of one `count`. The tensors of a paged cache
-        follow one another in memory, as slices of one tensor do.
+        follow one another in memory, as slices of one tensor do. A partitioned cache allocates its
+        own storage.
 
         Raises:
             TypeError: A layer is not in `device.Dram`.
@@ -71,10 +81,91 @@ class Cache:
         r"""
         The entries of model layer `layer_id`, or `None` when the spec does not list it.
         """
+    def pages(self, group: builtins.int) -> Pages:
+        r"""
+        Where the entries of table `group` lie, for `Device.to_host` and `Device.to_device`: the one
+        table of a paged or recurrent cache, or that of a role of a partitioned one. Roles that share
+        a table each name the pages of all their records.
+
+        Raises:
+            ValueError: The cache has no table `group`.
+            NotImplementedError: No model lays out a partitioned cache of this spec.
+        """
+    def committed(
+        self, blocks: typing.Sequence[builtins.int]
+    ) -> builtins.list[builtins.int | None]:
+        r"""
+        Which of its two records each of `blocks` holds its latest sums in, for a partitioned cache
+        that sums into open blocks: the one the last submitted call wrote or `commit` named, `None`
+        for a block neither did.
+
+        Raises:
+            NotImplementedError: The cache sums into no open block.
+        """
+    def commit(
+        self, blocks: typing.Sequence[builtins.int], versions: typing.Sequence[builtins.int]
+    ) -> None:
+        r"""
+        Make record `versions[i]`, 0 or 1, the one that holds the latest sums of `blocks[i]`, as
+        after a copy of the block from another cache.
+
+        Raises:
+            ValueError: `blocks` and `versions` differ in length, or a version is neither 0 nor 1.
+            NotImplementedError: The cache sums into no open block.
+        """
     def __len__(self) -> builtins.int:
         r"""
         Entries per layer.
         """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
+class Pages:
+    r"""
+    Where the blocks of one table lie in device memory. `(pages, block)` stands for a block in a
+    batch of `Device.to_host` or `Device.to_device`, against a host tensor of `len(pages)` bytes.
+    """
+    def __new__(
+        cls,
+        layers: collections.abc.Sequence[
+            tuple[furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram], int]
+        ],
+        run: builtins.int | None = None,
+    ) -> Pages:
+        r"""
+        Blocks that take one page of each of `layers`, block `j` at byte `j * page` of a layer. A
+        cache places its own blocks: see `Cache.pages`.
+
+        Args:
+            layers: Each layer's storage and the bytes of its page.
+            run: Blocks each chip holds of its own, one chip after another, so that block `j` is page
+                `j % run` of chip `j // run`; `None` when every chip holds every block.
+
+        Raises:
+            TypeError: A layer is not in `device.Dram`.
+            ValueError: `layers` is empty or spans devices of unequal chips, a page is not a positive
+                multiple of 8 bytes, or `run` is zero or more pages than a layer holds.
+        """
+    def __len__(self) -> builtins.int:
+        r"""
+        Host bytes a block takes: its bytes on the chip that holds it, or on every chip in turn.
+        """
+
+@typing.final
+class Role:
+    r"""
+    What one kind of block of a partitioned cache holds: `block_size` positions, attended to within
+    `window`; blocks of a role with `halves` may be half a page. Roles of one block size and window
+    share a table.
+    """
+    @property
+    def block_size(self) -> builtins.int: ...
+    @property
+    def window(self) -> Window: ...
+    @property
+    def halves(self) -> builtins.bool: ...
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(cls, block_size: builtins.int, window: Window, halves: builtins.bool) -> Role: ...
     def __repr__(self) -> builtins.str: ...
 
 @typing_extensions.disjoint_base
@@ -156,11 +247,77 @@ class Spec:
             cls, layers: typing.Sequence[builtins.int], state_bytes: builtins.int
         ) -> Spec.Recurrent: ...
 
+    @typing.final
+    class Partitioned(Spec):
+        r"""
+        Records of several `roles` in one pool of `pages` pages a chip, `page_bytes` in one layer.
+        Block IDs start at one; block `j` lies on chip `j // blocks`, and of a chip's `blocks` IDs
+        the last `halves` name half a page each.
+        """
+
+        __match_args__ = (
+            "layers",
+            "page_bytes",
+            "pages",
+            "blocks",
+            "halves",
+            "chips",
+            "roles",
+        )
+        @property
+        def layers(self) -> builtins.list[builtins.int]: ...
+        @property
+        def page_bytes(self) -> builtins.int: ...
+        @property
+        def pages(self) -> builtins.int: ...
+        @property
+        def blocks(self) -> builtins.int: ...
+        @property
+        def halves(self) -> builtins.int: ...
+        @property
+        def chips(self) -> builtins.int: ...
+        @property
+        def roles(self) -> builtins.list[Role]: ...
+        def __new__(
+            cls,
+            layers: typing.Sequence[builtins.int],
+            page_bytes: builtins.int,
+            pages: builtins.int,
+            blocks: builtins.int,
+            halves: builtins.int,
+            chips: builtins.int,
+            roles: typing.Sequence[Role],
+        ) -> Spec.Partitioned: ...
+
 @typing_extensions.disjoint_base
 class Table:
     r"""
     The entries of one `Cache` that a sequence reads and writes.
     """
+    @staticmethod
+    def partitioned(tables: typing.Sequence[typing.Sequence[builtins.int]]) -> Table:
+        r"""
+        The blocks of each role of a partitioned cache, in spec order, each in position order; zero
+        where the sequence holds none.
+        """
+    def extend(self, added: typing.Sequence[typing.Sequence[builtins.int]]) -> Table:
+        r"""
+        A partitioned `Table` of these blocks and those `added` for each role after them.
+
+        Raises:
+            TypeError: This table is not partitioned.
+            ValueError: `added` names another number of roles.
+        """
+    def append(self, added: typing.Sequence[typing.Sequence[builtins.int]]) -> None:
+        r"""
+        Append the blocks `added` for each role to this partitioned `Table`, without a copy of the
+        ones before them unless a call or an extended table shares those. A call packed before keeps
+        the blocks it was packed on.
+
+        Raises:
+            TypeError: This table is not partitioned.
+            ValueError: `added` names another number of roles.
+        """
     def __repr__(self) -> builtins.str: ...
     @typing.final
     class Paged(Table):
@@ -191,6 +348,20 @@ class Table:
         def __new__(
             cls, write: typing.Sequence[builtins.int], *, read: builtins.int | None = None
         ) -> Table.Recurrent: ...
+
+    @typing.final
+    class Partitioned(Table):
+        r"""
+        The blocks of each role of a partitioned cache, in spec order, each in position order; zero
+        where the sequence holds none.
+        """
+
+        __match_args__ = ("tables",)
+        @property
+        def tables(self) -> builtins.list[builtins.list[builtins.int]]: ...
+        def __new__(
+            cls, tables: typing.Sequence[typing.Sequence[builtins.int]]
+        ) -> Table.Partitioned: ...
 
 @typing_extensions.disjoint_base
 class Window:

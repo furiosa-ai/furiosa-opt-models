@@ -20,6 +20,7 @@ __all__ = [
     "Mask",
     "Metadata",
     "Position",
+    "Sampling",
     "Sequence",
     "Spec",
     "cache",
@@ -227,6 +228,33 @@ class Position:
     def __repr__(self) -> builtins.str: ...
 
 @typing.final
+class Sampling:
+    r"""
+    How the tokens of a sequence's kept rows are drawn on the device.
+    """
+    @property
+    def temperature(self) -> builtins.float: ...
+    @property
+    def top_k(self) -> builtins.int: ...
+    @property
+    def top_p(self) -> builtins.float: ...
+    @property
+    def uniform(self) -> builtins.float: ...
+    def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
+    def __new__(
+        cls,
+        temperature: builtins.float,
+        top_k: builtins.int = 0,
+        top_p: builtins.float = 1.0,
+        uniform: builtins.float = 0.0,
+    ) -> Sampling:
+        r"""
+        Draw at `temperature` from the `top_k` highest scores, all of them for 0, that hold `top_p`
+        of the probability, by `uniform`, the draw's variate in `[0, 1)`.
+        """
+    def __repr__(self) -> builtins.str: ...
+
+@typing.final
 class Sequence:
     r"""
     One sequence's part of a call.
@@ -266,6 +294,11 @@ class Sequence:
         r"""
         Optional LoRA adapter this sequence runs with.
         """
+    @property
+    def sampling(self) -> Sampling | None:
+        r"""
+        How the tokens of this sequence's kept rows are drawn, or `None` to pick them greedily.
+        """
     def __new__(
         cls,
         len: builtins.int,
@@ -276,11 +309,12 @@ class Sequence:
         mask: Mask | None = None,
         keep: Keep = ...,
         adapter: furiosa_opt_models.Adapter[furiosa_opt_models.device.Dram] | None = None,
+        sampling: Sampling | None = None,
     ) -> Sequence:
         r"""
         Append `len` tokens after `past` cached ones, on the entries `cache` names, a `Table` for
-        each cache of the call. `position` follows the cached ones, `mask` is causal and `keep` the
-        last row unless given.
+        each cache of the call. `position` follows the cached ones, `mask` is causal, `keep` the last
+        row and its token the greedy one unless given.
 
         Raises:
             TypeError: `adapter` is not in `device.Dram`.
