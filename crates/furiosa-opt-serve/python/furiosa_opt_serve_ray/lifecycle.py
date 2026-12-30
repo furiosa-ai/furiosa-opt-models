@@ -71,7 +71,7 @@ async def mark_prefill_completed_on_first_output(
     """
 
     detector = _SSEOutputDetector()
-    for chunk in chunks:
+    async for chunk in chunks:
         if detector.feed(chunk):
             try:
                 publisher.mark_prefill_completed(selection_id)

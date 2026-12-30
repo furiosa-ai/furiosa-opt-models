@@ -6,6 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
 
+import dynamo.llm
+import ray
+
 with warnings.catch_warnings():
     warnings.filterwarnings(
         "ignore",
@@ -97,6 +100,28 @@ def _router(workers, chosen_worker_id):
     return router
 
 
+def test_initialize_state_enables_selection_service_worker_publishers(monkeypatch):
+    class SelectionService:
+        def __init__(self, *, indexer_threads, replica_sync_port):
+            self.indexer_threads = indexer_threads
+            self.replica_sync_port = replica_sync_port
+
+    registry = object()
+    monkeypatch.setattr(dynamo.llm, "SelectionService", SelectionService)
+    monkeypatch.setattr(ray, "get_actor", lambda _name, *, namespace: registry)
+    router = OptServeKVRequestRouter.__new__(OptServeKVRequestRouter)
+
+    router.initialize_state(
+        registry_name="registry",
+        registry_namespace="serve",
+        model_name="model-revision-a",
+    )
+
+    assert router._service.indexer_threads == 4
+    assert 1 <= router._service.replica_sync_port <= 65535
+    assert router._registry is registry
+
+
 def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
     cache_salt = '["rev-a","tenant-a"]'
     tokenized_request = {"prompt_token_ids": [11, 12, 13, 14], "cache_salt": cache_salt}
@@ -108,6 +133,7 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
             assert body == {
                 "model": "model-revision-a",
                 "messages": [{"role": "user", "content": "hello"}],
+                "user": "tenant-a",
                 "max_completion_tokens": 32,
                 "stream": True,
             }
@@ -148,6 +174,7 @@ def test_ray_router_delegates_hashing_and_scoring_to_selection_service():
         body = {
             "model": "model-revision-a",
             "messages": [{"role": "user", "content": "hello"}],
+            "user": "tenant-a",
             "max_completion_tokens": 32,
             "stream": True,
         }

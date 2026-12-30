@@ -16,6 +16,8 @@ The supported profile pins `ray[serve]==2.61.0` and `ai-dynamo==1.8.0`. AI-Dynam
 
 The adapter currently supports one text Chat Completions profile per routing group: one checkpoint revision, default tenant or authenticated `user`, no LoRA/adapters, no tools, no multimodal messages, and opt-serve data parallel size one. Stream responses so the first output token can mark the upstream reservation's prefill-to-decode transition. Tensor parallelism inside one opt-serve process is compatible. Device placement stays with Ray/Kubernetes scheduling.
 
+AI-Dynamo's worker-sequence subscriber requires its local replica-sync service. The router chooses an ephemeral TCP port when `replica_sync_port` is omitted; set a port explicitly when the deployment requires controlled port allocation. No replica-sync peers are required for one router service.
+
 ## Replica lifecycle
 
 Start a named endpoint registry once from the Ray driver. Each replica registers the API URL, its Dynamo KV-event publisher, the replay endpoint, and a `WorkerSequenceEventPublisher` endpoint. The worker ID is derived from Ray's unique replica ID. The selection service consumes opt-serve's native block events and the worker sequence events; missing or stale candidate IDs are pruned when Ray asks the router to choose replicas.

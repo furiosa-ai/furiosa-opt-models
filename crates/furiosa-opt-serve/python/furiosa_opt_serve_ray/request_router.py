@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import socket
 import urllib.request
 import warnings
 from collections import OrderedDict
@@ -40,6 +41,12 @@ def selection_worker_id(replica_id: str) -> int:
 
     digest = hashlib.blake2b(replica_id.encode(), digest_size=8).digest()
     return int.from_bytes(digest, byteorder="big", signed=False)
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("0.0.0.0", 0))
+        return int(listener.getsockname()[1])
 
 
 def _post_json(
@@ -96,9 +103,14 @@ class OptServeKVRequestRouter(RequestRouter):
         indexer_threads: int = 4,
         tokenization_timeout_s: float = 2.0,
         api_key: str | None = None,
+        replica_sync_port: int | None = None,
     ) -> None:
         if indexer_threads <= 0 or tokenization_timeout_s <= 0:
             raise ValueError("indexer thread count and timeout must be positive")
+        if replica_sync_port is None:
+            replica_sync_port = _free_tcp_port()
+        elif not 1 <= replica_sync_port <= 65535:
+            raise ValueError("replica sync port must be between 1 and 65535")
         try:
             from dynamo.llm import SelectionService
         except ImportError as error:
@@ -107,7 +119,10 @@ class OptServeKVRequestRouter(RequestRouter):
             ) from error
         import ray
 
-        self._service = SelectionService(indexer_threads=indexer_threads)
+        self._service = SelectionService(
+            indexer_threads=indexer_threads,
+            replica_sync_port=replica_sync_port,
+        )
         self._registry = ray.get_actor(registry_name, namespace=registry_namespace)
         self._model_name = model_name
         self._routing_group = routing_group
@@ -353,9 +368,9 @@ class OptServeKVRequestRouter(RequestRouter):
             return
         self._prepared.pop(request_id, None)
         try:
-            task = asyncio.get_running_loop().create_task(
-                self._service.free_reservation(request_id)
-            )
+            # PyO3 async methods may return an asyncio Future rather than a
+            # native coroutine; ensure_future accepts both forms.
+            task = asyncio.ensure_future(self._service.free_reservation(request_id))
             task.add_done_callback(_log_task_error)
         except RuntimeError:
             logger.exception("could not schedule Dynamo reservation cleanup")

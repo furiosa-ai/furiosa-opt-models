@@ -1,12 +1,12 @@
 import asyncio
 import json
+import socket
 import threading
 import time
 import warnings
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
-from uuid import uuid4
 
 import msgspec
 import zmq
@@ -95,7 +95,7 @@ def _send_native_block_event(publisher):
         "extra_keys": [[f"dynamo-cache-salt:{cache_salt}"]],
         "cache_salt": cache_salt,
     }
-    payload = msgspec.msgpack.encode((time.time(), [event], 0, uuid4().bytes))
+    payload = msgspec.msgpack.encode((time.time(), [event], 0))
     publisher.send_multipart([topic, (0).to_bytes(8, "big"), payload])
 
 
@@ -110,9 +110,15 @@ def _service_load(service):
     }
 
 
+def _free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("0.0.0.0", 0))
+        return int(listener.getsockname()[1])
+
+
 def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(monkeypatch):
     monkeypatch.setenv("DYN_ROUTER_USE_KV_EVENTS", "true")
-    service = SelectionService(indexer_threads=1)
+    service = SelectionService(indexer_threads=1, replica_sync_port=_free_tcp_port())
     publishers = {}
     sockets = []
     event_sockets = {}
@@ -123,7 +129,7 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
             json.loads(self.rfile.read(length))
             payload = json.dumps(
                 {
-                    "prompt_token_ids": [11, 12, 13, 14],
+                    "prompt_token_ids": [11, 12, 13, 14, 15, 16, 17, 18],
                     "cache_salt": '["rev-a","tenant-a"]',
                 }
             ).encode()
@@ -208,7 +214,8 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
                     break
                 await asyncio.sleep(0.05)
             assert score["worker_id"] == selection_worker_id("replica-a")
-            assert score["overlap"]["longest_matched"] == 1
+            # The upstream API reports matched tokens, not matched blocks.
+            assert score["overlap"]["longest_matched"] == 4
 
             cross_tenant = await service.select(
                 {
@@ -230,6 +237,7 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
                     "request": {
                         "model": "model-revision-a",
                         "messages": [{"role": "user", "content": "hello"}],
+                        "user": "tenant-a",
                         "max_completion_tokens": 32,
                         "stream": True,
                     }
@@ -240,7 +248,7 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
             assert isinstance(router, RequestRouter)
             assert selected == [[replicas[0]]]
             assert recorder.last_selection["worker_id"] == selection_worker_id("replica-a")
-            assert recorder.last_selection["overlap"]["longest_matched"] == 1
+            assert recorder.last_selection["overlap"]["longest_matched"] == 4
             assert recorder.last_selection["effective_prefill_tokens"] == 4
 
             async with asyncio.timeout(3):
@@ -263,7 +271,13 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
                 while _service_load(service)["active_requests"] != 0:
                     await asyncio.sleep(0.01)
 
-        asyncio.run(exercise())
+        async def run_with_service_shutdown():
+            try:
+                await exercise()
+            finally:
+                await service.shutdown_async()
+
+        asyncio.run(run_with_service_shutdown())
     finally:
         for publisher in publishers.values():
             publisher.close()
@@ -274,4 +288,3 @@ def test_opt_serve_adapter_uses_upstream_prefix_score_and_reservation_lifecycle(
         http.shutdown()
         http_thread.join()
         http.server_close()
-        asyncio.run(service.shutdown_async())
