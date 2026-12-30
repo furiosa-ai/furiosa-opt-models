@@ -372,6 +372,12 @@ mod tests {
         Python::initialize();
         Python::attach(|py| {
             let scope = checkpoint::tests::scope(py);
+            let module = PyModule::new(py, "decoder").unwrap();
+            decoder::register(&module).unwrap();
+            let cache = PyModule::new(py, "cache").unwrap();
+            decoder::cache::register(&cache).unwrap();
+            module.add_submodule(&cache).unwrap();
+            scope.set_item("decoder", module).unwrap();
             let classes = [
                 ("Stored", py.get_type::<host::Storage>()),
                 ("Staged", py.get_type::<host::Dram>()),
@@ -445,6 +451,13 @@ assert repr(cache).startswith('Spec.Paged([0, 1, '), cache
 assert repr(spec).startswith(\"Spec(architecture='Qwen3ForCausalLM', \"), spec
 assert repr(cache) in repr(spec) and spec.rows > 0 and spec.window > 0, spec
 assert cache.fit(0) == 0 and 0 < cache.fit(2**30) <= cache.capacity
+block = cache.block_size
+sequences = [
+    decoder.Sequence(block, 0, [decoder.cache.Table.Paged([0])]),
+    decoder.Sequence(1, block, [decoder.cache.Table.Paged([0, 1])]),
+]
+assert spec.partition(sequences) == [range(block), range(block, block + 1)]
+assert spec.partition([]) == []
 assert spec.adapters.slots > 0 and spec.adapters.rank > 0
 assert repr(spec.adapters) in repr(spec), spec
 assert spec.num_labels is None and labelled.adapters is None
