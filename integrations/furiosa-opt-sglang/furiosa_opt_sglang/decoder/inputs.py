@@ -22,7 +22,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_models._common import partition_paged
+from furiosa_opt_models.common import partition_paged
 from furiosa_opt_sglang.decoder.cache import RELEASED
 from furiosa_opt_sglang.decoder.config import verify_ids
 

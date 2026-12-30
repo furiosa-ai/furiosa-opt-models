@@ -21,7 +21,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_models._common import partition_paged
+from furiosa_opt_models.common import partition_paged
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence

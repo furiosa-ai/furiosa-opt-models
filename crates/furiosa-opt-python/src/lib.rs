@@ -61,7 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", tensor::memory::host::register)?;
     add_submodule(module, package, "device", tensor::memory::device::register)?;
     add_submodule(module, package, "checkpoint", checkpoint::register)?;
-    add_submodule(module, package, "_common", common::register)?;
+    add_submodule(module, package, "common", common::register)?;
     let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");
     add_submodule(&decoder, &parent, "cache", models::decoder::cache::register)?;
@@ -92,12 +92,7 @@ fn add_submodule<'py>(
     let py = module.py();
     let child = PyModule::new(py, name)?;
     classes(&child)?;
-    if name.starts_with('_') {
-        // Private composition remains importable without joining the mirrored public exports.
-        module.setattr(name, &child)?;
-    } else {
-        module.add_submodule(&child)?;
-    }
+    module.add_submodule(&child)?;
     // PyO3's `add_submodule` makes no package, so an import finds the child only through
     // `sys.modules`.
     let qualified = format!("{parent}.{name}");
@@ -180,9 +175,9 @@ impl From<Error> for PyErr {
 mod tests {
     use super::*;
 
-    /// A private bridge is importable beside public mirrors without entering `__all__`.
+    /// The composition bridge uses the same import and export rules as the mirrored modules.
     #[test]
-    fn keeps_private_composition_out_of_public_exports() {
+    fn exports_composition_beside_the_mirrored_modules() {
         Python::initialize();
         Python::attach(|py| {
             let module = PyModule::new(py, "composition_exports").unwrap();
@@ -193,18 +188,14 @@ mod tests {
                 .set_item("composition_exports", &module)
                 .unwrap();
             let common =
-                add_submodule(&module, "composition_exports", "_common", common::register).unwrap();
+                add_submodule(&module, "composition_exports", "common", common::register).unwrap();
             add_submodule(&module, "composition_exports", "decoder", |_| Ok(())).unwrap();
             assert_eq!(
                 module.index().unwrap().extract::<Vec<String>>().unwrap(),
-                ["decoder"]
+                ["common", "decoder"]
             );
-            assert!(module.getattr("_common").unwrap().is(&common));
-            assert!(
-                py.import("composition_exports._common")
-                    .unwrap()
-                    .is(&common)
-            );
+            assert!(module.getattr("common").unwrap().is(&common));
+            assert!(py.import("composition_exports.common").unwrap().is(&common));
             assert!(common.getattr("partition_paged").unwrap().is_callable());
         });
     }

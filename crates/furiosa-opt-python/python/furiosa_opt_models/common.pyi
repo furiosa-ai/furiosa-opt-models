@@ -18,7 +18,7 @@ def partition_paged(
     r"""
     Partition an ordered paged batch through `spec`, without Python `Sequence` or `Table` objects.
     Each tuple holds the appended token count, cached token count and block IDs of each cache.
-    This private Python composition bridge delegates every partition rule to Rust `Spec.partition`.
+    This Python composition bridge delegates every partition rule to Rust `Spec.partition`.
 
     Raises:
         ValueError: A token count, row limit or cache table is invalid.
