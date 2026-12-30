@@ -8,7 +8,8 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls, prompt_prefix
+import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -278,18 +279,6 @@ def test_restores_pending(state: State) -> None:
     assert state.requests == {} and state.draws == {}
 
 
-def test_prompt_prefix() -> None:
-    decode = [str(i) for i in range(16)]
-    prompts = [req for req in decode for _ in range(16)]
-    assert prompt_prefix(decode, 8) == 16
-    assert prompt_prefix(prompts[:128], 8) == 128
-    assert prompt_prefix(prompts[:144], 8) == 128
-    mixed = ["decode", *prompts[:240]]
-    assert prompt_prefix(mixed, 8) == 129
-    assert prompt_prefix(mixed[129:], 8) == 112
-    assert prompt_prefix(mixed, None) == 241
-
-
 @pytest.mark.parametrize(
     ("scheduled", "slots", "calls"),
     [
@@ -317,3 +306,16 @@ def test_splits_a_step_into_calls(
 ) -> None:
     """Calls run every scheduled position once and in order, within a call's rows and prompts."""
     assert list(plan_calls(scheduled, 4, slots)) == calls
+
+
+def test_splits_shared_prefix_dependencies() -> None:
+    """A request reading a prefix written in this step follows its writer's call."""
+    assert list(
+        plan_calls(
+            {"writer": range(4), "reader": range(4, 5)},
+            8,
+            None,
+            blocks={"writer": [[0]], "reader": [[0, 1]]},
+            cache=[engine.decoder.cache.Spec.Paged([0], 4, 64)],
+        )
+    ) == [Rows(["writer"] * 4, [0, 1, 2, 3]), Rows(["reader"], [4])]

@@ -205,7 +205,7 @@ where
     let blocks = blocks(&mut caches)?;
     let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
-    kept::<T, Row, Selected>(place, call.metadata)
+    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
 }
 
 /// Launches a call whose rows may run with adapters, each layer's projections passed their terms
@@ -258,15 +258,63 @@ where
             submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
         }
     };
-    kept::<T, Row, Selected>(place, call.metadata)
+    kept::<T, Row, Selected>(device, place, call.metadata.layout().kept)
 }
 
-/// The outputs of the rows a call of `metadata` returns, which lead `place`.
+/// The outputs of the `count` rows a call returns, which lead `place`.
+/// A call keeping no row finishes and retires its output backing before the next call.
 fn kept<T: Scalar, Row: M, Selected: M>(
+    device: &mut Device,
     place: Place<T, Selected>,
-    metadata: &Metadata,
+    count: usize,
 ) -> Result<Tensor, Error> {
-    Rows::<T, Row>::new(&place.into_buffer(), 0..metadata.layout().kept)?.into_tensor::<m![1]>()
+    let buffer = place.into_buffer();
+    if count == 0 {
+        // Wait on the launch's full output before releasing it: an empty view may name no work.
+        {
+            let mut ready = pin!(tokio::task::unconstrained(buffer.ready()));
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                match ready.as_mut().poll(&mut context) {
+                    Poll::Ready(ended) => {
+                        ended?;
+                        break;
+                    }
+                    Poll::Pending => thread::yield_now(),
+                }
+            }
+        }
+        drop(buffer);
+        let empty = HbmBuffer::alloc(device, 0)?;
+        return Rows::<T, Row>::new(&empty, 0..0)?.into_tensor::<m![1]>();
+    }
+    Rows::<T, Row>::new(&buffer, 0..count)?.into_tensor::<m![1]>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeping no row releases the launch envelope even while its empty result remains alive;
+    /// useful rows continue to share the envelope until their result is dropped.
+    #[test]
+    fn empty_outputs_retire_the_launch_backing() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        type Output = m![65536];
+        let bytes = 65536 * size_of::<i32>();
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?.try_into()?;
+        let useful = kept::<i32, m![1], Output>(&mut device, place, 1)?;
+        assert_eq!(useful.shape(), [1]);
+        assert!(available - device.memory().usage().available >= bytes);
+        drop(useful);
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?.try_into()?;
+        let empty = kept::<i32, m![1], Output>(&mut device, place, 0)?;
+        assert_eq!(empty.shape(), [0]);
+        assert!(available - device.memory().usage().available < bytes);
+        Ok(())
+    }
 }
 
 /// The attention masks of a launch over dimensions `C`.

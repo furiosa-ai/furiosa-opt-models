@@ -164,15 +164,26 @@ def forward(
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
-    for start in range(0, len(queries), decoder.rows):
-        rows = queries[start : start + decoder.rows]
+    tables = [
+        engine.decoder.cache.Table.Paged(
+            (pool.req_to_token[req.kv.req_pool_idx, : past + len(tokens) : block] // block).tolist()
+        )
+        for req, tokens, past in zip(batch.reqs, inputs, snapshot.cached, strict=True)
+    ]
+    scheduled = [
+        engine.decoder.Sequence(len(tokens), past, [table])
+        for tokens, past, table in zip(inputs, snapshot.cached, tables, strict=True)
+    ]
+    limits = loaded.spec
+    for call in engine.decoder.partition(
+        scheduled, rows=limits.rows, prompt_slots=limits.prompt_slots, cache=limits.cache
+    ):
+        rows = queries[call.start : call.stop]
         sequences: list[engine.decoder.Sequence] = []
         kept: list[tuple[int, int]] = []
         for i, run in groupby(rows, key=itemgetter(0)):
             offsets = [offset for _, offset in run]
             past = snapshot.cached[i] + offsets[0]
-            end = past + len(offsets)
-            blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
             if every:
                 keep = engine.decoder.Keep.All()
                 kept.extend((i, offset) for offset in offsets)
@@ -181,8 +192,7 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(blocks.tolist())
-            sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
+            sequences.append(engine.decoder.Sequence(len(offsets), past, [tables[i]], keep=keep))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):
             tokens = gather([token for _, token in fed], device)
