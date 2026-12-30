@@ -1,0 +1,25 @@
+# Exact notice omissions in the development-only nodejs-wheel-binaries npm payload.
+# These exceptions do not permit this toolchain bundle in product distributions.
+distribution = "nodejs-wheel-binaries"
+distribution-version = "24.19.0"
+npm-version = "11.17.0"
+payload = "nodejs_wheel/lib/node_modules/npm"
+development-only = true
+
+[[missing-license-files]]
+name = "@npmcli/agent"
+version = "4.0.2"
+manifest = "nodejs_wheel/lib/node_modules/npm/node_modules/@npmcli/agent/package.json"
+manifest-sha256 = "3612c09c2741e44541faddecee97c4618794909ecf0e3555e56ebabf38a379a8"
+
+[[missing-license-files]]
+name = "@sigstore/verify"
+version = "3.1.1"
+manifest = "nodejs_wheel/lib/node_modules/npm/node_modules/@sigstore/verify/package.json"
+manifest-sha256 = "372eec1b379dd77b1872b4262f387ad6ba8e8efabf12f00be2e36e77e191a54c"
+
+[[missing-license-files]]
+name = "spdx-exceptions"
+version = "2.5.0"
+manifest = "nodejs_wheel/lib/node_modules/npm/node_modules/spdx-exceptions/package.json"
+manifest-sha256 = "0af9bd4b68c9e3d1bc7a9208881cbde84da140d564a3bb42cf53184c6e83f2e3"

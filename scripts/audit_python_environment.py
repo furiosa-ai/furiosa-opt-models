@@ -17,6 +17,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
+from audit_embedded_npm import audit_npm_payload
 from audit_python_license_metadata import (
     ROOT,
     expression_is_allowed,
@@ -29,6 +30,15 @@ from audit_python_license_metadata import (
 from license_expression import get_spdx_licensing
 
 NOTICE_FREE_LICENSES = frozenset({"0BSD", "CC0-1.0"})
+SOURCE_FILE_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".h", ".js", ".cjs", ".mjs", ".py", ".ts"})
+EMBEDDED_TOOL_SCOPE = {
+    "distribution": "nodejs-wheel-binaries",
+    "product_runtime": False,
+    "node_runtime_license": (
+        "not included in the wheel; Node.js is out of product scope and requires a separate "
+        "license inventory before redistribution"
+    ),
+}
 
 
 def distributions(environment: Path | None) -> list[importlib.metadata.Distribution]:
@@ -130,10 +140,9 @@ def license_material(
                     continue
                 material.append((path.as_posix(), content))
 
-    prefixes = ("license", "notice", "copying", "copyright")
     known_paths = {path for path, _ in material}
     for path in files:
-        if not path.name.casefold().startswith(prefixes):
+        if not is_license_material_name(path.name):
             continue
         if path.as_posix() in known_paths:
             continue
@@ -147,6 +156,15 @@ def license_material(
             continue
         material.append((path.as_posix(), content))
     return sorted(material, key=lambda item: item[0]), missing, bool(declared)
+
+
+def is_license_material_name(name: str) -> bool:
+    """Recognize notice file names without mistaking `license.js` for license text."""
+    lowered = name.casefold()
+    return (
+        lowered.startswith(("license", "notice", "copying", "copyright"))
+        and Path(lowered).suffix not in SOURCE_FILE_SUFFIXES
+    )
 
 
 def requires_license_material(expression: str, licensing) -> bool | None:
@@ -169,10 +187,30 @@ def requires_license_material(expression: str, licensing) -> bool | None:
 
 def archive_path(package: str, version: str, relative_path: str) -> str:
     """Create a safe, unique path for one package's notice in the bundle."""
+    package_path = PurePosixPath(normalized(package))
+    version_path = PurePosixPath(version)
     path = PurePosixPath(relative_path)
-    if path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"unsafe license file path {relative_path!r}")
-    return f"licenses/{normalized(package)}/{version}/{path.as_posix()}"
+    if (
+        package_path.is_absolute()
+        or not package_path.parts
+        or ".." in package_path.parts
+        or version_path.is_absolute()
+        or len(version_path.parts) != 1
+        or version_path.parts[0] in {".", ".."}
+        or path.is_absolute()
+        or ".." in path.parts
+    ):
+        raise ValueError(
+            f"unsafe license bundle path for {package!r} {version!r}: {relative_path!r}"
+        )
+    return f"licenses/{package_path.as_posix()}/{version_path.as_posix()}/{path.as_posix()}"
+
+
+def summarize_license_paths(material: list[tuple[str, bytes]]) -> str:
+    """Keep human reports short while preserving full paths and hashes in JSON."""
+    if len(material) > 5:
+        return f"{len(material)} files; see the JSON report and notice archive manifest"
+    return ", ".join(f"`{path}`" for path, _ in material) or "None"
 
 
 def write_license_artifacts(
@@ -181,6 +219,7 @@ def write_license_artifacts(
     label: str,
     python_version: str,
     package_rows: list[dict],
+    embedded_components: list[dict],
 ) -> None:
     """Write a machine-readable closure report and a zip of exact license texts."""
     notices_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,6 +227,8 @@ def write_license_artifacts(
         "schema": "https://furiosa.ai/schemas/python-license-notices/v1",
         "profile": label,
         "packages": [],
+        "embedded_components": embedded_components,
+        "embedded_tool_scope": EMBEDDED_TOOL_SCOPE if embedded_components else None,
     }
     with zipfile.ZipFile(notices_path, "w", compression=zipfile.ZIP_DEFLATED) as notices:
         for package in package_rows:
@@ -217,6 +258,23 @@ def write_license_artifacts(
             json.dumps(notice_manifest, indent=2, sort_keys=True) + "\n",
         )
 
+    with zipfile.ZipFile(notices_path) as notices:
+        for component in embedded_components:
+            for item in component["license_files"]:
+                try:
+                    content = notices.read(item["bundle_path"])
+                except KeyError as error:
+                    raise SystemExit(
+                        f"embedded npm license file is absent from notice archive: "
+                        f"{item['bundle_path']}"
+                    ) from error
+                actual_hash = hashlib.sha256(content).hexdigest()
+                if actual_hash != item["sha256"]:
+                    raise SystemExit(
+                        f"embedded npm license file hash mismatch for {item['bundle_path']}: "
+                        f"expected {item['sha256']}, found {actual_hash}"
+                    )
+
     json_path.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "schema": "https://furiosa.ai/schemas/python-dependency-licenses/v1",
@@ -224,6 +282,8 @@ def write_license_artifacts(
         "python_version": python_version,
         "platform": {"system": platform.system(), "machine": platform.machine()},
         "packages": package_rows,
+        "embedded_components": embedded_components,
+        "embedded_tool_scope": EMBEDDED_TOOL_SCOPE if embedded_components else None,
         "notices_archive": {
             "filename": notices_path.name,
             "size_bytes": notices_path.stat().st_size,
@@ -285,6 +345,16 @@ def main() -> int:
             )
         )
     licensing = get_spdx_licensing()
+    embedded_components, npm_errors = audit_npm_payload(
+        installed_distributions,
+        allowed,
+        licensing,
+        arguments.label,
+        archive_path,
+        requires_license_material,
+        is_license_material_name,
+    )
+    rows.extend(npm_errors)
     for package in installed_distributions:
         name = normalized(package.metadata["Name"])
         if name not in internal_projects:
@@ -420,6 +490,7 @@ def main() -> int:
             arguments.label,
             arguments.python_version or sys.version.split()[0],
             package_rows,
+            embedded_components,
         )
 
     lines = [
@@ -442,6 +513,33 @@ def main() -> int:
     for name, version, status, detail in rows:
         detail = re.sub(r"\s+", " ", detail).replace("|", "\\|")
         lines.append(f"| `{name}` | `{version}` | **{status}** | {detail} |")
+    if embedded_components:
+        lines.extend(
+            [
+                "",
+                "## Embedded npm components in development tooling",
+                "",
+                "The pinned Node.js/npm wheel is development-only and is not a product runtime or "
+                "release artifact. The inventory below checks each named npm package expression "
+                "against `deny.toml`; available license files are retained in the audit ZIP under "
+                "the parent wheel. Missing-file rows are exact, reviewed omissions and do not "
+                "authorize redistribution of this tool bundle. The wheel also omits Node.js's "
+                "aggregate license inventory; this gate scopes the runtime out of the product and "
+                "release bundle.",
+                "",
+                "| Component | Version | SPDX | License material | Obligations |",
+                "|---|---:|---|---|---|",
+            ]
+        )
+        for component in embedded_components:
+            files = ", ".join(f"`{item['path']}`" for item in component["license_files"])
+            files = files or component["license_material_status"]
+            expression = component["license_expression"] or "Unresolved"
+            obligations = "; ".join(component["obligations"])
+            lines.append(
+                f"| `{component['name']}` | `{component['version']}` | {expression} | "
+                f"{files} | {obligations} |"
+            )
     if without_license_metadata:
         lines.extend(
             [
@@ -458,7 +556,7 @@ def main() -> int:
         for name, version, expression, material in sorted(
             without_license_metadata, key=lambda row: (normalized(row[0]), row[1])
         ):
-            files = ", ".join(f"`{path}`" for path, _ in material) or "None"
+            files = summarize_license_paths(material)
             expression = re.sub(r"\s+", " ", expression or "Unresolved").replace("|", "\\|")
             lines.append(f"| `{name}` | `{version}` | {expression} | {files} |")
     report = "\n".join(lines) + "\n"
@@ -467,7 +565,7 @@ def main() -> int:
     if summary:
         with open(summary, "a", encoding="utf-8") as output:
             output.write(report)
-    return int(failed)
+    return int(bool(failed or npm_errors))
 
 
 if __name__ == "__main__":
