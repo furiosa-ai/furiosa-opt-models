@@ -138,10 +138,15 @@ impl Calls {
         T: Scalar,
         Row: M + 'static,
         Selected: M + 'static,
-        decoder::Adapter<C, N, Dram>:
-            Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+        decoder::Terms<C, Dram>: Transfer<
+                In<Dram> = decoder::Terms<C, Dram>,
+                In<Storage> = decoder::Terms<C, Storage>,
+                In<Host> = decoder::Terms<C, Host>,
+            > + Send
+            + Sync
+            + 'static,
+        decoder::Terms<C, Storage>: Load,
+        decoder::Terms<C, Host>: Send + Sync + 'static,
         [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
         for<'t> [decoder::Layer<Held<'t, C>>; N]:
             TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
