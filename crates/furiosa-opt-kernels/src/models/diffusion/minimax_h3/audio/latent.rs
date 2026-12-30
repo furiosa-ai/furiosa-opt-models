@@ -6,8 +6,8 @@
 //! - Parameter loading decides whether an input normalization is folded into the coefficients;
 //!   this operation only prepares the lifted rows.
 use crate::Module;
-use crate::functional::convolution::frames;
-use crate::functional::convolution::frames::{Frames, Pads, Stereo, Window};
+use crate::kernels::convolution::frames;
+use crate::kernels::convolution::frames::{Frames, Pads, Stereo, Window};
 use crate::primitives::contramap::Columns;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -113,7 +113,7 @@ impl<'x, S: Window, X: M> Module<&'x Channels<S, X>> for Lift {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functional::convolution::frames::{FrameRows, LEAD, Span};
+    use crate::kernels::convolution::frames::{FrameRows, LEAD, Span};
     use furiosa_opt_std::runtime::launch;
 
     type Samples = Span<208, 8, 207>;

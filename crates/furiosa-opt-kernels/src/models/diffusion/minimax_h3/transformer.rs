@@ -5,8 +5,8 @@
 
 use super::embeddings::{EPSILON, Width};
 use crate::Module;
-use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::{Flash, Strategy, flash, full, geometry};
+use crate::kernels::activation::swiglu::GateUp;
+use crate::kernels::attention::{Flash, Strategy, flash, full, geometry};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::Attention;

@@ -1,9 +1,9 @@
 //! The norm before a diffusion head, its shift and scale projected from the time.
 
 use crate::Module;
-use crate::functional::normalization::adaptive;
-use crate::functional::normalization::adaptive::{Feature, Operand, Shift};
-use crate::functional::shape::packed::Rows;
+use crate::kernels::normalization::adaptive;
+use crate::kernels::normalization::adaptive::{Feature, Operand, Shift};
+use crate::kernels::shape::packed::Rows;
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;

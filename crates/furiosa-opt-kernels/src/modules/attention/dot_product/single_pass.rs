@@ -1,9 +1,9 @@
 //! Bidirectional attention in a single pass over the keys.
 
 use crate::Module;
-use crate::functional::attention::flash::single_pass::Visibility;
-use crate::functional::attention::flash::{KeyCount, Queries, Tokens, single_pass};
-use crate::functional::attention::{Flash, Strategy};
+use crate::kernels::attention::flash::single_pass::Visibility;
+use crate::kernels::attention::flash::{KeyCount, Queries, Tokens, single_pass};
+use crate::kernels::attention::{Flash, Strategy};
 use crate::modules::attention::dot_product::Attention;
 use crate::tensor::live::Live;
 use crate::tensor::scalar::F32;

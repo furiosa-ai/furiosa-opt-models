@@ -15,13 +15,13 @@ use super::{
     Intermediate, KvHeads, KvWidth, Layer, Linear, NormalizedEmbedding, PERIOD, Queries, SLIDING,
     Scalar, ScaledQueryNorm, Tokens,
 };
-use crate::functional::attention::geometry::{self, QueryGroups, QueryWidth};
-use crate::functional::attention::gqa::tile::{self, History};
-use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
-use crate::functional::normalization::{self, Centered, Gain};
-use crate::functional::rotary::Rotation;
-use crate::functional::rotary::turn::turn_by_products;
-use crate::functional::scalar;
+use crate::kernels::attention::geometry::{self, QueryGroups, QueryWidth};
+use crate::kernels::attention::gqa::tile::{self, History};
+use crate::kernels::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
+use crate::kernels::normalization::{self, Centered, Gain};
+use crate::kernels::rotary::Rotation;
+use crate::kernels::rotary::turn::turn_by_products;
+use crate::kernels::scalar;
 use crate::models::decoder::gemma4::Layers;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;

@@ -9,7 +9,7 @@ use crate::checkpoint::transfer::{
     upload,
 };
 use crate::models::forward;
-use furiosa_opt_kernels::functional::attention::gqa::causal::diagonal_mask;
+use furiosa_opt_kernels::kernels::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::Chips, geometry::DEFAULT_MAX_TEXT, text,
 };

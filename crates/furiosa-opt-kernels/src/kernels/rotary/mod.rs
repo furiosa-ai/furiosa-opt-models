@@ -1,0 +1,2010 @@
+//! Rotary position embedding: each head's channel pairs rotated by the angles of its row's
+//! position.
+
+use crate::kernels::activation::elementwise::Flat;
+use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::attention::full::heads::tiles;
+use crate::primitives::contramap::direct;
+use crate::primitives::hardware::layout;
+use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
+use crate::primitives::hardware::ve::Packets;
+use crate::primitives::zip_with::{Between, Interleave, Unzip};
+use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
+use crate::tensor::Chip;
+use crate::tensor::live::Live;
+use core::fmt;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+pub(crate) use normalized_heads::NormalizedHeads;
+
+pub(crate) mod ahead;
+pub(crate) mod normalized_heads;
+pub mod turn;
+
+// The rotation pairs each position with the one a half-head away: `Half` is the half a value is
+// read from, `OutputHalf` the half it is rotated into, `Row` its position within either.
+axes![Half = 2, OutputHalf = 2];
+
+#[derive(Clone, Debug)]
+pub struct Row<Head>(PhantomData<Head>);
+
+impl<Head: AxisName> AxisName for Row<Head> {
+    const NAME: Ident = Ident::new("Row");
+    const SIZE: usize = Head::SIZE / 2;
+}
+
+type Table<Slice, Count, Row, Chips = Chip> =
+    DmTensor<bf16, Chips, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
+pub(crate) type CoefficientRows<Rows, Rotated, Chips = Chip> =
+    HbmTensor<bf16, Chips, m![Rows, Rotated]>;
+
+/// Rows `Outer` of BF16 values `Width`, sixteen a fetch.
+type Sixteens<Outer, Width> = Packets<
+    m![{ Outer }, { Width } / 8],
+    m![{ Width } % 8],
+    m![{ Width } % 8],
+    m![{ Outer }, { Width } / 16],
+    m![{ Width } % 16],
+>;
+
+impl<Head: AxisName> Rotation<Head> {
+    /// Host coefficients with FP32 angles rounded to BF16.
+    pub fn coefficients(position: usize, theta: f32) -> (Vec<bf16>, Vec<bf16>) {
+        let half = Head::SIZE / 2;
+        let angle = |index: usize| {
+            let inverse = 1.0f32 / theta.powf(2.0 * (index % half) as f32 / Head::SIZE as f32);
+            position as f32 * inverse
+        };
+        let row = |low: fn(f32) -> f32, high: fn(f32) -> f32| {
+            (0..Head::SIZE)
+                .map(|index| {
+                    let table = if index < half { low } else { high };
+                    bf16::from_f32(table(angle(index)))
+                })
+                .collect()
+        };
+        (row(f32::cos, f32::sin), row(|angle| -angle.sin(), f32::cos))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PairWidth<Rotated>(PhantomData<Rotated>);
+
+impl<Rotated: AxisName> AxisName for PairWidth<Rotated> {
+    const NAME: Ident = Ident::new("PairWidth");
+    const SIZE: usize = Rotated::SIZE / 2;
+}
+
+/// Whole heads within each rotary DM slice.
+pub(crate) type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
+    DmTensor<D, Chips, Cluster, m![{Heads} # 256], m![Head]>;
+
+pub(crate) struct Rotate<'r, Head: AxisName, R: AxisName, Chips: M> {
+    rotation: &'r Rotation<Head, Chips, R>,
+}
+
+type Lines<Width, Head> = m![{ tiles::T<Width, Head> } % ({ tiles::D<Width, Head> })];
+type TileCoefficients<Width, Head, Chips> = VrfTensor<
+    f32,
+    Chips,
+    tiles::Half<Width, Head>,
+    tiles::Slices<Width, Head>,
+    m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+>;
+
+impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M, Q: M>
+    tiles::Pass<Width, Head, Chips, Q> for Rotate<'_, Head, R, Chips>
+{
+    fn apply(
+        &self,
+        device: &mut Device,
+        rows: &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        at: usize,
+        output: &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+    ) {
+        let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, self.rotation, at);
+        rotate_tile(device, rows, &coefficients, output);
+    }
+}
+
+impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M, Q: M>
+    tiles::Both<Width, Head, Chips, Q> for Rotate<'_, Head, R, Chips>
+{
+    fn apply(
+        &self,
+        device: &mut Device,
+        (first, second): (
+            &tiles::Tile<bf16, Width, Head, Chips, Q>,
+            &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        ),
+        at: usize,
+        (first_out, second_out): (
+            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+        ),
+    ) {
+        let coefficients = fetch_tiles::<Width, Head, R, Chips>(device, self.rotation, at);
+        rotate_tile(device, first, &coefficients, first_out);
+        rotate_tile(device, second, &coefficients, second_out);
+    }
+}
+
+/// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
+/// half and `[-sin | cos]` for the second.
+#[derive(DeviceSend)]
+pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = layout::Single> {
+    pub low: CoefficientRows<Rows, Rotated, Chips>,
+    pub high: CoefficientRows<Rows, Rotated, Chips>,
+}
+
+impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotated, Chips, Rows> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rotation")
+            .field("low", &self.low)
+            .field("high", &self.high)
+            .finish()
+    }
+}
+
+/// Cosine and sine for adjacent feature pairs, in token order.
+pub type Phases<Rows, Head> = (
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+    HbmTensor<f32, m![1], m![Rows, Head / 2]>,
+);
+
+type Dense<Width, Rows> = HbmTensor<f32, m![1], m![Rows, Width]>;
+pub(crate) type Qkv<Width, Rows> = (Dense<Width, Rows>, Dense<Width, Rows>, Dense<Width, Rows>);
+
+/// The `R / 2` rotated pairs' frequencies in radians per position and every rotation's amplitude,
+/// positive and finite in FP32; coordinates `i` and `i + R / 2` turn at pair `i`'s.
+#[derive(Debug)]
+pub struct PairFrequencies<R> {
+    pairs: Vec<f32>,
+    amplitude: f32,
+    rotated: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R> Clone for PairFrequencies<R> {
+    fn clone(&self) -> Self {
+        Self {
+            pairs: self.pairs.clone(),
+            amplitude: self.amplitude,
+            rotated: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<R> PartialEq for PairFrequencies<R> {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.pairs, self.amplitude) == (&other.pairs, other.amplitude)
+    }
+}
+
+impl<R: AxisName> PairFrequencies<R> {
+    /// The frequencies of `pairs` at `amplitude`, rounded to FP32; another count than `R / 2`, or
+    /// a frequency or amplitude FP32 does not hold as a positive finite value, is refused.
+    pub fn new(pairs: &[f64], amplitude: f64) -> std::io::Result<Self> {
+        let held = |value: f32| value.is_normal() && value > 0.0;
+        let rounded: Vec<f32> = pairs.iter().map(|&frequency| frequency as f32).collect();
+        match pairs.len() * 2 == R::SIZE && rounded.iter().all(|&f| held(f)) {
+            true if held(amplitude as f32) => Ok(Self {
+                pairs: rounded,
+                amplitude: amplitude as f32,
+                rotated: core::marker::PhantomData,
+            }),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "rotary frequencies: found {pairs:?} at amplitude {amplitude}, compiled {} \
+                     positive finite pairs at a positive finite amplitude",
+                    R::SIZE / 2
+                ),
+            )),
+        }
+    }
+
+    /// The unscaled spectrum of base `theta` over a `Head`-wide head: pair `i` turns at
+    /// `theta^(-2i / Head)`, at amplitude one.
+    pub fn unscaled<Head: AxisName>(theta: f32) -> std::io::Result<Self> {
+        let theta = f64::from(theta);
+        let pairs: Vec<f64> = (0..R::SIZE / 2)
+            .map(|pair| theta.powf(-2.0 * pair as f64 / Head::SIZE as f64))
+            .collect();
+        Self::new(&pairs, 1.0)
+    }
+
+    /// The frequency of each pair.
+    pub fn pairs(&self) -> &[f32] {
+        &self.pairs
+    }
+
+    /// The amplitude every pair's rotation scales by.
+    pub fn amplitude(&self) -> f32 {
+        self.amplitude
+    }
+
+    /// The frequency of each of the `R` coordinates.
+    pub fn coordinates(&self) -> Vec<f32> {
+        [self.pairs.as_slice(), self.pairs.as_slice()].concat()
+    }
+}
+
+/// The rotation as a projection applies it a wave group at a time: coefficient tables gathered
+/// by position and written beside the projected heads.
+pub mod group {
+
+    use crate::primitives::contramap::Transposed;
+    use crate::primitives::hardware::layout::{BroadcastClusters, BroadcastSlices};
+    use crate::primitives::hardware::ve::Packets;
+    use crate::primitives::{Map, Transport, contramap, map};
+    use crate::tensor::memory::{Dram, Memory};
+    use crate::tensor::{Chip, live};
+    use furiosa_opt_std::prelude::*;
+    use std::marker::PhantomData;
+
+    axes![InputHalf = 2, OutputHalf = 2];
+
+    /// The rows whose coefficients a gather moves at once.
+    pub(crate) type Tile = live::Rows<128>;
+
+    pub type Table<Position, Half> =
+        HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+
+    pub type TableIn<Position, Half, X = Dram> =
+        <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+
+    /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.
+    pub(crate) trait Rotations {
+        type Position: AxisName;
+        type Half: AxisName;
+        fn table(&self) -> &Table<Self::Position, Self::Half>;
+    }
+
+    impl<Position: AxisName, Half: AxisName> Rotations for Table<Position, Half> {
+        type Position = Position;
+        type Half = Half;
+        fn table(&self) -> &Self {
+            self
+        }
+    }
+
+    impl<Position: AxisName, Half: AxisName> Rotations for &Table<Position, Half> {
+        type Position = Position;
+        type Half = Half;
+        fn table(&self) -> &Table<Position, Half> {
+            self
+        }
+    }
+
+    pub(crate) type Rotation<S, Half> =
+        HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
+
+    /// Where the queries' own rotations of rows' positions lie in a table of `Position` rows, whose
+    /// second half holds them.
+    pub(crate) struct Tempered<Position>(pub(crate) PhantomData<Position>);
+
+    pub(crate) struct Gather<'a, All: AxisName, S: AxisName, Half: AxisName> {
+        pub(crate) positions: &'a HbmTensor<i32, Chip, m![All]>,
+        pub(crate) coefficients: &'a mut Rotation<S, Half>,
+        /// The slot the first tile's coefficients go to.
+        pub(crate) start: usize,
+        pub(crate) live: usize,
+    }
+
+    /// Each position moved into the second half of a table of `Position` rows.
+    pub(crate) fn temper<Position: AxisName, R: AxisName>(
+        device: &mut Device,
+        positions: &HbmTensor<i32, Chip, m![R]>,
+    ) -> HbmTensor<i32, Chip, m![R]> {
+        type Positions<R> = DmTensor<i32, Chip, BroadcastClusters, BroadcastSlices, m![R]>;
+        let positions = contramap::<Positions<R>, { Transport::Tdma }, (), _>(device, positions);
+        let shifted = map(
+            &mut *device,
+            Map::<Positions<R>, Packets<m![R / 8], m![R % 8]>>::words(|position| {
+                position.add(const { (Position::SIZE / 2) as i32 })
+            }),
+            positions.view(),
+        );
+        contramap::<HbmTensor<i32, Chip, m![R]>, { Transport::Tdma }, (), _>(device, &shifted)
+    }
+
+    /// The live rows' rotations gathered by position into `coefficients`, a tile a wave.
+    pub(crate) fn gather<
+        Head: AxisName,
+        Half: AxisName,
+        All: AxisName,
+        S: AxisName,
+        F: Rotations<Half = Half>,
+    >(
+        context: &mut Device,
+        Gather {
+            positions,
+            coefficients,
+            start: slot,
+            live,
+        }: Gather<'_, All, S, Half>,
+        rotations: &F,
+    ) {
+        const {
+            assert!(All::SIZE >= Tile::SIZE);
+            assert!(S::SIZE.is_multiple_of(All::SIZE.div_ceil(Tile::SIZE)));
+            assert!(Head::SIZE == 2 * Half::SIZE);
+        }
+        for wave in 0..live {
+            type Halves = m![Tile / (Tile / 2)];
+            type Copies = m![Tile % (Tile / 2) / 2, 1024 / Tile];
+            let (rotation, start) = (&mut *coefficients, wave * Tile::SIZE);
+            let positions = positions
+                .view()
+                .tile::<m![All], { Tile::SIZE }, m![All = { Tile::SIZE } # All]>(start);
+            // Two positions a slice fill a DMA word. SAFETY: the window's rows are the wave's,
+            // in order.
+            let positions = contramap::<
+                DmTensor<i32, Chip, Halves, Copies, m![Tile % 2]>,
+                { Transport::Tdma },
+                (),
+                _,
+            >(context, unsafe {
+                positions.reshape::<Chip, m![Tile # All]>()
+            });
+            let coefficients: DmTensor<
+                bf16,
+                Chip,
+                Halves,
+                Copies,
+                m![Tile % 2, Half, OutputHalf, InputHalf],
+            > = rotations.table().dma_gather_unscaled(&positions);
+            let coefficients: DmTensor<
+                bf16,
+                Chip,
+                Halves,
+                Copies,
+                m![Tile % 2, OutputHalf, InputHalf, Half],
+            > = contramap::<
+                DmTensor<_, _, _, _, _>,
+                { Transport::Te(Tu::Main) },
+                Transposed<
+                    Packets<
+                        m![Tile % 2, Half],
+                        m![(OutputHalf, InputHalf) # 16],
+                        m![(OutputHalf, InputHalf) # 16],
+                        m![Tile % 2, Half],
+                        m![OutputHalf, InputHalf],
+                    >,
+                    m![Tile % 2, Half / 4, OutputHalf, InputHalf],
+                    m![Half % 4],
+                >,
+                _,
+            >(context, coefficients.view());
+            contramap::<_, { Transport::Tdma }, (), _>(
+                context,
+                (
+                    coefficients.view(),
+                    rotation
+                        .view_mut()
+                        .tile::<m![S], 1, m![S = 1 #{!} S, Tile, OutputHalf, InputHalf, Half]>(
+                            slot + wave,
+                        ),
+                ),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RotaryVrf<RowTile, Width>(PhantomData<(RowTile, Width)>);
+
+impl<RowTile: M + 'static, Width: M + 'static> AxisName for RotaryVrf<RowTile, Width> {
+    const NAME: Ident = Ident::new("RotaryVrf");
+    const SIZE: usize = {
+        let mut step = RowTile::SIZE;
+        while step * Width::SIZE * 8 + 1024 > 8192 || !RowTile::SIZE.is_multiple_of(step) {
+            step /= 2;
+            assert!(step > 0, "single rotary row coefficients exceed VRF");
+        }
+        step
+    };
+}
+
+/// Row-element mapping exposing its enclosing row-tile axis for `Rotation` HBM slicing.
+pub(crate) trait RowAxis: M + 'static {
+    type Tile: AxisName;
+}
+
+impl<R: AxisName> RowAxis for Symbol<R> {
+    type Tile = R;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Modulo<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Stride<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, R: RowAxis> RowAxis for Pair<L, R> {
+    type Tile = L::Tile;
+}
+
+/// Padding slice axis for `m![Head / Part # 256]` cross-slice rotary layouts.
+#[derive(Clone, Debug)]
+pub struct SlicePad<Head, Part>(PhantomData<(Head, Part)>);
+
+impl<Head: AxisName, Part: Count + 'static> AxisName for SlicePad<Head, Part> {
+    const NAME: Ident = Ident::new("SlicePad");
+    const SIZE: usize = {
+        let slices = Head::SIZE / Part::SIZE;
+        assert!(slices > 0 && 256usize.is_multiple_of(slices));
+        256 / slices
+    };
+}
+
+/// Compile-time slice mapping for cross-slice `Rotary`, deriving its half-swap `SwitchConfig`.
+pub(crate) trait HeadSlice<Head: AxisName, Part: Count + 'static>: M {
+    type WithHalf: M;
+    type OutHalf: M;
+    const SLICE0: usize;
+    const SWITCH_CONFIG: SwitchConfig = SwitchConfig::Broadcast1 {
+        slice1: 2,
+        slice0: Self::SLICE0,
+    };
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part> for Stride<Symbol<Head>, Part> {
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part })];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part })];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part>
+    for Padding<Stride<Symbol<Head>, Part>, Broadcast<256>>
+{
+    type WithHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        Half,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    type OutHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        OutputHalf,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Broadcast<N>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * N;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Inner: AxisName> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Symbol<Inner>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * Inner::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Outer: AxisName, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Symbol<Outer>, Inner>
+{
+    type WithHalf = Pair<Symbol<Outer>, Inner::WithHalf>;
+    type OutHalf = Pair<Symbol<Outer>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Broadcast<N>, Inner>
+{
+    type WithHalf = Pair<Broadcast<N>, Inner::WithHalf>;
+    type OutHalf = Pair<Broadcast<N>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, L: M, F: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Modulo<L, F>, Inner>
+{
+    type WithHalf = Pair<Modulo<L, F>, Inner::WithHalf>;
+    type OutHalf = Pair<Modulo<L, F>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, L: M, P: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Padding<L, P>, Inner>
+{
+    type WithHalf = Pair<Padding<L, P>, Inner::WithHalf>;
+    type OutHalf = Pair<Padding<L, P>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, A: M, B: M, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Pair<A, B>, Inner>
+{
+    type WithHalf = Pair<Pair<A, B>, Inner::WithHalf>;
+    type OutHalf = Pair<Pair<A, B>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+impl<Head: AxisName, Part: Count + 'static, A: M, B: Count, F: Count, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Stride<Modulo<A, B>, F>, Inner>
+{
+    type WithHalf = Pair<Stride<Modulo<A, B>, F>, Inner::WithHalf>;
+    type OutHalf = Pair<Stride<Modulo<A, B>, F>, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+/// Head rows of `input`, a rotation shared by every row turning the first `Rotated` features.
+pub(crate) fn rotate_rows<
+    Head: AxisName,
+    Rotated: AxisName,
+    Chip: M,
+    Heads: M,
+    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
+>(
+    device: &mut Device,
+    input: HbmTensor<bf16, Chip, m![{ Heads }, Head]>,
+    rotation: &Rotation<Rotated, Chip>,
+) -> HbmTensor<Out, Chip, m![{ Heads }, Head]>
+where
+    bf16: ConvertTo<Out>,
+{
+    const {
+        assert!(
+            Rotated::SIZE > 0
+                && Rotated::SIZE <= Head::SIZE
+                && Rotated::SIZE % 32 == 0
+                && Head::SIZE % Rotated::SIZE == 0
+        );
+    }
+    type HeadSlices<Heads> = m![{Heads} # 256];
+    type Row<R> = PairWidth<R>;
+    let heads = contramap::<
+        DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Head]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, &input);
+    let heads: DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
+            // SAFETY: a head is its two halves in order.
+            unsafe { heads.reshape() };
+    let mut prefix: DmTensor<
+        bf16,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
+    > = DmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            heads
+                .view()
+                .tile::<m![{Symbol<Row<Head>>} / (Rotated / 2)], 1, m![
+                    Half,
+                    {Symbol<Row<Head>>} / (Rotated / 2) = 1 # (Head / Rotated),
+                    {Symbol<Row<Head>>} % (Rotated / 2)
+                ]>(0),
+            prefix.view_mut(),
+        ),
+    );
+    // SAFETY: the prefix is the two halves of the rotated channels.
+    let prefix: DmTensor<
+        bf16,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![1, 1, Half, {Symbol<Row<Rotated>>}],
+    > = unsafe { prefix.reshape() };
+    let mut output: DmTensor<
+        Out,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
+    > = DmTensor::new();
+    let (low, high) = (
+        rotation.low.view().relabel::<Chip, m![Rotated]>(),
+        rotation.high.view().relabel::<Chip, m![Rotated]>(),
+    );
+    let low = contramap::<
+        DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, low);
+    let high = contramap::<
+        DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, high);
+    // SAFETY: every slice holds the row, whose channels are two halves.
+    let low: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = unsafe { low.reshape() };
+    // SAFETY: as the low coefficients.
+    let high: Table<HeadSlices<Heads>, m![1], Row<Rotated>, Chip> = unsafe { high.reshape() };
+    let mut factors: DmTensor<
+        bf16,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
+    > = DmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            low.view(),
+            factors
+                .view_mut()
+                .tile::<m![Half], 1, m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}]>(
+                    0,
+                ),
+        ),
+    );
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            high.view(),
+            factors
+                .view_mut()
+                .tile::<m![Half], 1, m![1, 1, OutputHalf, Half = 1 #{!} 2, {Symbol<Row<Rotated>>}]>(
+                    1,
+                ),
+        ),
+    );
+    type Order<Rotated> = Sixteens<m![OutputHalf, Half], Symbol<Row<Rotated>>>;
+    let factors = contramap::<
+        VrfTensor<
+            f32,
+            Chip,
+            Cluster,
+            HeadSlices<Heads>,
+            m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
+        >,
+        { Transport::Direct(Tu::Sub) },
+        Order<Rotated>,
+        _,
+    >(&mut *device, factors.view());
+    let mut values: DmTensor<
+        bf16,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
+    > = DmTensor::new();
+    contramap::<_, { Transport::Tdma }, (), _>(device, (prefix.view(), values.view_mut()));
+    let products = map(
+        &mut *device,
+        Map::<
+            DmTensor<
+                bf16,
+                Chip,
+                Cluster,
+                HeadSlices<Heads>,
+                m![1, 1, OutputHalf, Half, {Symbol<Row<Rotated>>}],
+            >,
+            Order<Rotated>,
+        >::on(|x| x.narrow().mul(&factors).widen()),
+        values.view(),
+    );
+    zip_with(
+        &mut *device,
+        ZipWith::<
+            DmTensor<
+                Out,
+                Chip,
+                Cluster,
+                HeadSlices<Heads>,
+                m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
+            >,
+            Unzip<Half, m![OutputHalf], m![{Symbol<Row<Rotated>>} / 16], 16>,
+        >::eights(|halves, ()| halves.narrow().zip_add().widen()),
+        (products.view(), output.view_mut()),
+    );
+    // SAFETY: the two output halves are the prefix in order.
+    let output: DmTensor<
+        Out,
+        Chip,
+        Cluster,
+        HeadSlices<Heads>,
+        m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
+    > = unsafe { output.reshape() };
+    // SAFETY: join the existing consecutive halves without changing their scalar type.
+    let heads: HeadTile<Heads, Head, bf16, Chip> = unsafe { heads.reshape() };
+    let heads = <bf16 as ConvertTo<Out>>::convert_to(device, heads);
+    // SAFETY: recover the same consecutive halves after element conversion.
+    let mut heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
+        unsafe { heads.reshape() };
+    contramap::<_, { Transport::Tdma }, (), _>(
+        device,
+        (
+            output.view(),
+            heads
+                .view_mut()
+                .tile::<m![{Symbol<Row<Head>>} / (Rotated / 2)], 1, m![
+                    Half,
+                    {Symbol<Row<Head>>} / (Rotated / 2) = 1 #{!} (Head / Rotated),
+                    {Symbol<Row<Head>>} % (Rotated / 2)
+                ]>(0),
+        ),
+    );
+    let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> =
+            // SAFETY: a head is its two halves in order.
+            unsafe { heads.reshape() };
+    contramap::<HbmTensor<Out, Chip, m![{ Heads }, Head]>, { Transport::Tdma }, (), _>(
+        device, &heads,
+    )
+}
+
+/// Rows whose heads are split over slices, `Part` features each, turned by one rotation a row.
+pub(crate) fn rotate_parts<
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    S: HeadSlice<Head, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+    R: AxisName,
+>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]>,
+    rotation: &Rotation<Head, Chips, R>,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]> {
+    const {
+        assert!(
+            RowTile::SIZE == R::SIZE,
+            "cross-slice Rotary row count must match Rotation rows"
+        );
+        assert!(
+            Part::SIZE > 0
+                && Part::SIZE.is_multiple_of(8)
+                && Row::<Head>::SIZE.is_multiple_of(Part::SIZE),
+            "cross-slice Rotary requires Part dividing Head / 2 in multiples of 8"
+        );
+        assert!(
+            S::SLICE0.is_power_of_two(),
+            "cross-slice Rotary requires power-of-two half stride"
+        );
+    }
+    type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+    type Step<RowTile, Part> = Symbol<RotaryVrf<RowTile, Part>>;
+    type Tiles<RowTile, Part> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Part> })];
+    type Chunk<RowTile, Part> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Part> })];
+
+    let stage = |device: &mut Device,
+                 table: &CoefficientRows<R, Head, Chips>,
+                 tile: usize|
+     -> VrfTensor<
+        f32,
+        Chips,
+        C,
+        S::OutHalf,
+        m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+    > {
+        let rows = contramap::<DmTensor<
+                bf16,
+                Chips,
+                C,
+                S::OutHalf,
+                m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+            >, { Transport::Tdma }, (), _>(device, table.view().relabel::<Chips,
+                    m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],>()
+            .tile::<Tiles<RowTile, Part>, 1, m![
+                { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                { Chunk<RowTile, Part> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(tile));
+        contramap::<
+            VrfTensor<
+                f32,
+                Chips,
+                C,
+                S::OutHalf,
+                m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+            >,
+            { Transport::Direct(Tu::Sub) },
+            Packets<
+                m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >,
+            _,
+        >(device, rows.view())
+    };
+
+    // SAFETY: relabels Head / Part into [Half, Row<Head> / Part] without moving coordinates.
+    let halves = unsafe {
+        input.view().reshape::<
+            Chips,
+            C,
+            S::WithHalf,
+            m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+        >()
+    };
+    let mut output: DmTensor<
+        bf16,
+        Chips,
+        C,
+        S::OutHalf,
+        m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+    > = DmTensor::new();
+    for tile in 0..const { RowTile::SIZE / RotaryVrf::<RowTile, Part>::SIZE } {
+        let low = stage(device, &rotation.low, tile);
+        let high = stage(device, &rotation.high, tile);
+        let in_tile = halves
+            .clone()
+            .tile::<Tiles<RowTile, Part>, 1, m![
+                { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                { Chunk<RowTile, Part> },
+                { Symbol<Row<Head>> } % ({ Part })
+            ]>(tile)
+            .unpad::<m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })]>();
+        zip_with(
+            device,
+            ZipWith::<
+                DmTensor<
+                    bf16,
+                    Chips,
+                    C,
+                    S::OutHalf,
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+                >,
+                Interleave<
+                    Chunk<RowTile, Part>,
+                    m![{ Symbol<Row<Head>> } % ({ Part }) / 8],
+                    8,
+                    Half,
+                    crate::primitives::zip_with::Switched,
+                >,
+            >::eights(|pair, (low, high)| {
+                pair.narrow().mul(low, ()).mul1((), high).zip_add().widen()
+            }),
+            (
+                in_tile,
+                S::SWITCH_CONFIG,
+                (&low, &high),
+                output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
+                    { Chunk<RowTile, Part> },
+                    { Symbol<Row<Head>> } % ({ Part })
+                ]>(tile),
+            ),
+        );
+    }
+    // SAFETY: inverse of the Head / Part relabel and row flattening above.
+    unsafe { output.reshape() }
+}
+
+/// The heads of `input`'s rows, rotated.
+pub(crate) fn rotate_heads<Width: AxisName, R: AxisName, Head: AxisName, Chips: M, Q: M, L>(
+    device: &mut Device,
+    input: &L,
+    rotation: &Rotation<Head, Chips, R>,
+) -> L
+where
+    L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
+{
+    let mut output = L::new();
+    tiles::sweep(
+        device,
+        &Rotate { rotation },
+        Live::<(), R>::all().with(input),
+        &mut output,
+    );
+    output
+}
+
+/// [`rotate_heads`] of queries and keys, a tile of each in turn.
+pub(crate) fn rotate_pair<Width: AxisName, R: AxisName, Head: AxisName, Chips: M, Q: M, L>(
+    device: &mut Device,
+    (query, key): (&L, &L),
+    rotation: &Rotation<Head, Chips, R>,
+) -> (L, L)
+where
+    L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
+{
+    let (mut rotated_query, mut rotated_key) = (L::new(), L::new());
+    tiles::sweep_both(
+        device,
+        &Rotate { rotation },
+        Live::<(), R>::all().with((query, key)),
+        (&mut rotated_query, &mut rotated_key),
+    );
+    (rotated_query, rotated_key)
+}
+
+fn fetch_tiles<Width: AxisName, Head: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    rotation: &Rotation<Head, Chips, R>,
+    at: usize,
+) -> (
+    TileCoefficients<Width, Head, Chips>,
+    TileCoefficients<Width, Head, Chips>,
+) {
+    let rows = |device: &mut Device, table: &CoefficientRows<R, Head, Chips>| {
+        let rows = table.view().relabel::<Chips, m![
+            { tiles::S<R, Width, Head> },
+            { tiles::T<Width, Head> },
+            OutputHalf,
+            { Symbol<Row<Head>> }
+        ]>();
+        let in_dm = contramap::<
+            DmTensor<
+                bf16,
+                Chips,
+                tiles::Half<Width, Head>,
+                tiles::Slices<Width, Head>,
+                m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            { Transport::Tdma },
+            (),
+            _,
+        >(
+            device,
+            rows.tile::<m![{ tiles::S<R, Width, Head> }], 1, m![
+                { tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }),
+                { tiles::T<Width, Head> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(at),
+        );
+        contramap::<
+            TileCoefficients<Width, Head, Chips>,
+            { Transport::Direct(Tu::Sub) },
+            Sixteens<m![{ Lines<Width, Head> }, OutputHalf], Symbol<Row<Head>>>,
+            _,
+        >(device, in_dm.view())
+    };
+    (rows(device, &rotation.low), rows(device, &rotation.high))
+}
+
+/// Rotates one tile's heads by its coefficients `(low, high)`.
+fn rotate_tile<Head: AxisName, Chips: M, Width: AxisName, Q: M>(
+    device: &mut Device,
+    rows: &tiles::Tile<bf16, Width, Head, Chips, Q>,
+    (low, high): &(
+        TileCoefficients<Width, Head, Chips>,
+        TileCoefficients<Width, Head, Chips>,
+    ),
+    output: &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+) {
+    // SAFETY: a head is its two halves in order.
+    let halves = unsafe {
+        rows.view().reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ Q }, Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    // SAFETY: the two output halves are the head in order.
+    let rotated = unsafe {
+        output.view_mut().reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
+        >()
+    };
+    zip_with(
+        device,
+        ZipWith::<
+            DmTensor<
+                bf16,
+                Chips,
+                tiles::Half<Width, Head>,
+                tiles::Slices<Width, Head>,
+                m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            Interleave<
+                m![{ Q }, OutputHalf],
+                m![{ Symbol<Row<Head>> } / 16],
+                16,
+                Half,
+                Between<OutputHalf>,
+            >,
+        >::eights(|halves, ()| {
+            halves
+                .narrow()
+                .mul(low, ())
+                .mul1((), high)
+                .zip_add()
+                .widen()
+        }),
+        (halves.clone(), halves, (), rotated),
+    );
+}
+
+/// Every row of `input` turned by the coefficients of its own row, which lie beside it in data
+/// memory, on `UNIT`.
+pub(crate) fn rotate<
+    const UNIT: Tu,
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    CCoeff: M,
+    S: M,
+    SCoeff: M,
+    RowElem: RowAxis,
+>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low: &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+    high: &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
+    const {
+        assert!(
+            C::SIZE == CCoeff::SIZE && S::SIZE == SCoeff::SIZE,
+            "coefficients lie in as many clusters and slices as the rows"
+        );
+    }
+    // SAFETY: as many clusters and slices, each holding the coefficients its own rows take.
+    let (low, high) = unsafe {
+        (
+            low.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
+            high.view().reshape::<Chips, C, S, m![{ RowElem }, Head]>(),
+        )
+    };
+    rotate_dm::<UNIT, Head, _, _, _, _>(device, input, low, high)
+}
+
+/// Rows of whole heads turned by row tile `row_tile` of the coefficient tables.
+pub(crate) fn rotate_intra<
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    S: M,
+    RowElem: RowAxis,
+    Cap: AxisName,
+>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low_table: &CoefficientRows<Cap, Head, Chips>,
+    high_table: &CoefficientRows<Cap, Head, Chips>,
+    row_tile: usize,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
+    const {
+        assert!(
+            Cap::SIZE.is_multiple_of(RowElem::Tile::SIZE),
+            "intra-slice Rotary table capacity must divide by row tile"
+        );
+        assert!(
+            RowElem::Tile::SIZE.is_multiple_of(RowElem::SIZE),
+            "intra-slice Rotary row tile must divide by per-slice rows"
+        );
+    }
+    type TileAxis<RowElem> = Symbol<<RowElem as RowAxis>::Tile>;
+    type CapTiles<Cap, RowElem> = m![Cap / ({ TileAxis<RowElem> })];
+    let load_table = |device: &mut Device,
+                      table: &CoefficientRows<Cap, Head, Chips>|
+     -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
+        // SAFETY: `Cap` divides by `RowElem::Tile` and each head splits into two equal halves.
+        let raw = contramap::<
+            DmTensor<bf16, Chips, C, S, m![{ RowElem }, OutputHalf, { Symbol<Row<Head>> }]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(
+            device,
+            unsafe {
+                table.view().reshape::<Chips, m![
+                    { CapTiles<Cap, RowElem> },
+                    { TileAxis<RowElem> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>()
+            }
+            .tile::<CapTiles<Cap, RowElem>, 1, m![
+                { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }),
+                { TileAxis<RowElem> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(row_tile),
+        );
+        // SAFETY: `OutputHalf * Row<Head> == Head` in contiguous element order.
+        unsafe { raw.reshape() }
+    };
+    let low_dm = load_table(device, low_table);
+    let high_dm = load_table(device, high_table);
+    rotate_dm::<{ Tu::Main }, Head, _, _, _, _>(device, input, low_dm.view(), high_dm.view())
+}
+
+fn rotate_dm<const T: Tu, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    high_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
+where
+    Device: AsMut<TuContext<T>>,
+{
+    const {
+        assert!(
+            Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
+            "intra-slice Rotary requires Head divisible by 32"
+        );
+    }
+    type FlatRows<RowElem> = Symbol<Flat<RowElem>>;
+    type Step<RowElem, Head> = Symbol<RotaryVrf<RowElem, m![Head]>>;
+    type Tiles<RowElem, Head> = m![{ FlatRows<RowElem> } / ({ Step<RowElem, Head> })];
+    type Chunk<RowElem, Head> = m![{ FlatRows<RowElem> } % ({ Step<RowElem, Head> })];
+
+    // SAFETY: flattening preserves contiguous row order and splits each head into halves.
+    let low_dm = unsafe {
+        low_dm.reshape::<
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >()
+    };
+    // SAFETY: as the low coefficients.
+    let high_dm = unsafe {
+        high_dm.reshape::<
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >()
+    };
+    let stage_chunk = |device: &mut Device,
+                       rows: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >|
+     -> VrfTensor<
+        f32,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > {
+        contramap::<
+            VrfTensor<
+                f32,
+                Chips,
+                C,
+                S,
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+            >,
+            { Transport::Direct(Tu::Sub) },
+            Sixteens<m![{ Chunk<RowElem, Head> }, OutputHalf], Symbol<Row<Head>>>,
+            _,
+        >(device, rows)
+    };
+    // SAFETY: a head is its two halves in order.
+    let halves = unsafe {
+        input.view().reshape::<
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
+    >()
+    };
+    let mut output: DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > = DmTensor::new();
+    let run_sub = |device: &mut Device,
+                   output: &mut DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >,
+                   sub: usize| {
+        let stage_sub = |device: &mut Device,
+                         table: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+        >| {
+            let rows = table
+                .tile::<Tiles<RowElem, Head>, 1, m![
+                    { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                    { Chunk<RowElem, Head> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(sub)
+                .unpad::<m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }]>();
+            stage_chunk(device, rows)
+        };
+        let low = stage_sub(device, low_dm.clone());
+        let high = stage_sub(device, high_dm.clone());
+        let in_tile = halves
+            .clone()
+            .tile::<Tiles<RowElem, Head>, 1, m![
+                { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                { Chunk<RowElem, Head> },
+                Half,
+                { Symbol<Row<Head>> }
+            ]>(sub)
+            .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
+        type Place<RowElem, Head> = m![{ Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }), { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }];
+        zip_with(
+            device,
+            ZipWith::<
+                DmTensor<bf16, Chips, C, S, Place<RowElem, Head>>,
+                Interleave<
+                    m![{ Chunk<RowElem, Head> }, OutputHalf],
+                    m![{ Symbol<Row<Head>> } / 16],
+                    16,
+                    Half,
+                    Between<OutputHalf>,
+                >,
+                T,
+            >::eights(|halves, ()| {
+                halves
+                    .narrow()
+                    .mul(&low, ())
+                    .mul1((), &high)
+                    .zip_add()
+                    .widen()
+            }),
+            (
+                in_tile.clone(),
+                in_tile,
+                (),
+                output
+                    .view_mut()
+                    .tile::<Tiles<RowElem, Head>, 1, Place<RowElem, Head>>(sub),
+            ),
+        );
+    };
+    if const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE <= 4 } {
+        #[unroll]
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    } else {
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    }
+    // SAFETY: inverse of the row flattening and half split above.
+    unsafe { output.reshape() }
+}
+
+fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: M + 'static, VrfE: M + 'static>() {
+    const {
+        assert!(
+            Rotated::SIZE >= 32 && Rotated::SIZE.is_multiple_of(32),
+            "VRF Rotary requires Rotated >= 32 and divisible by 32"
+        );
+        assert!(
+            Head::SIZE >= Rotated::SIZE && Head::SIZE.is_multiple_of(16),
+            "VRF Rotary requires Head >= Rotated and divisible by 16"
+        );
+        let (vrf_rows, vrf_tail) = VrfE::CONST
+            .try_split_tail(Rotated::SIZE)
+            .expect("a whole tail");
+        assert!(
+            vrf_tail.eq(Symbol::<Rotated>::CONST),
+            "VRF Rotary coefficient table must end with Rotated axis"
+        );
+        assert!(
+            RowElem::CONST.contains_map(vrf_rows),
+            "VRF Rotary coefficient leading axes must be contained in input RowElem"
+        );
+    }
+}
+
+fn dup_half<const T: Tu, Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>(
+    device: &mut Device,
+    input: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    src_base: usize,
+) -> DmTensor<f32, Chips, C, S, m![{ RowElem }, Rotated]>
+where
+{
+    let half_chunks = const { Rotated::SIZE / 32 };
+    let mut dup: DmTensor<f32, Chips, C, S, m![{ RowElem }, Rotated]> = DmTensor::new();
+    for c in 0..half_chunks {
+        let src = input
+            .clone()
+            .tile::<m![Head / 16], 1, m![{ RowElem }, Head / 16 = 1 # (Head / 16), Head % 16]>(
+                src_base + c,
+            );
+        type Eights<RowElem, Part> = Packets<m![{ RowElem }, { Part } / 8], m![{ Part } % 8]>;
+        let chunk = direct::<
+            T,
+            DmTensor<f32, Chips, C, S, m![{ RowElem }, Head % 16]>,
+            Eights<RowElem, m![Head % 16]>,
+            _,
+            _,
+        >(&mut *device, src);
+        // SAFETY: both `Head % 16` and `Rotated % 16` are contiguous 16-element chunks per row.
+        let rot_chunk = unsafe {
+            chunk
+                .view()
+                .reshape::<Chips, C, S, m![{ RowElem }, Rotated % 16]>()
+        };
+        for rep in 0..2usize {
+            let dst_c = c + rep * half_chunks;
+            type Place<RowElem, Rotated> =
+                m![{ RowElem }, Rotated / 16 = 1 #{!} (Rotated / 16), Rotated % 16];
+            direct::<
+                T,
+                DmTensor<f32, Chips, C, S, Place<RowElem, Rotated>>,
+                Eights<RowElem, m![Rotated % 16]>,
+                _,
+                _,
+            >(
+                &mut *device,
+                (
+                    rot_chunk.clone(),
+                    dup.view_mut()
+                        .tile::<m![Rotated / 16], 1, Place<RowElem, Rotated>>(dst_c),
+                ),
+            );
+        }
+    }
+    dup
+}
+
+/// Rows turned by coefficients already in the vector registers.
+pub(crate) fn rotate_vrf<
+    const T: Tu,
+    Head: AxisName,
+    Rotated: AxisName,
+    Chips: M,
+    C: M,
+    S: M,
+    RowElem: M + 'static,
+    VrfE: M + 'static,
+>(
+    device: &mut Device,
+    input: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low: &VrfTensor<f32, Chips, C, S, VrfE>,
+    high: &VrfTensor<f32, Chips, C, S, VrfE>,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
+where
+    Device: AsMut<TuContext<T>>,
+{
+    check_vrf::<Head, Rotated, RowElem, VrfE>();
+    let half_chunks = const { Rotated::SIZE / 32 };
+    let x_low = dup_half::<T, Head, Rotated, _, _, _, _>(&mut *device, input.clone(), 0);
+    let x_high = dup_half::<T, Head, Rotated, _, _, _, _>(&mut *device, input.clone(), half_chunks);
+    type Whole<RowElem, Part> = Packets<m![{ RowElem }], m![{ Part } % 16]>;
+    let rot_bf16 = zip_with(
+        &mut *device,
+        ZipWith::<
+            DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated]>,
+            Interleave<m![{ RowElem }, Rotated / 8]>,
+            T,
+        >::eights(|halves, ()| {
+            halves
+                .narrow()
+                .mul(low, ())
+                .mul1((), high)
+                .zip_add()
+                .widen()
+        }),
+        (x_low.view(), x_high.view(), ()),
+    );
+    let mut out = direct::<
+        T,
+        DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        Packets<m![{ RowElem }, Head / 16], m![Head % 16]>,
+        _,
+        _,
+    >(&mut *device, input);
+    for c in 0..const { Rotated::SIZE / 16 } {
+        let src = rot_bf16.view().tile::<
+            m![Rotated / 16],
+            1,
+            m![{ RowElem }, Rotated / 16 = 1 # (Rotated / 16), Rotated % 16],
+        >(c);
+        let chunk = direct::<
+            T,
+            DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated % 16]>,
+            Whole<RowElem, Symbol<Rotated>>,
+            _,
+            _,
+        >(&mut *device, src);
+        let head_chunk = chunk
+            .view()
+            .relabel::<Chips, C, S, m![{ RowElem }, Head % 16]>();
+        type Place<RowElem, Head> = m![{ RowElem }, Head / 16 = 1 #{!} (Head / 16), Head % 16];
+        direct::<
+            T,
+            DmTensor<bf16, Chips, C, S, Place<RowElem, Head>>,
+            Whole<RowElem, Symbol<Head>>,
+            _,
+            _,
+        >(
+            &mut *device,
+            (
+                head_chunk,
+                out.view_mut()
+                    .tile::<m![Head / 16], 1, Place<RowElem, Head>>(c),
+            ),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Chip;
+    use crate::kernels::attention::tests::Head;
+    use crate::primitives::hardware::layout::Single;
+    use crate::primitives::{Transport, contramap};
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
+
+    mod live_heads {
+        //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
+
+        use crate::kernels::rotary::Rotation;
+        use crate::modules::normalization::head::HeadNorm;
+        use crate::modules::rotary::Rotary;
+        use crate::tensor::live::{Live, Rows};
+        use crate::tensor::scalar::Value;
+        use crate::tests::DEVICE;
+        use furiosa_opt_std::prelude::*;
+        use furiosa_opt_std::runtime::{HbmBuffer, launch};
+        use std::marker::PhantomData;
+
+        axes![Head = 128, Rotated = 96, Width = 1792];
+        type Count = Rows<41984>;
+        type Chips = m![4];
+        type Data = HbmTensor<bf16, Chips, m![Count, Width]>;
+        type Gain = HbmTensor<f32, Chips, m![Head]>;
+        type Epsilon = HbmTensor<f32, Chips, m![1]>;
+        type Norm = HeadNorm<Head, Chips, Gain, Epsilon, EPSILON, Rotated>;
+        type Positions = Rotation<Head, Chips, Count>;
+        type Outputs = (Data, Data, Data, Data);
+        type Inputs<'a> = (
+            &'a Data,
+            &'a Data,
+            &'a Positions,
+            &'a Value<Chips>,
+            &'a Value<Chips>,
+        );
+        const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+        const POISON: u16 = 0x7fc1;
+        const LIMIT: f64 = 1e-2;
+        const HEADS: usize = Width::SIZE / Head::SIZE;
+        const PATTERNS: usize = 17;
+        const PHASES: usize = 13;
+
+        #[derive(DeviceSend)]
+        struct Qk {
+            query: Norm,
+            key: Norm,
+        }
+
+        struct Oracle {
+            normalized: Vec<bf16>,
+            rotated: Vec<bf16>,
+        }
+
+        impl Oracle {
+            fn new() -> Self {
+                let mut normalized = vec![bf16::from_f32(0.0); 2 * 4 * PATTERNS * Head::SIZE];
+                for kind in 0..2 {
+                    for chip in 0..4 {
+                        for pattern in 0..PATTERNS {
+                            let square = (0..128)
+                                .map(|d| f64::from(sample(kind, pattern, d).to_f32()).powi(2))
+                                .sum::<f64>()
+                                / 128.0;
+                            let inverse =
+                                1.0 / (square + f64::from(f32::from_bits(EPSILON as u32))).sqrt();
+                            for d in 0..128 {
+                                let value = f64::from(sample(kind, pattern, d).to_f32())
+                                    * inverse
+                                    * f64::from(gain(kind, chip, d));
+                                normalized[Self::norm_at(kind, chip, pattern, paired(d))] =
+                                    rounded(value);
+                            }
+                        }
+                    }
+                }
+                let mut rotated = vec![bf16::from_f32(0.0); 2 * 4 * PATTERNS * PHASES * Head::SIZE];
+                for kind in 0..2 {
+                    for chip in 0..4 {
+                        for pattern in 0..PATTERNS {
+                            for class in 0..PHASES {
+                                let position = coordinates(class);
+                                for angle in 0..64 {
+                                    let low = f64::from(
+                                        normalized[Self::norm_at(kind, chip, pattern, angle)]
+                                            .to_f32(),
+                                    );
+                                    let high = f64::from(
+                                        normalized[Self::norm_at(kind, chip, pattern, 64 + angle)]
+                                            .to_f32(),
+                                    );
+                                    let (cosine, sine) = if angle < 48 {
+                                        let phase = position[angle / 16]
+                                            / 10000_f64.powf((angle % 16) as f64 / 16.0);
+                                        (
+                                            f64::from(rounded(phase.cos()).to_f32()),
+                                            f64::from(rounded(phase.sin()).to_f32()),
+                                        )
+                                    } else {
+                                        (1.0, 0.0)
+                                    };
+                                    rotated[Self::rope_at(kind, chip, pattern, class, angle)] =
+                                        rounded(low * cosine - high * sine);
+                                    rotated
+                                        [Self::rope_at(kind, chip, pattern, class, 64 + angle)] =
+                                        rounded(low * sine + high * cosine);
+                                }
+                            }
+                        }
+                    }
+                }
+                Self {
+                    normalized,
+                    rotated,
+                }
+            }
+
+            fn norm_at(kind: usize, chip: usize, pattern: usize, d: usize) -> usize {
+                ((kind * 4 + chip) * PATTERNS + pattern) * 128 + d
+            }
+
+            fn rope_at(kind: usize, chip: usize, pattern: usize, class: usize, d: usize) -> usize {
+                (((kind * 4 + chip) * PATTERNS + pattern) * PHASES + class) * 128 + d
+            }
+
+            fn row(&self, plane: usize, chip: usize, row: usize, head: usize) -> &[bf16] {
+                let pattern = (row * 3 + head * 5 + chip * 7) % PATTERNS;
+                let at = if plane < 2 {
+                    Self::norm_at(plane, chip, pattern, 0)
+                } else {
+                    Self::rope_at(plane - 2, chip, pattern, row % PHASES, 0)
+                };
+                let table = if plane < 2 {
+                    &self.normalized
+                } else {
+                    &self.rotated
+                };
+                &table[at..at + 128]
+            }
+        }
+
+        #[device(chip = 4)]
+        fn live_qk(device: &mut Device, module: &Qk, input: Inputs<'_>, output: &mut Outputs) {
+            let (query, key, positions, start, count) = input;
+            let (nq, nk, rq, rk) = output;
+            let interval = Live::<(), Count>::all()
+                .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
+            crate::kernels::attention::full::heads::normalize_live(
+                device,
+                interval.with(query),
+                nq,
+                &module.query.weight,
+                &module.query.epsilon,
+            );
+            crate::kernels::attention::full::heads::normalize_live(
+                device,
+                interval.with(key),
+                nk,
+                &module.key.weight,
+                &module.key.epsilon,
+            );
+            Rotary::<Head, Head, bf16, Chips>::new().write_live(
+                device,
+                (interval.with((&*nq, &*nk)), positions),
+                (rq, rk),
+            );
+        }
+
+        // Independent piecewise permutation, rather than calling the production pairing helper.
+        fn paired(d: usize) -> usize {
+            match d {
+                0..48 => d,
+                48..96 => d + 16,
+                96..112 => d - 48,
+                _ => d,
+            }
+        }
+
+        fn rounded(value: f64) -> bf16 {
+            bf16::from_f32(value as f32)
+        }
+
+        fn sample(kind: usize, pattern: usize, original: usize) -> bf16 {
+            bf16::from_f32(
+                (((pattern * 5 + original * 3 + kind * 11) % 31) as f32 / 16.0 - 15.0 / 16.0)
+                    * 2.0_f32.powi((pattern % 5) as i32 - 2),
+            )
+        }
+
+        fn gain(kind: usize, chip: usize, original: usize) -> f32 {
+            1.0 + ((original * 7 + chip * 3 + kind * 5) % 19) as f32 / 32.0
+        }
+
+        fn coordinates(class: usize) -> [f64; 3] {
+            [
+                0.25 + class as f64 / 8.0,
+                -1.0 - class as f64 / 16.0,
+                1.0 + class as f64 / 4.0,
+            ]
+        }
+
+        fn touched(start: usize, count: usize, tile: usize) -> std::ops::Range<usize> {
+            if count == 0 {
+                return start..start;
+            }
+            start / tile * tile..(start + count).div_ceil(tile) * tile
+        }
+
+        async fn scalar(device: &mut Device, n: usize) -> Value<Chips> {
+            HostTensor::<i32, m![{ Chips }, 1]>::from_vec([n as i32; 4])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap()
+        }
+
+        async fn module(device: &mut Device) -> Qk {
+            let mut norms = Vec::new();
+            for kind in 0..2 {
+                let mut weights = vec![0.0; 4 * 128];
+                for chip in 0..4 {
+                    for d in 0..128 {
+                        weights[chip * 128 + paired(d)] = gain(kind, chip, d);
+                    }
+                }
+                norms.push(HeadNorm {
+                    weight: HostTensor::<f32, m![{ Chips }, Head]>::from_vec(weights)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
+                    epsilon: HostTensor::<f32, m![{ Chips }, 1]>::from_vec(
+                        [f32::from_bits(EPSILON as u32); 4],
+                    )
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap(),
+                    head: PhantomData,
+                });
+            }
+            Qk {
+                key: norms.pop().unwrap(),
+                query: norms.pop().unwrap(),
+            }
+        }
+
+        async fn positions(device: &mut Device) -> Positions {
+            // Production table arithmetic is FP32 before rounding. The oracle above uses independent
+            // FP64 trigonometry and pair equations; it does not read these tables or call rotary code.
+            let mut low = vec![bf16::from_f32(0.0); Count::SIZE * 128];
+            let mut high = low.clone();
+            for row in 0..Count::SIZE {
+                let position = coordinates(row % PHASES);
+                for angle in 0..64 {
+                    let (cosine, sine) = if angle < 48 {
+                        let phase = position[angle / 16] as f32
+                            * (1.0 / 10000_f32.powf((angle % 16) as f32 / 16.0));
+                        (bf16::from_f32(phase.cos()), bf16::from_f32(phase.sin()))
+                    } else {
+                        (bf16::from_f32(1.0), bf16::from_f32(0.0))
+                    };
+                    low[row * 128 + angle] = cosine;
+                    low[row * 128 + 64 + angle] = sine;
+                    high[row * 128 + angle] = bf16::from_bits(sine.to_bits() ^ 0x8000);
+                    high[row * 128 + 64 + angle] = cosine;
+                }
+            }
+            let low = HostTensor::<bf16, m![{ Chips }, Count, Head]>::from_vec(low.repeat(4))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let high = HostTensor::<bf16, m![{ Chips }, Count, Head]>::from_vec(high.repeat(4))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            // A shared host image is replicated to the selected chips.
+            Positions { low, high }
+        }
+
+        async fn input(
+            device: &mut Device,
+            kind: usize,
+            initialized: std::ops::Range<usize>,
+        ) -> Data {
+            let mut image = vec![bf16::from_bits(POISON); 4 * Count::SIZE * Width::SIZE];
+            for chip in 0..4 {
+                for row in initialized.clone() {
+                    for head in 0..HEADS {
+                        let at = (chip * Count::SIZE + row) * Width::SIZE + head * 128;
+                        let pattern = (row * 3 + head * 5 + chip * 7) % PATTERNS;
+                        for d in 0..128 {
+                            image[at + paired(d)] = sample(kind, pattern, d);
+                        }
+                    }
+                }
+            }
+            HostTensor::<bf16, m![{ Chips }, Count, Width]>::from_vec(image)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap()
+        }
+
+        async fn output(device: &mut Device) -> Data {
+            let buffer = HbmBuffer::alloc_shared(device, Count::SIZE * Width::SIZE * 2).unwrap();
+            let mut output: Data = buffer.try_into().unwrap();
+            HostTensor::<bf16, m![{ Chips }, Count, Width]>::from_vec(vec![
+                bf16::from_bits(POISON);
+                4 * Count::SIZE
+                    * Width::SIZE
+            ])
+            .to_hbm(&mut device.pdma)
+            .output(&mut output)
+            .await
+            .unwrap();
+            output
+        }
+
+        async fn check(
+            device: &mut Device,
+            buffers: Outputs,
+            start: usize,
+            count: usize,
+            oracle: &Oracle,
+        ) {
+            for (plane, tensor) in [buffers.0, buffers.1, buffers.2, buffers.3]
+                .into_iter()
+                .enumerate()
+            {
+                let buffer = tensor.into_buffer();
+                let written = touched(start, count, if plane < 2 { 1024 } else { 256 });
+                let (mut error, mut norm) = ([0.0_f64; 4 * HEADS], [0.0_f64; 4 * HEADS]);
+                let mut worst = 0.0_f64;
+                for first in (0..Count::SIZE).step_by(256) {
+                    let rows = (Count::SIZE - first).min(256);
+                    let bytes = buffer
+                        .slice(
+                            ..,
+                            first * Width::SIZE * 2..(first + rows) * Width::SIZE * 2,
+                        )
+                        .unwrap()
+                        .to_host(&mut device.pdma)
+                        .await
+                        .unwrap();
+                    for chip in 0..4 {
+                        for local in 0..rows {
+                            let row = first + local;
+                            let at = (chip * rows + local) * Width::SIZE * 2;
+                            for head in 0..HEADS {
+                                let expected = oracle.row(plane, chip, row, head);
+                                for (d, want) in expected.iter().enumerate() {
+                                    let at = at + (head * 128 + d) * 2;
+                                    let bits = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                                    if !written.contains(&row) {
+                                        assert_eq!(
+                                            bits, POISON,
+                                            "plane {plane}, chip {chip}, untouched row {row}, head {head}, dim {d}"
+                                        );
+                                        continue;
+                                    }
+                                    let got = f64::from(bf16::from_bits(bits).to_f32());
+                                    assert!(
+                                        got.is_finite(),
+                                        "plane {plane}, chip {chip}, row {row}, head {head}, dim {d}"
+                                    );
+                                    let want = f64::from(want.to_f32());
+                                    let diff = got - want;
+                                    let group = chip * HEADS + head;
+                                    error[group] += diff * diff;
+                                    norm[group] += want * want;
+                                    worst = worst.max(diff.abs());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut maximum = 0.0_f64;
+                for group in 0..4 * HEADS {
+                    if count == 0 {
+                        continue;
+                    }
+                    let relative = (error[group] / norm[group]).sqrt();
+                    assert!(
+                        relative < LIMIT,
+                        "plane {plane}, group {group}: relative L2 {relative}, start {start}, count {count}"
+                    );
+                    maximum = maximum.max(relative);
+                }
+                eprintln!(
+                    "Live QK start {start}, count {count}, plane {plane}: rL2 {maximum:.6e}, worst abs {worst:.6e}; all {} values/tails checked",
+                    4 * Count::SIZE * Width::SIZE
+                );
+            }
+        }
+
+        async fn check_live_case(start: usize, count: usize) {
+            let _lease = DEVICE.lock().await;
+            let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
+            let module = module(&mut device).await;
+            let positions = positions(&mut device).await;
+            let oracle = Oracle::new();
+            let initialized = touched(start, count, 1024);
+            let query = input(&mut device, 0, initialized.clone()).await;
+            let key = input(&mut device, 1, initialized).await;
+            let origin = scalar(&mut device, start).await;
+            let length = scalar(&mut device, count).await;
+            let mut outputs = (
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+                output(&mut device).await,
+            );
+            launch(
+                live_qk,
+                (
+                    &mut device,
+                    &module,
+                    (&query, &key, &positions, &origin, &length),
+                    &mut outputs,
+                ),
+            )
+            .await
+            .unwrap();
+            check(&mut device, outputs, start, count, &oracle).await;
+        }
+
+        // One compiled entry shared across six independent cases so 4-chip runs overlap on an
+        // 8-chip host: empty, grow/shrink primary work, nonzero origin, and partial-edge behavior.
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_preserves_rows_when_empty() {
+            check_live_case(41984, 0).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_37888_rows() {
+            check_live_case(0, 37888).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_39936_rows() {
+            check_live_case(0, 39936).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_38912_rows() {
+            check_live_case(0, 38912).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_nonzero_origin() {
+            check_live_case(1024, 1024).await;
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn live_hbm_norm_and_rope_matches_fp64_at_single_edge_row() {
+            check_live_case(1025, 1).await;
+        }
+    }
+
+    axes![Groups = 2];
+
+    #[device(chip = 1)]
+    pub(crate) fn rotate<D: AxisName, R: AxisName>(
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chip, m![Groups, D]>,
+        rotation: &super::Rotation<R>,
+    ) -> HbmTensor<bf16, Chip, m![Groups, D]> {
+        let mut copied = HbmTensor::new();
+        contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), copied.view_mut()));
+        super::rotate_rows::<D, R, _, _, _>(device, copied, rotation)
+    }
+
+    async fn check_products<D: AxisName, R: AxisName>(device: &mut Device) {
+        let input = (0..Groups::SIZE * D::SIZE)
+            .map(|at| bf16::from_f32((at * 7 % 137) as f32 / 64.0 - 1.0))
+            .collect::<Vec<_>>();
+        let low = (0..R::SIZE)
+            .map(|i| bf16::from_f32(if i < R::SIZE / 2 { 0.8 } else { 0.6 }))
+            .collect::<Vec<_>>();
+        let high = (0..R::SIZE)
+            .map(|i| bf16::from_f32(if i < R::SIZE / 2 { -0.6 } else { 0.8 }))
+            .collect::<Vec<_>>();
+        let values = HostTensor::<bf16, m![Groups, D]>::from_vec(input.clone())
+            .to_hbm::<Chip, m![Groups, D]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let rotation: super::Rotation<R> = super::Rotation {
+            low: HostTensor::<bf16, m![Single, R]>::from_vec(low.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            high: HostTensor::<bf16, m![Single, R]>::from_vec(high.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        };
+        let actual = launch(rotate, (&mut *device, &values, &rotation))
+            .await
+            .unwrap()
+            .to_host::<m![Groups, D]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for (at, actual) in actual.into_iter().enumerate() {
+            let channel = at % D::SIZE;
+            let pair = channel % (D::SIZE / 2);
+            let expected = if pair < R::SIZE / 2 {
+                let start = at / D::SIZE * D::SIZE;
+                let coefficient = pair + channel / (D::SIZE / 2) * (R::SIZE / 2);
+                let a = bf16::from_f32(input[start + pair].to_f32() * low[coefficient].to_f32());
+                let b = bf16::from_f32(
+                    input[start + D::SIZE / 2 + pair].to_f32() * high[coefficient].to_f32(),
+                );
+                bf16::from_f32(a.to_f32() + b.to_f32())
+            } else {
+                input[at]
+            };
+            assert_eq!(actual, expected, "channel {at}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rounds_products_before_adding() {
+        axes![Full = 256, Partial = 512];
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(rotate.topology());
+        check_products::<Full, Full>(&mut device).await;
+        check_products::<Partial, Head>(&mut device).await;
+    }
+}
+
+#[cfg(test)]
+mod frequencies {
+    use super::PairFrequencies;
+    use crate::kernels::attention::tests::Head;
+    use furiosa_opt_std::prelude::*;
+    use std::io::ErrorKind;
+
+    /// A spectrum binds the FP32 frequency of each of its pairs, the first pair's too, from the
+    /// largest to the smallest one FP32 holds, and its amplitude; another pair count, or a
+    /// frequency or amplitude FP32 rounds to zero or infinity, is refused.
+    #[test]
+    fn binds_every_pair_frequency() {
+        let pairs = |first: f64, last: f64| {
+            let mut pairs = vec![1.0; Head::SIZE / 2];
+            (pairs[0], pairs[Head::SIZE / 2 - 1]) = (first, last);
+            pairs
+        };
+        let held = PairFrequencies::<Head>::new(&pairs(0.5, 1e-30), 1.25).unwrap();
+        assert_eq!(
+            (held.pairs()[0], held.pairs()[Head::SIZE / 2 - 1]),
+            (0.5, 1e-30)
+        );
+        assert_eq!(held.amplitude(), 1.25);
+        assert_eq!(held.coordinates().len(), Head::SIZE);
+        for (refused, amplitude) in [
+            (pairs(1.0, 1e-50), 1.0),
+            (pairs(1e40, 1.0), 1.0),
+            (pairs(0.0, 1.0), 1.0),
+            (vec![1.0; 3], 1.0),
+            (pairs(1.0, 1.0), 0.0),
+            (pairs(1.0, 1.0), 1e40),
+        ] {
+            let refusal = PairFrequencies::<Head>::new(&refused, amplitude).unwrap_err();
+            assert_eq!(refusal.kind(), ErrorKind::Unsupported, "{refusal}");
+        }
+    }
+}

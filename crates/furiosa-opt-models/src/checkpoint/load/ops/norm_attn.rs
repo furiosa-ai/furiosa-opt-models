@@ -1,10 +1,10 @@
-//! [`Load`] implementations for normalization, embedding, and attention functional.
+//! [`Load`] implementations for normalization, embedding, and attention kernels.
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::functional::attention::full::{Joint, head};
+use furiosa_opt_kernels::kernels::attention::full::{Joint, head};
 use furiosa_opt_kernels::modules::language::Embedding;
 use furiosa_opt_kernels::modules::linear::Linear;
 use furiosa_opt_kernels::modules::linear::joint::Projection;

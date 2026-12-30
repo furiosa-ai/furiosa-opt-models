@@ -5,7 +5,7 @@ use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::transfer::{Delta, Source, Storage};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
-use furiosa_opt_kernels::functional::linear::affine::COLUMNS;
+use furiosa_opt_kernels::kernels::linear::affine::COLUMNS;
 use furiosa_opt_kernels::modules::feedforward::moe::TopK;
 use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
 use furiosa_opt_kernels::modules::linear::Affine;

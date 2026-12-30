@@ -12,10 +12,10 @@
 
 use super::embeddings::Chips;
 use crate::Module;
-use crate::functional::convolution;
-use crate::functional::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
-use crate::functional::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
-use crate::functional::convolution::{Produced, Reach, Split, transpose};
+use crate::kernels::convolution;
+use crate::kernels::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
+use crate::kernels::convolution::transpose::{Half, Phased, Quad, Three, Upsampled};
+use crate::kernels::convolution::{Produced, Reach, Split, transpose};
 use crate::models::diffusion::minimax_h3::audio::latent::Lift;
 use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
 use crate::models::diffusion::minimax_h3::audio::waveform::{Lag, Lane, Term, Waveform};
@@ -194,8 +194,8 @@ pub mod input {
     //! the physical audio checkpoint scope.
 
     use crate::Module;
-    use crate::functional::convolution::frames::{Frames, Window, Zero};
-    use crate::functional::convolution::{Bias, Coefficients, Produced};
+    use crate::kernels::convolution::frames::{Frames, Window, Zero};
+    use crate::kernels::convolution::{Bias, Coefficients, Produced};
     use crate::models::diffusion::minimax_h3::audio::latent::Lifted;
     use crate::modules::convolution::Convolution;
     use crate::tensor::memory::{Dram, Memory, Transfer};

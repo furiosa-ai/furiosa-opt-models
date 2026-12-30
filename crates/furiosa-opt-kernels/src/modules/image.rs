@@ -1,8 +1,8 @@
 //! Images as rows of patches, and back.
 
 use crate::Module;
-use crate::functional::convolution::image;
-use crate::functional::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
+use crate::kernels::convolution::image;
+use crate::kernels::convolution::image::{ChannelFirst, ChannelLast, Grid, Image};
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

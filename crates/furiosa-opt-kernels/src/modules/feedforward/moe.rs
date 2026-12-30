@@ -1,10 +1,10 @@
 //! Expert routing: the selected experts, their weights and their weighted sum.
 
 use crate::Module;
-use crate::functional::collective::ChipMap;
-use crate::functional::linear::experts::{Indices, Rows};
-use crate::functional::routing;
-use crate::functional::routing::{Probabilities, fold};
+use crate::kernels::collective::ChipMap;
+use crate::kernels::linear::experts::{Indices, Rows};
+use crate::kernels::routing;
+use crate::kernels::routing::{Probabilities, fold};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;

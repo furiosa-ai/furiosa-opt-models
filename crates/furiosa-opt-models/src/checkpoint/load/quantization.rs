@@ -2,8 +2,8 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::functional::linear::grouped::{self, Chunk, Grouped};
-use furiosa_opt_kernels::functional::linear::sharded::Sharded;
+use furiosa_opt_kernels::kernels::linear::grouped::{self, Chunk, Grouped};
+use furiosa_opt_kernels::kernels::linear::sharded::Sharded;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::memory::{Depth, Memory};

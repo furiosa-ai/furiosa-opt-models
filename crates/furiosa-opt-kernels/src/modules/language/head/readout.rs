@@ -2,9 +2,9 @@
 
 use super::{InDm, Tree};
 use crate::Module;
-use crate::functional::embedding::gather::{Span, gather_span, gather_tile};
-use crate::functional::linear::stream::Held;
-use crate::functional::normalization::{Blocked, Spread};
+use crate::kernels::embedding::gather::{Span, gather_span, gather_tile};
+use crate::kernels::linear::stream::Held;
+use crate::kernels::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
@@ -129,7 +129,7 @@ impl<Width: AxisName, V: AxisName, Capacity: AxisName> Reader<'_, Width, V, Capa
 mod tests {
     use super::super::Greedy;
     use super::*;
-    use crate::functional::normalization::tests::blocked;
+    use crate::kernels::normalization::tests::blocked;
     use crate::modules::language::Argmax;
     use crate::modules::linear::Affine;
     use crate::tests::DEVICE;

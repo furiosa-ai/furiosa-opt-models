@@ -9,13 +9,13 @@
 //!   152064 rows.
 
 use crate::Module;
-use crate::functional::activation::elementwise::add::add;
-use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::full::head::{Replicated, Scale};
-use crate::functional::attention::full::paged;
-use crate::functional::attention::geometry::scale;
-use crate::functional::linear::fp8;
-use crate::functional::normalization::norm_parts;
+use crate::kernels::activation::elementwise::add::add;
+use crate::kernels::activation::swiglu::GateUp;
+use crate::kernels::attention::full::head::{Replicated, Scale};
+use crate::kernels::attention::full::paged;
+use crate::kernels::attention::geometry::scale;
+use crate::kernels::linear::fp8;
+use crate::kernels::normalization::norm_parts;
 use crate::models::decoder;
 use crate::models::decoder::launch::{ActInDm, Flow, HiddenHbm, NormGainDm, Reads, RowTile};
 use crate::models::decoder::{
@@ -518,7 +518,7 @@ pub(crate) const fn tiles<const C: Config>() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functional::attention::table::FIELDS;
+    use crate::kernels::attention::table::FIELDS;
     use crate::tensor::live;
 
     /// A call of a model's rows, each attending its whole compiled context, plans within the tiles

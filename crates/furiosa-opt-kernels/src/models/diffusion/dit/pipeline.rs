@@ -1,7 +1,7 @@
 //! Class-conditioned DDIM generation; noise and the complete timestep schedule are caller inputs.
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
-use crate::functional::convolution::Double;
+use crate::kernels::convolution::Double;
 use crate::models::diffusion::{autoencoder_kl, guidance};
 use crate::modules::diffusion::{self, ddim};
 use crate::modules::elementwise::{Denormalize, Scale};

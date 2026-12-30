@@ -11,9 +11,9 @@ use super::{
     Coordinates, EPSILON, Embed, Embedders, Encoder, LargeRows, Offsets, Patch, Patches, Positions,
     SmallRows, Table, Text,
 };
-use crate::functional::activation::elementwise::add::add;
-use crate::functional::normalization::layer_norm::standardize;
-use crate::functional::normalization::norm_parts;
+use crate::kernels::activation::elementwise::add::add;
+use crate::kernels::normalization::layer_norm::standardize;
+use crate::kernels::normalization::norm_parts;
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::LayerNorm;
 use crate::primitives::contract::Nest;

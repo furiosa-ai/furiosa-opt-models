@@ -1,11 +1,11 @@
 //! Norms of each attention head alone: its gain and epsilon over head rows in HBM or on chip.
 
 use crate::Module;
-use crate::functional::attention::Rows;
-use crate::functional::attention::full::heads;
-use crate::functional::attention::full::heads::tiles;
-use crate::functional::attention::full::heads::tiles::Major;
-use crate::functional::normalization;
+use crate::kernels::attention::Rows;
+use crate::kernels::attention::full::heads;
+use crate::kernels::attention::full::heads::tiles;
+use crate::kernels::attention::full::heads::tiles::Major;
+use crate::kernels::normalization;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;

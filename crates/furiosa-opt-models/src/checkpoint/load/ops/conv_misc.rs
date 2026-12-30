@@ -1,11 +1,11 @@
-//! [`Load`] implementations for convolution, reduction, and index functional.
+//! [`Load`] implementations for convolution, reduction, and index kernels.
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
-use furiosa_opt_kernels::functional::convolution::Coefficients;
-use furiosa_opt_kernels::functional::convolution::transpose::Coefficients as TransposeCoefficients;
-use furiosa_opt_kernels::functional::embedding::scatter::RegisterShape;
+use furiosa_opt_kernels::kernels::convolution::Coefficients;
+use furiosa_opt_kernels::kernels::convolution::transpose::Coefficients as TransposeCoefficients;
+use furiosa_opt_kernels::kernels::embedding::scatter::RegisterShape;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::snake::Snake;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::waveform::{
     Band, Lag, Lane, Term, Waveform,
@@ -376,7 +376,7 @@ mod tests {
     use crate::checkpoint::{Storage, Transfer, View, load_at, transfer};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::functional::convolution::frames::{
+    use furiosa_opt_kernels::kernels::convolution::frames::{
         FrameRows, Frames, LEAD, Span, Stereo,
     };
     use furiosa_opt_kernels::tensor::Chip;

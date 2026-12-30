@@ -1,10 +1,10 @@
 //! Elementwise layers: sums, products, scales, casts and ranges.
 
 use crate::Module;
-use crate::functional::activation::elementwise::cast::ConvertTo;
-use crate::functional::activation::elementwise::multiply::scale_elements;
-use crate::functional::activation::elementwise::{Rows, add, cast, clamp, multiply, rescale};
-use crate::functional::normalization::Spread;
+use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::activation::elementwise::multiply::scale_elements;
+use crate::kernels::activation::elementwise::{Rows, add, cast, clamp, multiply, rescale};
+use crate::kernels::normalization::Spread;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::scalar::F32;

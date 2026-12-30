@@ -4,7 +4,7 @@ pub use gather::Gather;
 pub use scatter::{Scatter, Store};
 
 use crate::Module;
-use crate::functional::attention::table;
+use crate::kernels::attention::table;
 use crate::primitives::hardware::layout::{Packets, Single};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

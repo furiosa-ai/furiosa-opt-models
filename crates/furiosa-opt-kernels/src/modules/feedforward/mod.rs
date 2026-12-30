@@ -1,7 +1,7 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
-use crate::functional::linear::nvfp4::panels::{self, Rows};
+use crate::kernels::linear::nvfp4::panels::{self, Rows};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{InputScales, Quantization};

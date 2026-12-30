@@ -11,7 +11,7 @@ use crate::Error;
 use crate::checkpoint::transfer::{borrow, download, load_device, overwrite, replace};
 use crate::checkpoint::{Delta, Host};
 use crate::models::forward;
-use furiosa_opt_kernels::functional::attention::{flash::Span, single};
+use furiosa_opt_kernels::kernels::attention::{flash::Span, single};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
     HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };

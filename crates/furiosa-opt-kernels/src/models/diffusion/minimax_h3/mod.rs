@@ -7,9 +7,9 @@
 //! decoder parameters.
 
 #[doc(inline)]
-pub use crate::functional::rotary::Rotation;
+pub use crate::kernels::rotary::Rotation;
 #[doc(inline)]
-pub use crate::functional::shape::packed::{RowInputs, RowLayout, Span};
+pub use crate::kernels::shape::packed::{RowInputs, RowLayout, Span};
 
 pub mod audio;
 pub mod block;

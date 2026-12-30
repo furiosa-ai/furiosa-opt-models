@@ -4,9 +4,9 @@ use super::{Refusal, fixed, parse, positive};
 use crate::Error;
 use crate::checkpoint::View;
 use crate::models::diffusion::minimax_h3::video::tiling;
-use furiosa_opt_kernels::functional::attention::flash;
-use furiosa_opt_kernels::functional::convolution::frames::Stereo;
-use furiosa_opt_kernels::functional::linear::modulation;
+use furiosa_opt_kernels::kernels::attention::flash;
+use furiosa_opt_kernels::kernels::convolution::frames::Stereo;
+use furiosa_opt_kernels::kernels::linear::modulation;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, split, text, transformer, video,
 };

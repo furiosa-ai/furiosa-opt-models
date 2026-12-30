@@ -3,11 +3,11 @@
 
 use super::super::geometry::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
-use crate::functional::attention::gqa::causal;
-use crate::functional::embedding::Ids;
-use crate::functional::linear::panels;
-use crate::functional::linear::panels::Count;
-use crate::functional::rotary::Rotation;
+use crate::kernels::attention::gqa::causal;
+use crate::kernels::embedding::Ids;
+use crate::kernels::linear::panels;
+use crate::kernels::linear::panels::Count;
+use crate::kernels::rotary::Rotation;
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::attention;
 use crate::modules::indexing::Store;
@@ -108,7 +108,7 @@ impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::L
     }
 }
 
-pub(super) type KeyPanel = crate::functional::attention::full::paged::chunks::Cache;
+pub(super) type KeyPanel = crate::kernels::attention::full::paged::chunks::Cache;
 
 type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];

@@ -1,14 +1,14 @@
 //! Rows written by index.
 
 use crate::Module;
-use crate::functional::attention;
-use crate::functional::attention::table;
-use crate::functional::attention::table::{Access, Length, Offsets};
-use crate::functional::embedding::gather::RowStorage;
-use crate::functional::embedding::scatter;
-use crate::functional::embedding::scatter::{HiddenRows, Rows, Slots};
-use crate::functional::linear::argmax::Selected;
-use crate::functional::normalization::Spread;
+use crate::kernels::attention;
+use crate::kernels::attention::table;
+use crate::kernels::attention::table::{Access, Length, Offsets};
+use crate::kernels::embedding::gather::RowStorage;
+use crate::kernels::embedding::scatter;
+use crate::kernels::embedding::scatter::{HiddenRows, Rows, Slots};
+use crate::kernels::linear::argmax::Selected;
+use crate::kernels::normalization::Spread;
 use crate::primitives::hardware::layout::{Single, Tile};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;

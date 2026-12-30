@@ -1,5 +1,5 @@
 //! The layers of the crate: a tensor is data, only `primitives` runs a pass of the hardware, an op is
-//! composed in `functional`, `modules` own weights, `models` are trees of modules, and a schedule runs
+//! composed in `kernels`, `modules` own weights, `models` are trees of modules, and a schedule runs
 //! a whole model as one program.
 
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ const TREE: &[(&str, &[&str])] = &[
         "src",
         &[
             "error.rs",
-            "functional",
+            "kernels",
             "lib.rs",
             "models",
             "module.rs",
@@ -96,7 +96,7 @@ const TREE: &[(&str, &[&str])] = &[
     ),
     // The functions of `torch.nn.functional`.
     (
-        "src/functional",
+        "src/kernels",
         &[
             "activation",
             "attention",
@@ -122,7 +122,7 @@ const TREE: &[(&str, &[&str])] = &[
 const PUBLISHED: &[&str] = &["deepseek_v2"];
 
 /// Every layer, below the ones that may name it.
-const LAYERS: &[&str] = &["tensor", "primitives", "functional", "modules", "models"];
+const LAYERS: &[&str] = &["tensor", "primitives", "kernels", "modules", "models"];
 
 /// Every Rust file of the crate's `folder`, by its path from the crate.
 fn sources(folder: &str) -> Vec<(String, String)> {
@@ -240,7 +240,7 @@ fn tensors_run_nothing() {
         })
         .map(|(path, _)| path)
         .collect();
-    assert!(running.is_empty(), "move to `functional`: {running:#?}");
+    assert!(running.is_empty(), "move to `kernels`: {running:#?}");
 }
 
 #[test]
@@ -403,16 +403,13 @@ fn modules_compute_only_through_functions() {
         })
         .map(|(path, _)| path)
         .collect();
-    assert!(
-        direct.is_empty(),
-        "import `functional` instead: {direct:#?}"
-    );
+    assert!(direct.is_empty(), "import `kernels` instead: {direct:#?}");
 }
 
 /// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
 #[test]
 fn functions_implement_no_module() {
-    let implementing: Vec<_> = sources("src/functional")
+    let implementing: Vec<_> = sources("src/kernels")
         .into_iter()
         .filter(|(_, text)| {
             // A bound comes after `:` or `+`, once its own lifetimes are gone.
@@ -474,7 +471,7 @@ fn primitives_do_not_know_functions() {
         .into_iter()
         .filter(|(_, text)| {
             let shipped = text.split("#[cfg(test)]").next().unwrap();
-            code(shipped).contains("functional")
+            code(shipped).contains("kernels")
         })
         .map(|(path, _)| path)
         .collect();

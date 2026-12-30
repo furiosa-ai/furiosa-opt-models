@@ -22,7 +22,7 @@ mod module;
 pub use error::Error;
 pub use module::{Module, Scheduled, Sequential};
 
-pub mod functional;
+pub mod kernels;
 pub mod models;
 pub mod modules;
 pub mod primitives;

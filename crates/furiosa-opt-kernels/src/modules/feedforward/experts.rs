@@ -1,7 +1,7 @@
 //! The expert matrices of a routed feed-forward, evaluated at the router's indices.
 
 use crate::Module;
-use crate::functional::linear::experts::{Indices, Rows, experts};
+use crate::kernels::linear::experts::{Indices, Rows, experts};
 use crate::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 

@@ -3,10 +3,10 @@
 
 use super::Context;
 use crate::Module;
-use crate::functional::attention::full::paged;
-use crate::functional::rotary;
-use crate::functional::rotary::group;
-use crate::functional::rotary::group::Tile;
+use crate::kernels::attention::full::paged;
+use crate::kernels::rotary;
+use crate::kernels::rotary::group;
+use crate::kernels::rotary::group::Tile;
 use crate::modules::language::Selected;
 use crate::modules::rotary::SplitHalf;
 use crate::tensor::Chip;

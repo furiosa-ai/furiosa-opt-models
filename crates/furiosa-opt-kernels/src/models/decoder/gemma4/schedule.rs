@@ -19,11 +19,11 @@ use super::{
     Intermediate, Layer, Layers, Project, Queries, SLIDING, ScaledEmbedding, ScaledLayer,
     SlidingLayer, SlidingPass, Tokens, UNSCALED, full, sliding,
 };
-use crate::functional::attention::gqa::tile::{self, History};
-use crate::functional::linear::kernel::{self as dense, Staged};
-use crate::functional::linear::nvfp4::panels::{self as coded, Projected};
-use crate::functional::normalization::{self, EPSILON};
-use crate::functional::rotary::Rotation;
+use crate::kernels::attention::gqa::tile::{self, History};
+use crate::kernels::linear::kernel::{self as dense, Staged};
+use crate::kernels::linear::nvfp4::panels::{self as coded, Projected};
+use crate::kernels::normalization::{self, EPSILON};
+use crate::kernels::rotary::Rotation;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::elementwise::Scale;

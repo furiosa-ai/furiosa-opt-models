@@ -4,7 +4,7 @@
 //! - The vocabulary compiles as 131072 rows, `vocab_size` 128256 padded; the head's bias lowers the
 //!   padded rows.
 
-use crate::functional::attention::geometry;
+use crate::kernels::attention::geometry;
 use crate::models::decoder::{self, Config, qwen3};
 pub use schedule::{BlockScaled, ChannelScaled};
 

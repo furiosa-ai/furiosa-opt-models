@@ -1,8 +1,8 @@
 //! Mistral's dense decoder of separate query, key and value projections, sized by its [`CONFIG`];
 //! every default is the served checkpoint, whose projections are independently scaled FP8.
 
-use crate::functional::activation::swiglu;
-use crate::functional::attention::geometry;
+use crate::kernels::activation::swiglu;
+use crate::kernels::attention::geometry;
 use crate::models::decoder;
 use crate::models::decoder::{Config, ProjectedHeads};
 use crate::modules::activation::Silu;
@@ -141,11 +141,11 @@ pub mod nemo {
         Groups, Head, Heads as KvHeads, Hidden, Intermediate, LAYERS, NORM_EPSILON, Queries,
         SCORE_SCALE, Vocabulary,
     };
-    use crate::functional::attention::full::paged::causal::CausalChunkPages;
-    use crate::functional::attention::full::paged::{
+    use crate::kernels::attention::full::paged::causal::CausalChunkPages;
+    use crate::kernels::attention::full::paged::{
         Items, ItemsShape, LayerPool, Records, Waves, WideTime128,
     };
-    use crate::functional::collective::{Part, Shard};
+    use crate::kernels::collective::{Part, Shard};
     use crate::modules::language::{Argmax, Greedy};
     use crate::modules::linear::Affine;
     use crate::modules::normalization::RmsNorm;

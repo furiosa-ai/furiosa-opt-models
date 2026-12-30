@@ -9,11 +9,11 @@
 //!   as input features ([`Sides`]), against coefficients `[high | high]` and `[low | 0]`.
 
 use crate::Module;
-use crate::functional::normalization::adaptive::{
+use crate::kernels::normalization::adaptive::{
     Banded, Feature, Half, Operand, Slices, Strip, Strips, Tile,
 };
-use crate::functional::normalization::{Chunk, FeatureSlices, adaptive};
-use crate::functional::shape::packed::Rows;
+use crate::kernels::normalization::{Chunk, FeatureSlices, adaptive};
+use crate::kernels::shape::packed::Rows;
 use crate::modules::linear::Linear;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Packets, Turned};
@@ -916,8 +916,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::functional::normalization::tests::random;
-    use crate::functional::shape::Sum;
+    use crate::kernels::normalization::tests::random;
+    use crate::kernels::shape::Sum;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
     use std::iter;

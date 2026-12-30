@@ -10,9 +10,9 @@ use super::{
     ChannelScaled, Dense, EPSILON, HeadNorm, QWEN3_8B, Qwen3ForCausalLM,
     Qwen3ForSequenceClassification, Qwen3Model,
 };
-use crate::functional::activation::swiglu::swiglu;
-use crate::functional::attention::full::paged;
-use crate::functional::normalization::norm_parts;
+use crate::kernels::activation::swiglu::swiglu;
+use crate::kernels::attention::full::paged;
+use crate::kernels::normalization::norm_parts;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, RotHbm, SCALE};
 use crate::models::decoder::{
     self, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryWidth, Reach,
@@ -239,10 +239,10 @@ pub(in crate::models::decoder) mod dense {
     //!   tile's rows load while the tile before multiplies, once its register holds that tile's.
 
     use super::*;
-    use crate::functional::activation::elementwise::add::add_held;
-    use crate::functional::attention::full::head::Scale;
-    use crate::functional::linear::fp8;
-    use crate::functional::linear::fp8::channels::contract_channels;
+    use crate::kernels::activation::elementwise::add::add_held;
+    use crate::kernels::attention::full::head::Scale;
+    use crate::kernels::linear::fp8;
+    use crate::kernels::linear::fp8::channels::contract_channels;
     use crate::models::decoder::launch::LayerWork;
     use crate::models::decoder::qwen3::ChannelScaled;
     use crate::modules::elementwise::Convert;
@@ -1996,13 +1996,13 @@ pub(in crate::models::decoder) mod channel {
     //!   [`wave`] half of a full launch, four tiles that stay in their registers.
 
     use super::*;
-    use crate::functional::activation::elementwise::add::add;
-    use crate::functional::linear::fp8::descale::{descale, descale_part};
-    use crate::functional::normalization::norm_rows;
-    use crate::functional::quantization::{
+    use crate::kernels::activation::elementwise::add::add;
+    use crate::kernels::linear::fp8::descale::{descale, descale_part};
+    use crate::kernels::normalization::norm_rows;
+    use crate::kernels::quantization::{
         encode, magnitude, magnitude_of_parts, quantize, scale_amax,
     };
-    use crate::functional::rotary::rotate;
+    use crate::kernels::rotary::rotate;
     use crate::modules::activation::Silu;
     use crate::modules::attention::dot_product::Attention;
     use crate::modules::attention::{Cached, Projection};

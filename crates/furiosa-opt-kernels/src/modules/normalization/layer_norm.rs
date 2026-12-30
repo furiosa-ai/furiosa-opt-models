@@ -1,9 +1,9 @@
 //! Norms by a mean and a variance, or by a Euclidean length.
 
 use crate::Module;
-use crate::functional::convolution::image::Image;
-use crate::functional::normalization::layer_norm;
-use crate::functional::normalization::layer_norm::EPSILON;
+use crate::kernels::convolution::image::Image;
+use crate::kernels::normalization::layer_norm;
+use crate::kernels::normalization::layer_norm::EPSILON;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;

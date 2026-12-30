@@ -6,8 +6,8 @@ use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::functional::rotary;
-use furiosa_opt_kernels::functional::rotary::group::{InputHalf, OutputHalf};
+use furiosa_opt_kernels::kernels::rotary;
+use furiosa_opt_kernels::kernels::rotary::group::{InputHalf, OutputHalf};
 use furiosa_opt_kernels::models::decoder::{
     Config, ForCausalLM, Head, HeadNorm, Positions, Rotations,
 };

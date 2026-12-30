@@ -2,7 +2,7 @@
 //! the image encoder, and their pairwise logits.
 use super::{NormalizedEncoder, Unpositioned};
 use crate::Module;
-use crate::functional::attention::table::Offset;
+use crate::kernels::attention::table::Offset;
 use crate::modules::activation::QuickGelu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Add;

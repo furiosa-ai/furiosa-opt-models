@@ -6,10 +6,10 @@ Kernels are written in the Virtual ISA (VISA) of the [furiosa-opt SDK](https://g
 
 ## Define the operation
 
-Leaf operations live in `crates/furiosa-opt-kernels/src/functional/`, over the primitives beside it in
+Leaf operations live in `crates/furiosa-opt-kernels/src/kernels/`, over the primitives beside it in
 `primitives/`.
 Only a primitive runs a pass of a Tensor Unit; a leaf operation composes primitives into its function ([Kinds of module](compose.md#kinds-of-module)).
-[`functional/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
+[`kernels/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
 Declare a new file in its group with `pub mod <name>;`.
 
 An operation computes one mathematical function, such as a linear, a softmax or an add.
@@ -35,10 +35,10 @@ Give one computation one operation: what varies between its callers is a type or
 `Add` has one impl per operand layout, and the input type picks the one that runs:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/functional/activation/elementwise/add.rs:add"
+--8<-- "crates/furiosa-opt-kernels/src/kernels/activation/elementwise/add.rs:add"
 ```
 
-- HBM tensors reuse the elementwise kernel of `functional/activation/elementwise/mod.rs`, which `Multiply` shares.
+- HBM tensors reuse the elementwise kernel of `kernels/activation/elementwise/mod.rs`, which `Multiply` shares.
 - DM rows (`Spread`) are the kernel itself.
   The sub context loads `rhs` into the vector register file, and the main context streams `lhs` through the vector engine, adds `rhs`, casts the sum to bf16 and commits it to DM.
 - The vector engine computes on 32-bit lanes, so both terms are cast to f32 as they are fetched.
@@ -65,11 +65,11 @@ Keep the impl's signature, which the compositions that use the operation compile
 ## Test the kernel on the chip
 
 A leaf's `forward` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
-Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`functional/activation/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/activation/elementwise/add.rs).
+Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`kernels/activation/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/kernels/activation/elementwise/add.rs).
 Its entry, `summed`, moves the operands from HBM into the DM rows `Add` takes and writes the sum back to an HBM output that the host can read:
 
-```rust title="crates/furiosa-opt-kernels/src/functional/activation/elementwise/add.rs"
---8<-- "crates/furiosa-opt-kernels/src/functional/activation/elementwise/add.rs:summed"
+```rust title="crates/furiosa-opt-kernels/src/kernels/activation/elementwise/add.rs"
+--8<-- "crates/furiosa-opt-kernels/src/kernels/activation/elementwise/add.rs:summed"
 ```
 
 The test body runs on the host:
@@ -80,14 +80,14 @@ The test body runs on the host:
 4. Compute the expected values on the host from the doc comment's mathematics: `adds_elementwise` sums the bf16 terms in f32.
 5. `launch` the entry, read the output back with `to_host`, and compare each element within a tolerance that the contract's rounding allows ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
-When the contract fixes the rounding, compare bits, as `sigmoid_rounds_once` in `functional/activation/mod.rs` does.
+When the contract fixes the rounding, compare bits, as `sigmoid_rounds_once` in `kernels/activation/mod.rs` does.
 Hold `crate::tests::DEVICE` while a test uses the chip, as that test does, because device tests share one chip and run one at a time.
 
 To run the test, use an RNGD device with `cargo-furiosa-opt` on your `PATH` ([Installation](../getting-started/installation.md#install-the-compiler)) and name the test's path:
 
 ```bash
 cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
-  functional::activation::elementwise::add::tests::adds_elementwise -- --test-threads 1
+  kernels::activation::elementwise::add::tests::adds_elementwise -- --test-threads 1
 ```
 
 - The first run compiles every `#[device]` entry the crate's tests reach; later runs recompile only the entries that changed.

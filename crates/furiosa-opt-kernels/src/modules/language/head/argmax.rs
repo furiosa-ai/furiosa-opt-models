@@ -1,9 +1,9 @@
 //! The argmax of a vocabulary, and the largest weight of each output bin.
 
 use crate::Module;
-use crate::functional::linear::argmax;
-use crate::functional::linear::argmax::{Candidates, Selected};
-use crate::functional::linear::stream::{Columns, land_columns};
+use crate::kernels::linear::argmax;
+use crate::kernels::linear::argmax::{Candidates, Selected};
+use crate::kernels::linear::stream::{Columns, land_columns};
 use crate::primitives::hardware::layout::Single;
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;

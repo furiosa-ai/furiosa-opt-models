@@ -86,7 +86,7 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
     use crate::tensor::Tensor;
     use crate::{Dtype, Error};
-    use furiosa_opt_kernels::functional::attention::geometry::QueryWidth;
+    use furiosa_opt_kernels::kernels::attention::geometry::QueryWidth;
     use furiosa_opt_kernels::models::decoder::gemma4::Layers;
     use furiosa_opt_kernels::models::decoder::muse_glimmer;
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{

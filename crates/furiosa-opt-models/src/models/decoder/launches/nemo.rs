@@ -8,10 +8,10 @@ use crate::models::decoder::cache;
 use crate::models::{forward, viewed};
 use crate::tensor::{Dtype, Tensor, alias};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::functional::attention::full::paged::{
+use furiosa_opt_kernels::kernels::attention::full::paged::{
     self, Items, ReachRows, Tiling, Waves, WideTime128,
 };
-use furiosa_opt_kernels::functional::rotary::Rotation;
+use furiosa_opt_kernels::kernels::rotary::Rotation;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, ForCausalLM, Input, LocalKvHeads, MaxRows,
     THETA, Tokens, Wide,

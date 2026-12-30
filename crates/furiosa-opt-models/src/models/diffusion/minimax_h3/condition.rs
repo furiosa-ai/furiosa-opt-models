@@ -7,9 +7,9 @@ use crate::checkpoint::transfer::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
-use furiosa_opt_kernels::functional::attention::flash;
-use furiosa_opt_kernels::functional::embedding::gather::RowStorage;
-use furiosa_opt_kernels::functional::shape::packed::Span;
+use furiosa_opt_kernels::kernels::attention::flash;
+use furiosa_opt_kernels::kernels::embedding::gather::RowStorage;
+use furiosa_opt_kernels::kernels::shape::packed::Span;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},

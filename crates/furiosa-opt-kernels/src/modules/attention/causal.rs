@@ -1,8 +1,8 @@
 //! Causal grouped-query attention over prompt panels.
 
 use crate::Module;
-use crate::functional::attention::full::paged::chunks::Cache as Panel;
-use crate::functional::attention::gqa::causal::{DiagonalMask, KvRows, QueryRows, Shards};
+use crate::kernels::attention::full::paged::chunks::Cache as Panel;
+use crate::kernels::attention::gqa::causal::{DiagonalMask, KvRows, QueryRows, Shards};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;

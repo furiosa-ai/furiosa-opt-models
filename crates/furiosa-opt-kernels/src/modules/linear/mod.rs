@@ -2,20 +2,20 @@
 //! functions each runs over rows on chip or in HBM.
 
 use crate::Module;
-use crate::functional::linear::affine::{Bias, Context, Inputs, Outputs, Weights};
-use crate::functional::linear::argmax::Candidates;
-use crate::functional::linear::grouped::{Grouped, Layout};
-use crate::functional::linear::kernel::{Result, Source, Stored};
-use crate::functional::linear::panels::FeaturePanels;
-use crate::functional::linear::projection::Vector;
-use crate::functional::linear::rows::panels;
-use crate::functional::linear::rows::panels::{PromptRows, blocked, linear_from};
-use crate::functional::linear::sharded::Sharded;
-use crate::functional::linear::stream::Columns;
-use crate::functional::linear::{
+use crate::kernels::linear::affine::{Bias, Context, Inputs, Outputs, Weights};
+use crate::kernels::linear::argmax::Candidates;
+use crate::kernels::linear::grouped::{Grouped, Layout};
+use crate::kernels::linear::kernel::{Result, Source, Stored};
+use crate::kernels::linear::panels::FeaturePanels;
+use crate::kernels::linear::projection::Vector;
+use crate::kernels::linear::rows::panels;
+use crate::kernels::linear::rows::panels::{PromptRows, blocked, linear_from};
+use crate::kernels::linear::sharded::Sharded;
+use crate::kernels::linear::stream::Columns;
+use crate::kernels::linear::{
     Matrix, Projected, affine, grouped, kernel, projection, rows, stream,
 };
-use crate::functional::normalization::Spread;
+use crate::kernels::normalization::Spread;
 use crate::primitives::hardware::layout;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Parameter;

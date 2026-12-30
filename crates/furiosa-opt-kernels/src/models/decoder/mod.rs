@@ -7,13 +7,13 @@
 //! - A launch runs a [`Model`], [`Base`] or [`Classifier`] over its [`Input`] and its state.
 
 use crate::Module;
-use crate::functional::attention::Strategy;
+use crate::kernels::attention::Strategy;
 #[doc(inline)]
-pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
+pub use crate::kernels::attention::full::paged::{Tiling, chunks::Masks};
 #[doc(inline)]
-pub use crate::functional::attention::table::{BlockIndex, FIELDS};
+pub use crate::kernels::attention::table::{BlockIndex, FIELDS};
 #[doc(inline)]
-pub use crate::functional::linear::affine::{COLUMNS, Columns};
+pub use crate::kernels::linear::affine::{COLUMNS, Columns};
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::Multiply;
 #[doc(inline)]

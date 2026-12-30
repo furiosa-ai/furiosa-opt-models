@@ -9,15 +9,15 @@
 //!   items cover the context of its model's windows, [`Positions`].
 
 use crate::Module;
-use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::full::paged;
-use crate::functional::attention::geometry;
-use crate::functional::attention::gqa::Cache;
-use crate::functional::linear::affine::Columns;
-use crate::functional::normalization::{Blocked, Offset, Part, norm_parts};
-use crate::functional::rotary::group;
-use crate::functional::rotary::group::{InputHalf, OutputHalf, TableIn};
-use crate::functional::{embedding, rotary};
+use crate::kernels::activation::swiglu::GateUp;
+use crate::kernels::attention::full::paged;
+use crate::kernels::attention::geometry;
+use crate::kernels::attention::gqa::Cache;
+use crate::kernels::linear::affine::Columns;
+use crate::kernels::normalization::{Blocked, Offset, Part, norm_parts};
+use crate::kernels::rotary::group;
+use crate::kernels::rotary::group::{InputHalf, OutputHalf, TableIn};
+use crate::kernels::{embedding, rotary};
 use crate::models::decoder::qwen3::{CatalogBody, LmHead, tiles};
 use crate::models::decoder::{
     BaseModel, Chunks, Config, ForCausalLM, ForSequenceClassification, Groups, Head, Hidden,
@@ -526,7 +526,7 @@ pub(crate) fn split_rotary<const C: Config, const SHIFT: usize>(
     live: Live<(), Capacity>,
 ) -> (RotHbm, RotHbm) {
     type Half = rotary::Row<Head>;
-    type Tile = crate::functional::rotary::group::Tile;
+    type Tile = crate::kernels::rotary::group::Tile;
     type Tiles = m![{ Symbol<Capacity> } / Tile];
     type StageDm =
         DmTensor<bf16, Chip, m![Tile / 64], m![Tile % 64, OutputHalf, Half / 32], m![Half % 32]>;

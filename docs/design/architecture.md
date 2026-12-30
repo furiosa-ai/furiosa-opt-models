@@ -130,7 +130,7 @@ A multi-component root also exposes views of its parts, such as the `Vae` of a `
 
 Pure device computation, with no checkpoint, host staging, serving or Python dependency.
 
-- **Five modules make up the crate.** `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches), `primitives` the seven device primitives, `functional` the leaf operations written over them, `modules` the blocks that compose those, and `models` the sized models. Each names only the ones before it.
+- **Five modules make up the crate.** `tensor` holds the data types (parameters, quantized forms, memories, live rows, caches), `primitives` the seven device primitives, `kernels` the leaf operations written over them, `modules` the blocks that compose those, and `models` the sized models. Each names only the ones before it.
 - **`Module<Args>` is the only public device trait.** Its `forward` takes the device and one `args` value, and its `TOPOLOGY` declares the chips and PEs it compiles for ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Execution order is apart from the model tree.** A model runs as a `Sequential` walk of its tree or as a `Scheduled` flat program from its own `schedule.rs`, and `registry/` picks the form ([Execution order](../develop/compose.md#execution-order)).
 
@@ -219,7 +219,7 @@ Compositions exist across model types, and a model runs once every part below ho
 
 | Part | Holds | Blocks when |
 | --- | --- | --- |
-| `functional/` of `furiosa-opt-kernels` | One kernel per operation | A leaf operation has no kernel |
+| `kernels/` of `furiosa-opt-kernels` | One kernel per operation | A leaf operation has no kernel |
 | `modules/`, `models/` of `furiosa-opt-kernels` | Compositions, sized instances | No sized instance |
 | `checkpoint/` of `furiosa-opt-models` | The config checks and the load of each weight tree | The checkpoint is refused |
 | `registry/` of `furiosa-opt-models` | A `Candidate` for each `architecture` and size | The `architecture` is refused |

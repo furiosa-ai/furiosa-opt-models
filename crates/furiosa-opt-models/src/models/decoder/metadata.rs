@@ -16,7 +16,7 @@ use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models;
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, device, host};
-use furiosa_opt_kernels::functional::attention::full::paged::{self, chunks};
+use furiosa_opt_kernels::kernels::attention::full::paged::{self, chunks};
 use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, Rank, Tiling};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;

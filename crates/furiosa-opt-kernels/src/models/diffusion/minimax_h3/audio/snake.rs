@@ -1,11 +1,11 @@
 //! SnakeBeta over the fixed-point copy of an up-sampled signal: `u + sin^2(alpha u) / beta`, with
 //! the sine argument reduced to one period exactly in fixed point.
 use crate::Module;
-use crate::functional::convolution::frames::{
+use crate::kernels::convolution::frames::{
     Blocked, Blocks, Doubled, Frames, Pads, Phase, Row, Stereo, Upsampled, Window,
 };
-use crate::functional::convolution::transpose::{INTEGER, UpBand};
-use crate::functional::convolution::{DownBand, frames};
+use crate::kernels::convolution::transpose::{INTEGER, UpBand};
+use crate::kernels::convolution::{DownBand, frames};
 use crate::modules::convolution::{Convolution, ConvolutionTranspose};
 use crate::primitives::hardware::ve::{Packets, cos_first};
 use crate::primitives::zip_with::Interleave;

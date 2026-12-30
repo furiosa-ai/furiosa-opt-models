@@ -9,7 +9,7 @@ use crate::checkpoint::transfer::{borrow, download, overwrite, replace};
 use crate::checkpoint::{Delta, Host};
 use crate::models::forward;
 use crate::tensor::{Dtype, Tensor, host};
-use furiosa_opt_kernels::functional::convolution::frames::Stereo;
+use furiosa_opt_kernels::kernels::convolution::frames::Stereo;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::latent::Latent as Channels;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;

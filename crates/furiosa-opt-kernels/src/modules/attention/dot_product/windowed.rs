@@ -1,11 +1,11 @@
 //! Grouped-query attention over the windows of each row's paged history.
 
 use crate::Module;
-use crate::functional::activation::elementwise::cast::ConvertTo;
-use crate::functional::attention;
-use crate::functional::attention::gqa::paged::{Pages, Query, Read};
-use crate::functional::attention::gqa::{Attended, History, Paged, Source, paged};
-use crate::functional::attention::{Strategy, gqa};
+use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::attention;
+use crate::kernels::attention::gqa::paged::{Pages, Query, Read};
+use crate::kernels::attention::gqa::{Attended, History, Paged, Source, paged};
+use crate::kernels::attention::{Strategy, gqa};
 use crate::modules::attention::dot_product::Attention;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::{Block, Blocks};

@@ -1,15 +1,15 @@
 //! Rotary position embeddings: the layers that rotate query and key heads by their positions.
 
 use crate::Module;
-use crate::functional::activation::elementwise::cast::ConvertTo;
-use crate::functional::attention::full::heads::tiles;
-use crate::functional::linear::panels;
-use crate::functional::normalization::Spread;
-use crate::functional::normalization::panels::{ProjectedHeads, blocked_heads, row_heads};
-use crate::functional::rotary;
-use crate::functional::rotary::group::{Gather, Rotations, Tempered};
-use crate::functional::rotary::normalized_heads::{Table, rotate_normalized_heads};
-use crate::functional::rotary::{
+use crate::kernels::activation::elementwise::cast::ConvertTo;
+use crate::kernels::attention::full::heads::tiles;
+use crate::kernels::linear::panels;
+use crate::kernels::normalization::Spread;
+use crate::kernels::normalization::panels::{ProjectedHeads, blocked_heads, row_heads};
+use crate::kernels::rotary;
+use crate::kernels::rotary::group::{Gather, Rotations, Tempered};
+use crate::kernels::rotary::normalized_heads::{Table, rotate_normalized_heads};
+use crate::kernels::rotary::{
     CoefficientRows, HeadSlice, Phases, Qkv, Rotation, RowAxis, ahead, rotate, rotate_heads,
     rotate_intra, rotate_pair, rotate_rows, rotate_vrf,
 };

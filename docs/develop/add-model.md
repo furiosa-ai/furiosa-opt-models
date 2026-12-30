@@ -9,7 +9,7 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 | Step | Where |
 |---|---|
-| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/functional/` |
+| [Add missing leaf ops](#add-missing-leaf-ops), if any | `furiosa-opt-kernels/src/kernels/` |
 | [Define the composition](#define-the-composition) | `furiosa-opt-kernels/src/models/<model_kind>/<model_type>` |
 | [Check its config](#check-its-config) | [`furiosa-opt-models/src/checkpoint/config/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/mod.rs) |
 | [Load its weights](#load-its-weights) | [`furiosa-opt-models/src/checkpoint/load/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/load/mod.rs) |
@@ -21,7 +21,7 @@ A new size of a served model reuses its kernels if they compile at its dimension
 
 ## Add missing leaf ops
 
-Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/functional/`.
+Skip this step when every operation the model needs already has a kernel in `crates/furiosa-opt-kernels/src/kernels/`.
 Otherwise, write each missing operation as a leaf over the primitives of `primitives/`, following [Writing a kernel](kernel.md), before the composition uses it.
 A leaf that lacks a kernel still lets the model compile and load, but its first launch fails, so add the leaf before the first run.
 
@@ -33,7 +33,7 @@ A leaf that lacks a kernel still lets the model compile and load, but its first 
 |---|---|
 | `tensor` | Data types that operations share: parameters, quantized forms, memories, live rows, caches |
 | `primitives` | The seven device primitives, the only code that runs a pass of a Tensor Unit |
-| `functional` | Leaf operations over the primitives |
+| `kernels` | Leaf operations over the primitives |
 | `modules` | Blocks that several models compose, with no model constants |
 | `models` | Sized models |
 

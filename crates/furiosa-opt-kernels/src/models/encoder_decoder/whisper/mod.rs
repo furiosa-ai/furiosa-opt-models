@@ -7,7 +7,7 @@
 
 use super::CrossDecoder;
 use crate::Module;
-use crate::functional::convolution::{Bias, Temporal};
+use crate::kernels::convolution::{Bias, Temporal};
 use crate::models::encoder::Unpositioned;
 use crate::modules::activation::Gelu;
 use crate::modules::attention::dot_product::Attention;

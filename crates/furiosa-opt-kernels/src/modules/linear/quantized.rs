@@ -1,12 +1,12 @@
 //! Quantized weights over live rows, and the input quantizers their contractions take.
 
 use crate::Module;
-use crate::functional::linear::fp8::rows::Rows;
-use crate::functional::linear::fp8::rows::Weight;
-use crate::functional::linear::nvfp4::Half;
-use crate::functional::linear::nvfp4::rows;
-use crate::functional::linear::nvfp4::rows::Staged;
-use crate::functional::linear::{fp8, nvfp4};
+use crate::kernels::linear::fp8::rows::Rows;
+use crate::kernels::linear::fp8::rows::Weight;
+use crate::kernels::linear::nvfp4::Half;
+use crate::kernels::linear::nvfp4::rows;
+use crate::kernels::linear::nvfp4::rows::Staged;
+use crate::kernels::linear::{fp8, nvfp4};
 use crate::tensor::live::Live;
 use crate::tensor::quantization::InputScales;
 use furiosa_opt_std::prelude::*;

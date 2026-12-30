@@ -1,8 +1,8 @@
 //! The CLIP image encoder with independently callable feature readouts.
 use crate::Module;
-use crate::functional::attention::table::Offset;
-use crate::functional::convolution::image::{Grid, Image};
-use crate::functional::shape::Sum;
+use crate::kernels::attention::table::Offset;
+use crate::kernels::convolution::image::{Grid, Image};
+use crate::kernels::shape::Sum;
 use crate::modules::activation::QuickGelu;
 use crate::modules::attention::dot_product;
 use crate::modules::elementwise::Add;

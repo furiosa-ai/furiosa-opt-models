@@ -6,8 +6,8 @@
 //!   are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::attention::{Strategy, geometry};
-use crate::functional::rotary::Rotation;
+use crate::kernels::attention::{Strategy, geometry};
+use crate::kernels::rotary::Rotation;
 use crate::models::decoder;
 use crate::models::decoder::rows::{Capacity, Each, Every, Together};
 use crate::models::decoder::{ProjectedHeads, rows};
@@ -125,7 +125,7 @@ pub const FEED_FORWARD: Quantization = Quantization::nvfp4(Activations::Fp4, Sca
 
 /// Sliding attention geometry: 256-wide heads and three cache windows.
 pub mod sliding {
-    use crate::functional::attention::geometry;
+    use crate::kernels::attention::geometry;
     use furiosa_opt_std::prelude::*;
 
     axes![Heads = 16, QueryWidth = 8192, KvWidth = 4096];
@@ -137,7 +137,7 @@ pub mod sliding {
 
 /// Full attention geometry: 512-wide heads, 128 rotated coordinates and 512 cache windows.
 pub mod full {
-    use crate::functional::attention::geometry;
+    use crate::kernels::attention::geometry;
     use furiosa_opt_std::prelude::*;
 
     axes![Heads = 4, Groups = 8, QueryWidth = 16384, KvWidth = 2048];

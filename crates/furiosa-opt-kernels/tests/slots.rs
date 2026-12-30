@@ -4,7 +4,7 @@
 #![register_tool(furiosa_opt)]
 
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::functional::attention::full::paged::{
+use furiosa_opt_kernels::kernels::attention::full::paged::{
     Items, Packing, ReachRows, Tiling, Waves, WideTime64,
 };
 use furiosa_opt_kernels::modules::attention::items::PagedItems;

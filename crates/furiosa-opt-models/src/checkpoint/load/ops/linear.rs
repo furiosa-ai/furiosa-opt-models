@@ -1,4 +1,4 @@
-//! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU functional.
+//! [`Load`] implementations for linear, split, modulation, tiled NVFP4, and SwiGLU kernels.
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
@@ -6,7 +6,7 @@ use crate::checkpoint::quantization::{CodeMatrix, nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
-use furiosa_opt_kernels::functional::linear::modulation::ShiftScale;
+use furiosa_opt_kernels::kernels::linear::modulation::ShiftScale;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };

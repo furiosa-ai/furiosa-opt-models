@@ -1,9 +1,9 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
 use crate::Module;
-use crate::functional::activation::swiglu;
-use crate::functional::attention::geometry;
-use crate::functional::attention::gqa::Read;
+use crate::kernels::activation::swiglu;
+use crate::kernels::attention::geometry;
+use crate::kernels::attention::gqa::Read;
 use crate::models::decoder::ProjectedHeads;
 use crate::modules::activation::Silu;
 use crate::modules::elementwise::{Add, Multiply};

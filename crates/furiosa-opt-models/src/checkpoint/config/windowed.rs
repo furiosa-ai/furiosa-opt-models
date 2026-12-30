@@ -5,7 +5,7 @@ use super::quantization::QuantConfig;
 use super::{Refusal, fixed, parse};
 use crate::Error;
 use crate::checkpoint::View;
-use furiosa_opt_kernels::functional::attention::geometry::QueryWidth;
+use furiosa_opt_kernels::kernels::attention::geometry::QueryWidth;
 use furiosa_opt_kernels::models::decoder::gemma4;
 use furiosa_opt_kernels::models::decoder::muse_glimmer;
 use furiosa_opt_kernels::tensor::quantization::Quantization;
@@ -257,4 +257,4 @@ pub(crate) fn gemma4(source: View<'_>) -> Result<(), Error> {
 }
 
 /// The keys one cache window holds.
-const KEYS: usize = furiosa_opt_kernels::functional::attention::gqa::Cache::SIZE;
+const KEYS: usize = furiosa_opt_kernels::kernels::attention::gqa::Cache::SIZE;

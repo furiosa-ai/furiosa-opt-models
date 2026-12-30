@@ -1,7 +1,7 @@
 //! Fixed per-tile rotary tables and attention visibility, separate from decoder weights.
 
 use super::Chips;
-use crate::functional::attention::single;
+use crate::kernels::attention::single;
 use crate::modules::attention;
 use furiosa_opt_std::prelude::*;
 use std::fmt;
