@@ -1,15 +1,15 @@
 //! A launch's rows in HBM as the rows of one span on chip: [`Fill`] moves a tile's rows on chip
 //! where a span loop enters, and [`Spill`] stores them back where it leaves.
 
+use furiosa_opt_std::prelude::*;
+
 use super::{Owned, Span};
 use crate::Module;
 use crate::functional::linear::tiling::BAND;
 use crate::functional::normalization::{Blocked, Offset, Part, Spread};
-
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use furiosa_opt_std::prelude::*;
 
 type Tile = Rows<128>;
 

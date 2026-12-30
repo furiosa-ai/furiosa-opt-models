@@ -1,10 +1,12 @@
 //! Rotary embedding of projected heads in the slices that projected them, eight rows a slice.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::{Between, Interleave};
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 axes![One = 1, Half = 2, Turned = 2];
 

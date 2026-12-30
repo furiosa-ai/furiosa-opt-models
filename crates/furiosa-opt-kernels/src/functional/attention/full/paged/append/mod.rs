@@ -1,19 +1,18 @@
-use crate::primitives::{Map, Transport, contramap, map};
+use std::marker::PhantomData;
+
 use furiosa_opt_std::prelude::*;
 
 use super::Attention;
+use super::chunks::Query;
 use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
 use crate::Module;
 use crate::functional::embedding::gather::Gather;
+use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::KeyValue;
-use crate::tensor::scalar::Value;
-
-use super::chunks::Query;
-use std::marker::PhantomData;
-
 use crate::tensor::cache::{Blocks, Layer};
+use crate::tensor::scalar::Value;
 use causal::causal_block;
 
 mod causal;

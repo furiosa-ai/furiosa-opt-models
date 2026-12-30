@@ -1,5 +1,11 @@
 //! Rows stored into HBM: whole from their projection feature slices, or by index into slots.
 
+use std::borrow::Borrow;
+use std::marker::{ConstParamTy, PhantomData};
+use std::ops::Range;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::attention;
 use crate::functional::attention::table;
@@ -14,10 +20,6 @@ use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, live};
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
-use std::marker::{ConstParamTy, PhantomData};
-use std::ops::Range;
 
 const KV_SCATTER_DM_LIMIT: usize = 32 * 1024;
 

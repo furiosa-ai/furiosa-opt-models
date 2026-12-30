@@ -8,11 +8,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-pub use packets::{Epilogue, Nest};
-
 use super::Command;
 use super::hardware::engine::{TRF, Transport, VRF};
 use super::hardware::layout::AxisFactor;
+pub use packets::{Epilogue, Nest};
 
 mod fp8;
 mod layout;

@@ -1,7 +1,8 @@
 //! What the layouts of the kernels take from the constant of a mapping.
 
-use furiosa_opt_std::prelude::*;
 use std::collections::BTreeMap;
+
+use furiosa_opt_std::prelude::*;
 
 axes![Row = 64, Outer = 4, Inner = 8];
 

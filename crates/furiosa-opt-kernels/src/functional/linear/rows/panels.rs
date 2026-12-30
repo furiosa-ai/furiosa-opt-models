@@ -1,17 +1,18 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
 use crate::Module;
 use crate::functional::linear::Affine;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::functional::linear::sharded::Sharded;
-
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Memory, Transfer};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Store projected panel rows in contiguous feature blocks of width `Block`.
 #[derive(DeviceSend, Transfer)]

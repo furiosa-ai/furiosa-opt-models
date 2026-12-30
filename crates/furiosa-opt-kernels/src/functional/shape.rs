@@ -1,12 +1,13 @@
 //! Tensors under other axes: reshaped, split into columns, or renamed where they hold copies.
 
-use crate::Module;
+use core::marker::PhantomData;
 
+use furiosa_opt_std::prelude::*;
+
+use crate::Module;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
 #[derive(DeviceSend, Transfer)]

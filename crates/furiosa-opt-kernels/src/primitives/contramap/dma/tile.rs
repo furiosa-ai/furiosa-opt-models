@@ -1,13 +1,15 @@
 //! A tile of an HBM tensor's leading axis, named by its index: the mapping of the tensor in data memory
 //! says how many rows it holds.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::super::Contramap;
 use super::check_dm_bounds;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::layout::{disjoint_axis_dividing, has_axis, leading_axes};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 type Tiles<Cap, C, S, E, I> = m![Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })];
 type TileRows<Cap, C, S, E, I> =

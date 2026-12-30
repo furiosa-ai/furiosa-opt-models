@@ -1,10 +1,11 @@
 //! The switch configuration between two mappings: the first of the engine's that moves every slice
 //! where it goes, and a custom broadcast where none does.
 
+use furiosa_opt_std::prelude::*;
+
 use super::layout::Route;
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::hardware::layout::matches_broadcast;
-use furiosa_opt_std::prelude::*;
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn resolve_flat(

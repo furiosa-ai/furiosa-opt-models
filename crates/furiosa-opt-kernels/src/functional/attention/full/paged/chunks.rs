@@ -1,3 +1,9 @@
+use std::marker::PhantomData;
+use std::{fmt, io};
+
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HbmBuffer;
+
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Attention};
 use crate::functional::embedding::gather::Gather;
@@ -6,10 +12,6 @@ use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
 use crate::{Error, Module};
 pub(crate) use append::Causal;
-use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HbmBuffer;
-use std::marker::PhantomData;
-use std::{fmt, io};
 
 axes![Query = 1024];
 // A chunk attends in tiles of `Cache` rows.

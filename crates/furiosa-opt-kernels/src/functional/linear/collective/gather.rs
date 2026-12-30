@@ -1,12 +1,14 @@
 //! Every chip's part on every chip, the parts in chip order: chip-local vectors joined into one
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::{ChipMap, Part, Rows, Shard};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
 use crate::{Module, tensor::live::Live};
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// Every chip's part on each of `N` chips, the parts in chip order.
 #[derive(DeviceSend, Transfer)]

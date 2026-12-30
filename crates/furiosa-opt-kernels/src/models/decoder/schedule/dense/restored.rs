@@ -31,7 +31,6 @@ use crate::models::decoder::{Head, KvHeads};
 use crate::modules::attention::{Cached, Projection};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::transformer::PreNorm;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;

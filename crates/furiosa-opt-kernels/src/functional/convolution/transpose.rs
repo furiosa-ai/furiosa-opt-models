@@ -7,6 +7,11 @@
 //! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
 //!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
 //!   signal's fixed-point copy, which SnakeBeta reads.
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::frames::{Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Window};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
@@ -16,9 +21,6 @@ use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, Parameter};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 axes![Three = 3, Quad = 4, Half = 2];
 

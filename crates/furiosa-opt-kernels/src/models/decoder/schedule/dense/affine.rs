@@ -1,7 +1,6 @@
 //! BF16 weights as the family stores them, an output row at a time: how each reaches the slices
 //! that multiply it.
 
-use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -24,7 +23,7 @@ use crate::models::decoder::{
     qwen3::{self, Dense},
 };
 use crate::modules::language::Selected;
-
+use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Depth, Dram, SliceLayer, Transfer};
 

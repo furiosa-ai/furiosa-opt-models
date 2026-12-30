@@ -1,17 +1,18 @@
 //! Projections of a time embedding into the final norm's shift and scale of one timestep, and the
 //! split of a conditioning payload into the shifts, scales and gates that modulate a block.
 
+use std::borrow::Borrow;
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::activation::Silu;
 use crate::functional::attention::packed::{Modality, Timestep};
 use crate::functional::linear::kernel;
 use crate::functional::normalization::Shift;
-
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
-use std::marker::PhantomData;
 
 axes![Chunks = 6, Part = 2];
 

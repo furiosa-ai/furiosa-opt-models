@@ -5,6 +5,10 @@
 //! each pass lands its output-column slab in DM through TDMA. The contraction
 //! is shared with ordinary row projections.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::live::{Projection, Slab};
 use super::{
     B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
@@ -13,10 +17,7 @@ use super::{
 use super::{InDm, Offset, Parts, Pass, Passes, Register, Rounding, Source};
 use crate::Module;
 use crate::functional::linear::grouped::Layout;
-
 use crate::primitives::{Transport, contramap};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 type Tile = crate::tensor::live::Rows<256>;
 

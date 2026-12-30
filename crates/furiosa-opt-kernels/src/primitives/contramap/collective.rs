@@ -1,12 +1,14 @@
 //! [`AllGather`]: the parts of several chips, joined on every one of them in one DMA command.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::Contramap;
 use super::dma::copy;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::layout::{SizeOf, join_axis, split_outer_join};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 type EveryChip<Chips> = Resize<Broadcast<8>, Symbol<SizeOf<Chips>>>;
 type Joined<X, C, S, E, H> = m![

@@ -5,9 +5,8 @@ use std::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::HeadSpill;
-use crate::functional::rotary::turn::Tiles;
-
 use crate::functional::linear::collective::Shard;
+use crate::functional::rotary::turn::Tiles;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 

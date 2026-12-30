@@ -1,5 +1,9 @@
 //! Mistral NeMo FP8 step on two chips: decode rows by tile, prompt chunks by fills of 256 rows.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::nemo::{
     AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, DecodeShape,
     DownBlocks, DownElem, DownOwner, DownSlices, EPSILON, ForCausalLM, HalfHidden, HalfRows, Input,
@@ -27,7 +31,6 @@ use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
 use crate::primitives::contramap::{AllGather, Permute};
-
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
 use crate::tensor::cache::Layer;
@@ -35,8 +38,6 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::quantization::Quantization;
 use crate::{Module, Scheduled};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 axes![
     Fills = 8,

@@ -1,16 +1,17 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
 use crate::functional::linear::panels::Count;
-
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Live, Rows};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// Additive mask for the diagonal key panel.
 pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>;

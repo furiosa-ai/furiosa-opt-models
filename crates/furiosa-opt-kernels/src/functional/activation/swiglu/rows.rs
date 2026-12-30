@@ -10,18 +10,19 @@
 //! - The next tile arrives while the current one computes, and a tile's product is stored while the
 //!   next tile computes.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::{GateUp, Term, silu_dm};
 use crate::Module;
 use crate::functional::activation::SwiGlu;
 use crate::functional::linear::rows::RowBlock;
 use crate::functional::linear::tiling::BAND;
-
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The slices a row's features spread over: the slices of a cluster over its half of the rows.
 impl<R: AxisName, U: AxisName> GateTile<R, U> {

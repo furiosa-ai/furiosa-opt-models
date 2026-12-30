@@ -1,5 +1,9 @@
 //! [`Transport::Switch`] into register files.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::super::direct::check_vrf;
 use super::super::{Contramap, PktElem, PktTime};
 use super::layout::Route;
@@ -8,8 +12,6 @@ use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
 use crate::primitives::hardware::layout::{Packet, Switched};
 use crate::primitives::hardware::ve::Order;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 #[derive(Clone, Debug)]
 struct WidePkt<D, SS, SE, DS, L, DE>(PhantomData<(D, SS, SE, DS, L, DE)>);

@@ -1,8 +1,10 @@
 //! Contiguous prompt panels and feature blocks within a panel.
 
-use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
+
 use furiosa_opt_std::prelude::*;
+
+use crate::primitives::{Transport, contramap};
 
 /// The number of complete panels in the launch's row envelope.
 #[derive(Clone, Debug)]
