@@ -11,11 +11,11 @@ from ...ir import work
 from ...ir.plan import Collective, Decided, Kind, Method, Op, PlanError, Undecided
 from ...ir.work import MemorySpace as Mem
 from .contraction import Contraction
-from .fold import exchange
 from .legality import Limits, Placement
 from .operands import joins, operand
 from .packets import orders, vector
 from .resources import Candidate, Resources, Service
+from .scatter import all_to_all, exchange
 
 __all__ = ["Choices"]
 
@@ -68,12 +68,6 @@ class Choices:
         op = self.op
         machine = self.limits.machine
         out = outputs[0]
-        if op.collective and out.memory != Mem.HBM:
-            if op.collective == Collective.ALL_TO_ALL:
-                return
-            yield from exchange(op, out, machine)
-            return
-
         if op.kind == Kind.VIEW:
             if inputs[0].contains(out, op.offsets):
                 yield Method.IDENTITY, (), {}
@@ -81,7 +75,7 @@ class Choices:
 
         ports = {p.tensor.id: p for p in (*inputs, *outputs)}
 
-        def load(p: Placement, write: bool, target: Placement) -> work.Hbm:
+        def load(p: Placement, write: bool, target: Placement) -> tuple[work.Hbm, ...]:
             window = p.tensor.id in op.windows
             view = ports[access(op, p.tensor.id)]
             if window:
@@ -91,18 +85,47 @@ class Choices:
             direction = work.HbmDirection.WRITE if write else work.HbmDirection.READ
             if gather:
                 direction = work.HbmDirection.GATHER
-            return work.Hbm(
+            active = target.slices if target.memory != Mem.HBM else machine.chip.slices
+            replicas = (
+                max(1, target.per_slice * target.slices // volume)
+                if (window or target.tensor.axes == p.tensor.axes) and not write
+                else 1
+            )
+            primary = work.Hbm(
                 op.id,
                 volume,
                 min(p.per_slice, target.per_slice),
                 direction,
                 work.Engine.TDMA,
                 requests=inputs[1].tensor.elements if gather else None,
-                active_slices=target.slices if target.memory != Mem.HBM else machine.chip.slices,
-                replicas=max(1, target.per_slice * target.slices // volume)
-                if (window or target.tensor.axes == p.tensor.axes) and not write
-                else 1,
+                active_slices=active,
+                replicas=replicas,
             )
+            scale_vol = (
+                0 if write else view.tensor.dtype.scale_bytes(volume * 8 // view.tensor.dtype.bits)
+            )
+            if not scale_vol:
+                return (primary,)
+            scale = work.Hbm(
+                op.id,
+                max(8, scale_vol),
+                max(8, min(p.per_slice, target.per_slice) // 8),
+                direction,
+                work.Engine.TDMA,
+                active_slices=active,
+                replicas=replicas,
+            )
+            return (primary, scale)
+
+        if op.collective:
+            if op.collective == Collective.ALL_TO_ALL:
+                handled, found = all_to_all(op, inputs[0], out, machine, load)
+                if handled:
+                    yield from found
+                    return
+            elif out.memory != Mem.HBM:
+                yield from exchange(op, out, machine)
+                return
 
         def routes(p: Placement, target: Placement) -> dict[Method, tuple[work.Item, ...]]:
             t = p.tensor
@@ -130,7 +153,7 @@ class Choices:
                     write = out.memory == Mem.HBM
                     hbm, dm = (out, src) if write else (src, out)
                     if hbm.per_slice % 8 == 0 and dm.per_slice % 8 == 0:
-                        yield Method.TDMA, (load(hbm, write, dm),), {}
+                        yield Method.TDMA, load(hbm, write, dm), {}
                 return
             for method, items in routes(src, out).items():
                 if op.collective and not (
@@ -175,9 +198,11 @@ class Choices:
         if slices == 1 and all(p.memory == Mem.HBM for p in (*inputs, *outputs)):
             slices = machine.chip.slices
         for edges in product(*(offer.items() for offer in offers)):
-            before = tuple(load(p, False, out) for p in inputs if p.memory == Mem.HBM)
+            before = tuple(it for p in inputs if p.memory == Mem.HBM for it in load(p, False, out))
             turns = tuple(item for _, items in edges for item in items)
-            after = tuple(load(p, True, inputs[0]) for p in outputs if p.memory == Mem.HBM)
+            after = tuple(
+                it for p in outputs if p.memory == Mem.HBM for it in load(p, True, inputs[0])
+            )
             if op.windows:
                 if turns or op.method not in (None, Method.TDMA):
                     continue

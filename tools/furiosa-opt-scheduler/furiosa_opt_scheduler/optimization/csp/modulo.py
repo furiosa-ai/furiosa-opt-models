@@ -64,8 +64,11 @@ def configure_solver(num_ops: int, seconds: float) -> cp_model.CpSolver:
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = max(1e-4, seconds)
     solver.parameters.random_seed = 0
-    solver.parameters.num_workers = 1 if num_ops <= 6 else min(8, os.cpu_count() or 1)
-    if num_ops > 6:
+    if num_ops <= 6:
+        solver.parameters.num_workers = 1
+        solver.parameters.linearization_level = 2
+    else:
+        solver.parameters.num_workers = min(8, os.cpu_count() or 1)
         solver.parameters.cp_model_probing_level = 0
     return solver
 

@@ -76,7 +76,7 @@ class Contraction:
     ) -> tuple[work.Item, ...]:
         pe = self.chip.cluster.pe
         out = self.outputs[0]
-        dtype = self.inputs[0].tensor.dtype
+        dtype = max((p.tensor.dtype for p in self.inputs), key=lambda d: d.bits)
         packet = pe.tu.ve.ways
         written = out.per_slice
         if len(self.outputs) > 1:
@@ -122,8 +122,27 @@ class Contraction:
             commit_bytes=written // parts,
             drain=drain,
         ).mapped(self.chip, rows // parts)
+        dequant: tuple[work.Item, ...] = ()
+        for operand in self.inputs:
+            if stages := operand.tensor.dtype.dequant_stages():
+                elems = operand.per_slice * 8 // operand.tensor.dtype.bits
+                scale_b = max(8, operand.tensor.dtype.scale_bytes(elems))
+                ve_dt = dtype if dtype.bits >= 8 else Scalar.BF16
+                dequant += (
+                    work.Ve(
+                        self.op.id,
+                        elems * self.slices // parts,
+                        0,
+                        work.ComputeUnit.MAIN,
+                        dtype=ve_dt,
+                        slice_ops=elems // parts,
+                        linear_stages=stages,
+                        fetch_bytes=(operand.per_slice + scale_b) // parts,
+                        commit_bytes=(elems * (ve_dt.bits // 8)) // parts,
+                    ),
+                )
         if reg.memory == work.MemorySpace.TRF:
-            return (body,)
+            return (*dequant, body) * parts
         size, tail = divmod(reg.per_slice, parts)
         if tail or size % 8 or size > pe.sram.trf:
             return ()
@@ -135,4 +154,4 @@ class Contraction:
             slice_bytes=size,
             unit=work.ComputeUnit.SUB,
         )
-        return (fill, body) * parts
+        return (*dequant, fill, body) * parts

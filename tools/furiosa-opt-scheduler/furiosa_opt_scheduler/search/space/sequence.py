@@ -14,6 +14,7 @@ from ...ir.work import MemorySpace as Mem
 from ...optimization.csp.joint_modulo import Alternative, Joint, Task
 from ...optimization.csp.launch import Launch
 from ...structures.cycle import Clock, Position
+from .cache import ChoiceKey, PlanKey, Prepared
 from .legality import Placement
 from .period import Scheduled, cycle_of, dependencies
 from .pipeline import Pipeline
@@ -71,6 +72,8 @@ class Policy(Enum):
 class Frontier:
     counts: Counter[str] = field(default_factory=Counter)
     policy: Policy = Policy.JOINT
+    choices: dict[ChoiceKey, tuple[Candidate, ...]] = field(default_factory=dict)
+    prepared: dict[PlanKey, Prepared | None] = field(default_factory=dict)
 
     def sequences(self, groups: list[Rows]) -> Iterator[Rows]:
         labels: dict[str, dict[Binding, int]] = {}

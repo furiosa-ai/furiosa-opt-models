@@ -64,9 +64,24 @@ def orders(
             and dst.per_slice % dst.tensor.dtype.byte_size(width) == 0
             and op.packets in (None, "OwnerInnermost")
         ):
+            pkts = body.packets or ((body.slice_ops or 0) + width - 1) // width
+            reduced = (
+                dst.per_slice * 8 // dst.tensor.dtype.bits
+                if op.kind == Kind.REDUCE and op.linear <= 1 and not op.sfu
+                else body.slice_ops
+            )
             yield (
                 "OwnerInnermost",
-                (*items[:-1], replace(body, interleaved_owner=True, dwell=owners)),
+                (
+                    *items[:-1],
+                    replace(
+                        body,
+                        interleaved_owner=True,
+                        dwell=owners,
+                        packets=pkts,
+                        slice_ops=reduced,
+                    ),
+                ),
             )
     operands = [p for p in inputs if p.dm and p.tensor.axes == dst.tensor.axes]
     if (

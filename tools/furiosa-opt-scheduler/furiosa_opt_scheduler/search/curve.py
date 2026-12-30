@@ -44,7 +44,7 @@ class Curve(StrictModel):
             for t in source.bind({axis: 1}).tensors
         ):
             quantum = Region.domain(samples[-1], limits.machine.chip.cluster.pe.tu.dpe.mac_rows)[-1]
-        memo: Memo = {}
+        memo = Memo()
         starts = range(1 + ((samples[0] - 1) // quantum + 1) * quantum, samples[-1] + 1, quantum)
         for count in sorted(set(samples).union(starts)):
             result = synthesize(source, {axis: count}, memo)

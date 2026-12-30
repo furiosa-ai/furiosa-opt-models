@@ -14,12 +14,11 @@ from ...ir.plan import Decided, Layout, Loop, Plan, PlanError, Tensor, Undecided
 from ...ir.work import Engine, MemorySpace
 from ...machine import Duration, Interval, Machine
 from ...result import Err
-from .choices import Choices
+from .cache import cached_groups, full_spaces
 from .domain import Timing, ticks
-from .legality import Limits, Placement
+from .legality import Limits
 from .period import replay
 from .pipeline import Pipeline
-from .projection import project
 from .resources import Candidate, Demand, Resources
 
 if TYPE_CHECKING:
@@ -108,9 +107,6 @@ def blocks(
             volume = prod(extents[a] for a in loop.pack)
             unit = prod(tile[a] for a in loop.pack)
             outer *= (volume + unit - 1) // unit
-        places: dict[str, tuple[Placement, ...]] = {}
-        full: dict[tuple[str, Layout], Layout] = {}
-        window = {n for op in ops if op.phase == "window" for n in (*op.inputs, *op.outputs)}
         batch = 1
         for axis, size in loop.step.items():
             n = tile.get(axis) or next((t.axes[axis] for t in tensors if axis in t.axes), 0)
@@ -123,31 +119,14 @@ def blocks(
         if not batch:
             continue
         for t in tensors:
-            shape = tile if t.id in window else tile | loop.step
-            axes = {a: shape.get(a, n) for a, n in t.axes.items()}
-            local = t.model_copy(update={"axes": axes})
             if t.id in shared and t.memory != MemorySpace.HBM:
                 raise PlanError(f"{t.id}: loop boundaries require HBM storage")
-            if t.memory == MemorySpace.HBM:
-                projected: list[Placement] = []
-                for p in limits.options(t):
-                    if placement := project(p, local, limits):
-                        full[t.id, placement.space] = p.space
-                        projected.append(placement)
-                places[t.id] = tuple(projected)
-            else:
-                places[t.id] = limits.options(local)
-            if not places[t.id]:
-                break
-        if len(places) != len(tensors) or not all(places.values()):
+        resolved = cached_groups((tensors, ops), tile, loop, limits, combine)
+        if resolved is None:
             continue
-        groups: list[tuple[Candidate, ...]] = []
-        for i, op in enumerate(ops):
-            if not (group := tuple(Choices(limits, op, i).generate(places, combine is None))):
-                break
-            groups.append(group)
-        if len(groups) != len(ops):
-            continue
+        prepared, full = resolved
+        groups = list(prepared.groups)
+        services = prepared.services
         modes = (
             (loop.boundary,)
             if loop.boundary
@@ -164,9 +143,7 @@ def blocks(
             list[tuple[Timing, Resources]],
         ] = {}
         demand = Demand(
-            {r.items: r.service(limits.machine) for group in groups for r in group}
-            if ceiling
-            else {},
+            services if ceiling else {},
             counts[loop.axis] * loop.repeat,
             outer,
             loop.boundary,
@@ -190,6 +167,8 @@ def blocks(
                 costs = Replay(pipeline, memory, outer, stage, variants).costs()
                 if not combine:
                     prices[key] = costs
+            if not full and any(t.memory == MemorySpace.HBM for t in tensors):
+                full = full_spaces(tensors, tile, loop, ops, limits)
             layout = {p.tensor.id: p for row in pipeline.rows for p in (*row.inputs, *row.outputs)}
             decided = {
                 t.id: Tensor[Decided](

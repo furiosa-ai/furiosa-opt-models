@@ -78,7 +78,11 @@ class Geometry:
             outer = prod(ceil(dims[a] / n) for a, n in tile.items() if a != loop.axis)
             sizes = {t.id: t.dtype.byte_size(prod(local[a] for a in t.axes)) for t in plan.tensors}
             deferred = False
-            traffic = sum(sizes[t.id] * (trips if loop.axis in t.axes else 1) for t in hbm.values())
+            traffic = sum(
+                (sizes[t.id] + t.dtype.scale_bytes(prod(local[a] for a in t.axes)))
+                * (trips if loop.axis in t.axes else 1)
+                for t in hbm.values()
+            )
             padding = prod(ceil(dims[a] / n) * n / dims[a] for a, n in tile.items())
             work = floor.us * padding
             service = traffic * outer * 1e6 / chip.hbm.sequential.nominal
@@ -86,7 +90,7 @@ class Geometry:
             pressure = 0
             if region.carries:
                 stripes = chip.cluster.pes * pe.slices
-                deferred = bool(local[loop.axis] % stripes) or bool(
+                deferred = bool(local[loop.axis] % pe.slices) or bool(
                     prod(local[a] for a in region.common) % (stripes * pe.tu.ve.ways)
                 )
                 copies = chip.cluster.pes
@@ -153,6 +157,7 @@ class Geometry:
             if op.kind == Kind.CONTRACT:
                 axes = {a for n in op.inputs for a in tensors[n].axes}
                 work = prod(tile.get(a, dims[a]) for a in axes)
-                cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
+                bits = max(tensors[n].dtype.bits for n in op.inputs)
+                cols = dpe.fp8_cols if bits <= 8 else dpe.bf16_cols
                 costs += work * (trips if op.phase == "body" else 1) / (cols * dpe.mac_rows)
         return int(costs * outer * 1e12 / (stage.chips * chip.slices * chip.tcp_clock))

@@ -3,25 +3,22 @@ from __future__ import annotations
 from collections.abc import Iterator
 from math import ceil, prod
 
-from ...ir import work
 from ...ir.graph import Stage
 from ...ir.plan import (
     Collective,
     Kind,
     Loop,
-    Method,
     Op,
     Partition,
     Plan,
     Tensor,
     Undecided,
 )
-from ...ir.work import Engine, MemorySpace
+from ...ir.work import MemorySpace
 from ...machine import Machine
-from .legality import Placement
 from .normalizer import pack
 from .ports import replicate
-from .scatter import scatter_axis, scattered_axes, sequence_parallel
+from .scatter import exchange, scatter_axis, scattered_axes, sequence_parallel
 
 __all__ = [
     "distribute",
@@ -231,36 +228,3 @@ def distribute(plan: Plan[Undecided]) -> Plan[Undecided]:
             "tensors": tuple(tensors.values()),
         }
     )
-
-
-def exchange(
-    op: Op[Undecided], out: Placement, machine: Machine
-) -> Iterator[tuple[Method, tuple[work.Item, ...], dict[str, Method]]]:
-    if out.memory != MemorySpace.DM or out.volume % 8:
-        return
-    merge = work.Ve(
-        op.id,
-        out.tensor.elements,
-        0,
-        work.ComputeUnit.SUB,
-        dtype=op.dtype,
-        slice_ops=out.tensor.elements // out.slices,
-        commit_bytes=out.per_slice,
-    )
-    chip = machine.chip
-    if op.collective == Collective.CLUSTER_SWAP:
-        yield Method.TDMA, (work.Sram(op.id, out.volume, chip.cluster.pes, True), merge), {}
-        return
-    count = machine.chips
-    if count < 2 or out.tensor.volume % count:
-        return
-    payload = out.tensor.volume // count * (count - 1)
-    if payload % 8:
-        return
-    for channel in (Engine.PDMA, Engine.TDMA):
-        items: list[work.Item] = []
-        if op.collective != Collective.ALL_GATHER:
-            items.extend((work.Link(op.id, payload, count, work.LinkKind.PCIE, channel), merge))
-        if op.collective != Collective.REDUCE_SCATTER:
-            items.append(work.Link(op.id, payload, count, work.LinkKind.ALL_GATHER, channel))
-        yield Method(channel.value), tuple(items), {}

@@ -99,10 +99,11 @@ class Candidate:
     commands: tuple[Service, ...]
 
     def service(self, machine: Machine) -> tuple[float, ...]:
+        _ = machine
         busy = dict.fromkeys(work.Engine, 0.0)
         array = vector = 0.0
-        for item in self.items:
-            us = duration(item, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+        for item, cmd in zip(self.items, self.commands, strict=True):
+            us = cmd.ps / 1e6
             busy[item.engine] += us
             if isinstance(item, work.Dpe):
                 array += us

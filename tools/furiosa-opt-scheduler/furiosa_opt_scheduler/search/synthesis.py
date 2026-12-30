@@ -4,18 +4,20 @@ from dataclasses import dataclass, field, replace
 from math import ceil, prod
 from typing import assert_never
 
-from ..cost.logical import Floor, compulsory
+from ..cost.logical import Floor, compulsory, dequant_us
 from ..ir.fusion import variants
 from ..ir.graph import Graph
-from ..ir.plan import Decided, Factors, Kind, Partition, Plan, Tensor, Undecided
+from ..ir.plan import Decided, Factors, Kind, Plan, Tensor, Undecided
 from ..ir.work import MemorySpace as Mem
 from ..machine import Machine
 from ..optimization.csp.benders import SearchError
 from .certificate import Certificate, serial
 from .partitions import Partitions, cuts
+from .space.cache import ChoiceKey, PlanKey, Prepared, rebind_plan, rebind_tensors, tile_plans
 from .space.geometry import Geometry
 from .space.legality import DM_ALIGNMENT_BYTES, Limits
 from .space.projection import Projection, splits
+from .space.resources import Candidate
 from .space.sequence import Frontier, Policy
 from .space.tiles import Block, blocks
 from .space.topology import Region
@@ -24,7 +26,17 @@ __all__ = ["synthesize", "Memo", "cuts"]
 # Later tiles of a fused region repeat the layout conflict that rejected this many.
 ATTEMPTS = 32
 Key = tuple[str, ...]
-Memo = dict[tuple[Key, str, tuple[int, ...], int], Block | int]
+TileKey = tuple[Key, str, str, tuple[int, ...]]
+
+
+@dataclass(slots=True)
+class Memo:
+    blocks: dict[tuple[Key, str, str, tuple[int, ...], int], Block | int] = field(
+        default_factory=dict
+    )
+    plans: dict[TileKey, tuple[Plan[Undecided], ...]] = field(default_factory=dict)
+    choices: dict[ChoiceKey, tuple[Candidate, ...]] = field(default_factory=dict)
+    prepared: dict[PlanKey, Prepared | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +45,7 @@ class Search:
     point: Factors
     limits: Limits
     split: Factors
-    memo: Memo = field(default_factory=dict)
+    memo: Memo = field(default_factory=Memo)
     frontier: Frontier = field(default_factory=Frontier)
 
     def price(self, region: Region, budget: int) -> Block | None:
@@ -60,8 +72,8 @@ class Search:
                 self.frontier.counts["bounded"] += 1
                 continue
             loop = estimate.loop
-            count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
-            if (not whole or region.carries) and count >= shortest.get(loop.axis, count + 1):
+            count = prod(ceil(self.graph.extents[a] / n) for a, n in loop.tile.items() if n)
+            if (not whole or region.carries) and count > shortest.get(loop.axis, count):
                 continue
             settled = tried = bounded = False
             seen: set[str] = set()
@@ -115,6 +127,7 @@ class Search:
             tensors[o.inputs[0]].dtype.bits <= 8 for o in region.plan.ops if o.kind == Kind.CONTRACT
         )
         tu = chip.cluster.pe.tu
+        dequant = dequant_us(region.plan)
         names = tuple(o.id for o in region.plan.ops)
         reusable = (
             bool(self.point)
@@ -126,20 +139,21 @@ class Search:
             )
         )
 
-        for loop in region.tiles(self.graph.extents, next(iter(self.split), None)):
+        geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
+        for loop in geometry.ranked():
             dims = {a: n for t in region.plan.tensors for a, n in t.axes.items()}
             counts = {a: ceil(dims[a] / n) for a, n in loop.tile.items() if n}
-            signature = (
-                names,
-                loop.axis,
-                tuple(n for n in loop.tile.values() if n),
-                prod(counts.values()),
-            )
-            if reusable and signature in self.memo:
-                cached = self.memo[signature]
+            tile_key: TileKey = (
+                names, loop.axis, loop.cluster or "", tuple(n for n in loop.tile.values() if n)
+            )  # fmt: skip
+            signature = (*tile_key, prod(counts.values()))
+            if reusable and signature in self.memo.blocks:
+                cached = self.memo.blocks[signature]
                 if isinstance(cached, Block):
                     if cached.cost < ceiling():
-                        best = cached
+                        best = replace(
+                            cached, tensors=rebind_tensors(cached.tensors, self.point, self.limits)
+                        )
                     continue
                 if cached >= ceiling():
                     continue
@@ -147,7 +161,8 @@ class Search:
             outer = prod(counts.values()) // trips
             traffic = 0.0
             for t in accesses.values():
-                size = t.dtype.byte_size(prod(loop.tile.get(a) or n for a, n in t.axes.items()))
+                elems = prod(loop.tile.get(a) or n for a, n in t.axes.items())
+                size = t.dtype.byte_size(elems) + t.dtype.scale_bytes(elems)
                 repeat = outer * (trips if loop.axis in t.axes or loop.repeat > 1 else 1)
                 traffic += repeat * (
                     chip.dma.launch.interval.lower.microseconds
@@ -157,7 +172,7 @@ class Search:
                 n * counts[a] / dims[a] for a, n in loop.tile.items() if n and a in region.common
             )
             array = floor.array_us * padded * (1 + 1 / (1 - chip.clock_tolerance)) / 2
-            vector = floor.vector_us * padded
+            vector = (floor.vector_us - dequant) * padded + dequant
             for op in region.plan.ops:
                 repeat = outer * (
                     trips if any(loop.axis in tensors[n].axes for n in op.inputs) else 1
@@ -173,22 +188,14 @@ class Search:
             if int(bound * loop.repeat * 1e6) >= ceiling():
                 self.frontier.counts["bounded"] += 1
                 continue
-            seen: set[str] = set()
             initial = best
-            for plan in (
-                p
-                for stage in region.stages(loop)
-                if all(
-                    t.axes[a] == self.point[a]
-                    for t in stage.tensors
-                    for a in t.axes.keys() & self.point.keys()
-                )
-                for p in Projection(stage, self.limits, region.common, self.split).layouts()
-            ):
-                key = plan.model_dump_json()
-                if key in seen:
-                    continue
-                seen.add(key)
+            if reusable and tile_key in self.memo.plans:
+                plans = tuple(rebind_plan(p, self.point) for p in self.memo.plans[tile_key])
+            else:
+                plans = tile_plans(region, loop, self.point, self.limits, self.split)
+                if reusable:
+                    self.memo.plans[tile_key] = plans
+            for plan in plans:
                 frontier = self.frontier
                 if region.scan:
                     frontier = replace(frontier, policy=Policy.CANONICAL)
@@ -197,7 +204,7 @@ class Search:
                     if b.cost < ceiling():
                         best = b
             if reusable:
-                self.memo[signature] = best if best and best is not initial else ceiling()
+                self.memo.blocks[signature] = best if best and best is not initial else ceiling()
         return best
 
     def winner(self, incumbent: int) -> list[Block]:
@@ -222,12 +229,16 @@ class Search:
 
 def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certificate:
     limits = Limits(Machine(chips=graph.chips))
-    frontier = Frontier()
+    shared_memo = memo if memo is not None else Memo()
+    frontier = Frontier(choices=shared_memo.choices, prepared=shared_memo.prepared)
     selected: list[Block] = []
     winner = graph
     for candidate in variants(graph):
         frontier.counts["variants"] += 1
-        cache = memo if candidate is graph and memo is not None else {}
+        cache = (
+            shared_memo if candidate is graph
+            else Memo(choices=shared_memo.choices, prepared=shared_memo.prepared)
+        )  # fmt: skip
         for split in splits(candidate, point) if candidate.scan else ({},):
             search = Search(candidate, point, limits, split, cache, frontier)
             if path := search.winner(sum(b.cost for b in selected) or 1 << 60):
@@ -236,11 +247,7 @@ def synthesize(graph: Graph, point: Factors, memo: Memo | None = None) -> Certif
         raise SearchError("no witness found in searched domain")
     tensors: dict[str, Tensor[Decided]] = {}
     for b in selected:
-        for name, t in b.tensors.items():
-            if any(t.axes[a] != point[a] for a in t.axes.keys() & point.keys()):
-                axes = {a: point.get(a, n) for a, n in t.axes.items()}
-                space = limits.partition(axes, Partition()) if t.memory == Mem.HBM else t.space
-                t = t.model_copy(update={"axes": axes, "space": space})
+        for name, t in rebind_tensors(b.tensors, point, limits).items():
             if tensors.setdefault(name, t) != t:
                 raise SearchError(f"{name}: inconsistent boundary layout")
     plan = Plan[Decided](

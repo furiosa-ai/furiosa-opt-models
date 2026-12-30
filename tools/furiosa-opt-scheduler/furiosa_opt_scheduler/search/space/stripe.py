@@ -141,7 +141,26 @@ def recurrent_stripe(
     for a in outer:
         if sizes[a] % slices == 0:
             return ({a: rows}, {a: slices})
-    return fallback
+    if fallback is not None:
+        return fallback
+    total = prod(sizes[a] for a in outer)
+    if total < 2:
+        return None
+    rem = rows
+    row_sl = {}
+    for a in outer:
+        cap = gcd(rem, sizes[a])
+        while cap > 1 and total // cap < 2:
+            cap //= 2
+        if cap > 1:
+            row_sl[a] = cap
+            rem //= cap
+            total //= cap
+    full_sl = dict(row_sl)
+    full_sl["_"] = rem * fan
+    if rem > 1:
+        row_sl["_"] = rem
+    return (row_sl, full_sl)
 
 
 def recurrent_slice(
@@ -159,6 +178,6 @@ def recurrent_slice(
             sl[inner] = fan
             return sl, missing > 1 and shape[inner] % (fan * rows) == 0
         return {}, False
-    if all(a in shape and shape[a] % f == 0 for a, f in outer_full.items()):
+    if all(a == "_" or (a in shape and shape[a] % f == 0) for a, f in outer_full.items()):
         return dict(outer_full), False
     return {}, False

@@ -167,6 +167,7 @@ class Partitions:
             for end, edge in sorted(
                 options,
                 key=lambda pair: (
+                    len(pair[0] - state.cut) if self.point else 0,
                     pair[1].floor + lower[pair[0]],
                     bool(live_splits) and not (live_splits & pair[1].split.keys()),
                     pair[1].floor,

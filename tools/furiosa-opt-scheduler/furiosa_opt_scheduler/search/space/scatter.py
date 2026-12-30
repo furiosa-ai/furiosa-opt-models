@@ -1,9 +1,14 @@
 from __future__ import annotations
 
-from ...ir.plan import Collective, Kind, Op, Plan, Tensor, Undecided
-from ...ir.work import MemorySpace
+from collections.abc import Callable, Iterator
 
-__all__ = ["scatter_axis", "scattered_axes", "sequence_parallel"]
+from ...ir import work
+from ...ir.plan import Collective, Kind, Method, Op, Plan, Tensor, Undecided
+from ...ir.work import Engine, MemorySpace
+from ...machine import Machine
+from .legality import Placement
+
+__all__ = ["all_to_all", "exchange", "scatter_axis", "scattered_axes", "sequence_parallel"]
 
 
 def scatter_axis(axes: dict[str, int], chips: int) -> str | None:
@@ -125,3 +130,85 @@ def sequence_parallel(plan: Plan[Undecided]) -> Plan[Undecided] | None:
     used = {n for o in rows for n in (*o.inputs, *o.outputs)}
     kept = tuple(v for k, v in tensors.items() if k in used)
     return plan.model_copy(update={"tensors": kept, "ops": tuple(rows)})
+
+
+def exchange(
+    op: Op[Undecided], out: Placement, machine: Machine
+) -> Iterator[tuple[Method, tuple[work.Item, ...], dict[str, Method]]]:
+    """Emits inter-chip or cross-cluster collective link and merge items for `op`."""
+    if op.collective == Collective.ALL_TO_ALL:
+        count = machine.chips
+        if (
+            count < 2
+            or out.memory not in (MemorySpace.HBM, MemorySpace.DM)
+            or out.volume % 8
+            or out.volume % count
+        ):
+            return
+        payload = out.volume // count * (count - 1)
+        if not payload or payload % 8:
+            return
+        for channel in (Engine.PDMA, Engine.TDMA):
+            yield (
+                Method(channel.value),
+                (work.Link(op.id, payload, count, work.LinkKind.ALL_TO_ALL, channel),),
+                {},
+            )
+        return
+    if out.memory != MemorySpace.DM or out.volume % 8:
+        return
+    merge = work.Ve(
+        op.id,
+        out.tensor.elements,
+        0,
+        work.ComputeUnit.SUB,
+        dtype=op.dtype,
+        slice_ops=out.tensor.elements // out.slices,
+        commit_bytes=out.per_slice,
+    )
+    chip = machine.chip
+    if op.collective == Collective.CLUSTER_SWAP:
+        yield Method.TDMA, (work.Sram(op.id, out.volume, chip.cluster.pes, True), merge), {}
+        return
+    count = machine.chips
+    if count < 2 or out.tensor.volume % count:
+        return
+    payload = out.tensor.volume // count * (count - 1)
+    if payload % 8:
+        return
+    for channel in (Engine.PDMA, Engine.TDMA):
+        items: list[work.Item] = []
+        if op.collective != Collective.ALL_GATHER:
+            items.extend((work.Link(op.id, payload, count, work.LinkKind.PCIE, channel), merge))
+        if op.collective != Collective.REDUCE_SCATTER:
+            items.append(work.Link(op.id, payload, count, work.LinkKind.ALL_GATHER, channel))
+        yield Method(channel.value), tuple(items), {}
+
+
+def all_to_all(
+    op: Op[Undecided],
+    src: Placement,
+    out: Placement,
+    machine: Machine,
+    load: Callable[[Placement, bool, Placement], tuple[work.Hbm, ...]],
+) -> tuple[bool, tuple[tuple[Method, tuple[work.Item, ...], dict[str, Method]], ...]]:
+    """Handles HBM/DM AllToAll; returns `(handled, choices)`."""
+    if {src.memory, out.memory} - {MemorySpace.HBM, MemorySpace.DM}:
+        return True, ()
+    if src.memory == out.memory:
+        if src.space == out.space:
+            return True, tuple(exchange(op, out, machine))
+        if out.memory == MemorySpace.HBM and src.space.chip != out.space.chip:
+            return False, ()
+        return True, ()
+    if src.space.chip != out.space.chip:
+        return True, ()
+    write = out.memory == MemorySpace.HBM
+    hbm, dm = (out, src) if write else (src, out)
+    if hbm.per_slice % 8 or dm.per_slice % 8:
+        return True, ()
+    dma = load(hbm, write, dm)
+    return True, tuple(
+        (method, ((*dma, *items) if write else (*items, *dma)), routes_map)
+        for method, items, routes_map in exchange(op, hbm, machine)
+    )

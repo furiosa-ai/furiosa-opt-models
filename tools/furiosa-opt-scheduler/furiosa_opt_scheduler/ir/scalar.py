@@ -33,6 +33,14 @@ class Scalar(StrEnum):
     def byte_size(self, elements: int) -> int:
         return (elements * self.bits + 7) // 8
 
+    def scale_bytes(self, elements: int) -> int:
+        """Microscale bytes accompanying block-scaled weights (1 B E4M3 per 16 E2M1 elements)."""
+        return (elements + 15) // 16 if self is Scalar.F4E2M1 else 0
+
+    def dequant_stages(self) -> int:
+        """Linear VE stages on Main required to decode packed sub-byte operands before DPE."""
+        return 2 if self is Scalar.F4E2M1 else 0
+
     @classmethod
     def parse(cls, text: str) -> Result[Scalar, str]:
         """Parses canonical scalar names and compiler dtype aliases case-insensitively."""

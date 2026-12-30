@@ -128,7 +128,11 @@ class Projection:
                 roles[tuple(tensors[name].axes)].update(op.reduce_axes)
         aligned = not recurrent and any(o.kind == Kind.CONTRACT for o in plan.ops)
         per_cluster = {a: sizes[a] // (chip.clusters if a == axis else 1) for a in sizes}
-        outer = [a for a in sizes if a in self.common and per_cluster[a] > 1]
+        kv_axes = {a for t in plan.tensors if inner in t.axes for a in t.axes}
+        outer = sorted(
+            (a for a in sizes if a in self.common and per_cluster[a] > 1),
+            key=lambda a: a not in kv_axes,
+        )
         fan = slices // rows
         stripe = recurrent_stripe(outer, per_cluster, rows, slices) if recurrent else None
         scattered = scattered_axes(plan.ops, tensors, plan.chips)
@@ -205,6 +209,13 @@ class Projection:
         pairs = (o.inputs for o in plan.ops if o.kind == Kind.CONTRACT)
         rows = frozenset(set[str].intersection(*(set(axes[x] - axes[w]) for x, w in pairs)))
         whole = {a: n * self.split.get(a, 1) for a, n in sizes.items()}
+        dm_only = sum(
+            t.dtype.byte_size(prod(sizes[a] for a in t.axes))
+            for t in plan.tensors
+            if t.id in parts and t.memory == Mem.DM
+        )
+        if dm_only > self.limits.compiler.dm_limit(self.limits.machine):
+            return []
         sites: dict[str, Site] = {}
         values: list[Tensor[Undecided]] = []
         for t in plan.tensors:

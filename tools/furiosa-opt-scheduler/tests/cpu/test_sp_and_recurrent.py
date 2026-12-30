@@ -197,3 +197,44 @@ def test_multi_head_recurrent_attention_prefill() -> None:
     result.verify(graph)
     assert result.plan.loops[0].boundary == "Pipeline"
     assert result.proof.upper_us < 600.0
+
+
+def test_small_batch_windowed_online_softmax_attention() -> None:
+    """Windowed online-softmax attention solves when outer extents are smaller than slices."""
+    for rows, heads, groups, dim in ((1, 16, 2, 256), (8, 16, 2, 256), (8, 4, 8, 512)):
+        spec = {
+            "chips": 1,
+            "axes": {"R": rows, "N": heads, "G": groups, "D": dim, "T": 1024},
+            "tensors": [
+                {"id": "q", "axes": ["R", "N", "G", "D"], "dtype": "bf16", "memory": "Hbm"},
+                {"id": "k", "axes": ["R", "N", "T", "D"], "dtype": "bf16", "memory": "Hbm"},
+                {"id": "v", "axes": ["R", "N", "T", "D"], "dtype": "bf16", "memory": "Hbm"},
+                {"id": "s", "axes": ["R", "N", "G", "T"], "dtype": "f32"},
+                {"id": "m", "axes": ["R", "N", "G"], "dtype": "f32"},
+                {"id": "l", "axes": ["R", "N", "G"], "dtype": "f32"},
+                {"id": "o", "axes": ["R", "N", "G", "D"], "dtype": "f32"},
+                {"id": "y", "axes": ["R", "N", "G", "D"], "dtype": "bf16", "memory": "Hbm"},
+            ],
+            "ops": [
+                {
+                    "kind": "Fold", "id": "score", "inputs": ["q", "k"], "outputs": ["s"],
+                    "dtype": "f32", "monoid": {"op": "+", "identity": 0},
+                    "reduce_axes": ["D"], "product": "mul",
+                },
+                {
+                    "kind": "Fold", "id": "attend", "inputs": ["s", "v"],
+                    "outputs": ["m", "l", "o"], "dtype": "f32",
+                    "monoid": {"op": "OnlineSoftmax", "identity": ["-inf", 0, 0]},
+                    "reduce_axes": ["T"], "weight_dtype": "bf16",
+                },
+                {
+                    "kind": "ZipWith", "id": "norm", "inputs": ["o", "l"], "outputs": ["y"],
+                    "dtype": "bf16", "sfu": 1,
+                },
+            ],
+        }  # fmt: skip
+        graph = Graph.model_validate_json(json.dumps(spec))
+        result = solve(graph)
+        assert isinstance(result, Certificate)
+        result.verify(graph)
+        assert len(result.plan.loops) == 1

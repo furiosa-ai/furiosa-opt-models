@@ -7,7 +7,21 @@ from ..ir.schema import StrictModel
 from ..ir.work import MemorySpace
 from ..machine import Machine
 
-__all__ = ["Floor", "access", "compulsory"]
+__all__ = ["Floor", "access", "compulsory", "dequant_us"]
+
+
+def dequant_us(plan: Plan[Undecided]) -> float:
+    """Lower bound in microseconds for Main VE decode of sub-byte contraction operands."""
+    chip = Machine(chips=plan.chips).chip
+    tensors = {t.id: t for t in plan.tensors}
+    cycles = sum(
+        tensors[n].elements * s / chip.cluster.pe.tu.ve.ways
+        for op in plan.ops
+        if op.kind == Kind.CONTRACT
+        for n in op.inputs
+        if (s := tensors[n].dtype.dequant_stages())
+    )
+    return cycles * 1e6 / (plan.chips * chip.slices * chip.tcp_clock)
 
 
 def access(op: Op[Undecided], name: str) -> str:
@@ -58,8 +72,13 @@ class Floor(StrictModel):
             match op.kind:
                 case Kind.CONTRACT:
                     dpe = tu.dpe
-                    cols = dpe.fp8_cols if tensors[op.inputs[0]].dtype.bits <= 8 else dpe.bf16_cols
+                    bits = max(tensors[n].dtype.bits for n in op.inputs)
+                    cols = dpe.fp8_cols if bits <= 8 else dpe.bf16_cols
                     array += count / (dpe.mac_rows * cols)
+                    for name in op.inputs:
+                        src = tensors[name]
+                        if stages := src.dtype.dequant_stages():
+                            vector += src.elements * stages / tu.ve.ways
                 case Kind.POINTWISE | Kind.REDUCE | Kind.ROUTE | Kind.SCATTER | Kind.TRANSPOSE:
                     if op.kind == Kind.ROUTE:
                         count = tensors[op.outputs[0]].elements
@@ -72,7 +91,7 @@ class Floor(StrictModel):
                 case Kind.VIEW | Kind.TRANSFER:
                     continue
         scale = repeat * 1e6 / (plan.chips * chip.slices * chip.tcp_clock)
-        volume = sum(t.volume for t in compulsory(plan).values())
+        volume = sum(t.volume + t.dtype.scale_bytes(t.elements) for t in compulsory(plan).values())
         return cls(
             array_us=array * scale,
             vector_us=vector * scale,

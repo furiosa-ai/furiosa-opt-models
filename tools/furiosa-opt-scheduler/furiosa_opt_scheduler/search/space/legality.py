@@ -18,6 +18,7 @@ from .stripe import build_partition
 __all__ = ["Placement", "Limits"]
 DM_ALIGNMENT_BYTES = 8
 AxesKey = tuple[tuple[str, int], ...]
+LegalSpec = tuple[int, int, int, int, int, int, int, int, bool, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,27 +181,35 @@ class Limits:
         return True
 
     def is_legal(self, p: Placement) -> bool:
-        t = p.tensor
-        return Limits.check_legal(self, tuple(t.axes.items()), t.dtype, p.memory, p.space.levels)
+        t, m, c = p.tensor, self.machine, self.compiler
+        ch, sram = m.chip, m.chip.cluster.pe.sram
+        spec: LegalSpec = (
+            m.chips, ch.clusters, ch.cluster.pes, ch.cluster.pe.slices, sram.trf, sram.vrf,
+            c.slice_dm_limit(m), c.dm_limit(m), c.enforce_ppn, c.ppn_bytes(m),
+            c.ppn_limit(m) // c.dm_ppn_subunits,
+        )  # fmt: skip
+        return Limits.check_legal(spec, tuple(t.axes.items()), t.dtype, p.memory, p.space.levels)
 
     @staticmethod
     @lru_cache(maxsize=32768)
     def check_legal(
-        limits: Limits,
+        spec: LegalSpec,
         axis_items: AxesKey,
         dtype: Scalar,
         memory: MemorySpace,
         levels: tuple[mp.Mapping, ...],
     ) -> bool:
-        chip, axes = limits.machine.chip, dict(axis_items)
-        sram, found = chip.cluster.pe.sram, {a: list[mp.Factor]() for a in axes}
+        chips, clusters, pes, pe_slices, trf, vrf, slice_cap, dm_cap, check_ppn, page, max_pages = (
+            spec
+        )
+        axes, found = dict(axis_items), {a: list[mp.Factor]() for a, _ in axis_items}
         for i, level in enumerate(levels):
             if not level.axes() <= axes.keys() or any(
                 axes[a] != n for a, n in level.axis_sizes().items()
             ):
                 return False
             if isinstance(level, mp.At):
-                if i or not 0 <= level.index < limits.machine.chips:
+                if i or not 0 <= level.index < chips:
                     return False
                 continue
             factors = mp.to_factors(level, axes)
@@ -218,10 +227,10 @@ class Limits:
             if stride != axes[axis]:
                 return False
         slices = levels[2].allocated(axes)
-        valid_slices = (1, *(chip.cluster.pe.slices * n for n in divisors(chip.cluster.pes)))
+        valid_slices = (1, *(pe_slices * n for n in divisors(pes)))
         if (
-            levels[0].allocated(axes) > limits.machine.chips
-            or levels[1].allocated(axes) not in (1, chip.clusters)
+            levels[0].allocated(axes) > chips
+            or levels[1].allocated(axes) not in (1, clusters)
             or slices not in valid_slices
             or (slices == 1 and levels[2].axes())
         ):
@@ -231,13 +240,17 @@ class Limits:
             case MemorySpace.HBM:
                 return per_slice % 8 == 0
             case MemorySpace.DM:
-                cap = limits.compiler.slice_dm_limit(limits.machine)
                 dm = per_slice * levels[1].allocated(axes) * slices
-                return per_slice % DM_ALIGNMENT_BYTES == 0 and per_slice <= cap and limits.fits(dm)
+                return (
+                    per_slice % DM_ALIGNMENT_BYTES == 0
+                    and per_slice <= slice_cap
+                    and dm <= dm_cap
+                    and (not check_ppn or (dm + page - 1) // page <= max_pages)
+                )
             case MemorySpace.TRF:
-                return per_slice <= sram.trf and per_slice % 8 == 0
+                return per_slice <= trf and per_slice % 8 == 0
             case MemorySpace.VRF:
-                return levels[4].allocated(axes) % 4 == 0 and per_slice <= sram.vrf
+                return levels[4].allocated(axes) % 4 == 0 and per_slice <= vrf
             case MemorySpace.SPM:
                 return False
 
