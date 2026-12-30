@@ -399,10 +399,18 @@ trait ChannelScale: MaterializableScalar + Copy {
 }
 
 impl ChannelScale for f32 {
+    /// The checkpoint's channel scales, or the largest block scale of each row, its codes folded under it.
     fn channels<In: M + 'static, Out: M + 'static>(
         loader: &mut Loader<'_>,
     ) -> Result<(RawReader<f8e4m3>, RawReader<Self>), Error> {
-        fp8_channels::<In, Out>(loader)
+        let grid = SCALE_SPELLINGS.iter().any(|spelling| {
+            let scales = loader.source().header(&loader.sibling(spelling));
+            scales.is_some_and(|(_, shape)| shape != [Out::SIZE, 1])
+        });
+        match grid {
+            true => fp8_folded::<In, Out>(loader),
+            false => fp8_channels::<In, Out>(loader),
+        }
     }
 }
 
@@ -423,12 +431,14 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        let (codes, scales) = loader.leaf(|l| {
-            let (codes, scales) = S::Scalar::channels::<In, Out>(l)?;
-            Ok((
-                codes.replicated::<Chip, m![{ Chip }, { m![{ Out }, { In }] }]>(),
-                scales.replicated::<Chip, m![{ Chip }, { Out }]>(),
-            ))
+        let (codes, scales) = loader.field("weight", "weight", |l| {
+            l.leaf(|l| {
+                let (codes, scales) = S::Scalar::channels::<In, Out>(l)?;
+                Ok((
+                    codes.replicated::<Chip, m![{ Chip }, { m![{ Out }, { In }] }]>(),
+                    scales.replicated::<Chip, m![{ Chip }, { Out }]>(),
+                ))
+            })
         })?;
         Ok(Self {
             codes,
