@@ -108,16 +108,19 @@ impl PrefixEventJournal {
     }
 
     pub(super) fn snapshot(&self, index: Option<&PrefixIndex>) -> PrefixEventSnapshot {
+        // The caller holds the cache mutex while collecting this projection. Read the index
+        // before taking the journal lock to keep the cache -> journal order used by mutations.
+        let blocks = index.map(PrefixIndex::snapshot_blocks).unwrap_or_default();
+        let block_size = index.and_then(PrefixIndex::event_block_size);
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let blocks = index.map(PrefixIndex::snapshot_blocks).unwrap_or_default();
         PrefixEventSnapshot {
             publisher_id: self.publisher_id,
             data_parallel_rank: self.data_parallel_rank,
             sequence_cut: state.next_sequence.checked_sub(1),
-            block_size: index.and_then(PrefixIndex::event_block_size),
+            block_size,
             blocks,
         }
     }

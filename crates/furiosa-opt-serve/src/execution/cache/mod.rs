@@ -172,6 +172,8 @@ impl PagedCache {
 
     /// Snapshot live PrefixIndex blocks and the event cut atomically.
     pub(crate) fn prefix_event_snapshot(&self) -> Result<PrefixEventSnapshot, ServeError> {
+        // Mutations also hold this mutex before appending to the journal. Keep it held
+        // through both the PrefixIndex projection and journal cursor read.
         let cache = self
             .inner
             .lock()
@@ -863,6 +865,51 @@ mod tests {
                 if batches.len() == 1
                     && batches[0].events == vec![PrefixCacheEvent::AllBlocksCleared]
         ));
+    }
+
+    #[test]
+    fn concurrent_prefix_snapshots_and_mutations_keep_one_lock_order() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(2, 4).unwrap()]).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let (writer_done_sender, writer_done_receiver) = std::sync::mpsc::channel();
+        let (reader_done_sender, reader_done_receiver) = std::sync::mpsc::channel();
+
+        let writer_cache = cache.clone();
+        let writer_barrier = barrier.clone();
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            for token in 0..500u32 {
+                let namespace = CacheNamespace::new(format!("concurrent-{token}"));
+                let indexed = index_prompt(&writer_cache, namespace, &[token, token + 1]);
+                drop(indexed);
+                assert!(writer_cache.evict_unused_prefix().unwrap());
+            }
+            writer_done_sender.send(()).unwrap();
+        });
+
+        let reader_cache = cache.clone();
+        let reader = std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..500 {
+                let snapshot = reader_cache.prefix_event_snapshot().unwrap();
+                let _ = reader_cache
+                    .prefix_events_after(snapshot.sequence_cut)
+                    .unwrap();
+            }
+            reader_done_sender.send(()).unwrap();
+        });
+
+        writer_done_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("cache mutation worker should not deadlock with snapshots");
+        reader_done_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("snapshot worker should finish alongside cache mutations");
+        writer.join().unwrap();
+        reader.join().unwrap();
     }
 
     #[test]
