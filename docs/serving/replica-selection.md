@@ -1,45 +1,27 @@
-# Replica selection telemetry
+# Replica selection
 
-`opt-serve`, vLLM, and SGLang expose queue and KV-cache load signals that upstream routers can use to select a server replica. This page defines the shared signal meanings and the llm-d and Ray Serve integration paths.
+Replica routers choose among servers that are already running. They do not place NPUs or shard model weights. Opt-serve can use decoder tensor parallelism across chips inside one instance. Its native API refuses decoder pipeline parallelism. Data-parallel groups are independent local execution groups.
 
-## Shared signals
+## Load telemetry
 
-`furiosa_opt_serve::telemetry::replica_load` owns opt-serve's load meanings and canonical metric names. vLLM and SGLang retain their native metric names, which llm-d adapters map to the same load concepts.
+`furiosa-opt-serve` owns the opt-serve load metrics. The metric names live in [`telemetry/replica_load_metrics.toml`](../../crates/furiosa-opt-serve/telemetry/replica_load_metrics.toml), and its Rust build generates the exporter constants from that manifest.
 
-The canonical series follow Prometheus naming guidance ([metric names and labels](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels), [naming practices](https://prometheus.io/docs/practices/naming/)):
+| Signal | opt-serve series | Labels and meaning |
+| --- | --- | --- |
+| Queued requests | `furiosa_opt_serve_replica_queued_requests` | `model`, `dp_group`; sum groups for one endpoint |
+| Running requests | `furiosa_opt_serve_replica_running_requests` | `model`, `dp_group`; sum groups for one endpoint |
+| Reserved tokens | `furiosa_opt_serve_replica_reserved_tokens` | `model`, `dp_group`; sum groups for one endpoint |
+| KV-cache capacity | `furiosa_opt_serve_kv_cache_blocks_capacity` | Process-wide block count |
+| KV-cache resident blocks | `furiosa_opt_serve_kv_cache_blocks_resident` | Process-wide block count |
+| KV-cache utilization | `furiosa_opt_serve_kv_cache_usage_ratio` | Process-wide resident-to-capacity fraction |
 
-- The opt-serve names use the `furiosa_opt_serve` prefix and underscore-separated components.
-- Colons are reserved for recording rules, so vLLM's native colon names stay at the adapter boundary instead of becoming names for this contract.
+The names follow Prometheus metric naming guidance. They use an application prefix and underscores; colons are reserved for recording rules. The vLLM and SGLang adapters keep their upstream names at the integration boundary.
 
-| Signal | `opt-serve` | vLLM | SGLang |
-| --- | --- | --- | --- |
-| Queued requests | `furiosa_opt_serve_replica_queued_requests` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` on `/metrics`; `sglang_num_waiting_reqs` on `/v1/loads` |
-| Running requests | `furiosa_opt_serve_replica_running_requests` | `vllm:num_requests_running` | `sglang:num_running_reqs` on `/metrics`; `sglang_num_running_reqs` on `/v1/loads` |
-| Reserved tokens | `furiosa_opt_serve_replica_reserved_tokens` | No gauge; KV events are a separate signal | No native reserved-token gauge |
-| KV-cache utilization | `furiosa_opt_serve_kv_cache_usage_ratio` | `vllm:kv_cache_usage_perc` | `sglang:token_usage` on `/metrics`; `sglang_token_usage` on `/v1/loads` |
-
-The `opt-serve` gauges aggregate as follows:
-
-- Queued requests, running requests, and reserved tokens have `model` and `dp_group` labels. Sum matching series across data-parallel groups for one endpoint.
-- KV-cache capacity, resident blocks, and utilization ratio are process-wide gauges.
-
-The upstream vLLM and SGLang metrics keep their native labels and rank aggregation rules. llm-d's built-in extractor handles those rules for `/metrics`.
-
-These signals describe capacity pressure and local reuse separately:
-
-- Cache utilization reports the occupied fraction of cache capacity.
-- Prefix-cache hit counters report local reuse totals.
-- Neither signal identifies remote KV blocks or provides precise prefix locality. `opt-serve` exports no external KV-block event stream.
-
-The routing signals do not change `/health` or `/ready`. Kubernetes, Ray, or another deployment scheduler still assigns NPU devices.
-
-## Replica routing and model sharding
-
-llm-d and Ray select among already-running serving replicas; they do not shard model weights across replicas or hosts. Within one opt-serve instance, decoder tensor parallelism can span chips. Decoder pipeline parallelism is refused by the native API. Data-parallel mode creates independent local groups, which the frontend can route between; it does not combine those groups into one distributed model.
+Cache utilization measures capacity pressure. It does not say whether a particular prompt is cached. Opt-serve's prefix-hit counters report local reuse totals, not per-replica cache contents.
 
 ## llm-d Endpoint Picker
 
-llm-d EPP can scrape all three frontends' `/metrics` endpoints. Its built-in engine configurations already map the native vLLM and SGLang queue, running-request, and cache-utilization metrics. Add one custom engine configuration for `opt-serve` and label its endpoints with `llm-d.ai/engine-type: furiosa-opt-serve`:
+llm-d EPP is an Envoy external processing service. Its metrics data source can scrape opt-serve `/metrics` and its built-in `core-metrics-extractor` can map opt-serve queue and cache-utilization signals to the standard EPP attributes:
 
 ```yaml
 apiVersion: llm-d.ai/v1
@@ -75,104 +57,110 @@ schedulingProfiles:
         weight: 1
 ```
 
-The reserved-token custom metric anchors llm-d's in-flight token load for `opt-serve`. The built-in vLLM and SGLang KV-event adapters can also feed `token-producer`, `precise-prefix-cache-producer`, and `inflight-load-producer` from each engine's native event source. Set `engineType: vllm` or `engineType: sglang` on the corresponding `kv-events-source`; the two wire formats are different. An EPP can run separate event sources for separate engine types.
+llm-d v1.1 can index opt-serve's live prefix residency through its existing vLLM event adapter and snapshot recovery protocol. The publisher emits vLLM MessagePack `BlockStored`, `BlockRemoved`, and `AllBlocksCleared` batches, a per-publisher sequence, and authoritative snapshots. Its shared fixture is decoded by llm-d v1.1's public `VLLMAdapter`, then checked against llm-d's request-side token block hashing.
 
-llm-d EPP integrates with Envoy using ext-proc and owns endpoint scoring. Use its cache-utilization scorer for the metrics above. Use `prefix-cache-scorer` only when the matching backend's KV-event source is configured. There is no opt-serve event adapter in this repository.
+```toml
+[[models]]
+alias = "public-model"
+checkpoint = "./checkpoint"
+data_parallel = 1
+
+[models.kv_event_publisher]
+pod_id = "opt-serve-0"
+pub_bind_address = "tcp://0.0.0.0:5557"
+snapshot_bind_address = "tcp://0.0.0.0:5558"
+```
+
+For data-parallel rank `r`, opt-serve binds the live and snapshot sockets at the configured base port plus `r`. The llm-d `kv-events-source` discovers those per-pod sockets, decodes the standard event batches, and loads a full snapshot on attachment or recovery. It does not need a replay socket when snapshot recovery is enabled. The following fragment uses llm-d v1.1's plugin structure:
+
+```yaml
+plugins:
+  - type: kv-events-source
+    name: opt-serve-events
+    parameters:
+      podDiscoveryConfig:
+        podLabelSelector: app=opt-serve
+        socketPort: 5557
+        snapshotSocketPort: 5558
+  - type: token-producer
+    name: opt-serve-tokenizer
+    parameters:
+      backend: vllm
+      modelName: public-model
+      vllm:
+        url: http://token-renderer:8000
+  - type: forward-prompt-token-ids
+    name: opt-serve-token-forwarder
+    parameters:
+      minTokens: 0
+  - type: precise-prefix-cache-producer
+    name: opt-serve-prefix
+    parameters:
+      kvEventsSourceRef: opt-serve-events
+      tokenProcessorConfig:
+        blockSizeTokens: 16
+  - type: prefix-cache-scorer
+    name: opt-serve-prefix-score
+    parameters:
+      prefixMatchInfoProducerName: opt-serve-prefix
+  - type: decode-filter
+  - type: max-score-picker
+  - type: single-profile-handler
+requestHandler:
+  bodyFieldsSanitizationPolicy: strip
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: decode-filter
+      - pluginRef: max-score-picker
+      - pluginRef: opt-serve-prefix-score
+        weight: 10
+```
+
+The request side must use the exact token IDs opt-serve caches. The llm-d v1.1 `token-producer` uses the configured vLLM `/render` endpoint, and `forward-prompt-token-ids` puts those rendered IDs into `kv_transfer_params.prompt_token_ids` before the request reaches opt-serve. The renderer must use the same checkpoint revision, tokenizer, and chat template; its model name and the request's resolved `TargetModel` must match the public model alias in the event topic. This forwarder is an experimental llm-d plugin and requires starting EPP with `--allow-experimental-plugins`.
+
+This profile serves one aggregated opt-serve endpoint and does not configure a P/D sidecar or KV-transfer connector. With llm-d v1.1's `bodyFieldsSanitizationPolicy: strip`, caller-supplied `kv_transfer_params` are removed before plugins run; the token forwarder then creates the object with only `prompt_token_ids`. llm-d's forwarder preserves other transfer fields when they are present, so opt-serve rejects such fields instead of silently accepting an unsupported P/D request.
+
+Opt-serve's native cache identity is `(model alias, CheckpointSnapshot.identity(), RequestContext::tenant(), adapter)`. llm-d separates the model alias as its `TargetModel` and reads `cache_salt` from the request body. The event publisher emits the compact JSON string `[checkpoint identity, tenant]` as the first block's `extra_keys` value. The stock EPP config does not derive this salt; place the stdlib-only [`furiosa-opt-serve-cache-salt` proxy](../../integrations/furiosa-opt-serve-cache-salt/README.md) after authentication and before Envoy/EPP. It pins one model alias and revision, then derives the salt from the authenticated request's `user` field. Use `CheckpointSnapshot.identity()` exactly: a local checkpoint resolves to its canonical `file://` path, and a Hub checkpoint resolves to `hf://<owner>/<model>@<pinned commit SHA>`. For requests without an explicit tenant, opt-serve uses `default`; llm-d must therefore receive the salt `[checkpoint identity, "default"]`. A salt mismatch is rejected by the private opt-serve route before cache lookup.
+
+Configure Envoy to forward the EPP-selected request to opt-serve's private `/internal/llm-d/v1/chat/completions` route. It removes `cache_salt` and `kv_transfer_params` before decoding the strict Chat Completions body, uses the forwarded token IDs as the engine prompt, and rejects a salt that does not match the resolved checkpoint identity and `user` tenant (`default` when absent). The ordinary `/v1/chat/completions` route continues to reject these integration fields. Protect the internal route with the existing API key or network policy and allow only the trusted EPP path to call it. The exact profile is text-only with no adapter; multimodal feature and LoRA request parity are not part of this contract.
+
+The event adapter preserves opt-serve's native prefix blocks and lets llm-d v1.1 own external replica indexing and scoring. Opt-serve's native `PagedCache::probe_prefix` and `DpRouter` remain responsible for local data-parallel group selection. The metrics-only path is usable independently when the trusted token and cache-salt fields are unavailable.
 
 ## Ray Serve
 
-Ray Serve already balances requests using Ray's per-replica queue state. Ray Serve LLM also exposes the public `PrefixCacheAffinityRouter` (alpha in Ray 2.49), which combines queue length with prompt-text prefix history and works independently of whether the LLM engine is vLLM or SGLang. It does not scrape backend Prometheus metrics or KV events. Ray Serve LLM has a separate SGLang engine integration through `SGLangServer`; current Ray docs mark community SGLang support as early development. Current Ray upstream source also contains `KVAwareRouter`, which consumes vLLM KV events for block-aware routing.
-
-Ray's built-in queue and prefix routers cover common vLLM and SGLang deployments. The optional `furiosa-opt-serve-ray` adapter is limited to `opt-serve`, whose backend-owned Prometheus metrics are not inputs to those Ray routers. It applies a configurable weighted score to opt-serve queued requests, running requests, reserved tokens, and cache utilization. It does not wrap a model server, consume KV events, or assign NPUs.
-
-The adapter includes a static resolver for fixed replica sets and a named registry resolver for autoscaled sets. Ray's public `RunningReplica` exposes its replica ID and node ID, but no backend metrics URL ([Ray 2.49 API source](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/request_router/replica_wrapper.py)). The internal `RunningReplicaInfo` carries a private actor port, which Ray populates from its actor runtime rather than a documented model-server metrics address ([Ray 2.49 type](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/common.py#L543-L554), [Ray's actor-port assignment](https://github.com/ray-project/ray/blob/ray-2.49.0/python/ray/serve/_private/deployment_state.py#L1028-L1042)). The deployment provides each URL to the registry from asynchronous startup and shutdown hooks, using public `serve.get_replica_context().replica_id`:
-
-This example shows the lifecycle wiring; backend startup and metrics URL discovery depend on the deployment.
+Ray's public `PrefixCacheAffinityRouter` is available for plain Ray Serve deployments. It considers Ray's queue state and a router-maintained prompt-text prefix tree. Configure the built-in router directly:
 
 ```python
 from ray import serve
-
-from furiosa_opt_serve_ray import (
-    register_replica_metrics_endpoint,
-    remove_replica_metrics_endpoint,
-    start_ray_metrics_endpoint_registry,
-)
-
-REGISTRY_NAME = "opt-serve-metrics"
-REGISTRY_NAMESPACE = "serve"
-
-# Start once on the Ray driver before the Serve application.
-start_ray_metrics_endpoint_registry(REGISTRY_NAME, namespace=REGISTRY_NAMESPACE)
+from ray.serve.config import RequestRouterConfig
+from ray.serve.llm.request_router import PrefixCacheAffinityRouter
 
 
 @serve.deployment(
-    request_router_config={
-        "request_router_class": (
-            "furiosa_opt_serve_ray.request_router.OptServeMetricsRequestRouter"
-        ),
-        "request_router_kwargs": {
-            "endpoint_resolver_class_path": (
-                "furiosa_opt_serve_ray.request_router:RayMetricsEndpointResolver"
-            ),
-            "endpoint_resolver_kwargs": {
-                "registry_name": REGISTRY_NAME,
-                "namespace": REGISTRY_NAMESPACE,
-            },
-            "model": "Qwen/Qwen3-8B",
-        },
-    }
+    request_router_config=RequestRouterConfig(
+        request_router_class=PrefixCacheAffinityRouter,
+    ),
 )
-class OptServeReplica:
-    async def __init__(self):
-        self._replica_id = serve.get_replica_context().replica_id
-        # Start or discover this replica's opt-serve backend first.
-        self._metrics_url = await start_or_discover_opt_serve_backend()
-        await register_replica_metrics_endpoint(
-            REGISTRY_NAME,
-            self._replica_id,
-            self._metrics_url,
-            namespace=REGISTRY_NAMESPACE,
-        )
-
-    async def __del__(self):
-        replica_id = getattr(self, "_replica_id", None)
-        if replica_id is not None:
-            await remove_replica_metrics_endpoint(
-                REGISTRY_NAME,
-                replica_id,
-                namespace=REGISTRY_NAMESPACE,
-            )
+class OptServeDeployment:
+    async def __call__(self, request):
+        return await forward_to_opt_serve(request)
 ```
 
-The async registry calls do not block the Serve event loop. A graceful removal deletes the registry entry and clears cached metrics for that ID. If a replica exits before its shutdown hook runs, an unreachable endpoint can use cached metrics for at most `stale_metrics_ttl_s` (one second by default); after that, Ray's candidate order is used. For fixed replica sets, use `StaticMetricsEndpointResolver` with an `endpoints` map from replica ID to metrics URL. Deployments that already manage endpoint discovery elsewhere can pass a custom resolver.
+This is prompt-history affinity, not an exact read of opt-serve's KV cache. The router inserts request text after dispatch and cannot see opt-serve cache eviction or cache namespace state. Replica removal updates Ray's candidate set, while text history can still produce false cache-affinity predictions. Use this policy when prompt text commonly repeats and treat it as an affinity hint.
 
-Configure `RayMetricsEndpointResolver` with the registry name and namespace used by the lifecycle hooks above. It checks current registrations before using cached metrics, and the request router clears per-replica scrape state when an ID disappears or has no metrics endpoint.
+Ray's public `KVAwareRouter` uses an established exact-overlap plus active token-load score for Ray Serve LLM deployments. Ray LLM tokenizes at ingress, consumes each engine's KV events, and stages tokens for the selected engine. Its current event path is vLLM-specific. A standalone opt-serve process cannot advertise Ray LLM's KV-event routing metadata or receive its staged token channel through the public plain Serve `RequestRouter` interface. Connecting `KVAwareRouter` to opt-serve would require a separate Ray LLM server/engine integration.
 
-Use the Ray routing path that matches each frontend:
+Ray Serve LLM also has a separate SGLang engine integration; that identifies an engine backend and does not add SGLang support to Ray's vLLM-specific `KVAwareRouter`. Ray's prompt-text affinity router can run without either engine-specific event path.
 
-- `opt-serve` can use `furiosa-opt-serve-ray` to route from its `furiosa_opt_serve_*` metrics, including reserved-token load.
-- vLLM can use Ray's built-in queue and prompt-prefix routing. Current Ray upstream also has the vLLM event-based `KVAwareRouter` for block-aware routing.
-- SGLang can use Ray's built-in queue and prompt-prefix routing with its `SGLangServer` engine integration; Ray documents community SGLang support as early development.
-
-The opt-serve adapter aggregates and scores metrics as follows:
-
-- It sums request counts and reserved tokens across data-parallel groups.
-- It reads process-wide KV-cache utilization.
-- Its lower-is-better score is a configurable weighted sum of queued requests, running requests, reserved tokens divided by a token unit, and cache utilization. Weights default to 1 and the token unit defaults to 1024.
-- This adapter does not consume KV events or provide exact prefix locality.
-
-Ray LLM's built-in `KVAwareRouter` is a separate, vLLM-specific event path:
-
-- Requests need token IDs so `KVTokenTracker` can track request and replica state through the request lifecycle.
-- The vLLM deployment must publish ZeroMQ KV events and provide a replay endpoint.
-- Ray's SGLang engine integration does not supply this vLLM event protocol, and there is no opt-serve event adapter. `furiosa-opt-serve-ray` does not implement KV-event routing.
-
-References:
+## Upstream references
 
 - [Ray Serve custom request routers](https://docs.ray.io/en/latest/serve/advanced-guides/custom-request-router.html)
-- [Ray Serve LLM's `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html)
-- [Ray Serve LLM's SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html)
-- [Ray's `KVAwareRouter`](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/kv_aware_router.py)
-- [Ray's vLLM KV-event adapter](https://github.com/ray-project/ray/blob/master/python/ray/llm/_internal/serve/routing_policies/kv_aware/vllm/kv_events.py)
-- [llm-d metrics extractor](https://github.com/llm-d/llm-d-router/blob/main/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md)
-- [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/main/pkg/kvevents/engineadapter/README.md)
+- [Ray Serve LLM `PrefixCacheAffinityRouter`](https://docs.ray.io/en/latest/serve/api/doc/ray.serve.llm.request_router.PrefixCacheAffinityRouter.html)
+- [Ray Serve LLM `KVAwareRouter`](https://docs.ray.io/en/latest/serve/llm/user-guides/kv-aware-routing.html)
+- [Ray Serve LLM SGLang integration](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html)
+- [llm-d EPP metrics extractor](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/datalayer/extractor/metrics/README.md)
+- [llm-d KV-event adapters](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/kvevents/engineadapter/README.md)
+- [llm-d KV-event source recovery](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/datalayer/source/kvevents/README.md)
+- [Prometheus metric names](https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels)
+- [Prometheus naming practices](https://prometheus.io/docs/practices/naming/)

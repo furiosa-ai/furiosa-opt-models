@@ -1,5 +1,7 @@
 mod events;
 mod lease;
+mod llmd;
+mod llmd_source;
 mod pool;
 mod prefix;
 
@@ -13,6 +15,7 @@ pub(crate) use events::{
     PrefixCacheEvent, PrefixEventBlock, PrefixEventJournal, PrefixEventReplay, PrefixEventSnapshot,
 };
 pub use lease::{PrefixReuse, RequestPages, SequenceCacheLease};
+pub(crate) use llmd_source::LlmdEventPublisher;
 use pool::{BlockPool, PageRef, PoolId};
 use prefix::{PrefixHit, PrefixIndex};
 
@@ -64,6 +67,19 @@ fn next_sequence_lease_id() -> Result<u64, ServeError> {
 pub struct CacheNamespace {
     scope: String,
     media_digest: Option<MediaDigest>,
+    event_identity: Option<CacheEventIdentity>,
+}
+
+/// The llm-d v1.1 names needed to reproduce this native cache namespace.
+///
+/// The namespace itself remains the key used by PrefixIndex. These fields are a
+/// projection for the vLLM-compatible event stream: llm-d uses the model name,
+/// cache salt, and optional LoRA identity to recompute request block keys.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct CacheEventIdentity {
+    pub(crate) model_name: String,
+    pub(crate) llmd_cache_salt: String,
+    pub(crate) llmd_lora_name: Option<String>,
 }
 
 impl CacheNamespace {
@@ -72,7 +88,17 @@ impl CacheNamespace {
         Self {
             scope: value.into(),
             media_digest: None,
+            event_identity: None,
         }
+    }
+
+    pub(crate) fn with_event_identity(mut self, identity: CacheEventIdentity) -> Self {
+        self.event_identity = Some(identity);
+        self
+    }
+
+    pub(crate) fn event_identity(&self) -> Option<&CacheEventIdentity> {
+        self.event_identity.as_ref()
     }
 
     /// Add media content identity to the caller's model- and tenant-scoped cache namespace.
@@ -688,10 +714,13 @@ impl PagedCacheInner {
             Some(index) => index.evict_lru_leaf(&mut self.pools)?,
             None => None,
         };
-        if let Some(block_id) = evicted {
+        if let Some((block_id, namespace)) = evicted {
             metrics::counter!("opt_serve_kv_cache_prefix_evictions_total").increment(1);
             self.prefix_events
-                .record(vec![PrefixCacheEvent::BlockRemoved { block_id }])?;
+                .record(vec![PrefixCacheEvent::BlockRemoved {
+                    block_id,
+                    namespace,
+                }])?;
             return Ok(true);
         }
         Ok(false)
@@ -851,6 +880,7 @@ mod tests {
                     && batches[0].sequence == 1
                     && batches[0].events == vec![PrefixCacheEvent::BlockRemoved {
                         block_id: initial.blocks[1].block_id,
+                        namespace: initial.blocks[1].namespace.clone(),
                     }]
         ));
 

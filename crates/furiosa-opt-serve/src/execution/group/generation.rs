@@ -85,6 +85,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     };
     let namespace = crate::execution::request_namespace(
         &state.cache_namespace_prefix,
+        &state.model_config.alias,
         context.tenant().unwrap_or("default"),
         context.adapter(),
     );

@@ -25,7 +25,10 @@ pub(crate) struct PrefixEventBlock {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PrefixCacheEvent {
     BlockStored(PrefixEventBlock),
-    BlockRemoved { block_id: u64 },
+    BlockRemoved {
+        block_id: u64,
+        namespace: CacheNamespace,
+    },
     AllBlocksCleared,
 }
 
@@ -111,7 +114,7 @@ impl PrefixEventJournal {
         // The caller holds the cache mutex while collecting this projection. Read the index
         // before taking the journal lock to keep the cache -> journal order used by mutations.
         let blocks = index.map(PrefixIndex::snapshot_blocks).unwrap_or_default();
-        let block_size = index.and_then(PrefixIndex::event_block_size);
+        let block_size = index.map(PrefixIndex::event_block_size);
         let state = self
             .state
             .lock()

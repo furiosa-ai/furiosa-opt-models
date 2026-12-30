@@ -11,7 +11,7 @@ const METRIC_NAMES: [&str; 6] = [
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let metrics_path = manifest_dir.join("python/furiosa_opt_serve_ray/replica_load_metrics.toml");
+    let metrics_path = manifest_dir.join("telemetry/replica_load_metrics.toml");
     println!("cargo:rerun-if-changed={}", metrics_path.display());
 
     let source = fs::read_to_string(&metrics_path).expect("read replica load metric names");

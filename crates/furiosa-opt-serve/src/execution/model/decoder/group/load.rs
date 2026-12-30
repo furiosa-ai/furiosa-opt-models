@@ -1,6 +1,6 @@
 use crate::execution::cache::PrefixEventJournal;
 use crate::topology::ModelTopology;
-use crate::{ServeError, checkpoint::CheckpointSnapshot};
+use crate::{ServeError, checkpoint::CheckpointSnapshot, config::KvEventPublisherConfig};
 use furiosa_opt_std::prelude::Placement;
 use std::num::NonZeroUsize;
 
@@ -38,6 +38,8 @@ pub struct DecoderGroupLoadPlan {
     keep_host: bool,
     host_kv_bytes: usize,
     data_parallel_rank: u32,
+    model_alias: String,
+    kv_event_publisher: Option<KvEventPublisherConfig>,
 }
 
 impl DecoderGroupLoadPlan {
@@ -75,6 +77,8 @@ impl DecoderGroupLoadPlan {
             keep_host: model.enable_sleep_mode,
             host_kv_bytes: model.host_kv_cache_bytes,
             data_parallel_rank,
+            model_alias: model.alias.clone(),
+            kv_event_publisher: model.kv_event_publisher.clone(),
         })
     }
 
@@ -107,11 +111,26 @@ impl DecoderGroupLoadPlan {
             prefix_events.clone(),
         )?;
         layout.attach_decoder(&mut decoder)?;
+        let kv_event_publisher = self
+            .kv_event_publisher
+            .map(|config| {
+                let (pub_bind_address, snapshot_bind_address) =
+                    config.endpoints_for_rank(self.data_parallel_rank)?;
+                crate::execution::cache::LlmdEventPublisher::start(
+                    layout.cache.clone(),
+                    config.pod_id,
+                    self.model_alias.clone(),
+                    pub_bind_address,
+                    snapshot_bind_address,
+                )
+            })
+            .transpose()?;
         Ok(DecoderGroupInstance {
             decoder,
             draft: None,
             device,
             cache: layout.cache,
+            kv_event_publisher,
             prefix_events,
             profile,
             poisoned: false,

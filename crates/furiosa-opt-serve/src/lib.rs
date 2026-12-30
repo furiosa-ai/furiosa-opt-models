@@ -29,8 +29,8 @@ mod topology;
 
 pub use api::http::{HttpServer, HttpServerConfig};
 pub use config::{
-    ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, ModelConfig, ModelExecution,
-    RequestLimits, ServingEngineConfig,
+    ChatToolParser, DecoderOutputMode, DpRoutingProfile, InputLimits, KvEventPublisherConfig,
+    ModelConfig, ModelExecution, RequestLimits, ServingEngineConfig,
 };
 pub use error::{Result, ServeError};
 pub use execution::ModelInfo;

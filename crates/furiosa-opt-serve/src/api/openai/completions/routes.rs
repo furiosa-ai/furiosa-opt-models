@@ -8,6 +8,87 @@ pub(crate) async fn chat_completions(
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
+    chat_completions_inner(engine, wire, None, None).await
+}
+
+/// Ray Serve LLM forwards the exact token IDs selected by its KV-aware router
+/// over its token channel. Keep that transport on a private route so the
+/// public OpenAI Chat Completions schema remains unchanged.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RayChatCompletionRequest {
+    request: ChatCompletionRequest,
+    prompt_token_ids: Vec<u32>,
+}
+
+pub(crate) async fn ray_chat_completions(
+    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    request: Result<Json<RayChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, ServeError> {
+    let wire = crate::api::http::parse_json(request)?;
+    chat_completions_inner(engine, wire.request, Some(wire.prompt_token_ids), None).await
+}
+
+/// llm-d v1.1 sends request-side cache salt and exact rendered token IDs on this
+/// private endpoint. Strip those integration fields before decoding the strict
+/// public OpenAI request type; the executor validates the salt against its
+/// resolved checkpoint and tenant before probing native cache state.
+pub(crate) async fn llmd_chat_completions(
+    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    request: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, ServeError> {
+    let body = crate::api::http::parse_json(request)?;
+    let (wire, token_ids, cache_salt) = parse_llmd_chat_completion(body)?;
+    chat_completions_inner(engine, wire, Some(token_ids), Some(cache_salt)).await
+}
+
+fn parse_llmd_chat_completion(
+    mut body: Value,
+) -> Result<(ChatCompletionRequest, Vec<u32>, String), ServeError> {
+    let object = body.as_object_mut().ok_or_else(|| {
+        ServeError::InvalidRequest("llm-d chat request must be a JSON object".into())
+    })?;
+    let cache_salt = object
+        .remove("cache_salt")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ServeError::InvalidRequest("llm-d request requires a nonempty cache_salt".into())
+        })?;
+    let mut transfer = object
+        .remove("kv_transfer_params")
+        .and_then(|value| value.as_object().cloned())
+        .ok_or_else(|| {
+            ServeError::InvalidRequest(
+                "llm-d request requires kv_transfer_params.prompt_token_ids".into(),
+            )
+        })?;
+    if transfer.len() != 1 {
+        return Err(ServeError::InvalidRequest(
+            "opt-serve accepts only prompt_token_ids in kv_transfer_params".into(),
+        ));
+    }
+    let token_ids = transfer.remove("prompt_token_ids").ok_or_else(|| {
+        ServeError::InvalidRequest(
+            "llm-d request requires kv_transfer_params.prompt_token_ids".into(),
+        )
+    })?;
+    let token_ids: Vec<u32> = serde_json::from_value(token_ids)?;
+    if token_ids.is_empty() {
+        return Err(ServeError::InvalidRequest(
+            "llm-d prompt_token_ids must not be empty".into(),
+        ));
+    }
+    let request: ChatCompletionRequest = serde_json::from_value(body)?;
+    Ok((request, token_ids, cache_salt))
+}
+
+async fn chat_completions_inner(
+    engine: ServeEngine,
+    wire: ChatCompletionRequest,
+    prompt_token_ids: Option<Vec<u32>>,
+    llmd_cache_salt: Option<String>,
+) -> Result<Response, ServeError> {
     if wire.logprobs.unwrap_or(false)
         || wire.top_logprobs.is_some_and(|value| value != 0)
         || wire.prompt_logprobs.is_some()
@@ -117,13 +198,16 @@ pub(crate) async fn chat_completions(
             "structured generation is unsupported by this greedy serving engine".into(),
         ));
     }
-    let prompt = prompt(
-        wire.messages,
-        tool_context
-            .as_ref()
-            .filter(|context| !context.tools.is_empty())
-            .map(|context| context.tools.clone()),
-    )?;
+    let prompt = match prompt_token_ids {
+        Some(token_ids) => crate::request::Prompt::TokenIds(token_ids),
+        None => prompt(
+            wire.messages,
+            tool_context
+                .as_ref()
+                .filter(|context| !context.tools.is_empty())
+                .map(|context| context.tools.clone()),
+        )?,
+    };
     let max_output_tokens = match (wire.max_tokens, wire.max_completion_tokens) {
         (Some(old), Some(new)) if old != new => {
             return Err(ServeError::InvalidRequest(
@@ -148,12 +232,14 @@ pub(crate) async fn chat_completions(
         Some(constraint) => input.with_constraint(constraint),
         None => input,
     };
-    let request = ServiceRequest::new(model.clone(), input)?.with_metadata(
-        RequestMetadata::default()
-            .with_id(request_id)
-            .with_tenant(wire.user)
-            .with_adapter(wire.adapter),
-    );
+    let mut metadata = RequestMetadata::default()
+        .with_id(request_id)
+        .with_tenant(wire.user)
+        .with_adapter(wire.adapter);
+    if let Some(cache_salt) = llmd_cache_salt {
+        metadata = metadata.with_llmd_cache_salt(cache_salt);
+    }
+    let request = ServiceRequest::new(model.clone(), input)?.with_metadata(metadata);
     let created = unix_seconds();
     let cancel_on_drop = cancel.clone().drop_guard();
     let generation = engine

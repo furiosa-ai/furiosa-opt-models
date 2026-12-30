@@ -31,7 +31,9 @@ use stream::{ChatCompletionStream, TextCompletionStream, stream_response};
 mod input;
 mod routes;
 mod stream;
-pub(crate) use routes::{chat_completions, completions};
+pub(crate) use routes::{
+    chat_completions, completions, llmd_chat_completions, ray_chat_completions,
+};
 const VLLM_COMPLETION_DEFAULT_MAX_TOKENS: usize = 16;
 
 async fn collect_response(

@@ -1,4 +1,4 @@
-use crate::execution::cache::{PagedCache, PrefixEventJournal};
+use crate::execution::cache::{LlmdEventPublisher, PagedCache, PrefixEventJournal};
 use crate::topology::ModelTopology;
 use furiosa_opt_std::prelude::Device;
 
@@ -31,6 +31,7 @@ pub struct DecoderGroupInstance {
     pub(super) draft: Option<super::draft::NativeDraft>,
     pub(super) device: Device,
     pub(super) cache: PagedCache,
+    pub(super) kv_event_publisher: Option<LlmdEventPublisher>,
     pub(super) prefix_events: std::sync::Arc<PrefixEventJournal>,
     pub(super) profile: DecoderGroupProfile,
     pub(super) poisoned: bool,
@@ -104,6 +105,9 @@ impl DecoderGroupInstance {
         )?;
         layout.attach_decoder(&mut self.decoder)?;
         self.cache = layout.cache;
+        if let Some(publisher) = &self.kv_event_publisher {
+            publisher.replace_cache(self.cache.clone());
+        }
         self.poisoned = false;
         Ok(())
     }

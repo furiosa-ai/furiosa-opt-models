@@ -19,6 +19,7 @@ package llmdintegration
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -36,6 +37,9 @@ import (
 	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/kvcacheutilization"
+	"github.com/llm-d/llm-d-router/pkg/kvcache/kvblock"
+	"github.com/llm-d/llm-d-router/pkg/kvevents"
+	"github.com/llm-d/llm-d-router/pkg/kvevents/engineadapter"
 	"sigs.k8s.io/yaml"
 )
 
@@ -126,6 +130,102 @@ func TestDocumentedEPPConfigScrapesAndRanksOptServeReplicas(t *testing.T) {
 	if selected != lightScoringEndpoint {
 		t.Fatalf("selected endpoint %s, want lower-cache-pressure endpoint %s", selected, light)
 	}
+}
+
+func TestOptServeEventMatchesPinnedLLMDVLLMConsumerAndRequestHash(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "crates", "furiosa-opt-serve", "testdata", "llmd-v1.1-vllm-event.hex")
+	fixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared Rust event fixture: %v", err)
+	}
+	payload, err := hex.DecodeString(strings.TrimSpace(string(fixture)))
+	if err != nil {
+		t.Fatalf("decode shared Rust event fixture: %v", err)
+	}
+
+	podID, model, batch, err := engineadapter.NewVLLMAdapter().ParseMessage(&kvevents.RawMessage{
+		Topic:    "kv@opt-serve-0@model-alias",
+		Sequence: 7,
+		Payload:  payload,
+	})
+	if err != nil {
+		t.Fatalf("decode opt-serve event with llm-d v1.1 VLLMAdapter: %v", err)
+	}
+	if podID != "opt-serve-0" || model != "model-alias" {
+		t.Fatalf("decoded event identity = (%q, %q), want (opt-serve-0, model-alias)", podID, model)
+	}
+	if len(batch.Events) != 1 {
+		t.Fatalf("decoded %d events, want one BlockStored", len(batch.Events))
+	}
+	stored, ok := batch.Events[0].(*kvevents.BlockStoredEvent)
+	if !ok {
+		t.Fatalf("decoded event has type %T, want *BlockStoredEvent", batch.Events[0])
+	}
+	if len(stored.BlockHashes) != 1 || stored.BlockHashes[0] != 41 || stored.ParentHash != 0 {
+		t.Fatalf("decoded block identity = hashes %v parent %d", stored.BlockHashes, stored.ParentHash)
+	}
+	if stored.BlockSize != 2 || !equalUint32(stored.Tokens, []uint32{1, 2}) {
+		t.Fatalf("decoded tokens/block size = %v/%d, want [1 2]/2", stored.Tokens, stored.BlockSize)
+	}
+	if stored.LoraName != nil {
+		t.Fatalf("unexpected LoRA identity in default-profile fixture: %q", *stored.LoraName)
+	}
+
+	// llm-d v1.1's event parser treats the vLLM salt-only extra key as an
+	// MMHash. The precise-prefix request path places CacheSalt on the same
+	// first-block hash input, so these two inputs must produce equal keys.
+	const cacheSalt = `["rev-1","tenant-a"]`
+	eventFeatures, err := kvblock.ParseRawExtraKeys(stored.ExtraKeys, "")
+	if err != nil {
+		t.Fatalf("parse event extra_keys with llm-d v1.1: %v", err)
+	}
+	if len(eventFeatures) != 1 || len(eventFeatures[0].MMHashes) != 1 || eventFeatures[0].MMHashes[0].Hash != cacheSalt {
+		t.Fatalf("event cache-salt projection = %#v, want first-block salt %q", eventFeatures, cacheSalt)
+	}
+	processor, err := kvblock.NewChunkedTokenDatabase(&kvblock.TokenProcessorConfig{BlockSizeTokens: 2})
+	if err != nil {
+		t.Fatalf("create llm-d v1.1 token processor: %v", err)
+	}
+	eventKeys, err := processor.TokensToKVBlockKeys(kvblock.EmptyBlockHash, stored.Tokens, model, eventFeatures)
+	if err != nil {
+		t.Fatalf("hash event tokens with llm-d v1.1: %v", err)
+	}
+	requestKeys, err := processor.TokensToKVBlockKeys(
+		kvblock.EmptyBlockHash,
+		stored.Tokens,
+		model,
+		[]*kvblock.BlockExtraFeatures{{CacheSalt: cacheSalt}},
+	)
+	if err != nil {
+		t.Fatalf("hash request tokens with llm-d v1.1: %v", err)
+	}
+	if len(eventKeys) != 1 || len(requestKeys) != 1 || eventKeys[0] != requestKeys[0] {
+		t.Fatalf("event/request block keys differ: event=%v request=%v", eventKeys, requestKeys)
+	}
+	otherTenantKeys, err := processor.TokensToKVBlockKeys(
+		kvblock.EmptyBlockHash,
+		stored.Tokens,
+		model,
+		[]*kvblock.BlockExtraFeatures{{CacheSalt: `["rev-1","tenant-b"]`}},
+	)
+	if err != nil {
+		t.Fatalf("hash other-tenant request with llm-d v1.1: %v", err)
+	}
+	if eventKeys[0] == otherTenantKeys[0] {
+		t.Fatal("different tenant cache salts produced the same first-block key")
+	}
+}
+
+func equalUint32(got, want []uint32) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for index := range got {
+		if got[index] != want[index] {
+			return false
+		}
+	}
+	return true
 }
 
 type scoringEndpoint struct {

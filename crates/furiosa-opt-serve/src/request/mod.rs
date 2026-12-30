@@ -45,6 +45,7 @@ pub struct RequestMetadata {
     id: Option<RequestId>,
     tenant: Option<String>,
     adapter: Option<String>,
+    llmd_cache_salt: Option<String>,
     deadline: Option<Instant>,
     choice_index: usize,
 }
@@ -62,6 +63,11 @@ impl RequestMetadata {
 
     pub fn with_adapter(mut self, adapter: Option<String>) -> Self {
         self.adapter = adapter;
+        self
+    }
+
+    pub(crate) fn with_llmd_cache_salt(mut self, cache_salt: String) -> Self {
+        self.llmd_cache_salt = Some(cache_salt);
         self
     }
 
@@ -84,6 +90,7 @@ impl RequestMetadata {
             id: self.id.unwrap_or_default(),
             tenant: self.tenant,
             adapter: self.adapter,
+            llmd_cache_salt: self.llmd_cache_salt,
             deadline: self.deadline,
             choice_index: self.choice_index,
         }
@@ -96,6 +103,7 @@ pub struct RequestContext {
     id: RequestId,
     tenant: Option<String>,
     adapter: Option<String>,
+    llmd_cache_salt: Option<String>,
     deadline: Option<Instant>,
     choice_index: usize,
 }
@@ -111,6 +119,10 @@ impl RequestContext {
 
     pub fn adapter(&self) -> Option<&str> {
         self.adapter.as_deref()
+    }
+
+    pub(crate) fn llmd_cache_salt(&self) -> Option<&str> {
+        self.llmd_cache_salt.as_deref()
     }
 
     pub const fn deadline(&self) -> Option<Instant> {

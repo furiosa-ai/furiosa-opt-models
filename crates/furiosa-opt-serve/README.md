@@ -23,6 +23,8 @@ cargo furiosa-opt install --git https://github.com/furiosa-ai/furiosa-opt-models
 
 `cargo install` builds in release mode by default; the `furiosa-opt` wrapper also embeds the required NPU kernels. This repository currently distributes no prebuilt serving binary for `cargo-binstall`.
 
+The executable statically links the bundled libzmq 4.3.4 source from `zeromq-src 0.2.6+4.3.4`. Run `furiosa-opt-serve licenses` to print the embedded LGPL-3.0-or-later text, the upstream linking exception, and the incorporated GPL text. Keep these notices with redistributed binaries.
+
 ## Run the service
 
 Build and run the CLI from the workspace with a TOML configuration file:

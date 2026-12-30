@@ -133,6 +133,10 @@ jobs:
         working-directory: integrations/furiosa-opt-serve-llmd
         run: go test -mod=readonly ./...
 
+      - name: Test opt-serve llm-d cache-salt proxy
+        working-directory: integrations/furiosa-opt-serve-cache-salt
+        run: go test ./...
+
   rust:
     needs: compiler
     if: inputs.suites || inputs.reference

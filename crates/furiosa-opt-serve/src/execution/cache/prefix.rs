@@ -404,7 +404,7 @@ impl PrefixIndex {
     pub(super) fn evict_lru_leaf(
         &mut self,
         pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<Option<u64>, ServeError> {
+    ) -> Result<Option<(u64, CacheNamespace)>, ServeError> {
         let candidate = self.eviction_candidate(pools);
         let Some(candidate) = candidate else {
             return Ok(None);
@@ -447,7 +447,7 @@ impl PrefixIndex {
             }
             current = node.parent;
         }
-        Ok(Some(candidate.node_id))
+        Ok(Some((candidate.node_id, candidate.namespace.as_ref().clone())))
     }
 }
 
