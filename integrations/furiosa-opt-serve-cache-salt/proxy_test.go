@@ -78,23 +78,61 @@ func TestProxyDerivesSaltFromPinnedRevisionAndOptServeTenant(t *testing.T) {
 }
 
 func TestProxyUsesDefaultTenantAndRejectsWrongModel(t *testing.T) {
-	config := Config{
-		ModelAlias:         "model-a",
-		CheckpointIdentity: "file:///models/a",
-		Upstream:           &url.URL{Scheme: "http", Host: "127.0.0.1:1"},
-	}
-	body, err := readAndInjectSalt(strings.NewReader(`{"model":"model-a"}`), -1, config)
+	forwardedSalt := ""
+	forwardedRequests := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		forwardedRequests++
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode forwarded body: %v", err)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if err := json.Unmarshal(payload["cache_salt"], &forwardedSalt); err != nil {
+			t.Errorf("decode injected cache_salt: %v", err)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(writer, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var payload map[string]string
-	if err := json.Unmarshal(body, &payload); err != nil {
+	config := Config{
+		ModelAlias:         "model-a",
+		CheckpointIdentity: "file:///models/a",
+		Upstream:           upstreamURL,
+	}
+	handler, err := NewHandler(config)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if payload["cache_salt"] != `["file:///models/a","default"]` {
-		t.Fatalf("default tenant salt = %q", payload["cache_salt"])
+	proxy := httptest.NewServer(handler)
+	defer proxy.Close()
+
+	response, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"model-a"}`))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := readAndInjectSalt(strings.NewReader(`{"model":"model-b"}`), -1, config); err == nil {
-		t.Fatal("proxy accepted a request for another model alias")
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("default-tenant request status = %s", response.Status)
+	}
+	if forwardedSalt != `["file:///models/a","default"]` {
+		t.Fatalf("default tenant salt = %q", forwardedSalt)
+	}
+
+	response, err = http.Post(proxy.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"model-b"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("wrong-model request status = %s", response.Status)
+	}
+	if forwardedRequests != 1 {
+		t.Fatalf("forwarded requests = %d, want 1", forwardedRequests)
 	}
 }

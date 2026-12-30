@@ -33,10 +33,10 @@ const defaultMaxRequestBytes = 8 << 20
 // Config identifies one opt-serve deployment whose canonical checkpoint
 // identity is used to isolate llm-d's request-side prefix hashes.
 type Config struct {
-	ModelAlias        string
+	ModelAlias         string
 	CheckpointIdentity string
-	Upstream          *url.URL
-	MaxRequestBytes   int64
+	Upstream           *url.URL
+	MaxRequestBytes    int64
 }
 
 // NewHandler injects llm-d's cache_salt into Chat Completions requests before
@@ -113,7 +113,11 @@ func readAndInjectSalt(body io.Reader, contentLength int64, config Config) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("encode canonical cache salt: %w", err)
 	}
-	payload["cache_salt"] = salt
+	encodedSalt, err := json.Marshal(string(salt))
+	if err != nil {
+		return nil, fmt.Errorf("encode cache salt field: %w", err)
+	}
+	payload["cache_salt"] = encodedSalt
 	encoded, err = json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("encode request body: %w", err)

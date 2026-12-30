@@ -1,6 +1,6 @@
 # opt-serve llm-d cache-salt proxy
 
-This small standard-library HTTP proxy supplies the `cache_salt` field llm-d v1.1 reads for exact prefix matching. It pins one opt-serve model alias and its canonical `CheckpointSnapshot.identity()`, then derives the compact JSON pair `[checkpoint identity, user]` (or `[checkpoint identity, "default"]`) before forwarding Chat Completions to the Envoy/llm-d ingress.
+This small standard-library HTTP proxy supplies the `cache_salt` field llm-d v1.1 reads for exact prefix matching. It pins one opt-serve model alias and its canonical `CheckpointSnapshot.identity()`, then derives the compact JSON pair `[checkpoint identity, user]` (or `[checkpoint identity, "default"]`) and sends that pair as a JSON string before forwarding Chat Completions to opt-serve.
 
 The proxy trusts the authenticated ingress to set `user` to the tenant identity that opt-serve will use. Deploy it after authentication and before Envoy's external-processing filter. It overwrites any caller-supplied `cache_salt` and rejects requests for a different model alias. It serves one alias; deploy one instance per model revision.
 
