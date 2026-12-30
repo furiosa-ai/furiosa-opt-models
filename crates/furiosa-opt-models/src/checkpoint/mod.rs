@@ -11,12 +11,12 @@
 //!
 //! Inside the crate, this module also loads weight trees from a checkpoint:
 //!
-//! - [`Load`] parses a [`View`] of a checkpoint into a tree of [`Storage`], or one of tensors alone
+//! - [`Load`] parses a [`View`] of a checkpoint into a tree of [`Stored`], or one of tensors alone
 //!   into an update of [`Delta`], without a device. It checks names, dtypes and shapes and copies no
 //!   weight bytes: a leaf holds a [`Reader`] of them.
 //! - Of the values, a parse reads the scales of one element and compares a stored copy of a tied
 //!   weight. Every other refusal of a value, such as a scale that is not finite, is the transfer's.
-//! - [`transfer`] moves trees between `Storage`, [`Host`], `Dram` and `&Dram`. It converts,
+//! - [`tree`] moves trees between `Stored`, [`Staged`], `Dram` and `&Dram`. It converts,
 //!   quantizes, splits and packs a leaf when it moves it, so a load onto a device holds the host
 //!   copies of one layer of one leaf at a time.
 
@@ -27,12 +27,12 @@ pub(crate) mod codec;
 pub(crate) mod config;
 pub(crate) mod load;
 pub(crate) mod pipeline;
-pub(crate) mod transfer;
+pub(crate) mod tree;
 
 pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
 pub(crate) use furiosa_opt_kernels::tensor::quantization::Quantization;
 pub(crate) use loader::{Loader, Reader};
-pub(crate) use transfer::{Delta, Host, Storage};
+pub(crate) use tree::{Delta, Staged, Stored};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

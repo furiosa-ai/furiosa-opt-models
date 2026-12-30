@@ -9,10 +9,10 @@ use super::cache::{self, Cache};
 use super::metadata::{Metadata, Packed};
 use super::{AdapterLimits, Kind, Limits, Sequence};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer};
+use crate::checkpoint::{Checkpoint, Delta, Load, Quantization, Staged, Stored, Transfer};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
-use crate::tensor::{Dtype, Rows, Tensor, alias, host};
+use crate::tensor::{Dtype, Rows, Tensor, alias, block_on, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -24,10 +24,7 @@ use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::thread;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]
@@ -105,9 +102,9 @@ impl Calls {
     ) -> Self
     where
         D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
-        D::In<Storage>: Load,
+        D::In<Stored>: Load,
         D::In<Delta>: Load,
-        D::In<Host>: Send + Sync + 'static,
+        D::In<Staged>: Send + Sync + 'static,
         T: Scalar,
         Row: M + 'static,
         Selected: M + 'static,
@@ -155,16 +152,16 @@ impl Calls {
             + Send
             + Sync
             + 'static,
-        D::In<Storage>: Load,
+        D::In<Stored>: Load,
         D::In<Delta>: Load,
-        D::In<Host>: Send + Sync + 'static,
+        D::In<Staged>: Send + Sync + 'static,
         T: Scalar,
         Row: M + 'static,
         Selected: M + 'static,
         decoder::Adapter<C, N, Dram>:
             Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-        <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+        <decoder::Adapter<C, N, Dram> as Transfer>::In<Stored>: Load,
+        <decoder::Adapter<C, N, Dram> as Transfer>::In<Staged>: Send + Sync + 'static,
         [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
         for<'t> [decoder::Layer<Held<'t, C>>; N]:
             TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
@@ -304,15 +301,7 @@ type MasksOf<const C: Config> = Masks<decoder::Windows<C>>;
 
 /// Places the attention masks of launches over dimensions `C`, waiting on this thread for the copy.
 fn masks<const C: Config>(device: &mut Device) -> Result<Constants, Error> {
-    // A runtime's budget would leave a copy this thread waits for pending for good.
-    let mut placed = pin!(tokio::task::unconstrained(MasksOf::<C>::new(device)));
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        match placed.as_mut().poll(&mut context) {
-            Poll::Ready(masks) => return Ok(Arc::new(masks?)),
-            Poll::Pending => thread::yield_now(),
-        }
-    }
+    Ok(Arc::new(block_on(MasksOf::<C>::new(device))?))
 }
 
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.

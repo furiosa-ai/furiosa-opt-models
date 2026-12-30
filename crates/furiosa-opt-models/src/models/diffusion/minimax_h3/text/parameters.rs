@@ -3,12 +3,12 @@
 use super::{DEFAULT_MAX_TEXT, text};
 use crate::Error;
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::checkpoint::transfer::{replace_host, share_host, stage};
-use crate::checkpoint::{Host, Load, Loader, Storage};
+use crate::checkpoint::tree::{replace_host, share_host, stage};
+use crate::checkpoint::{Load, Loader, Staged, Stored};
 
 pub(crate) type Delta = text::Body<crate::checkpoint::Delta>;
 
-pub(crate) struct Parameters(pub(super) text::Body<Host>);
+pub(crate) struct Parameters(pub(super) text::Body<Staged>);
 
 /// What the language model names the output projection of its attention.
 const NAMES: &[(&str, &str)] = &[("output", "o_proj")];
@@ -72,7 +72,7 @@ impl Parameters {
                     l.strict(|l| {
                         ignore_unused(l, config.layers);
                         l.family(NAMES, |l| {
-                            l.field("body", "model.language_model", text::Body::<Storage>::load)
+                            l.field("body", "model.language_model", text::Body::<Stored>::load)
                         })
                     })
                 })

@@ -82,8 +82,8 @@ impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
 #[cfg(test)]
 mod tests {
     use crate::checkpoint::load::test::values;
-    use crate::checkpoint::transfer::Source;
-    use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
+    use crate::checkpoint::tree::Source;
+    use crate::checkpoint::{Checkpoint, Stored, Transfer, load_at};
     use crate::tensor::Tensor;
     use crate::{Dtype, Error};
     use furiosa_opt_kernels::kernels::attention::geometry::QueryWidth;
@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn check_stored() {
-        type Tree = <muse_glimmer::ForCausalLM as Transfer>::In<Storage>;
+        type Tree = <muse_glimmer::ForCausalLM as Transfer>::In<Stored>;
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8,
             "qk_scale_factor": 3.87,

@@ -6,10 +6,10 @@
 
 use super::cache::Cache;
 use super::launch::{Call, Calls};
-use super::metadata::{Array, Packed, Request, Staged};
+use super::metadata::{Array, Packed, Plan, Request};
 use super::{Kind, Limits};
 use crate::Error;
-use crate::checkpoint::{Delta, Host, Load, Storage, Transfer};
+use crate::checkpoint::{Delta, Load, Staged, Stored, Transfer};
 use crate::models::{Parameters, viewed};
 use crate::registry::erased::Model;
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers};
@@ -30,7 +30,7 @@ pub(crate) trait Launches<Kernel> {
     fn limits() -> Limits;
 
     /// The launches of a call, in the order they run.
-    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Staged>, Error>;
+    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Plan>, Error>;
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error>;
 }
@@ -40,9 +40,9 @@ impl Calls {
     pub(crate) const fn launches<D: Launches<Kernel> + 'static, Kernel>() -> Self
     where
         Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
-        Kernel::In<Storage>: Load,
+        Kernel::In<Stored>: Load,
         Kernel::In<Delta>: Load,
-        Kernel::In<Host>: Send + Sync + 'static,
+        Kernel::In<Staged>: Send + Sync + 'static,
     {
         Self {
             kind: Kind::Tokens,

@@ -2,7 +2,7 @@
 //!
 //! A launch attends one prompt chunk, or rows that each attend alone over their history.
 
-use super::{Array, Call, Launches, Limits, Packed, Request, Staged, run, words};
+use super::{Array, Call, Launches, Limits, Packed, Plan, Request, run, words};
 use crate::Error;
 use crate::models::decoder::cache;
 use crate::models::{forward, viewed};
@@ -96,7 +96,7 @@ fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling)
 }
 
 /// The launch of `work`.
-fn stage(work: Work, packed: &Packed<'_>, tiling: Tiling) -> Staged {
+fn stage(work: Work, packed: &Packed<'_>, tiling: Tiling) -> Plan {
     let requests = packed.requests(0);
     let (rows, chunk) = match work {
         Work::Chunk(at) => (vec![(at, 0..requests[at].rows.len())], Some(&requests[at])),
@@ -149,7 +149,7 @@ fn stage(work: Work, packed: &Packed<'_>, tiling: Tiling) -> Staged {
     .collect();
     // The launch writes the selected rows' tokens one after another.
     let kept = kept.iter().map(|&(_, index)| index).enumerate().collect();
-    Staged {
+    Plan {
         rows,
         capacity: MaxRows::SIZE,
         arrays,
@@ -199,7 +199,7 @@ where
         }
     }
 
-    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Staged>, Error> {
+    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Plan>, Error> {
         let tiling = match batch_invariant {
             true => Tiling::Fixed,
             false => Tiling::Adaptive,

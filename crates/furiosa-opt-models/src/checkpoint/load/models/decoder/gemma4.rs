@@ -134,8 +134,8 @@ mod tests {
     use super::*;
     use crate::Dtype;
     use crate::checkpoint::load::test::values;
-    use crate::checkpoint::transfer::Source;
-    use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
+    use crate::checkpoint::tree::Source;
+    use crate::checkpoint::{Checkpoint, Stored, Transfer, load_at};
     use crate::tensor::Tensor;
     use furiosa_opt_kernels::models::decoder::gemma4::{
         FULL, Hidden, Intermediate, SLIDING, Vocabulary, full, sliding,
@@ -231,7 +231,7 @@ mod tests {
     }
 
     fn check_stored() {
-        type Tree = <Gemma4ForCausalLM as Transfer>::In<Storage>;
+        type Tree = <Gemma4ForCausalLM as Transfer>::In<Stored>;
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "tie_word_embeddings": true,
         });

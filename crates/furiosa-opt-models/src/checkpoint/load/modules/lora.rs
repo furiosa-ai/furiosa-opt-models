@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::checkpoint::load::RawReader;
-use crate::checkpoint::transfer::Source;
+use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::linear::Affine;
 use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};

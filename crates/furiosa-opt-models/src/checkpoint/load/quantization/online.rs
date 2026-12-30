@@ -243,8 +243,8 @@ impl Loader<'_> {
 mod tests {
     use super::*;
     use crate::checkpoint::load::quantization::fp8::load_joined;
-    use crate::checkpoint::transfer::{HostLeaf, Source, download, load, stage};
-    use crate::checkpoint::{Checkpoint, Storage, View, load_at};
+    use crate::checkpoint::tree::{HostLeaf, Source, download, load, stage};
+    use crate::checkpoint::{Checkpoint, Stored, View, load_at};
     use crate::tensor::{Dtype, host};
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_kernels::tensor::memory::{Dram, Memory};
@@ -409,7 +409,7 @@ mod tests {
 
     /// What HBM holds once `projection` is loaded, read back.
     fn held<In: AxisName, Out: AxisName>(
-        projection: &Projection<In, Out, Storage>,
+        projection: &Projection<In, Out, Stored>,
         device: &mut Device,
     ) -> Held {
         let resident = load::<Projection<In, Out>>(projection, device).unwrap();
@@ -428,7 +428,7 @@ mod tests {
     ) -> Held {
         let name = format!("model.layers.0.{name}");
         held(
-            &load_at::<Projection<In, Out, Storage>>(source, &name).unwrap(),
+            &load_at::<Projection<In, Out, Stored>>(source, &name).unwrap(),
             device,
         )
     }
@@ -455,7 +455,7 @@ mod tests {
                 })
                 .collect::<Result<BTreeMap<_, _>, Error>>()?;
             let source = View::from_tensors(&stored).quantized(Some(Quantization::Fp8Tensor))?;
-            let projection = load_at::<Projection<Hidden, Pairs, Storage>>(source, "k_proj")
+            let projection = load_at::<Projection<Hidden, Pairs, Stored>>(source, "k_proj")
                 .expect("a load reads no value");
             stage::<Projection<Hidden, Pairs>>(&projection)
         };

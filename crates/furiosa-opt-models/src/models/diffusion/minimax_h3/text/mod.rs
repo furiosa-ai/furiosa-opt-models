@@ -2,9 +2,9 @@
 
 use super::{occupied, replicate};
 use crate::Error;
-use crate::checkpoint::Host;
+use crate::checkpoint::Staged;
 use crate::checkpoint::config::diffusion::minimax_h3::TextEncoder;
-use crate::checkpoint::transfer::{
+use crate::checkpoint::tree::{
     borrow, download, load_device, overwrite, overwrite_host, replace, replace_host, share_host,
     upload,
 };
@@ -31,7 +31,7 @@ pub(crate) struct Encoder {
     rotation: Arc<RotationTable>,
     mask: Arc<DiagonalMask>,
     resident: Vec<text::Layer<Dram>>,
-    streamed: Vec<text::Layer<Host>>,
+    streamed: Vec<text::Layer<Staged>>,
 }
 
 impl Encoder {

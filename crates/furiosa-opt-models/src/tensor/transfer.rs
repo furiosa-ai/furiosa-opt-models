@@ -2,9 +2,10 @@
 //! bytes of many on every chip in one batch.
 
 use std::future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
 
 use furiosa_opt_std::prelude::{
     self, Device, HbmBuffer, HostBuffer, HostBufferSlice, HostBufferSliceMut,
@@ -431,6 +432,28 @@ impl<'a> TryFrom<&'a mut Tensor<host::Dram>> for HostBufferSliceMut<'a> {
             "another owner shares the target tensor's host memory",
         ))?;
         buffer.slice_mut(..)
+    }
+}
+
+/// Runs `transfer` to its end on this thread, which may be a runtime's worker.
+pub(crate) fn block_on<F: Future>(transfer: F) -> F::Output {
+    struct Unpark(thread::Thread);
+
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    // A runtime's budget would leave a transfer this thread blocks on pending for good.
+    let mut transfer = pin!(tokio::task::unconstrained(transfer));
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut context = Context::from_waker(&waker);
+    loop {
+        match transfer.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
     }
 }
 

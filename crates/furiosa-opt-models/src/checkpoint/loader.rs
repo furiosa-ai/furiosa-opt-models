@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::Build;
 
-use super::transfer::next_tie;
+use super::tree::next_tie;
 use super::{Children, Load, View};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, TensorView, host};
@@ -654,7 +654,7 @@ impl<T: Load> Build<T> for Loader<'_> {
 mod tests {
     use super::Loader;
     use crate::Error;
-    use crate::checkpoint::transfer::Source;
+    use crate::checkpoint::tree::Source;
     use crate::checkpoint::{Load, View};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_std::prelude::*;

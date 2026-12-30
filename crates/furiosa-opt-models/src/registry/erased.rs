@@ -2,7 +2,7 @@
 //! and names only what its calls take and return.
 
 use crate::Error;
-use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
+use crate::checkpoint::{Delta, Load, Staged, Stored, Transfer, View};
 use crate::models::Parameters;
 use crate::tensor::{Tensor, host};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -44,9 +44,9 @@ pub(crate) struct Model<M: Transfer, F> {
 impl<M, F, Args, Output> Erased<Args, Output> for Model<M, F>
 where
     M: Transfer<In<Dram> = M> + Send + Sync + 'static,
-    M::In<Storage>: Load,
+    M::In<Stored>: Load,
     M::In<Delta>: Load,
-    M::In<Host>: Send + Sync + 'static,
+    M::In<Staged>: Send + Sync + 'static,
     Args: Arguments,
     F: for<'a> Fn(&'a M, &'a mut Device, Args::Of<'a>) -> Result<Output, Error>
         + Copy

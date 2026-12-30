@@ -4,7 +4,7 @@ use crate::Error;
 use crate::checkpoint::config::common::rotary::Rotary;
 use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::load::quantization::nvfp4;
-use crate::checkpoint::transfer::Source;
+use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::kernels::rotary;
 use furiosa_opt_kernels::kernels::rotary::group::{InputHalf, OutputHalf};

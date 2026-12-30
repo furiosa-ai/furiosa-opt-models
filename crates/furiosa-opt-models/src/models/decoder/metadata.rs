@@ -57,7 +57,7 @@ pub(super) struct Launch {
 pub(super) type Array = (Vec<i32>, usize);
 
 /// What the host makes of one launch of several.
-pub(crate) struct Staged {
+pub(crate) struct Plan {
     /// The rows it runs, as requests of the call and ranges of each one's rows.
     pub(super) rows: Vec<(usize, Range<usize>)>,
     /// Rows of its token array.
@@ -353,7 +353,7 @@ impl<'a> Packed<'a> {
     }
 
     /// The call's metadata over the launches `staged`.
-    pub(super) fn launches(&self, staged: Vec<Staged>) -> Result<Metadata<host::Dram>, Error> {
+    pub(super) fn launches(&self, staged: Vec<Plan>) -> Result<Metadata<host::Dram>, Error> {
         // Where the flat input holds the rows that start at a call row.
         let read = |start: usize| {
             let found = self.rows.iter().find(|(_, filled)| filled.start == start);

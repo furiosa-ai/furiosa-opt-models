@@ -334,7 +334,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{Checkpoint, Storage, load_at};
+    use crate::checkpoint::{Checkpoint, Stored, load_at};
     use crate::tensor::Tensor;
     use furiosa_opt_kernels::models::decoder::mistral::nemo::DEPTH;
     use std::collections::BTreeMap;
@@ -396,7 +396,7 @@ mod tests {
             tensors: stored(),
         };
         let load = |checkpoint: &Checkpoint| {
-            load_at::<ForCausalLM<Storage>>(checkpoint.view(), "").map(drop)
+            load_at::<ForCausalLM<Stored>>(checkpoint.view(), "").map(drop)
         };
         load(&checkpoint).unwrap();
 

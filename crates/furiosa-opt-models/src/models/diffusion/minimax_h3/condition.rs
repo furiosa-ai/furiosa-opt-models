@@ -3,7 +3,7 @@
 
 use super::packing::{DEFAULT_MAX_TEXT, Modality, PARTS, Packing};
 use super::{TextRows, occupied, request::Text};
-use crate::checkpoint::transfer::borrow;
+use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};

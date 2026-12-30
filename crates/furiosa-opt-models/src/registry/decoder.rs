@@ -9,7 +9,7 @@ use super::{Candidate, Check, PREFIX};
 use crate::Error;
 use crate::checkpoint::config::common::projections::Projections;
 use crate::checkpoint::config::decoder as config;
-use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
+use crate::checkpoint::{Delta, Load, Staged, Stored, Transfer, View};
 use crate::models::decoder::{Args, Calls, Held, Idle, Kernels, Kind, Launches, Options};
 use furiosa_opt_kernels::models::decoder::{
     self, Columns,
@@ -270,16 +270,16 @@ where
         + Send
         + Sync
         + 'static,
-    D::In<Storage>: Load,
+    D::In<Stored>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
     [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Tokens>, Output = ()>,
     decoder::Adapter<C, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Stored>: Load,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Staged>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
@@ -307,9 +307,9 @@ const fn plain<D, const C: decoder::Config, const N: usize>(
 ) -> Candidate<Options, Calls>
 where
     D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
-    D::In<Storage>: Load,
+    D::In<Stored>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
     [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Tokens>, Output = ()>,
@@ -334,9 +334,9 @@ const fn launched<D: Launches<Kernel> + 'static, Kernel>(
 ) -> Candidate<Options, Calls>
 where
     Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
-    Kernel::In<Storage>: Load,
+    Kernel::In<Stored>: Load,
     Kernel::In<Delta>: Load,
-    Kernel::In<Host>: Send + Sync + 'static,
+    Kernel::In<Staged>: Send + Sync + 'static,
 {
     let calls = Calls::launches::<D, Kernel>();
     Candidate {
@@ -364,16 +364,16 @@ where
         + Send
         + Sync
         + 'static,
-    D::In<Storage>: Load,
+    D::In<Stored>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
     [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Values<C>>, Output = ()>,
     decoder::Adapter<C, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
-    <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Stored>: Load,
+    <decoder::Adapter<C, N, Dram> as Transfer>::In<Staged>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
@@ -407,9 +407,9 @@ const fn classifier<D, const C: decoder::Config, const N: usize>(
 ) -> Candidate<Options, Calls>
 where
     D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
-    D::In<Storage>: Load,
+    D::In<Stored>: Load,
     D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    D::In<Staged>: Send + Sync + 'static,
     [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Scores>, Output = ()>,

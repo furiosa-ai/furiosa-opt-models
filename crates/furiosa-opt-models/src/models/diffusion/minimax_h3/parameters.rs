@@ -2,8 +2,8 @@
 
 use crate::Error;
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::checkpoint::transfer::{replace_host, share_host, stage};
-use crate::checkpoint::{self, Children, Host, Load, Loader, Storage, View};
+use crate::checkpoint::tree::{replace_host, share_host, stage};
+use crate::checkpoint::{self, Children, Load, Loader, Staged, Stored, View};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
@@ -57,9 +57,9 @@ impl Delta {
 /// One strict traversal prepares all pipeline weights in host memory without opening a device.
 pub(crate) struct HostParameters {
     pub(super) inputs: Inputs,
-    pub(super) denoiser: Denoiser<Host>,
-    pub(super) video: video::Decoder<Chips, Host>,
-    pub(super) audio: audio::Decoder<Chips, Host>,
+    pub(super) denoiser: Denoiser<Staged>,
+    pub(super) video: video::Decoder<Chips, Staged>,
+    pub(super) audio: audio::Decoder<Chips, Staged>,
     pub(super) text: super::text::Parameters,
 }
 
@@ -99,14 +99,14 @@ impl HostParameters {
                 children.ask(loader.field("denoiser", &layout.transformer.prefix, |l| {
                     // Rotations come from rope_theta; ignore the stored inverse-frequency buffer.
                     l.ignore("rope.inv_freq");
-                    Denoiser::<Storage>::load(l)
+                    Denoiser::<Stored>::load(l)
                 }))?;
             let video = children.ask(loader.field("video", &layout.video_vae.prefix, |l| {
                 l.strict(|l| {
                     l.ignore("encoder");
                     l.ignore("quant_conv");
                     l.ignore("decoder.mask_token");
-                    video::Decoder::<Chips, Storage>::load(l)
+                    video::Decoder::<Chips, Stored>::load(l)
                 })
             }))?;
             let audio = children.ask(loader.field("audio", &layout.audio_vae.prefix, |l| {
@@ -114,7 +114,7 @@ impl HostParameters {
                     for prefix in ["encoder", "pre_block", "logs_proj", "mean_proj"] {
                         l.ignore(prefix);
                     }
-                    audio::Decoder::<Chips, Storage>::load(l)
+                    audio::Decoder::<Chips, Stored>::load(l)
                 })
             }))?;
             let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;

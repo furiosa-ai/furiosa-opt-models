@@ -10,7 +10,7 @@
 use super::{Load, Loader, Reader};
 use crate::Error;
 use crate::checkpoint::codec::lay_out;
-use crate::checkpoint::transfer::{Source, depth, layer};
+use crate::checkpoint::tree::{Source, depth, layer};
 use crate::tensor::{Dtype, TensorView};
 use furiosa_opt_kernels::tensor::memory::AutoLoad;
 use furiosa_opt_kernels::tensor::scalar::F32;
@@ -304,7 +304,7 @@ mod test {
 
 #[cfg(test)]
 mod tests {
-    use crate::checkpoint::transfer::{Host, HostLeaf, Storage, stage};
+    use crate::checkpoint::tree::{HostLeaf, Staged, Stored, stage};
     use crate::checkpoint::{Checkpoint, Load, Transfer, load_at};
     use crate::{Dtype, Error, Tensor, host};
     use furiosa_opt_kernels::kernels::attention::full::{Joint, head::Replicated};
@@ -357,7 +357,7 @@ mod tests {
     }
     use Fill::*;
 
-    type Stored<'a> = (&'a str, &'a [usize], Dtype, Fill);
+    type Given<'a> = (&'a str, &'a [usize], Dtype, Fill);
 
     fn tensor(at: usize, shape: &[usize], dtype: Dtype, fill: Fill) -> Tensor<host::Storage> {
         let count = shape.iter().product::<usize>();
@@ -385,7 +385,7 @@ mod tests {
     /// FNV-1a 64 of every leaf's bytes on every chip, in tree order.
     struct Digest(u64);
 
-    impl<'a> Map<'a, Host, Host> for Digest {
+    impl<'a> Map<'a, Staged, Staged> for Digest {
         type Error = Infallible;
 
         fn leaf<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
@@ -403,7 +403,7 @@ mod tests {
         }
     }
 
-    fn checkpoint(config: Value, stored: &[Stored<'_>]) -> Checkpoint {
+    fn checkpoint(config: Value, stored: &[Given<'_>]) -> Checkpoint {
         Checkpoint {
             configs: [("config.json".into(), config)].into(),
             tensors: (stored.iter().enumerate())
@@ -415,14 +415,14 @@ mod tests {
     }
 
     /// The digest of the tree `T` staged from `stored`.
-    fn digest<T: Transfer>(config: Value, stored: &[Stored<'_>]) -> Result<u64, Error>
+    fn digest<T: Transfer>(config: Value, stored: &[Given<'_>]) -> Result<u64, Error>
     where
-        T::In<Storage>: Load,
+        T::In<Stored>: Load,
     {
         let source = checkpoint(config, stored);
-        let staged = stage::<T>(&load_at::<T::In<Storage>>(source.view(), "")?)?;
+        let staged = stage::<T>(&load_at::<T::In<Stored>>(source.view(), "")?)?;
         let mut digest = Digest(0xcbf2_9ce4_8422_2325);
-        let Ok(_) = T::map::<Host, Host, _>(&staged, &mut digest);
+        let Ok(_) = T::map::<Staged, Staged, _>(&staged, &mut digest);
         Ok(digest.0)
     }
 
@@ -437,26 +437,26 @@ mod tests {
     /// Every form a leaf lays out keeps the bytes it stages from one checkpoint.
     #[test]
     fn stages_the_bytes_of_each_form() {
-        let table: &[Stored<'_>] = &[("weight", &[50, 128], BF16, Values)];
-        let wide: &[Stored<'_>] = &[("weight", &[50, 128], FP32, Values)];
+        let table: &[Given<'_>] = &[("weight", &[50, 128], BF16, Values)];
+        let wide: &[Given<'_>] = &[("weight", &[50, 128], FP32, Values)];
         let vocabulary = || json!({"vocab_size": 50});
-        let fp8: &[Stored<'_>] = &[
+        let fp8: &[Given<'_>] = &[
             ("weight", &[256, 512], FP8, Codes),
             ("weight_scale", &[2, 4], FP32, Scales),
         ];
-        let folded: &[Stored<'_>] = &[
+        let folded: &[Given<'_>] = &[
             ("", &[256, 512], FP8, Codes),
             ("weight_scale", &[2, 4], FP32, Scales),
         ];
-        let shared: &[Stored<'_>] = &[
+        let shared: &[Given<'_>] = &[
             ("", &[128, 128], FP8, Codes),
             ("weight_scale_inv", &[1, 1], BF16, Scales),
         ];
-        let channel: &[Stored<'_>] = &[
+        let channel: &[Given<'_>] = &[
             ("weight", &[256, 128], FP8, Codes),
             ("weight_scale", &[256, 1], BF16, Scales),
         ];
-        let nvfp4 = |codes: &'static str, scale: &'static str| -> Vec<Stored<'static>> {
+        let nvfp4 = |codes: &'static str, scale: &'static str| -> Vec<Given<'static>> {
             vec![
                 (codes, &[256, 64], Dtype::U8, Codes),
                 ("weight_scale", &[256, 8], FP8, Magnitudes),
@@ -464,12 +464,12 @@ mod tests {
                 ("input_scale", &[], FP32, Scales),
             ]
         };
-        let gate_up: &[Stored<'_>] = &[
+        let gate_up: &[Given<'_>] = &[
             ("gate_proj.weight", &[128, 128], BF16, Values),
             ("up_proj.weight", &[128, 128], BF16, Values),
             ("down_proj.weight", &[128, 256], BF16, Values),
         ];
-        let scaled_mlp: &[Stored<'_>] = &[
+        let scaled_mlp: &[Given<'_>] = &[
             ("gate_proj.weight", &[128, 128], FP8, Codes),
             ("gate_proj.weight_scale", &[128, 1], BF16, Scales),
             ("up_proj.weight", &[128, 128], FP8, Codes),
@@ -477,11 +477,11 @@ mod tests {
             ("down_proj.weight", &[128, 256], FP8, Codes),
             ("down_proj.weight_scale", &[128, 1], BF16, Scales),
         ];
-        let affine: &[Stored<'_>] = &[
+        let affine: &[Given<'_>] = &[
             ("weight", &[256, 128], FP32, Values),
             ("bias", &[256], FP32, Values),
         ];
-        let normed: &[Stored<'_>] = &[
+        let normed: &[Given<'_>] = &[
             ("weight_g", &[16, 1, 1], FP32, Scales),
             ("weight_v", &[16, 8, 4], FP32, Values),
             ("bias", &[8], FP32, Values),

@@ -1,7 +1,7 @@
 //! How many encoder layers stay in device memory beside everything a call may allocate.
 
 use crate::Error;
-use crate::checkpoint::transfer::{Host, HostLeaf};
+use crate::checkpoint::tree::{HostLeaf, Staged};
 use furiosa_opt_kernels::tensor::memory::{Map, Transfer};
 use furiosa_opt_std::prelude::*;
 use std::convert::Infallible;
@@ -25,12 +25,12 @@ pub(super) fn resident(
 }
 
 /// Bytes a chip of `device` gives up for the leaves of `tree`, one allocation each.
-pub(super) fn footprint<T: Transfer>(tree: &T::In<Host>, device: &Device) -> usize {
+pub(super) fn footprint<T: Transfer>(tree: &T::In<Staged>, device: &Device) -> usize {
     let mut footprint = Footprint {
         alignment: device.memory().alignment(),
         bytes: 0,
     };
-    let Ok(_) = T::map::<Host, Host, _>(tree, &mut footprint);
+    let Ok(_) = T::map::<Staged, Staged, _>(tree, &mut footprint);
     footprint.bytes
 }
 
@@ -39,7 +39,7 @@ struct Footprint {
     bytes: usize,
 }
 
-impl<'a> Map<'a, Host, Host> for Footprint {
+impl<'a> Map<'a, Staged, Staged> for Footprint {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -55,7 +55,7 @@ impl<'a> Map<'a, Host, Host> for Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::transfer::Image;
+    use crate::checkpoint::tree::Image;
 
     /// A leaf counts what one upload of it takes from every chip.
     #[test]
@@ -66,7 +66,7 @@ mod tests {
         let image = Image::new(HostBuffer::zero(Out::SIZE * In::SIZE * 2), 1);
         let host = HostLeaf::<bf16, m![1], m![Out, In]>::new(vec![image], None);
         let before = device.memory().usage().available;
-        let leaf = crate::checkpoint::transfer::upload::<Leaf>(&host, &mut device)?;
+        let leaf = crate::checkpoint::tree::upload::<Leaf>(&host, &mut device)?;
         let taken = before - device.memory().usage().available;
         assert_eq!(taken, footprint::<Leaf>(&host, &device));
         drop(leaf);

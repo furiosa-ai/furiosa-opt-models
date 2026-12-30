@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::checkpoint::load::quantization::fp8::load_joined;
 use crate::checkpoint::load::{HostReader, Target};
-use crate::checkpoint::transfer::Source;
+use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::modules::activation::SwiGlu;
 use furiosa_opt_kernels::modules::feedforward::{Mlp, moe::TopK};

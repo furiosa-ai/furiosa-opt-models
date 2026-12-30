@@ -11,7 +11,7 @@
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Host, Load, Loader, Quantization, Storage, Transfer};
+use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Staged, Stored, Transfer};
 use crate::models::{Parameters, viewed};
 use crate::tensor::{Dtype, Tensor, alias, device, host};
 use furiosa_opt_kernels::models::decoder::RANK;
@@ -229,8 +229,8 @@ trait ErasedAdapter: Send + Sync {
 impl<T> ErasedAdapter for Parameters<T>
 where
     T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-    T::In<Storage>: Load,
-    T::In<Host>: Send + Sync + 'static,
+    T::In<Stored>: Load,
+    T::In<Staged>: Send + Sync + 'static,
 {
     fn to_host(&self, device: Option<&mut Device>) -> Result<Arc<dyn ErasedAdapter>, Error> {
         Ok(Arc::new(Parameters::to_host(self, device)?))
@@ -282,15 +282,15 @@ impl Adapter<host::Storage> {
     pub(super) fn stored<T>(checkpoint: &Checkpoint) -> Result<Self, Error>
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<Stored>: Load,
+        T::In<Staged>: Send + Sync + 'static,
     {
         let _ = LoraConfig::try_from(checkpoint)?;
         Ok(Self {
             backing: Arc::new(Parameters::<T>::read_by(
                 checkpoint.clone(),
                 LAYERS,
-                load::<T::In<Storage>>,
+                load::<T::In<Stored>>,
             )),
             _memory: PhantomData,
         })
@@ -329,8 +329,8 @@ impl Adapter<device::Dram> {
     pub(super) fn new<T>(tree: T) -> Self
     where
         T: Transfer<In<Dram> = T> + Send + Sync + 'static,
-        T::In<Storage>: Load,
-        T::In<Host>: Send + Sync + 'static,
+        T::In<Stored>: Load,
+        T::In<Staged>: Send + Sync + 'static,
     {
         Self {
             backing: Arc::new(Parameters::placed(tree)),

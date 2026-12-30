@@ -8,8 +8,8 @@ pub(crate) mod tiling;
 
 use super::{occupied, replicate};
 use crate::Error;
-use crate::checkpoint::transfer::{borrow, download, load_device, overwrite, replace};
-use crate::checkpoint::{Delta, Host};
+use crate::checkpoint::tree::{borrow, download, load_device, overwrite, replace};
+use crate::checkpoint::{Delta, Staged};
 use crate::models::forward;
 use furiosa_opt_kernels::kernels::attention::{flash::Span, single};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
@@ -99,7 +99,7 @@ impl Decoder {
     pub(super) fn to_host(
         &self,
         device: &mut Device,
-    ) -> Result<video::Decoder<Chips, Host>, Error> {
+    ) -> Result<video::Decoder<Chips, Staged>, Error> {
         download::<video::Decoder>(&self.model, device)
     }
 

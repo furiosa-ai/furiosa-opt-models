@@ -1,244 +1,20 @@
-//! Where a kernel weight tree lies, and its moves between memories.
-//!
-//! - [`Storage`] trees keep validated [`Source`] recipes, which hold no weight bytes; [`Delta`] ones
-//!   keep those of a partial update, `None` for each leaf it lacks.
-//! - [`Host`] trees keep shared, kernel-laid-out host bytes, one image of each layer that every chip
-//!   replicates ([`HostLeaf`]).
-//! - A leaf of a stack is one tensor whose outermost axis is [`Depth`]; a [`Source`] and a
-//!   [`HostLeaf`] hold its layers apart, so an update reads and shares one alone.
-//! - Each function takes a tree through [`Transfer`] with one visitor, a [`Map`] or a [`Patch`],
-//!   which moves the layers of a leaf one at a time.
-//! - Tied leaves share one backing in every memory: they name one tie, by which [`TieCache`] finds
-//!   the first of them that moved.
+//! The moves of a tree between its checkpoint, host memory and a device.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::fmt;
 use std::future::IntoFuture;
-use std::marker::PhantomData;
 use std::ops::Range;
-use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
 
-use furiosa_opt_kernels::tensor::memory::{Depth, Dram, Map, Memory, Patch, Transfer};
+use furiosa_opt_kernels::tensor::memory::{Dram, Map, Patch, Transfer};
 use furiosa_opt_std::prelude::{
-    AxisName, Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, Mapping,
-    MaterializableScalar, Pair, m,
+    Device, HbmBuffer, HbmTensor, HostBuffer, HostTensor, M, MaterializableScalar, Pair, m,
 };
 
-use super::Reader;
+use super::memory::{Delta, HostLeaf, Image, Staged, Stored};
+use super::source::{Source, depth, next_tie};
 use crate::Error;
-
-/// The layers `element` stacks along [`Depth`] and the mapping of one, if it is a stack's.
-fn stack(element: &Mapping) -> Option<(usize, &Mapping)> {
-    let Mapping::Pair { left, right } = element else {
-        return None;
-    };
-    match &**left {
-        Mapping::Symbol { symbol, size } if *symbol == Depth::<1>::NAME => Some((*size, &**right)),
-        _ => None,
-    }
-}
-
-/// The layers of a leaf of `Element` cells a chip, if it is a stack's.
-pub(crate) fn depth<Element: M>() -> Option<usize> {
-    stack(&Element::to_value()).map(|(layers, _)| layers)
-}
-
-/// The cells one chip holds of one layer of a leaf: all of `Element` unless it is a stack's.
-pub(crate) fn layer<Element: M>() -> Mapping {
-    let element = Element::to_value();
-    match stack(&element) {
-        Some((_, layer)) => layer.clone(),
-        None => element,
-    }
-}
-
-/// A tie no other leaf has, for the leaves that share one weight.
-pub(crate) fn next_tie() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Validated recipe for one leaf tensor, holding no materialized weight bytes.
-pub(crate) struct Source<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> {
-    /// Reads the image of each layer, every chip's bytes in turn; an update lacks some.
-    layers: Vec<Option<Reader<HostBuffer>>>,
-    tie: Option<u64>,
-    leaf: PhantomData<fn() -> (D, Chip, Element)>,
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Source<D, Chip, Element> {
-    /// A leaf whose [`layer`]s these readers materialize on demand, outermost first.
-    pub(crate) fn new(layers: impl IntoIterator<Item = Option<Reader<HostBuffer>>>) -> Self {
-        let layers: Vec<_> = layers.into_iter().collect();
-        assert_eq!(layers.len(), depth::<Element>().unwrap_or(1));
-        Self {
-            layers,
-            tie: None,
-            leaf: PhantomData,
-        }
-    }
-
-    /// The reader of each layer's image, outermost first; none for a layer an update lacks.
-    pub(crate) fn layers(&self) -> &[Option<Reader<HostBuffer>>] {
-        &self.layers
-    }
-
-    pub(crate) fn tied(self, tie: Option<u64>) -> Self {
-        Self { tie, ..self }
-    }
-
-    pub(crate) fn tie(&self) -> Option<u64> {
-        self.tie
-    }
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Clone
-    for Source<D, Chip, Element>
-{
-    fn clone(&self) -> Self {
-        Self {
-            layers: self.layers.clone(),
-            tie: self.tie,
-            leaf: PhantomData,
-        }
-    }
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> fmt::Debug
-    for Source<D, Chip, Element>
-{
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Source")
-            .field("layers", &self.layers.len())
-            .field("tie", &self.tie)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A leaf of a tree a load makes, whole or a partial update, by the tensor it stands for.
-pub(crate) trait Leaf {
-    type Scalar: MaterializableScalar;
-    type Chip: M + 'static;
-    type Element: M + 'static;
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Leaf
-    for Source<D, Chip, Element>
-{
-    type Scalar = D;
-    type Chip = Chip;
-    type Element = Element;
-}
-
-impl<T: Leaf> Leaf for Option<T> {
-    type Scalar = T::Scalar;
-    type Chip = T::Chip;
-    type Element = T::Element;
-}
-
-/// Weight tree memory of a checkpoint: each leaf is a validated [`Source`] without bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Storage;
-
-impl Memory for Storage {
-    type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
-        Source<D, Chip, Element>;
-}
-
-/// Weight tree memory of host memory: each leaf is a shared, kernel-laid-out [`HostLeaf`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Host;
-
-impl Memory for Host {
-    type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
-        HostLeaf<D, Chip, Element>;
-}
-
-/// The host bytes of one layer of a leaf, which every clone shares.
-#[derive(Clone)]
-pub(crate) enum Image {
-    /// The bytes that each of several chips holds, kept once.
-    Replicated(Arc<HostBuffer>),
-    /// Each chip's own bytes, chip after chip.
-    Sharded(Arc<HostBuffer>),
-}
-
-impl Image {
-    /// Keeps the bytes of one of the `chips` of `image` when all of them hold equal bytes.
-    pub(crate) fn new(image: HostBuffer, chips: usize) -> Self {
-        if chips > 1 {
-            let (first, rest) = image.split_at(image.len() / chips);
-            if rest.chunks(first.len().max(1)).all(|other| other == first) {
-                return Self::Replicated(Arc::new(HostBuffer::from_vec(first.to_vec())));
-            }
-        }
-        Self::Sharded(Arc::new(image))
-    }
-
-    /// Runs `copy` on the bytes of all `chips`; those of a replicated layer exist for this call
-    /// alone.
-    pub(crate) fn with_chips<R>(&self, chips: usize, copy: impl FnOnce(&HostBuffer) -> R) -> R {
-        match self {
-            Self::Replicated(image) => copy(&HostBuffer::from_vec(image.repeat(chips))),
-            Self::Sharded(image) => copy(image),
-        }
-    }
-}
-
-/// The host bytes of one leaf for the chips `Chip`, which every clone shares.
-pub(crate) struct HostLeaf<D: MaterializableScalar, Chip: M, Element: M> {
-    layers: Vec<Image>,
-    tie: Option<u64>,
-    leaf: PhantomData<fn() -> (D, Chip, Element)>,
-}
-
-impl<D: MaterializableScalar, Chip: M, Element: M> HostLeaf<D, Chip, Element> {
-    /// The leaf of these [`layer`]s, outermost first, tied to the others of `tie`.
-    pub(crate) fn new(layers: Vec<Image>, tie: Option<u64>) -> Self {
-        assert_eq!(layers.len(), depth::<Element>().unwrap_or(1));
-        Self {
-            layers,
-            tie,
-            leaf: PhantomData,
-        }
-    }
-
-    pub(crate) fn layers(&self) -> &[Image] {
-        &self.layers
-    }
-
-    /// What the leaves tied to this one share with it, if a load or a download tied it.
-    pub(crate) fn tie(&self) -> Option<u64> {
-        self.tie
-    }
-}
-
-/// Another owner of the same bytes.
-impl<D: MaterializableScalar, Chip: M, Element: M> Clone for HostLeaf<D, Chip, Element> {
-    fn clone(&self) -> Self {
-        Self {
-            layers: self.layers.clone(),
-            tie: self.tie,
-            leaf: PhantomData,
-        }
-    }
-}
-
-/// Weight tree memory of a partial update: each leaf is an optional validated [`Source`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Delta;
-
-impl Memory for Delta {
-    type Tensor<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> =
-        Option<Source<D, Chip, Element>>;
-}
+use crate::tensor::block_on;
 
 fn mismatch(target: usize, update: usize) -> Error {
     Error::InvalidData {
@@ -247,34 +23,34 @@ fn mismatch(target: usize, update: usize) -> Error {
     }
 }
 
-/// Materializes `Storage` leaves into shared `Host` tensors.
-pub(crate) fn stage<T: Transfer>(source: &T::In<Storage>) -> Result<T::In<Host>, Error> {
-    T::map::<Storage, Host, _>(source, &mut TieCache::default())
+/// Materializes `Stored` leaves into shared `Staged` tensors.
+pub(crate) fn stage<T: Transfer>(source: &T::In<Stored>) -> Result<T::In<Staged>, Error> {
+    T::map::<Stored, Staged, _>(source, &mut TieCache::default())
 }
 
-/// Downloads `Dram` leaves to shared `Host` tensors.
+/// Downloads `Dram` leaves to shared `Staged` tensors.
 pub(crate) fn download<T: Transfer>(
     source: &T::In<Dram>,
     device: &mut Device,
-) -> Result<T::In<Host>, Error> {
-    T::map::<Dram, Host, _>(source, &mut Moving::new(device))
+) -> Result<T::In<Staged>, Error> {
+    T::map::<Dram, Staged, _>(source, &mut Moving::new(device))
 }
 
-/// Streams `Storage` leaves into `Dram`, holding the host copies of one leaf at a time.
+/// Streams `Stored` leaves into `Dram`, holding the host copies of one leaf at a time.
 pub(crate) fn load<T: Transfer>(
-    source: &T::In<Storage>,
+    source: &T::In<Stored>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Storage, Dram, _>(source, &mut Moving::new(device))
+    T::map::<Stored, Dram, _>(source, &mut Moving::new(device))
 }
 
-/// Uploads already-packed `Host` leaves into `Dram`, repeating a replicated leaf's image
+/// Uploads already-packed `Staged` leaves into `Dram`, repeating a replicated leaf's image
 /// for its own upload alone.
 pub(crate) fn upload<T: Transfer>(
-    source: &T::In<Host>,
+    source: &T::In<Staged>,
     device: &mut Device,
 ) -> Result<T::In<Dram>, Error> {
-    T::map::<Host, Dram, _>(source, &mut Moving::new(device))
+    T::map::<Staged, Dram, _>(source, &mut Moving::new(device))
 }
 
 /// Borrows every `Dram` leaf in `tree` as `T<&Dram>` with zero device work.
@@ -289,9 +65,9 @@ fn share<T: Transfer>(tree: &T::In<Dram>) -> T::In<Dram> {
     tree
 }
 
-/// Shares every `Host` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
-pub(crate) fn share_host<T: Transfer>(tree: &T::In<Host>) -> T::In<Host> {
-    let Ok(tree) = T::map::<Host, Host, _>(tree, &mut Share);
+/// Shares every `Staged` leaf in `tree`: O(1) a leaf whatever its size, O(leaves) a tree.
+pub(crate) fn share_host<T: Transfer>(tree: &T::In<Staged>) -> T::In<Staged> {
+    let Ok(tree) = T::map::<Staged, Staged, _>(tree, &mut Share);
     tree
 }
 
@@ -307,12 +83,12 @@ pub(crate) fn replace<T: Transfer>(
     Ok(out)
 }
 
-/// Builds a new `Host` tree from `base` and `delta`. It visits every leaf: `None` shares
+/// Builds a new `Staged` tree from `base` and `delta`. It visits every leaf: `None` shares
 /// in O(1), `Some` loads.
 pub(crate) fn replace_host<T: Transfer>(
-    base: &T::In<Host>,
+    base: &T::In<Staged>,
     delta: &T::In<Delta>,
-) -> Result<T::In<Host>, Error> {
+) -> Result<T::In<Staged>, Error> {
     let mut out = share_host::<T>(base);
     overwrite_host::<T>(&mut out, delta)?;
     Ok(out)
@@ -327,12 +103,12 @@ pub(crate) fn overwrite<T: Transfer>(
     T::patch::<Dram, Delta, _>(target, delta, &mut OverwriteDram::new(device))
 }
 
-/// Replaces `Some` leaves from `delta` in `target`'s `Host` tree in place.
+/// Replaces `Some` leaves from `delta` in `target`'s `Staged` tree in place.
 pub(crate) fn overwrite_host<T: Transfer>(
-    target: &mut T::In<Host>,
+    target: &mut T::In<Staged>,
     delta: &T::In<Delta>,
 ) -> Result<(), Error> {
-    T::patch::<Host, Delta, _>(target, delta, &mut TieCache::default())
+    T::patch::<Staged, Delta, _>(target, delta, &mut TieCache::default())
 }
 
 /// Shared tie cache so tied leaves materialize or upload once and share one backing.
@@ -359,28 +135,6 @@ impl TieCache {
         let value = build()?;
         self.shared.insert(key, Box::new(share(&value)));
         Ok(value)
-    }
-}
-
-/// Runs `transfer` to its end on this thread, which may be a runtime's worker.
-fn block_on<F: Future>(transfer: F) -> F::Output {
-    struct Unpark(Thread);
-
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    // A runtime's budget would leave a transfer this thread blocks on pending for good.
-    let mut transfer = pin!(tokio::task::unconstrained(transfer));
-    let waker = Waker::from(Arc::new(Unpark(thread::current())));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        match transfer.as_mut().poll(&mut context) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => thread::park(),
-        }
     }
 }
 
@@ -465,7 +219,7 @@ fn images<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
     Ok(HostLeaf::new(images, source.tie()))
 }
 
-impl<'a> Map<'a, Storage, Host> for TieCache {
+impl<'a> Map<'a, Stored, Staged> for TieCache {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -491,7 +245,7 @@ impl<'d> Moving<'d> {
     }
 }
 
-impl<'a> Map<'a, Storage, Dram> for Moving<'_> {
+impl<'a> Map<'a, Stored, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -503,7 +257,7 @@ impl<'a> Map<'a, Storage, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Map<'a, Host, Dram> for Moving<'_> {
+impl<'a> Map<'a, Staged, Dram> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -524,7 +278,7 @@ impl<'a> Map<'a, Host, Dram> for Moving<'_> {
     }
 }
 
-impl<'a> Map<'a, Dram, Host> for Moving<'_> {
+impl<'a> Map<'a, Dram, Staged> for Moving<'_> {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -577,7 +331,7 @@ impl<'a> Map<'a, Dram, Dram> for Share {
     }
 }
 
-impl<'a> Map<'a, Host, Host> for Share {
+impl<'a> Map<'a, Staged, Staged> for Share {
     type Error = Infallible;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -658,7 +412,7 @@ impl<'a> Patch<'a, Dram, Delta> for OverwriteDram<'_> {
     }
 }
 
-impl<'a> Patch<'a, Host, Delta> for TieCache {
+impl<'a> Patch<'a, Staged, Delta> for TieCache {
     type Error = Error;
 
     fn leaf<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static>(
@@ -681,11 +435,9 @@ impl<'a> Patch<'a, Host, Delta> for TieCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        HostLeaf, Image, Source, address, download, load, overwrite, replace, replace_host, stage,
-        upload,
-    };
+    use super::{address, download, load, overwrite, replace, replace_host, stage, upload};
     use crate::Error;
+    use crate::checkpoint::tree::{HostLeaf, Image, Source};
     use crate::checkpoint::{self, Children, Load, Loader, View, load_delta_at};
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::tensor::memory::{Depth, Transfer};

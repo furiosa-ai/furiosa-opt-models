@@ -5,8 +5,8 @@
 
 use super::occupied;
 use crate::Error;
-use crate::checkpoint::transfer::{borrow, download, overwrite, replace};
-use crate::checkpoint::{Delta, Host};
+use crate::checkpoint::tree::{borrow, download, overwrite, replace};
+use crate::checkpoint::{Delta, Staged};
 use crate::models::forward;
 use crate::tensor::{Dtype, Tensor, host};
 use furiosa_opt_kernels::kernels::convolution::frames::Stereo;
@@ -72,7 +72,7 @@ impl Decoder {
     pub(super) fn to_host(
         &self,
         device: &mut Device,
-    ) -> Result<audio::Decoder<Chips, Host>, Error> {
+    ) -> Result<audio::Decoder<Chips, Staged>, Error> {
         download::<audio::Decoder>(&self.model, device)
     }
 

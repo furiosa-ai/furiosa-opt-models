@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::checkpoint::{
-    self, Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer, transfer,
+    self, Checkpoint, Delta, Load, Quantization, Staged, Stored, Transfer, tree,
 };
 use crate::registry::erased::HostTensors;
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -21,7 +21,7 @@ pub(crate) struct Parameters<M: Transfer> {
 
 enum Weights<M: Transfer> {
     Storage(Arc<Checkpoint>),
-    Host(M::In<Host>),
+    Host(M::In<Staged>),
     Dram(M),
 }
 
@@ -29,7 +29,7 @@ type Read<M> = fn(
     &Checkpoint,
     &'static str,
     Option<Quantization>,
-) -> Result<<M as Transfer>::In<Storage>, Error>;
+) -> Result<<M as Transfer>::In<Stored>, Error>;
 
 impl<M: Transfer<In<Dram> = M>> Parameters<M> {
     pub(crate) fn new(
@@ -38,7 +38,7 @@ impl<M: Transfer<In<Dram> = M>> Parameters<M> {
         quantization: Option<Quantization>,
     ) -> Self
     where
-        M::In<Storage>: Load,
+        M::In<Stored>: Load,
     {
         Self {
             quantization,
@@ -83,10 +83,8 @@ impl<M: Transfer<In<Dram> = M>> Parameters<M> {
 
     pub(crate) fn to_host(&self, device: Option<&mut Device>) -> Result<Self, Error> {
         let host = match (&self.weights, device) {
-            (Weights::Storage(checkpoint), None) => {
-                transfer::stage::<M>(&self.stored(checkpoint)?)?
-            }
-            (Weights::Dram(_), Some(device)) => transfer::download::<M>(self.loaded()?, device)?,
+            (Weights::Storage(checkpoint), None) => tree::stage::<M>(&self.stored(checkpoint)?)?,
+            (Weights::Dram(_), Some(device)) => tree::download::<M>(self.loaded()?, device)?,
             _ => unreachable!("only a download needs a device"),
         };
         Ok(self.with(Weights::Host(host)))
@@ -94,14 +92,14 @@ impl<M: Transfer<In<Dram> = M>> Parameters<M> {
 
     pub(crate) fn to_device(&self, device: &mut Device) -> Result<Self, Error> {
         let tree = match &self.weights {
-            Weights::Storage(checkpoint) => transfer::load::<M>(&self.stored(checkpoint)?, device)?,
-            Weights::Host(host) => transfer::upload::<M>(host, device)?,
+            Weights::Storage(checkpoint) => tree::load::<M>(&self.stored(checkpoint)?, device)?,
+            Weights::Host(host) => tree::upload::<M>(host, device)?,
             Weights::Dram(_) => unreachable!("the parameters are on a device already"),
         };
         Ok(self.with(Weights::Dram(tree)))
     }
 
-    fn stored(&self, checkpoint: &Checkpoint) -> Result<M::In<Storage>, Error> {
+    fn stored(&self, checkpoint: &Checkpoint) -> Result<M::In<Stored>, Error> {
         (self.read)(checkpoint, self.scope, self.quantization)
     }
 
@@ -129,11 +127,11 @@ where
     ) -> Result<Self, Error> {
         match (&self.weights, device) {
             (Weights::Host(host), None) => {
-                let host = transfer::replace_host::<M>(host, &self.delta(updates)?)?;
+                let host = tree::replace_host::<M>(host, &self.delta(updates)?)?;
                 Ok(self.with(Weights::Host(host)))
             }
             (Weights::Dram(_), Some(device)) => {
-                let tree = transfer::replace::<M>(self.loaded()?, &self.delta(updates)?, device)?;
+                let tree = tree::replace::<M>(self.loaded()?, &self.delta(updates)?, device)?;
                 Ok(Self {
                     ownership: Arc::clone(&self.ownership),
                     ..self.with(Weights::Dram(tree))
@@ -158,7 +156,7 @@ where
         };
         // A rejected delta leaves weights intact, but a failed write or unwind can tear them.
         self.poisoned = true;
-        transfer::overwrite::<M>(tree, &delta, device)?;
+        tree::overwrite::<M>(tree, &delta, device)?;
         self.poisoned = false;
         Ok(())
     }

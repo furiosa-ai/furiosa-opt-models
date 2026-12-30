@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use crate::Error;
 use crate::checkpoint::codec::positive;
 use crate::checkpoint::load::{HostReader, Target, padded};
-use crate::checkpoint::transfer::Leaf;
+use crate::checkpoint::tree::Leaf;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
 

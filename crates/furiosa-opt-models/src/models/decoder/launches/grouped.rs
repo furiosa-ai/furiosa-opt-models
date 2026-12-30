@@ -2,7 +2,7 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Array, Cache, Call, Launches, Limits, Packed, Staged, run, words};
+use super::{Array, Cache, Call, Launches, Limits, Packed, Plan, run, words};
 use crate::Error;
 use crate::models::decoder::cache;
 use crate::models::{forward, viewed};
@@ -216,7 +216,7 @@ fn limits<Sliding: Group, Full: Group, const S: usize, const F: usize>() -> Limi
 fn stage<Sliding: Group, Full: Group, R: AxisName>(
     packed: &Packed<'_>,
     frequencies: &[&[f32]],
-) -> Vec<Staged> {
+) -> Vec<Plan> {
     let requests = packed.requests(0);
     let rows: Vec<_> = (requests.iter().enumerate())
         .flat_map(|(at, request)| (0..request.rows.len()).map(move |row| (at, row..row + 1)))
@@ -242,7 +242,7 @@ fn stage<Sliding: Group, Full: Group, R: AxisName>(
                 .chain(Full::arrays::<R>(packed, 1, runs))
                 .collect();
             let call = (runs.iter()).map(|(at, range)| requests[*at].rows.start + range.start);
-            Staged {
+            Plan {
                 rows: runs.to_vec(),
                 capacity: R::SIZE,
                 arrays,
@@ -329,7 +329,7 @@ fn longest<R: AxisName, P: AxisName>(rest: &[i32]) -> Array {
 }
 
 /// [`longest`] of both groups of a launch, whose passes are of `Own` rows and of `Global`.
-fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Staged) -> [Array; 2] {
+fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Plan) -> [Array; 2] {
     let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
         unreachable!("a launch reads the arrays of both groups");
     };
@@ -349,7 +349,7 @@ where
         limits::<MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>()
     }
 
-    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Staged>, Error> {
+    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Plan>, Error> {
         type Head = muse_glimmer::Head;
         let pairs = PairFrequencies::<Head>::unscaled::<Head>(muse_glimmer::THETA)?;
         let mut launches =
@@ -401,7 +401,7 @@ where
         limits::<GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>()
     }
 
-    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Staged>, Error> {
+    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Plan>, Error> {
         use gemma4::{full, sliding};
         let [own, global] = gemma4::THETA;
         let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;

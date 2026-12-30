@@ -5,7 +5,7 @@ use super::{
     request::{Request, Rows, Text},
 };
 use crate::Error;
-use crate::checkpoint::transfer::borrow;
+use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{

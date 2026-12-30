@@ -3,7 +3,7 @@
 use super::metadata::{self, Batch, Metadata};
 use super::{Clip, Image, rows};
 use crate::Error;
-use crate::checkpoint::{Checkpoint, Delta, Host, Load, Storage, Transfer, transfer};
+use crate::checkpoint::{Checkpoint, Delta, Load, Staged, Stored, Transfer, tree};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
@@ -87,9 +87,9 @@ impl Calls<Image> {
     pub(crate) const fn vision<E>() -> Self
     where
         E: multimodal::Vision + Transfer<In<Dram> = E> + Send + Sync + 'static,
-        E::In<Storage>: Load,
+        E::In<Stored>: Load,
         E::In<Delta>: Load,
-        E::In<Host>: Send + Sync + 'static,
+        E::In<Staged>: Send + Sync + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<VisionInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<VisionInput<'x, 's, E, E::LargeRows>, Output = ()>,
@@ -121,9 +121,9 @@ impl Calls<Clip> {
     pub(crate) const fn audio<E>() -> Self
     where
         E: multimodal::Audio + Transfer<In<Dram> = E> + Send + Sync + 'static,
-        E::In<Storage>: Load,
+        E::In<Stored>: Load,
         E::In<Delta>: Load,
-        E::In<Host>: Send + Sync + 'static,
+        E::In<Staged>: Send + Sync + 'static,
         for<'a> E::In<&'a Dram>: DeviceSend + Send + Sync,
         for<'a, 'x, 's> E::In<&'a Dram>: Module<AudioInput<'x, 's, E, E::SmallRows>, Output = ()>
             + Module<AudioInput<'x, 's, E, E::LargeRows>, Output = ()>,
@@ -238,7 +238,7 @@ where
     let y: Offsets<R> = alias(y, ..)?;
     let patches: LaunchTensor<R, E::Patch> = alias(&launch.input, ..)?;
     let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
-    let model = transfer::borrow::<E>(encoder);
+    let model = tree::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
     let mut state = E::VisionState::default();
     furiosa_opt_std::prelude::launch(forward, (device, &model, (input, &mut state)))
@@ -263,7 +263,7 @@ where
     let launch = Launch::new::<R, _>(device, items)?;
     let frames: LaunchTensor<R, E::Samples> = alias(&launch.input, ..)?;
     let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
-    let model = transfer::borrow::<E>(encoder);
+    let model = tree::borrow::<E>(encoder);
     let mut state = E::AudioState::default();
     furiosa_opt_std::prelude::launch(
         forward,

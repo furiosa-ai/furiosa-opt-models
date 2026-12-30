@@ -6,7 +6,7 @@ use super::{HostParameters, audio, condition, denoiser, parameters, text, video}
 use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::diffusion::minimax_h3::Inputs;
-use crate::checkpoint::transfer::{download, overwrite, replace, upload};
+use crate::checkpoint::tree::{download, overwrite, replace, upload};
 use crate::tensor::{Dtype, Tensor, device};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio as model_audio, denoiser::Denoiser, embeddings::Condition, video as model_video,

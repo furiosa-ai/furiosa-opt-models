@@ -65,7 +65,7 @@ impl<C: AxisName, Chips: M + 'static, T: Target<RawReader<bf16>>> Load for Wavef
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint::{Storage, Transfer, View, load_at, transfer};
+    use crate::checkpoint::{Stored, Transfer, View, load_at, tree};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
     use furiosa_opt_kernels::kernels::convolution::frames::{
@@ -110,11 +110,11 @@ mod tests {
                 stored(direction, [1, Channels::SIZE, TAPS]),
             ),
         ]);
-        let source = load_at::<<Waveform<Channels> as Transfer>::In<Storage>>(
+        let source = load_at::<<Waveform<Channels> as Transfer>::In<Stored>>(
             View::from_tensors(&tensors),
             "conv_post",
         );
-        transfer::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
+        tree::load::<Waveform<Channels>>(&source.unwrap(), device).unwrap()
     }
 
     /// Every tap in isolation checks orientation, stereo order, slice seams, and both padded

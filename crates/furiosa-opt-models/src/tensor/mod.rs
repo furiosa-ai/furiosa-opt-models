@@ -22,7 +22,7 @@ pub use dtype::Dtype;
 pub(crate) use dtype::dtype;
 pub use placement::VisibleChips;
 pub(crate) use rows::Rows;
-pub(crate) use transfer::{Running, copy_buffers};
+pub(crate) use transfer::{Running, block_on, copy_buffers};
 pub use transfer::{ToDevice, ToHost, copy, to_device, to_host};
 
 use std::fmt;

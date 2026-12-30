@@ -14,7 +14,7 @@ use furiosa_opt_std::prelude::*;
 use super::online::QuantizedSource;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, padded};
-use crate::checkpoint::transfer::Leaf;
+use crate::checkpoint::tree::Leaf;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 
 // Scaled in [output, input] order
