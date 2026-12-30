@@ -38,7 +38,6 @@ pub(crate) struct MediaEncoderExecutor {
     next_group: AtomicUsize,
     processor: Arc<Gemma4MediaProcessor>,
     topology: ModelTopology,
-    max_rows: usize,
     limits: RequestLimits,
     preprocessing: Arc<Semaphore>,
     accepting: Arc<AtomicBool>,
@@ -130,7 +129,6 @@ impl MediaEncoderExecutor {
         let processor = Arc::new(Gemma4MediaProcessor::load(&snapshot)?);
         let accepting = Arc::new(AtomicBool::new(true));
         let mut workers = Vec::with_capacity(model.data_parallel);
-        let mut max_rows = None;
         for group in 0..model.data_parallel {
             let group_chips = placement.group_chips(group)?.to_vec();
             let (commands, receiver) = mpsc::channel(ENCODE_QUEUE_CAP);
@@ -168,25 +166,12 @@ impl MediaEncoderExecutor {
                         model.alias
                     ))
                 })?;
-            let group_max_rows = startup.map_err(|error| {
+            startup.map_err(|error| {
                 ServeError::ModelUnavailable(format!(
                     "model {:?} encoder DP group {group}: {error}",
                     model.alias
                 ))
             })?;
-            if group_max_rows == 0 {
-                return Err(ServeError::ModelUnavailable(format!(
-                    "model {:?} encoder DP group {group} declared a zero row limit",
-                    model.alias
-                )));
-            }
-            if max_rows.is_some_and(|limit| limit != group_max_rows) {
-                return Err(ServeError::ModelUnavailable(format!(
-                    "model {:?} encoder DP groups declared inconsistent row limits",
-                    model.alias
-                )));
-            }
-            max_rows = Some(group_max_rows);
             healthy.store(true, Ordering::Release);
             workers.push(MediaGroupHandle {
                 commands,
@@ -194,19 +179,18 @@ impl MediaEncoderExecutor {
                 stopped: stopped_receiver,
             });
         }
-        let max_rows = max_rows.ok_or_else(|| {
-            ServeError::Config(format!(
+        if workers.is_empty() {
+            return Err(ServeError::Config(format!(
                 "model {:?} must load at least one media encoder group",
                 model.alias
-            ))
-        })?;
+            )));
+        }
         Ok(Arc::new(Self {
             alias: model.alias,
             workers,
             next_group: AtomicUsize::new(0),
             processor,
             topology,
-            max_rows,
             limits: limits.clone(),
             preprocessing: Arc::new(Semaphore::new(limits.media_workers)),
             accepting,
@@ -254,7 +238,7 @@ impl EncodeExecutor for MediaEncoderExecutor {
             accepts: vec![Modality::Image, Modality::Audio, Modality::Video],
             generates: Vec::new(),
             context_window: 0,
-            max_rows: self.max_rows,
+            max_rows: self.limits.max_batch_items,
             topologies: vec![self.topology],
             fixed_chips: None,
             sampler: Vec::new(),
@@ -318,7 +302,7 @@ fn run_media_group(
     snapshot: CheckpointSnapshot,
     chips: Vec<u8>,
     commands: mpsc::Receiver<MediaCommand>,
-    ready: std_mpsc::SyncSender<Result<usize, String>>,
+    ready: std_mpsc::SyncSender<Result<(), String>>,
     healthy: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Sender<bool>,
     devices: crate::devices::Devices,
@@ -339,12 +323,7 @@ fn run_media_group(
             return;
         }
     };
-    let max_rows = state.encoder.max_rows();
-    if max_rows == 0 {
-        let _ = ready.send(Err("media encoder declared a zero row limit".into()));
-        return;
-    }
-    if ready.send(Ok(max_rows)).is_err() {
+    if ready.send(Ok(())).is_err() {
         return;
     }
     healthy.store(true, Ordering::Release);

@@ -22,6 +22,7 @@ pub struct TaskCapabilitySpec {
     #[serde(default)]
     pub generates: Vec<Modality>,
     pub context_window: usize,
+    /// Maximum input units per task call: decoder rows, encoding items, or pipeline requests.
     pub max_rows: usize,
     #[serde(default)]
     pub topologies: Vec<ModelTopology>,
@@ -32,7 +33,7 @@ pub struct TaskCapabilitySpec {
     pub sampler: Vec<SamplerFeature>,
 }
 
-/// One model task's declared input, output, context, and compiled-shape limits.
+/// One model task's declared inputs, outputs, context and task-call limits.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(try_from = "TaskCapabilitySpec")]
 pub struct TaskCapabilities {
@@ -69,6 +70,7 @@ impl TaskCapabilities {
         self.context_window
     }
 
+    /// Maximum decoder rows, encoding items or pipeline requests in one task call.
     pub const fn max_rows(&self) -> usize {
         self.max_rows
     }

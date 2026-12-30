@@ -102,6 +102,12 @@ impl ServeError {
     }
 }
 
+impl From<furiosa_opt_std::Error> for ServeError {
+    fn from(error: furiosa_opt_std::Error) -> Self {
+        Self::Device(error.to_string())
+    }
+}
+
 impl From<furiosa_opt_models::Error> for ServeError {
     fn from(error: furiosa_opt_models::Error) -> Self {
         match error {

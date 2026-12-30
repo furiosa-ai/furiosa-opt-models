@@ -51,8 +51,8 @@ impl H3DenoiseSchedule {
     ) -> Result<Self, ServeError> {
         let seed = request_seed.unwrap_or_else(|| rand::rng().next_u64());
         let shifts = pipeline.shifts();
-        let video_shift = checked_shift(shifts[0], "video")?;
-        let audio_shift = checked_shift(shifts[1], "audio")?;
+        let video_shift = checked_shift(f64::from(shifts[0]), "video")?;
+        let audio_shift = checked_shift(f64::from(shifts[1]), "audio")?;
         let audio_values = H3Input::T2VA_AUDIO_ROWS[0] * H3Input::T2VA_AUDIO_ROWS[1];
         let video_latent_values = H3Input::T2VA_VIDEO_LATENT_SHAPE.into_iter().product();
         let (video_noise, audio_noise) = tokio::task::spawn_blocking(move || {

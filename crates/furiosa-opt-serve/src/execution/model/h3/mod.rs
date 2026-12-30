@@ -34,6 +34,7 @@ impl VideoPipelineInstance {
         let output = model
             .text()
             .forward(device, &tokens)
+            .await
             .map_err(io::Error::other)?;
         let positions = H3LatentLayout::positions_for_tokens(tokens.shape()[0])?;
         let bytes = positions
