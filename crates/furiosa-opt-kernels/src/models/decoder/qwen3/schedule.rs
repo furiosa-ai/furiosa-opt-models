@@ -195,7 +195,7 @@ pub type RowScaled = channel_fp8::Layer<RowSpec, EPSILON>;
 /// of 128. A load folds each output row's blocks into the row's largest scale, and a launch scales a
 /// token's activation once.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RowSpec;
+pub struct RowSpec;
 
 impl channel_fp8::Spec for RowSpec {
     type Size = Of<CONFIG>;

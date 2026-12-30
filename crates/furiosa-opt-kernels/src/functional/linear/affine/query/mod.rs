@@ -74,7 +74,6 @@ mod tests {
 
     use crate::functional::F32;
     use crate::tensor::live::{self, Live};
-    use crate::tensor::quantization::{self, Cancelled};
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use core::marker::PhantomData;

@@ -116,7 +116,7 @@ pub type TokenScaled = channel_fp8::Layer<TokenSpec, EPSILON>;
 /// Llama 3.1 8B's E4M3 weights with one scale per output channel, over activations that quantize per
 /// token at run time.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TokenSpec;
+pub struct TokenSpec;
 
 impl channel_fp8::Spec for TokenSpec {
     type Size = Of<CONFIG>;
@@ -222,7 +222,7 @@ pub type Tiled = restored::Layer<TiledSpec, EPSILON>;
 /// A slice multiplies few inputs for many outputs, so that a row lands in few slices and fills
 /// little of their registers.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TiledSpec;
+pub struct TiledSpec;
 
 impl restored::Config<EPSILON> for TiledSpec {
     type Size = Of<CONFIG>;

@@ -92,9 +92,6 @@ type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity>;
 type LayerWork<'a, S> =
     paged::Context<'a, Sequences, KvHeads, Groups<S>, Head, Waves<S>, Windows<S>, Capacity>;
 
-/// What a layer-stack entrypoint reads of a launch's paged attention.
-pub(crate) type Work<S> = paged::Work<Sequences, KvHeads, Groups<S>, Head, Waves<S>, Windows<S>>;
-
 /// What a launch's layers read beside their weights and its hidden rows.
 pub(crate) struct Launch<'a, S: Axes> {
     /// The live rows.

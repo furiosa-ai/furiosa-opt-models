@@ -32,7 +32,7 @@ use crate::modules::language::Greedy;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
 use crate::tensor::memory::{Depth, Dram, Transfer};
-use crate::tensor::{Chip, Parameter, live};
+use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -171,6 +171,7 @@ pub(crate) const fn tiles<const C: Config>() -> usize {
 mod tests {
     use super::*;
     use crate::functional::attention::table::FIELDS;
+    use crate::tensor::live;
 
     /// A call of a model's rows, each attending its whole compiled context, plans within the tiles
     /// the model's launch work is compiled for, under either tiling.

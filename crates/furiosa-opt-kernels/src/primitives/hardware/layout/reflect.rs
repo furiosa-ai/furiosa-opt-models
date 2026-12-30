@@ -70,7 +70,7 @@ impl<L: AxisFactor, F: Count + 'static, const KIND: PaddingKind> AxisFactor
 
 /// `AxisName` carrying the static size of any mapping `E`, usable as a `Count` factor.
 #[derive(Clone, Debug)]
-pub struct SizeOf<E>(PhantomData<E>);
+pub(crate) struct SizeOf<E>(PhantomData<E>);
 
 impl<E: M + 'static> AxisName for SizeOf<E> {
     const NAME: Ident = Ident::new("SizeOf");

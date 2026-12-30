@@ -19,7 +19,6 @@ mod tests {
     use crate::functional::normalization::span::Spill;
     use crate::functional::normalization::tests::random;
     use crate::tensor::live::{self, tests::count};
-    use crate::tensor::quantization::Scaled;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

@@ -1,7 +1,6 @@
 //! What a primitive runs on: the engine that carries its values, and a device's Tensor Units.
 
 use core::marker::{ConstParamTy, PhantomData};
-use core::mem::transmute;
 
 use furiosa_opt_std::prelude::*;
 
@@ -36,18 +35,5 @@ pub struct Prefix<Row>(pub usize, PhantomData<fn() -> Row>);
 impl<Row> Prefix<Row> {
     pub const fn new(count: usize) -> Self {
         Self(count, PhantomData)
-    }
-}
-
-/// The context of the Tensor Unit `T` of `device`, for a pass that runs on either.
-pub(crate) fn unit<const T: Tu>(device: &mut Device) -> &mut TuContext<T> {
-    // SAFETY: each arm is taken where `T` is its unit, so the type it names is its own.
-    unsafe {
-        match T {
-            Tu::Main => {
-                transmute::<&mut TuContext<{ Tu::Main }>, &mut TuContext<T>>(&mut device.main)
-            }
-            Tu::Sub => transmute::<&mut TuContext<{ Tu::Sub }>, &mut TuContext<T>>(&mut device.sub),
-        }
     }
 }

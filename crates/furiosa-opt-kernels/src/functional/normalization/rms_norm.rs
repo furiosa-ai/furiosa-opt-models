@@ -167,7 +167,6 @@ mod tests {
     };
 
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
-    use crate::tensor::live::Live;
     use crate::tests::DEVICE;
     use crate::{functional::normalization::RmsNorm, tensor::Parameter};
 

@@ -26,7 +26,7 @@ use crate::functional::linear::nvfp4::tiled;
 use crate::functional::linear::restore;
 use crate::functional::normalization::RmsNorm;
 use crate::functional::rotary::Rotary;
-use crate::models::decoder::schedule::serve::{self, Axes, SCALE};
+use crate::models::decoder::schedule::serve::{Axes, SCALE};
 use crate::models::decoder::{Head, KvHeads};
 use crate::modules::attention::{Cached, Projection};
 use crate::modules::feedforward::glu::Glu;
@@ -82,7 +82,7 @@ pub trait Config<const EPSILON: usize>: Sized + 'static {
 }
 
 /// [`Spec`] adapter for an NVFP4 decoder implementing [`Config`].
-pub(crate) struct Restored<C, const EPSILON: usize>(PhantomData<fn() -> C>);
+pub struct Restored<C, const EPSILON: usize>(PhantomData<fn() -> C>);
 
 type QueryB<C, const E: usize> = m![
     { <Restored<C, E> as Spec>::QueryOut },
@@ -218,10 +218,6 @@ pub(crate) type Layer<C, const E: usize, X = Dram> = PreNorm<
 >;
 
 pub(crate) type Stack<C, const L: usize, const E: usize> = Layer<C, E, (Depth<L>, Dram)>;
-
-/// The body of `DEPTH` layers: the embedding, the layers stacked leaf by leaf and the final norm.
-pub(crate) type Body<C, const DEPTH: usize, const E: usize> =
-    serve::DecoderBody<<C as Config<E>>::Size, Stack<C, DEPTH, E>, E>;
 
 /// The output projection's weights, which the attention before it loads into their place once its
 /// last history read is in flight: the scores that follow need no transfer.
