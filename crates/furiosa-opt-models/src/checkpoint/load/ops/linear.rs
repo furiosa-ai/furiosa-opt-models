@@ -3,9 +3,7 @@
 use std::marker::PhantomData;
 
 use furiosa_opt_kernels::functional::activation::swiglu;
-use furiosa_opt_kernels::functional::linear::modulation::{
-    HeadModulation, Modulations, ShiftScale,
-};
+use furiosa_opt_kernels::functional::linear::modulation::{HeadModulation, ShiftScale};
 use furiosa_opt_kernels::functional::linear::split::{
     Embedding, Frequency, Precise, Sides, Stacked, TimeEmbedding,
 };
@@ -16,7 +14,6 @@ use furiosa_opt_kernels::tensor::quantization::{
     Activations, ProjectionPart, Quantization, ScalePoint, Scaled, Shape,
 };
 use furiosa_opt_std::prelude::*;
-use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
@@ -173,67 +170,6 @@ fn widened_reader<R: AxisName, C: M + 'static>(
     Ok(bias.map(widened).replicated::<C, _>())
 }
 
-fn shares<W: AxisName, L: AxisName, Chips: M, V: Copy + Default + Send + Sync>(
-    stored: &[V],
-    row: usize,
-) -> Vec<V> {
-    const {
-        assert!(
-            W::SIZE > 0 && L::SIZE > 0 && (L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE)
-        );
-    }
-    let part = L::SIZE * row;
-    let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
-    let mut out = vec![V::default(); Chips::SIZE * chip_len];
-    if chip_len == 0 {
-        return out;
-    }
-    out.par_chunks_exact_mut(chip_len)
-        .enumerate()
-        .for_each(|(chip, dst)| {
-            let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
-            for (src, to) in stored
-                .chunks_exact(W::SIZE * row)
-                .zip(dst.chunks_exact_mut(part))
-            {
-                to.copy_from_slice(&src[start..][..part]);
-            }
-        });
-    out
-}
-
-fn modulation_weight<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>, Error> {
-    let (name, (dtype, stored)) = loader.header()?;
-    let shape = [Modulations::<W>::SIZE, In::SIZE];
-    if !matches!(dtype, Dtype::Bf16 | Dtype::F32) || stored != shape {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("{dtype} of shape {stored:?}, the leaf holds BF16 of shape {shape:?}"),
-        });
-    }
-    let stored = loader.stored(&name);
-    Ok(Reader::new(move || {
-        let view = stored.view();
-        let weight = view.bf16(&name)?;
-        let rows = shares::<W, L, Chips, u8>(&weight, In::SIZE * size_of::<bf16>());
-        TensorView::packed(rows).map_err(|reason| Error::InvalidData {
-            name: name.clone(),
-            reason,
-        })
-    }))
-}
-
-fn modulation_bias<W: AxisName, Chips: M + 'static, L: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>, Error> {
-    let bias = loader.floats(&[Modulations::<W>::SIZE])?;
-    Ok(bias
-        .map(|bias| widened(shares::<W, L, Chips, f32>(&bias, 1)))
-        .host())
-}
-
 // modulation::HeadModulation
 
 impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M + 'static, T, B> Load
@@ -259,7 +195,8 @@ where
     }
 }
 
-fn tiled_blocks_reader<I: AxisName, O: AxisName>(
+/// An NVFP4 weight's scales, one for each 16 inputs of an output.
+pub(in crate::checkpoint::load) fn block_scales<I: AxisName, O: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
     let shape = [O::SIZE, I::SIZE / 16];
@@ -294,9 +231,8 @@ where
             let mut children = Children::default();
             let codes =
                 children.ask(l.field("codes", "weight", |l| l.leaf(nvfp4_codes::<Chip, I, O>)))?;
-            let scales = children.ask(l.field("scales", "weight_scale", |l| {
-                l.leaf(tiled_blocks_reader::<I, O>)
-            }))?;
+            let scales = children
+                .ask(l.field("scales", "weight_scale", |l| l.leaf(block_scales::<I, O>)))?;
             let extra = children.ask(l.field("extra", "", |l| l.leaf(tiled_scale_reader)))?;
             let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
             Ok(Self {

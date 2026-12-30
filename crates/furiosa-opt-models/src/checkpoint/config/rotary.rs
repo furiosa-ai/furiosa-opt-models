@@ -5,9 +5,10 @@
 //! `rope_scaling`. Two spellings of one value must agree.
 
 use super::{Refusal, fixed, parse, positive};
+use furiosa_opt_kernels::functional::activation::elementwise::multiply::Temperature;
 use furiosa_opt_kernels::functional::rotary::PairFrequencies;
 use furiosa_opt_std::prelude::AxisName;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{f64::consts::TAU, fmt::Debug, num::NonZeroUsize};
 
@@ -16,6 +17,7 @@ use std::{f64::consts::TAU, fmt::Debug, num::NonZeroUsize};
 pub(crate) struct Rotary {
     theta: f64,
     scaling: Scaling,
+    temperature: Option<Temperature>,
 }
 
 /// The rescaling of a spectrum's frequencies, as `rope_type` names it.
@@ -75,7 +77,7 @@ struct Parameters {
     mscale: Option<f64>,
     mscale_all_dim: Option<f64>,
     truncate: Option<bool>,
-    llama_4_scaling_beta: Option<IgnoredAny>,
+    llama_4_scaling_beta: Option<f64>,
 }
 
 impl Rotary {
@@ -102,6 +104,15 @@ impl Rotary {
     /// Refuses a rescaled spectrum.
     pub(crate) fn unscaled(self) -> Result<Self, Refusal> {
         fixed("rope_scaling", self.scaling, Scaling::Default).map(|()| self)
+    }
+
+    pub(crate) fn theta(self) -> f64 {
+        self.theta
+    }
+
+    /// The factor of each query by its position, where the model scales queries.
+    pub(crate) fn temperature(self) -> Option<Temperature> {
+        self.temperature
     }
 
     /// The frequency of each pair of a `Head`-wide head and the amplitude of its rotations.
@@ -176,11 +187,6 @@ impl Document {
             ));
         }
         let read: Parameters = parse(&Value::Object(fields.clone()))?;
-        if read.llama_4_scaling_beta.is_some() {
-            return Err(Refusal::Unsupported(
-                "llama_4_scaling_beta: the model scales no query by its position".into(),
-            ));
-        }
         let theta = agree("rope_theta", read.rope_theta, self.rope_theta)?
             .ok_or_else(|| Refusal::Invalid("missing field `rope_theta`".into()))?;
         let fraction = agree(
@@ -216,6 +222,20 @@ impl Document {
             })?;
             Ok(original.get() as f64)
         };
+        let temperature = match read.llama_4_scaling_beta {
+            None => None,
+            Some(beta) if (beta as f32).is_finite() => Some(Temperature {
+                beta: beta as f32,
+                original: original.ok_or_else(|| {
+                    Refusal::Invalid("missing field `original_max_position_embeddings`".into())
+                })?,
+            }),
+            Some(beta) => {
+                return Err(Refusal::Invalid(format!(
+                    "llama_4_scaling_beta: found {beta}, expected a finite FP32"
+                )));
+            }
+        };
         let scaling = match kind.as_str() {
             "default" => Scaling::Default,
             "linear" => Scaling::Linear {
@@ -240,6 +260,7 @@ impl Document {
         Ok(Rotary {
             theta: positive("rope_theta", theta)?,
             scaling,
+            temperature,
         })
     }
 }
@@ -447,10 +468,6 @@ mod tests {
             (
                 json!({"rope_parameters": {"full_attention": {"rope_theta": 1e4}}}),
                 "rope_parameters",
-            ),
-            (
-                nested(yarn(), json!({"llama_4_scaling_beta": 0.1}), 1e9),
-                "llama_4_scaling_beta",
             ),
         ] {
             match Rotary::read(&document) {

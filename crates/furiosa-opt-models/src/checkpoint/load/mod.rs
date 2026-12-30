@@ -280,3 +280,20 @@ impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS>
         Self
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::Source;
+    use furiosa_opt_std::prelude::*;
+
+    /// What a leaf of one layer reads from its checkpoint, every chip's values in turn.
+    pub(super) fn values<D: MaterializableScalar, C: M + 'static, E: M + 'static>(
+        leaf: &Source<D, C, E>,
+    ) -> Vec<D> {
+        let [Some(read)] = leaf.layers() else {
+            panic!("a full load of one layer reads one image");
+        };
+        let host: HostTensor<D, m![{ C }, { E }]> = read.read().unwrap().try_into().unwrap();
+        host.into_vec()
+    }
+}

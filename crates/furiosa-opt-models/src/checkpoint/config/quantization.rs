@@ -1,6 +1,6 @@
 //! The quantization a checkpoint's `quantization_config` declares for its projections.
 //!
-//! Only the three schemes a served model stores are read; every other one is unsupported.
+//! Only the schemes a served model stores are read; every other one is unsupported.
 
 use super::{Refusal, fixed, parse};
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
@@ -106,16 +106,16 @@ impl QuantConfig {
 
 impl Declared {
     fn fp8(&mut self) -> Result<QuantConfig, Refusal> {
-        fixed(
-            "activation_scheme",
-            self.activation_scheme.as_deref(),
-            Some("dynamic"),
-        )?;
-        fixed(
-            "weight_block_size",
-            self.weight_block_size,
-            Some([BLOCK; 2]),
-        )?;
+        let (quantization, block) = match self.activation_scheme.as_deref() {
+            Some("dynamic") => (Quantization::FP8_BLOCK, Some([BLOCK; 2])),
+            Some("static") => (Quantization::Fp8Tensor, None),
+            other => {
+                return Err(Refusal::Unsupported(format!(
+                    "activation_scheme: found {other:?}, expected dynamic or static"
+                )));
+            }
+        };
+        fixed("weight_block_size", self.weight_block_size, block)?;
         fixed("dequantize", self.dequantize, false)?;
         fixed("kv_cache_scheme", self.kv_cache_scheme.take(), None)?;
         let excluded = [
@@ -123,7 +123,7 @@ impl Declared {
             self.modules_to_not_convert.take(),
         ];
         Ok(QuantConfig {
-            quantization: Quantization::FP8_BLOCK,
+            quantization,
             excluded: excluded.into_iter().flatten().flatten().collect(),
             kv_cache: false,
         })
@@ -174,23 +174,27 @@ impl Declared {
     }
 
     fn modelopt(&mut self) -> Result<QuantConfig, Refusal> {
-        fixed(
-            "quant_algo",
-            self.quant_algo.as_deref(),
-            Some("W4A16_NVFP4"),
-        )?;
-        let weights = Values {
+        let values = Values {
             group_size: Some(16),
             ..Values::floats(4, false, "tensor_group")
         };
-        self.groups(weights, None)?;
+        let (activations, inputs) = match self.quant_algo.as_deref() {
+            Some("W4A16_NVFP4") => (Activations::Bf16, None),
+            Some("NVFP4") => (Activations::Fp4, Some(values.clone())),
+            other => {
+                return Err(Refusal::Unsupported(format!(
+                    "quant_algo: found {other:?}, expected W4A16_NVFP4 or NVFP4"
+                )));
+            }
+        };
+        self.groups(values, inputs)?;
         let cache = Values::floats(8, false, "tensor");
         let declared = self.kv_cache_scheme.take();
         if let Some(found) = &declared {
             fixed("kv_cache_scheme", found.clone().implied(&cache), cache)?;
         }
         Ok(QuantConfig {
-            quantization: Quantization::nvfp4(Activations::Bf16, ScalePoint::Late),
+            quantization: Quantization::nvfp4(activations, ScalePoint::Late),
             excluded: self.ignore.take().unwrap_or_default(),
             kv_cache: declared.is_some(),
         })
@@ -324,7 +328,7 @@ mod tests {
             (
                 &fp8,
                 "/activation_scheme",
-                json!("static"),
+                json!("none"),
                 "activation_scheme",
             ),
             (
@@ -371,7 +375,7 @@ mod tests {
                 json!(["Conv2d"]),
                 "config_groups.group_0.targets",
             ),
-            (&nvfp4, "/quant_algo", json!("NVFP4"), "quant_algo"),
+            (&nvfp4, "/quant_algo", json!("INT4_AWQ"), "quant_algo"),
             (
                 &nvfp4,
                 &format!("{weights}/group_size"),

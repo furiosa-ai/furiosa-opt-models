@@ -89,6 +89,7 @@ type Heads<Count, Width, Head, Norm> = decoder::HeadNorm<
 
 /// Values projected by the key weight, under which their projection loads.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ByKey<Heads>(pub Heads);
 
 impl<Args, Heads: Module<Args>> Module<Args> for ByKey<Heads> {
@@ -157,6 +158,7 @@ pub type Model = Gemma4ForCausalLM<
 
 /// The checkpoint's language model.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ForCausalLM<Tree = Model>(pub Tree);
 
 /// A launch takes every row through the tree at once.

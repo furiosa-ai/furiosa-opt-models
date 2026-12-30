@@ -4,10 +4,10 @@ use super::launch::{Call, Calls, Constants, Root};
 use super::metadata::{self, Metadata};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, View};
+use crate::checkpoint::{self, Checkpoint, View, config};
 use crate::models::{self, Moves};
 use crate::registry::{self, Candidate, erased::HostTensors};
-use crate::tensor::{Dtype, Tensor, device, host};
+use crate::tensor::{Tensor, device, host};
 use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_std::prelude::Device;
 use std::borrow::{Borrow, BorrowMut};
@@ -66,7 +66,7 @@ impl<const K: Kind> Model<K, host::Storage> {
                 architecture: listed.architecture,
                 size: listed.size,
                 precision: checkpoint::precision(source)?,
-                kv_cache: Dtype::Bf16,
+                kv_cache: calls.kv_cache,
                 chips: listed.chips,
                 window,
                 rows,
@@ -85,7 +85,11 @@ impl<const K: Kind> Model<K, host::Storage> {
                 spec,
                 listed,
                 batch_invariant: options.batch_invariant,
-                root: (calls.open)(checkpoint.clone(), listed.scope, options.quantization),
+                root: (calls.open)(
+                    config::decoder::nested(checkpoint.clone())?,
+                    listed.scope,
+                    options.quantization,
+                ),
                 constants: None,
             };
             Ok(Self::from_kind(decoding, Decoding::MOVES))
@@ -331,6 +335,7 @@ mod tests {
     use crate::models::decoder::adapters::SLOTS;
     use crate::models::decoder::{AdapterLimits, cache};
     use crate::registry::erased::Erased;
+    use crate::tensor::Dtype;
     use furiosa_opt_kernels::models::decoder::RANK;
     use furiosa_opt_std::prelude::Topology;
     use serde_json::{Value, json};

@@ -21,6 +21,7 @@ use crate::models::decoder;
 use crate::modules::attention;
 use crate::modules::{language, transformer};
 use crate::tensor::cache::Blocks;
+use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
     Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
 };
@@ -110,7 +111,8 @@ pub type Gemma4ForCausalLM<
     Head,
 >;
 
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ScaledEmbedding<Table, Scale> {
     pub table: Table,
     pub scale: Scale,
@@ -243,7 +245,8 @@ pub mod full {
 
 /// The sliding and the full attention layers, each kind in checkpoint order: a full layer follows
 /// each equal run of sliding ones.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Layers<Sliding, Full> {
     pub sliding: Sliding,
     pub full: Full,
@@ -316,7 +319,8 @@ where
     }
 }
 
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ScaledLayer<Layer, Scale> {
     pub layer: Layer,
     pub scale: Scale,

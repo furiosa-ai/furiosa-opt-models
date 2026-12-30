@@ -294,7 +294,7 @@ pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
 #[derive(Debug, DeviceSend, Transfer)]
-#[transfer(flatten)]
+#[transfer(manual)]
 pub struct HeadNorm<Heads, Norm> {
     pub heads: Heads,
     pub norm: Norm,

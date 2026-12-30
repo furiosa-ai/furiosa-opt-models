@@ -11,6 +11,7 @@ pub(crate) mod media;
 pub(crate) mod minimax_h3;
 pub(crate) mod quantization;
 pub(crate) mod rotary;
+pub(crate) mod windowed;
 
 use crate::Error;
 use serde::de::DeserializeOwned;

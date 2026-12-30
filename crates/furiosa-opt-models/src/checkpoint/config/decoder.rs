@@ -3,11 +3,12 @@
 use super::quantization::QuantConfig;
 use super::{Refusal, fixed, parse, rotary::Rotary};
 use crate::Error;
-use crate::checkpoint::View;
+use crate::checkpoint::{Checkpoint, View};
 use furiosa_opt_kernels::models::decoder::{self, Head};
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 
 pub(crate) struct Config {
     pub(crate) epsilon: usize,
@@ -103,6 +104,8 @@ impl Config {
         }
         let spectrum = Rotary::read(document)?;
         spectrum.bind::<Head>()?;
+        let tempered = spectrum.temperature().is_some();
+        fixed("llama_4_scaling_beta", tempered, C.tempered)?;
         match self.rotary {
             Spectrum::Unscaled => spectrum.unscaled().map(drop),
             Spectrum::Configured => Ok(()),
@@ -173,6 +176,48 @@ impl Projections {
             .and_then(|()| fixed("kv_cache_scheme", declared.kv_cache, kv_cache))
             .map_err(|refusal| refusal.at(DECLARED))
     }
+}
+
+/// The language model's fields: a nested `text_config`, which takes the whole model's quantization
+/// and tying where it names none, else the document.
+pub(crate) fn language(document: &Value) -> Result<Cow<'_, Value>, Refusal> {
+    let mut text = match document.get("text_config") {
+        None | Some(Value::Null) => return Ok(Cow::Borrowed(document)),
+        Some(Value::Object(text)) => text.clone(),
+        Some(other) => {
+            return Err(Refusal::Invalid(format!(
+                "text_config: expected an object, found {other}"
+            )));
+        }
+    };
+    for field in ["quantization_config", "tie_word_embeddings"] {
+        let outer = document.get(field).filter(|value| !value.is_null());
+        let inner = text.get(field).filter(|value| !value.is_null());
+        if let (Some(outer), None) = (outer, inner) {
+            text.insert(field.to_owned(), outer.clone());
+        }
+    }
+    Ok(Cow::Owned(Value::Object(text)))
+}
+
+/// `checkpoint` with its [`language`] fields as its config: untied where a nested one declares no
+/// tying, as its class defaults.
+pub(crate) fn nested(mut checkpoint: Checkpoint) -> Result<Checkpoint, Error> {
+    const NAME: &str = "config.json";
+    let Some(config) = checkpoint.configs.get_mut(NAME) else {
+        return Ok(checkpoint);
+    };
+    let text = match language(config).map_err(|refusal| refusal.at(NAME))? {
+        Cow::Borrowed(_) => return Ok(checkpoint),
+        Cow::Owned(mut text) => {
+            if let Some(fields) = text.as_object_mut() {
+                fields.entry("tie_word_embeddings").or_insert(false.into());
+            }
+            text
+        }
+    };
+    *config = text;
+    Ok(checkpoint)
 }
 
 #[cfg(test)]

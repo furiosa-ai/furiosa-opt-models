@@ -1,0 +1,284 @@
+//! Mistral-NeMo on two chips.
+//!
+//! A launch attends one prompt chunk, or rows that each attend alone over their history.
+
+use super::{Array, Call, Launches, Limits, Packed, Request, Staged, run, words};
+use crate::Error;
+use crate::models::decoder::cache;
+use crate::models::{forward, viewed};
+use crate::tensor::{Dtype, Tensor, alias};
+use furiosa_opt_kernels::functional::attention::full::paged::{
+    self, Items, ReachRows, Tiling, Waves, WideTime128,
+};
+use furiosa_opt_kernels::functional::rotary::Rotation;
+use furiosa_opt_kernels::models::decoder::mistral::nemo::{
+    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, ForCausalLM, Input, LocalKvHeads, MaxRows,
+    THETA, Wide,
+};
+use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
+use furiosa_opt_kernels::tensor::cache::Block;
+use furiosa_opt_kernels::{Module, Scheduled};
+use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::DeviceOutput;
+use std::io;
+use std::ops::Range;
+
+/// Positions a prompt chunk reaches at most.
+const REACH: usize = AttnWindows::SIZE * 512;
+
+/// Positions a row that attends alone reaches at most: a wave holds one row of as many keys.
+const WINDOW: usize = 32768;
+
+/// Block IDs a row reads in one run.
+const RUN: usize = 16;
+
+/// One launch's rows.
+#[derive(Debug, PartialEq)]
+enum Work {
+    /// All rows of request `.0`, as one prompt chunk.
+    Chunk(usize),
+    /// Rows that attend alone: a request and a range of its rows.
+    Alone(Vec<(usize, Range<usize>)>),
+}
+
+impl Work {
+    /// The launches of `requests`, given as their rows and cached positions.
+    fn split(requests: impl IntoIterator<Item = (usize, usize)>, tiling: Tiling) -> Vec<Self> {
+        let (mut chunks, mut alone) = (Vec::new(), Vec::new());
+        let (mut group, mut rows, mut longest) = (Vec::new(), 0, 0);
+        for (at, (len, cached)) in requests.into_iter().enumerate() {
+            if len > 1 && cached + len <= REACH && tiling == Tiling::Adaptive {
+                chunks.push(Self::Chunk(at));
+                continue;
+            }
+            let mut start = 0;
+            while start < len {
+                longest = longest.max(cached + len);
+                let room = Self::most(longest).saturating_sub(rows);
+                if room == 0 {
+                    alone.push(Self::Alone(std::mem::take(&mut group)));
+                    (rows, longest) = (0, 0);
+                    continue;
+                }
+                let end = len.min(start + room);
+                group.push((at, start..end));
+                rows += end - start;
+                start = end;
+            }
+        }
+        if !group.is_empty() {
+            alone.push(Self::Alone(group));
+        }
+        chunks.append(&mut alone);
+        chunks
+    }
+
+    /// The rows of at most `keys` keys that a launch's 64 waves hold.
+    fn most(keys: usize) -> usize {
+        Wide::SIZE * REACH / keys.next_power_of_two().max(REACH)
+    }
+}
+
+type Packing = paged::Packing<f8e4m3>;
+
+/// The work items of `rows`, each a launch row's cached positions and its request's blocks.
+fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling) -> Packing {
+    let (mut segments, mut ids) = (Vec::new(), Vec::<i32>::new());
+    for (row, (cached, blocks)) in rows.into_iter().enumerate() {
+        let blocks = &blocks[..(cached + 1).div_ceil(Block::SIZE)];
+        segments.push([row, 1, cached, ids.len(), blocks.len()].map(|field| field as i32));
+        ids.extend(blocks.iter().map(|&id| id as i32));
+        ids.resize(ids.len().next_multiple_of(RUN), 0);
+    }
+    Packing::new_records::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128>(
+        &segments, &ids, tiling,
+    )
+}
+
+/// The launch of `work`.
+fn stage(work: Work, packed: &Packed<'_>, tiling: Tiling) -> Staged {
+    let requests = packed.requests(0);
+    let (rows, chunk) = match work {
+        Work::Chunk(at) => (vec![(at, 0..requests[at].rows.len())], Some(&requests[at])),
+        Work::Alone(rows) => (rows, None),
+    };
+    let each = || {
+        (rows.iter()).flat_map(|(at, range)| {
+            let request: &Request<'_> = &requests[*at];
+            range.clone().map(move |row| (request, row))
+        })
+    };
+    let slots = each().map(|(request, row)| {
+        let position = request.cached + row;
+        let block = request.blocks[position / Block::SIZE] as usize;
+        (block * AttnBlocks::BLOCK_BYTES + position % Block::SIZE * AttnBlocks::ROW_BYTES) as i32
+    });
+    let (low, high): (Vec<_>, Vec<_>) = each()
+        .map(|(request, row)| Rotation::<Head>::coefficients(request.cached + row, THETA))
+        .unzip();
+    let kept = packed.kept(each().map(|(request, row)| request.rows.start + row));
+    // A launch reads one valid work item even when its rows are a chunk.
+    let items = match chunk {
+        Some(_) => items([(0, &[0][..])], tiling),
+        None => items(
+            each().map(|(request, row)| (request.cached + row, request.blocks)),
+            tiling,
+        ),
+    };
+    let blocks = (chunk.iter())
+        .flat_map(|request| request.blocks)
+        .map(|&id| (id as usize * AttnBlocks::BLOCK_BYTES) as i32);
+    let (causal, history) = chunk.map_or((0, 0), |c| (c.rows.len(), c.cached));
+    let turns = MaxRows::SIZE * Head::SIZE / 2;
+    let mut picked: Vec<_> = kept.iter().map(|&(at, _)| at as i32).collect();
+    picked.resize(MaxRows::SIZE, 0);
+    let arrays: Vec<Array> = [
+        (vec![each().count() as i32], 1),
+        (vec![kept.len() as i32], 1),
+        (picked, MaxRows::SIZE),
+        (words(&low.concat()), turns),
+        (words(&high.concat()), turns),
+        (slots.collect(), MaxRows::SIZE),
+        (vec![causal as i32], 1),
+        (vec![history as i32], 1),
+        (blocks.collect(), REACH / Block::SIZE),
+        ((0..REACH as i32).collect(), REACH),
+    ]
+    .into_iter()
+    .chain((items.reads()).map(|(values, capacity)| (values.to_vec(), capacity)))
+    .collect();
+    // The launch writes the selected rows' tokens one after another.
+    let kept = kept.iter().map(|&(_, index)| index).enumerate().collect();
+    Staged {
+        rows,
+        capacity: MaxRows::SIZE,
+        arrays,
+        kept,
+    }
+}
+
+/// A launch's operands over its token IDs, in the order [`stage`] lists them.
+fn bind(tokens: &HbmBuffer, views: &mut dyn Iterator<Item = HbmBuffer>) -> Result<Input, Error> {
+    let mut views = views;
+    let mut next = || viewed(&mut views).map_err(io::Error::other);
+    Ok(Input {
+        tokens: alias(tokens, ..)?,
+        live: alias(&next()?, ..)?,
+        selected: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+        rotation: (alias(&next()?, ..)?, alias(&next()?, ..)?),
+        slots: alias(&next()?, ..)?,
+        pages: AttnPages {
+            rows: alias(&next()?, ..)?,
+            history: alias(&next()?, ..)?,
+            blocks: alias(&next()?, ..)?,
+            positions: alias(&next()?, ..)?,
+        },
+        items: Items::bind(next)?,
+    })
+}
+
+impl Launches for ForCausalLM {
+    const CHIPS: usize =
+        <Scheduled<Self> as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize;
+    const KV_CACHE: Dtype = Dtype::F8E4M3;
+
+    fn limits() -> Limits {
+        Limits {
+            window: WINDOW,
+            rows: MaxRows::SIZE,
+            prompt_slots: None,
+            cache: vec![cache::Spec::Paged {
+                layers: (0..DEPTH).collect(),
+                block_size: Block::SIZE,
+                block_bytes: AttnBlocks::BLOCK_BYTES,
+                window: cache::Window::Full,
+            }],
+            adapters: None,
+        }
+    }
+
+    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Staged>, Error> {
+        let tiling = match batch_invariant {
+            true => Tiling::Fixed,
+            false => Tiling::Adaptive,
+        };
+        let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
+        let works = Work::split(requests, tiling).into_iter();
+        Ok(works.map(|work| stage(work, packed, tiling)).collect())
+    }
+
+    fn forward(&self, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
+        let caches = std::mem::take(&mut call.caches);
+        let Ok([cache]) = <[_; 1]>::try_from(caches) else {
+            unreachable!("a packed call holds the one cache its limits list");
+        };
+        let blocks = cache.views_mut(|layers| {
+            let layers = layers.iter().map(|layer| layer.clone().into_buffer());
+            AttnBlocks::from_buffers(layers).map_err(Error::from)
+        })?;
+        run(device, &call, |device, tokens, views| {
+            let input = bind(tokens, views)?;
+            let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
+            launch(
+                forward,
+                (&mut *device, Scheduled::of(self), (&input, &mut *blocks)),
+            )
+            .output(&mut chosen)
+            .submit()
+            .accepted()
+            .map(drop)?;
+            Ok(chosen.into_buffer())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every row runs once, a request's rows in order, within what a launch holds.
+    #[test]
+    fn splits_a_call_into_launches() {
+        let alone = |rows: &[(usize, Range<usize>)]| Work::Alone(rows.to_vec());
+        let split =
+            |requests: &[(usize, usize)]| Work::split(requests.iter().copied(), Tiling::Adaptive);
+        assert_eq!(
+            split(&[(1, 9), (1, 0), (2, 0)]),
+            [Work::Chunk(2), alone(&[(0, 0..1), (1, 0..1)]),]
+        );
+        // A prompt past a chunk's reach runs its rows alone, fewer a launch as they grow longer.
+        assert_eq!(
+            split(&[(300, REACH)]),
+            [
+                alone(&[(0, 0..128)]),
+                alone(&[(0, 128..256)]),
+                alone(&[(0, 256..300)]),
+            ]
+        );
+        // A long row after short ones starts a launch of its own.
+        assert_eq!(
+            split(&[(200, REACH - 200 + 1), (1, WINDOW - 1)]),
+            [
+                alone(&[(0, 0..128)]),
+                alone(&[(0, 128..200)]),
+                alone(&[(1, 0..1)]),
+            ]
+        );
+    }
+
+    /// The work items of any launch fit the compiled envelope.
+    #[test]
+    fn holds_the_rows_of_every_launch() {
+        let blocks = vec![0; WINDOW / Block::SIZE];
+        for keys in [1, 16, 256, 257, 1536, REACH, REACH + 1, 2 * REACH, WINDOW] {
+            for rows in [1, 7, 64, Work::most(keys)] {
+                let rows = rows.min(Work::most(keys));
+                for tiling in [Tiling::Adaptive, Tiling::Fixed] {
+                    let packing = items((0..rows).map(|_| (keys - 1, &blocks[..])), tiling);
+                    let held = packing.reads().all(|(values, words)| values.len() <= words);
+                    assert!(held, "{rows} rows of {keys} keys, {tiling:?}");
+                }
+            }
+        }
+    }
+}

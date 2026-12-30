@@ -2,11 +2,15 @@
 
 use super::{Candidate, Check, PREFIX};
 use crate::Error;
-use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window};
+use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window, language};
+use crate::checkpoint::config::rotary::Rotary;
+use crate::checkpoint::config::{self, fixed};
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
-use crate::models::decoder::{Args, Calls, Held, Kind, Options};
+use crate::models::decoder::{Args, Calls, Held, Kind, Launches, Options};
 use furiosa_opt_kernels::models::decoder::{
-    self, Columns, llama, mistral,
+    self, Columns,
+    gemma4::windowed,
+    llama, mistral, muse_glimmer,
     qwen3::{self, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled},
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -66,6 +70,19 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Mistral-7B",
         dense::<{ mistral::paged::CONFIG }>,
     ),
+    launched::<mistral::nemo::ForCausalLM>("MistralForCausalLM", "Mistral-Nemo-12B", mistral_nemo),
+    Candidate {
+        scope: "language_model",
+        ..causal::<
+            mistral::ministral::ForCausalLM,
+            { mistral::ministral::CONFIG },
+            { mistral::ministral::DEPTH },
+        >("Mistral3ForConditionalGeneration", "14B", ministral)
+    },
+    launched::<windowed::ForCausalLM>("Gemma4ForConditionalGeneration", "31B", gemma4),
+    launched::<windowed::ForCausalLM>("Gemma4ForCausalLM", "31B", gemma4),
+    launched::<muse_glimmer::ForCausalLM>("MuseGlimmerForConditionalGeneration", "30B", muse),
+    launched::<muse_glimmer::ForCausalLM>("MuseGlimmerForCausalLM", "30B", muse),
     causal::<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28, true>, QWEN3_0_6B, 28>(
         "Qwen3ForCausalLM",
         "0.6B",
@@ -248,6 +265,28 @@ where
     }
 }
 
+/// A causal model that splits its calls over launches of its own.
+const fn launched<D: Launches>(
+    architecture: &'static str,
+    size: &'static str,
+    check: Check<Options>,
+) -> Candidate<Options, Calls>
+where
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
+{
+    let calls = Calls::launches::<D>();
+    Candidate {
+        architecture,
+        size,
+        chips: calls.chips,
+        scope: "",
+        check,
+        calls,
+    }
+}
+
 /// A base model `D` of dimensions `C` and `N` layers that a checkpoint stores under `scope`; its
 /// dense projections run adapters.
 const fn base<D, const C: decoder::Config, const N: usize>(
@@ -377,6 +416,43 @@ fn llama_nvfp4(source: View<'_>, _: &Options) -> Result<(), Error> {
     admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(stored))
 }
 
+const MISTRAL: Config = Config {
+    epsilon: mistral::NORM_EPSILON,
+    ..LLAMA
+};
+
+fn mistral_nemo(source: View<'_>, _: &Options) -> Result<(), Error> {
+    let config = Config {
+        rotary: Spectrum::Unscaled,
+        ..MISTRAL
+    };
+    let stored = Projections::Stored(Quantization::Fp8Tensor);
+    admit::<{ mistral::CONFIG }>(source, config, stored)?;
+    // The host computes the rotation of each row by the compiled base.
+    Rotary::read(source.config())
+        .and_then(|found| {
+            let compiled = f64::from(mistral::nemo::THETA);
+            fixed("rope_theta", found.theta(), compiled)
+        })
+        .map_err(|refusal| refusal.at(source.config_name()))
+}
+
+/// Ministral 3's language model beside an image encoder, which the load leaves unread.
+fn ministral(source: View<'_>, _: &Options) -> Result<(), Error> {
+    language(source.config())
+        .and_then(|text| MISTRAL.check::<{ mistral::ministral::CONFIG }>(&text))
+        .map_err(|refusal| refusal.at(source.config_name()))?;
+    Projections::Dense.admits(source)
+}
+
+fn gemma4(source: View<'_>, _: &Options) -> Result<(), Error> {
+    config::windowed::gemma4(source)
+}
+
+fn muse(source: View<'_>, _: &Options) -> Result<(), Error> {
+    config::windowed::muse_glimmer(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::select;
@@ -385,7 +461,8 @@ mod tests {
     use crate::{Dtype, Tensor, host};
     use serde_json::{Value, json};
 
-    /// Every decoder of an architecture returns the rows that architecture names, on one chip.
+    /// Every decoder of an architecture returns the rows that architecture names, on one chip but
+    /// for Mistral-NeMo.
     #[test]
     fn serves_the_kind_of_its_architecture() {
         for listed in DECODERS {
@@ -394,9 +471,14 @@ mod tests {
                 "Qwen3ForSequenceClassification" => Kind::Scores,
                 _ => Kind::Tokens,
             };
+            let chips = if listed.size == "Mistral-Nemo-12B" {
+                2
+            } else {
+                1
+            };
             assert_eq!(
                 (listed.calls.kind, listed.chips),
-                (expected, 1),
+                (expected, chips),
                 "{} {}",
                 listed.architecture,
                 listed.size
@@ -474,8 +556,7 @@ mod tests {
         }
     }
 
-    /// The pinned ModelOpt checkpoint opens the adaptive form of NVFP4 Llama 3.1 8B, or the
-    /// batch-invariant one when the options ask for it.
+    /// The pinned ModelOpt checkpoint opens NVFP4 Llama 3.1 8B, batch invariant or not.
     #[test]
     fn admits_the_pinned_modelopt_checkpoint() {
         let config: Value = serde_json::from_str(
@@ -506,12 +587,9 @@ mod tests {
             configs: [("config.json".into(), config)].into(),
             ..Default::default()
         };
-        for (options, form) in [
-            (Options::new(), &DECODERS[0]),
-            (Options::new().batch_invariant(), &DECODERS[1]),
-        ] {
+        for options in [Options::new(), Options::new().batch_invariant()] {
             let listed = select(DECODERS, source.view(), &options).unwrap();
-            assert!(std::ptr::eq(listed, form));
+            assert!(std::ptr::eq(listed, &DECODERS[0]));
         }
     }
 }

@@ -2,4 +2,4 @@
 
 mod conv_misc;
 pub(super) mod linear;
-mod norm_attn;
+pub(super) mod norm_attn;

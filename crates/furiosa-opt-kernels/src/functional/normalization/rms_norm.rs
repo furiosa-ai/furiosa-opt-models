@@ -115,6 +115,7 @@ where
 
 /// Typed RMS contract with runtime epsilon, FP32 statistics and source-dtype output.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Rms<Weight, Epsilon> {
     /// Per-feature gain: a learned scale, a [`Centered`](super::Centered) offset from one, or `()`
     /// for unit gain.

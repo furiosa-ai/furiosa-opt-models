@@ -6,20 +6,23 @@ use furiosa_opt_kernels::functional::rotary::{
     self, SplitHalf,
     group::{InputHalf, OutputHalf},
 };
-use furiosa_opt_kernels::models::decoder::{Config, ForCausalLM, llama};
+use furiosa_opt_kernels::models::decoder::{
+    Config, ForCausalLM, Head, HeadNorm, Positions, Rotations, llama,
+};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::config::rotary::Rotary;
+use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 
 // ForCausalLM
 
-impl<const C: Config, Inner: Load, Head: Load, const TIED: bool> Load
-    for ForCausalLM<C, Inner, Head, TIED>
+impl<const C: Config, Inner: Load, Logits: Load, const TIED: bool> Load
+    for ForCausalLM<C, Inner, Logits, TIED>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         let targets: &[&str] = match TIED {
@@ -36,14 +39,33 @@ impl<const C: Config, Inner: Load, Head: Load, const TIED: bool> Load
                         false => l.tying("tie_word_embeddings", TIED),
                     };
                     check.and_then(|()| match TIED {
-                        true => l.tied("lm_head", "lm_head", "model.embed_tokens", Head::load),
-                        false => l.field("lm_head", "lm_head", Head::load),
+                        true => l.tied("lm_head", "lm_head", "model.embed_tokens", Logits::load),
+                        false => l.field("lm_head", "lm_head", Logits::load),
                     })
                 })?;
                 children
                     .node(model.zip(lm_head))
                     .map(|(model, lm_head)| Self::new(model, lm_head))
             })
+        })
+    }
+}
+
+// HeadNorm
+
+/// The norm of `q_proj`'s heads is stored beside it, as `q_norm`.
+impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let name = l.name();
+            let own = name.rsplit('.').next().unwrap_or_default();
+            let beside = own.replace("_proj", "_norm");
+            let mut children = Children::default();
+            let heads = children.ask(l.field("heads", "", Heads::load))?;
+            let norm = children.ask(l.field("norm", "", |l| l.beside(&beside, Norm::load)))?;
+            children
+                .node(heads.zip(norm))
+                .map(|(heads, norm)| Self { heads, norm })
         })
     }
 }
@@ -76,26 +98,38 @@ impl Load for llama::Calibration {
 
 // Config-derived SplitHalf rotary table
 
-impl<Head: AxisName, Position: AxisName> Load
-    for SplitHalf<
-        Head,
-        Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
-    >
-{
+/// The table a load reads for dimensions `C`.
+type Table<const C: Config> = m![
+    { Symbol<Rotations<C>> },
+    { Symbol<rotary::Row<Head>> },
+    OutputHalf,
+    InputHalf
+];
+
+/// Every position's rotation, then where the queries are tempered every one times its temperature.
+impl<const C: Config> Load for SplitHalf<Head, Source<bf16, Chip, Table<C>>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let source = l.source();
-            let frequencies = Rotary::read(source.config())
-                .and_then(Rotary::bind::<Head>)
-                .map_err(|refusal| refusal.at(source.config_name()))?;
+            let refused = |refusal: Refusal| refusal.at(source.config_name());
+            let spectrum = Rotary::read(source.config()).map_err(refused)?;
+            let frequencies = spectrum.bind::<Head>().map_err(refused)?;
+            let temperature = spectrum.temperature();
+            let tempered = temperature.is_some();
+            fixed("llama_4_scaling_beta", tempered, C.tempered).map_err(refused)?;
             let table = Reader::new(move || {
                 let amplitude = f64::from(frequencies.amplitude());
                 let pairs = frequencies.pairs();
-                let table = (0..Position::SIZE).flat_map(|position| {
+                let positions = 0..Positions::<C>::SIZE;
+                let queries = temperature.into_iter().flat_map(|temperature| {
+                    (positions.clone()).map(move |at| (at, f64::from(temperature.at(at).to_f32())))
+                });
+                let rows = positions.clone().map(|at| (at, 1.0)).chain(queries);
+                let table = rows.flat_map(|(position, scale)| {
                     pairs.iter().flat_map(move |&frequency| {
                         let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
                         [cos, -sin, sin, cos]
-                            .map(|value| bf16::from_f32((amplitude * value) as f32))
+                            .map(|value| bf16::from_f32((scale * amplitude * value) as f32))
                     })
                 });
                 Ok(table.collect::<Vec<_>>().repeat(Chip::SIZE))
@@ -108,14 +142,7 @@ impl<Head: AxisName, Position: AxisName> Load
     }
 }
 
-impl<Head: AxisName, Position: AxisName> Load
-    for SplitHalf<
-        Head,
-        Option<
-            Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
-        >,
-    >
-{
+impl<const C: Config> Load for SplitHalf<Head, Option<Source<bf16, Chip, Table<C>>>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|_| {
             Ok(Self {
@@ -123,5 +150,64 @@ impl<Head: AxisName, Position: AxisName> Load
                 head: PhantomData,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoint::load::test::values;
+    use crate::checkpoint::{Checkpoint, load_at};
+    use furiosa_opt_kernels::models::decoder::mistral::ministral;
+    use furiosa_opt_kernels::models::decoder::qwen3::QWEN3_8B;
+
+    fn checkpoint() -> Checkpoint {
+        let config = serde_json::json!({
+            "max_position_embeddings": 262144,
+            "rope_parameters": {
+                "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1,
+                "mscale": 1.0, "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
+                "rope_theta": 1000000000.0, "rope_type": "yarn",
+            },
+        });
+        Checkpoint {
+            configs: [("config.json".into(), config)].into(),
+            ..Default::default()
+        }
+    }
+
+    type Loaded<const C: Config> = SplitHalf<Head, Source<bf16, Chip, Table<C>>>;
+
+    /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
+    #[test]
+    fn tempers_the_rotation_of_queries_alone() {
+        let table: Loaded<{ ministral::CONFIG }> = load_at(checkpoint().view(), "").unwrap();
+        let table = values(&table.frequency);
+        let (row, positions) = (2 * Head::SIZE, Positions::<{ ministral::CONFIG }>::SIZE);
+        assert_eq!(table.len(), 2 * positions * row);
+        for (position, temperature) in [
+            (0, 1.0),
+            (16383, 1.0),
+            (16384, 1.069_314_7),
+            (40000, 1.109_861_2),
+            (131071, 1.207_944_2_f32),
+        ] {
+            let at = |position: usize| &table[position * row..][..row];
+            for (key, query) in at(position).iter().zip(at(positions + position)) {
+                let (key, query) = (key.to_f32(), query.to_f32());
+                // Each side rounds to BF16, eight bits of significand, and so does the temperature.
+                assert!(
+                    (query - temperature * key).abs() <= 0.0121 * key.abs(),
+                    "{position}: {query} of {key}"
+                );
+            }
+        }
+    }
+
+    /// A size of unscaled queries refuses a config that scales them.
+    #[test]
+    fn refuses_a_temperature_its_size_does_not_compile() {
+        let table = load_at::<Loaded<QWEN3_8B>>(checkpoint().view(), "");
+        assert!(matches!(table, Err(Error::Unsupported { .. })));
     }
 }

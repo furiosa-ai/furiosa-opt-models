@@ -2,4 +2,7 @@
 
 mod decoder;
 mod encoder;
+mod gemma4;
 mod minimax_h3;
+mod muse_glimmer;
+mod nemo;

@@ -90,6 +90,7 @@ pub type AttnPages = CausalChunkPages<AttnWindows, Chips>;
 
 /// One layer's TP2 static FP8 parameters in memory `X`, a stack of them in `(Depth<L>, X)`.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct Layers<X: Memory> {
     pub input_norm: X::Tensor<bf16, Chips, HalfHidden>,
     pub qkv_inv: X::Tensor<f32, Chips, ScaleScalar>,
@@ -112,6 +113,7 @@ pub struct Layers<X: Memory> {
 /// Mistral NeMo FP8 TP2 causal language model holding 40 distinct stacked layers. A chip embeds
 /// its half of the hidden features; both chips hold the final norm and the head whole.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ForCausalLM<X: Memory = Dram, Stack = Layers<(Depth<DEPTH>, X)>> {
     pub embed_tokens: X::Tensor<bf16, Chips, m![Vocabulary, { Symbol<LocalHidden> }]>,
     pub layers: Stack,

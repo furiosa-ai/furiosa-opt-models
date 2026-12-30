@@ -103,6 +103,7 @@ where
 
 /// A norm of the queries whose rows then scale by one factor.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ScaledQueryNorm<Norm, Scale>(pub Norm, pub Scale);
 
 impl<I, Normalized, O, Norm, Scale> Module<I> for ScaledQueryNorm<Norm, Scale>
@@ -137,6 +138,7 @@ where
 
 /// An attention whose heads multiply by a gate of its input before they project.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct GatedAttention<Attention, Gate, Multiply, Project> {
     #[transfer(flatten)]
     pub attention: Attention,
@@ -237,6 +239,7 @@ pub type Model = language::Decoder<
 
 /// The checkpoint's language model.
 #[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
 pub struct ForCausalLM<Tree = Model>(pub Tree);
 
 /// A launch takes every row through the tree at once.

@@ -22,6 +22,7 @@
 mod adapters;
 pub mod cache;
 mod launch;
+mod launches;
 mod metadata;
 mod model;
 
@@ -31,6 +32,7 @@ pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
 pub(crate) use launch::{Args, Calls, Held};
+pub(crate) use launches::Launches;
 
 use crate::Error;
 use crate::checkpoint::Quantization;
@@ -249,8 +251,11 @@ impl Options {
             let reason = format!("the implementation runs on {} chips", spec.chips);
             ("chips", reason)
         } else if self.kv_cache.is_some_and(|dtype| dtype != spec.kv_cache) {
-            let reason = "every implementation caches keys and values in BF16";
-            ("kv_cache", reason.to_owned())
+            let reason = format!(
+                "the implementation caches keys and values in {}",
+                spec.kv_cache
+            );
+            ("kv_cache", reason)
         } else if self.adapters && spec.adapters.is_none() {
             let reason = format!("the {architecture} {size} implementation takes no adapter");
             ("adapters", reason)

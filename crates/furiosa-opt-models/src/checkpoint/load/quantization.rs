@@ -15,6 +15,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
+use super::ops::linear::block_scales;
 use super::{HostReader, Layers, RawReader, Target};
 use crate::Error;
 use crate::checkpoint::quantization::{
@@ -175,19 +176,22 @@ where
 
 /// An NVFP4 weight whose codes the checkpoint stores as `name` and whose tensor scales `extra`
 /// loads.
-fn load_nvfp4<In: AxisName, Out: AxisName, W, S: Load, const Q: Quantization, Extra>(
+fn load_nvfp4<In: AxisName, Out: AxisName, W, S, const Q: Quantization, Extra>(
     loader: &mut Loader<'_>,
     name: &str,
     extra: impl FnOnce(&mut Loader<'_>) -> Result<Extra, Error>,
 ) -> Result<Scaled<W, S, Q, Extra>, Error>
 where
     W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
+    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
 {
     loader.strict(|l| {
         let mut children = Children::default();
         let codes =
             children.ask(l.field("codes", name, |l| l.leaf(nvfp4_codes::<Chip, In, Out>)))?;
-        let scales = children.ask(l.field("scales", "weight_scale", S::load))?;
+        let scales = children.ask(l.field("scales", "weight_scale", |l| {
+            l.leaf(block_scales::<In, Out>)
+        }))?;
         let extra = children.ask(l.field("extra", "", extra))?;
         let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
         Ok(Scaled {
@@ -205,11 +209,12 @@ fn ignore_inputs(loader: &mut Loader<'_>) {
 }
 
 /// A compressed-tensors projection, whose global scale divides each coefficient.
-impl<In: AxisName, Out: AxisName, W, S: Load, T: Load> Load
+impl<In: AxisName, Out: AxisName, W, S, T: Load> Load
     for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) }, T>
 where
     W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
         + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
+    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_nvfp4::<In, Out, _, _, _, _>(loader, "weight_packed", |l| {
@@ -220,11 +225,12 @@ where
 }
 
 /// A ModelOpt projection of BF16 inputs, whose weight tensor scale multiplies the reduced sum.
-impl<In: AxisName, Out: AxisName, W, S: Load, T: Load> Load
+impl<In: AxisName, Out: AxisName, W, S, T: Load> Load
     for Scaled<W, S, { Quantization::nvfp4(Activations::Bf16, ScalePoint::Late) }, (T, ())>
 where
     W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
         + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
+    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         load_nvfp4::<In, Out, _, _, _, _>(loader, "weight", |l| {
@@ -255,7 +261,7 @@ fn late_scales(
 }
 
 /// A ModelOpt projection whose inputs quantize too, by the checkpoint's calibrated input scale.
-impl<In: AxisName, Out: AxisName, W, S: Load, T> Load
+impl<In: AxisName, Out: AxisName, W, S, T> Load
     for Scaled<
         W,
         S,
@@ -265,6 +271,7 @@ impl<In: AxisName, Out: AxisName, W, S: Load, T> Load
 where
     W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
         + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
+    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
     (T, T, T): Target<(
         HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
         HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,

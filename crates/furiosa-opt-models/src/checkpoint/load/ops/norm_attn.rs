@@ -11,7 +11,6 @@ use furiosa_opt_kernels::functional::rotary::Rotary;
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
-use rayon::prelude::*;
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
@@ -63,7 +62,7 @@ where
 
 // Embedding
 
-fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
+pub(in crate::checkpoint::load) fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<bf16, m![Vocabulary, Hidden]>, Error> {
     // Check the tensor header before reading config so absent delta leaves stay cleanly optional.
@@ -209,18 +208,8 @@ where
 
 // full::Projection
 
-/// How a checkpoint stores the query, key and value heads of a projection's chips.
-#[derive(Clone, Copy)]
-enum Heads {
-    /// One chip's complete set, which every chip takes.
-    Replicated,
-    /// Every chip's, in consecutive shares.
-    Sharded,
-}
-
 fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisName>(
     loader: &mut Loader<'_>,
-    heads: Heads,
 ) -> Result<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, Error> {
     const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
     let (name, (dtype, shape)) = loader.header()?;
@@ -229,13 +218,10 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
         reason,
     };
     let rows = Joint::<W>::SIZE;
-    let (layout, expected) = match heads {
-        Heads::Replicated => ("replicated", [rows, In::SIZE]),
-        Heads::Sharded => ("sharded", [Chips::SIZE * rows, In::SIZE]),
-    };
+    let expected = [rows, In::SIZE];
     if shape != expected {
         return Err(invalid(format!(
-            "shape {shape:?}, expected {layout} QKV shape {expected:?}"
+            "shape {shape:?}, expected QKV shape {expected:?}"
         )));
     }
     TensorView::admit_bf16(dtype, &name)?;
@@ -245,36 +231,21 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
         let data = view.bf16(&name)?;
         let src: &[u8] = &data;
         let (count, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
-        let fill = move |first: usize, image: &mut [u8]| {
-            for head in 0..count {
-                for part in 0..3 {
-                    for dim in 0..Head::SIZE {
-                        let to = match part {
-                            2 => dim,
-                            _ => Rotary::<Head, Rotated>::paired(dim),
-                        };
-                        let from = (((first + head) * 3 + part) * Head::SIZE + dim) * row;
-                        let at = ((part * count + head) * Head::SIZE + to) * row;
-                        image[at..][..row].copy_from_slice(&src[from..][..row]);
-                    }
+        let mut joint = vec![0_u8; rows * row];
+        for head in 0..count {
+            for part in 0..3 {
+                for dim in 0..Head::SIZE {
+                    let to = match part {
+                        2 => dim,
+                        _ => Rotary::<Head, Rotated>::paired(dim),
+                    };
+                    let from = ((head * 3 + part) * Head::SIZE + dim) * row;
+                    let at = ((part * count + head) * Head::SIZE + to) * row;
+                    joint[at..][..row].copy_from_slice(&src[from..][..row]);
                 }
             }
-        };
-        let chip_bytes = rows * row;
-        let mut joint = vec![0_u8; Chips::SIZE * chip_bytes];
-        match heads {
-            Heads::Replicated => {
-                let (first, rest) = joint.split_at_mut(chip_bytes);
-                fill(0, first);
-                for image in rest.chunks_exact_mut(chip_bytes) {
-                    image.copy_from_slice(first);
-                }
-            }
-            Heads::Sharded => joint
-                .par_chunks_exact_mut(chip_bytes)
-                .enumerate()
-                .for_each(|(chip, image)| fill(chip * count, image)),
         }
+        let joint = joint.repeat(Chips::SIZE);
         HostTensor::try_from(HostBuffer::from_vec(joint)).map_err(|error| Error::InvalidData {
             name: name.clone(),
             reason: error.to_string(),
@@ -292,7 +263,7 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("0", "qkv_proj.weight", |l| {
-                l.leaf(|l| joint_qkv::<In, W, Chips, Head, Rotated>(l, Heads::Replicated))
+                l.leaf(joint_qkv::<In, W, Chips, Head, Rotated>)
             })
             .map(Self::new)
         })

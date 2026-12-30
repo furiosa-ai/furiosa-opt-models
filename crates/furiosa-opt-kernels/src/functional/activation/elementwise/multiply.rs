@@ -73,7 +73,7 @@ impl<'s, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, K, Chips:
 
 /// The query scale `1 + beta * ln(1 + floor(position / original))` of a token, which grows
 /// once per `original` positions past the context the model was trained on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Temperature {
     /// Coefficient of the logarithm.
     pub beta: f32,

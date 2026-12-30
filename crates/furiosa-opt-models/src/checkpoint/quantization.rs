@@ -409,17 +409,6 @@ pub(crate) fn fp8_folded<In: M + 'static, Out: M + 'static>(
     Ok((folded, rows))
 }
 
-/// Readers of E4M3 codes under one scale an output row: the checkpoint's own, or its blocks folded.
-pub(crate) fn fp8_rows<In: M + 'static, Out: M + 'static>(
-    loader: &mut Loader<'_>,
-) -> Result<(Reader<Vec<f8e4m3>>, Reader<Vec<f32>>), Error> {
-    let scale = loader.source().header(&loader.sibling("weight_scale"));
-    match scale.is_some_and(|(_, shape)| shape == [Out::SIZE, 1]) {
-        true => fp8_channels::<In, Out>(loader),
-        false => fp8_folded::<In, Out>(loader),
-    }
-}
-
 /// A reader of the packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position,
 /// replicated on `C`.
 pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(

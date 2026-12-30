@@ -12,7 +12,7 @@ use crate::Error;
 use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
-use crate::tensor::{Rows, Tensor, alias, host};
+use crate::tensor::{Dtype, Rows, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -35,6 +35,8 @@ pub(crate) struct Calls {
     pub(crate) kind: Kind,
     /// Chips a launch runs on.
     pub(crate) chips: usize,
+    /// The element type of the cached keys and values.
+    pub(crate) kv_cache: Dtype,
     /// What a call may hold, batch-invariant or not.
     pub(super) limits: fn(bool) -> Limits,
     pub(super) adapter: fn(&Checkpoint) -> Result<Adapter<host::Storage>, Error>,
@@ -56,8 +58,8 @@ pub(super) type Constants = Arc<dyn Any + Send + Sync>;
 
 /// What one launch reads and writes beside the decoder's parameters.
 pub(crate) struct Call<'a> {
-    /// The token ID of each row of the compiled envelope.
-    pub(super) tokens: HbmBuffer,
+    /// The token IDs of each launch's rows.
+    pub(super) tokens: Vec<HbmBuffer>,
     pub(super) metadata: &'a Metadata,
     pub(super) caches: Vec<&'a mut Cache>,
     pub(super) constants: &'a Constants,
@@ -104,6 +106,7 @@ impl Calls {
                 Args<'_, '_, '_, '_, C, [decoder::Layer; N], Place<T, Selected>>,
             >>::TOPOLOGY
                 .chips as usize,
+            kv_cache: Dtype::Bf16,
             limits: limits::<C, N, 0>,
             adapter: |_| {
                 Err(Error::Unsupported {
@@ -158,6 +161,7 @@ impl Calls {
                 Args<'_, '_, '_, '_, C, [decoder::Layer; N], Place<T, Selected>>,
             >>::TOPOLOGY
                 .chips as usize,
+            kv_cache: Dtype::Bf16,
             limits: limits::<C, N, SLOTS>,
             adapter: |checkpoint| {
                 Adapter::<host::Storage>::stored::<decoder::Adapter<C, N, Dram>>(checkpoint)
@@ -201,7 +205,7 @@ where
     let count = alias(&viewed(&mut views)?, ..)?;
     let operands = operands::<C>(&mut views, call.constants)?;
     let mut input: decoder::Input<'_, C> =
-        LanguageInput::new(alias(&call.tokens, ..)?, count, &operands);
+        LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
     let blocks = blocks(&mut caches)?;
     let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
@@ -236,7 +240,7 @@ where
     let count = alias(&viewed(&mut views)?, ..)?;
     let operands = operands::<C>(&mut views, call.constants)?;
     let mut input: decoder::Input<'_, C> =
-        LanguageInput::new(alias(&call.tokens, ..)?, count, &operands);
+        LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
     let blocks = blocks(&mut caches)?;
     let bound = &call.metadata.layout().adapters;
     let place = match adapters::held::<decoder::Adapter<C, N, Dram>>(bound)? {

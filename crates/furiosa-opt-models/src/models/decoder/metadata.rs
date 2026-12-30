@@ -29,8 +29,10 @@ pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
 /// The rows a call's launch reads its input into and returns, opaque to callers.
 #[derive(Debug)]
 pub struct Layout {
-    /// Each sequence's rows of the flat input and the launch's rows they fill.
-    pub(super) rows: Vec<(Range<usize>, Range<usize>)>,
+    /// The launches, in the order they run.
+    pub(super) launches: Vec<Launch>,
+    /// Each sequence's rows of the flat input.
+    spans: Vec<Range<usize>>,
     /// Rows the call returns.
     pub(super) kept: usize,
     /// Entries of each cache the call was packed on.
@@ -39,27 +41,66 @@ pub struct Layout {
     pub(super) adapters: Vec<Adapter>,
 }
 
+/// One launch of a call.
+#[derive(Debug)]
+pub(super) struct Launch {
+    /// Its arrays among the metadata's, the first of them its rows' token IDs.
+    pub(super) arrays: Range<usize>,
+    /// Runs of the flat input's rows and the launch's rows they fill.
+    pub(super) rows: Vec<(Range<usize>, Range<usize>)>,
+    /// The rows it returns, each by its place in the launch's output and among the call's kept rows;
+    /// empty for a call's lone launch that writes them in order.
+    pub(super) kept: Vec<(usize, usize)>,
+}
+
+/// An array's values, and the words its launch may read.
+pub(super) type Array = (Vec<i32>, usize);
+
+/// What the host makes of one launch of several.
+pub(crate) struct Staged {
+    /// The rows it runs, as requests of the call and ranges of each one's rows.
+    pub(super) rows: Vec<(usize, Range<usize>)>,
+    /// Rows of its token array.
+    pub(super) capacity: usize,
+    /// The arrays it reads after its token IDs.
+    pub(super) arrays: Vec<Array>,
+    /// [`Launch::kept`].
+    pub(super) kept: Vec<(usize, usize)>,
+}
+
 impl Metadata {
-    /// The token ID of each row of the launch, which `input` holds on `device` in the order of the
-    /// call's sequences; rows past the call's hold token 0.
-    pub(super) fn tokens(&self, device: &mut Device, input: &Input) -> Result<HbmBuffer, Error> {
-        let rows = &self.layout().rows;
-        let spans: Vec<_> = rows.iter().map(|(read, _)| read.clone()).collect();
-        let ids = input.ids(&spans)?.buffer();
+    /// The token IDs of each launch's rows, which `input` holds on `device` in the order of the
+    /// call's sequences; rows past a launch's hold token 0.
+    pub(super) fn tokens(
+        &self,
+        device: &mut Device,
+        input: &Input,
+    ) -> Result<Vec<HbmBuffer>, Error> {
+        let launches = &self.layout().launches;
+        let ids = input.ids(&self.layout().spans)?.buffer();
         let row = Rows::<i32, m![1]>::bytes();
-        // A lone sequence of the envelope's rows is read in place, sparing a copy.
-        if rows.len() == 1 && ids.size() == decoder::Capacity::SIZE * row {
-            return Ok(ids.alias(..)?);
-        }
-        let tokens = models::viewed(&mut self.views()?.into_iter())?;
         let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
-        let sources = (rows.iter())
-            .map(|(read, _)| ids.alias(bytes(read)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut targets = (rows.iter())
-            .map(|(_, filled)| tokens.alias(bytes(filled)))
-            .collect::<Result<Vec<_>, _>>()?;
-        copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+        let views = self.views()?;
+        let (mut tokens, mut sources, mut targets) = (Vec::new(), Vec::new(), Vec::new());
+        for launch in launches {
+            let own = &views[launch.arrays.start];
+            // A lone run of the envelope's rows is read in place, sparing a copy.
+            if let [(read, _)] = &launch.rows[..]
+                && read.start == 0
+                && read.len() * row == own.size()
+            {
+                tokens.push(ids.alias(bytes(read))?);
+                continue;
+            }
+            for (read, filled) in &launch.rows {
+                sources.push(ids.alias(bytes(read))?);
+                targets.push(own.alias(bytes(filled))?);
+            }
+            tokens.push(own.alias(..)?);
+        }
+        if !sources.is_empty() {
+            copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+        }
         Ok(tokens)
     }
 }
@@ -75,10 +116,10 @@ const RUN: usize = 16;
 
 /// One request of a call on one cache: its call rows, the positions cached before them and the
 /// blocks its positions use.
-struct Request<'a> {
-    rows: Range<usize>,
-    cached: usize,
-    blocks: &'a [u32],
+pub(super) struct Request<'a> {
+    pub(super) rows: Range<usize>,
+    pub(super) cached: usize,
+    pub(super) blocks: &'a [u32],
 }
 
 impl Request<'_> {
@@ -94,7 +135,7 @@ impl Request<'_> {
 }
 
 /// One call laid out: every request's appended rows, in request order.
-pub(super) struct Packed<'a> {
+pub(crate) struct Packed<'a> {
     /// Each cache's requests in call row order, in spec order.
     requests: Vec<Vec<Request<'a>>>,
     /// Each request's rows of the flat input and the call rows they fill.
@@ -303,17 +344,74 @@ impl<'a> Packed<'a> {
                 &self.slots,
             ));
         }
-        let layout = Layout {
+        let launch = Launch {
+            arrays: 0..arrays.len(),
             rows: self.rows.clone(),
+            kept: Vec::new(),
+        };
+        Metadata::pack(&arrays, self.layout(vec![launch]))
+    }
+
+    /// The call's metadata over the launches `staged`.
+    pub(super) fn launches(&self, staged: Vec<Staged>) -> Result<Metadata<host::Dram>, Error> {
+        // Where the flat input holds the rows that start at a call row.
+        let read = |start: usize| {
+            let found = self.rows.iter().find(|(_, filled)| filled.start == start);
+            found.map_or_else(|| unreachable!("a request's rows"), |(read, _)| read.start)
+        };
+        let (mut arrays, mut launches) = (Vec::new(), Vec::new());
+        for staged in staged {
+            let first = arrays.len();
+            let mut filled = 0;
+            let rows = (staged.rows.into_iter())
+                .map(|(request, own)| {
+                    let from = read(self.requests[0][request].rows.start);
+                    let start = filled;
+                    filled += own.len();
+                    (from + own.start..from + own.end, start..filled)
+                })
+                .collect();
+            arrays.push((vec![0; staged.capacity], staged.capacity));
+            arrays.extend(staged.arrays);
+            launches.push(Launch {
+                arrays: first..arrays.len(),
+                rows,
+                kept: staged.kept,
+            });
+        }
+        if arrays.iter().any(|(values, words)| values.len() > *words) {
+            return Err(invalid("a launch operand exceeds the compiled envelope"));
+        }
+        Metadata::pack(&arrays, self.layout(launches))
+    }
+
+    fn layout(&self, launches: Vec<Launch>) -> Layout {
+        Layout {
+            launches,
+            spans: self.rows.iter().map(|(read, _)| read.clone()).collect(),
             kept: self.kept.len(),
             counts: self.counts.clone(),
-            adapters: self
-                .adapters
-                .iter()
+            adapters: (self.adapters.iter())
                 .map(|&adapter| adapter.clone())
                 .collect(),
-        };
-        Metadata::pack(&arrays, layout)
+        }
+    }
+
+    /// The requests on cache `cache`, in call row order.
+    pub(super) fn requests(&self, cache: usize) -> &[Request<'a>] {
+        &self.requests[cache]
+    }
+
+    /// The rows the call returns among a launch's `rows`, each a call row,
+    /// by its place in the launch and among the kept ones.
+    pub(super) fn kept(&self, rows: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+        (rows.enumerate())
+            .flat_map(|(at, row)| {
+                (self.kept.iter().enumerate())
+                    .filter(move |&(_, &kept)| kept == row)
+                    .map(move |(index, _)| (at, index))
+            })
+            .collect()
     }
 
     /// Cache `cache`'s arrays in the order a launch's operands bind them, each as the values it
@@ -1100,8 +1198,10 @@ mod tests {
             let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
             let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![4], Dtype::I32)?;
             let input = Input::Ids(stored.to_device(&mut device).await?);
-            let tokens = metadata.tokens(&mut device, &input)?;
-            let rows = Rows::<i32, m![1]>::new(&tokens, 0..decoder::Capacity::SIZE)?;
+            let [tokens] = &metadata.tokens(&mut device, &input)?[..] else {
+                panic!("one launch");
+            };
+            let rows = Rows::<i32, m![1]>::new(tokens, 0..decoder::Capacity::SIZE)?;
             let held = (rows.into_tensor::<m![1]>()?.to_host(&mut device).await?)
                 .bytes()?
                 .to_vec();

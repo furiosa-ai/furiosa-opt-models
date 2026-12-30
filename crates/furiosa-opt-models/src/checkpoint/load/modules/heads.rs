@@ -57,11 +57,12 @@ fn vocab_table<V: AxisName, H: AxisName>(
     }))
 }
 
-impl<H: AxisName, V: AxisName, W, B, I> Load for Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>
+impl<H: AxisName, V: AxisName, Chips: M, W, B, I> Load
+    for Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>
 where
     W: Target<HostReader<bf16, m![V, H]>>,
     B: Target<HostReader<f32, m![V]>>,
-    Argmax<V, Chip, I>: Load,
+    Argmax<V, Chips, I>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
@@ -81,7 +82,7 @@ where
                     })
                 })
             }))?;
-            let argmax = children.ask(l.field("argmax", "argmax", Argmax::<V, Chip, I>::load))?;
+            let argmax = children.ask(l.field("argmax", "argmax", Argmax::<V, Chips, I>::load))?;
             children
                 .node(weight.zip(bias).zip(argmax))
                 .map(|((weight, bias), argmax)| Greedy::new(Affine::new(weight, bias), argmax))
