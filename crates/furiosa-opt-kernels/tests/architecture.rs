@@ -409,8 +409,30 @@ fn modules_compute_only_through_functions() {
     );
 }
 
-/// Shipped code moves a tensor with `contramap` or `flat_map`. Only the values of a host go to and
-/// from a chip without one, by PCIe.
+/// A function is no module, and takes none: its caller hands over what to apply. Inline tests too.
+#[test]
+fn functions_implement_no_module() {
+    let implementing: Vec<_> = sources("src/functional")
+        .into_iter()
+        .filter(|(_, text)| {
+            // A bound comes after `:` or `+`, once its own lifetimes are gone.
+            let mut code = code(text).replace("crate::", "");
+            while let Some(from) = code.find("for<'") {
+                let to = from + code[from..].find('>').unwrap();
+                code.replace_range(from..=to, "");
+            }
+            names(&code, &["implModule<", ">Module<"])
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        implementing.is_empty(),
+        "move to `modules`: {implementing:#?}"
+    );
+}
+
+/// A tensor moves with `contramap` or `flat_map`, in inline tests too. Only the values of a host go
+/// to and from a chip without one, by PCIe, which shipped code does in one statement.
 #[test]
 fn no_raw_transfers_outside_primitives() {
     const HOST: &[&str] = &[
@@ -424,18 +446,19 @@ fn no_raw_transfers_outside_primitives() {
         if path.starts_with(PRIMITIVES) || path == "src/lib.rs" {
             continue;
         }
-        let code = code(shipped(&text));
         let moves = names(
-            &code,
+            &code(&text),
             &[
                 ".tdma",
+                ".to_dm(&mutdevice.",
+                ".to_hbm_view(&mutdevice.",
                 ".cluster_swap(",
                 ".chip_shuffle(",
                 ".hbm_chip_shuffle(",
                 ".hbm_chip_shuffle::<",
             ],
         );
-        let copies = code
+        let copies = code(shipped(&text))
             .split(';')
             .any(|statement| statement.contains("device.pdma") && !names(statement, HOST));
         if moves || copies {
