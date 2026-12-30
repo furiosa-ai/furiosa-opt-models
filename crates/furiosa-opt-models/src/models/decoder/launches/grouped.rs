@@ -12,8 +12,9 @@ use furiosa_opt_kernels::functional::attention::gqa;
 use furiosa_opt_kernels::functional::attention::table::PADDING_BIAS;
 use furiosa_opt_kernels::functional::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Gemma4ForCausalLM, Layers};
-use furiosa_opt_kernels::models::decoder::rows::{self, Capacity, Reads};
+use furiosa_opt_kernels::models::decoder::rows::{self, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, muse_glimmer};
+use furiosa_opt_kernels::primitives::hardware::layout::Sixteen;
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
@@ -315,14 +316,24 @@ where
     })
 }
 
-/// The most windows after its first that a row of each pass attends, of `rest`, each row's own.
-fn longest(rest: &[i32]) -> Array {
-    let mut longest: Vec<_> = (rest.chunks(PASS))
+/// The most windows after its first that a row of each pass attends, of `rest`, each row's own: a
+/// launch of `R` rows in passes of `P`.
+fn longest<R: AxisName, P: AxisName>(rest: &[i32]) -> Array {
+    const { assert!(PASS.is_multiple_of(P::SIZE)) };
+    let mut longest: Vec<_> = (rest.chunks(P::SIZE))
         .map(|pass| pass.iter().copied().max().unwrap_or(0))
         .collect();
-    let passes = muse_glimmer::Batch::SIZE / PASS;
+    let passes = R::SIZE / P::SIZE;
     longest.resize(passes, 0);
     (longest, passes)
+}
+
+/// [`longest`] of both groups of a launch, whose passes are of `Own` rows and of `Global`.
+fn passes<R: AxisName, Own: AxisName, Global: AxisName>(launch: &Staged) -> [Array; 2] {
+    let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
+        unreachable!("a launch reads the arrays of both groups");
+    };
+    [longest::<R, Own>(own), longest::<R, Global>(global)]
 }
 
 /// Muse Glimmer rotates its sliding layers alone.
@@ -344,11 +355,9 @@ where
         let mut launches =
             stage::<MuseSliding, MuseFull, muse_glimmer::Batch>(packed, &[pairs.pairs()]);
         for launch in &mut launches {
-            let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
-                unreachable!("a launch reads the arrays of both groups");
-            };
-            let longest = [own, global].map(|rest| longest(rest));
-            launch.arrays.extend(longest);
+            launch
+                .arrays
+                .extend(passes::<muse_glimmer::Batch, Sixteen, Sixteen>(launch));
         }
         Ok(launches)
     }
@@ -398,14 +407,25 @@ where
         let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
         let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
         let frequencies = [own.pairs(), global.pairs()];
-        Ok(stage::<GemmaSliding, GemmaFull, Capacity>(
-            packed,
-            &frequencies,
-        ))
+        let mut launches = stage::<GemmaSliding, GemmaFull, gemma4::Batch>(packed, &frequencies);
+        for launch in &mut launches {
+            let longest = passes::<gemma4::Batch, gemma4::SlidingPass, gemma4::FullPass>(launch);
+            launch.arrays.extend(longest);
+        }
+        Ok(launches)
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<_, _, _, Capacity, GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>(
+        serve::<
+            _,
+            _,
+            _,
+            gemma4::Batch,
+            GemmaSliding,
+            GemmaFull,
+            { gemma4::SLIDING },
+            { gemma4::FULL },
+        >(
             kernel,
             device,
             call,
@@ -415,7 +435,16 @@ where
                     full: rotation(views)?,
                 })
             },
-            |rows, _| Ok(rows),
+            |rows, views| {
+                let mut views = views;
+                Ok(gemma4::Input {
+                    rows,
+                    longest: (
+                        alias(&viewed(&mut views)?, ..)?,
+                        alias(&viewed(&mut views)?, ..)?,
+                    ),
+                })
+            },
         )
     }
 }
@@ -427,6 +456,7 @@ mod tests {
     };
 
     use super::*;
+    use furiosa_opt_kernels::models::decoder::rows::Capacity;
 
     /// A row reads exactly the positions of its window, through the blocks that hold them.
     #[test]
@@ -473,7 +503,7 @@ mod tests {
             }
             let mut expected = vec![0; Batch::SIZE / PASS];
             expected[last] = (WINDOW / gqa::Cache::SIZE) as i32 - 1;
-            assert_eq!(longest(&arrays[4].0).0, expected);
+            assert_eq!(longest::<Batch, Sixteen>(&arrays[4].0).0, expected);
         }
     }
 

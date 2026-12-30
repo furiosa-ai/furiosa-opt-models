@@ -1,6 +1,6 @@
 //! Gemma 4's language model: a scaled token embedding its head shares, sliding and full attention
 //! layers interleaved in checkpoint order, and an NVFP4 feed-forward beside BF16 attention, up to
-//! eight rows a launch.
+//! 64 rows a launch.
 //!
 //! - The two attention kinds are a geometry each, [`sliding`] and [`full`]; both and every default
 //!   are the served checkpoint's.
@@ -24,11 +24,12 @@ use crate::modules::linear::Linear;
 use crate::modules::normalization::{PerRow, RmsNorm, UnitRmsNorm};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::SandwichNorm;
+use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
-use crate::tensor::live::Live;
+use crate::tensor::live::{self, Live};
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
-    Activations, GroupScales, InputScales, Quantization, ScalePoint, TensorScale,
+    Activations, CodePanels, InputScales, Quantization, ScalePanels, ScalePoint, TensorScale,
 };
 use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
@@ -97,7 +98,17 @@ pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
     Scale,
 >;
 
-axes![Hidden = 5376, Intermediate = 21504, Queries = 32];
+axes![
+    Batch = 64, // the rows of a launch
+    Hidden = 5376,
+    Intermediate = 21504,
+    Queries = 32
+];
+
+/// The rows that attend in a pass of a sliding layer, and of a full one: as many as fill the slices
+/// with their KV heads, each head's window split so that its keys fill half the tensor registers.
+pub type SlidingPass = live::Rows<4>;
+pub type FullPass = live::Rows<8>;
 
 /// Layers whose rows attend [`WINDOW`] positions, and those that attend all of them.
 pub const SLIDING: usize = 50;
@@ -268,8 +279,8 @@ type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 type Project<I, O> = Together<Linear<I, O>>;
 type Quantized<I, O> = Together<
     quantization::Scaled<
-        HbmTensor<f4e2m1, Chip, m![O, I]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        HbmTensor<f4e2m1, Chip, CodePanels<I, O>>,
+        HbmTensor<f8e4m3, Chip, ScalePanels<I, O>>,
         { FEED_FORWARD },
         (TensorScale, InputScales),
     >,
@@ -308,7 +319,8 @@ type Attend<Heads, Groups, Head> =
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
 
-/// A launch takes every row through the tree at once.
+/// A launch takes eight rows at a time through the tree. Rows of one prompt read the keys of those
+/// before them, which an earlier tile has written.
 impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Gemma4ForCausalLM {
     type Output = Tokens;
 
@@ -316,27 +328,58 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Gemma4ForCausalLM {
     fn forward(
         &self,
         device: &mut Device,
-        (input, (sliding, full)): (&'i Input, Caches<'c>),
+        (Input { rows, .. }, (sliding, full)): (&'i Input, Caches<'c>),
     ) -> Tokens {
-        let live = Live::<(), Capacity>::read(&input.live);
-        let contexts = (
-            &input.sliding.context(&input.rotation.sliding, live),
-            &input.full.context(&input.rotation.full, live),
-        );
-        let mut layers = (sliding.each_mut(), full.each_mut());
-        self.0
-            .forward(device, (&input.tokens, contexts, &mut layers))
+        let live = Live::<(), Batch>::read(&rows.live);
+        let mut chosen = Tokens::new();
+        for tile in 0..live.count::<Capacity>() {
+            let within = live.within::<Capacity>(tile);
+            let (own, global) = (
+                rows::turns(&rows.rotation.sliding, tile),
+                rows::turns(&rows.rotation.full, tile),
+            );
+            let reads = (rows.sliding.tile(tile), rows.full.tile(tile));
+            let contexts = (
+                &reads.0.context(&own, within),
+                &reads.1.context(&global, within),
+            );
+            let mut layers = (sliding.each_mut(), full.each_mut());
+            let ids = rows::ids(&rows.tokens, tile);
+            let tokens = self.0.forward(&mut *device, (&ids, contexts, &mut layers));
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    // SAFETY: a tile's rows are eight of the launch's in order.
+                    unsafe { tokens.view().reshape::<Chip, m![Batch % 8]>() },
+                    chosen
+                        .view_mut()
+                        .tile::<m![Batch / 8], 1, m![Batch / 8 = 1 #{!} (Batch / 8), Batch % 8]>(
+                            tile,
+                        ),
+                ),
+            );
+        }
+        chosen
     }
 }
 
 /// Each row's rotation in the sliding layers, then in the full ones.
 #[derive(DeviceSend)]
 pub struct Rotations {
-    pub sliding: Rotation<sliding::Head, Chip, Capacity>,
-    pub full: Rotation<full::Rotated, Chip, Capacity>,
+    pub sliding: Rotation<sliding::Head, Chip, Batch>,
+    pub full: Rotation<full::Rotated, Chip, Batch>,
 }
 
-pub type Input = rows::Input<Rotations, sliding::Windows, full::Windows>;
+/// The rows of a launch, and the most windows after its first that a row of each pass attends: of
+/// the sliding layers, then of the full ones.
+#[derive(DeviceSend)]
+pub struct Input {
+    pub rows: rows::Input<Rotations, sliding::Windows, full::Windows, Batch>,
+    pub longest: (
+        HbmTensor<i32, Chip, m![Batch / SlidingPass]>,
+        HbmTensor<i32, Chip, m![Batch / FullPass]>,
+    ),
+}
 
 /// The sliding layers' caches and the full ones', each in layer order.
 pub type Caches<'c> = (
@@ -345,4 +388,4 @@ pub type Caches<'c> = (
 );
 
 /// Each row's next token; rows past the live ones are unspecified.
-pub type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
+pub type Tokens = HbmTensor<i32, Chip, m![Batch]>;

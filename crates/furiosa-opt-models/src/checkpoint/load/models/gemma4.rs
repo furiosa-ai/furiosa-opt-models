@@ -3,6 +3,7 @@
 
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
@@ -41,9 +42,22 @@ where
     }
 }
 
+/// The gate and its factor quantize their input once, so a layer whose two scales differ is refused.
 impl<Layer: Load, Scale: Load> Load for ScaledLayer<Layer, Scale> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(&[("layer", ""), ("scale", "layer_scalar")], Self::build)
+        let layer = loader.rename(&[("layer", ""), ("scale", "layer_scalar")], Self::build)?;
+        let mut scale = |projection: &str| {
+            let name = format!("mlp.{projection}");
+            loader.field(&name, &name, |l| nvfp4_scales(l, ["input_scale"]))
+        };
+        let (gate, up) = (scale("gate_proj")?, scale("up_proj")?);
+        match gate == up {
+            true => Ok(layer),
+            false => Err(Error::Unsupported {
+                name: loader.name(),
+                reason: "gate_proj and up_proj read one input at different scales".into(),
+            }),
+        }
     }
 }
 
@@ -223,7 +237,7 @@ mod tests {
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "tie_word_embeddings": true,
         });
-        let checkpoint = Checkpoint {
+        let mut checkpoint = Checkpoint {
             configs: [("config.json".into(), config)].into(),
             tensors: stored(),
         };
@@ -232,5 +246,20 @@ mod tests {
         let factor = values(factor)[0];
         // The square root of 5376 is 73.32, whose nearest BF16 is 73.5.
         assert_eq!(factor, 73.5);
+        drop(model);
+
+        let two = Tensor::<crate::tensor::host::Storage>::from_bytes(
+            2f32.to_le_bytes().to_vec(),
+            vec![],
+            Dtype::F32,
+        )
+        .unwrap();
+        let (name, _) = (checkpoint.tensors.iter())
+            .find(|(name, _)| name.ends_with("layers.7.mlp.up_proj.input_scale"))
+            .unwrap();
+        let name = name.clone();
+        checkpoint.tensors.insert(name, two);
+        let refused = load_at::<Tree>(checkpoint.view(), "");
+        assert!(matches!(refused, Err(Error::Unsupported { .. })));
     }
 }
