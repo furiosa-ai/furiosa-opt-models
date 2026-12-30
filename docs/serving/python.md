@@ -57,7 +57,7 @@ token = model.forward(device, furiosa_opt_models.decoder.Input.ids(prompt), meta
 4. What the call reads beside its token IDs: `metadata` packs it on the host alone, and `to_device` starts its copy ([Metadata](../design/architecture.md#metadata)).
 
 !!! warning "Keep token IDs within the vocabulary"
-    furiosa-opt-models never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
+    Before uploading host IDs, call `furiosa_opt_models.decoder.validate_token_ids(ids, vocabulary)` with the checkpoint's vocabulary size. It checks the vocabulary and signed-I32 range. A device input is never read back to check its IDs, and an ID outside the model's vocabulary reads other device memory.
 
 ## Append the next token
 
@@ -80,6 +80,7 @@ Embeddings in place of some rows go in the input instead, as `Input.mixed(ids, [
 ## Run calls asynchronously
 
 Allocating calls (`forward`, `to_host(device)`, `to_device(device)`) return their result directly once the device accepts the call, before the device finishes, as PyTorch and JAX calls do.
+For a decoder call that keeps no rows, `forward` finishes the launch and releases its output backing before returning an empty tensor.
 Pass a `Tensor[device.Dram]` output straight to the next call; reading what `to_host(device)` returned waits for the calls that write it, and `device.synchronize()` waits for every call submitted before it.
 A `Tensor` in `device.Dram` or `host.Dram` has `wait()`, which waits for the work submitted on its bytes without a copy, and `done()`, which returns whether that work ended.
 

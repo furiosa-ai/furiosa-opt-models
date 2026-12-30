@@ -23,6 +23,8 @@ __all__ = [
     "Sequence",
     "Spec",
     "cache",
+    "partition",
+    "validate_token_ids",
 ]
 
 @typing.final
@@ -325,3 +327,28 @@ class Spec:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
+
+def partition(
+    sequences: collections.abc.Sequence[Sequence],
+    *,
+    rows: builtins.int,
+    prompt_slots: builtins.int | None = None,
+    cache: collections.abc.Sequence[furiosa_opt_models.decoder.cache.Spec] | None = None,
+) -> list[range]:
+    r"""
+    Partition scheduled sequences' flat rows into bounded calls, in input order.
+    A call separates sequences whose physical cache blocks have a read/write or write/write
+    conflict, including partial blocks. Shared committed prefixes remain in one call.
+    `rows`, `prompt_slots` and `cache` are the corresponding fields of the model's `spec`.
+
+    Raises:
+        ValueError: A row limit or cache table is invalid.
+    """
+
+def validate_token_ids(ids: collections.abc.Sequence[int], vocabulary: builtins.int) -> None:
+    r"""
+    Refuse host IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
+
+    Raises:
+        ValueError: An ID is outside the vocabulary or the I32 operand.
+    """

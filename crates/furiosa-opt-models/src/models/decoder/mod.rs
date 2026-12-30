@@ -24,11 +24,13 @@ pub mod cache;
 mod launch;
 mod metadata;
 mod model;
+mod planning;
 
 pub use adapters::Adapter;
 pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
+pub use planning::{partition, validate_token_ids};
 
 pub(crate) use launch::{Args, Calls, Held};
 

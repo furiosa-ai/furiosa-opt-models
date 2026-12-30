@@ -25,6 +25,7 @@ mod causal;
 mod classifier;
 mod input;
 mod metadata;
+mod planning;
 mod sequence;
 mod spec;
 
@@ -41,6 +42,7 @@ pyo3_stub_gen::reexport_module_members!("furiosa_opt_models.decoder" from "furio
 
 /// Adds the classes of a call, the spec classes and `Cache` to `module`.
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    planning::register(module)?;
     module.add_class::<Metadata>()?;
     module.add_class::<Sequence>()?;
     module.add_class::<Input>()?;

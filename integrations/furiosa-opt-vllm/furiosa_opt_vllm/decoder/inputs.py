@@ -277,21 +277,6 @@ def resends(scheduler: SchedulerOutput) -> set[str]:
     return new | scheduler.scheduled_cached_reqs.resumed_req_ids
 
 
-def prompt_prefix(ids: Sequence[str], slots: int | None) -> int:
-    """Length of the prefix whose multi-row runs fit the decoder's prompt slots."""
-    if slots is None or len(ids) < 2 * (slots + 1):
-        return len(ids)
-    start = 0
-    for _, run in groupby(ids):
-        count = sum(1 for _ in run)
-        if count > 1:
-            if slots == 0:
-                return start
-            slots -= 1
-        start += count
-    return start
-
-
 @dataclass(frozen=True, slots=True)
 class Rows:
     """One call's rows in order: the request ID and the position of each. A request's rows are
@@ -302,17 +287,32 @@ class Rows:
 
 
 def plan_calls(
-    scheduled: Mapping[str, range], rows: int, prompt_slots: int | None
+    scheduled: Mapping[str, range],
+    rows: int,
+    prompt_slots: int | None,
+    *,
+    blocks: Mapping[str, Sequence[Sequence[int]]] | None = None,
+    cache: Sequence[engine.decoder.cache.Spec] = (),
 ) -> Iterator[Rows]:
     """The calls that run each request's `scheduled` positions in order, each within a decoder's
-    `rows` and `prompt_slots`."""
+    `rows` and `prompt_slots`, separating dependent physical cache blocks."""
     pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
-    start = 0
-    while start < len(pending):
-        ids = [req_id for req_id, _ in pending[start : start + rows]]
-        end = start + prompt_prefix(ids, prompt_slots)
-        yield Rows(ids[: end - start], [position for _, position in pending[start:end]])
-        start = end
+    sequences = [
+        engine.decoder.Sequence(
+            len(positions),
+            positions.start,
+            [] if blocks is None else list(map(engine.decoder.cache.Table.Paged, blocks[req_id])),
+        )
+        for req_id, positions in scheduled.items()
+        if positions
+    ]
+    for call in engine.decoder.partition(
+        sequences, rows=rows, prompt_slots=prompt_slots, cache=cache
+    ):
+        yield Rows(
+            [req_id for req_id, _ in pending[call.start : call.stop]],
+            [position for _, position in pending[call.start : call.stop]],
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,7 +338,10 @@ class Step:
             req_id: range(computed[req_id], computed[req_id] + count)
             for req_id, count in self.scheduler.num_scheduled_tokens.items()
         }
-        return plan_calls(scheduled, limits.rows, limits.prompt_slots)
+        blocks = {req_id: requests[req_id].block_ids for req_id in scheduled}
+        return plan_calls(
+            scheduled, limits.rows, limits.prompt_slots, blocks=blocks, cache=limits.cache
+        )
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it
@@ -422,8 +425,7 @@ def upload(
 ) -> engine.Tensor[engine.device.Dram]:
     """`ids` on `device` as a call's I32 input; refuses one outside `vocabulary`, since the engine
     embeds an ID unread."""
-    if any(not 0 <= token < vocabulary for token in ids):
-        raise ValueError(f"token IDs must lie in the vocabulary of {vocabulary} tokens")
+    engine.decoder.validate_token_ids(ids, vocabulary)
     return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
 
 
