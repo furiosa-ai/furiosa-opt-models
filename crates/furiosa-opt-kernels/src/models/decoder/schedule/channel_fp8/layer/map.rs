@@ -144,7 +144,6 @@ pub(super) mod narrow {
         ClInter, ClO, Hidden, Inter64th, InterHalf, Intermediate, OS, QWidth, Spec,
     };
     use super::*;
-    use furiosa_opt_std::prelude::*;
 
     pub(crate) type NormGain<C, R> = DmTensor<
         bf16,
@@ -255,7 +254,6 @@ pub(super) mod wide {
     };
     pub(crate) use super::super::Rows128 as R;
     use super::*;
-    use furiosa_opt_std::prelude::*;
 
     axes![Tiles = 8];
 
@@ -349,7 +347,6 @@ pub(super) mod pair {
     use super::super::super::{ClO, ClQ, Groups, Hidden, QWidth, Spec};
     use super::wide::{R, Tiles};
     use super::*;
-    use furiosa_opt_std::prelude::*;
 
     axes![OutPairs = 4];
 
@@ -446,7 +443,6 @@ pub(super) mod wave {
     };
     use super::wide::{R, Tiles};
     use super::*;
-    use furiosa_opt_std::prelude::*;
 
     axes![Wave = 2, Quarter = 4];
 

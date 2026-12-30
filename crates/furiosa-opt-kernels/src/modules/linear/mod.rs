@@ -31,6 +31,7 @@ use furiosa_opt_std::prelude::*;
 
 pub mod joint;
 pub mod output;
+mod quantized;
 pub mod query;
 pub mod scaled;
 

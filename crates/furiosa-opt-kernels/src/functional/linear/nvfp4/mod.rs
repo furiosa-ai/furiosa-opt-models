@@ -8,7 +8,7 @@ use crate::functional::quantization::nvfp4::{Group, Quantization};
 use crate::functional::scalar;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};
-use crate::tensor::quantization::{GroupScales, InputScales, ScalePoint, Scaled, TensorScale};
+use crate::tensor::quantization::{GroupScales, ScalePoint, Scaled, TensorScale};
 use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
 
@@ -18,33 +18,6 @@ pub mod tiled;
 
 /// One contiguous feature vector.
 pub(crate) type Vector<W> = HbmTensor<bf16, Chip, m![W]>;
-
-/// BF16 inputs enter the contraction as they are.
-impl<I: AxisName> Module<Half<I>> for () {
-    type Output = Half<I>;
-
-    fn forward(&self, _: &mut Device, input: Half<I>) -> Half<I> {
-        input
-    }
-}
-
-/// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-impl<I: AxisName> Module<Half<I>> for InputScales {
-    type Output = Half<I>;
-
-    fn forward(&self, device: &mut Device, input: Half<I>) -> Half<I> {
-        // SAFETY: relabels each slice's half row as its consecutive 16-input blocks.
-        let input: Grouped<I, bf16> = unsafe { input.reshape() };
-        let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, &self.global);
-        let global = scalar::register(device, &global);
-        let restore = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, &self.restore);
-        let restore = scalar::register(device, &restore);
-        let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
-        let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
-        // SAFETY: the inverse of the relabel above.
-        unsafe { quantized.reshape() }
-    }
-}
 
 /// The NVFP4 quantization of a slice's input half.
 type Single<I> = Quantization<
@@ -68,6 +41,25 @@ type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
 
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
+
+/// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
+pub(crate) fn quantize_half<I: AxisName>(
+    device: &mut Device,
+    input: Half<I>,
+    global: &HbmTensor<f32, m![1], m![1 # 8]>,
+    restore: &HbmTensor<f32, m![1], m![1 # 8]>,
+) -> Half<I> {
+    // SAFETY: relabels each slice's half row as its consecutive 16-input blocks.
+    let input: Grouped<I, bf16> = unsafe { input.reshape() };
+    let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, global);
+    let global = scalar::register(device, &global);
+    let restore = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, restore);
+    let restore = scalar::register(device, &restore);
+    let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
+    let quantized: Grouped<I, bf16> = Single::<I>::restored(device, codes.view(), &scale, ());
+    // SAFETY: the inverse of the relabel above.
+    unsafe { quantized.reshape() }
+}
 
 /// One contiguous row, both widths positive multiples of 256; two rows' block scales of each
 /// slice's input half must fit its 8 KiB of vector registers.
@@ -168,6 +160,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::functional::activation::elementwise::cast::Finite;
+    use crate::tensor::quantization::InputScales;
     use crate::tensor::quantization::{Activations, Quantization};
     use furiosa_opt_std::runtime::launch;
     use std::iter;

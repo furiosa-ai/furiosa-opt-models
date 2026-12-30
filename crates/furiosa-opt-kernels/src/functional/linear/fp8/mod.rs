@@ -33,7 +33,7 @@ pub(crate) type ChannelScaled<In, Out, X = Dram> = Scaled<
 
 pub(crate) mod block;
 pub(crate) mod descale;
-mod rows;
+pub(crate) mod rows;
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
 pub fn row<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
