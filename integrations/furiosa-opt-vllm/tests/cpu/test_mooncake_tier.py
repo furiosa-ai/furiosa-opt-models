@@ -356,7 +356,11 @@ def test_manager_registers_each_pool_region_and_keeps_configured_threads(monkeyp
         SimpleNamespace(load_from_config=lambda: object()),
     )
     monkeypatch.setattr(mooncake, "_setup_store", lambda *_args: object())
-    monkeypatch.setattr(mooncake.host_pool, "get", lambda *_args: SimpleNamespace(cache=host))
+    monkeypatch.setattr(
+        mooncake.host_pool,
+        "get",
+        lambda *_args: SimpleNamespace(cache=host, layout_fingerprint="test-layout"),
+    )
     monkeypatch.setattr(mooncake, "DualQueueThreadPool", _ThreadPool)
 
     host = _HostBufferPool([b"a" * 8, b"b" * 8, b"c" * 8, b"d" * 8])
@@ -436,11 +440,12 @@ def test_cache_namespace_changes_with_model_or_explicit_revision() -> None:
     )
     spec = SimpleNamespace(config=config)
 
-    original = _namespace(spec, None)
-    assert _namespace(spec, None) == original
-    assert _namespace(spec, "checkpoint-sha-2") != original
+    original = _namespace(spec, None, "layout-a")
+    assert _namespace(spec, None, "layout-a") == original
+    assert _namespace(spec, "checkpoint-sha-2", "layout-a") != original
+    assert _namespace(spec, None, "layout-b") != original
     config.model.name = "model-b"
-    assert _namespace(spec, None) != original
+    assert _namespace(spec, None, "layout-a") != original
 
     with pytest.raises(TypeError, match="cache_prefix"):
-        _namespace(spec, 2)  # type: ignore[arg-type]
+        _namespace(spec, 2, "layout-a")  # type: ignore[arg-type]

@@ -169,3 +169,71 @@ def test_seaweedfs_v1_holds_engine_page_lease_through_native_call(
     monkeypatch.setattr(SeaweedFSStore, method, native_call)
     assert getattr(store, method)(["page"], torch.tensor([0, 1, 2, 3])) == [True]
     assert host.buffer(0).active == 0
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+def test_seaweedfs_v2_serializes_export_with_other_page_submission(operation, monkeypatch):
+    from threading import Event, RLock, Thread
+    from types import SimpleNamespace
+
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    from furiosa_opt_models.cache_transfer import PagePool
+    from furiosa_opt_sglang.seaweedfs import FuriosaHiCacheSeaweedFSStore
+
+    cache = PagePool.__new__(PagePool)
+    cache._guard = RLock()
+    exported, entered, release, attempted, submitted = (Event() for _ in range(5))
+    errors = []
+
+    class Page:
+        def __init__(self):
+            exported.set()
+
+        def __del__(self):
+            exported.clear()
+
+    host = SimpleNamespace(host_cache=cache, get_data_page=lambda *_args, **_kwargs: Page())
+    store = object.__new__(FuriosaHiCacheSeaweedFSStore)
+
+    def io(_key, page):
+        entered.set()
+        if not release.wait(2):
+            raise TimeoutError("storage I/O was not released")
+        return page if operation == "get" else True
+
+    monkeypatch.setattr(store, operation, io)
+
+    def run_storage():
+        try:
+            callback = store._read_page_v2 if operation == "get" else store._write_page_v2
+            assert callback(PoolName.KV, "page", host, 0)
+        except BaseException as error:
+            errors.append(error)
+
+    def submit_other_page():
+        attempted.set()
+        try:
+            with cache.storage_access():
+                if exported.is_set():
+                    raise BufferError("allocation still exported by storage I/O")
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            submitted.set()
+
+    storage = Thread(target=run_storage)
+    storage.start()
+    assert entered.wait(2)
+    dma = Thread(target=submit_other_page)
+    dma.start()
+    try:
+        assert attempted.wait(2)
+        assert not submitted.wait(0.1)
+    finally:
+        release.set()
+        storage.join(2)
+        dma.join(2)
+    assert not storage.is_alive() and not dma.is_alive()
+    assert submitted.is_set() and not exported.is_set()
+    assert errors == []

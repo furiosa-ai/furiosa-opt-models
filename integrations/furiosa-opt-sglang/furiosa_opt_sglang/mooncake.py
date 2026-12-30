@@ -81,7 +81,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
         cache = getattr(host_pool, "host_cache", None)
         page_size = getattr(host_pool, "page_size", None)
         page_count = getattr(host_pool, "page_num", None)
-        layout = getattr(host_pool, "layout", None)
+        layout = getattr(host_pool, "storage_layout", None)
         if (
             cache is None
             or type(page_size) is not int
@@ -91,8 +91,14 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             or layout is None
         ):
             raise TypeError("Mooncake requires SGLang's engine-backed HiCache host pool")
-        if len(cache) != page_count or cache.buffer_bytes <= 0:
-            raise ValueError("SGLang host pool page geometry disagrees with HostBufferPool")
+        if (
+            len(cache) != page_count
+            or cache.buffer_bytes <= 0
+            or layout.buffer_bytes != cache.buffer_bytes
+        ):
+            raise ValueError("SGLang host pool page geometry disagrees with engine host pages")
+        if host_pool.layout not in ("page_first", "page_first_direct"):
+            raise ValueError("Furiosa Mooncake requires page-first engine host pages")
         if self.should_split_heads:
             raise ValueError("Furiosa Mooncake requires rank-local SGLang KV pages")
         layer_num = getattr(host_pool, "layer_num", None)
@@ -107,7 +113,7 @@ class FuriosaHiCacheMooncake(MooncakeStore):
             "layers": layer_num,
             "start_layer": host_pool.start_layer,
             "end_layer": host_pool.end_layer,
-            "layer_ranges": layout.layer_ranges,
+            "page_layout": layout.fingerprint,
             "tp_size": self.storage_config.tp_size,
             "pp_size": self.storage_config.pp_size,
             "attn_cp_size": self.storage_config.attn_cp_size,

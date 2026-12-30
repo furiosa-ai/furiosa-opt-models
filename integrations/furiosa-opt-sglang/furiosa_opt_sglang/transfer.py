@@ -38,10 +38,9 @@ class _TransferResult:
 class _CompletionEvent:
     """SGLang event view with its native event available to device allocators."""
 
-    def __init__(self, event: Any, operation: _TransferOperation, name: str = "completion") -> None:
+    def __init__(self, event: Any, operation: _TransferOperation) -> None:
         self.native_event = event
         self._operation = operation
-        self._name = name
 
     def query(self) -> bool:
         self._operation.result.raise_if_failed()
@@ -136,11 +135,7 @@ class _TransferOperation:
         on_layer_done: Callable[[int], None] | None,
         reservations: list[tuple[Any, Any]],
         on_finish: Callable[[_TransferOperation], None],
-        operation_id: int,
-        request_label: str | None,
     ) -> None:
-        self.operation_id = operation_id
-        self.request_label = request_label
         self.engine = engine
         self.transfers = transfers
         self.stream = stream
@@ -318,7 +313,6 @@ class AsyncL2TransferEngine:
         self.device_to_host_stream = engine.device_to_host_stream
         self.host_to_device_stream = engine.host_to_device_stream
         self._lock = Lock()
-        self._next_operation_id = 0
         self._operations: set[_TransferOperation] = set()
         self._failures: list[BaseException] = []
         self._device_to_host_lane = _TransferLane("device-to-host")
@@ -372,9 +366,6 @@ class AsyncL2TransferEngine:
         with self._lock:
             if self._closed:
                 raise RuntimeError("SGLang Furiosa transfer engine is shut down")
-            operation_id = self._next_operation_id
-            self._next_operation_id += 1
-            request_label = None
             start_event = self._engine._start_event(start_event)
             start, finish, timing_enabled = make_timing_event_pair()
             ready = device_module.Event()
@@ -411,8 +402,6 @@ class AsyncL2TransferEngine:
                             host.reserve_async_copy_batch(
                                 host_indices,
                                 writes_host=not loading,
-                                operation_id=operation_id,
-                                request_label=request_label,
                             ),
                         )
                     )
@@ -428,8 +417,6 @@ class AsyncL2TransferEngine:
                     on_layer_done=on_layer_done,
                     reservations=reservations,
                     on_finish=self._forget,
-                    operation_id=operation_id,
-                    request_label=request_label,
                 )
                 self._operations.add(operation)
                 if loading:
@@ -450,8 +437,8 @@ class AsyncL2TransferEngine:
                     reservation.finish(error)
                 raise
         return TransferCompletion(
-            _CompletionEvent(start, operation, "start"),
-            _CompletionEvent(finish, operation, "finish"),
+            _CompletionEvent(start, operation),
+            _CompletionEvent(finish, operation),
             timing_enabled,
         )
 

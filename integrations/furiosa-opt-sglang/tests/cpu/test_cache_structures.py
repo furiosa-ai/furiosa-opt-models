@@ -57,6 +57,11 @@ def test_allocation_keeps_model_group_order(monkeypatch) -> None:
     pool.storage = None
     assert pool.storages == ()
     assert pool.layer_storage == ()
+    with pytest.raises(ValueError, match="restore all model caches"):
+        pool.storage = original[0]
+    assert pool.storages == ()
+    pool.allocate()
+    assert [cache.spec for cache in pool.storages] == list(native)
 
 
 def test_token_pool_names_the_framework_geometry_gap() -> None:

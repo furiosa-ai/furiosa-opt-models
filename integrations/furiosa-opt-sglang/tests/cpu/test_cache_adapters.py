@@ -2,24 +2,9 @@
 
 import subprocess
 import sys
-from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
-
-
-@pytest.mark.parametrize(
-    ("slots", "pages"),
-    [(range(16, 32), [1]), ([*range(48, 64), *range(16, 32)], [3, 1]), ([], [])],
-    ids=["one", "out-of-order", "none"],
-)
-def test_hierarchical_cache_moves_whole_pages(slots: Sequence[int], pages: list[int]) -> None:
-    """SGLang's hierarchical cache names the pages it moves by their token slots, in its order."""
-    import torch
-
-    from furiosa_opt_sglang.decoder.cache import offload
-
-    assert offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16) == pages
 
 
 def test_hierarchical_cache_requires_positive_page_size() -> None:
@@ -913,7 +898,7 @@ def test_strategy_rejects_unsupported_backend_before_host_allocation(monkeypatch
         count = 1
 
     cache = Cache.__new__(Cache)
-    cache.storage = Storage()
+    cache._storages = [Storage()]
     cache.pages = SimpleNamespace(chips=1)
     params = SimpleNamespace(mtp_draft_device_pools=(), tp_cache_group=object())
     monkeypatch.setattr(
@@ -1231,6 +1216,8 @@ def test_nixl_uses_page_descriptors_and_holds_leases_to_completion(monkeypatch) 
 
 
 def test_seaweedfs_reads_and_writes_through_engine_page_view(monkeypatch) -> None:
+    from contextlib import nullcontext
+
     import torch
     from sglang.srt.mem_cache.hicache_storage import PoolName
 
@@ -1240,6 +1227,8 @@ def test_seaweedfs_reads_and_writes_through_engine_page_view(monkeypatch) -> Non
     page = torch.frombuffer(payload, dtype=torch.uint8)
 
     class HostPool:
+        host_cache = SimpleNamespace(storage_access=nullcontext)
+
         def get_data_page(self, index, flat=True):
             assert (index, flat) == (0, True)
             return page
@@ -1443,66 +1432,29 @@ def test_umbp_pointer_batch_holds_engine_page_access_until_completion() -> None:
     assert state["active"] == 0
 
 
-def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
+def test_backup_routes_every_model_group() -> None:
     from threading import Lock
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import (
-        Host,
-        _storage_backend_selection,
-        _take_coalescing_option,
-    )
+    from furiosa_opt_sglang.decoder.cache.offload import Host
 
-    coalescing, storage_options = _take_coalescing_option(
-        {"coalescing": True, "local_hostname": "store.example"}
-    )
-    selected_backend, selected_options = _storage_backend_selection("mooncake", storage_options)
-    assert coalescing is True
-    assert selected_backend == "dynamic"
-    assert selected_options == {
-        "local_hostname": "store.example",
-        "backend_name": "furiosa_mooncake",
-        "module_path": "furiosa_opt_sglang.mooncake",
-        "class_name": "FuriosaHiCacheMooncake",
-        "interface_v1": 1,
-    }
-
-    class Copier:
-        def __init__(self) -> None:
-            self.copy_in_calls = []
-            self.copy_out_calls = []
-
-        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
-            self.copy_in_calls.append((pages, host_cache, coalesce, layer_id))
-            return type("Copy", (), {"wait": lambda self: None})()
-
-        def copy_out(self, pages, host_cache):
-            self.copy_out_calls.append((pages, host_cache))
-            return object()
-
+    copied = []
+    completion = SimpleNamespace(done=lambda: True, wait=lambda: None)
     host = Host.__new__(Host)
     host.page_size = 2
-    host.page_num = 8
+    host.page_num = 4
     host._host_page_locks = [Lock() for _ in range(host.page_num)]
     host._copier_submit_lock = Lock()
     host._host_page_copies = [[] for _ in range(host.page_num)]
-    host.layer_num = 1
-    host.layer_ids = (0,)
-    host.device_pool = SimpleNamespace(start_layer=0)
-    host.coalescing = coalescing
     host.host_cache = object()
-    host.copier = Copier()
-    host.engine_group_indices = (0,)
+    host.copier = SimpleNamespace(
+        copy_out=lambda pages, cache: copied.append((pages, cache)) or completion
+    )
+    host.engine_group_indices = (0, 1)
     host._submit_copy = lambda copy: None
-    host_indices = torch.tensor([4, 5], dtype=torch.int64)
-    device_indices = torch.tensor([2, 3], dtype=torch.int64)
-
-    host.load_to_device_per_layer(None, host_indices, device_indices, 0, "cpu")
-    host.backup_from_device_all_layer(None, host_indices, device_indices, "cpu")
-
-    assert host.copier.copy_in_calls == [([(2, [(0, 1)])], host.host_cache, True, 0)]
-    assert host.copier.copy_out_calls == [([(2, [(0, 1)])], host.host_cache)]
+    host.backup_from_device_all_layer(None, torch.tensor([4, 5]), torch.tensor([2, 3]), "cpu")
+    assert copied == [([(2, [(0, 1), (1, 1)])], host.host_cache)]
 
 
 def test_sglang_coalescing_option_must_be_boolean() -> None:
@@ -1510,42 +1462,6 @@ def test_sglang_coalescing_option_must_be_boolean() -> None:
 
     with pytest.raises(ValueError, match="coalescing must be a boolean"):
         _ = _take_coalescing_option({"coalescing": "yes"})
-
-
-@pytest.mark.parametrize(
-    ("slots", "reason"),
-    [
-        (range(16, 24), "hierarchical cache transfers move whole pages"),
-        (range(8, 24), "a hierarchical cache page is a page's consecutive token slots"),
-        ([*range(16, 31), 33], "a hierarchical cache page is a page's consecutive token slots"),
-    ],
-    ids=["partial", "unaligned", "gap"],
-)
-def test_hierarchical_cache_refuses_partial_pages(slots: Sequence[int], reason: str) -> None:
-    """Token slots that are not whole pages of consecutive slots name no pages."""
-    import torch
-
-    from furiosa_opt_sglang.decoder.cache import offload
-
-    with pytest.raises(ValueError, match=reason):
-        _ = offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16)
-
-
-@pytest.mark.parametrize(
-    ("shape", "floating"), [((16,), True), ((2, 8), False)], ids=["float", "two-dimensional"]
-)
-def test_hierarchical_cache_refuses_other_slot_tensors(
-    shape: tuple[int, ...], floating: bool
-) -> None:
-    """Token slots in a tensor other than one row of integers name no pages, though their values
-    fill a whole page."""
-    import torch
-
-    from furiosa_opt_sglang.decoder.cache import offload
-
-    dtype = torch.float32 if floating else torch.int64
-    with pytest.raises(ValueError, match="by a 1-D integer tensor"):
-        _ = offload.pages(torch.arange(16, 32, dtype=dtype).reshape(shape), 16)
 
 
 def test_file_storage_round_trips_engine_host_page(tmp_path) -> None:

@@ -124,3 +124,53 @@ def test_shutdown_reports_completed_failures_without_event_queries() -> None:
     engine._forget(operation)
     with pytest.raises(RuntimeError, match="layer completion failed"):
         engine.shutdown()
+
+
+def test_file_native_factory_reads_configured_worker_counts(monkeypatch):
+    from types import SimpleNamespace
+
+    from sglang.srt.mem_cache.hicache_storage import HiCacheFile
+    from sglang.srt.mem_cache.storage.backend_factory import StorageBackendFactory
+
+    monkeypatch.setattr(HiCacheFile, "__init__", lambda self, config: None)
+    config = SimpleNamespace(
+        extra_config={
+            "backend_name": "furiosa_file",
+            "module_path": "furiosa_opt_sglang.storage",
+            "class_name": "FuriosaHiCacheFile",
+            "n_read_threads": 2,
+            "n_write_threads": 3,
+        }
+    )
+    backend = StorageBackendFactory.create_backend("dynamic", config, None)
+    try:
+        assert backend._read_io._max_workers == 2
+        assert backend._write_io._max_workers == 3
+    finally:
+        backend.close()
+
+
+def test_completed_reservations_release_prior_request_history():
+    import gc
+    import weakref
+    from threading import Lock
+
+    import torch
+
+    from furiosa_opt_sglang.decoder.cache.offload import Host
+
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.page_num = 1
+    host._host_page_locks = [Lock()]
+    host._host_page_copies = [[]]
+    references = []
+    for _ in range(20):
+        reservation = host.reserve_async_copy_batch([torch.tensor([0, 1])], writes_host=False)
+        reservation.wait_dependencies()
+        assert reservation.dependencies == []
+        reservation.finish(None)
+        references.append(weakref.ref(reservation))
+    gc.collect()
+    assert all(reference() is None for reference in references[:-1])
+    assert host._host_page_copies == [[(False, reservation)]]

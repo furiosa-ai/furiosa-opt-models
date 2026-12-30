@@ -27,7 +27,13 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_memory
 from typing_extensions import override
 
-from furiosa_opt_models.cache_transfer import PageCopies, PageLayout, PagePool, PageTransfer
+from furiosa_opt_models.cache_transfer import (
+    PageCopies,
+    PageLayout,
+    PagePool,
+    PageTransfer,
+    PendingTransfer,
+)
 from furiosa_opt_models.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.decoder.cache import Cache
 from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse
@@ -42,31 +48,10 @@ class _LoadRoute:
 
     device_indices: torch.Tensor
     host_indices: torch.Tensor
-    page_key: _PageKey
+    device_pages: tuple[int, ...]
+    host_pages: tuple[int, ...]
     transfers: list[tuple[int, list[tuple[int, int]]]]
     submitted_layers: set[int] = field(default_factory=set)
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class _PageKey:
-    """Content key with a cached hash for repeated per-layer lookups."""
-
-    device: tuple[int, ...]
-    host: tuple[int, ...]
-    _hash: int = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_hash", hash((self.device, self.host)))
-
-    def __hash__(self) -> int:
-        return self._hash
-
-    def __eq__(self, other: object) -> bool:
-        return self is other or (
-            isinstance(other, _PageKey)
-            and self.device == other.device
-            and (self.host == other.host)
-        )
 
 
 class _HostPageReservation:
@@ -76,12 +61,8 @@ class _HostPageReservation:
         self,
         page_ids: tuple[int, ...],
         writes_host: bool,
-        dependencies: list[PageTransfer | _HostPageReservation],
-        operation_id: int,
-        request_label: str | None,
+        dependencies: list[PendingTransfer],
     ) -> None:
-        self.operation_id = operation_id
-        self.request_label = request_label
         self.page_ids = frozenset(page_ids)
         self.writes_host = writes_host
         self.dependencies = dependencies
@@ -95,6 +76,7 @@ class _HostPageReservation:
     def wait_dependencies(self) -> None:
         if not self._dependencies_waited:
             self._failure = settle_copies(self.dependencies)
+            self.dependencies.clear()
             self._dependencies_waited = True
         if self._failure is not None:
             raise self._failure
@@ -318,9 +300,6 @@ class Host(HostKVCache):
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.storage_layout = PageLayout.of(cache.storages, cache.pages.chips)
         self.engine_group_indices = tuple(range(len(self.storage_layout.layer_ranges)))
-        self.group_layer_ids = tuple(tuple(storage.spec.layers) for storage in cache.storages)
-        if len(self.group_layer_ids) != len(self.engine_group_indices):
-            raise ValueError("cache storage groups differ from the packed host layout")
         self.copier = PageCopies(cache.storages, cache.accelerator, layout=self.storage_layout)
         item_bytes = cache.dtype.itemsize
         page_bytes = self.storage_layout.buffer_bytes
@@ -369,7 +348,7 @@ class Host(HostKVCache):
         )
         self._host_page_locks = [Lock() for _ in range(self.page_num)]
         self._copier_submit_lock = Lock()
-        self._host_page_copies: list[list[tuple[bool, PageTransfer]]] = [
+        self._host_page_copies: list[list[tuple[bool, PendingTransfer]]] = [
             [] for _ in range(self.page_num)
         ]
         super()._allocate_host_buffer()
@@ -392,7 +371,6 @@ class Host(HostKVCache):
         *,
         writes_host: bool,
         submit: Callable[[], PageTransfer],
-        before_submit: Callable[[], None] | None = None,
     ) -> PageTransfer:
         """Order DMA that reuses host-page bytes, while leaving unrelated pages independent."""
         selected = tuple(sorted(set(page_ids)))
@@ -405,19 +383,17 @@ class Host(HostKVCache):
                 raise RuntimeError("asynchronous copy exceeds its reserved host pages")
             reservation.wait_dependencies()
             with self._copier_submit_lock:
-                if before_submit is not None:
-                    before_submit()
                 copy = submit()
                 return copy
         with ExitStack() as locks:
             for page in selected:
                 locks.enter_context(self._host_page_locks[page])
-            dependencies: list[PageTransfer] = []
+            dependencies: list[PendingTransfer] = []
             dependency_ids: set[int] = set()
-            completed: list[PageTransfer] = []
+            completed: list[PendingTransfer] = []
             completed_ids: set[int] = set()
             for page in selected:
-                retained: list[tuple[bool, PageTransfer]] = []
+                retained: list[tuple[bool, PendingTransfer]] = []
                 for previous_writes_host, previous in self._host_page_copies[page]:
                     done = getattr(previous, "done", None)
                     if done is not None and done():
@@ -440,8 +416,6 @@ class Host(HostKVCache):
             if failure is not None:
                 raise failure
             with self._copier_submit_lock:
-                if before_submit is not None:
-                    before_submit()
                 copy = submit()
             for page in selected:
                 self._host_page_copies[page].append((writes_host, copy))
@@ -452,8 +426,6 @@ class Host(HostKVCache):
         host_indices: list[torch.Tensor],
         *,
         writes_host: bool,
-        operation_id: int,
-        request_label: str | None,
     ) -> _HostPageReservation:
         """Track queued page access before the transfer worker can submit its DMA."""
         selected = tuple(
@@ -461,7 +433,7 @@ class Host(HostKVCache):
         )
         if any(page < 0 or page >= self.page_num for page in selected):
             raise ValueError("cache transfer names a page outside the engine host pool")
-        dependencies: list[PageTransfer | _HostPageReservation] = []
+        dependencies: list[PendingTransfer] = []
         dependency_ids: set[int] = set()
         with ExitStack() as locks:
             for page in selected:
@@ -480,9 +452,7 @@ class Host(HostKVCache):
                         dependency_ids.add(id(dependency))
                         dependencies.append(dependency)
                 self._host_page_copies[page] = retained
-            reservation = _HostPageReservation(
-                selected, writes_host, dependencies, operation_id, request_label
-            )
+            reservation = _HostPageReservation(selected, writes_host, dependencies)
             for page in selected:
                 self._host_page_copies[page].append((writes_host, reservation))
         return reservation
@@ -498,7 +468,7 @@ class Host(HostKVCache):
 
     def _wait_host_pages_locked(self, page_ids: tuple[int, ...]) -> None:
         """Wait for copies of `page_ids`; callers hold their page locks in ascending order."""
-        copies: list[PageTransfer] = []
+        copies: list[PendingTransfer] = []
         copy_ids: set[int] = set()
         for page in page_ids:
             for _, copy in self._host_page_copies[page]:
@@ -512,7 +482,7 @@ class Host(HostKVCache):
             raise failure
 
     def _remove_host_page_copies(
-        self, page_ids: tuple[int, ...], copies: list[PageTransfer]
+        self, page_ids: tuple[int, ...], copies: list[PendingTransfer]
     ) -> None:
         copy_ids = {id(copy) for copy in copies}
         for page in page_ids:
@@ -618,15 +588,15 @@ class Host(HostKVCache):
                 (target, [(group, source) for group in self.engine_group_indices])
                 for source, target in zip(device, host, strict=True)
             ]
-            route = _LoadRoute(device_indices, host_indices, _PageKey(device, host), transfers)
+            route = _LoadRoute(device_indices, host_indices, device, host, transfers)
             if load_routes is not None:
                 load_routes[route_id] = route
-        if not route.page_key.device:
+        if not route.device_pages:
             return
         if copy_batch is not None and layer_id in route.submitted_layers:
             return
         copy = self._submit_host_page_copy(
-            route.page_key.host,
+            route.host_pages,
             writes_host=False,
             submit=lambda: self.copier.copy_in(
                 route.transfers,
@@ -649,7 +619,7 @@ class Host(HostKVCache):
         self._copy_batch.load_routes = {}
         self._copy_batch.reservation = reservation
 
-    def finish_async_copy_batch(self) -> list[PageTransfer]:
+    def finish_async_copy_batch(self) -> list[PendingTransfer]:
         batch = getattr(self, "_copy_batch", None)
         copies = None if batch is None else getattr(batch, "copies", None)
         if copies is None:
@@ -661,7 +631,7 @@ class Host(HostKVCache):
         del batch.reservation
         return copies
 
-    def finish_layer_copy_batch(self, layer_id: int) -> list[PageTransfer]:
+    def finish_layer_copy_batch(self, layer_id: int) -> list[PendingTransfer]:
         batch = getattr(self._copy_batch, "layer_copies", None)
         if batch is None:
             return []
@@ -755,3 +725,16 @@ def pages(indices: torch.Tensor, size: int) -> list[int]:
     if not result[0]:
         raise ValueError("a hierarchical cache page is a page's consecutive token slots")
     return result[1:]
+
+
+def storage_pages(host_pool: Host, indices: torch.Tensor, count: int) -> list[tuple[PagePool, int]]:
+    """Validate a framework batch before leasing its complete engine pages."""
+    cache = getattr(host_pool, "host_cache", None)
+    if cache is None:
+        raise TypeError("storage requires an engine-backed host pool")
+    if indices is None:
+        raise ValueError("storage host indices are required")
+    selected = pages(indices, host_pool.page_size)
+    if len(selected) != count:
+        raise ValueError("storage key count differs from the number of engine pages")
+    return [(cache, page) for page in selected]

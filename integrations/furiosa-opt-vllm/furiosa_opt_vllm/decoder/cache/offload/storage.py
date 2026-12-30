@@ -50,7 +50,7 @@ class _ChunkStore:
         self.file_bytes = file_bytes
         self.layout = file_layout
         host_bytes = 0
-        for segment in file_layout:
+        for segment in sorted(file_layout, key=lambda segment: segment.host_offset):
             if segment.host_offset != host_bytes or segment.page_bytes <= 0:
                 raise ValueError("vLLM filesystem layout has an invalid layer segment")
             host_bytes += segment.page_bytes
@@ -70,11 +70,7 @@ class _ChunkStore:
             )
             with ExitStack() as accesses:
                 views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
-                if len(views) == 1:
-                    # One-block chunks already have the native layer-major byte order.
-                    self.file_io.writev_at(self.temporary, 0, views)
-                else:
-                    self.file_io.writev_at_many(self.temporary, _layer_vectors(views, self.layout))
+                self.file_io.writev_at_many(self.temporary, _layer_vectors(views, self.layout))
                 os.replace(self.temporary, self.path)
         except BaseException:
             self.abort()
@@ -212,10 +208,7 @@ class FuriosaFileSystemTierManager(FileSystemTierManager):
         try:
             with ExitStack() as accesses:
                 views = [accesses.enter_context(cache.buffer(index).access()) for index in buffers]
-                if len(views) == 1:
-                    self._file_io.readv_at(path, 0, views)
-                else:
-                    self._file_io.readv_at_many(path, _layer_vectors(views, file_layout))
+                self._file_io.readv_at_many(path, _layer_vectors(views, file_layout))
             succeeded = True
         except OSError as error:
             if "short read" in str(error).lower():

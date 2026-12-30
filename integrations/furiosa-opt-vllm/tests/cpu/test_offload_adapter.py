@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
 
-from furiosa_opt_models.cache_transfer import submit as submit_transfers
 from furiosa_opt_vllm.decoder.cache.offload import worker
 
 
@@ -36,34 +35,6 @@ def test_vllm_routes_preserve_transfer_page_order() -> None:
         (8, [(0, 3)]),
         (9, [(0, 7)]),
     ]
-
-
-class Copies:
-    """A stand-in for the engine's `Transfer` whose copies end, or fail, when the test says."""
-
-    def __init__(self, failure: RuntimeError | None = None) -> None:
-        self.ended = False
-        self.waited = False
-        self.failure = failure
-
-    def done(self) -> bool:
-        if self.failure is not None:
-            raise self.failure
-        return self.ended
-
-    def wait(self) -> None:
-        self.waited = True
-        if self.failure is not None:
-            raise self.failure
-        self.ended = True
-
-
-def jobs(*copies: Copies) -> worker.Jobs:
-    """Jobs 0, 1, ... each running one of `copies`, of 64 bytes."""
-    running = worker.Jobs()
-    for job_id, transfer in enumerate(copies):
-        running.submit(job_id, [transfer], 64)
-    return running
 
 
 def test_coalesced_loads_submit_once_in_order_and_record_requests() -> None:
@@ -98,33 +69,6 @@ def test_coalesced_loads_submit_once_in_order_and_record_requests() -> None:
         ]
     ]
     assert offloader.loads == {7: "request-a", 3: "request-b"}
-
-
-def test_shared_core_submission_drains_copies_on_failure() -> None:
-    first = Copies(RuntimeError("copy failed"))
-
-    def submitted() -> Iterator[Copies]:
-        yield first
-        raise RuntimeError("submission failed")
-
-    with pytest.raises(RuntimeError, match="submission failed") as error:
-        _ = submit_transfers(submitted())
-    assert first.waited
-    assert isinstance(error.value.__cause__, RuntimeError)
-    assert str(error.value.__cause__) == "copy failed"
-
-
-def test_poll_drains_every_copy_of_a_failed_job() -> None:
-    """A poll that finds one failed copy waits for every submitted copy before it raises."""
-    copies = (Copies(), Copies(RuntimeError("copy failed")), Copies())
-    copies[0].ended = True
-    running = worker.Jobs()
-    running.submit(0, copies, 192)
-
-    with pytest.raises(RuntimeError, match="copy failed"):
-        _ = running.finished()
-
-    assert all(transfer.waited for transfer in copies)
 
 
 def test_canonical_mapping_uses_stable_cache_metadata() -> None:
@@ -364,7 +308,18 @@ def test_vllm_tiering_uses_engine_owned_primary_layout(tmp_path) -> None:
         primary.shutdown()
 
 
-def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("payloads", "segments", "expected", "file_bytes"),
+    [
+        ([b"abcWXYZ", b"def1234"], [(0, 3), (3, 4)], b"abcdefWXYZ1234", 16),
+        ([b"acbd"], [(0, 1), (2, 1), (1, 1), (3, 1)], b"abcd", 12),
+        ([b"acbd", b"ACBD"], [(0, 1), (2, 1), (1, 1), (3, 1)], b"aAbBcCdD", 12),
+    ],
+    ids=["unequal-layers", "reordered-one-page", "merged-two-pages"],
+)
+def test_vllm_chunk_store_round_trips_layer_major_pages(
+    tmp_path, payloads, segments, expected, file_bytes
+) -> None:
     from furiosa_opt_vllm.decoder.cache.offload.file_io import CacheFileIO
     from furiosa_opt_vllm.decoder.cache.offload.pool import FilePageSegment
     from furiosa_opt_vllm.decoder.cache.offload.storage import (
@@ -374,9 +329,8 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
     )
 
     class HostBufferPool:
-        buffer_bytes = 7
-
         def __init__(self, *pages: bytes) -> None:
+            self.buffer_bytes = len(pages[0])
             self.pages = [bytearray(page) for page in pages]
 
         def buffer(self, index: int) -> object:
@@ -391,20 +345,21 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
 
     file_io = CacheFileIO()
     path = tmp_path / "cache" / "chunk.bin"
-    layout = (FilePageSegment(0, 3), FilePageSegment(3, 4))
-    cache = HostBufferPool(b"abcWXYZ", b"def1234")
-    chunk = _ChunkStore(file_io, str(path), 7, 2, 16, layout)
+    layout = tuple(FilePageSegment(offset, size) for offset, size in segments)
+    pages, page_bytes = len(payloads), len(payloads[0])
+    cache = HostBufferPool(*payloads)
+    chunk = _ChunkStore(file_io, str(path), page_bytes, pages, file_bytes, layout)
 
-    chunk.write(cache, range(2))
+    chunk.write(cache, range(pages))
 
-    assert path.read_bytes() == b"abcdefWXYZ1234\0\0"
-    restored = HostBufferPool(bytes(7), bytes(7))
+    assert path.read_bytes() == expected.ljust(file_bytes, b"\0")
+    restored = HostBufferPool(*(bytes(page_bytes) for _ in range(pages)))
     manager = FuriosaFileSystemTierManager.__new__(FuriosaFileSystemTierManager)
     manager._file_io = file_io
     manager._load_progress = {}
     progress = _LoadProgress(job_id=9, files=1)
-    manager._load_chunk(str(path), 0, restored, range(2), layout, progress)
-    assert [bytes(page) for page in restored.pages] == [b"abcWXYZ", b"def1234"]
+    manager._load_chunk(str(path), 0, restored, range(pages), layout, progress)
+    assert [bytes(page) for page in restored.pages] == payloads
     assert manager._load_progress == {9: 1}
 
 
@@ -412,18 +367,16 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(tmp_path) -> None:
     "module", [None, "furiosa_opt_vllm.decoder.cache.offload.spec", "other.spec"]
 )
 def test_spec_admission_matches_connector_normalization(module: str | None) -> None:
-    from vllm.config import KVTransferConfig
-
-    from furiosa_opt_vllm.offloading import Offloading, prepare_spec
+    from furiosa_opt_vllm.offloading import prepare_spec, supported_spec
 
     extra = {"spec_name": "FuriosaOffloadingSpec", "spec_module_path": module}
-    settings = Offloading.of(KVTransferConfig(kv_connector_extra_config=extra))
+    admitted = supported_spec(extra)
     if module == "other.spec":
-        assert not settings.supported_spec
+        assert not admitted
         with pytest.raises(ValueError, match="unsupported"):
             prepare_spec(extra)
     else:
-        assert settings.supported_spec
+        assert admitted
         prepare_spec(extra)
         assert extra["spec_module_path"] == "furiosa_opt_vllm.decoder.cache.offload.spec"
 

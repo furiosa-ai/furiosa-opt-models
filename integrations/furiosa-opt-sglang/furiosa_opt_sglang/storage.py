@@ -26,9 +26,16 @@ class FuriosaHiCacheFile(HiCacheFile):
 
     def __init__(self, storage_config: HiCacheStorageConfig, options: Any = None) -> None:
         super().__init__(storage_config)
-        settings = options if isinstance(options, dict) else {}
+        settings = dict(storage_config.extra_config or {})
+        if isinstance(options, dict):
+            settings.update(options)
         self._read_io = _io_executor(settings, "n_read_threads", "furiosa_hicache_read")
-        self._write_io = _io_executor(settings, "n_write_threads", "furiosa_hicache_write")
+        try:
+            self._write_io = _io_executor(settings, "n_write_threads", "furiosa_hicache_write")
+        except BaseException:
+            if self._read_io is not None:
+                self._read_io.shutdown(wait=True)
+            raise
 
     @override
     def register_mem_pool_host(self, mem_pool_host: Any) -> None:

@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.async_lookup import AsyncLookupManager
@@ -88,6 +89,7 @@ class _Job:
     metadata_handle: object | None = None
     phase: _Phase | None = None
     transfer_time: float = 0.0
+    cleanup_failure: Exception | None = None
 
 
 class _ManifestLookup(AsyncLookupManager):
@@ -148,12 +150,15 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
         self._transfers: dict[JobId, _Job] = {}
         self._pending_results: list[JobResult] = []
+        self._cleanup_errors: list[Exception] = []
         self._next_obj_dev_id = 1
         self._blocks_per_chunk = int(offloading_spec.blocks_per_chunk)
         self._num_chunks = int(offloading_spec.num_chunks)
         self._block_size_bytes = int(primary_kv_view.strides[0])
         self._engine_id = offloading_spec.config.engine_id
-        self._host = host_pool.get(self._engine_id).cache
+        registration = host_pool.get(self._engine_id)
+        self._host = registration.cache
+        self._layout_fingerprint = registration.layout_fingerprint
         self._page_bytes = int(self._host.buffer_bytes)
         if self._blocks_per_chunk <= 0 or self._num_chunks <= 0:
             raise ValueError("object tier requires at least one offload chunk")
@@ -225,10 +230,24 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         return self._manifest_key_for_base(self._file_mapper.get_file_name(key))
 
     def _manifest_key_for_base(self, base: str) -> str:
-        return f"{base}.furiosa-v1-b{self._blocks_per_chunk}-p{self._page_bytes}.manifest"
+        return (
+            f"{base}.furiosa-v1-b{self._blocks_per_chunk}-p{self._page_bytes}"
+            f"-l{self._layout_fingerprint}.manifest"
+        )
 
     def _fragment_key(self, base: str, generation: bytes, page: int) -> str:
-        return f"{self._manifest_key_for_base(base)}.{generation.hex()}.page-{page:06d}"
+        return self._fragment_key_for_manifest(self._manifest_key_for_base(base), generation, page)
+
+    @staticmethod
+    def _fragment_key_for_manifest(manifest: str, generation: bytes, page: int) -> str:
+        return f"{manifest}.{generation.hex()}.page-{page:06d}"
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        super().on_schedule_end(context)
+        # Native tiering calls this after flushing promotions and cascades. The uni executor
+        # next runs device copies on this same thread: all exports must end before that DMA.
+        self.drain_jobs()
 
     @override
     def _submit_transfer(
@@ -410,16 +429,28 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             return
         return
 
-    def _release_phase(self, job: _Job, *, release_xfer: bool) -> bool:
+    def _release_phase(self, job: _Job, *, release_xfer: bool) -> None:
         phase = job.phase
         if phase is None:
-            return True
+            return
         if release_xfer:
             try:
                 self._agent.release_xfer_handle(phase.xfer_handle)
             except Exception as error:
                 logger.warning("release_xfer_handle failed for job %d: %s", job.job_id, error)
-                return False
+                # Callers have established a terminal state, or have not started the transfer.
+                # Retain handles and backing memory, but release the export and report failure.
+                self._quarantine_job_metadata(
+                    job,
+                    f"terminal transfer cleanup failed for job {job.job_id}",
+                    phase,
+                    self._dram_prepped_handle,
+                    self._host_registration,
+                )
+                job.cleanup_failure = error
+                self._cleanup_errors.append(error)
+                job.phase = None
+                return
         cleanup_errors = False
         if phase.object_handle:
             try:
@@ -443,13 +474,12 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                 job.metadata,
                 self._host,
             )
-        return True
+        return
 
     def _fail_phase(self, job: _Job, phase: _Phase | None) -> None:
         if phase is not None:
             job.phase = phase
-            if not self._release_phase(job, release_xfer=phase.xfer_handle is not None):
-                return
+            self._release_phase(job, release_xfer=phase.xfer_handle is not None)
         if job.metadata_handle is not None or job.metadata_registration is not None:
             self._release_meta(job)
         self._complete(job, False)
@@ -525,8 +555,8 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     job.transfer_time += telemetry.xferDuration / 1e6
                 except Exception:
                     pass
-            if not self._release_phase(job, release_xfer=True):
-                continue
+            self._release_phase(job, release_xfer=True)
+            success = success and job.cleanup_failure is None
             if job.metadata_handle is not None or job.metadata_registration is not None:
                 self._release_meta(job)
             try:
@@ -594,7 +624,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
             job.manifest_keys, job.chunk_ids, generations, strict=True
         ):
             for page in range(self._blocks_per_chunk):
-                objects.append(f"{manifest_key}.{generation.hex()}.page-{page:06d}")
+                objects.append(self._fragment_key_for_manifest(manifest_key, generation, page))
                 local_indices.append(self._chunk_page(chunk, page))
         self._start_phase(
             job,
@@ -617,7 +647,7 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
         self._pending_results.append(
             JobResult(
                 job_id=job.job_id,
-                success=success,
+                success=success and job.cleanup_failure is None,
                 transfer_time=job.transfer_time or None,
             )
         )
@@ -626,6 +656,12 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
     def shutdown(self) -> None:
         self.drain_jobs()
         self._lookup_manager.shutdown()
+        if self._cleanup_errors:
+            # Failed transfer cleanup retained these shared resources too. Do not destroy
+            # descriptors or registrations that an unreleased NIXL handle still references.
+            self._dram_prepped_handle = None
+            self._host_registration = None
+            self._raise_cleanup_errors()
         if self._dram_prepped_handle is not None:
             try:
                 self._agent.release_dlist_handle(self._dram_prepped_handle)
@@ -641,6 +677,8 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                 )
                 self._dram_prepped_handle = None
                 self._host_registration = None
+                self._cleanup_errors.append(error)
+                self._raise_cleanup_errors()
                 return
         if self._host_registration is not None:
             try:
@@ -655,3 +693,10 @@ class FuriosaObjectStoreTierManager(ObjectStoreSecondaryTierManager):
                     self._host,
                 )
                 self._host_registration = None
+                self._cleanup_errors.append(error)
+        self._raise_cleanup_errors()
+
+    def _raise_cleanup_errors(self) -> None:
+        errors, self._cleanup_errors = self._cleanup_errors, []
+        if errors:
+            raise ExceptionGroup("object tier terminal cleanup failed", errors)

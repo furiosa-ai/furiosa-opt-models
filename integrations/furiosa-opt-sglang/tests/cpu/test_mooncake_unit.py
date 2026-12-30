@@ -10,6 +10,8 @@ import pytest
 import torch
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 
+import furiosa_opt_models as engine
+from furiosa_opt_models.cache_transfer import PageLayout
 from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
 
 
@@ -184,11 +186,14 @@ def _registration_backend() -> tuple[FuriosaHiCacheMooncake, _HostPool, _Store]:
     backend._engine_host_pool = None
     backend._page_format = None
     backend.storage_config = SimpleNamespace(tp_size=1, pp_size=1, attn_cp_size=1)
-    host_pool.layout = SimpleNamespace(layer_ranges=[[(0, 8)]])
+    host_pool.layout = "page_first"
+    host_pool.storage_layout = PageLayout.of(
+        [SimpleNamespace(spec=engine.decoder.cache.Spec.Paged([0], 2, 8), count=4)], 1
+    )
     host_pool.layer_num = 1
     host_pool.dtype = "bf16"
     host_pool.start_layer = 0
-    host_pool.end_layer = 1
+    host_pool.end_layer = 0
     return backend, host_pool, store
 
 
@@ -201,6 +206,26 @@ def test_registers_and_unregisters_every_pinned_allocation() -> None:
     assert backend._registered_regions == [0x1000, 0x3000]
     backend.close()
     assert store.unregistered == [0x3000, 0x1000]
+
+
+def test_registration_keys_distinguish_equal_size_layer_order():
+    first, first_pool, store = _registration_backend()
+    second, second_pool, _ = _registration_backend()
+    for backend, pool, layers in ((first, first_pool, [0, 2, 1]), (second, second_pool, [0, 1, 2])):
+        pool.host_cache.buffer_bytes = 24
+        pool.layer_num = 3
+        pool.end_layer = 2
+        pool.storage_layout = PageLayout.of(
+            [SimpleNamespace(spec=engine.decoder.cache.Spec.Paged(layers, 2, 8), count=4)], 1
+        )
+        backend._register_host_pool(pool)
+    key = first._keys(["same-model-and-block"])[0]
+    store.values[key] = b"first-layout-page"
+    second.store = store
+    assert second._keys(["same-model-and-block"]) != [key]
+    assert not second.exists("same-model-and-block")
+    first.close()
+    second.close()
 
 
 def test_partial_registration_rolls_back_all_regions_and_preserves_failures() -> None:

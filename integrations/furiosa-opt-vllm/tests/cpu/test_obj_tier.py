@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import contextmanager
+from threading import RLock
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,20 +20,34 @@ class _Buffer:
     def __init__(self, data: bytes) -> None:
         self.data = bytearray(data)
         self.active = 0
+        self.guard = RLock()
 
     @contextmanager
     def access(self):
-        self.active += 1
-        try:
-            yield memoryview(self.data)
-        finally:
-            self.active -= 1
+        with self.guard:
+            self.active += 1
+            try:
+                yield memoryview(self.data)
+            finally:
+                self.active -= 1
+
+    @property
+    def tensor(self):
+        return memoryview(self.data)
 
 
 class _HostPool:
     def __init__(self, pages: list[bytes]) -> None:
         self.buffers = [_Buffer(page) for page in pages]
         self.buffer_bytes = len(pages[0])
+        self.guard = RLock()
+        for buffer in self.buffers:
+            buffer.guard = self.guard
+
+    @contextmanager
+    def storage_access(self):
+        with self.guard:
+            yield
 
     def __len__(self) -> int:
         return len(self.buffers)
@@ -70,6 +85,7 @@ class _Agent:
         self.raise_after_transfer = False
         self.fail_deregister_size: int | None = None
         self.fail_register_size: int | None = None
+        self.fail_release = False
 
     def create_backend(self, *_args) -> None:
         pass
@@ -132,7 +148,9 @@ class _Agent:
             if operation == "WRITE":
                 self.objects[object_key] = ctypes.string_at(address, size)
             else:
-                payload = self.objects[object_key]
+                payload = self.objects.get(object_key)
+                if payload is None:
+                    return "ERR"
                 assert len(payload) == size
                 ctypes.memmove(address, payload, size)
         if operation == "WRITE":
@@ -149,6 +167,8 @@ class _Agent:
         return SimpleNamespace(xferDuration=1000)
 
     def release_xfer_handle(self, handle):
+        if self.fail_release:
+            raise RuntimeError("injected transfer cleanup failure")
         self.transfers.pop(handle, None)
 
 
@@ -179,28 +199,33 @@ def _job(job_id: int, key: OffloadKey) -> TransferJob:
     )
 
 
-def test_obj_fragments_publish_manifest_after_pages_then_round_trip(
-    monkeypatch,
-) -> None:
-    host = _HostPool([b"page0001", b"page0002"])
-    agent = _Agent()
-    monkeypatch.setattr(obj.host_pool, "get", lambda _engine_id: SimpleNamespace(cache=host))
+def _manager(monkeypatch, host, agent, fingerprint="test-layout"):
+    monkeypatch.setattr(
+        obj.host_pool,
+        "get",
+        lambda _engine_id: SimpleNamespace(cache=host, layout_fingerprint=fingerprint),
+    )
     monkeypatch.setattr(obj, "nixl_agent", lambda *_args: agent)
     monkeypatch.setattr(obj, "nixl_agent_config", lambda **_kwargs: object())
     monkeypatch.setattr(obj, "ObjStoreConfig", _StoreConfig)
     monkeypatch.setattr(obj, "FileMapper", _FileMapper)
     spec = SimpleNamespace(
         blocks_per_chunk=2,
-        num_chunks=1,
+        num_chunks=len(host) // 2,
         config=SimpleNamespace(engine_id="engine"),
         kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
     )
-    manager = obj.FuriosaObjectStoreTierManager(
-        spec,
-        SimpleNamespace(strides=(16, 1)),
-        "obj",
-        store_config={},
+    return obj.FuriosaObjectStoreTierManager(
+        spec, SimpleNamespace(strides=(16, 1)), "obj", store_config={}
     )
+
+
+def test_obj_fragments_publish_manifest_after_pages_then_round_trip(
+    monkeypatch,
+) -> None:
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
     key = OffloadKey(b"cache-key")
     manifest = manager._manifest_key(key)
 
@@ -227,6 +252,22 @@ def test_obj_fragments_publish_manifest_after_pages_then_round_trip(
     assert len(result) == 1 and result[0].success
     assert [bytes(buffer.data) for buffer in host.buffers] == [b"page0001", b"page0002"]
     assert all(buffer.active == 0 for buffer in host.buffers)
+
+    invalidated = []
+    mark_miss = manager._lookup_manager.mark_miss
+
+    def record_miss(keys):
+        invalidated.extend(keys)
+        mark_miss(keys)
+
+    monkeypatch.setattr(manager._lookup_manager, "mark_miss", record_miss)
+    del agent.objects[fragment_keys[0]]
+    manager.submit_load(_job(3, key))
+    failed = list(manager.get_finished_jobs())
+    assert len(failed) == 1 and not failed[0].success
+    assert invalidated == [key]
+    assert all(buffer.active == 0 for buffer in host.buffers)
+    assert not manager._transfers
     manager.shutdown()
 
 
@@ -236,23 +277,7 @@ def test_obj_fragment_transfer_error_fails_without_manifest_and_releases_pages(
     host = _HostPool([b"page0001", b"page0002"])
     agent = _Agent()
     agent.transfer_result = "ERR"
-    monkeypatch.setattr(obj.host_pool, "get", lambda _engine_id: SimpleNamespace(cache=host))
-    monkeypatch.setattr(obj, "nixl_agent", lambda *_args: agent)
-    monkeypatch.setattr(obj, "nixl_agent_config", lambda **_kwargs: object())
-    monkeypatch.setattr(obj, "ObjStoreConfig", _StoreConfig)
-    monkeypatch.setattr(obj, "FileMapper", _FileMapper)
-    spec = SimpleNamespace(
-        blocks_per_chunk=2,
-        num_chunks=1,
-        config=SimpleNamespace(engine_id="engine"),
-        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
-    )
-    manager = obj.FuriosaObjectStoreTierManager(
-        spec,
-        SimpleNamespace(strides=(16, 1)),
-        "obj",
-        store_config={},
-    )
+    manager = _manager(monkeypatch, host, agent)
     key = OffloadKey(b"failed-cache-key")
     manifest = manager._manifest_key(key)
 
@@ -271,23 +296,7 @@ def test_obj_transfer_exception_retains_page_leases_until_completion(monkeypatch
     agent = _Agent()
     agent.check_state = "PROC"
     agent.raise_after_transfer = True
-    monkeypatch.setattr(obj.host_pool, "get", lambda _engine_id: SimpleNamespace(cache=host))
-    monkeypatch.setattr(obj, "nixl_agent", lambda *_args: agent)
-    monkeypatch.setattr(obj, "nixl_agent_config", lambda **_kwargs: object())
-    monkeypatch.setattr(obj, "ObjStoreConfig", _StoreConfig)
-    monkeypatch.setattr(obj, "FileMapper", _FileMapper)
-    spec = SimpleNamespace(
-        blocks_per_chunk=2,
-        num_chunks=1,
-        config=SimpleNamespace(engine_id="engine"),
-        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
-    )
-    manager = obj.FuriosaObjectStoreTierManager(
-        spec,
-        SimpleNamespace(strides=(16, 1)),
-        "obj",
-        store_config={},
-    )
+    manager = _manager(monkeypatch, host, agent)
     key = OffloadKey(b"uncertain-cache-key")
     manifest = manager._manifest_key(key)
 
@@ -309,23 +318,7 @@ def test_obj_transfer_exception_retains_page_leases_until_completion(monkeypatch
 def test_obj_manifest_memory_is_quarantined_if_deregister_fails(monkeypatch) -> None:
     host = _HostPool([b"page0001", b"page0002"])
     agent = _Agent()
-    monkeypatch.setattr(obj.host_pool, "get", lambda _engine_id: SimpleNamespace(cache=host))
-    monkeypatch.setattr(obj, "nixl_agent", lambda *_args: agent)
-    monkeypatch.setattr(obj, "nixl_agent_config", lambda **_kwargs: object())
-    monkeypatch.setattr(obj, "ObjStoreConfig", _StoreConfig)
-    monkeypatch.setattr(obj, "FileMapper", _FileMapper)
-    spec = SimpleNamespace(
-        blocks_per_chunk=2,
-        num_chunks=1,
-        config=SimpleNamespace(engine_id="engine"),
-        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
-    )
-    manager = obj.FuriosaObjectStoreTierManager(
-        spec,
-        SimpleNamespace(strides=(16, 1)),
-        "obj",
-        store_config={},
-    )
+    manager = _manager(monkeypatch, host, agent)
     key = OffloadKey(b"cleanup-cache-key")
     before = len(obj._QUARANTINED_NIXL_RESOURCES)
     agent.fail_deregister_size = obj._MANIFEST.size
@@ -352,23 +345,7 @@ def test_obj_manifest_memory_is_quarantined_if_deregister_fails(monkeypatch) -> 
 def test_obj_manifest_start_failure_completes_job_and_quarantines_memory(monkeypatch) -> None:
     host = _HostPool([b"page0001", b"page0002"])
     agent = _Agent()
-    monkeypatch.setattr(obj.host_pool, "get", lambda _engine_id: SimpleNamespace(cache=host))
-    monkeypatch.setattr(obj, "nixl_agent", lambda *_args: agent)
-    monkeypatch.setattr(obj, "nixl_agent_config", lambda **_kwargs: object())
-    monkeypatch.setattr(obj, "ObjStoreConfig", _StoreConfig)
-    monkeypatch.setattr(obj, "FileMapper", _FileMapper)
-    spec = SimpleNamespace(
-        blocks_per_chunk=2,
-        num_chunks=1,
-        config=SimpleNamespace(engine_id="engine"),
-        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
-    )
-    manager = obj.FuriosaObjectStoreTierManager(
-        spec,
-        SimpleNamespace(strides=(16, 1)),
-        "obj",
-        store_config={},
-    )
+    manager = _manager(monkeypatch, host, agent)
     key = OffloadKey(b"phase-start-failure-key")
     manifest = manager._manifest_key(key)
     before = len(obj._QUARANTINED_NIXL_RESOURCES)
@@ -396,3 +373,112 @@ def test_obj_manifest_start_failure_completes_job_and_quarantines_memory(monkeyp
 def test_unsupported_contiguous_tiers_fail_with_layout_reason(tier_type: str, reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
         _tier_config({"type": tier_type}, {})
+
+
+def test_obj_schedule_hook_releases_exports_before_same_thread_device_submission(monkeypatch):
+    from vllm.v1.kv_offload.base import ScheduleEndContext
+    from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+
+    from furiosa_opt_models.cache_transfer import PageCopies
+
+    host = _HostPool([b"page0001", b"page0002", bytes(8), bytes(8)])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
+    manager.submit_store(_job(1, OffloadKey(b"first")))
+    assert list(manager.get_finished_jobs()) == []  # Starts the manifest phase.
+    assert [buffer.active for buffer in host.buffers] == [1, 1, 0, 0]
+
+    class Device:
+        placement = SimpleNamespace(chips=[0])
+        submitted = 0
+
+        def to_host(self, pairs):
+            if any(buffer.active for buffer in host.buffers):
+                raise BufferError("native allocation has exported pages")
+            for source, target in pairs:
+                assert len(source) == len(target) == 8
+                target[:] = source
+            self.submitted += 1
+            return SimpleNamespace(done=lambda: True, wait=lambda: None)
+
+    class Layer:
+        def __init__(self):
+            self.data = bytearray(32)
+            self.data[16:24] = b"device02"
+
+        def __getitem__(self, entries):
+            return memoryview(self.data)[entries.start * 8 : entries.stop * 8]
+
+    device = Device()
+    cache = SimpleNamespace(
+        spec=SimpleNamespace(layers=[0], entry_bytes=8),
+        count=4,
+        layers=[Layer()],
+    )
+    copies = PageCopies([cache], device)
+    with pytest.raises(BufferError, match="exported pages"):
+        copies.copy_out([(2, [(0, 2)])], host)
+    order = []
+
+    def cascade():
+        order.append("cascades")
+        manager.submit_store(_job(2, OffloadKey(b"second")))
+
+    def flush_lookup():
+        assert len(manager._transfers) == 2
+        order.append("lookup")
+
+    policy = TieringOffloadingManager.__new__(TieringOffloadingManager)
+    policy.secondary_tiers = [manager]
+    policy._tier_parents = {manager: None}
+    policy._maybe_process_finished_jobs = lambda: order.append("poll")
+    policy._flush_pending_promotions = lambda: order.append("promotions")
+    policy._flush_pending_cascades = cascade
+    monkeypatch.setattr(
+        manager, "serve_external_requests", lambda _parent: order.append("external")
+    )
+    monkeypatch.setattr(manager._lookup_manager, "flush", flush_lookup)
+    policy.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=()))
+    assert order == ["poll", "external", "promotions", "cascades", "lookup"]
+    assert all(buffer.active == 0 for buffer in host.buffers)
+    copies.copy_out([(2, [(0, 2)])], host).wait()
+    assert device.submitted == 1
+    assert bytes(host.buffers[2].data) == b"device02"
+    results = list(manager.get_finished_jobs())
+    assert len(results) == 2 and all(result.success for result in results)
+    copies.shutdown()
+    manager.shutdown()
+
+
+def test_obj_terminal_release_failure_finishes_and_preserves_cleanup_error(monkeypatch):
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    manager = _manager(monkeypatch, host, agent)
+    manager.submit_store(_job(1, OffloadKey(b"cleanup")))
+    agent.fail_release = True
+    host_handle = manager._dram_prepped_handle
+    before = len(obj._QUARANTINED_NIXL_RESOURCES)
+    manager.drain_jobs()
+    result = list(manager.get_finished_jobs())
+    assert len(result) == 1 and not result[0].success
+    assert not manager._transfers
+    assert all(buffer.active == 0 for buffer in host.buffers)
+    assert len(obj._QUARANTINED_NIXL_RESOURCES) == before + 1
+    with pytest.raises(ExceptionGroup, match="terminal cleanup") as error:
+        manager.shutdown()
+    assert str(error.value.exceptions[0]) == "injected transfer cleanup failure"
+    assert host_handle in agent.dlists
+
+
+def test_obj_equal_size_layouts_cannot_read_each_others_fragments(monkeypatch):
+    host = _HostPool([b"page0001", b"page0002"])
+    agent = _Agent()
+    first = _manager(monkeypatch, host, agent, fingerprint="layers-0-1")
+    key = OffloadKey(b"same-model-and-block")
+    first.submit_store(_job(1, key))
+    first.drain_jobs()
+    second = _manager(monkeypatch, host, agent, fingerprint="layers-1-0")
+    assert first._manifest_key(key) != second._manifest_key(key)
+    assert list(second._lookup_manager.batch_lookup([key], ReqContext(req_id="lookup"))) == [False]
+    first.shutdown()
+    second.shutdown()

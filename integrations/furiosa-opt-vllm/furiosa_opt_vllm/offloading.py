@@ -3,36 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final
 
 from pydantic import TypeAdapter
-
-if TYPE_CHECKING:
-    from vllm.config import KVTransferConfig
-
 
 # The connector selected for vLLM's host offloading and secondary tiers.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.decoder.cache.offload"
 SPEC_NAME: Final = "FuriosaOffloadingSpec"
 SPEC_MODULE: Final = "furiosa_opt_vllm.decoder.cache.offload.spec"
-
-
-@dataclass(frozen=True, slots=True)
-class Offloading:
-    """The supported spec and load failure policy of one offload connector."""
-
-    supported_spec: bool
-    load_failure_policy: Literal["recompute", "fail"]
-
-    @classmethod
-    def of(cls, transfer: KVTransferConfig) -> Offloading:
-        extra: Mapping[str, object] = transfer.kv_connector_extra_config
-        return cls(
-            supported_spec=supported_spec(extra),
-            load_failure_policy=transfer.kv_load_failure_policy,
-        )
 
 
 def offloading_extra(extra: object, bytes_to_use: int | float) -> dict[str, object]:

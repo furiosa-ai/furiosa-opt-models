@@ -16,7 +16,7 @@ vllm serve Qwen/Qwen3-0.6B \
 | --- | --- |
 | `fs` | Native layer-major chunk files, including alignment padding. Aligned ranges use vLLM's selected `O_DIRECT` policy; unsupported ranges use buffered vectored I/O. |
 | `mooncake` | Native block keys and tier lifecycle, with TCP transport and registered host page regions. Requires the plugin's `mooncake` extra and `MOONCAKE_CONFIG_PATH`. |
-| `obj` | NIXL OBJ transport and native `store_config`. Pages use generation-keyed fragments and a manifest published after all fragment writes finish. |
+| `obj` | NIXL OBJ transport and native `store_config`. Pages use generation-keyed fragments and a manifest published after all fragment writes finish. OBJ I/O drains at each scheduling boundary before the next device transfer. |
 
 The object format is specific to Furiosa and does not interoperate with stock vLLM object-store entries. A missing manifest is a cache miss; missing fragments fail the transfer and cause recomputation. Overwrites and interrupted stores can leave unreferenced fragments. Configure operator-managed lifecycle expiry over the prefix, recognizing that it can also expire live manifests or fragments.
 
@@ -53,11 +53,13 @@ SGLang shares token assignments across the target's full, sliding and chunked pa
 
 The bridge slices a continuous native host tensor into pages. Each page packs selected cache groups in group order, then layers in spec order, then chips in placement order. Native tensor exports guard storage I/O; native `Submitted` handles retain transfer completion. The bridge creates no copy-worker pool or Tokio runtime.
 
+Opaque Mooncake and OBJ keys include a fingerprint of the actual cache specs, ordered layers, byte ranges and chip count. Equal-size pages with different layer meaning cannot share entries.
+
 SGLang's persistent submission and completion lanes reserve host pages when work is queued, fence page reuse, and publish each layer's readiness after its copies complete. The decoder waits on the submitted load operation and its native finish event before reading the cache.
 
 The optional `coalescing` flag combines vLLM worker-step loads into one native batch and remains a compatibility flag for SGLang layer loads, which the native API already batches. It uses the current batched device API without an extra host scratch-copy implementation. No NPU benchmark establishes its net benefit.
 
-Host pages require page-locked memory and are capped at 64 MiB per complete page. Storage exports serialize with new DMA submissions across the shared host allocation. Reuse requires matching model weights, cache format and parallel layout. A failed transfer is raised through the framework lifecycle after outstanding work is drained.
+Host pages require page-locked memory and are capped at 64 MiB per complete page. Storage exports serialize with new DMA submissions across the shared host allocation. Payload I/O also serializes within one pool, including operations on different pages; configured storage workers can serve separate pools but do not establish parallel payload I/O in one pool. Reuse requires matching model weights, cache format and parallel layout. A failed transfer is raised through the framework lifecycle after outstanding work is drained.
 
 ## Configure Mooncake
 

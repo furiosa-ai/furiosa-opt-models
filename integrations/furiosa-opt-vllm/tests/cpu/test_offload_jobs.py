@@ -97,8 +97,9 @@ def test_failed_submission_waits_for_submitted_copies() -> None:
         raise RuntimeError("submission failed")
 
     running = worker.Jobs()
-    with pytest.raises(RuntimeError, match="submission failed"):
+    with pytest.raises(RuntimeError, match="submission failed") as error:
         running.submit(0, submitted(), 192)
+    assert error.value.__cause__ is first.failure
     assert (first.waited, second.waited) == (True, True)
     assert running.finished() == []
 
@@ -151,3 +152,16 @@ def test_transfer_submits_adjacent_blocks_in_one_engine_request() -> None:
 
     assert list(host.transfers(groups, store=False)) == [transfer]
     assert submissions == [([(4, [(0, 4)]), (5, [(0, 5)]), (6, [(0, 6)])], host.host_cache)]
+
+
+def test_poll_drains_every_copy_of_a_failed_job() -> None:
+    """A poll that finds one failed copy waits for every submitted copy before it raises."""
+    copies = (Copies(), Copies(RuntimeError("copy failed")), Copies())
+    copies[0].ended = True
+    running = worker.Jobs()
+    running.submit(0, copies, 192)
+
+    with pytest.raises(RuntimeError, match="copy failed"):
+        _ = running.finished()
+
+    assert all(transfer.waited for transfer in copies)

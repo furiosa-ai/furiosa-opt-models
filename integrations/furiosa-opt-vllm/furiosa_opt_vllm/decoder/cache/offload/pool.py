@@ -20,6 +20,7 @@ class FilePageSegment:
 class _Registration:
     cache: PagePool
     file_layout: tuple[FilePageSegment, ...]
+    layout_fingerprint: str
 
 
 _LOCK = Lock()
@@ -30,13 +31,14 @@ def register(
     engine_id: str,
     host: PagePool,
     file_layout: tuple[FilePageSegment, ...],
+    layout_fingerprint: str,
 ) -> None:
     with _LOCK:
         if engine_id in _POOLS:
             raise RuntimeError(f"host cache is already registered for engine {engine_id!r}")
         if not file_layout:
             raise ValueError("vLLM filesystem layout needs at least one layer page")
-        _POOLS[engine_id] = _Registration(host, file_layout)
+        _POOLS[engine_id] = _Registration(host, file_layout, layout_fingerprint)
 
 
 def get(engine_id: str) -> _Registration:

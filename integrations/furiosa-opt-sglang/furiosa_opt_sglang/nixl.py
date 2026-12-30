@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 import torch
 from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.cache.offload import pages
+from furiosa_opt_models.cache_transfer import PagePool
+from furiosa_opt_sglang.decoder.cache.offload import storage_pages
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
@@ -99,55 +100,27 @@ class FuriosaHiCacheNixl(HiCacheNixl):
         with self._access_transfer_pages(transfers):
             return super().batch_set_v2(transfers, extra_info)
 
-    def _access_pages(self, host_indices: torch.Tensor, page_count: int) -> ExitStack:
+    def _access_pages(self, indices: Any, page_count: int) -> AbstractContextManager[None]:
         if self.mem_pool_host is None:
-            raise RuntimeError("NIXL host pages have not been registered")
-        page_indices = pages(host_indices, self.mem_pool_host.page_size)
-        if len(page_indices) != page_count:
-            raise ValueError("NIXL key count differs from the number of engine pages")
-        accesses = ExitStack()
-        try:
-            for page in sorted(set(page_indices)):
-                accesses.enter_context(self.mem_pool_host.host_cache.buffer(page).access())
-        except BaseException:
-            accesses.close()
-            raise
-        return accesses
+            raise RuntimeError("storage host pages have not been registered")
+        return PagePool.access_pages(storage_pages(self.mem_pool_host, indices, page_count))
 
-    def _access_transfer_pages(self, transfers: list[Any]) -> ExitStack:
-        accesses = ExitStack()
-        pages_to_access: dict[tuple[int, int], tuple[Any, int]] = {}
-        try:
-            for transfer in transfers:
-                context = self._hybrid_pool_ctx.get(transfer.name)
-                host_pool = (
-                    context.host_pool
-                    if context is not None
-                    else getattr(self, "registered_pools", {}).get(transfer.name)
-                )
-                if (
-                    host_pool is None
-                    and str(getattr(transfer.name, "value", transfer.name)) == "kv"
-                ):
-                    host_pool = self.mem_pool_host
-                cache = getattr(host_pool, "host_cache", None)
-                if cache is None:
-                    continue
-                keys = transfer.keys or []
-                indices = transfer.host_indices
-                if not keys or indices is None:
-                    continue
-                if indices.numel() != len(keys) * host_pool.page_size:
-                    continue
-                page_indices = pages(indices, host_pool.page_size)
-                if len(page_indices) != len(keys):
-                    raise ValueError("NIXL v2 key count differs from the number of engine pages")
-                for page in page_indices:
-                    identity = (id(cache), page)
-                    pages_to_access[identity] = (cache, page)
-            for _, (cache, page) in sorted(pages_to_access.items()):
-                accesses.enter_context(cache.buffer(page).access())
-        except BaseException:
-            accesses.close()
-            raise
-        return accesses
+    def _access_transfer_pages(self, transfers: list[Any]) -> AbstractContextManager[None]:
+        selected: list[tuple[PagePool, int]] = []
+        for transfer in transfers:
+            context = self._hybrid_pool_ctx.get(transfer.name)
+            host_pool = (
+                context.host_pool
+                if context is not None
+                else getattr(self, "registered_pools", {}).get(transfer.name)
+            )
+            if host_pool is None and str(getattr(transfer.name, "value", transfer.name)) == "kv":
+                host_pool = self.mem_pool_host
+            if getattr(host_pool, "host_cache", None) is None:
+                continue
+            keys = transfer.keys or []
+            indices = transfer.host_indices
+            if not keys or indices is None or indices.numel() != len(keys) * host_pool.page_size:
+                continue
+            selected.extend(storage_pages(host_pool, indices, len(keys)))
+        return PagePool.access_pages(selected)

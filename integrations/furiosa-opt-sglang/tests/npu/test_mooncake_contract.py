@@ -20,6 +20,7 @@ from integrations.mooncake_contracts.support import (
 )
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.cache_transfer import PageLayout
 
 
 class _EngineHostPool:
@@ -27,11 +28,19 @@ class _EngineHostPool:
         self.host_cache = page.host_cache
         self.page_size = 1
         self.page_num = page.slots
-        self.layout = SimpleNamespace(layer_ranges=[[(0, PAGE_BYTES)]])
+        self.layout = "page_first"
+        self.storage_layout = PageLayout.of(
+            [
+                SimpleNamespace(
+                    spec=engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES), count=page.slots
+                )
+            ],
+            1,
+        )
         self.dtype = torch.bfloat16
         self.layer_num = 1
         self.start_layer = 0
-        self.end_layer = 1
+        self.end_layer = 0
         self.kv_buffer = None
 
 
@@ -75,7 +84,7 @@ def _backend(
 
 
 @pytest.mark.mooncake_contract
-@pytest.mark.feature("Shared KV storage (Mooncake Store)")
+@pytest.mark.feature("KV cache offloading")
 def test_sglang_hicache_round_trips_registered_engine_pages(mooncake_master: str) -> None:
     with Device.open(1) as lease, lease.bind():
         _round_trip(mooncake_master, lease.chips)

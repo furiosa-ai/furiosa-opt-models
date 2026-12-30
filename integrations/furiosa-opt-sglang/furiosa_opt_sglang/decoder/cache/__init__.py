@@ -165,6 +165,12 @@ class Cache(KVCache):
                 raise ValueError("replacement primary cache must preserve its spec and entry count")
             self._storages[0] = value
         else:
+            specs = self.pages.specs or (self.pages.spec,)
+            if len(specs) != 1:
+                raise ValueError("restore all model caches with allocate(), not a primary cache")
+            blocks = (self.size + 2 * self.page_size - 1) // self.page_size
+            if value.spec != specs[0] or value.count != blocks:
+                raise ValueError("replacement primary cache must preserve its spec and entry count")
             self._storages = [value]
         self._index_layers()
 

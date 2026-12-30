@@ -43,7 +43,7 @@ def _storage_key(key: OffloadKey, namespace: str) -> str:
     return f"furiosa-vllm-v1:{namespace}:{bytes(key).hex()}"
 
 
-def _namespace(spec: OffloadingSpec, cache_prefix: str | None) -> str:
+def _namespace(spec: OffloadingSpec, cache_prefix: str | None, layout_fingerprint: str) -> str:
     if cache_prefix is not None and not isinstance(cache_prefix, str):
         raise TypeError("cache_prefix must be a string")
     config = spec.config
@@ -73,6 +73,7 @@ def _namespace(spec: OffloadingSpec, cache_prefix: str | None) -> str:
             "dcp": config.parallel.dcp_size,
         },
         "cache_prefix": cache_prefix or "",
+        "page_layout": layout_fingerprint,
     }
     encoded = json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()[:24]
@@ -183,9 +184,6 @@ class FuriosaMooncakeTierManager(SecondaryTierManager):
         self._block_size = primary_kv_view.strides[0]
         self._blocks_per_chunk = offloading_spec.blocks_per_chunk
         self._num_chunks = offloading_spec.num_chunks
-        self.namespace = _namespace(
-            offloading_spec, offloading_spec.extra_config.get("cache_prefix")
-        )
         self.events: list[OffloadingEvent] | None = (
             []
             if enable_kv_events and offloading_spec.kv_events_config.enable_kv_cache_events
@@ -215,6 +213,11 @@ class FuriosaMooncakeTierManager(SecondaryTierManager):
             )
             registration = host_pool.get(offloading_spec.config.engine_id)
             self.host = registration.cache
+            self.namespace = _namespace(
+                offloading_spec,
+                offloading_spec.extra_config.get("cache_prefix"),
+                registration.layout_fingerprint,
+            )
             if self._blocks_per_chunk <= 0 or self._num_chunks <= 0:
                 raise ValueError("Mooncake requires at least one offload chunk")
             if len(self.host) < self._blocks_per_chunk * self._num_chunks:

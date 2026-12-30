@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-from contextlib import ExitStack
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 
 from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.cache.offload import pages
+from furiosa_opt_models.cache_transfer import PagePool
+from furiosa_opt_sglang.decoder.cache.offload import storage_pages
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
@@ -127,51 +128,22 @@ class FuriosaHiCacheUMBPStore(UMBPStore):
             raise ValueError("Furiosa UMBP supports the engine KV pool only")
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
-    def _access_pages(self, indices: Any, page_count: int | None = None) -> ExitStack:
-        host_pool = self.mem_pool_host
-        if indices is None:
-            raise ValueError("UMBP host indices are required")
-        page_indices = pages(indices, host_pool.page_size)
-        if page_count is not None and len(page_indices) != page_count:
-            raise ValueError("UMBP key count differs from the number of engine pages")
-        accesses = ExitStack()
-        try:
-            for page in sorted(set(page_indices)):
-                accesses.enter_context(host_pool.host_cache.buffer(page).access())
-        except BaseException:
-            accesses.close()
-            raise
-        return accesses
+    def _access_pages(self, indices: Any, page_count: int) -> AbstractContextManager[None]:
+        if self.mem_pool_host is None:
+            raise RuntimeError("storage host pages have not been registered")
+        return PagePool.access_pages(storage_pages(self.mem_pool_host, indices, page_count))
 
-    def _access_transfer_pages(self, transfers: list[Any]) -> ExitStack:
-        accesses = ExitStack()
-        pages_to_access: dict[tuple[int, int], tuple[Any, int]] = {}
-        try:
-            for transfer in transfers:
-                host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
-                if (
-                    host_pool is None
-                    and str(getattr(transfer.name, "value", transfer.name)) == "kv"
-                ):
-                    host_pool = self.mem_pool_host
-                cache = getattr(host_pool, "host_cache", None)
-                if cache is None:
-                    continue
-                keys = transfer.keys or []
-                indices = transfer.host_indices
-                if not keys or indices is None:
-                    continue
-                if indices.numel() != len(keys) * host_pool.page_size:
-                    continue
-                page_indices = pages(indices, host_pool.page_size)
-                if len(page_indices) != len(keys):
-                    raise ValueError("UMBP v2 key count differs from the number of engine pages")
-                for page in page_indices:
-                    identity = (id(cache), page)
-                    pages_to_access[identity] = (cache, page)
-            for _, (cache, page) in sorted(pages_to_access.items()):
-                accesses.enter_context(cache.buffer(page).access())
-        except BaseException:
-            accesses.close()
-            raise
-        return accesses
+    def _access_transfer_pages(self, transfers: list[Any]) -> AbstractContextManager[None]:
+        selected: list[tuple[PagePool, int]] = []
+        for transfer in transfers:
+            host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
+            if host_pool is None and str(getattr(transfer.name, "value", transfer.name)) == "kv":
+                host_pool = self.mem_pool_host
+            if getattr(host_pool, "host_cache", None) is None:
+                continue
+            keys = transfer.keys or []
+            indices = transfer.host_indices
+            if not keys or indices is None or indices.numel() != len(keys) * host_pool.page_size:
+                continue
+            selected.extend(storage_pages(host_pool, indices, len(keys)))
+        return PagePool.access_pages(selected)

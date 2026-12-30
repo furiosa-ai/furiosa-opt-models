@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import json
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import RLock
 from typing import Protocol, TypeAlias, TypeVar
@@ -63,6 +65,26 @@ class PageLayout:
     buffer_bytes: int
     chips: int
 
+    @property
+    def fingerprint(self) -> str:
+        """Identify the byte meaning of this page independently of allocation addresses."""
+        groups = []
+        for cache, ranges in zip(self.caches, self.layer_ranges, strict=True):
+            spec = cache.spec
+            window = getattr(spec, "window", None)
+            groups.append(
+                {
+                    "block_size": getattr(spec, "block_size", None),
+                    "entry_bytes": spec.entry_bytes,
+                    "window": type(window).__name__ if window is not None else None,
+                    "window_width": getattr(window, "width", None),
+                    "layers": list(zip(spec.layers, ranges, strict=True)),
+                }
+            )
+        signature = {"format": 1, "chips": self.chips, "groups": groups}
+        encoded = json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()[:24]
+
     @classmethod
     def of(cls, caches: Iterable[models.decoder.Cache], chips: int) -> PageLayout:
         caches = tuple(caches)
@@ -103,7 +125,7 @@ class PagePool:
             raise ValueError("host pages need positive byte size and count")
         if buffer_bytes > 64 << 20:
             raise ValueError("each host page must be at most 64 MiB")
-        self.buffer_bytes = buffer_bytes
+        self._buffer_bytes = buffer_bytes
         self._count = buffer_count
         self._guard = RLock()
         self._storage = models.Tensor.empty([buffer_bytes * buffer_count], "uint8")
@@ -121,6 +143,21 @@ class PagePool:
 
     def __len__(self) -> int:
         return self._count
+
+    @property
+    def buffer_bytes(self) -> int:
+        """The fixed byte size of every page in this allocation."""
+        return self._buffer_bytes
+
+    @staticmethod
+    @contextmanager
+    def access_pages(pages: Iterable[tuple[PagePool, int]]) -> Iterator[None]:
+        """Acquire unique pages in allocation/page order, rolling back on failure."""
+        selected = {(id(pool), page): (pool, page) for pool, page in pages}
+        with ExitStack() as accesses:
+            for pool, page in (selected[key] for key in sorted(selected)):
+                accesses.enter_context(pool.buffer(page).access())
+            yield
 
     def buffer(self, index: int) -> _Page:
         if not 0 <= index < self._count:

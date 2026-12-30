@@ -33,6 +33,12 @@ from vllm import envs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
+from furiosa_opt_vllm.offloading import (
+    CONNECTOR,
+    CONNECTOR_MODULE,
+    supported_spec,
+)
+from furiosa_opt_vllm.offloading import offloading_extra as offloading_options
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -400,10 +406,6 @@ ENCODER_ONLY: Final[tuple[Contract[VllmConfig], ...]] = (
     ),
 )
 
-# The KV connector `--kv-offloading-size` selects, by the class and module vLLM's factory loads.
-CONNECTOR: Final = "RNGDOffloadingConnector"
-CONNECTOR_MODULE: Final = "furiosa_opt_vllm.decoder.cache.offload"
-
 CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
     Contract(
         "kv_offloading_backend",
@@ -438,15 +440,7 @@ CONNECTORS: Final[tuple[Contract[VllmConfig], ...]] = (
 # What offloading through `CONNECTOR` asks of its transfer config, whose `kv_connector_extra_config`
 # keys are read as vLLM's offloading reads them.
 def supported_offloading_spec(transfer: KVTransferConfig) -> bool:
-    from furiosa_opt_vllm.offloading import Offloading
-
-    return Offloading.of(transfer).supported_spec
-
-
-def offloading_options(extra, budget):
-    from furiosa_opt_vllm.offloading import offloading_extra
-
-    return offloading_extra(extra, budget)
+    return supported_spec(transfer.kv_connector_extra_config)
 
 
 TRANSFER: Final[tuple[Contract[KVTransferConfig], ...]] = (

@@ -339,7 +339,9 @@ class Host(OffloadingWorker):
             )
             self.engine_id = spec.config.engine_id
             self.jobs = Jobs()
-            host_pool.register(self.engine_id, self.host_cache, file_layout)
+            host_pool.register(
+                self.engine_id, self.host_cache, file_layout, self.layout.fingerprint
+            )
         except BaseException:
             self.copier.shutdown()
             raise

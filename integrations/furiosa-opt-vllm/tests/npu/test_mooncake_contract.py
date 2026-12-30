@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -31,6 +32,7 @@ from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
 import furiosa_opt_models as engine
+from furiosa_opt_models.cache_transfer import PageLayout
 
 
 def _spec(engine_id: str) -> Any:
@@ -77,6 +79,14 @@ def _tier(
         engine_id,
         page.host_cache,
         (FilePageSegment(host_offset=0, page_bytes=PAGE_BYTES),),
+        PageLayout.of(
+            [
+                SimpleNamespace(
+                    spec=engine.decoder.cache.Spec.Paged([0], 1, PAGE_BYTES), count=page.slots
+                )
+            ],
+            1,
+        ).fingerprint,
     )
     stack.callback(host_pools.unregister, engine_id, page.host_cache)
     tiering = _spec(engine_id).get_manager()
@@ -109,7 +119,7 @@ def _job(job_id: int, key: OffloadKey, *, promotion: bool) -> TransferJob:
 
 
 @pytest.mark.mooncake_contract
-@pytest.mark.feature("Shared KV storage (Mooncake Store)")
+@pytest.mark.feature("KV cache offloading")
 def test_vllm_tiering_round_trips_registered_engine_pages(
     mooncake_master: str,
     tmp_path,
