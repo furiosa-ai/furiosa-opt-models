@@ -22,8 +22,8 @@ mod media_fixture;
 
 const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 
-const PROCESSOR_FIXTURES: &str = include_str!("../../tests/serving_processor_fixtures.json");
-const INVENTORY: &str = include_str!("../../../../docs/models/inventory.json");
+const PROCESSOR_FIXTURES: &str = include_str!("../../../tests/serving_processor_fixtures.json");
+const INVENTORY: &str = include_str!("../../../../../docs/models/inventory.json");
 
 struct Published {
     repository: String,
