@@ -76,6 +76,12 @@ class Pricing:
         rr = ve.reduce_ops_per_cycle * clk
         stages = item.linear_stages or int(period is None)
         comp = period or Interval.ZERO
+        if (
+            item.registers
+            and not (item.run and not packets % item.run)
+            and (overflow := ve.overflow(packets, item.registers))
+        ):
+            comp = comp.max(overflow / core)
         if stages:
             comp = comp.max((sl_ops * stages) / Rate(sr, tol, sr))
         if item.sfu_ops > 0:
@@ -217,9 +223,7 @@ class Pricing:
                 sram = chip.cluster.pe.sram
                 compute = self.ve(item)
                 sub = item.unit is work.ComputeUnit.SUB
-                if item.fetch_bytes and not (
-                    item.inter_slice and item.interleaved_owner and not sub
-                ):
+                if item.fetch_bytes:
                     packet = chip.cluster.switch.packet_bytes
                     volume = ((item.fetch_bytes + packet - 1) // packet) * packet
                     rate = (sram.sub_fetch if sub else sram.main_fetch) * chip.core_clock

@@ -189,7 +189,7 @@ def test_indexed_write() -> None:
     assert event.item.requests == 2048
 
 
-@pytest.mark.parametrize(("main", "cycles"), [(True, 16384), (False, 32768)])
+@pytest.mark.parametrize(("main", "cycles"), [(True, 8192), (False, 32768)])
 def test_fetch_width(main: bool, cycles: int) -> None:
     """A reduced output still requires every input packet on the selected DM port."""
     op = RawTensorOp.model_validate(

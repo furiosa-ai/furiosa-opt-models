@@ -12,7 +12,7 @@ from ...ir.plan import Factors, Kind, Loop, Op, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
 from .fold import collectives, distribute, forms, pad_shard
 from .legality import Limits
-from .projection import extents
+from .stripe import extents, valid_cut
 
 __all__ = ["Region"]
 
@@ -55,22 +55,21 @@ class Region:
         carries: dict[str, dict[str, str]] = {}
         for axis, updates in graph.carries.items():
             members = cls.members(source.ops, axis, updates)
-            if names & members:
-                if not members <= names or carries:
-                    return None
-                carries[axis] = updates
-        if not common and not carries and not graph.scan and len(order) > 1:
+            if not (names & members):
+                continue
+            invariant = any(
+                o.id not in members
+                and not any(axis in values[n].axes for n in (*o.inputs, *o.outputs))
+                for o in order
+            )
+            if not members <= names or carries or invariant:
+                return None
+            carries[axis] = updates
+        if not graph.scan and len(order) > 1 and not valid_cut(order, values, common, carries):
             return None
         plan = Plan[Undecided](chips=source.chips, tensors=tuple(values.values()), ops=order)
-        return cls(
-            plan,
-            common,
-            carries,
-            limits,
-            frozenset(t.id for t in source.tensors) | frozenset(o.id for o in source.ops),
-            graph.scan,
-            frozenset(graph.runtime),
-        )
+        ids = frozenset(t.id for t in source.tensors) | frozenset(o.id for o in source.ops)
+        return cls(plan, common, carries, limits, ids, graph.scan, frozenset(graph.runtime))
 
     @staticmethod
     def domain(n: int, quantum: int) -> list[int]:
@@ -89,26 +88,30 @@ class Region:
         tensors = {t.id: t for t in self.plan.tensors}
         reduced = {a for o in self.plan.ops if o.monoid for a in o.reduce_axes}
         for a in sorted(reduced):
-            if any(
+            later = any(
                 a in o.reduce_axes
                 and any(a in tensors[n].axes for p in self.plan.ops[i + 1 :] for n in p.outputs)
                 for i, o in enumerate(self.plan.ops)
-            ):
-                continue
-            if any(
+            )
+            hbm_out = any(
                 a in tensors[n].axes and tensors[n].memory == Mem.HBM
                 for o in self.plan.ops
                 for n in o.outputs
-            ):
+            )
+            if later or hbm_out:
                 continue
-            if not shard and envelope[a] % self.limits.machine.chip.clusters == 0:
-                for loop in self.domain_tiles(envelope, shard, None):
-                    yield loop.model_copy(update={"cluster": a})
-            if sum(
-                t.volume * self.limits.machine.chip.clusters
+            clusters = self.limits.machine.chip.clusters
+            if not shard and envelope[a] % clusters == 0:
+                yield from (
+                    lp.model_copy(update={"cluster": a})
+                    for lp in self.domain_tiles(envelope, shard, None)
+                )
+            extra = sum(
+                t.volume * clusters
                 for t in tensors.values()
-                if a in t.axes and not self.common.intersection(t.axes)
-            ) > self.limits.compiler.dm_limit(self.limits.machine):
+                if a in t.axes and not self.common & t.axes.keys()
+            )
+            if extra > self.limits.compiler.dm_limit(self.limits.machine):
                 yield from self.domain_tiles(envelope, shard, a)
 
     def domain_tiles(
@@ -122,35 +125,32 @@ class Region:
         choices: dict[str, list[int]] = {}
         for a in axes:
             n = envelope[a] if a in self.common else dims[a]
-            quantum = chip.cluster.pe.tu.dpe.mac_rows
-            if a in self.carries or a == reduction:
-                quantum = chip.cluster.pe.slices
-            choices[a] = [n]
-            if a in self.common or a in self.carries or a == reduction:
-                choices[a] = self.domain(n, quantum)
+            quantum = (
+                chip.cluster.pe.slices
+                if a in self.carries or a == reduction
+                else chip.cluster.pe.tu.dpe.mac_rows
+            )
+            tiled = a in self.common or a in self.carries or a == reduction
+            vals = self.domain(n, quantum) if tiled else [n]
             if self.carries and (a in self.common or a in self.carries):
-                choices[a] = extents(n, quantum, self.limits, a == shard)
-            if a == reduction:
-                choices[a] = choices[a][1:]
+                vals = extents(n, quantum, self.limits, a == shard)
+            choices[a] = vals[1:] if a == reduction else vals
+        size_spec = {a: tuple(v) for a, v in choices.items()}
         for sizes in product(*choices.values()):
             tile = dict(zip(axes, sizes, strict=True))
             varying = [a for a in axes if dims[a] > tile[a]]
+            cap = chip.dm * self.plan.chips
             if any(
-                t.dtype.byte_size(prod(tile.get(a, n) for a, n in t.axes.items()))
-                > chip.dm * self.plan.chips
+                t.dtype.byte_size(prod(tile.get(a, n) for a, n in t.axes.items())) > cap
                 for t in self.plan.tensors
                 if t.memory != Mem.HBM
             ):
                 continue
             for inner in [reduction] if reduction else list(self.carries) or varying or axes[:1]:
                 yield Loop[Undecided](
-                    shard=shard,
-                    id=self.plan.ops[0].id,
-                    axis=inner,
-                    tile={a: v for a, v in tile.items()},
-                    sizes={a: tuple(v) for a, v in choices.items()},
-                    boundary=None,
-                )
+                    shard=shard, id=self.plan.ops[0].id, axis=inner,
+                    tile=dict(tile), sizes=size_spec, boundary=None,
+                )  # fmt: skip
 
     def stages(self, loop: Loop[Undecided]) -> Iterator[Plan[Undecided]]:
         uses = Counter(o.inputs[0] for o in self.plan.ops if o.kind == Kind.CONTRACT)
@@ -178,18 +178,11 @@ class Region:
         def move(src: str, dst: str, phase: str) -> Op[Undecided]:
             return Op[Undecided].model_validate(
                 dict(
-                    id=fresh(f"move{len(reserved)}"),
-                    kind=Kind.TRANSFER,
-                    inputs=(src,),
-                    outputs=(dst,),
-                    dtype=values[src].dtype,
-                    reduce_axes=(),
-                    method=None,
-                    sequence=None,
-                    loop=loop.id,
-                    phase=phase,
+                    id=fresh(f"move{len(reserved)}"), kind=Kind.TRANSFER,
+                    inputs=(src,), outputs=(dst,), dtype=values[src].dtype,
+                    reduce_axes=(), method=None, sequence=None, loop=loop.id, phase=phase,
                 )
-            )
+            )  # fmt: skip
 
         def local(name: str, memory: Mem) -> str:
             key = fresh(f"{name}_{memory.value}")
@@ -200,13 +193,10 @@ class Region:
 
         aliases: dict[str, str] = {}
         written = {n for o in self.plan.ops for n in o.outputs}
-        loads: dict[str, Op[Undecided]] = {}
-        stores: dict[str, Op[Undecided]] = {}
+        loads, stores = dict[str, Op[Undecided]](), dict[str, Op[Undecided]]()
         for name in dict.fromkeys(n for o in self.plan.ops for n in (*o.inputs, *o.outputs)):
             t = values[name]
-            if t.memory != Mem.HBM:
-                continue
-            if all(
+            if t.memory != Mem.HBM or all(
                 o.kind == Kind.TRANSFER
                 or o.windows
                 or (o.kind == Kind.GATHER and name == o.inputs[0])
@@ -231,36 +221,39 @@ class Region:
             if op.kind == Kind.CONTRACT:
                 for i, src in enumerate(args):
                     stream = state and i == 1 and loop.axis in values[src].axes
-                    if not stream and op.inputs[i] not in shared:
-                        continue
-                    if values[src].memory != Mem.TRF:
+                    if (stream or op.inputs[i] in shared) and values[src].memory != Mem.TRF:
                         if src not in fills:
                             fills[src] = local(src, Mem.TRF)
                             body.append(move(src, fills[src], "body"))
                         args[i] = fills[src]
-            carry = {s: v for s, v in state.items() if s in op.inputs}
-            windows = op.windows.copy()
-            if op.kind == Kind.GATHER and values[args[0]].memory == Mem.HBM:
-                windows = {args[0]: aliases.get(op.outputs[0], op.outputs[0])}
+            carry = {
+                aliases.get(s, s): aliases.get(v, v) for s, v in state.items() if s in op.inputs
+            }
+            windows = (
+                {args[0]: aliases.get(op.outputs[0], op.outputs[0])}
+                if op.kind == Kind.GATHER and values[args[0]].memory == Mem.HBM
+                else op.windows.copy()
+            )
             body.append(
                 op.model_copy(
-                    update={
-                        "loop": loop.id,
-                        "inputs": tuple(args),
-                        "carry": {aliases.get(s, s): aliases.get(v, v) for s, v in carry.items()},
-                        "windows": windows,
-                        "outputs": tuple(aliases.get(n, n) for n in op.outputs),
-                    }
+                    update=dict(
+                        loop=loop.id, inputs=tuple(args), windows=windows, carry=carry,
+                        outputs=tuple(aliases.get(n, n) for n in op.outputs),
+                    )
                 )
-            )
+            )  # fmt: skip
             body.extend(stores[n] for n in op.outputs if n in stores)
         if self.scan and self.scan.count > 1:
-            for i, row in enumerate(body):
-                reads = {n: v for n, v in self.scan.feedback.items() if n in row.inputs}
-                body[i] = row.model_copy(update={"carry": row.carry | reads})
+            body = [
+                row.model_copy(
+                    update={
+                        "carry": row.carry
+                        | {n: v for n, v in self.scan.feedback.items() if n in row.inputs}
+                    }
+                )
+                for row in body
+            ]
         return Plan[Undecided](
-            chips=self.plan.chips,
-            tensors=tuple(values.values()),
-            ops=tuple(before + body + after),
-            loops=(loop,),
-        )
+            chips=self.plan.chips, tensors=tuple(values.values()),
+            ops=tuple(before + body + after), loops=(loop,),
+        )  # fmt: skip

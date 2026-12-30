@@ -137,13 +137,16 @@ def blocks(
                 places[t.id] = tuple(projected)
             else:
                 places[t.id] = limits.options(local)
-        if not all(places.values()):
+            if not places[t.id]:
+                break
+        if len(places) != len(tensors) or not all(places.values()):
             continue
-        groups = [
-            tuple(Choices(limits, op, i).generate(places, combine is None))
-            for i, op in enumerate(ops)
-        ]
-        if not all(groups):
+        groups: list[tuple[Candidate, ...]] = []
+        for i, op in enumerate(ops):
+            if not (group := tuple(Choices(limits, op, i).generate(places, combine is None))):
+                break
+            groups.append(group)
+        if len(groups) != len(ops):
             continue
         modes = (
             (loop.boundary,)
@@ -254,16 +257,15 @@ class Replay:
         busy = dict.fromkeys(Engine, 0.0)
         for span in spans:
             busy[span.engine] += (span.end.midpoint - span.start.midpoint).microseconds
+        mem = self.memory
+        ppn = max(limits.pages(mem.dm), limits.pages(mem.slice_dm * limits.machine.chip.slices))
         timing = Timing(
             us=total.midpoint.microseconds,
             fast_us=total.lower.microseconds,
             slow_us=total.upper.microseconds,
-            peak_dm=self.memory.dm,
-            vrf_per_slice=self.memory.vrf,
-            peak_ppn=max(
-                limits.pages(self.memory.dm),
-                limits.pages(self.memory.slice_dm * limits.machine.chip.slices),
-            ),
+            peak_dm=mem.dm,
+            vrf_per_slice=mem.vrf,
+            peak_ppn=ppn,
             bottleneck=max(busy, key=busy.__getitem__),
             stages={self.stage: total.midpoint.microseconds},
             events=size * self.outer,

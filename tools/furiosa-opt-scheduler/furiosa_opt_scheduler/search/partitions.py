@@ -46,8 +46,12 @@ class Edge:
     block: Block | None = None
     searched: int = 0
 
+    @property
+    def floor(self) -> int:
+        return self.block.cost if self.block else max(self.lower, self.searched)
+
     def extend(self, path: Path, live: Boundary, budget: int, price: Price) -> Path | None:
-        if self.lower >= budget:
+        if self.floor >= budget:
             return None
         if not self.block and budget > self.searched:
             self.block = price(self.region, self.split, budget)
@@ -105,7 +109,12 @@ class Partitions:
                 )
             links = sum(tensors[o.outputs[0]].volume for o in members if axis in o.reduce_axes)
             remote = links * (plan.chips - 1) / plan.chips
-            exchange = 2 * remote * 1e6 / self.limits.machine.interconnect.peak
+            link_rate = self.limits.machine.interconnect.rate
+            link_fast = min(
+                link_rate.nominal * (1 + link_rate.tolerance),
+                self.limits.machine.interconnect.peak,
+            )
+            exchange = 2 * remote * 1e6 / link_fast
             lower = 0 if any(t.space for t in plan.tensors) else max(array, traffic, exchange)
             yield Edge(region, split, int(lower * 1e6))
 
@@ -138,13 +147,31 @@ class Partitions:
             )
             return State(end, frozenset((n, v) for n, v in current.items() if n in future[end]))
 
+        lower = {full: 0}
+
+        def refresh() -> None:
+            for start in reversed(ordered[:-1]):
+                lower[start] = min(
+                    (e.floor + lower[end] for end, edges in outgoing[start].items() for e in edges),
+                    default=incumbent,
+                )
+
+        refresh()
         root = State(empty, frozenset())
         paths = {root: Path(0, [], {})}
         winner: list[Block] = []
         state, path = root, paths[root]
         while state.cut != full:
+            live_splits = {a for _, sp in state.live for a in sp.chip.axes()}
             options = ((end, edge) for end, edges in outgoing[state.cut].items() for edge in edges)
-            for end, edge in sorted(options, key=lambda pair: pair[1].lower):
+            for end, edge in sorted(
+                options,
+                key=lambda pair: (
+                    pair[1].floor + lower[pair[0]],
+                    bool(live_splits) and not (live_splits & pair[1].split.keys()),
+                    pair[1].floor,
+                ),
+            ):
                 step = edge.extend(path, state.live, incumbent - path.cost, price)
                 if step and step.cost < incumbent:
                     state, path = advance(state, end, step), step
@@ -154,20 +181,14 @@ class Partitions:
         if state.cut == full:
             incumbent, winner = path.cost, path.blocks
             self.frontier.counts["seed_ps"] = incumbent
+        refresh()
 
-        lower = {full: 0}
-
-        for start in reversed(ordered[:-1]):
-            lower[start] = min(
-                (e.lower + lower[end] for end, edges in outgoing[start].items() for e in edges),
-                default=incumbent,
-            )
         pending: list[Pending] = []
 
         def enqueue(state: State, path: Path) -> None:
             for end, edges in outgoing[state.cut].items():
                 for edge in edges:
-                    bound = path.cost + edge.lower + lower[end]
+                    bound = path.cost + edge.floor + lower[end]
                     if bound < incumbent:
                         heappush(pending, Pending(bound, state, path, end, edge))
                     else:
@@ -182,8 +203,18 @@ class Partitions:
             state, path, end = item.state, item.path, item.end
             if paths[state] is not path:
                 continue
+            fresh = path.cost + item.edge.floor + lower[end]
+            if fresh >= incumbent:
+                self.frontier.counts["cut_bound"] += 1
+                continue
+            if fresh > item.bound:
+                heappush(pending, Pending(fresh, state, path, end, item.edge))
+                continue
             limit = incumbent - lower[end]
+            before = item.edge.floor
             step = item.edge.extend(path, state.live, limit - path.cost, price)
+            if item.edge.floor > before:
+                refresh()
             if not step or step.cost >= limit:
                 continue
             target = advance(state, end, step)

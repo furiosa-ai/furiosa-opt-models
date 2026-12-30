@@ -18,7 +18,13 @@ def separate(cycle: Cycle, paths: dict[str, dict[str, int]], ii: int) -> dict[st
         (a, b) for i, a in enumerate(names) for b in names[:i] if jobs[a].locks & jobs[b].locks
     ]
     model = cp_model.CpModel()
-    starts = {n: model.new_int_var(0, horizon - 1, n) for n in names}
+    starts: dict[str, cp_model.IntVar] = {}
+    for n in names:
+        s_lo = max((paths[src].get(n, 0) for src in names), default=0)
+        s_hi = horizon - 1 - max((paths[n].get(dst, 0) for dst in names), default=0)
+        if s_lo > s_hi:
+            return None
+        starts[n] = model.new_int_var(s_lo, s_hi, n)
     for src, distances in paths.items():
         for dst, delay in distances.items():
             if src != dst:
@@ -26,7 +32,15 @@ def separate(cycle: Cycle, paths: dict[str, dict[str, int]], ii: int) -> dict[st
     # Each start must lie between the end of one conflicting copy and the next copy's start.
     gaps: list[cp_model.IntVar] = []
     for a, b in pairs:
-        gap = model.new_int_var(-cycle.depth - 1, cycle.depth, "")
+        lo = -cycle.depth - 1
+        if a in paths[b]:
+            lo = max(lo, (paths[b][a] + jobs[a].duration - 1) // ii)
+        hi = cycle.depth
+        if b in paths[a]:
+            hi = min(hi, (-paths[a][b] - jobs[b].duration) // ii)
+        if lo > hi:
+            return None
+        gap = model.new_int_var(lo, hi, "")
         gaps.append(gap)
         model.add_linear_constraint(
             starts[a] - starts[b] - gap * ii, jobs[b].duration, ii - jobs[a].duration
@@ -50,11 +64,18 @@ def separate(cycle: Cycle, paths: dict[str, dict[str, int]], ii: int) -> dict[st
     )
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
-    solver.parameters.max_deterministic_time = 10
+    solver.parameters.max_deterministic_time = 2
     solver.parameters.cp_model_presolve = False
     solver.parameters.linearization_level = 0
     solver.parameters.search_branching = cp_model.FIXED_SEARCH
     status = solver.solve(model)
+    if status == cp_model.UNKNOWN:
+        solver.parameters.cp_model_presolve = True
+        solver.parameters.linearization_level = 1
+        solver.parameters.search_branching = cp_model.AUTOMATIC_SEARCH
+        solver.parameters.num_workers = 4
+        solver.parameters.max_deterministic_time = 10
+        status = solver.solve(model)
     if status == cp_model.OPTIMAL:
         return {n: solver.value(s) for n, s in starts.items()}
     if status == cp_model.INFEASIBLE:

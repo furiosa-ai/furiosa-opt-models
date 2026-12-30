@@ -62,6 +62,8 @@ class MappingNode(StrictModel):
     @staticmethod
     def unwrap(value: object) -> object:
         """Normalizes externally-tagged `{Tag: body}` mappings into `{kind: Tag, **body}`."""
+        if isinstance(value, MappingNode):
+            return value
         if not isinstance(value, RawDict) or "kind" in value or len(value) != 1:
             return value
         tag, body = next(iter(value.items()))

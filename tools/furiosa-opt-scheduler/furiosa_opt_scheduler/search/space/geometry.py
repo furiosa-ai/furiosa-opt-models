@@ -86,8 +86,8 @@ class Geometry:
             pressure = 0
             if region.carries:
                 stripes = chip.cluster.pes * pe.slices
-                deferred = bool(local[loop.axis] % stripes) or not any(
-                    local[a] % (stripes * pe.tu.ve.ways) == 0 for a in region.common
+                deferred = bool(local[loop.axis] % stripes) or bool(
+                    prod(local[a] for a in region.common) % (stripes * pe.tu.ve.ways)
                 )
                 copies = chip.cluster.pes
                 fills = sum(sizes[n] * copies for n in streamed if loop.axis in tensors[n].axes)
@@ -119,6 +119,23 @@ class Geometry:
             )
             if not any(t.space for t in plan.tensors):
                 lower = max(lower, traffic * outer * 1e6 / chip.hbm.peak)
+                if self.shard and plan.chips > 1:
+                    links = sum(
+                        sizes[o.outputs[0]]
+                        * outer
+                        * (trips if loop.axis in tensors[o.outputs[0]].axes else 1)
+                        for o in plan.ops
+                        if self.shard in o.reduce_axes
+                    )
+                    link_rate = region.limits.machine.interconnect.rate
+                    link_fast = min(
+                        link_rate.nominal * (1 + link_rate.tolerance),
+                        region.limits.machine.interconnect.peak,
+                    )
+                    lower = max(
+                        lower,
+                        2 * links * (plan.chips - 1) / plan.chips * 1e6 / link_fast,
+                    )
             estimates.append(Estimate(deferred, cost, traffic * outer, loop, int(lower * 1e6)))
         return sorted(estimates)
 

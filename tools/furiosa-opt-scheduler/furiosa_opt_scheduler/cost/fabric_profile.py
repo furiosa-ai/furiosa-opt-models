@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 
 from ..ir import work
 from ..ir.work import Engine, HbmDirection
@@ -31,14 +32,19 @@ class Banks:
     spacing: int = 1
 
     def stall(self, length: int, start: int = 0, offset: int = 0) -> int:
+        return Banks.compute_stall(self, length, start, offset)
+
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def compute_stall(banks: Banks, length: int, start: int, offset: int) -> int:
         slot: int = offset
         access: int = 0
-        bank = (start >> 3) - (self.address >> 3)
+        bank = (start >> 3) - (banks.address >> 3)
         seen: dict[int, tuple[int, int]] = {}
-        end = self.slots * self.spacing
+        end = banks.slots * banks.spacing
         while slot < end and access < length:
-            group, phase = divmod(slot, self.dwell * self.spacing)
-            relative = (bank + access - group * self.jump) & 15
+            group, phase = divmod(slot, banks.dwell * banks.spacing)
+            relative = (bank + access - group * banks.jump) & 15
             if not phase:
                 if relative in seen:
                     prior, previous = seen[relative]
@@ -53,7 +59,7 @@ class Banks:
                     if slot == end:
                         break
                 seen[relative] = slot, access
-            if phase % self.spacing or relative >= self.width:
+            if phase % banks.spacing or relative >= banks.width:
                 access += 1
             slot += 1
         return slot - offset - access

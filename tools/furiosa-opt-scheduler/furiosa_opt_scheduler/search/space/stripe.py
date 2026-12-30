@@ -1,12 +1,80 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from math import ceil, gcd, prod
+from typing import TYPE_CHECKING
 
 from ...cost.atoms import divisors
-from ...ir.plan import Factors, Plan, Undecided
-from .legality import Limits
+from ...ir import mapping as mp
+from ...ir.graph import Order
+from ...ir.plan import Factors, Kind, Layout, Plan, Tensor, Undecided
 
-__all__ = ["extents", "pinned_splits", "recurrent_slice", "recurrent_stripe"]
+if TYPE_CHECKING:
+    from .legality import Limits
+
+__all__ = [
+    "build_partition",
+    "extents",
+    "pinned_splits",
+    "recurrent_slice",
+    "recurrent_stripe",
+    "valid_cut",
+]
+
+
+@lru_cache(maxsize=32768)
+def build_partition(
+    axis_items: tuple[tuple[str, int], ...],
+    spec: tuple[tuple[tuple[str, int], ...], ...],
+    order_in: tuple[str, ...],
+) -> Layout | None:
+    """Constructs a cached five-level `Layout` from axis extents and partition counts."""
+    axes, left, levels = dict(axis_items), dict(axis_items), list[mp.Mapping]()
+    for index, level in enumerate(spec):
+        factors: list[mp.Factor] = []
+        for axis, count in level:
+            if axis == "_":
+                factors.append(mp.Factor("", 0, count, mp.FactorKind.BROADCAST))
+                continue
+            if axis not in left or left[axis] % count:
+                return None
+            left[axis] //= count
+            factors.append(mp.Factor(axis, 1 if index == 3 else left[axis], count))
+        levels.append(mp.factors_to_mapping(factors, axes))
+    order = order_in or tuple(axes)
+    if set(order) != axes.keys() or len(order) != len(axes):
+        return None
+    lane = dict(spec[3])
+    elem = mp.factors_to_mapping([mp.Factor(a, lane.get(a, 1), left[a]) for a in order], axes)
+    c, cl, sl, ln = levels
+    return Layout(chip=c, cluster=cl, slice=sl, lane=ln, element=elem)
+
+
+def valid_cut(
+    order: Order,
+    values: dict[str, Tensor[Undecided]],
+    common: frozenset[str],
+    carries: dict[str, dict[str, str]],
+) -> bool:
+    """Checks connectivity and indirect-remap barriers for a multi-op non-scan region."""
+    if not common and not carries:
+        return False
+    written = {n for op in order for n in op.outputs}
+    for op in order:
+        if op.kind in (Kind.GATHER, Kind.ROUTE) and op.inputs:
+            src, dst = values[op.inputs[0]].axes.keys(), values[op.outputs[0]].axes.keys()
+            if src - dst and (
+                op.inputs[0] in written or (not carries and not (dst - src) <= common)
+            ):
+                return False
+    seen, queue = {order[0].id}, [order[0]]
+    while queue:
+        touched = {n for cur in queue for n in (*cur.inputs, *cur.outputs)}
+        queue = [
+            o for o in order if o.id not in seen and touched.intersection((*o.inputs, *o.outputs))
+        ]
+        seen.update(o.id for o in queue)
+    return len(seen) == len(order)
 
 
 def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:

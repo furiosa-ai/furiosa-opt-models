@@ -52,7 +52,7 @@ class Search:
 
         geometry = Geometry(region, self.graph.extents, next(iter(self.split), None))
         whole = len(region.plan.ops) == len(self.graph.expand()[1])
-        limit = ceiling if whole and not region.carries else None
+        limit = ceiling if not region.carries else None
         shortest: dict[str, int] = {}
         misses = 0
         for estimate in geometry.estimates():
@@ -61,9 +61,10 @@ class Search:
                 continue
             loop = estimate.loop
             count = ceil(self.graph.extents[loop.axis] / (loop.tile[loop.axis] or 1))
-            if not limit and count >= shortest.get(loop.axis, count + 1):
+            if (not whole or region.carries) and count >= shortest.get(loop.axis, count + 1):
                 continue
-            settled = tried = False
+            settled = tried = bounded = False
+            seen: set[str] = set()
             for stage in filter(geometry.fits, region.stages(loop)):
                 if region.carries and geometry.array_bound(stage) >= ceiling():
                     self.frontier.counts["bounded"] += 1
@@ -72,9 +73,14 @@ class Search:
                 policy = Policy.CANONICAL if carried or whole else Policy.EARLIEST
                 frontier = replace(self.frontier, policy=policy)
                 priced = False
+                bounded_before = self.frontier.counts["bounded"]
                 for plan in Projection(stage, self.limits, region.common, self.split).layouts():
                     if not geometry.fits(plan):
                         continue
+                    key = plan.model_dump_json()
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     tried = True
                     for block in blocks(plan, loop, self.limits, frontier, limit):
                         self.frontier.counts["replayed"] += 1
@@ -84,9 +90,13 @@ class Search:
                 if priced:
                     shortest[loop.axis] = count
                     settled |= not carried and not whole
+                    misses = 0
                     if region.carries:
                         break
-            misses += tried and not whole and not shortest
+                bounded |= self.frontier.counts["bounded"] > bounded_before
+            if bounded and not shortest.get(loop.axis):
+                shortest[loop.axis] = count
+            misses += tried and not whole and (not shortest or estimate.deferred)
             if settled or misses == ATTEMPTS:
                 return best
         return best

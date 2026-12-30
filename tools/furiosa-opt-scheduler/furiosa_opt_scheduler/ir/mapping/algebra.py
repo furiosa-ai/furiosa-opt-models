@@ -33,23 +33,26 @@ def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> in
     """Evaluates padded physical allocation extent."""
     from .nodes import At, Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
-    match node:
-        case Symbol(symbol=sym, size=sz):
-            return sizes.get(sym, sz) if sizes else sz
-        case Stride(inner=inner, stride=n):
-            return (v + n - 1) // n if (v := inner.allocated(sizes)) > 0 else 0
-        case Pair(left=left, right=right):
-            return left.allocated(sizes) * right.allocated(sizes)
-        case Shift(axis=ax):
-            return ax.allocated(sizes)
-        case At():
-            return 1
-        case Padding(inner=inner, padding=n):
-            return max(n, inner.allocated(sizes))
-        case Modulo(modulo=n) | Resize(resize=n) | Broadcast(size=n):
-            return n
-        case _:
-            raise TypeError(f"unsupported mapping node: {type(node).__name__}")
+    def eval_node(cur: MappingNode) -> int:
+        match cur:
+            case Symbol(symbol=sym, size=sz):
+                return sizes.get(sym, sz) if sizes else sz
+            case Stride(inner=inner, stride=n):
+                return (v + n - 1) // n if (v := eval_node(inner)) > 0 else 0
+            case Pair(left=left, right=right):
+                return eval_node(left) * eval_node(right)
+            case Shift(axis=ax):
+                return eval_node(ax)
+            case At():
+                return 1
+            case Padding(inner=inner, padding=n):
+                return max(n, eval_node(inner))
+            case Modulo(modulo=n) | Resize(resize=n) | Broadcast(size=n):
+                return n
+            case _:
+                raise TypeError(f"unsupported mapping node: {type(cur).__name__}")
+
+    return eval_node(node)
 
 
 def logical(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:

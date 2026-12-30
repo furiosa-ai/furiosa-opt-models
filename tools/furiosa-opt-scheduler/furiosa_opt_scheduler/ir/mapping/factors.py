@@ -7,6 +7,7 @@ from collections.abc import Collection, Sequence
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 
 from .nodes import Broadcast, Mapping, Modulo, Padding, PaddingKind, Pair, Resize, Stride, Symbol
 
@@ -39,6 +40,112 @@ class Factor:
     kind: FactorKind = FactorKind.AXIS
     pad_kind: PaddingKind | None = None
     live_extent: int | None = None
+
+    @staticmethod
+    @lru_cache(maxsize=32768)
+    def parse(
+        nodes: tuple[Mapping], items: tuple[tuple[str, int], ...]
+    ) -> tuple[Factor, ...] | None:
+        (node,) = nodes
+        sizes = dict(items)
+
+        def split_seq(
+            fs: tuple[Factor, ...], inner: int
+        ) -> tuple[tuple[Factor, ...], tuple[Factor, ...]] | None:
+            tot = math.prod(f.extent for f in fs)
+            if inner <= 0 or tot % inner != 0:
+                return None
+            if inner == 1:
+                return fs, ()
+            if inner == tot:
+                return (), fs
+            out_r, in_r, rem = list[Factor](), list[Factor](), inner
+            for f in reversed(fs):
+                if rem == 1:
+                    out_r.append(f)
+                elif rem % f.extent == 0:
+                    in_r.append(f)
+                    rem //= f.extent
+                elif f.extent % rem == 0:
+                    if f.kind is FactorKind.AXIS:
+                        if (sp := split_factor(f, rem)) is None:
+                            return None
+                        out_r.append(sp[0])
+                        in_r.append(sp[1])
+                    else:
+                        out_r.append(Factor(f.axis, 0, f.extent // rem, f.kind, f.pad_kind))
+                        in_r.append(Factor(f.axis, 0, rem, f.kind, f.pad_kind))
+                    rem = 1
+                else:
+                    return None
+            return (tuple(reversed(out_r)), tuple(reversed(in_r))) if rem == 1 else None
+
+        if isinstance(node, Broadcast):
+            return (Factor("", 0, node.size, FactorKind.BROADCAST),) if node.size > 1 else ()
+        if isinstance(node, Symbol):
+            ext = sizes.get(node.symbol, node.size) or node.size
+            return (Factor(node.symbol, 1, ext),) if ext > 1 else ()
+        if isinstance(node, Padding):
+            inner = Factor.parse((node.inner,), items)
+            if inner is None:
+                return None
+            sz = max(1, node.inner.allocated(sizes))
+            if node.padding <= sz:
+                return inner
+            if sz == 1:
+                return (Factor("#", 0, node.padding, FactorKind.PAD, node.padding_kind, 1),)
+            if node.padding % sz == 0:
+                pf = Factor("#", 0, node.padding // sz, FactorKind.PAD, node.padding_kind, 1)
+                return (pf, *inner)
+            return None
+        if isinstance(node, Pair):
+            lf, rt = Factor.parse((node.left,), items), Factor.parse((node.right,), items)
+            return (*lf, *rt) if lf is not None and rt is not None else None
+        if isinstance(node, Stride | Modulo | Resize):
+            k = (
+                node.stride
+                if isinstance(node, Stride)
+                else node.modulo
+                if isinstance(node, Modulo)
+                else node.resize
+            )
+            inner = Factor.parse((node.inner,), items)
+            if inner is None or (sp := split_seq(inner, k)) is None:
+                return None
+            return sp[0 if isinstance(node, Stride) else 1]
+        return None
+
+    @staticmethod
+    @lru_cache(maxsize=32768)
+    def build(merged: tuple[Factor, ...], items: tuple[tuple[str, int], ...]) -> Mapping:
+        if not merged:
+            return Broadcast(size=1)
+        sizes = dict(items)
+        nodes: list[Mapping] = []
+        i = 0
+        while i < len(merged):
+            f = merged[i]
+            if (
+                f.kind is FactorKind.PAD
+                and i + 1 < len(merged)
+                and merged[i + 1].kind is FactorKind.AXIS
+            ):
+                nxt = merged[i + 1]
+                nodes.append(
+                    Padding(
+                        inner=factor_to_mapping(nxt, sizes),
+                        padding=f.extent * nxt.extent,
+                        padding_kind=f.pad_kind or PaddingKind.TOP,
+                    )
+                )
+                i += 2
+            else:
+                nodes.append(factor_to_mapping(f, sizes))
+                i += 1
+        acc = nodes[-1]
+        for item in reversed(nodes[:-1]):
+            acc = Pair(left=item, right=acc)
+        return acc
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,71 +190,7 @@ def permute_factors(factors: Sequence[Factor], order: Sequence[int]) -> tuple[Fa
 
 
 def to_factors(node: Mapping, sizes: PyMapping[str, int]) -> tuple[Factor, ...] | None:
-    def split_seq(
-        fs: tuple[Factor, ...], inner: int
-    ) -> tuple[tuple[Factor, ...], tuple[Factor, ...]] | None:
-        tot = math.prod(f.extent for f in fs)
-        if inner <= 0 or tot % inner != 0:
-            return None
-        if inner == 1:
-            return fs, ()
-        if inner == tot:
-            return (), fs
-        out_r, in_r, rem = list[Factor](), list[Factor](), inner
-        for f in reversed(fs):
-            if rem == 1:
-                out_r.append(f)
-            elif rem % f.extent == 0:
-                in_r.append(f)
-                rem //= f.extent
-            elif f.extent % rem == 0:
-                if f.kind is FactorKind.AXIS:
-                    if (sp := split_factor(f, rem)) is None:
-                        return None
-                    out_r.append(sp[0])
-                    in_r.append(sp[1])
-                else:
-                    out_r.append(Factor(f.axis, 0, f.extent // rem, f.kind, f.pad_kind))
-                    in_r.append(Factor(f.axis, 0, rem, f.kind, f.pad_kind))
-                rem = 1
-            else:
-                return None
-        return (tuple(reversed(out_r)), tuple(reversed(in_r))) if rem == 1 else None
-
-    if isinstance(node, Broadcast):
-        return (Factor("", 0, node.size, FactorKind.BROADCAST),) if node.size > 1 else ()
-    if isinstance(node, Symbol):
-        ext = sizes.get(node.symbol, node.size) or node.size
-        return (Factor(node.symbol, 1, ext),) if ext > 1 else ()
-    if isinstance(node, Padding):
-        inner = to_factors(node.inner, sizes)
-        if inner is None:
-            return None
-        sz = max(1, node.inner.allocated(sizes))
-        if node.padding <= sz:
-            return inner
-        if sz == 1:
-            return (Factor("#", 0, node.padding, FactorKind.PAD, node.padding_kind, 1),)
-        if node.padding % sz == 0:
-            pf = Factor("#", 0, node.padding // sz, FactorKind.PAD, node.padding_kind, 1)
-            return (pf, *inner)
-        return None
-    if isinstance(node, Pair):
-        lf, rt = to_factors(node.left, sizes), to_factors(node.right, sizes)
-        return (*lf, *rt) if lf is not None and rt is not None else None
-    if isinstance(node, Stride | Modulo | Resize):
-        k = (
-            node.stride
-            if isinstance(node, Stride)
-            else node.modulo
-            if isinstance(node, Modulo)
-            else node.resize
-        )
-        inner = to_factors(node.inner, sizes)
-        if inner is None or (sp := split_seq(inner, k)) is None:
-            return None
-        return sp[0 if isinstance(node, Stride) else 1]
-    return None
+    return Factor.parse((node,), tuple(sizes.items()))
 
 
 def shards(node: Mapping, sizes: PyMapping[str, int], axes: Collection[str] | None = None) -> int:
@@ -177,34 +220,7 @@ def factor_to_mapping(f: Factor, sizes: PyMapping[str, int]) -> Mapping:
 
 
 def factors_to_mapping(factors: Sequence[Factor], sizes: PyMapping[str, int]) -> Mapping:
-    merged = merge_factors(factors)
-    if not merged:
-        return Broadcast(size=1)
-    nodes: list[Mapping] = []
-    i = 0
-    while i < len(merged):
-        f = merged[i]
-        if (
-            f.kind is FactorKind.PAD
-            and i + 1 < len(merged)
-            and merged[i + 1].kind is FactorKind.AXIS
-        ):
-            nxt = merged[i + 1]
-            nodes.append(
-                Padding(
-                    inner=factor_to_mapping(nxt, sizes),
-                    padding=f.extent * nxt.extent,
-                    padding_kind=f.pad_kind or PaddingKind.TOP,
-                )
-            )
-            i += 2
-        else:
-            nodes.append(factor_to_mapping(f, sizes))
-            i += 1
-    acc = nodes[-1]
-    for item in reversed(nodes[:-1]):
-        acc = Pair(left=item, right=acc)
-    return acc
+    return Factor.build(merge_factors(factors), tuple(sizes.items()))
 
 
 DEFAULT_MOVE = MoveRule()

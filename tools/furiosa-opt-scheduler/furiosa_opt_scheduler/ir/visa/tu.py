@@ -41,7 +41,7 @@ class Registers:
     def bind(self, items: tuple[wk.Item, ...], uses: tuple[int, ...]) -> tuple[wk.Item, ...]:
         sizes = [self.sizes[n] for n in dict.fromkeys(uses) if self.sizes.get(n)]
         return tuple(
-            item.allocate(sizes) if isinstance(item, wk.Ve) and item.run else item for item in items
+            item.allocate(sizes) if isinstance(item, wk.Ve) and sizes else item for item in items
         )
 
 

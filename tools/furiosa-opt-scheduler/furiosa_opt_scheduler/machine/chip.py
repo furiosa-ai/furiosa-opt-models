@@ -138,6 +138,8 @@ class Ve:
     sfu_ops_per_cycle: float = 4.0
     reduce_ops_per_cycle: float = 16.0
     vrf_slots: int = 2
+    register_cache_lines: int = 32
+    register_overflow_cycles: float = 11.5
     reduction_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.19), Duration(0.03))
     )
@@ -161,29 +163,49 @@ class Ve:
     def cycles(
         self, packets: int, run: int, registers: tuple[range, ...], scratch: int | None
     ) -> int:
-        if not registers:
+        active = tuple(lines for lines in registers if lines)
+        if not active:
             return packets // run * self.period(run)
+        cache = self.register_cache_lines
         tags: dict[int, int] = {}
-        kept = {(scratch + i) % 32 for i in range(run)} if scratch is not None else set[int]()
-        total = 0
+        kept = {(scratch + i) % cache for i in range(run)} if scratch is not None else set[int]()
+        total = all_misses = 0
         for start in range(0, packets, run):
             misses = 0
             conflicts: set[int] = set()
-            for lines in registers:
+            for lines in active:
                 for i in range(start, start + run):
                     line = lines[i % len(lines)]
-                    index = line % 32
+                    index = line % cache
                     misses += tags.get(index) != line
                     tags[index] = line
                     if index in kept:
                         conflicts.add(index)
+            all_misses += misses
             if conflicts:
                 total += 30 if run == 1 else 8 * run + 20 * len(conflicts) + 8
                 for index in conflicts:
                     del tags[index]
             else:
                 total += self.period(run, misses)
+        if len({line for lines in active for line in lines}) > cache:
+            total = max(total, round(all_misses * self.register_overflow_cycles))
         return total
+
+    def overflow(self, packets: int, registers: tuple[range, ...]) -> int:
+        cache = self.register_cache_lines
+        active = tuple(lines for lines in registers if lines)
+        if not active or len({line for lines in active for line in lines}) <= cache:
+            return 0
+        tags: dict[int, int] = {}
+        misses = 0
+        for i in range(packets):
+            for lines in active:
+                line = lines[i % len(lines)]
+                index = line % cache
+                misses += tags.get(index) != line
+                tags[index] = line
+        return round(misses * self.register_overflow_cycles)
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +239,7 @@ class Sram:
     slice_bw_bytes_per_cycle: int = 32
     banks: int = 16
     bank_bytes: int = 8
-    main_fetch: int = 8
+    main_fetch: int = 16
     sub_fetch: int = 4
     sub_commit_bytes_per_cycle: int = 8
 

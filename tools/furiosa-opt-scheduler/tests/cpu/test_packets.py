@@ -211,3 +211,50 @@ def test_interleaved_work() -> None:
     (item,) = lower_tu(op, "zip")
     assert isinstance(item, Ve)
     assert (item.slice_ops, item.linear_stages, item.fetch_bytes) == (64, 2, 256)
+
+
+def test_main_fetch_and_receiver_law() -> None:
+    """Main fetches at 32 B/ns (`main_fetch=16`) while same-slice reduces take 2 TCP cycles/pkt."""
+    chip = PRICE.machine.chip
+    assert chip.cluster.pe.sram.main_fetch == 16
+    fetch_bound = Ve(
+        "read",
+        40960,
+        1,
+        MAIN,
+        inter_slice=True,
+        dtype=Scalar.F32,
+        slice_ops=40960,
+        fetch_bytes=327680,
+        interleaved_owner=True,
+    )
+    assert PRICE.price(fetch_bound).lower.microseconds == pytest.approx(327680 / (16 * 2000))
+    same_owner = Ve(
+        "reduce",
+        40960,
+        1,
+        MAIN,
+        inter_slice=True,
+        dtype=Scalar.F32,
+        slice_ops=40960,
+        fetch_bytes=163840,
+        interleaved_owner=False,
+    )
+    assert PRICE.price(same_owner).lower.microseconds == pytest.approx(0.28 + 5120 * 4 / 2000)
+
+
+@pytest.mark.parametrize("run", [1, 8, None])
+def test_register_cache_overflow(run: int | None) -> None:
+    """Register operands exceeding the 32-line cache price the 11.5 cy/line overflow floor."""
+    registers = (range(0, 64), range(64, 128))
+    item = Ve(
+        "rotate",
+        512,
+        2,
+        MAIN,
+        slice_ops=512,
+        packets=64,
+        run=run,
+        registers=registers,
+    )
+    assert PRICE.ve(item).lower.microseconds == pytest.approx(0.16 + round(128 * 11.5) / 2000)
