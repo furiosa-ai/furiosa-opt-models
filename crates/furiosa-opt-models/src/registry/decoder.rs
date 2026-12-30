@@ -100,12 +100,12 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         gemma4,
     ),
     launched::<Gemma4ForCausalLM, Scheduled<Gemma4ForCausalLM>>("Gemma4ForCausalLM", "31B", gemma4),
-    launched::<muse_glimmer::ForCausalLM, Sequential<muse_glimmer::ForCausalLM>>(
+    launched::<muse_glimmer::ForCausalLM, Scheduled<muse_glimmer::ForCausalLM>>(
         "MuseGlimmerForConditionalGeneration",
         "30B",
         muse,
     ),
-    launched::<muse_glimmer::ForCausalLM, Sequential<muse_glimmer::ForCausalLM>>(
+    launched::<muse_glimmer::ForCausalLM, Scheduled<muse_glimmer::ForCausalLM>>(
         "MuseGlimmerForCausalLM",
         "30B",
         muse,

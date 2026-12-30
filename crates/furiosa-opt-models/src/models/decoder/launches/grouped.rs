@@ -1,4 +1,4 @@
-//! Decoders of a sliding and a full attention group, which cache apart, over launches of a few rows.
+//! Decoders of a sliding and a full attention group, which cache apart, over launches of `R` rows.
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
@@ -25,19 +25,28 @@ use std::ops::Range;
 // ponytail: masks as words of the whole context; build them on the device to take longer calls.
 const ROWS: usize = 256;
 
+/// Rows that attend together at most; a launch reads the arrays of every pass its rows reach, whole.
+const PASS: usize = 16;
+
+/// The rows whose arrays a launch of `rows` out of `R` reads.
+fn held<R: AxisName>(rows: usize) -> usize {
+    rows.next_multiple_of(PASS).min(R::SIZE)
+}
+
 /// The arrays of [`Reads`] for `rows`, each a position and its request's blocks, whose layers cache
 /// `K` heads of `H` features and attend `window` positions, the row's own among them.
-fn reads<K: AxisName, H: AxisName, W: AxisName>(
+fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
     rows: &[(usize, &[u32])],
     window: usize,
 ) -> [Array; 5] {
     let (blocks, keys) = (W::SIZE * BlockIndex::SIZE, W::SIZE * gqa::Cache::SIZE);
     let block = |id: u32| (id as usize * Blocks::<K, H>::BLOCK_BYTES) as i32;
-    let mut slots = vec![0; Capacity::SIZE];
-    let mut table = vec![0; Capacity::SIZE * blocks];
-    let mut lengths = vec![0; Capacity::SIZE * W::SIZE];
-    let mut bias = vec![PADDING_BIAS.to_bits() as i32; Capacity::SIZE * keys];
-    let mut rest = vec![0; Capacity::SIZE];
+    let count = held::<R>(rows.len());
+    let mut slots = vec![0; count];
+    let mut table = vec![0; count * blocks];
+    let mut lengths = vec![0; count * W::SIZE];
+    let mut bias = vec![PADDING_BIAS.to_bits() as i32; count * keys];
+    let mut rest = vec![0; count];
     for (at, &(position, ids)) in rows.iter().enumerate() {
         let (own, offset) = (position / Block::SIZE, position % Block::SIZE);
         slots[at] = block(ids[own]) + (offset * Blocks::<K, H>::ROW_BYTES) as i32;
@@ -55,13 +64,15 @@ fn reads<K: AxisName, H: AxisName, W: AxisName>(
         rest[at] = ((held.len() - 1) / BlockIndex::SIZE) as i32;
     }
     [slots, table, lengths, bias, rest].map(|values| {
-        let words = values.len();
+        let words = values.len() / count * R::SIZE;
         (values, words)
     })
 }
 
 /// The next five of `views` as one group's [`Reads`].
-fn bind<W: AxisName>(views: &mut dyn Iterator<Item = HbmBuffer>) -> Result<Reads<W>, Error> {
+fn bind<W: AxisName, R: AxisName>(
+    views: &mut dyn Iterator<Item = HbmBuffer>,
+) -> Result<Reads<W, R>, Error> {
     let mut views = views;
     let mut next = || viewed(&mut views);
     Ok(Reads {
@@ -100,9 +111,9 @@ fn turns(pairs: &[f32], position: usize) -> [Vec<bf16>; 2] {
 }
 
 /// The next two of `views` as one group's rotation.
-fn rotation<R: AxisName>(
+fn rotation<Rotated: AxisName, R: AxisName>(
     views: &mut dyn Iterator<Item = HbmBuffer>,
-) -> Result<Rotation<R, Chip, Capacity>, Error> {
+) -> Result<Rotation<Rotated, Chip, R>, Error> {
     let mut views = views;
     Ok(Rotation {
         low: alias(&viewed(&mut views)?, ..)?,
@@ -128,7 +139,11 @@ trait Group {
     }
 
     /// The arrays of its [`Reads`] for `runs` of the requests on cache `cache`.
-    fn arrays(packed: &Packed<'_>, cache: usize, runs: &[(usize, Range<usize>)]) -> [Array; 5] {
+    fn arrays<R: AxisName>(
+        packed: &Packed<'_>,
+        cache: usize,
+        runs: &[(usize, Range<usize>)],
+    ) -> [Array; 5] {
         let rows: Vec<_> = (runs.iter())
             .map(|(at, range)| {
                 let request = &packed.requests(cache)[*at];
@@ -139,7 +154,7 @@ trait Group {
             cache::Window::Sliding(window) => window,
             _ => usize::MAX,
         };
-        reads::<Self::Heads, Self::Head, Self::Windows>(&rows, window)
+        reads::<Self::Heads, Self::Head, Self::Windows, R>(&rows, window)
     }
 }
 
@@ -197,12 +212,15 @@ fn limits<Sliding: Group, Full: Group, const S: usize, const F: usize>() -> Limi
 }
 
 /// The launches of a call whose rows rotate by each of `frequencies` in turn.
-fn stage<Sliding: Group, Full: Group>(packed: &Packed<'_>, frequencies: &[&[f32]]) -> Vec<Staged> {
+fn stage<Sliding: Group, Full: Group, R: AxisName>(
+    packed: &Packed<'_>,
+    frequencies: &[&[f32]],
+) -> Vec<Staged> {
     let requests = packed.requests(0);
     let rows: Vec<_> = (requests.iter().enumerate())
         .flat_map(|(at, request)| (0..request.rows.len()).map(move |row| (at, row..row + 1)))
         .collect();
-    (rows.chunks(Capacity::SIZE))
+    (rows.chunks(R::SIZE))
         .map(|runs| {
             let rotations = frequencies.iter().flat_map(|pairs| {
                 let rows: Vec<_> = (runs.iter())
@@ -210,20 +228,22 @@ fn stage<Sliding: Group, Full: Group>(packed: &Packed<'_>, frequencies: &[&[f32]
                     .collect();
                 // A row's `2 * pairs` BF16 values fill `pairs` words.
                 [0, 1].map(|half| {
-                    let values: Vec<bf16> = rows.iter().flat_map(|row| row[half].clone()).collect();
-                    (words(&values), Capacity::SIZE * pairs.len())
+                    let mut values: Vec<bf16> =
+                        rows.iter().flat_map(|row| row[half].clone()).collect();
+                    values.resize(held::<R>(rows.len()) * 2 * pairs.len(), bf16::from_f32(0.0));
+                    (words(&values), R::SIZE * pairs.len())
                 })
             });
             let arrays = [(vec![runs.len() as i32], 1)]
                 .into_iter()
                 .chain(rotations)
-                .chain(Sliding::arrays(packed, 0, runs))
-                .chain(Full::arrays(packed, 1, runs))
+                .chain(Sliding::arrays::<R>(packed, 0, runs))
+                .chain(Full::arrays::<R>(packed, 1, runs))
                 .collect();
             let call = (runs.iter()).map(|(at, range)| requests[*at].rows.start + range.start);
             Staged {
                 rows: runs.to_vec(),
-                capacity: Capacity::SIZE,
+                capacity: R::SIZE,
                 arrays,
                 kept: packed.kept(call),
             }
@@ -231,29 +251,39 @@ fn stage<Sliding: Group, Full: Group>(packed: &Packed<'_>, frequencies: &[&[f32]
         .collect()
 }
 
-/// Runs `call` by launches of `kernel`, which bind their rotations by `rotations`.
-fn serve<'k, 'c, Kernel, R, Sliding, Full, const S: usize, const F: usize>(
+/// The rows of a launch of `R` whose rotations are `Rotations`.
+type Rows<Rotations, Sliding, Full, R> =
+    rows::Input<Rotations, <Sliding as Group>::Windows, <Full as Group>::Windows, R>;
+
+/// Runs `call` by launches of `kernel`, which bind their rotations by `rotations` and make their
+/// input of the bound rows and the views left by `input`.
+fn serve<'k, 'c, Kernel, I, Rotations, R, Sliding, Full, const S: usize, const F: usize>(
     kernel: &'k Kernel,
     device: &mut Device,
     mut call: Call<'c>,
-    rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<R, Error>,
+    rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<Rotations, Error>,
+    input: fn(
+        Rows<Rotations, Sliding, Full, R>,
+        &mut dyn Iterator<Item = HbmBuffer>,
+    ) -> Result<I, Error>,
 ) -> Result<Tensor, Error>
 where
     Kernel: DeviceSend,
-    R: DeviceSend,
+    I: DeviceSend,
+    R: AxisName,
     Sliding: Group,
     Full: Group,
     [Blocks<Sliding::Heads, Sliding::Head>; S]: Send + Sync + 'static,
     [Blocks<Full::Heads, Full::Head>; F]: Send + Sync + 'static,
     for<'i, 's> Kernel: Module<
             (
-                &'i rows::Input<R, Sliding::Windows, Full::Windows>,
+                &'i I,
                 (
                     &'s mut [Blocks<Sliding::Heads, Sliding::Head>; S],
                     &'s mut [Blocks<Full::Heads, Full::Head>; F],
                 ),
             ),
-            Output = HbmTensor<i32, Chip, m![Capacity]>,
+            Output = HbmTensor<i32, Chip, m![R]>,
         >,
 {
     let caches = std::mem::take(&mut call.caches);
@@ -264,14 +294,15 @@ where
     let full = layers::<Full::Heads, Full::Head, F>(full)?;
     run(device, &call, |device, tokens, views| {
         let mut views = views;
-        let input = rows::Input {
+        let rows = rows::Input {
             tokens: alias(tokens, ..)?,
             live: alias(&viewed(&mut views)?, ..)?,
             rotation: rotations(views)?,
             sliding: bind(views)?,
             full: bind(views)?,
         };
-        let mut chosen: HbmTensor<i32, Chip, m![Capacity]> = DeviceOutput::alloc(device)?;
+        let input = input(rows, views)?;
+        let mut chosen: HbmTensor<i32, Chip, m![R]> = DeviceOutput::alloc(device)?;
         launch(
             forward,
             (&mut *device, kernel, (&input, (&mut *sliding, &mut *full))),
@@ -282,6 +313,16 @@ where
         .map(drop)?;
         Ok(chosen.into_buffer())
     })
+}
+
+/// The most windows after its first that a row of each pass attends, of `rest`, each row's own.
+fn longest(rest: &[i32]) -> Array {
+    let mut longest: Vec<_> = (rest.chunks(PASS))
+        .map(|pass| pass.iter().copied().max().unwrap_or(0))
+        .collect();
+    let passes = muse_glimmer::Batch::SIZE / PASS;
+    longest.resize(passes, 0);
+    (longest, passes)
 }
 
 /// Muse Glimmer rotates its sliding layers alone.
@@ -300,15 +341,43 @@ where
     fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Staged>, Error> {
         type Head = muse_glimmer::Head;
         let pairs = PairFrequencies::<Head>::unscaled::<Head>(muse_glimmer::THETA)?;
-        Ok(stage::<MuseSliding, MuseFull>(packed, &[pairs.pairs()]))
+        let mut launches =
+            stage::<MuseSliding, MuseFull, muse_glimmer::Batch>(packed, &[pairs.pairs()]);
+        for launch in &mut launches {
+            let [.., (own, _), _, _, _, _, (global, _)] = &launch.arrays[..] else {
+                unreachable!("a launch reads the arrays of both groups");
+            };
+            let longest = [own, global].map(|rest| longest(rest));
+            launch.arrays.extend(longest);
+        }
+        Ok(launches)
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<_, _, MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>(
+        serve::<
+            _,
+            _,
+            _,
+            muse_glimmer::Batch,
+            MuseSliding,
+            MuseFull,
+            { muse_glimmer::SLIDING },
+            { muse_glimmer::FULL },
+        >(
             kernel,
             device,
             call,
-            |views| rotation::<muse_glimmer::Head>(views),
+            |views| rotation(views),
+            |rows, views| {
+                let mut views = views;
+                Ok(muse_glimmer::Input {
+                    rows,
+                    longest: [
+                        alias(&viewed(&mut views)?, ..)?,
+                        alias(&viewed(&mut views)?, ..)?,
+                    ],
+                })
+            },
         )
     }
 }
@@ -329,11 +398,14 @@ where
         let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
         let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
         let frequencies = [own.pairs(), global.pairs()];
-        Ok(stage::<GemmaSliding, GemmaFull>(packed, &frequencies))
+        Ok(stage::<GemmaSliding, GemmaFull, Capacity>(
+            packed,
+            &frequencies,
+        ))
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<_, _, GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>(
+        serve::<_, _, _, Capacity, GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>(
             kernel,
             device,
             call,
@@ -343,6 +415,7 @@ where
                     full: rotation(views)?,
                 })
             },
+            |rows, _| Ok(rows),
         )
     }
 }
@@ -363,7 +436,8 @@ mod tests {
         for position in [0, 15, 16, 511, 512, WINDOW - 1, WINDOW, WINDOW + 7, 3000] {
             let rows = [(0, &ids[..]), (position, &ids[..])];
             let [slots, table, lengths, bias, rest] =
-                reads::<KvHeads, Head, SlidingWindows>(&rows, WINDOW).map(|(values, _)| values);
+                reads::<KvHeads, Head, SlidingWindows, Capacity>(&rows, WINDOW)
+                    .map(|(values, _)| values);
             let row = |values: &[i32]| values[values.len() / Capacity::SIZE..].to_vec();
             let (table, lengths, bias) = (row(&table), row(&lengths), row(&bias));
             let seen: Vec<usize> = (0..SlidingWindows::SIZE * gqa::Cache::SIZE)
@@ -381,6 +455,25 @@ mod tests {
             let own = ids[position / Block::SIZE] as i32 * stride;
             let offset = (position % Block::SIZE * Blocks::<KvHeads, Head>::ROW_BYTES) as i32;
             assert_eq!(slots[1], own + offset);
+        }
+    }
+
+    /// A launch holds whole passes of its rows, and the longest history of each.
+    #[test]
+    fn packs_the_passes_its_rows_reach() {
+        type Batch = muse_glimmer::Batch;
+        let ids: Vec<u32> = (0..200).collect();
+        for (rows, count) in [(1, 16), (16, 16), (17, 32), (64, 64)] {
+            let mut rows = vec![(0, &ids[..]); rows];
+            rows.last_mut().unwrap().0 = WINDOW - 1;
+            let last = (rows.len() - 1) / PASS;
+            let arrays = reads::<KvHeads, Head, SlidingWindows, Batch>(&rows, WINDOW);
+            for (values, words) in &arrays {
+                assert_eq!(values.len() * Batch::SIZE, words * count);
+            }
+            let mut expected = vec![0; Batch::SIZE / PASS];
+            expected[last] = (WINDOW / gqa::Cache::SIZE) as i32 - 1;
+            assert_eq!(longest(&arrays[4].0).0, expected);
         }
     }
 

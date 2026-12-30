@@ -184,8 +184,8 @@ pub(super) mod tests {
     use crate::tests::DEVICE;
 
     axes![
-        Narrow = 768,
-        Square = 768,
+        Narrow = 1024,
+        Square = 1024,
         Middle = 512,
         Keys = 256,
         Wide = 1024
@@ -193,7 +193,7 @@ pub(super) mod tests {
 
     /// Activation group exponents of `inputs`: a group's largest input is 448 times two to its
     /// exponent, so its scale is exactly that power of two.
-    pub(in super::super) const EXPONENTS: [i32; 6] = [-1, 0, 1, 2, -2, 1];
+    pub(in super::super) const EXPONENTS: [i32; 8] = [-1, 0, 1, 2, -2, 1, 0, -1];
 
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName>(
