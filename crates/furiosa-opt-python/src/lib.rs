@@ -30,7 +30,7 @@ use pyo3_stub_gen::{StubGenConfig, StubInfo};
 use std::io::{self, ErrorKind};
 
 mod checkpoint;
-mod common;
+mod decoder_calls;
 mod models;
 mod tensor;
 
@@ -61,7 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     add_submodule(module, package, "host", tensor::memory::host::register)?;
     add_submodule(module, package, "device", tensor::memory::device::register)?;
     add_submodule(module, package, "checkpoint", checkpoint::register)?;
-    add_submodule(module, package, "common", common::register)?;
+    add_submodule(module, package, "decoder_calls", decoder_calls::register)?;
     let decoder = add_submodule(module, package, "decoder", models::decoder::register)?;
     let parent = format!("{package}.decoder");
     add_submodule(&decoder, &parent, "cache", models::decoder::cache::register)?;
@@ -187,16 +187,25 @@ mod tests {
                 .unwrap()
                 .set_item("composition_exports", &module)
                 .unwrap();
-            let common =
-                add_submodule(&module, "composition_exports", "common", common::register).unwrap();
+            let calls = add_submodule(
+                &module,
+                "composition_exports",
+                "decoder_calls",
+                decoder_calls::register,
+            )
+            .unwrap();
             add_submodule(&module, "composition_exports", "decoder", |_| Ok(())).unwrap();
             assert_eq!(
                 module.index().unwrap().extract::<Vec<String>>().unwrap(),
-                ["common", "decoder"]
+                ["decoder_calls", "decoder"]
             );
-            assert!(module.getattr("common").unwrap().is(&common));
-            assert!(py.import("composition_exports.common").unwrap().is(&common));
-            assert!(common.getattr("partition_paged").unwrap().is_callable());
+            assert!(module.getattr("decoder_calls").unwrap().is(&calls));
+            assert!(
+                py.import("composition_exports.decoder_calls")
+                    .unwrap()
+                    .is(&calls)
+            );
+            assert!(calls.getattr("partition_paged").unwrap().is_callable());
         });
     }
 

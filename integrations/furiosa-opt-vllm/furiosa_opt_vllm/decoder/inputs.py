@@ -20,7 +20,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.common import partition_paged, prepare_paged, upload_token_ids
+from furiosa_opt_models.decoder_calls import partition_paged, prepare_paged, upload_token_ids
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence

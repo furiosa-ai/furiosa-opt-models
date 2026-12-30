@@ -21,7 +21,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.common import partition_paged, prepare_paged, upload_token_ids
+from furiosa_opt_models.decoder_calls import partition_paged, prepare_paged, upload_token_ids
 from furiosa_opt_sglang.decoder.cache import RELEASED
 
 if TYPE_CHECKING:

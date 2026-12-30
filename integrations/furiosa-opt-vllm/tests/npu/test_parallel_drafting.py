@@ -97,12 +97,14 @@ def _check_paged_preparation(target: Decoder) -> None:
     (spec,) = model.spec.cache
     keep = engine.decoder.Keep.Range(1, 3)
     sequences = [(3, 0, [[0]], keep, None)]
-    tokens = engine.decoder.Input.ids(engine.common.upload_token_ids([1, 2, 3], VOCABULARY, device))
+    tokens = engine.decoder.Input.ids(
+        engine.decoder_calls.upload_token_ids([1, 2, 3], VOCABULARY, device)
+    )
     results = []
     for composed in [False, True]:
         cache = engine.decoder.Cache(spec, device, 1)
         metadata = (
-            engine.common.prepare_paged(model, device, sequences, [cache])
+            engine.decoder_calls.prepare_paged(model, device, sequences, [cache])
             if composed
             else model.metadata(
                 [engine.decoder.Sequence(3, 0, [engine.decoder.cache.Table.Paged([0])], keep=keep)],
@@ -113,7 +115,7 @@ def _check_paged_preparation(target: Decoder) -> None:
     assert results[0].shape == results[1].shape == (2,)
     assert results[0].tolist() == results[1].tolist()
     with pytest.raises(TypeError, match=r"not in device\.Dram"):
-        _ = engine.common.prepare_paged(target.model, device, sequences, [cache])
+        _ = engine.decoder_calls.prepare_paged(target.model, device, sequences, [cache])
 
 
 def _propose_parallel_drafts(

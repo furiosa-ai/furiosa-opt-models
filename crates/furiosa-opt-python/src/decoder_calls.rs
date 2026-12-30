@@ -1,4 +1,4 @@
-//! Python-only batch composition, separate from the models crate's mirrored modules.
+//! Compose decoder calls from framework batch data using the models crate's public interface.
 
 use crate::Error;
 use crate::models::Adapter;
@@ -25,7 +25,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Raises:
 ///     ValueError: A token count, row limit or cache table is invalid.
 ///     OverflowError: A count or block ID is outside its unsigned integer type.
-#[gen_stub_pyfunction(module = "furiosa_opt_models.common")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.decoder_calls")]
 #[pyfunction]
 #[gen_stub(override_return_type(type_repr = "list[range]"))]
 fn partition_paged<'py>(
@@ -52,7 +52,7 @@ fn partition_paged<'py>(
 /// Raises:
 ///     ValueError: An ID is outside the vocabulary or signed-I32 operand.
 ///     RuntimeError: The device refuses the transfer.
-#[gen_stub_pyfunction(module = "furiosa_opt_models.common")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.decoder_calls")]
 #[pyfunction]
 #[gen_stub(override_return_type(type_repr = "furiosa_opt_models.Tensor[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models",)))]
 fn upload_token_ids(
@@ -75,7 +75,7 @@ fn upload_token_ids(
 ///     TypeError: The model or an adapter is not in device.Dram.
 ///     ValueError: The sequences or caches do not fit the model.
 ///     RuntimeError: The device refuses the metadata transfer.
-#[gen_stub_pyfunction(module = "furiosa_opt_models.common")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.decoder_calls")]
 #[pyfunction]
 #[gen_stub(override_return_type(type_repr = "decoder.Metadata[furiosa_opt_models.device.Dram]", imports = ("furiosa_opt_models", "furiosa_opt_models.decoder")))]
 fn prepare_paged(
@@ -165,14 +165,14 @@ mod tests {
         crate::tensor::tests::run_on_device(
             c"
 for ids, vocabulary in (([], 8), ([0, 1, 7], 8), ([2147483647], 2147483648)):
-    tensor = engine.common.upload_token_ids(ids, vocabulary, device)
+    tensor = engine.decoder_calls.upload_token_ids(ids, vocabulary, device)
     assert tensor.shape == [len(ids)] and tensor.dtype == 'int32'
     _ = engine.decoder.Input.ids(tensor)
     assert tensor.to_host(device).numpy().tolist() == ids
 for ids, vocabulary in (([-1], 8), ([8], 8), ([2147483648], 4294967296)):
     before = device.available
     try:
-        engine.common.upload_token_ids(ids, vocabulary, device)
+        engine.decoder_calls.upload_token_ids(ids, vocabulary, device)
     except ValueError:
         assert device.available == before
     else:
