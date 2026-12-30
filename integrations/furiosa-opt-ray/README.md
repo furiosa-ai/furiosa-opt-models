@@ -2,6 +2,8 @@
 
 `furiosa-opt-ray` is an optional, metrics-based `RequestRouter` for advanced Ray Serve replica selection. It ranks replicas from queue and running-request counts, KV-cache utilization, and reserved-token load when the selected frontend exports that gauge. It is not required for basic Ray deployment or autoscaling, does not wrap a model server, and does not assign NPUs.
 
+Use Ray Serve's built-in queue balancing or Ray Serve LLM's `PrefixCacheAffinityRouter` when Ray's queue and prompt-prefix signals meet the deployment's needs. Current Ray upstream source also contains a vLLM event-based `KVAwareRouter`. This package is for deployments that need a weighted score from backend Prometheus metrics, including opt-serve metrics that Ray does not collect by default.
+
 The adapter reads opt-serve metric names from the `furiosa-opt-models` Python extension and maps frontend-specific Prometheus profiles to the Rust-owned load semantics. Per-replica snapshots and Ray-specific ranking stay in Python; metric values do not cross the Rust binding. The dependency direction is `furiosa-opt-ray` → the `furiosa-opt-models` Python wheel. `furiosa-opt-serve` remains Rust-only, and neither the vLLM nor SGLang plugin depends on this package.
 
 Install `furiosa-opt-ray[ray]` in the Ray Serve environment only when metrics-based routing is needed. The deployment must supply an endpoint resolver that maps candidate replica IDs to the correct metrics URL. The included static resolver supports fixed replica sets; autoscaled deployments must provide a resolver that follows replica creation and removal. The `sglang-loads` profile uses `/v1/loads?format=prometheus&include=core`; the other profiles use `/metrics`.

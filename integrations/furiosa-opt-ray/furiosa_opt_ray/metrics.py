@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from furiosa_opt_models.serving import opt_serve_replica_load_metric_names
+from furiosa_opt_models.telemetry import opt_serve_replica_load_metric_names
 
 
 @dataclass(frozen=True)

@@ -18,11 +18,11 @@ from ._native import (
     checkpoint,
     device,
     host,
-    serving,
+    telemetry,
 )
 from ._native import __all__ as _exports
 
-__all__ = [*_exports, "Checkpoint", "Model", "serving"]
+__all__ = [*_exports, "Checkpoint", "Model", "telemetry"]
 
 _M = TypeVar("_M", default=device.Dram)
 

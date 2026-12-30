@@ -1,15 +1,14 @@
 //! Recorder ownership and task observations shared by transports, service, and workers.
 
 use crate::ServeError;
-use furiosa_opt_models::serving::replica_load::{
-    KV_CACHE_BLOCKS_CAPACITY_HELP, KV_CACHE_BLOCKS_CAPACITY_METRIC, KV_CACHE_BLOCKS_RESIDENT_HELP,
-    KV_CACHE_BLOCKS_RESIDENT_METRIC, KV_CACHE_USAGE_RATIO_HELP, KV_CACHE_USAGE_RATIO_METRIC,
-    QUEUED_REQUESTS_HELP as REPLICA_QUEUED_REQUESTS_HELP,
-    QUEUED_REQUESTS_METRIC as REPLICA_QUEUED_REQUESTS_METRIC,
-    RESERVED_TOKENS_HELP as REPLICA_RESERVED_TOKENS_HELP,
-    RESERVED_TOKENS_METRIC as REPLICA_RESERVED_TOKENS_METRIC,
-    RUNNING_REQUESTS_HELP as REPLICA_RUNNING_REQUESTS_HELP,
-    RUNNING_REQUESTS_METRIC as REPLICA_RUNNING_REQUESTS_METRIC, ReplicaLoad,
+use furiosa_opt_models::telemetry::replica_load::{
+    OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_HELP, OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC,
+    OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_HELP, OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC,
+    OPT_SERVE_KV_CACHE_USAGE_RATIO_HELP, OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC,
+    OPT_SERVE_REPLICA_QUEUED_REQUESTS_HELP, OPT_SERVE_REPLICA_QUEUED_REQUESTS_METRIC,
+    OPT_SERVE_REPLICA_RESERVED_TOKENS_HELP, OPT_SERVE_REPLICA_RESERVED_TOKENS_METRIC,
+    OPT_SERVE_REPLICA_RUNNING_REQUESTS_HELP, OPT_SERVE_REPLICA_RUNNING_REQUESTS_METRIC,
+    ReplicaLoad,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::{
@@ -26,11 +25,11 @@ fn replica_loads() -> &'static Mutex<BTreeMap<(String, String), ReplicaLoad>> {
 }
 
 fn write_replica_load(model: &str, group: &str, load: ReplicaLoad) {
-    metrics::gauge!(REPLICA_QUEUED_REQUESTS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
+    metrics::gauge!(OPT_SERVE_REPLICA_QUEUED_REQUESTS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
         .set(load.queued_requests as f64);
-    metrics::gauge!(REPLICA_RUNNING_REQUESTS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
+    metrics::gauge!(OPT_SERVE_REPLICA_RUNNING_REQUESTS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
         .set(load.running_requests as f64);
-    metrics::gauge!(REPLICA_RESERVED_TOKENS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
+    metrics::gauge!(OPT_SERVE_REPLICA_RESERVED_TOKENS_METRIC, "model" => model.to_owned(), "dp_group" => group.to_owned())
         .set(load.reserved_tokens.unwrap_or_default() as f64);
 }
 
@@ -90,21 +89,30 @@ pub(crate) fn prometheus_handle() -> Result<PrometheusHandle, ServeError> {
             let handle = PrometheusBuilder::new()
                 .install_recorder()
                 .map_err(|error| error.to_string())?;
-            metrics::describe_gauge!(REPLICA_QUEUED_REQUESTS_METRIC, REPLICA_QUEUED_REQUESTS_HELP);
             metrics::describe_gauge!(
-                REPLICA_RUNNING_REQUESTS_METRIC,
-                REPLICA_RUNNING_REQUESTS_HELP
-            );
-            metrics::describe_gauge!(REPLICA_RESERVED_TOKENS_METRIC, REPLICA_RESERVED_TOKENS_HELP);
-            metrics::describe_gauge!(
-                KV_CACHE_BLOCKS_CAPACITY_METRIC,
-                KV_CACHE_BLOCKS_CAPACITY_HELP
+                OPT_SERVE_REPLICA_QUEUED_REQUESTS_METRIC,
+                OPT_SERVE_REPLICA_QUEUED_REQUESTS_HELP
             );
             metrics::describe_gauge!(
-                KV_CACHE_BLOCKS_RESIDENT_METRIC,
-                KV_CACHE_BLOCKS_RESIDENT_HELP
+                OPT_SERVE_REPLICA_RUNNING_REQUESTS_METRIC,
+                OPT_SERVE_REPLICA_RUNNING_REQUESTS_HELP
             );
-            metrics::describe_gauge!(KV_CACHE_USAGE_RATIO_METRIC, KV_CACHE_USAGE_RATIO_HELP);
+            metrics::describe_gauge!(
+                OPT_SERVE_REPLICA_RESERVED_TOKENS_METRIC,
+                OPT_SERVE_REPLICA_RESERVED_TOKENS_HELP
+            );
+            metrics::describe_gauge!(
+                OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_METRIC,
+                OPT_SERVE_KV_CACHE_BLOCKS_CAPACITY_HELP
+            );
+            metrics::describe_gauge!(
+                OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_METRIC,
+                OPT_SERVE_KV_CACHE_BLOCKS_RESIDENT_HELP
+            );
+            metrics::describe_gauge!(
+                OPT_SERVE_KV_CACHE_USAGE_RATIO_METRIC,
+                OPT_SERVE_KV_CACHE_USAGE_RATIO_HELP
+            );
             refresh_replica_load_metrics();
             Ok(handle)
         })

@@ -51,7 +51,7 @@ pub mod checkpoint;
 mod error;
 pub(crate) mod models;
 pub(crate) mod registry;
-pub mod serving;
+pub mod telemetry;
 pub(crate) mod tensor;
 
 pub use checkpoint::{Checkpoint, quantization::Quantization};
