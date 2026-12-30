@@ -228,7 +228,7 @@ fn shipped(text: &str) -> &str {
     let mut items = text.match_indices("#[cfg(test)]\n");
     let tests = items.find(|(at, attribute)| {
         let item = text[at + attribute.len()..].lines().next().unwrap();
-        item.contains("mod tests {")
+        item.contains("mod ") && item.ends_with("tests {")
     });
     tests.map_or(text, |(at, _)| &text[..at])
 }
@@ -736,7 +736,6 @@ fn a_decoder_is_a_tree_and_its_schedule() {
 #[test]
 fn a_decoder_schedule_has_no_language_of_its_own() {
     const RETIRED: &[&str] = &[
-        "traitSpec",
         "traitMode",
         "traitCut",
         "structFew",
@@ -745,9 +744,17 @@ fn a_decoder_schedule_has_no_language_of_its_own() {
         "structDeferred",
         "Begin(",
     ];
+    // A trait that carries a program's shape is such a language, whatever comes before `Spec`.
+    let specifies = |code: &str| {
+        code.split("trait").skip(1).any(|rest| {
+            let name = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            rest[..name.unwrap_or(rest.len())].ends_with("Spec")
+        })
+    };
     let spoken: Vec<_> = sources("src/models/decoder")
         .into_iter()
-        .filter(|(_, text)| names(&code(text), RETIRED))
+        .map(|(path, text)| (path, code(&text)))
+        .filter(|(_, code)| names(code, RETIRED) || specifies(code))
         .map(|(path, _)| path)
         .collect();
     assert!(
@@ -886,6 +893,32 @@ fn kernels_implement_no_module() {
         implementing.is_empty(),
         "move to `modules`: {implementing:#?}"
     );
+}
+
+/// A unit of the device runs a pass of a primitive. Shipped code hands the whole device over, under
+/// any name, and neither fills nor rounds a tensor on a unit itself.
+#[test]
+fn kernels_use_no_raw_unit() {
+    const UNITS: &[&str] = &[".main", ".sub", ".tdma", ".pdma"];
+    let takes = |code: &str| {
+        UNITS.iter().any(|unit| {
+            // A method of that name is no unit: `x.sub(y)`.
+            code.match_indices(unit).any(|(at, _)| {
+                let next = code[at + unit.len()..].chars().next();
+                !next.is_some_and(|c| c.is_alphanumeric() || "_(:".contains(c))
+            })
+        })
+    };
+    let raw: Vec<_> = ["src/kernels", "src/modules", "src/models"]
+        .into_iter()
+        .flat_map(sources)
+        .filter(|(_, text)| {
+            let code = code(shipped(text));
+            takes(&code) || names(&code, &[".memset(", ".round_to("])
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(raw.is_empty(), "call a primitive instead: {raw:#?}");
 }
 
 /// A tensor moves with `contramap` or `flat_map`, in inline tests too. Only the values of a host go
