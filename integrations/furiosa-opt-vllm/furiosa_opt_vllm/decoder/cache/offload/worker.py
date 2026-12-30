@@ -379,7 +379,7 @@ class Host(OffloadingWorker):
             (job_id, self._groups(dst_spec, src_spec)) for job_id, src_spec, dst_spec in jobs
         ]
         pages = [page for _, groups in grouped for page in self.routed_pages(groups)]
-        transfer = self.copier.copy_in(pages, self.host_cache, coalesce=True)
+        transfer = self.copier.copy_in(pages, self.host_cache)
         self.jobs.submit_batch(
             (
                 (

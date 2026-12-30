@@ -75,8 +75,7 @@ def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:
     assert cache._latest_hicache_load_operation is None
 
 
-@pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
-def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> None:
+def test_layer_load_callbacks_submit_one_copy_per_layer() -> None:
     from threading import Lock
 
     import torch
@@ -95,8 +94,8 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
             self.calls = []
             self.copy = Copy()
 
-        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
-            self.calls.append((pages, host_cache, coalesce, layer_id))
+        def copy_in(self, pages, host_cache, *, layer_id=None):
+            self.calls.append((pages, host_cache, layer_id))
             return self.copy
 
     host = Host.__new__(Host)
@@ -108,7 +107,6 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
     host.layer_num = 2
     host.layer_ids = (0, 1)
     host.device_pool = SimpleNamespace(start_layer=0)
-    host.coalescing = coalescing
     host.host_cache = object()
     host.copier = Copier()
     host.engine_group_indices = (0,)
@@ -119,8 +117,8 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
     host.load_to_device_per_layer(None, host_indices, device_indices, 1, "cpu")
 
     assert host.copier.calls == [
-        ([(2, [(0, 1)])], host.host_cache, coalescing, 0),
-        ([(2, [(0, 1)])], host.host_cache, coalescing, 1),
+        ([(2, [(0, 1)])], host.host_cache, 0),
+        ([(2, [(0, 1)])], host.host_cache, 1),
     ]
     assert host.copier.copy.wait_count == 2
 
@@ -140,7 +138,7 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
         def __init__(self) -> None:
             self.copies = [Copy(), Copy()]
 
-        def copy_in(self, pages, host_cache, *, coalesce=False, layer_id=None):
+        def copy_in(self, pages, host_cache, *, layer_id=None):
             return self.copies[layer_id]
 
     host = Host.__new__(Host)
@@ -152,7 +150,6 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
     host.layer_num = 2
     host.layer_ids = (0, 1)
     host.device_pool = SimpleNamespace(start_layer=0)
-    host.coalescing = False
     host.host_cache = object()
     host.copier = Copier()
     host.engine_group_indices = (0,)
@@ -878,13 +875,47 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
     assert f"{expected_pages} pages" in caplog.text
 
 
-def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload.adapter import _take_coalescing_option
+def test_storage_backend_admission_does_not_import_offload_runtime() -> None:
+    code = """
+import sys
+from importlib.abc import MetaPathFinder
 
-    options = {"coalescing": True, "file_storage_path": "/tmp/cache"}
+class RefuseOffload(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith("furiosa_opt_sglang.decoder.cache.offload"):
+            raise AssertionError(f"backend admission imported runtime: {fullname}")
 
-    assert _take_coalescing_option(options) == (True, {"file_storage_path": "/tmp/cache"})
-    assert options == {"coalescing": True, "file_storage_path": "/tmp/cache"}
+sys.meta_path.insert(0, RefuseOffload())
+from furiosa_opt_sglang.decoder.config import storage_backend, storage_backend_adapter
+
+for backend in (None, "sim", "dynamic", "file", "hf3fs", "mooncake", "mori", "nixl", "seaweedfs"):
+    assert storage_backend(backend), backend
+for backend in ("shm", "aibrix", "eic", "npu_memcache", "simm", "tensorcast", "unknown"):
+    assert not storage_backend(backend), backend
+assert storage_backend_adapter("file") == (
+    "furiosa_opt_sglang.decoder.cache.offload.storage", "FuriosaHiCacheFile"
+)
+"""
+    _ = subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("coalescing", [False, True])
+def test_sglang_coalescing_option_leaves_storage_config_unchanged(coalescing: bool) -> None:
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_options
+
+    options = {"coalescing": coalescing, "file_storage_path": "/tmp/cache"}
+
+    assert _storage_backend_options(options) == {"file_storage_path": "/tmp/cache"}
+    assert options == {"coalescing": coalescing, "file_storage_path": "/tmp/cache"}
+
+
+@pytest.mark.parametrize("options", [None, {}, {"file_storage_path": "/tmp/cache"}])
+def test_sglang_storage_options_without_coalescing_pass_through(
+    options: dict[str, object] | None,
+) -> None:
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_options
+
+    assert _storage_backend_options(options) == options
 
 
 @pytest.mark.parametrize("backend", ["sim", "dynamic"])
@@ -1478,11 +1509,12 @@ def test_backup_routes_every_model_group() -> None:
     assert copied == [([(2, [(0, 1), (1, 1)])], host.host_cache)]
 
 
-def test_sglang_coalescing_option_must_be_boolean() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload.adapter import _take_coalescing_option
+@pytest.mark.parametrize("coalescing", ["yes", 1, 0, None])
+def test_sglang_coalescing_option_must_be_boolean(coalescing: object) -> None:
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_options
 
     with pytest.raises(ValueError, match="coalescing must be a boolean"):
-        _ = _take_coalescing_option({"coalescing": "yes"})
+        _ = _storage_backend_options({"coalescing": coalescing})
 
 
 def test_file_storage_round_trips_engine_host_page(tmp_path) -> None:
@@ -1578,14 +1610,13 @@ def test_sparse_layers_restore_by_model_id() -> None:
     host.page_num = 4
     host.layer_num = 2
     host.layer_ids = (1, 3)
-    host.coalescing = False
     host.engine_group_indices = (0, 1)
     host._host_page_locks = [Lock() for _ in range(4)]
     host._host_page_copies = [[] for _ in range(4)]
     host._copier_submit_lock = Lock()
     host.host_cache = object()
 
-    def copy_in(_pages, _host, *, coalesce, layer_id):
+    def copy_in(_pages, _host, *, layer_id):
         selected.append(layer_id)
         return SimpleNamespace(wait=lambda: None, done=lambda: True)
 

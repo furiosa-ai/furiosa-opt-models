@@ -37,7 +37,7 @@ from furiosa_opt_models.cache_transfer import (
 from furiosa_opt_models.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.decoder.cache import Cache
 from furiosa_opt_sglang.decoder.cache.offload.transfer import AsyncL2TransferEngine
-from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse
+from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse, storage_backend_adapter
 
 logger = logging.getLogger(__name__)
 
@@ -95,75 +95,17 @@ class _HostPageReservation:
             raise self._failure
 
 
-def _take_coalescing_option(
+def _storage_backend_options(
     options: dict[str, object] | None,
-) -> tuple[bool, dict[str, object] | None]:
+) -> dict[str, object] | None:
+    """Consume the legacy coalescing flag; native layer copies are always batched."""
     if options is None:
-        return (False, None)
+        return None
     storage_options = dict(options)
     coalescing = storage_options.pop("coalescing", False)
     if type(coalescing) is not bool:
         raise ValueError("coalescing must be a boolean")
-    return (coalescing, storage_options)
-
-
-def _storage_backend_adapter(storage_backend: str | None) -> tuple[str, str] | None:
-    """Validate the backend and return its adapter without needing allocated page geometry."""
-    if storage_backend in (None, "sim", "dynamic"):
-        return None
-    if storage_backend == "shm":
-        raise ValueError(
-            "SGLang storage backend 'shm' requires a shared-memory HostKVCache; the"
-            " engine host tensor pages are process-local and cannot satisfy that"
-            " contract"
-        )
-    adapters = {
-        "file": ("furiosa_opt_sglang.decoder.cache.offload.storage", "FuriosaHiCacheFile"),
-        "mooncake": ("furiosa_opt_sglang.decoder.cache.offload.mooncake", "FuriosaHiCacheMooncake"),
-        "mori": ("furiosa_opt_sglang.decoder.cache.offload.umbp", "FuriosaHiCacheUMBPStore"),
-        "seaweedfs": (
-            "furiosa_opt_sglang.decoder.cache.offload.seaweedfs",
-            "FuriosaHiCacheSeaweedFSStore",
-        ),
-        "hf3fs": ("furiosa_opt_sglang.decoder.cache.offload.hf3fs", "FuriosaHiCacheHF3FS"),
-        "nixl": ("furiosa_opt_sglang.decoder.cache.offload.nixl", "FuriosaHiCacheNixl"),
-    }
-    adapter = adapters.get(storage_backend)
-    if adapter is None:
-        reasons = {
-            "aibrix": (
-                "AIBrix stores NCLD tensors; the engine exposes opaque pages with "
-                "interleaved K/V rows and has no tested strided NCLD page bridge"
-            ),
-            "eic": (
-                "EIC's native MHA path stores separate contiguous _k/_v values, while "
-                "engine pages expose one interleaved K/V region"
-            ),
-            "npu_memcache": (
-                "NPU MemCache's native MHA path registers tensor roots and maps "
-                "separate _k/_v pointers; engine pages are independent interleaved "
-                "regions"
-            ),
-            "simm": (
-                "SiMM's native MHA path registers one kv_buffer memory region and "
-                "builds contiguous per-component BlockViews; engine pages are separate "
-                "interleaved regions"
-            ),
-            "tensorcast": (
-                "TensorCast's native MHA path requires separate contiguous K/V spans "
-                "and its allocator mode requires TensorcastHostTensorAllocator; scratch"
-                " mode needs a separate configured capacity and staging adapter"
-            ),
-        }
-        reason = reasons.get(storage_backend)
-        if reason is not None:
-            raise ValueError(f"SGLang storage backend {storage_backend!r} is unsupported: {reason}")
-        raise ValueError(
-            f"SGLang storage backend {storage_backend!r} has no engine-page adapter; "
-            "Furiosa page adapters support 'file', 'hf3fs', 'mooncake', 'mori', 'nixl', and "
-            "'seaweedfs'; 'sim' is a keys-only benchmark simulator"
-        )
-    return adapter
+    return storage_options
 
 
 def _storage_backend_selection(
@@ -173,7 +115,7 @@ def _storage_backend_selection(
     page_bytes: int | None = None,
 ) -> tuple[str | None, dict[str, object] | None]:
     """Select only backends compatible with opaque engine pages."""
-    adapter = _storage_backend_adapter(storage_backend)
+    adapter = storage_backend_adapter(storage_backend)
     if adapter is None:
         return storage_backend, storage_options
     module_path, class_name = adapter
@@ -230,11 +172,11 @@ class Strategy(StackStrategy):
                 "covers only the engine-owned target-model KV layers"
             )
         assert params.tp_cache_group is not None
-        coalescing, storage_options = _take_coalescing_option(storage_backend_extra_config)
+        storage_options = _storage_backend_options(storage_backend_extra_config)
         storage = kvcache.storage
         if storage is None:
             raise RuntimeError("the SGLang token pool must retain engine cache storage")
-        _storage_backend_adapter(storage_backend)
+        storage_backend_adapter(storage_backend)
         layout = PageLayout.of(kvcache.storages, kvcache.pages.chips)
         storage_backend, storage_options = _storage_backend_selection(
             storage_backend, storage_options, page_bytes=layout.buffer_bytes
@@ -247,7 +189,6 @@ class Strategy(StackStrategy):
             options.hicache_ratio,
             options.hicache_size,
             params.page_size,
-            coalescing=coalescing,
         )
         layer_ids = kvcache.pages.spec.layers
         transfer_layers = max(layer_ids) + 1
@@ -297,9 +238,7 @@ class Strategy(StackStrategy):
 class Host(HostKVCache):
     """A host tier of `cache`'s pages, `ratio` times its tokens or `size` GB when that is set."""
 
-    def __init__(
-        self, cache: Cache, ratio: float, size: int, page_size: int, *, coalescing: bool = False
-    ) -> None:
+    def __init__(self, cache: Cache, ratio: float, size: int, page_size: int) -> None:
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.storage_layout = PageLayout.of(cache.storages, cache.pages.chips)
         self.engine_group_indices = tuple(range(len(self.storage_layout.layer_ranges)))
@@ -312,7 +251,6 @@ class Host(HostKVCache):
         self.layer_num = self.target_layer_num = cache.layer_num
         self.layer_ids = tuple(cache.pages.spec.layers)
         self.transfer_engine = None
-        self.coalescing = coalescing
         size_per_token = page_bytes // page_size
         if size > 0:
             self._host_budget_bytes = int(size * 1000000000)
@@ -604,7 +542,6 @@ class Host(HostKVCache):
             submit=lambda: self.copier.copy_in(
                 route.transfers,
                 self.host_cache,
-                coalesce=self.coalescing,
                 layer_id=self.layer_ids[layer_id],
             ),
         )

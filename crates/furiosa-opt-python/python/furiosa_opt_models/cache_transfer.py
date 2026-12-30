@@ -52,26 +52,22 @@ class PageCopies:
         pages: PageRoutes,
         host: PagePool,
         *,
-        coalesce: bool = False,
         layer_id: int | None = None,
     ) -> PageTransfer:
-        return self._submit(pages, host, coalesce, layer_id, True)
+        return self._submit(pages, host, layer_id, True)
 
     def copy_out(
         self,
         pages: PageRoutes,
         host: PagePool,
         *,
-        coalesce: bool = False,
         layer_id: int | None = None,
     ) -> PageTransfer:
-        return self._submit(pages, host, coalesce, layer_id, False)
+        return self._submit(pages, host, layer_id, False)
 
     def _submit(
-        self, pages: PageRoutes, host: PagePool, coalesce: bool, layer_id: int | None, loading: bool
+        self, pages: PageRoutes, host: PagePool, layer_id: int | None, loading: bool
     ) -> PageTransfer:
-        if type(coalesce) is not bool:
-            raise ValueError("coalescing must be a boolean")
         operation = self._copies.copy_in if loading else self._copies.copy_out
         with self._guard, host.storage_access():
             return operation(

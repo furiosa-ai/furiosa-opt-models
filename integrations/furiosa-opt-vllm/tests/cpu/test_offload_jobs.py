@@ -154,6 +154,45 @@ def test_transfer_submits_adjacent_blocks_in_one_engine_request() -> None:
     assert submissions == [([(4, [(0, 4)]), (5, [(0, 5)]), (6, [(0, 6)])], host.host_cache)]
 
 
+def test_step_loads_share_one_copy_and_report_each_job() -> None:
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    submissions = []
+    transfer = Copies()
+
+    class Copier:
+        def copy_in(self, pages, host):
+            submissions.append((pages, host))
+            return transfer
+
+    host = worker.Host.__new__(worker.Host)
+    host.blocks = 2
+    host.chunks = 4
+    host.device_blocks = 8
+    host.group_indices = {0: (0,)}
+    host.group_page_bytes = {0: 16}
+    host.host_cache = object()
+    host.copier = Copier()
+    host.jobs = worker.Jobs()
+
+    host.submit_loads(
+        [
+            (7, CPULoadStoreSpec([1]), GPULoadStoreSpec([4, 5], [2], [0])),
+            (3, CPULoadStoreSpec([2]), GPULoadStoreSpec([6], [1], [0])),
+        ]
+    )
+
+    assert submissions == [([(2, [(0, 4)]), (3, [(0, 5)]), (4, [(0, 6)])], host.host_cache)]
+    assert host.jobs.finished() == []
+    transfer.ended = True
+    assert [(result.job_id, result.transfer_size) for result in host.jobs.finished()] == [
+        (7, 32),
+        (3, 16),
+    ]
+    assert host.jobs.finished() == []
+
+
 def test_poll_drains_every_copy_of_a_failed_job() -> None:
     """A poll that finds one failed copy waits for every submitted copy before it raises."""
     copies = (Copies(), Copies(RuntimeError("copy failed")), Copies())

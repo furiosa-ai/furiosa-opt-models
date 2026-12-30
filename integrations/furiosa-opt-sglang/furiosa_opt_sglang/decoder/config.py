@@ -197,11 +197,68 @@ HOST_TIER: Final = (
 )
 
 
-def storage_backend(value: str | None) -> bool:
-    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_adapter
+def storage_backend_adapter(storage_backend: str | None) -> tuple[str, str] | None:
+    """Validate the backend and return its adapter without needing allocated page geometry."""
+    if storage_backend in (None, "sim", "dynamic"):
+        return None
+    if storage_backend == "shm":
+        raise ValueError(
+            "SGLang storage backend 'shm' requires a shared-memory HostKVCache; the"
+            " engine host tensor pages are process-local and cannot satisfy that"
+            " contract"
+        )
+    adapters = {
+        "file": ("furiosa_opt_sglang.decoder.cache.offload.storage", "FuriosaHiCacheFile"),
+        "mooncake": ("furiosa_opt_sglang.decoder.cache.offload.mooncake", "FuriosaHiCacheMooncake"),
+        "mori": ("furiosa_opt_sglang.decoder.cache.offload.umbp", "FuriosaHiCacheUMBPStore"),
+        "seaweedfs": (
+            "furiosa_opt_sglang.decoder.cache.offload.seaweedfs",
+            "FuriosaHiCacheSeaweedFSStore",
+        ),
+        "hf3fs": ("furiosa_opt_sglang.decoder.cache.offload.hf3fs", "FuriosaHiCacheHF3FS"),
+        "nixl": ("furiosa_opt_sglang.decoder.cache.offload.nixl", "FuriosaHiCacheNixl"),
+    }
+    adapter = adapters.get(storage_backend)
+    if adapter is None:
+        reasons = {
+            "aibrix": (
+                "AIBrix stores NCLD tensors; the engine exposes opaque pages with "
+                "interleaved K/V rows and has no tested strided NCLD page bridge"
+            ),
+            "eic": (
+                "EIC's native MHA path stores separate contiguous _k/_v values, while "
+                "engine pages expose one interleaved K/V region"
+            ),
+            "npu_memcache": (
+                "NPU MemCache's native MHA path registers tensor roots and maps "
+                "separate _k/_v pointers; engine pages are independent interleaved "
+                "regions"
+            ),
+            "simm": (
+                "SiMM's native MHA path registers one kv_buffer memory region and "
+                "builds contiguous per-component BlockViews; engine pages are separate "
+                "interleaved regions"
+            ),
+            "tensorcast": (
+                "TensorCast's native MHA path requires separate contiguous K/V spans "
+                "and its allocator mode requires TensorcastHostTensorAllocator; scratch"
+                " mode needs a separate configured capacity and staging adapter"
+            ),
+        }
+        reason = reasons.get(storage_backend)
+        if reason is not None:
+            raise ValueError(f"SGLang storage backend {storage_backend!r} is unsupported: {reason}")
+        raise ValueError(
+            f"SGLang storage backend {storage_backend!r} has no engine-page adapter; "
+            "Furiosa page adapters support 'file', 'hf3fs', 'mooncake', 'mori', 'nixl', and "
+            "'seaweedfs'; 'sim' is a keys-only benchmark simulator"
+        )
+    return adapter
 
+
+def storage_backend(value: str | None) -> bool:
     try:
-        _storage_backend_adapter(value)
+        storage_backend_adapter(value)
     except ValueError:
         return False
     return True

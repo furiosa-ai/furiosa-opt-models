@@ -182,6 +182,56 @@ def test_page_storage_uses_one_native_buffer_batch_and_caches_regions(monkeypatc
     assert calls == [("buffers", [1, 0]), ("regions",)]
 
 
+@pytest.mark.parametrize("operation", ["copy_in", "copy_out"])
+def test_page_copy_submits_one_complete_batch_within_the_storage_scope(monkeypatch, operation):
+    calls = []
+    active = False
+    copied = object()
+    held = layout()
+    device = object()
+    cache = object()
+
+    class NativeCopies:
+        def __init__(self, caches, accelerator, *, layout):
+            assert caches == [cache]
+            assert accelerator is device
+            self.layout = layout
+
+        def copy_in(self, *args, layer_id):
+            assert active
+            calls.append(("copy_in", args, layer_id))
+            return copied
+
+        def copy_out(self, *args, layer_id):
+            assert active
+            calls.append(("copy_out", args, layer_id))
+            return copied
+
+    class Host:
+        _storage = object()
+
+        def __len__(self):
+            return 2
+
+        @contextmanager
+        def storage_access(self):
+            nonlocal active
+            active = True
+            try:
+                yield
+            finally:
+                active = False
+
+    monkeypatch.setattr(bridge, "_NativePageCopies", NativeCopies)
+    copies = bridge.PageCopies([cache], device, layout=held)
+    host = Host()
+    pages = [(1, [(0, 2), (1, 3)]), (0, [(0, 1)])]
+    assert getattr(copies, operation)(pages, host, layer_id=3) is copied
+    assert copies.layout is held
+    assert calls == [(operation, (device, host._storage, 2, pages, host), 3)]
+    assert not active
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_page_leases_acquire_once_in_order_and_roll_back(fail: bool) -> None:
     entered = []

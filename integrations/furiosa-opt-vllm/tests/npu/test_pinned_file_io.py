@@ -150,7 +150,7 @@ def test_native_page_routes_preserve_asymmetric_chip_layer_and_page_order() -> N
                             )
                             page[start : start + size] = value
                             expected[group, layer, entry] = value
-            copies.copy_in(routes, host, coalesce=True).wait()
+            copies.copy_in(routes, host).wait()
             # Read each device entry independently: a symmetric round trip could hide a
             # swapped chip/layer order in both the upload and download planner.
             witness = PagePool(32, 1)
