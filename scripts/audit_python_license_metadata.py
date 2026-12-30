@@ -339,10 +339,12 @@ def main() -> int:
         ),
         "",
         "This check covers direct declarations only, not transitive Python dependencies. The",
-        "repository `uv.lock` covers development tools and does not lock the vLLM/SGLang runtime",
-        "profiles. Those framework dependencies are ranges and extras resolved by downstream",
-        "installations. A complete product audit needs a release-specific lock for each supported",
-        "framework, Python, and platform profile, then a license scan of every locked package.",
+        "documented install platform is Linux x86_64 (see `docs/getting-started/installation.md`);",
+        "runtime suites use CPython 3.11; the root `uv.lock` covers dev tools",
+        "but does not lock serving runtime profiles. Framework dependencies are ranges and",
+        "extras resolved by downstream installations. A complete product audit needs a release-",
+        "specific lock or BOM for each supported framework, Python, and platform profile, then a",
+        "license scan of every resolved package.",
         "",
         " ".join(
             [
