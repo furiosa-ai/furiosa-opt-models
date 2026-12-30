@@ -3,6 +3,7 @@
 use super::Tensor;
 use super::host::{HostAllocation, HostView, Submitted};
 use crate::Error;
+use crate::models::decoder::cache::Pages;
 use furiosa_opt_models::{self as models, decoder::cache};
 use furiosa_opt_std::prelude;
 use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
@@ -55,12 +56,13 @@ impl Device {
         Self::with_opened(device, placement)
     }
 
-    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A `host`
-    /// holds the bytes of its `target` on every chip in turn, so `target.nbytes` times the chip
-    /// count.
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted. A target
+    /// is a tensor, of which `host` holds the bytes on every chip in turn, so `target.nbytes` times
+    /// the chip count, or `(pages, block)`, of which `host` holds `len(pages)` bytes; the copy
+    /// writes no other byte, and a block of one chip on that chip alone.
     ///
     /// Args:
-    ///     pairs: Host tensors with the device tensors each fills.
+    ///     pairs: Host tensors with the device tensors, or the blocks of `Pages`, each fills.
     ///     bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
     ///         batch that raises may have copied some of them. Each part runs after the calls
     ///         submitted before that part, also those other threads submit meanwhile, and checks for
@@ -69,7 +71,8 @@ impl Device {
     /// Raises:
     ///     TypeError: A `host` is not in `host.Dram`, or a `target` not in `device.Dram`.
     ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
-    ///     ValueError: A tensor lies on another device, or a pair has unequal host and chip lengths.
+    ///     ValueError: A tensor lies on another device, a pair has unequal host and chip lengths,
+    ///         or the pages hold no such block.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
     #[pyo3(signature = (pairs, *, bulk=false))]
@@ -77,14 +80,14 @@ impl Device {
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram]]]",
+            type_repr = "collections.abc.Sequence[tuple[Tensor[host.Dram], Tensor[device.Dram] | tuple[decoder.cache.Pages, int]]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+        pairs: Vec<(PyRef<'_, Tensor>, Operand<'_>)>,
         bulk: bool,
     ) -> PyResult<Submitted> {
         let items = (pairs.iter())
-            .map(|(host, target)| Ok((target.as_device()?.clone(), host.as_host()?.0.clone())))
+            .map(|(host, target)| Ok((target.to_owned()?, host.as_host()?.0.clone())))
             .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
         let batch = py.detach(|| Batch::from_owned(items))?;
@@ -99,12 +102,12 @@ impl Device {
         })
     }
 
-    /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A `host`
-    /// holds the bytes of its `source` on every chip in turn, so `source.nbytes` times the chip
-    /// count.
+    /// Copy each `(source, host)` pair on this device in one batch; return once submitted. A source
+    /// is a tensor, of which `host` holds the bytes on every chip in turn, so `source.nbytes` times
+    /// the chip count, or `(pages, block)`, of which `host` holds `len(pages)` bytes.
     ///
     /// Args:
-    ///     pairs: Device tensors with the host tensors each fills.
+    ///     pairs: Device tensors, or blocks of `Pages`, with the host tensors each fills.
     ///     bulk: Submit the batch in parts, each once no other call or copy waits for the device; a
     ///         batch that raises may have copied some of them. Each part runs after the calls
     ///         submitted before that part, also those other threads submit meanwhile, and checks for
@@ -114,7 +117,7 @@ impl Device {
     ///     TypeError: A `source` is not in `device.Dram`, or a `host` not in `host.Dram`.
     ///     BufferError: A `memoryview` or another export of a host tensor's memory is held.
     ///     ValueError: A tensor lies on another device, a pair has unequal chip and host lengths,
-    ///         or two host tensors overlap.
+    ///         the pages hold no such block, or two host tensors overlap.
     ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
     ///         the `Submitted` handle raises a later failure.
     #[pyo3(signature = (pairs, *, bulk=false))]
@@ -122,14 +125,14 @@ impl Device {
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram], Tensor[host.Dram]]]",
+            type_repr = "collections.abc.Sequence[tuple[Tensor[device.Dram] | tuple[decoder.cache.Pages, int], Tensor[host.Dram]]]",
             imports = ("collections.abc",)
         ))]
-        pairs: Vec<(PyRef<'_, Tensor>, PyRef<'_, Tensor>)>,
+        pairs: Vec<(Operand<'_>, PyRef<'_, Tensor>)>,
         bulk: bool,
     ) -> PyResult<Submitted> {
         let items = (pairs.iter())
-            .map(|(source, host)| Ok((source.as_device()?.clone(), host.as_host()?.0.clone())))
+            .map(|(source, host)| Ok((source.to_owned()?, host.as_host()?.0.clone())))
             .collect::<PyResult<Vec<_>>>()?;
         drop(pairs);
         let batch = py.detach(|| {
@@ -497,6 +500,37 @@ impl Placement {
     }
 }
 
+/// The device side of a batched copy: a whole tensor, or a block of `Pages`.
+#[derive(FromPyObject)]
+enum Operand<'py> {
+    Tensor(PyRef<'py, Tensor>),
+    Block(PyRef<'py, Pages>, usize),
+}
+
+impl Operand<'_> {
+    /// The operand apart from its Python objects, for a thread without the GIL.
+    fn to_owned(&self) -> PyResult<OwnedOperand> {
+        match self {
+            Self::Tensor(tensor) => Ok(OwnedOperand::Tensor(tensor.as_device()?.clone())),
+            Self::Block(pages, block) => Ok(OwnedOperand::Block(Arc::clone(&pages.0), *block)),
+        }
+    }
+}
+
+enum OwnedOperand {
+    Tensor(models::Tensor),
+    Block(Arc<cache::Pages>, usize),
+}
+
+impl OwnedOperand {
+    fn pieces(&self) -> Result<Vec<cache::Piece>, models::Error> {
+        match self {
+            Self::Tensor(tensor) => Ok(vec![cache::Piece::whole(tensor)]),
+            Self::Block(pages, block) => pages.pieces(*block),
+        }
+    }
+}
+
 /// The copies of one batched transfer.
 struct Batch {
     hosts: Vec<HostView>,
@@ -521,18 +555,18 @@ type Submit = fn(
 
 impl Batch {
     /// The copies of `pairs`, without those that move no bytes; refuses a pair of unequal lengths.
-    fn from_owned(pairs: Vec<(models::Tensor, HostView)>) -> Result<Self, Error> {
+    fn from_owned(pairs: Vec<(OwnedOperand, HostView)>) -> Result<Self, Error> {
         let mut moved = Vec::with_capacity(pairs.len());
         for (placed, host) in pairs {
-            let piece = cache::Piece::whole(&placed);
-            if piece.row().len() != host.len() {
+            let pieces = placed.pieces()?;
+            if pieces.iter().map(|piece| piece.row().len()).sum::<usize>() != host.len() {
                 return Err(prelude::Error::Invalid(
                     "the host bytes do not match the memory on its chips",
                 )
                 .into());
             }
             if host.len() != 0 {
-                moved.push((piece, host));
+                moved.push((pieces, host));
             }
         }
         let hosts: Vec<_> = moved.iter().map(|(_, host)| host.clone()).collect();
@@ -540,14 +574,15 @@ impl Batch {
         owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
         owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let pieces = (moved.into_iter())
-            .map(|(piece, host)| {
+            .flat_map(|(pieces, host)| {
                 let addr = Arc::as_ptr(&host.memory).addr();
+                let owner = owners.partition_point(|owner| Arc::as_ptr(owner).addr() < addr);
                 let start = host.bytes.start;
-                Piece {
-                    owner: owners.partition_point(|owner| Arc::as_ptr(owner).addr() < addr),
+                pieces.into_iter().map(move |piece| Piece {
+                    owner,
                     bytes: start + piece.row().start..start + piece.row().end,
                     placed: piece,
-                }
+                })
             })
             .collect();
         Ok(Self {
