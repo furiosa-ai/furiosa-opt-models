@@ -92,7 +92,12 @@ fn add_submodule<'py>(
     let py = module.py();
     let child = PyModule::new(py, name)?;
     classes(&child)?;
-    module.add_submodule(&child)?;
+    if name.starts_with('_') {
+        // Private composition remains importable without joining the mirrored public exports.
+        module.setattr(name, &child)?;
+    } else {
+        module.add_submodule(&child)?;
+    }
     // PyO3's `add_submodule` makes no package, so an import finds the child only through
     // `sys.modules`.
     let qualified = format!("{parent}.{name}");
@@ -174,6 +179,35 @@ impl From<Error> for PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A private bridge is importable beside public mirrors without entering `__all__`.
+    #[test]
+    fn keeps_private_composition_out_of_public_exports() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "composition_exports").unwrap();
+            py.import("sys")
+                .unwrap()
+                .getattr("modules")
+                .unwrap()
+                .set_item("composition_exports", &module)
+                .unwrap();
+            let common =
+                add_submodule(&module, "composition_exports", "_common", common::register).unwrap();
+            add_submodule(&module, "composition_exports", "decoder", |_| Ok(())).unwrap();
+            assert_eq!(
+                module.index().unwrap().extract::<Vec<String>>().unwrap(),
+                ["decoder"]
+            );
+            assert!(module.getattr("_common").unwrap().is(&common));
+            assert!(
+                py.import("composition_exports._common")
+                    .unwrap()
+                    .is(&common)
+            );
+            assert!(common.getattr("partition_paged").unwrap().is_callable());
+        });
+    }
 
     /// Each refusal raises the Python exception of its cause, with its message.
     #[test]
