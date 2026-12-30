@@ -89,7 +89,7 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
     Candidate {
         scope: "language_model",
         ..causal::<
-            Sequential<mistral3::Mistral3ForCausalLM>,
+            Scheduled<mistral3::Mistral3ForCausalLM>,
             { mistral3::CONFIG },
             { mistral3::DEPTH },
         >("Mistral3ForConditionalGeneration", "14B", ministral)

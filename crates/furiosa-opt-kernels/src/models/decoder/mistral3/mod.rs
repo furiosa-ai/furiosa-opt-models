@@ -3,6 +3,8 @@
 
 use crate::models::decoder::{self, Config, llama, mistral};
 
+mod schedule;
+
 /// The model's dimensions.
 pub const CONFIG: Config = Config {
     intermediate: 16384,
