@@ -1,16 +1,19 @@
 """HBM service and fluid traffic must account for the same sector transactions."""
 
 import pytest
+from test_fluid_contention import make_graph
 
 from furiosa_opt_scheduler.cost.duration import duration
+from furiosa_opt_scheduler.cost.fabric import simulate_fluid
 from furiosa_opt_scheduler.cost.fabric_profile import ItemProfile
 from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Stride, Symbol, contiguous_run
 from furiosa_opt_scheduler.ir.visa.arms import write_burst
 from furiosa_opt_scheduler.ir.visa.dma import lower_dma
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, RawVisaShape
 from furiosa_opt_scheduler.ir.visa.tu import lower_tu
-from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link, Ve
+from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link, LinkKind, Sram, Ve
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
+from furiosa_opt_scheduler.result import Ok
 
 
 def test_multicast_issue() -> None:
@@ -20,8 +23,34 @@ def test_multicast_issue() -> None:
     assert profile.dm_bytes == 131072
     assert profile.launch == profile.hold == machine.chip.dma.launch.interval
     assert duration(read, MemoryContention.UNCONTENDED, machine) == (
-        profile.dm_bytes / machine.chip.hbm.sequential + profile.launch
+        profile.dm_bytes / machine.chip.hbm.multicast_rate + profile.launch
     )
+
+
+def test_dm_fanout_linear() -> None:
+    """DM->DM fanout scales linearly in written DM bytes rather than quadratically in fanout."""
+    machine = Machine()
+    f32 = Sram("f32", 5_505_024, 6, True, active_slices=336, fanout=32)
+    f128 = Sram("f128", 22_020_096, 6, True, active_slices=336, fanout=128)
+    d32 = duration(f32, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    d128 = duration(f128, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    assert 55.0 <= d32 <= 80.0
+    assert 200.0 <= d128 <= 260.0
+    assert 3.5 <= d128 / d32 <= 4.5
+
+
+def test_hbm_multicast_written_bytes() -> None:
+    """HBM->DM multicast follows DM bytes written and per-cluster fanout stream saturation."""
+    machine = Machine()
+    m64_small = Hbm("m1", 86_016, 1344, HbmDirection.READ, Engine.TDMA, 2, 8, 512, replicas=64)
+    m256 = Hbm("m2", 86_016, 5376, HbmDirection.READ, Engine.TDMA, 2, 8, 512, replicas=256)
+    m64_big = Hbm("m3", 344_064, 5376, HbmDirection.READ, Engine.TDMA, 2, 8, 512, replicas=64)
+    d1 = duration(m64_small, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    d2 = duration(m256, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    d3 = duration(m64_big, MemoryContention.UNCONTENDED, machine).midpoint.microseconds
+    assert 8.0 <= d1 <= 11.0
+    assert 35.0 <= d2 <= 48.0
+    assert 22.0 <= d3 <= 30.0
 
 
 def test_strided_read() -> None:
@@ -103,7 +132,7 @@ def test_gather_egress(source: str, channel: Engine) -> None:
         machine = Machine(chips=2)
         bus = machine.interconnect
         assert duration(link, MemoryContention.UNCONTENDED, machine) == (
-            lane.size / bus.rate.capped(bus.peak) + bus.sync.interval
+            lane.size / bus.collective_rate.capped(bus.peak) + bus.sync.interval
         )
 
 
@@ -125,3 +154,37 @@ def test_commit_bandwidth() -> None:
     machine = Machine()
     cost = duration(item, MemoryContention.UNCONTENDED, machine)
     assert cost.lower.microseconds >= 8192 * 4 / (8 * machine.chip.tcp_clock) * 1e6
+
+
+def test_collective_switch_hops() -> None:
+    """Four-chip PCIe collectives use bidirectional switch rate and multi-hop sync overhead."""
+    ag4 = Link("ag4", 8_257_536, 4, LinkKind.ALL_GATHER, Engine.PDMA)
+    iv = duration(ag4, MemoryContention.UNCONTENDED, Machine(chips=4))
+    assert 265.0 <= iv.lower.microseconds <= iv.upper.microseconds <= 300.0
+    d2 = duration(
+        Link("a2", 2_752_512, 2, LinkKind.ALL_TO_ALL),
+        MemoryContention.UNCONTENDED,
+        Machine(chips=2),
+    )
+    d4 = duration(
+        Link("a4", 2_752_512, 4, LinkKind.ALL_TO_ALL),
+        MemoryContention.UNCONTENDED,
+        Machine(chips=4),
+    )
+    assert d4.lower > d2.lower and d4.upper > d2.upper
+
+
+def test_gather_scatter_bank_contention() -> None:
+    """Concurrent HBM Gather + Write incurs heavier bank contention than sequential Read + Write."""
+    mach, size = Machine(), 32 * 1024 * 1024
+    gather = Hbm("g", size, 256, HbmDirection.GATHER, Engine.TDMA, 1, 4, 256, pe_mask=0x0F)
+    seq_rd = Hbm("r", size, 256, HbmDirection.READ, Engine.TDMA, 1, 4, 256, pe_mask=0x0F)
+    scatter = Hbm("w", size, 256, HbmDirection.WRITE, Engine.TDMA, 1, 4, 256, pe_mask=0xF0)
+    assert (
+        duration(gather, MemoryContention.CONTENDED, mach).midpoint
+        > duration(seq_rd, MemoryContention.CONTENDED, mach).midpoint
+    )
+    gw = simulate_fluid(make_graph((gather, scatter)), mach)
+    rw = simulate_fluid(make_graph((seq_rd, scatter)), mach)
+    assert isinstance(gw, Ok) and isinstance(rw, Ok)
+    assert gw.value[1].midpoint > rw.value[1].midpoint * 1.35

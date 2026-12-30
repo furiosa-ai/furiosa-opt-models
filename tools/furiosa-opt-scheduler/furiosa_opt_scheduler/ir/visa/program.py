@@ -9,25 +9,15 @@ from pydantic import ValidationError
 
 from ...result import Err, Ok, Result
 from .. import work
+from . import program_tree as pt
 from . import schema as vs
 from .access import Layout, Views
-from .arms import loop_bounds
+from .arms import BoundEnv, loop_bounds
 from .control import Var, parse_expr, scalar_vars
 from .dma import bind_gather
 from .lower import lower_op_strict, output_allocation, sram_alloc
 from .meta import RawStatementMeta, extract_origin
-from .program_tree import (
-    Phi,
-    ProgBranch,
-    ProgCmd,
-    ProgFor,
-    ProgStmt,
-    Roots,
-    VisaProgram,
-    resolve_program,
-    rooted,
-    rooted_phis,
-)
+from .program_tree import Phi, ProgBranch, ProgCmd, ProgFor, ProgStmt, VisaProgram, resolve_program
 from .tu import Registers
 
 __all__ = [
@@ -56,7 +46,7 @@ class Parser:
     extents: dict[int, int] = field(default_factory=dict)
     loops: set[int] = field(default_factory=set)
     enclosing: set[int] = field(default_factory=set)
-    roots: Roots = field(default_factory=dict)
+    roots: pt.Roots = field(default_factory=dict)
     declarations: dict[int, vs.RawDecl] = field(default_factory=dict)
     views: Views = field(default_factory=Views)
     registers: Registers = field(default_factory=Registers)
@@ -64,6 +54,8 @@ class Parser:
     choices: dict[str, None] = field(default_factory=dict)
     next_id: int = 0
     branch_depth: int = 0
+    tensor_names: dict[int, str] = field(default_factory=dict)
+    scalar_names: dict[int, str] = field(default_factory=dict)
 
     def choice_of(self, meta: RawStatementMeta | None) -> str | None:
         """Returns and registers the innermost `choice:<name>` scope of a statement."""
@@ -96,21 +88,21 @@ class Parser:
                 if (name := self.choice_of(meta)) is not None and var is not None:
                     self.choice_vars[var] = name
                 elif var is not None and src is not None:
-                    self.bind(var, src)
-                return Ok((replace(cmd, uses=rooted(self.roots, (src,))),))
+                    self.bind(var, src, cmd.origin)
+                return Ok((replace(cmd, uses=pt.rooted(self.roots, (src,))),))
             case vs.RawScalarFromTensor(var=var, tensor=src, limit=limit):
                 if var is not None and src is not None:
-                    self.bind(var, src)
+                    self.bind(var, src, cmd.origin)
                     self.extents[var] = src
                     if limit is not None and not 0 <= self.scalars.get(var, 0) <= limit:
                         return Err(f"scalar {var}: value {self.scalars[var]} outside [0, {limit}]")
-                return Ok((replace(cmd, uses=rooted(self.roots, (src,))),))
+                return Ok((replace(cmd, uses=pt.rooted(self.roots, (src,))),))
             case vs.RawReturn(values=values):
-                return Ok((replace(cmd, uses=rooted(self.roots, values)),))
+                return Ok((replace(cmd, uses=pt.rooted(self.roots, values)),))
             case vs.RawAlias(kind=tag, var=var, src=src):
                 if var is None or src is None:
                     return Err(f"{tag} at statement {cmd.stmt_id} lacks var or src")
-                self.roots[var] = rooted(self.roots, (src,))
+                self.roots[var] = pt.rooted(self.roots, (src,))
                 return Ok(())
             case vs.RawDecl(var=var, shape=shape, element_type=dtype):
                 if var is not None and shape and shape.region == vs.VisaRegion.DRAM:
@@ -132,9 +124,11 @@ class Parser:
             case vs.RawOtherStmt(tag=tag):
                 return Err(f"unknown VISA statement {tag!r} at statement {cmd.stmt_id}")
 
-    def bind(self, var: int, src: int) -> None:
+    def bind(self, var: int, src: int, origin: str = "") -> None:
         self.inputs.add(var)
         self.tensors.add(src)
+        if name := self.tensor_names.get(src) or origin:
+            self.scalar_names.setdefault(var, name)
         if src in self.params:
             self.scalars.setdefault(var, self.params[src])
 
@@ -153,7 +147,7 @@ class Parser:
         tag, op = next(iter(ops.items()))
         cmd = replace(cmd, indirect=self.views.record(op, self.roots))
         if tag is vs.VisaOpKind.TENSOR_DMA_DRAM_CHIP_SHUFFLE and not op.args.input_shape:
-            sources = rooted(self.roots, (op.input,))
+            sources = pt.rooted(self.roots, (op.input,))
             if len(sources) != 1 or (decl := self.declarations.get(sources[0])) is None:
                 return Err(f"shuffle at statement {cmd.stmt_id} lacks a DRAM declaration")
             args = vs.RawOpArgs(input_shape=decl.shape, input_element_type=decl.element_type or "")
@@ -163,7 +157,7 @@ class Parser:
         out = op.output_id()
         if tag in VIEW_OPS:
             source = op.candidates.tensors() if op.candidates is not None else (op.input, op.table)
-            if out is None or not (roots := rooted(self.roots, source)):
+            if out is None or not (roots := pt.rooted(self.roots, source)):
                 return Err(f"{tag} at statement {cmd.stmt_id} lacks a source or a result")
             self.roots[out] = roots
             return Ok(())
@@ -173,7 +167,7 @@ class Parser:
             if (reads := self.registers.resolve(op, self.roots)) is None:
                 return Err(f"unresolved VRF allocation at statement {cmd.stmt_id}")
             items = Ok(self.registers.bind(items.value, reads))
-        cmd = replace(cmd, items=items.value, uses=rooted(self.roots, op.read_vars(tag)))
+        cmd = replace(cmd, items=items.value, uses=pt.rooted(self.roots, op.read_vars(tag)))
         if tag is vs.VisaOpKind.DMA_GATHER:
             if isinstance(gather := bind_gather(self, cmd, op), Err):
                 return gather
@@ -181,7 +175,7 @@ class Parser:
         target = op.table if tag is vs.VisaOpKind.DMA_SCATTER else op.write_view_target()
         if target is None:
             return Ok((self.create(cmd, out, output_allocation(op, cmd.origin)),))
-        written = rooted(self.roots, (target,))
+        written = pt.rooted(self.roots, (target,))
         if out is not None:
             self.roots[out] = written
         return Ok((replace(cmd, mutates=written),))
@@ -191,16 +185,17 @@ class Parser:
         for p in raw:
             if p.lhs is None or p.rhs1 is None or p.rhs2 is None:
                 return Err(f"incomplete phi {p.lhs} = ({p.rhs1}, {p.rhs2})")
-            out.extend(rooted_phis(self.roots, p.lhs, p.rhs1, p.rhs2))
+            out.extend(pt.rooted_phis(self.roots, p.lhs, p.rhs1, p.rhs2))
         return Ok(tuple(out))
 
     def loop(self, raw: vs.RawFor) -> Result[tuple[ProgStmt, ...], str]:
         """Parses a loop, taking runtime trips from the caller's binding for its variable."""
         if raw.variable is not None:
             self.loops.add(raw.variable)
-        bounds = loop_bounds(
-            raw, self.trips, self.scalars, self.enclosing, conditional=self.branch_depth > 0
+        env = BoundEnv(
+            self.trips, self.scalars, self.enclosing, self.scalar_names, self.branch_depth > 0
         )
+        bounds = loop_bounds(raw, env)
         if isinstance(bounds, Err):
             return bounds
         start, trips, deferred = bounds.value
@@ -257,8 +252,12 @@ def parse_visa_program(
     if doc.launches:
         launched, config = doc.launches[0]
         name, chips = launched if launched in doc.functions else name, max(1, config.chip)
-    parser = Parser(name, chips, trip_bindings or {}, dict(scalars or {}), params or {})
-    if isinstance(body := parser.body(doc.functions[name].body), Err):
+    fn = doc.functions[name]
+    t_names = {v: nm for p in fn.params if (pair := p.named()) for v, nm in (pair,)}
+    parser = Parser(
+        name, chips, trip_bindings or {}, dict(scalars or {}), params or {}, tensor_names=t_names
+    )
+    if isinstance(body := parser.body(fn.body), Err):
         return body
     if unknown := parser.trips.keys() - parser.loops:
         return Err(f"unknown loop variables: {sorted(unknown)}")
@@ -266,5 +265,7 @@ def parse_visa_program(
         return Err(f"unknown parameter tensors: {sorted(unknown)}")
     if unknown := parser.scalars.keys() - (parser.inputs - parser.loops):
         return Err(f"unknown scalar variables: {sorted(unknown)}")
-    scalars_out = tuple(parser.scalars.items())
-    return Ok(VisaProgram(name, chips, tuple(parser.choices), body.value, scalars_out))
+    return Ok(VisaProgram(
+        name, chips, tuple(parser.choices), body.value,
+        tuple(parser.scalars.items()), tuple(sorted(parser.scalar_names.items())),
+    ))  # fmt: skip

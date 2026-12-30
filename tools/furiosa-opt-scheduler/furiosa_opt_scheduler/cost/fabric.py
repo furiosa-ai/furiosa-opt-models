@@ -112,6 +112,7 @@ def simulate_fluid(
         launching: list[tuple[float, int]] = []
         finishing: list[tuple[float, int]] = []
         active: dict[int, float] = {}
+        waiting: list[int] = []
         main = sub = None
         cp_done, starts, ends = [0.0] * count, [0.0] * count, [0.0] * count
         t, cp_end, busy, done, total = 0.0, 0.0, 0, 0, 0.0
@@ -210,7 +211,10 @@ def simulate_fluid(
             hbm_d = [(i, hbm_r[i]) for i in active if hbm_r[i] > 0.0]
             has_r = any(profs[i].is_read for i, _ in hbm_d)
             has_w = any(profs[i].is_write for i, _ in hbm_d)
-            ceiling = caps.hbm_rw if has_r and has_w else caps.hbm_seq
+            has_g = any(profs[i].is_gather for i, _ in hbm_d)
+            ceiling = caps.hbm_gather_rw if has_g and has_w else (
+                caps.hbm_rw if has_r and has_w else caps.hbm_seq
+            )  # fmt: skip
             h_sc = caps.water_fill(hbm_d, ceiling * hbm_share)
             dm_d = [(i, dm_r[i]) for i in active if dm_r[i] > 0.0 and (main is None or i != sub)]
             mapped = any(
@@ -234,16 +238,26 @@ def simulate_fluid(
                 dt = min(dt, rem / rates[i])
             t += dt
             eps_n = max(1e-15, 1e-12 * max(1.0, t))
+            done_now: list[int] = []
             for i in list(active):
                 rem_a = active[i] - rates[i] * dt
                 if rem_a <= max(1e-15, 1e-12 * body_t[i]):
                     del active[i]
-                    if (t_fin := max(t, cp_done[i])) <= t + eps_n:
-                        complete(i, t)
-                    else:
-                        heapq.heappush(finishing, (t_fin, i))
+                    done_now.append(i)
                 else:
                     active[i] = rem_a
+            land_pes = 0
+            for k in active if upper and (done_now or waiting) else ():
+                land_pes |= profs[k].landing_pes
+            still: list[int] = []
+            for i in (*waiting, *done_now):
+                if upper and (profs[i].dm_reader_pes & land_pes):
+                    still.append(i)
+                elif (t_fin := max(t, cp_done[i])) <= t + eps_n:
+                    complete(i, t)
+                else:
+                    heapq.heappush(finishing, (t_fin, i))
+            waiting = still
         if observe:
             observe(starts, ends, total)
         return starts, ends, total

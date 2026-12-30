@@ -66,7 +66,7 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
     unaligned_stride = item.stride is not None and item.stride % chip.cluster.pe.sram.page != 0
     raw_rate = hbm.sequential
     if contention == MemoryContention.CONTENDED:
-        raw_rate = hbm.read_write
+        raw_rate = hbm.gather_write if item.direction is HbmDirection.GATHER else hbm.read_write
     elif item.direction is HbmDirection.GATHER or partial_read or short_write or unaligned_stride:
         raw_rate = hbm.gather
     cap = min(raw_rate.nominal, hbm.peak, hbm.sequential.nominal)
@@ -86,7 +86,13 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
     if item.replicas > 1 and size == item.bytes_count:
         padded = ((burst + hbm.write_sector - 1) // hbm.write_sector) * hbm.write_sector
         write_bytes = size * item.replicas * (padded / burst)
-        transfer = transfer.max(write_bytes / (hbm.sequential * occ))
+        if item.replicas > all_pes:
+            active_sl = item.active_slices or chip.slices
+            streams = min(pes_per_cluster, max(0.5, active_sl / (clusters * item.replicas)))
+            mcast_occ = occ * saturate(streams, pes_per_cluster, 1.0)
+            transfer = transfer.max(write_bytes / (hbm.multicast_rate * mcast_occ))
+        else:
+            transfer = transfer.max(write_bytes / (hbm.sequential * occ))
     if short_write:
         bursts = (size + burst - 1) // burst
         root = math.sqrt(hbm.write_sector / burst)

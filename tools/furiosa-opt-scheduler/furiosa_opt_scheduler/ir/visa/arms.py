@@ -1,25 +1,28 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from ...result import Err, Ok, Result
 from ..mapping import Scalar, coalesced_run, contiguous_run
 from .control import Binary, Const, parse_expr
-from .control_eval import eval_expr
+from .control_eval import eval_expr, format_unbound
 from .program_tree import Extent
 from .schema import RawFor, RawForBound, RawIntConst, RawVisaShape, VisaAxisLevel
 
-__all__ = ["write_burst", "for_static_trips", "loop_bounds"]
+__all__ = ["BoundEnv", "write_burst", "for_static_trips", "loop_bounds"]
 
 
-def loop_bounds(
-    raw: RawFor,
-    trips: Mapping[int, int],
-    scalars: Mapping[int, int],
-    enclosing: set[int],
-    *,
-    conditional: bool = False,
-) -> Result[tuple[int, int, Extent | None], str]:
+@dataclass(frozen=True, slots=True)
+class BoundEnv:
+    trips: Mapping[int, int]
+    scalars: Mapping[int, int]
+    enclosing: set[int]
+    names: Mapping[int, str]
+    conditional: bool = False
+
+
+def loop_bounds(raw: RawFor, env: BoundEnv) -> Result[tuple[int, int, Extent | None], str]:
     begin = parse_expr(raw.begin)
     start = begin.value if isinstance(begin, Const) else 0
     extent = parse_expr(raw.extent)
@@ -27,19 +30,20 @@ def loop_bounds(
     if count is not None and (raw.extent is None or isinstance(extent, Const)):
         return Ok((start, count, None))
     span = for_static_trips(raw.model_copy(update={"extent": None}))
-    bound = trips.get(raw.variable) if raw.variable is not None else None
+    bound = env.trips.get(raw.variable) if raw.variable is not None else None
     expr = extent if raw.extent is not None else parse_expr(raw.end)
     if bound is None and expr is not None:
-        result = eval_expr(expr, scalars)
+        result = eval_expr(expr, env.scalars)
         if isinstance(result, Ok):
             bound = result.value if extent is not None else max(0, result.value - start)
-        elif conditional or result.error.site in enclosing:
+        elif env.conditional or result.error.site in env.enclosing:
             deferred = Extent(
                 expr if extent is not None else Binary("Sub", expr, Const(start)), span
             )
             return Ok((start, 0, deferred))
         else:
-            return Err(f"loop variable {raw.variable}: {result.error.reason}")
+            detail = format_unbound(result.error, env.names)
+            return Err(f"loop variable {raw.variable}: {detail}")
     if bound is None or bound < 0 or (span is not None and bound > span):
         limit = "unknown" if span is None else span
         return Err(f"loop variable {raw.variable}: trips {bound} for range {limit}")

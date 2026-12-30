@@ -86,6 +86,7 @@ def lower_op_strict(
             tot, sl = bytes_of(src.sram_input_shape, src.sram_input_element_type)
             ax = shape_axes(src.sram_input_shape)
             direct = src.broadcast_kind in (VisaBroadcast.DIRECT, VisaBroadcast.DIRECT_CAST)
+            dst = wk.MemorySpace.VRF if tag is VisaOpKind.STO_VRF else wk.MemorySpace.TRF
             fu = (
                 wk.ComputeUnit.SUB if src.is_main_context is False
                 else wk.ComputeUnit.MAIN if src.is_main_context is True else None
@@ -94,9 +95,11 @@ def lower_op_strict(
                 p = parse_broadcast(src.broadcast_kind)
                 return Ok((wk.Switch(
                     origin, tot, p.ring_size, p.label, p.slice0,
-                    sl or None, fu, axes=ax, slice1=p.slice1,
+                    sl or None, fu, axes=ax, slice1=p.slice1, target=dst,
                 ),))  # fmt: skip
-            return Ok((wk.Sram(origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax),))
+            return Ok(
+                (wk.Sram(origin, tot, 8, False, slice_bytes=sl, unit=fu, axes=ax, target=dst),)
+            )
         case VisaOpKind.TU:
             return Ok(lower_tu(op, origin))
         case VisaOpKind.PCIE_DMA | VisaOpKind.ALL_REDUCE | VisaOpKind.COLLECTIVE:

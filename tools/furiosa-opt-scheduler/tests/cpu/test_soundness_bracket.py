@@ -33,7 +33,7 @@ SCORE = Switch("score", 2_097_152, 32, "Broadcast01", 1, 4096, MAIN, slice1=32)
             Dpe("value", 2_852_126_720, Scalar.BF16, MAIN, inter_slice=True, output=Scalar.F32),
             22.56,
         ),
-        (Link("window", 8_257_536, 4, LinkKind.ALL_GATHER), 199.77),
+        (Link("window", 8_257_536, 4, LinkKind.ALL_GATHER), 279.3),
     ],
     ids=["qkv", "output", "score", "value", "pcie"],
 )

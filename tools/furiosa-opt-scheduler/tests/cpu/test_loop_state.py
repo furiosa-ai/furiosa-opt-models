@@ -5,7 +5,8 @@ import time
 import pytest
 from test_visa_fold import MACHINE, MIB, assert_cost_matches, dpe, read, reference_cost, ve
 
-from furiosa_opt_scheduler.cost.visa_events import Unroller, takes_then
+from furiosa_opt_scheduler.cost.fabric import simulate_fluid
+from furiosa_opt_scheduler.cost.visa_events import Unroller, build_event_graph, takes_then
 from furiosa_opt_scheduler.cost.visa_fold import (
     Folder,
     FoldGraph,
@@ -20,6 +21,7 @@ from furiosa_opt_scheduler.ir.visa.program import (
     ProgCmd,
     ProgFor,
     ProgStmt,
+    VisaProgram,
 )
 from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection
 from furiosa_opt_scheduler.machine import Machine
@@ -171,3 +173,32 @@ def test_large_loop() -> None:
     assert isinstance(got, Ok), got
     assert elapsed < 0.2
     assert isinstance(other, Ok) and got.value.total.midpoint < other.value.total.midpoint
+
+
+def test_branch_join_barrier() -> None:
+    """A CFG branch join drains in-flight work before commands after the merge can start."""
+    dma = ProgCmd(0, "dma", (), (read(32 * MIB),), defs=(1,))
+    arm = (ProgCmd(1, "arm", (), (ve(ComputeUnit.MAIN, 1_000_000),), defs=(2,)),)
+    post = ProgCmd(2, "post", (), (ve(ComputeUnit.SUB, 1_000_000),), defs=(3,))
+    stmts: tuple[ProgStmt, ...] = (dma, ProgBranch(None, 7, arm, (), ((4, 2, 1),)), post)
+    built = build_event_graph(VisaProgram("br", 1, (), stmts), {}, {7: 1})
+    assert isinstance(built, Ok), built
+    sim = simulate_fluid(built.value, MACHINE)
+    assert isinstance(sim, Ok), sim
+    spans = sim.value[0]
+    assert spans[2].start.lower >= spans[0].end.lower
+    assert spans[2].start.upper >= spans[0].end.upper
+
+
+def test_folded_hbm_rw_ceiling() -> None:
+    """Concurrent HBM read and write spans in `simulate_folded` throttle to the HBM RW ceiling."""
+    vol = float(64 * MIB)
+    solo = vol / (MACHINE.chip.hbm.sequential.nominal * 1e-6)
+    read_span = FoldSpan(Engine.TDMA, solo, solo, solo, hbm_read=vol)
+    write_span = FoldSpan(Engine.PDMA, solo, solo, solo, hbm_write=vol)
+    got = simulate_folded(FoldGraph((read_span, write_span), (), (), 0), MACHINE)
+    assert isinstance(got, Ok), got
+    tot = got.value[0]
+    rw_floor = (2.0 * vol) / (MACHINE.chip.hbm.read_write.nominal * 1e-6)
+    assert tot.midpoint.microseconds >= rw_floor * 0.95
+    assert tot.midpoint.microseconds > solo * 2.5

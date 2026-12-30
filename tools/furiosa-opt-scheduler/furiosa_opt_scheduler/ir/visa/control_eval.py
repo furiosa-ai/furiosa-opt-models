@@ -16,7 +16,19 @@ from .control import (
     Widen,
 )
 
-__all__ = ["eval_expr"]
+__all__ = ["eval_expr", "format_unbound"]
+
+
+def format_unbound(error: BindingError, names: Mapping[int, str] | None = None) -> str:
+    """Formats an unbound-variable `BindingError` with source tensor/origin names and CLI flag."""
+    if not error.missing:
+        return error.reason
+    ids = sorted(error.missing)
+    labels = [f"{v} ({names[v]})" if names and v in names else str(v) for v in ids]
+    hints = " ".join(f"--scalar {v}=<value>" for v in ids)
+    head = f"unbound var {labels[0]}" if len(ids) == 1 else f"unbound vars [{', '.join(labels)}]"
+    return f"{head}; bind with {hints}"
+
 
 BIN_OPS: dict[Code, Callable[[int, int], int]] = {
     "Add": lambda a, b: a + b,

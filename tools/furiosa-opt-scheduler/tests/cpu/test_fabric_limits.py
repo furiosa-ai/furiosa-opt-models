@@ -224,3 +224,40 @@ def test_event_scaling() -> None:
     assert isinstance(res_mixed, Ok)
     assert len(res_mixed.value[0]) == 2048
     assert dt_mixed < 0.5, f"mixed-pipeline 2048 took {dt_mixed:.4f}s"
+
+
+def test_vrf_write_serialization() -> None:
+    """A two-stream DM Ve pass holds the register write path and serializes Sub register fills."""
+    mach = Machine()
+    ve = work.Ve("acc", 262_144, 2, ComputeUnit.MAIN, run=7, slice_ops=512, packets=64)
+    fills: tuple[work.Item, ...] = (
+        work.Sram("sram_fill", 1_048_576, 8, False, slice_bytes=2048, unit=ComputeUnit.SUB),
+        work.Switch("sw_fill", 32_768, 32, "Broadcast01", 1, 64, ComputeUnit.SUB, slice1=32),
+    )
+    for fill in fills:
+        res = simulate_fluid(make_graph((ve, fill)), mach)
+        assert isinstance(res, Ok)
+        s0, s1 = res.value[0]
+        assert s1.start.lower >= s0.end.lower and s1.start.upper >= s0.end.upper
+
+
+def test_same_slice_landing_stall() -> None:
+    """DM-reading Main/Sub ops cannot complete ahead of an overlapping page-sized HBM landing."""
+    mach = Machine()
+    landing = work.Hbm(
+        "wt", 44_040_192, 5376, HbmDirection.READ, Engine.TDMA, 2, 8, 512, pe_mask=0xFF
+    )
+    fill = work.Sram("fill", 5_505_024, 8, False, slice_bytes=10_752, unit=ComputeUnit.SUB)
+    gelu = work.Ve("gelu", 4_194_304, 1, ComputeUnit.MAIN, fetch_bytes=16_128, commit_bytes=64_512)
+    for op in (fill, gelu):
+        res = simulate_fluid(make_graph((landing, op)), mach)
+        assert isinstance(res, Ok)
+        assert res.value[0][1].end.upper >= res.value[0][0].end.upper
+    d_land = work.Hbm(
+        "lo", 22_020_096, 5376, HbmDirection.READ, Engine.TDMA, 1, 4, 256, pe_mask=0x0F
+    )
+    d_fill = work.Sram(
+        "hi", 2_752_512, 4, False, slice_bytes=10_752, unit=ComputeUnit.SUB, pe_mask=0xF0
+    )
+    res_d = simulate_fluid(make_graph((d_land, d_fill)), mach)
+    assert isinstance(res_d, Ok) and res_d.value[0][1].end.upper < res_d.value[0][0].end.upper

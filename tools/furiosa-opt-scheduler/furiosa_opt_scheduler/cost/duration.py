@@ -141,11 +141,8 @@ class Pricing:
                 all_pes = max(1, chip.clusters * chip.cluster.pes)
                 egress = min(1.0, (max(1, item.active_pes) * chip.clusters) / all_pes)
                 scale = min(scale, egress)
-            elif item.cross_cluster:
-                per_cl = max(1.0, item.fanout / max(1, chip.clusters))
-                scale = min(scale, 1.0 / per_cl)
             else:
-                scale = min(scale, 1.0 / item.fanout)
+                base_rate = switch.fanout_rate
         return volume / (base_rate * scale) + oh
 
     def switch(self, item: work.Switch) -> Interval:
@@ -205,9 +202,12 @@ class Pricing:
     def pdma(self, size: int, chips: int, kind: work.LinkKind) -> Interval:
         dma, link = self.machine.chip.dma, self.machine.interconnect
         share = self.machine.link_share
-        rate = (link.rate * share).capped(link.peak - self.machine.background)
+        cap = link.peak - self.machine.background
+        rate = (link.rate * share).capped(cap)
         if kind in (work.LinkKind.ALL_TO_ALL, work.LinkKind.ALL_GATHER):
-            return size / rate + link.sync.interval
+            coll = (link.collective_rate * share).capped(cap) if chips >= 2 else rate
+            hops = link.collective_hop * max(0, chips - 2)
+            return size / coll + link.sync.interval + hops
         extra = dma.pdma_hop_overhead_us * max(0, chips - 2)
         if size <= dma.pdma_small_swap_threshold:
             return (size / (dma.pdma_small_swap_bw * share)).max(link.sync.interval) + extra

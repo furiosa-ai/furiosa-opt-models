@@ -267,6 +267,8 @@ class Hbm:
     sequential: Rate = field(default_factory=lambda: Rate(1.24e12, 0.05))
     gather: Rate = field(default_factory=lambda: Rate(1.18e12, 0.05))
     read_write: Rate = field(default_factory=lambda: Rate(0.67e12, 0.05))
+    gather_write: Rate = field(default_factory=lambda: Rate(0.42e12, 0.05))
+    multicast_rate: Rate = field(default_factory=lambda: Rate(0.84e12, 0.10))
     sub256_read_rate: Rate = field(default_factory=lambda: Rate(450e9, 0.05))
     sub256_write_rate: Rate = field(default_factory=lambda: Rate(19e9, 0.05))
     double_padded_read_rate: Rate = field(default_factory=lambda: Rate(9.0e9, 0.05))
@@ -310,6 +312,7 @@ class Switch:
     rate: Rate = field(default_factory=lambda: Rate(0.81e12, 0.05))
     packet_bytes: int = 32
     cross_pe_remap_rate: Rate = field(default_factory=lambda: Rate(0.38e12, 0.05))
+    fanout_rate: Rate = field(default_factory=lambda: Rate(192e9, 0.10))
     single_slice_fanout_rate: Rate = field(default_factory=lambda: Rate(70e9, 0.05))
     hop_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.00404), Duration(0.0005))

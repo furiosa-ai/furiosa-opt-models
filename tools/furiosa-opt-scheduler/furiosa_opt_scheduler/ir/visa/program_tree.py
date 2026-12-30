@@ -136,6 +136,7 @@ class VisaProgram:
     choices: tuple[str, ...]
     body: tuple[ProgStmt, ...]
     scalars: tuple[tuple[int, int], ...] = ()
+    scalar_names: tuple[tuple[int, str], ...] = ()
 
 
 def rooted(roots: Roots, tensors: Iterable[int | None]) -> tuple[int, ...]:

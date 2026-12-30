@@ -121,3 +121,24 @@ def test_invalid_binding(tmp_path: Path, extra: tuple[str, str]) -> None:
     visa.write_text(CAPTURE)
     argv = ["price", "--dump-visa", str(visa), "--arm", "1", *extra]
     assert run_cli(argv) == ExitCode.INPUT_ERROR
+
+
+def test_unbound_scalar_diagnostic(tmp_path: Path) -> None:
+    """Unbound loop scalar errors name the source tensor or origin and hint `--scalar`."""
+    visa = tmp_path / "unbound.json"
+    doc = json.loads(
+        document(
+            [
+                stmt({"ScalarFromTensor": {"var": 0, "tensor": 29, "limit": 8}}),
+                loop(7, {"Var": 0}, [dma(0, fresh(1), (DRAM, MAIN))]),
+            ]
+        )
+    )
+    fn = next(iter(doc["functions"].values()))
+    fn["params"] = [{"Tensor": {"decl": {"var": 29}, "metadata": {"name": "input.live"}}}]
+    visa.write_text(json.dumps(doc))
+    loaded = DirectOpts().load(visa)
+    assert isinstance(loaded, Err)
+    msg = loaded.error.message
+    assert "input.live" in msg
+    assert "--scalar 0=<value>" in msg

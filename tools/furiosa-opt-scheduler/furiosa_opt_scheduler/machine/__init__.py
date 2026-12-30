@@ -51,5 +51,11 @@ class Interconnect:
     """Chip-to-chip PCIe interconnect."""
 
     rate: Rate = field(default_factory=lambda: Rate(45.9e9, 0.05))
+    collective_scale: float = 0.70
     peak: float = 64e9
     sync: Overhead = field(default_factory=lambda: Overhead(Duration(15.0), Duration(1.5)))
+    collective_hop: Overhead = field(default_factory=lambda: Overhead(Duration(5.0), Duration(0.5)))
+
+    @property
+    def collective_rate(self) -> Rate:
+        return self.rate * self.collective_scale

@@ -12,6 +12,7 @@ from ..ir.work import Engine, Hbm, HbmDirection, Link, LinkKind
 from ..machine import Interval, Machine
 from ..result import Err, Ok, Result
 from .fabric import simulate_fluid
+from .fabric_profile import ItemProfile
 from .visa_events import bind_control, build_event_graph, needs_replay, replay_size, takes_then
 from .visa_fold_graph import Composer, FoldBlock, FoldCtrl, FoldStmt, ReadUse
 from .visa_fold_sim import EngineWindow, FoldGraph, FoldSpan, simulate_folded
@@ -76,14 +77,16 @@ class Folder:
             return Err(sim.error.reason)
         spans, total = sim.value
         wins, st_ends = dict[Engine, EngineWindow](), dict[int, tuple[float, float]]()
-        for sp in spans:
+        for ev, sp in zip(built.value.events, spans, strict=True):
+            pf = ItemProfile.of(ev.item, self.machine)
             sl, el = sp.start.lower.microseconds, sp.end.lower.microseconds
             sh, eh = sp.start.upper.microseconds, sp.end.upper.microseconds
-            w = EngineWindow(sl, el, sh, eh, (sp.end.midpoint - sp.start.midpoint).microseconds)
+            rd, wr = (pf.hbm_bytes if pf.is_read else 0.0), (pf.hbm_bytes if pf.is_write else 0.0)
+            busy = (sp.end.midpoint - sp.start.midpoint).microseconds
+            w = EngineWindow(sl, el, sh, eh, busy, rd, wr)
             wins[sp.engine] = w if sp.engine not in wins else wins[sp.engine].merge(w)
             if sp.op_id is not None:
-                sid = int(sp.op_id)
-                prev = st_ends.get(sid, (0.0, 0.0))
+                prev = st_ends.get(sid := int(sp.op_id), (0.0, 0.0))
                 st_ends[sid] = (max(prev[0], el), max(prev[1], eh))
         return Ok((total, wins, st_ends, built.value.memory.dm))
 
@@ -112,7 +115,7 @@ class Folder:
             comp = Composer(takes_then)
             comp.walk((FoldCtrl(k, raw_body, loop.phis),))
             g = FoldGraph(tuple(comp.nodes), tuple(comp.edges), tuple(comp.delayed), 0)
-            if isinstance(sim := simulate_folded(g), Err):
+            if isinstance(sim := simulate_folded(g, self.machine), Err):
                 return sim
             tot, wins, ends = sim.value
             return Ok((tot, wins, comp.resolved_reads(ends), comp))
@@ -163,6 +166,8 @@ class Folder:
                 w.offset_hi,
                 max(w.offset_hi, end_hi),
                 w.busy + e2_n * max(0.0, e3.busy - w.busy),
+                w.hbm_read + e2_n * max(0.0, e3.hbm_read - w.hbm_read),
+                w.hbm_write + e2_n * max(0.0, e3.hbm_write - w.hbm_write),
             )
         reads: list[ReadUse] = []
         for (var, eng), (r3l, r3h) in rd3.items():
@@ -262,7 +267,7 @@ class Folder:
         g = FoldGraph(
             tuple(comp.nodes), tuple(comp.edges), tuple(comp.delayed), dm_graph.value.memory.dm
         )
-        return simulate_folded(g).map(
+        return simulate_folded(g, self.machine).map(
             lambda r: FoldedCost(
                 r[0], tuple((e, r[1][e].busy if e in r[1] else 0.0) for e in Engine), g.dm_bytes
             )

@@ -181,6 +181,7 @@ class Sram:
     fanout: int = 1
     axes: tuple[str, ...] = field(default=(), compare=False)
     pe_mask: int = 0
+    target: MemorySpace | None = None
 
     def __post_init__(self) -> None:
         assert self.fanout >= 1
@@ -207,6 +208,7 @@ class Switch:
     axes: tuple[str, ...] = field(default=(), compare=False)
     slice1: int | None = None
     time0: int = 1
+    target: MemorySpace | None = None
 
     def __post_init__(self) -> None:
         assert self.ring_size >= 1

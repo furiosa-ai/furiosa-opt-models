@@ -20,6 +20,7 @@ from .scalars import (
     RawBufferSource,
     RawExtent,
     RawOtherStmt,
+    RawParam,
     RawPhi,
     RawReturn,
     RawScalarExpr,
@@ -286,6 +287,7 @@ class RawStatement(Access):
 
 
 class RawVisaFunction(InputModel):
+    params: tuple[RawParam, ...] = ()
     body: tuple[RawStatement, ...]
 
 

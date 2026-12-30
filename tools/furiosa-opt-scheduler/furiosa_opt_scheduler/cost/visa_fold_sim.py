@@ -1,15 +1,16 @@
-"""Per-engine exclusive-lock DAG scheduler for folded engine-window graphs."""
+"""Per-engine exclusive-lock fluid DAG scheduler for folded engine-window graphs."""
 
 from __future__ import annotations
 
 import heapq
+import math
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
 from ..ir.work import Engine
-from ..machine import Duration, Interval
+from ..machine import Duration, Interval, Machine
 from ..result import Err, Ok, Result
-from .fabric_profile import ENG_BIT
+from .fabric_profile import ENG_BIT, FabricRates
 
 __all__ = ["EngineWindow", "FoldGraph", "FoldSpan", "SimOut", "simulate_folded"]
 
@@ -22,6 +23,8 @@ class FoldSpan:
     lo: float
     hi: float
     busy: float
+    hbm_read: float = 0.0
+    hbm_write: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,8 @@ class EngineWindow:
     offset_hi: float
     end_hi: float
     busy: float
+    hbm_read: float = 0.0
+    hbm_write: float = 0.0
 
     def merge(self, other: EngineWindow) -> EngineWindow:
         """Unions two windows on the same engine, summing their midpoint busy times."""
@@ -52,14 +57,16 @@ class EngineWindow:
             min(self.offset_hi, other.offset_hi),
             max(self.end_hi, other.end_hi),
             self.busy + other.busy,
+            self.hbm_read + other.hbm_read,
+            self.hbm_write + other.hbm_write,
         )
 
 
 SimOut = tuple[Interval, dict[Engine, EngineWindow], tuple[list[float], list[float]]]
 
 
-def simulate_folded(graph: FoldGraph) -> Result[SimOut, str]:
-    """Schedules `graph` under per-engine exclusive locks and delayed intra-block offsets."""
+def simulate_folded(graph: FoldGraph, machine: Machine | None = None) -> Result[SimOut, str]:
+    """Schedules `graph` under per-engine locks, delayed offsets, and HBM RW contention."""
     nodes, n = graph.nodes, len(graph.nodes)
     if n == 0:
         return Ok((Interval.ZERO, {}, ([], [])))
@@ -76,8 +83,11 @@ def simulate_folded(graph: FoldGraph) -> Result[SimOut, str]:
         order.prepare()
     except CycleError:
         return Err("cycle in FoldGraph")
+    mach = machine or Machine()
+    hbm_share = 1.0 - mach.background / mach.chip.hbm.peak
 
     def run_bound(*, upper: bool) -> tuple[list[float], list[float], float]:
+        caps = FabricRates.of(mach, upper=upper)
         rem_p = list(indeg)
         delayed: list[list[tuple[int, float]]] = [[] for _ in range(n)]
         for src, dst, d_lo, d_hi in graph.delayed:
@@ -85,8 +95,15 @@ def simulate_folded(graph: FoldGraph) -> Result[SimOut, str]:
             rem_p[dst] += 1
         locks = [0 if nd.engine is None else ENG_BIT[nd.engine] for nd in nodes]
         durs = [nd.hi if upper else nd.lo for nd in nodes]
+        hbm_r = [
+            (nd.hbm_read + nd.hbm_write) / (durs[i] * 1e-6)
+            if durs[i] > 0.0 and (nd.hbm_read > 0.0 or nd.hbm_write > 0.0)
+            else 0.0
+            for i, nd in enumerate(nodes)
+        ]
         ready = {i for i in range(n) if rem_p[i] == 0}
-        events: list[tuple[float, int, int]] = []
+        wakes: list[tuple[float, int]] = []
+        active: dict[int, float] = {}
         starts, ends = [0.0] * n, [0.0] * n
         t, busy, done, total = 0.0, 0, 0, 0.0
 
@@ -106,24 +123,38 @@ def simulate_folded(graph: FoldGraph) -> Result[SimOut, str]:
             progress = True
             while progress:
                 progress, eps = False, max(1e-15, 1e-12 * max(1.0, t))
-                while events and events[0][0] <= t + eps:
-                    _, kind, idx = heapq.heappop(events)
+                while wakes and wakes[0][0] <= t + eps:
+                    wake(heapq.heappop(wakes)[1])
                     progress = True
-                    if kind == 0:
-                        finish(idx)
-                    else:
-                        wake(idx)
                 while (idx := min((i for i in ready if (busy & locks[i]) == 0), default=-1)) >= 0:
                     ready.remove(idx)
                     starts[idx], busy, progress = t, busy | locks[idx], True
                     for dst, delta in delayed[idx]:
-                        heapq.heappush(events, (t + delta, 1, dst))
+                        heapq.heappush(wakes, (t + delta, dst))
                     if durs[idx] > 0.0:
-                        heapq.heappush(events, (t + durs[idx], 0, idx))
+                        active[idx] = durs[idx]
                     else:
                         finish(idx)
-            if done < n:
-                t = max(t, events[0][0])
+            if done == n:
+                break
+            hbm_d = [(i, hbm_r[i]) for i in active if hbm_r[i] > 0.0]
+            has_r = any(nodes[i].hbm_read > 0.0 for i, _ in hbm_d)
+            has_w = any(nodes[i].hbm_write > 0.0 for i, _ in hbm_d)
+            ceiling = caps.hbm_rw if has_r and has_w else caps.hbm_seq
+            rates = caps.water_fill(hbm_d, ceiling * hbm_share)
+            dt = math.inf
+            if wakes:
+                dt = min(dt, max(0.0, wakes[0][0] - t))
+            for i, rem in active.items():
+                dt = min(dt, rem / rates.get(i, 1.0))
+            t += dt
+            for i in list(active):
+                rem_a = active[i] - rates.get(i, 1.0) * dt
+                if rem_a <= max(1e-15, 1e-12 * durs[i]):
+                    del active[i]
+                    finish(i)
+                else:
+                    active[i] = rem_a
         return starts, ends, total
 
     s_lo, e_lo, tot_lo = run_bound(upper=False)
@@ -131,7 +162,9 @@ def simulate_folded(graph: FoldGraph) -> Result[SimOut, str]:
     wins: dict[Engine, EngineWindow] = {}
     for i, node in enumerate(nodes):
         if (eng := node.engine) is not None:
-            w = EngineWindow(s_lo[i], e_lo[i], s_hi[i], e_hi[i], node.busy)
+            w = EngineWindow(
+                s_lo[i], e_lo[i], s_hi[i], e_hi[i], node.busy, node.hbm_read, node.hbm_write
+            )
             wins[eng] = w if eng not in wins else wins[eng].merge(w)
     iv = Interval(Duration(min(tot_lo, tot_hi)), Duration(max(tot_lo, tot_hi)))
     return Ok((iv, wins, (e_lo, e_hi)))

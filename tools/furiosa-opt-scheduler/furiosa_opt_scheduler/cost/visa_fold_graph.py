@@ -118,7 +118,7 @@ class Composer:
         for eng, w in blk.windows:
             eng_node[eng] = len(self.nodes)
             lo, hi = max(0.0, w.end_lo - w.offset_lo), max(0.0, w.end_hi - w.offset_hi)
-            self.nodes.append(FoldSpan(eng, lo, hi, w.busy))
+            self.nodes.append(FoldSpan(eng, lo, hi, w.busy, w.hbm_read, w.hbm_write))
         all_nodes = tuple(eng_node.values()) or (len(self.nodes),)
         if not eng_node:
             self.nodes.append(ANCHOR)

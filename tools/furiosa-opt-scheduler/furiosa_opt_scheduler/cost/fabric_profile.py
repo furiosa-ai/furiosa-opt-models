@@ -14,8 +14,8 @@ from . import hbm
 __all__ = ["Banks", "Fabric", "FabricRates", "ItemProfile"]
 
 ENG_BIT: dict[Engine, int] = {eng: 1 << idx for idx, eng in enumerate(Engine)}
-BIT_VE, BIT_DPE, BIT_TE = 1 << 5, 1 << 6, 1 << 7
-PE_SHIFT = BIT_TE.bit_length()
+BIT_VE, BIT_DPE, BIT_TE, BIT_VRF_WRITE = 1 << 5, 1 << 6, 1 << 7, 1 << 8
+PE_SHIFT = BIT_VRF_WRITE.bit_length()
 
 
 class Fabric(StrEnum):
@@ -75,10 +75,13 @@ class ItemProfile:
     hbm_bytes: float
     is_read: bool
     is_write: bool
+    is_gather: bool
     dm_bytes: float
     dpe_slices: int
     streams: tuple[Banks, ...]
     sub_read: int
+    landing_pes: int = 0
+    dm_reader_pes: int = 0
 
     @classmethod
     def of(cls, item: work.Item, machine: Machine) -> ItemProfile:
@@ -86,7 +89,9 @@ class ItemProfile:
         chip = machine.chip
         dma, tu = chip.dma, chip.cluster.pe.tu
         mask, ln_iv, hd_iv = ENG_BIT[item.engine], Interval.ZERO, dma.launch.interval
-        hbm_b, is_rd, is_wr, dm_b, dpe_sl = 0.0, False, False, 0.0, 0
+        hbm_b, is_rd, is_wr, is_gath, dm_b, dpe_sl = 0.0, False, False, False, 0.0, 0
+        all_pe = (1 << (chip.clusters * chip.cluster.pes)) - 1
+        land_pes = reader_pes = 0
         match item:
             case work.Dpe():
                 mask |= BIT_DPE | (BIT_VE if item.occupies_ve else 0)
@@ -96,21 +101,31 @@ class ItemProfile:
                 elif item.macs > 0:
                     dpe_sl = min(chip.slices, max(1, item.active_slices or chip.slices))
             case work.Ve():
-                mask |= BIT_VE
+                mask |= BIT_VE | (BIT_VRF_WRITE if item.run else 0)
                 ln_iv = hd_iv = tu.dpe.launch.interval
+                if item.fetch_bytes or item.commit_bytes:
+                    reader_pes = all_pe
             case work.Te():
                 mask |= BIT_TE
                 hd_iv = tu.dpe.launch.interval
                 ln_iv = hd_iv if item.slice_bytes is not None else Interval.ZERO
                 raw = item.slice_bytes * chip.slices if item.slice_bytes else item.bytes_count
                 dm_b = 2.0 * raw
+                reader_pes = all_pe
             case work.Hbm():
                 hbm_b = hbm.traffic(item, machine)
                 is_rd, is_wr = item.direction is not HbmDirection.WRITE, item.direction.is_write
+                is_gath = item.direction is HbmDirection.GATHER
                 dm_b = float(item.bytes_count * item.replicas)
                 if item.channel is Engine.TDMA:
                     ln_iv = dma.launch.interval
                     hd_iv = hbm.hold(item, machine)
+                    act_sl = max(1, item.active_slices or chip.slices)
+                    if (
+                        item.direction is HbmDirection.READ
+                        and dm_b >= act_sl * chip.cluster.pe.sram.page
+                    ):
+                        land_pes = item.pe_mask
             case work.Sram():
                 s_fan = (
                     item.active_slices == 1
@@ -118,13 +133,18 @@ class ItemProfile:
                     and item.bytes_count > item.slice_bytes
                 )
                 if item.slice_bytes is not None and not s_fan:
+                    if item.engine is Engine.SUB and item.target is not work.MemorySpace.TRF:
+                        mask |= BIT_VRF_WRITE
                     ln_iv = hd_iv = tu.te.fill_overhead.interval
                     act = min(chip.slices, max(1, item.active_slices or chip.slices))
                     dm_b = float(max(item.bytes_count, item.slice_bytes * act))
+                    reader_pes = item.pe_mask or all_pe
                 else:
                     ln_iv = hd_iv = dma.launch.interval
-                    dm_b = float(item.bytes_count * (1 + item.fanout))
+                    dm_b = float(item.bytes_count * (1.0 + 1.0 / item.fanout))
             case work.Switch():
+                if item.unit is work.ComputeUnit.SUB and item.target is not work.MemorySpace.TRF:
+                    mask |= BIT_VRF_WRITE
                 ln_iv = hd_iv = (
                     tu.te.fill_overhead.interval
                     if item.config == "CustomBroadcast"
@@ -141,7 +161,7 @@ class ItemProfile:
             owners = item.pe_mask if isinstance(item, work.Hbm | work.Sram) else 0
             if owners:
                 mask &= ~ENG_BIT[Engine.TDMA]
-            mask |= (owners or (1 << (chip.clusters * chip.cluster.pes)) - 1) << PE_SHIFT
+            mask |= (owners or all_pe) << PE_SHIFT
         sram = chip.cluster.pe.sram
         read = written = 0
         match item:
@@ -187,7 +207,10 @@ class ItemProfile:
                     dwell = item.dwell if write else 1
                 streams.append(Banks(banks, slots, dwell, banks, spacing=spacing))
         sub_read = read if item.engine is Engine.SUB else 0
-        return cls(mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, dm_b, dpe_sl, tuple(streams), sub_read)
+        return cls(
+            mask, ln_iv, hd_iv, hbm_b, is_rd, is_wr, is_gath, dm_b, dpe_sl,
+            tuple(streams), sub_read, land_pes, reader_pes,
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +220,7 @@ class FabricRates:
     upper: bool
     hbm_seq: float
     hbm_rw: float
+    hbm_gather_rw: float
     dm_port: float
     slice_dm_rate: float
 
@@ -206,16 +230,19 @@ class FabricRates:
         chip, hbm = machine.chip, machine.chip.hbm
         seq_n = min(hbm.sequential.nominal, hbm.peak)
         rw_n = min(hbm.read_write.nominal, seq_n)
+        gw_n = min(hbm.gather_write.nominal, rw_n)
         if upper:
             hbm_seq = max(1e-9, seq_n * (1.0 - hbm.sequential.tolerance))
             hbm_rw = max(1e-9, rw_n * (1.0 - hbm.read_write.tolerance))
+            hbm_gw = max(1e-9, gw_n * (1.0 - hbm.gather_write.tolerance))
             clk = max(1e-9, chip.tcp_clock * (1.0 - chip.clock_tolerance))
         else:
             hbm_seq = min(seq_n * (1.0 + hbm.sequential.tolerance), hbm.peak)
             hbm_rw = min(rw_n * (1.0 + hbm.read_write.tolerance), hbm.peak)
+            hbm_gw = min(gw_n * (1.0 + hbm.gather_write.tolerance), hbm.peak)
             clk = chip.tcp_clock
         slice_dm_rate = chip.cluster.pe.sram.slice_bw_bytes_per_cycle * clk
-        return cls(upper, hbm_seq, hbm_rw, chip.slices * slice_dm_rate, slice_dm_rate)
+        return cls(upper, hbm_seq, hbm_rw, hbm_gw, chip.slices * slice_dm_rate, slice_dm_rate)
 
     def pick(self, iv: Interval) -> float:
         """Selects this bound's microsecond endpoint from `iv`."""

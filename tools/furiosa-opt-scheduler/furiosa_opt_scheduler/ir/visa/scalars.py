@@ -13,6 +13,7 @@ __all__ = [
     "RawBufferSource",
     "RawExtent",
     "RawOtherStmt",
+    "RawParam",
     "RawPhi",
     "RawReturn",
     "RawScalarExpr",
@@ -20,6 +21,31 @@ __all__ = [
     "RawScalarLoad",
     "RawScalarPhi",
 ]
+
+
+class RawParamDecl(InputModel):
+    var: int | None = None
+
+
+class RawParamMeta(InputModel):
+    name: str | None = None
+
+
+class RawTensorParam(InputModel):
+    decl: RawParamDecl | None = None
+    metadata: RawParamMeta | None = None
+
+
+class RawParam(InputModel):
+    """Function parameter metadata carrying optional tensor variable id and source name."""
+
+    tensor: RawTensorParam | None = Field(default=None, alias="Tensor")
+
+    def named(self) -> tuple[int, str] | None:
+        t = self.tensor
+        if t and t.decl and t.decl.var is not None and t.metadata and t.metadata.name:
+            return (t.decl.var, t.metadata.name)
+        return None
 
 
 class RawOtherStmt(InputModel):

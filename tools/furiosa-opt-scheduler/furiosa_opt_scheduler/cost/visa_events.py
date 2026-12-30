@@ -10,7 +10,7 @@ from itertools import count
 
 from ..ir import OpId, work
 from ..ir.visa.control import Const, Var
-from ..ir.visa.control_eval import eval_expr
+from ..ir.visa.control_eval import eval_expr, format_unbound
 from ..ir.visa.program import (
     Phi,
     ProgBranch,
@@ -83,14 +83,17 @@ def replay_size(stmts: tuple[ProgStmt, ...], threshold: int) -> int:
 
 
 def bind_control(
-    stmts: tuple[ProgStmt, ...], runtime: PyMapping[int, int]
+    stmts: tuple[ProgStmt, ...],
+    runtime: PyMapping[int, int],
+    names: PyMapping[int, str] | None = None,
 ) -> Result[tuple[ProgStmt, ...], str]:
     """Split loops into runs with identical control flow before steady-state extrapolation."""
     out: list[ProgStmt] = []
     for st in stmts:
         if isinstance(st, ProgFor) and st.extent is not None:
             if isinstance(counted := eval_expr(st.extent.expr, runtime), Err):
-                return Err(f"loop variable {st.axis_var}: {counted.error.reason}")
+                detail = format_unbound(counted.error, names)
+                return Err(f"loop variable {st.axis_var}: {detail}")
             if st.extent.limit is not None and not 0 <= counted.value <= st.extent.limit:
                 return Err(f"loop variable {st.axis_var}: extent {counted.value} outside range")
             st = replace(st, trips=max(0, counted.value), extent=None)
@@ -109,7 +112,7 @@ def bind_control(
                         return Err(MissingParameter(f"{reason}; parameter tensors {tensors}"))
                     return Err(reason)
                 taken = bool(result.value)
-                if isinstance(arm := bind_control(yes if taken else no, runtime), Err):
+                if isinstance(arm := bind_control(yes if taken else no, runtime, names), Err):
                     return arm
                 if not arm.value and not st.phis:
                     continue
@@ -125,13 +128,13 @@ def bind_control(
                 out.append(replace(st, body=()))
             case ProgFor(axis_var=axis, body=body, begin=begin, trips=n):
                 if axis is None or not st.varies:
-                    if isinstance(inner := bind_control(body, runtime), Err):
+                    if isinstance(inner := bind_control(body, runtime, names), Err):
                         return inner
                     out.append(replace(st, body=inner.value))
                     continue
                 run: ProgFor | None = None
                 for i in range(begin, begin + n):
-                    if isinstance(inner := bind_control(body, {**runtime, axis: i}), Err):
+                    if isinstance(inner := bind_control(body, {**runtime, axis: i}, names), Err):
                         return inner
                     if run is not None and inner.value == run.body:
                         run = replace(run, trips=run.trips + 1)
@@ -244,8 +247,11 @@ class Unroller:
                         self.bind(phis, 2)
                 case ProgBranch(then_body=yes, else_body=no, phis=phis):
                     taken = takes_then(st)
-                    self.walk(yes if taken else no, coord)
+                    arm = yes if taken else no
+                    self.walk(arm, coord)
                     self.bind(phis, 1 if taken else 2)
+                    if arm:
+                        self.drain()
 
     def graph(self) -> EventGraph:
         lives = (DemandSpan(s.born, s.last + 1, s.size) for s in self.storage.values())
@@ -262,7 +268,7 @@ def build_event_graph(
 
     def unroll(body: tuple[ProgStmt, ...]) -> Result[EventGraph, str]:
         unroller = Unroller({**dict(prog.scalars), **(runtime or {})})
-        if isinstance(bound := bind_control(body, unroller.runtime), Err):
+        if isinstance(bound := bind_control(body, unroller.runtime, dict(prog.scalar_names)), Err):
             return bound
         unroller.walk(bound.value, ())
         return Err(unroller.invalid) if unroller.invalid else check_acyclic(unroller.graph())
