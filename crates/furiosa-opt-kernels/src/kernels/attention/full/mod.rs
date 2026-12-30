@@ -27,6 +27,18 @@ impl<Spans: AxisName> AxisName for KeyRows<Spans> {
     const SIZE: usize = Spans::SIZE * flash::Span::SIZE;
 }
 
+/// How many whole `Of`s an `All` holds.
+#[derive(Clone, Debug)]
+pub struct Pieces<All, Of>(PhantomData<(All, Of)>);
+
+impl<All: AxisName, Of: AxisName> AxisName for Pieces<All, Of> {
+    const NAME: Ident = Ident::new("Pieces");
+    const SIZE: usize = {
+        assert!(All::SIZE.is_multiple_of(Of::SIZE));
+        All::SIZE / Of::SIZE
+    };
+}
+
 #[derive(Clone, Debug)]
 struct Run<const N: usize>;
 
@@ -111,20 +123,12 @@ pub(crate) mod heads {
         const SIZE: usize = 2 * Halves::<Count, Width, Head>::SIZE;
     }
 
-    /// The norm tiles of the rows, in row order.
-    #[derive(Clone, Debug)]
-    pub(crate) struct Blocks<Count, Width, Head>(PhantomData<(Count, Width, Head)>);
-
-    impl<Count: AxisName, Width: AxisName, Head: AxisName> AxisName for Blocks<Count, Width, Head> {
-        const NAME: Ident = Ident::new("NormBlocks");
-        const SIZE: usize = Count::SIZE / Block::<Count, Width, Head>::SIZE;
-    }
-
     type P<W, Head> = Symbol<Padded<W, Head>>;
     type L<C, W, Head> = Symbol<Lanes<C, W, Head>>;
     type Hb<C, W, Head> = Symbol<Halves<C, W, Head>>;
     type B<C, W, Head> = Symbol<Block<C, W, Head>>;
-    type Bs<C, W, Head> = Symbol<Blocks<C, W, Head>>;
+    /// The norm tiles of the rows, in row order.
+    type Bs<C, W, Head> = Symbol<super::Pieces<C, Block<C, W, Head>>>;
     type Blocked<C, W, Head> = m![{ Bs<C, W, Head> }, { B<C, W, Head> }, { H<W, Head> }, Head];
     /// A slice's rows of a norm tile.
     type Rows<C, W, Head> = m![{ B<C, W, Head> } % ({ L<C, W, Head> })];
@@ -233,24 +237,14 @@ pub(crate) mod heads {
             const SIZE: usize = Strip::<Width, Head>::SIZE / 2;
         }
 
-        /// The tiles of a row sequence.
-        #[derive(Clone, Debug)]
-        pub(crate) struct Strips<Count, Width, Head>(PhantomData<(Count, Width, Head)>);
-
-        impl<Count: AxisName, Width: AxisName, Head: AxisName> AxisName for Strips<Count, Width, Head> {
-            const NAME: Ident = Ident::new("HeadStrips");
-            const SIZE: usize = {
-                let strip = Strip::<Width, Head>::SIZE;
-                assert!(Count::SIZE % strip == 0);
-                Count::SIZE / strip
-            };
-        }
         pub(crate) type K<Width, Head> = Symbol<Kept<Width, Head>>;
         pub(crate) type P<Width, Head> = Symbol<Slots<Width, Head>>;
         pub(crate) type D<Width, Head> = Symbol<Depth<Width, Head>>;
         pub(crate) type T<Width, Head> = Symbol<Strip<Width, Head>>;
         pub(crate) type G<Width, Head> = Symbol<Group<Width, Head>>;
-        pub(crate) type S<Count, Width, Head> = Symbol<Strips<Count, Width, Head>>;
+        /// The tiles of a row sequence.
+        pub(crate) type S<Count, Width, Head> =
+            Symbol<super::super::Pieces<Count, Strip<Width, Head>>>;
         pub(crate) type Banded<Count, Width, Head> =
             m![{ S<Count, Width, Head> }, { T<Width, Head> }, { H<Width, Head> }, Head];
         pub(crate) type Half<Width, Head> = m![{ T<Width, Head> } / ({ G<Width, Head> })];

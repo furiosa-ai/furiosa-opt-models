@@ -4,10 +4,12 @@
 //! head in registers at a time. Value channels are followed by ones, whose sums are the mass.
 
 use super::shared::{self, ValueChannels};
-pub use super::shared::{add_products, keep_product, load_peaks, mass, normalize_coded};
+pub use super::shared::{
+    LOWEST, add_products, keep_product, load_peaks, mass, normalize_coded, regroup_rows,
+};
 use super::{BlockTable, HeadSpill, Reach};
 
-use crate::primitives::{Transport, contramap};
+use crate::kernels::attention::full::Pieces;
 use crate::tensor::cache::{Block, KeyValue};
 pub use decode::{decode_keys, decode_values, transpose_values};
 use furiosa_opt_std::prelude::*;
@@ -18,7 +20,6 @@ pub use product::held_product;
 pub use sample::{register_sample, sample_peak, sample_score};
 pub use score::{register_keys, register_values, score, score_exponents, score_shifted};
 pub use state::{clear_hidden, held_peak, keep_peak, span_peak, visible_exponents, visible_peak};
-use std::marker::PhantomData;
 pub use weigh::weigh;
 
 mod decode;
@@ -37,7 +38,6 @@ pub const TILE_ROWS: usize = 128;
 pub const SLICE_KEYS: usize = 64;
 pub const KEY_SLICE_LEVELS: usize = 5;
 pub const CEILING: f32 = 2.5e30;
-pub const LOWEST: u32 = 0xff7f_0000;
 
 pub const ABSENT: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -50,38 +50,8 @@ pub const SECOND_CLEARED: TagGuard =
 
 pub type Channel<Head> = ValueChannels<Head, 16>;
 
-#[derive(Clone, Debug)]
-pub struct QueryBlocks<All>(PhantomData<All>);
-
-impl<All: AxisName> AxisName for QueryBlocks<All> {
-    const NAME: Ident = Ident::new("QueryBlocks");
-    const SIZE: usize = {
-        assert!(All::SIZE.is_multiple_of(Queries::SIZE));
-        All::SIZE / Queries::SIZE
-    };
-}
-
-#[derive(Clone, Debug)]
-pub struct Spans<W>(PhantomData<W>);
-
-impl<W: AxisName> AxisName for Spans<W> {
-    const NAME: Ident = Ident::new("KeySpans");
-    const SIZE: usize = {
-        let keys = Reach::<W>::SIZE;
-        assert!(keys.is_multiple_of(Keys::SIZE));
-        keys / Keys::SIZE
-    };
-}
-
-pub fn regroup_rows<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
-    device: &mut Device,
-    coded: &Coded<Chips, KvHeads, Groups, Head>,
-) -> Grouped<Chips, KvHeads, Groups, Head> {
-    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Main) }, (), _>(
-        device,
-        coded.view(),
-    )
-}
+pub type QueryBlocks<All> = Pieces<All, Queries>;
+pub type Spans<W> = Pieces<Reach<W>, Keys>;
 
 pub fn store_rows<
     Chips: M + 'static,

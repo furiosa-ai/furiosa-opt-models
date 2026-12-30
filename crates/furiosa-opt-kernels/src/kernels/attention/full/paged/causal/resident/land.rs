@@ -14,13 +14,12 @@ pub fn land_span<Chips: M + 'static, KvHeads: AxisName, Head: AxisName, W: AxisN
     span: usize,
     landed: &mut Landed<Chips, KvHeads, Head>,
 ) {
-    let entries = span_entries(table, span);
     // SAFETY: host table bounds every page within this layer's pool.
     flat_map::<DmTensor<_, _, _, _, _>, (), _>(
         device,
         (
             unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-            &entries,
+            &shared::span_entries::<Keys, _, _>(table, span),
             landed.view_mut(),
         ),
     );
@@ -52,19 +51,4 @@ pub fn land_queries<
                 head
             ),
         )
-}
-
-fn span_entries<Chips: M + 'static, W: AxisName>(
-    table: &BlockTable<W, Chips>,
-    span: usize,
-) -> HbmTensor<i32, Chips, m![Keys / Block]> {
-    type Sp<W> = m![{ Symbol<Spans<W>> }];
-    // SAFETY: nothing writes the table.
-    unsafe {
-        table
-            .view()
-            .relabel::<Chips, m![{ Sp<W> }, Keys / Block]>()
-            .tile::<Sp<W>, 1, m![{ Sp<W> } = 1 # ({ Sp<W> }), Keys / Block]>(span)
-            .alias()
-    }
 }

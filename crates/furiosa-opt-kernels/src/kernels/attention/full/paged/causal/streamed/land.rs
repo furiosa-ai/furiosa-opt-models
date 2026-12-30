@@ -58,7 +58,7 @@ pub fn land_span<
         device,
         (
             unsafe { Entry::unchecked(&pool.blocks.tokens, pool.entry) },
-            &entries::<Chips, KvHeads, W>(table, span),
+            &shared::span_entries::<Keys<KvHeads>, _, _>(table, span),
         ),
     );
     // SAFETY: a block's 16 tokens are 4 slices x 4 tokens in `Spread`.
@@ -140,24 +140,6 @@ fn channels<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>(
                 { K<KvHeads> } % 4,
                 Head #{!} ({ C<Head> })
             ]>()
-    }
-}
-
-fn entries<Chips: M + 'static, KvHeads: AxisName, W: AxisName>(
-    table: &BlockTable<W, Chips>,
-    span: usize,
-) -> HbmTensor<i32, Chips, m![{ K<KvHeads> } / Block]> {
-    type Span<KvHeads, W> = m![{ Symbol<Spans<KvHeads, W>> }];
-    // SAFETY: nothing writes the table.
-    unsafe {
-        table
-            .view().relabel::<Chips, m![{ Span<KvHeads, W> }, { K<KvHeads> } / Block]>()
-            .tile::<
-                Span<KvHeads, W>,
-                1,
-                m![{ Span<KvHeads, W> } = 1 # ({ Span<KvHeads, W> }), { K<KvHeads> } / Block],
-            >(span)
-            .alias()
     }
 }
 

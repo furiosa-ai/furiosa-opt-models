@@ -150,7 +150,7 @@ impl<
 /// The KV heads each of a chip's two clusters holds, at most four: half of a launch's heads, or its
 /// one head on the first cluster.
 #[derive(Clone, Debug)]
-pub(crate) struct LocalHeads<KvHeads>(PhantomData<KvHeads>);
+pub struct LocalHeads<KvHeads>(PhantomData<KvHeads>);
 
 impl<KvHeads: AxisName> AxisName for LocalHeads<KvHeads> {
     const NAME: Ident = Ident::new("LocalHeads");

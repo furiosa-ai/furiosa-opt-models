@@ -4,11 +4,13 @@ use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::HeadSpill;
+use super::{BlockTable, HeadSpill, Reach};
+use crate::kernels::attention::full::Pieces;
 use crate::kernels::collective::Shard;
 use crate::kernels::rotary::turn::Tiles;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::tensor::cache::Block;
 
 type Peers = Symbol<Shard<2>>;
 type PairOf<All> = m![All / 512];
@@ -16,6 +18,9 @@ type Fill<All> = m![All % 512 / 256];
 type Heads<All, KvHeads, Groups, Head> = m![KvHeads, Groups, Head / 64, All % 256, Head % 64];
 
 axes![Fills = 256, Two = 2];
+
+/// The bits of the lowest finite FP32 that BF16 holds.
+pub const LOWEST: u32 = 0xff7f_0000;
 
 /// Both chips' heads, by pair of 256-row tiles.
 pub type SharedSpill<Chips, All, KvHeads, Groups, Head> = HbmTensor<
@@ -221,6 +226,33 @@ pub fn add_products<
             Interleave<m![{ R1 }, { R2 }], m![{ Symbol<Ch> } / 8]>,
         >::eights(|pair, ()| pair.zip_add()),
         (earlier.view(), product.view(), ()),
+    )
+}
+
+/// The blocks of span `span` of `Keys` keys, read in place.
+pub(super) fn span_entries<Keys: AxisName, Chips: M + 'static, W: AxisName>(
+    table: &BlockTable<W, Chips>,
+    span: usize,
+) -> HbmTensor<i32, Chips, m![{ Symbol<Keys> } / Block]> {
+    type Spans<W, Keys> = m![{ Symbol<Pieces<Reach<W>, Keys>> }];
+    // SAFETY: nothing writes the table.
+    unsafe {
+        table
+            .view()
+            .relabel::<Chips, m![{ Spans<W, Keys> }, { Symbol<Keys> } / Block]>()
+            .tile::<Spans<W, Keys>, 1, m![{ Spans<W, Keys> } = 1 # ({ Spans<W, Keys> }), { Symbol<Keys> } / Block]>(span)
+            .alias()
+    }
+}
+
+/// Puts the rows of each half head side by side.
+pub fn regroup_rows<Chips: M + 'static, C: M, S: M, E: M, Grouped: M>(
+    device: &mut Device,
+    coded: &DmTensor<f8e4m3, Chips, C, S, E>,
+) -> DmTensor<f8e4m3, Chips, C, S, Grouped> {
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Main) }, (), _>(
+        device,
+        coded.view(),
     )
 }
 

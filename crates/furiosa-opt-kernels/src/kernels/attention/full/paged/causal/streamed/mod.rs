@@ -4,10 +4,13 @@
 //! key-value head. Value channels are followed by ones, whose products carry the softmax mass.
 
 use super::shared::{self, ValueChannels};
-pub use super::shared::{add_products, keep_product, load_peaks, mass, normalize_coded};
+pub use super::shared::{
+    LOWEST, add_products, keep_product, load_peaks, mass, normalize_coded, regroup_rows,
+};
 use super::{BlockTable, HeadSpill, Reach};
 
-use crate::primitives::{Transport, contramap};
+use crate::kernels::attention::full::Pieces;
+use crate::kernels::attention::full::paged::gqa::items::LocalHeads;
 use crate::tensor::cache::{Block, KeyValue};
 use furiosa_opt_std::prelude::*;
 pub use land::{decode_keys, decode_live_values, decode_values, land_queries, land_span};
@@ -35,19 +38,8 @@ pub const DIAGONAL: usize = 1;
 
 pub const HIDDEN: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
-pub const LOWEST: u32 = 0xff7f_0000;
 
-#[derive(Clone, Debug)]
-pub struct ClusterHeads<KvHeads>(PhantomData<KvHeads>);
-
-impl<KvHeads: AxisName> AxisName for ClusterHeads<KvHeads> {
-    const NAME: Ident = Ident::new("ChunkClusterHeads");
-    const SIZE: usize = {
-        let half = KvHeads::SIZE.div_ceil(2);
-        if half < 4 { half } else { 4 }
-    };
-}
-
+pub type ClusterHeads<KvHeads> = LocalHeads<KvHeads>;
 pub type PerCluster<KvHeads> = Symbol<ClusterHeads<KvHeads>>;
 
 #[derive(Clone, Debug)]
@@ -74,40 +66,10 @@ impl<KvHeads: AxisName> AxisName for Keys<KvHeads> {
     const SIZE: usize = Queries::<KvHeads>::SIZE;
 }
 
-#[derive(Clone, Debug)]
-pub struct QueryBlocks<Q, KvHeads>(PhantomData<(Q, KvHeads)>);
-
-impl<Q: AxisName, KvHeads: AxisName> AxisName for QueryBlocks<Q, KvHeads> {
-    const NAME: Ident = Ident::new("ChunkQueryBlocks");
-    const SIZE: usize = {
-        assert!(Q::SIZE.is_multiple_of(Queries::<KvHeads>::SIZE));
-        Q::SIZE / Queries::<KvHeads>::SIZE
-    };
-}
-
-#[derive(Clone, Debug)]
-pub struct Spans<KvHeads, W>(PhantomData<(KvHeads, W)>);
-
-impl<KvHeads: AxisName, W: AxisName> AxisName for Spans<KvHeads, W> {
-    const NAME: Ident = Ident::new("ChunkSpans");
-    const SIZE: usize = {
-        let keys = Reach::<W>::SIZE;
-        assert!(keys.is_multiple_of(Keys::<KvHeads>::SIZE));
-        keys / Keys::<KvHeads>::SIZE
-    };
-}
+pub type QueryBlocks<Q, KvHeads> = Pieces<Q, Queries<KvHeads>>;
+pub type Spans<KvHeads, W> = Pieces<Reach<W>, Keys<KvHeads>>;
 
 pub type Channels<Head> = ValueChannels<Head, 32>;
-
-pub fn regroup_rows<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
-    device: &mut Device,
-    coded: &Coded<Chips, KvHeads, Groups, Head>,
-) -> Grouped<Chips, KvHeads, Groups, Head> {
-    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Main) }, (), _>(
-        device,
-        coded.view(),
-    )
-}
 
 pub fn store_rows<
     Chips: M + 'static,
