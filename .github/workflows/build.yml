@@ -292,7 +292,7 @@ jobs:
           echo '3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  '"$RUNNER_TEMP/cargo-about.tar.gz" | sha256sum --check
           tar --extract --gzip --file "$RUNNER_TEMP/cargo-about.tar.gz" --directory "$RUNNER_TEMP/cargo-about/archive"
           install -m 0755 "$RUNNER_TEMP/cargo-about/archive/cargo-about-0.9.3-x86_64-unknown-linux-musl/cargo-about" "$RUNNER_TEMP/cargo-about/bin/cargo-about"
-          echo "$RUNNER_TEMP/cargo-about/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/cargo-about/bin:$PATH"
           scripts/update-third-party-licenses.sh --check
 
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
