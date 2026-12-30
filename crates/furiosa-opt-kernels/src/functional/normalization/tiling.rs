@@ -28,11 +28,6 @@ pub(crate) const fn whole<T: M, E: M>() -> usize {
     }
 }
 
-/// Rows of the last tile, the only one that may be partial.
-pub(crate) const fn last<T: M, E: M>() -> usize {
-    T::SIZE - whole::<T, E>() * capacity::<E>()
-}
-
 /// Slices a row of `width` features spans in a norm over HBM rows that keeps `vectors` feature
 /// vectors and two row scalars in registers: the fewest, four or more, of whole 16-feature packets.
 pub(crate) const fn parts(width: usize, vectors: usize) -> usize {

@@ -21,7 +21,6 @@ use crate::functional::embedding::gather::Gather;
 use crate::functional::embedding::scatter::Scatter;
 use crate::functional::linear::{Affine, Linear, fp8, output, query};
 use crate::functional::normalization::RmsNorm;
-use crate::functional::normalization::span::Tiled;
 use crate::functional::rotary::Rotary;
 use crate::models::decoder;
 use crate::models::decoder::{
@@ -152,11 +151,6 @@ pub const QWEN3_8B: Config = Config {
     windows: 80,
     ..QWEN3_4B
 };
-
-impl<const C: Config> Tiled for Hidden<C> {
-    type Capacity = live::Rows<126>;
-    type Last = live::Rows<4>;
-}
 
 /// `rms_norm_eps` 1e-6, as the bits of the FP32 nearest to it.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;

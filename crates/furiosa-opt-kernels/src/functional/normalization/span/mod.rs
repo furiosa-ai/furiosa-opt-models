@@ -1,6 +1,6 @@
 use furiosa_opt_std::prelude::*;
 
-use super::tiling::{capacity, last};
+use super::tiling::capacity;
 use crate::Module;
 use crate::functional::normalization::rms_norm::share;
 use crate::functional::normalization::{FeatureSlices, Offset, Part};
@@ -31,18 +31,9 @@ type Half = m![Span % (Span / 2)];
 const FEW: usize = 8;
 type Few = m![{ Half } = { FEW }];
 
-/// A width whose norm runs a cluster's half of a span in tiles of `Capacity` rows, then a last one
-/// of `Last` rows: the rows its vector registers hold, which the norm checks.
-pub(crate) trait Tiled: AxisName {
-    type Capacity;
-    type Last;
-}
-
 /// A norm whose gain is in HBM writes it to DM for each span it normalizes.
-impl<Width, R: AxisName, const EPSILON: usize, const CAPACITY: usize, const LAST: usize>
-    Module<&Live<Owned<Width, Span>, R>> for super::RmsNorm<Width, EPSILON, Chip>
-where
-    Width: Tiled<Capacity = Rows<CAPACITY>, Last = Rows<LAST>>,
+impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
+    for super::RmsNorm<Width, EPSILON, Chip>
 {
     type Output = Live<Owned<Width, Span>, R>;
 
@@ -53,11 +44,8 @@ where
 }
 
 /// The live rows of each cluster's half of a span, capped at the half; the norm keeps them.
-impl<Width, R: AxisName, const EPSILON: usize, const CAPACITY: usize, const LAST: usize>
-    Module<&Live<Owned<Width, Span>, R>>
+impl<Width: AxisName, R: AxisName, const EPSILON: usize> Module<&Live<Owned<Width, Span>, R>>
     for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
-where
-    Width: Tiled<Capacity = Rows<CAPACITY>, Last = Rows<LAST>>,
 {
     type Output = Live<Owned<Width, Span>, R>;
 
@@ -70,15 +58,12 @@ impl<Width: AxisName, const EPSILON: usize>
     super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
 {
     /// Use the eight-row tile only for a pure decode launch with at most eight live rows.
-    pub(crate) fn normalize_span<R: AxisName, const CAPACITY: usize, const LAST: usize>(
+    pub(crate) fn normalize_span<R: AxisName>(
         &self,
         context: &mut Device,
         rows: &Live<Owned<Width, Span>, R>,
         short_decode: bool,
-    ) -> Live<Owned<Width, Span>, R>
-    where
-        Width: Tiled<Capacity = Rows<CAPACITY>, Last = Rows<LAST>>,
-    {
+    ) -> Live<Owned<Width, Span>, R> {
         let reach = reach::<Span>(rows.rows());
         let gain: VrfTensor<f32, Chip, m![Span / (Span / 2)], FeatureSlices<Width>, Offset<Width>> =
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -155,7 +140,13 @@ impl<Width: AxisName, const EPSILON: usize>
         if short_decode {
             kernel::normalize::<FEW, _, _, _, _>(context, input, &mut output, 0, reach);
         } else {
-            tiles::<Width, CAPACITY, LAST>(context, input, &mut output, reach);
+            // A tile's length is a constant parameter, so each capacity a width can have is an arm.
+            const { assert!(matches!(capacity::<Offset<Width>>(), 125 | 126)) };
+            if const { capacity::<Offset<Width>>() == 126 } {
+                tiles::<Width, 126, 4>(context, input, &mut output, reach);
+            } else {
+                tiles::<Width, 125, 6>(context, input, &mut output, reach);
+            }
         }
         rows.with(output)
     }
@@ -182,10 +173,7 @@ fn tiles<Width: AxisName, const CAPACITY: usize, const LAST: usize>(
     output: &mut Owned<Width, Span>,
     reach: usize,
 ) {
-    const {
-        assert!(CAPACITY == capacity::<Offset<Width>>());
-        assert!(LAST == last::<Half, Offset<Width>>());
-    };
+    const { assert!(LAST <= CAPACITY && (Half::SIZE - LAST).is_multiple_of(CAPACITY)) };
     #[unroll]
     for tile in 0..const { (Half::SIZE - LAST) / CAPACITY } {
         let start = tile * CAPACITY;
@@ -214,36 +202,6 @@ mod tests {
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
-
-    impl Tiled for Hidden<1024> {
-        type Capacity = Rows<126>;
-        type Last = Rows<4>;
-    }
-
-    impl Tiled for Hidden<2048> {
-        type Capacity = Rows<126>;
-        type Last = Rows<4>;
-    }
-
-    impl Tiled for Hidden<2560> {
-        type Capacity = Rows<126>;
-        type Last = Rows<4>;
-    }
-
-    impl Tiled for Hidden<4096> {
-        type Capacity = Rows<126>;
-        type Last = Rows<4>;
-    }
-
-    impl Tiled for Hidden<5120> {
-        type Capacity = Rows<125>;
-        type Last = Rows<6>;
-    }
-
-    impl Tiled for Hidden<6656> {
-        type Capacity = Rows<125>;
-        type Last = Rows<6>;
-    }
 
     type Stored<W> = HbmTensor<bf16, Chip, Blocked<W, Span>>;
 
