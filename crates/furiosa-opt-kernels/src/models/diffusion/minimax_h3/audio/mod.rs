@@ -172,8 +172,8 @@ pub type Head<C = Chips, X = Dram> = WaveformHead<
     Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
 >;
 
-/// Stereo latent rows, 207 live out of 208 allocated rows per channel.
-pub type Input<C = Chips> = crate::functional::convolution::input::Rows<Latent, C>;
+/// Stereo latent channels, 207 live samples out of 208 allocated in each.
+pub type Input<C = Chips> = crate::functional::convolution::input::Channels<Latent, C>;
 
 /// Stereo waveform, 165,600 live samples per channel in a 166,400-sample envelope.
 /// Consumers trim each channel to `Samples::SAMPLES`, rather than concatenate padding as audio.

@@ -1,7 +1,7 @@
 //! Audio decoding on the pipeline's four-chip device.
 //!
-//! The host adapter packs channel-major latents into time-major rows, launches the complete
-//! decoder once and trims waveform padding per channel. Numerical work stays in the Module tree.
+//! The host adapter pads each latent channel to its allocation, launches the complete decoder
+//! once and trims waveform padding per channel. Numerical work stays in the Module tree.
 
 use super::occupied;
 use crate::Error;
@@ -14,7 +14,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chip
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_std::prelude::*;
 
-/// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
+/// Contiguous FP32 architecture latents, before allocation padding.
 const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
 
 /// Contiguous FP32 waveform layout returned by `decode`, with allocation padding removed.
@@ -121,19 +121,11 @@ impl Latents {
         })
     }
 
-    fn pack(self) -> HostTensor<f32, m![Stereo, { Symbol<audio::Latent> }, Channels]> {
-        let mut rows = vec![0.0_f32; Stereo::SIZE * audio::Latent::SIZE * Channels::SIZE];
-        for batch in 0..Stereo::SIZE {
-            for time in 0..audio::Latent::SAMPLES {
-                for channel in 0..Channels::SIZE {
-                    let source = (batch * Channels::SIZE + channel) * audio::Latent::SAMPLES + time;
-                    let destination =
-                        (batch * audio::Latent::SIZE + time) * Channels::SIZE + channel;
-                    rows[destination] = self.values[source];
-                }
-            }
-        }
-        HostTensor::from_vec(rows)
+    /// Each channel's samples, then one zero.
+    fn pack(self) -> HostTensor<f32, m![Stereo, Channels, { Symbol<audio::Latent> }]> {
+        let channels = self.values.chunks_exact(audio::Latent::SAMPLES);
+        let padding = [0.0; audio::Latent::SIZE - audio::Latent::SAMPLES];
+        HostTensor::from_vec(channels.flat_map(|channel| channel.iter().copied().chain(padding)))
     }
 }
 
@@ -141,7 +133,7 @@ impl Latents {
 mod tests {
     use super::*;
 
-    /// Channel-major latents pack time-major with a zeroed last row; other layouts are refused.
+    /// Each channel keeps its samples and gains a zero; other layouts are refused.
     #[test]
     fn preserves_audio_latents() {
         let values: Vec<f32> = (0..INPUT_SHAPE.into_iter().product::<usize>())
@@ -158,8 +150,8 @@ mod tests {
             .pack()
             .into_vec();
         assert_eq!(
-            [0, 1, 32, 6624, 6656, 6657].map(|index| rows[index]),
-            [0., 207., 1., 0., 6624., 6831.]
+            [0, 206, 207, 208, 6656, 13311].map(|index| rows[index]),
+            [0., 206., 0., 207., 6624., 0.]
         );
         for (shape, dtype) in [
             ([2, 32, 208], Dtype::F32),
