@@ -69,9 +69,7 @@ where
     let standardize = |device: &mut Device,
                        rows: &Tile<D, R, W, VECTORS, Chips>,
                        normalized: &mut Tile<bf16, R, W, VECTORS, Chips>| {
-        // SAFETY: a slice holds its part of one row.
-        let (rows, normalized) =
-            unsafe { (rows.view().reshape(), normalized.view_mut().reshape()) };
+        let (rows, normalized) = (rows.view().relabel(), normalized.view_mut().relabel());
         standardize::<{ Tu::Main }, D, W, _, _, _, m![1], _>(
             device,
             rows,

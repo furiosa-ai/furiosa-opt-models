@@ -52,8 +52,9 @@ pub(crate) fn scale_elements<
     for index in 0..S::SIZE / Window::<S>::SIZE {
         let input = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
             device,
-            // SAFETY: flattening keeps the element order.
-            unsafe { input.view().reshape::<Chips, m![{ Width<S> }]>() }
+            input
+                .view()
+                .relabel::<Chips, m![{ Width<S> }]>()
                 .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
         );
         let scale = contramap::<
@@ -79,8 +80,7 @@ pub(crate) fn scale_elements<
             ),
         );
     }
-    // SAFETY: flattening preserves the contiguous element order.
-    unsafe { result.reshape() }
+    result.relabel()
 }
 
 /// The FP32 elementwise product of one launch's rows in feature slices, rounded once to BF16, both

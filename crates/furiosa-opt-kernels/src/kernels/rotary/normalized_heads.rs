@@ -59,29 +59,23 @@ pub(crate) fn rotate_normalized_heads<
     type FactorView<H> = m![OutputHalf, Half = 1 #{!} 2, { HalfWidth<H> }];
     type Rotated<N, H> = m![{ Local<N> }, OutputHalf, { HalfWidth<H> }];
     let mut values = DmTensor::<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>>::new();
-    // SAFETY: each norm feature slice holds a contiguous feature chunk. Splitting
-    // the feature-slice axis into rotary halves keeps the physical order.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
-            unsafe {
-                input.view().reshape::<
+            input.view().relabel::<
                     Chips,
                     crate::kernels::normalization::Cluster,
                     m![{ m![Half, { HalfWidth<Head> } / ({ Symbol<crate::kernels::normalization::Chunk<Head>> })] } # 256],
                     m![N, R, { HalfWidth<Head> } % ({ Symbol<crate::kernels::normalization::Chunk<Head>> })],
-                >()
-            },
+                >(),
             values.view_mut(),
         ),
     );
     let mut factors: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Factors<Head>> = DmTensor::new();
     let mut land = |device: &mut Device, data: &CoefficientRows<R, Head, Chips>, half| {
-        // SAFETY: each coefficient row is its two output halves in order.
-        let data = unsafe {
-            data.view()
-                .reshape::<Chips, m![R, OutputHalf, { HalfWidth<Head> }]>()
-        };
+        let data = data
+            .view()
+            .relabel::<Chips, m![R, OutputHalf, { HalfWidth<Head> }]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -124,9 +118,7 @@ pub(crate) fn rotate_normalized_heads<
         >::eights(|halves, ()| halves.narrow().zip_add().widen()),
         products.view(),
     );
-    // SAFETY: the two output halves have the same in-slice order as a full head.
-    let output =
-        unsafe { output.reshape::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>() };
+    let output = output.relabel::<Chips, Groups<R>, Lanes<R, N>, m![{ Local<N> }, Head]>();
     contramap::<HbmTensor<bf16, Chips, m![R, N, Head]>, { Transport::Tdma }, (), _>(device, &output)
 }
 

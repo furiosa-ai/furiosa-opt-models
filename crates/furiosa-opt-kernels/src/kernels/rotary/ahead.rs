@@ -49,8 +49,7 @@ pub(crate) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
                  coefficients: &CoefficientRows<R, Head, Chips>,
                  at: usize,
                  landed: &mut LandedTable<Width, Head, Chips>| {
-        // SAFETY: the checked interval stays in R; each tile is one complete row group.
-        contramap::<_, { Transport::Tdma }, (), _>(device, (unsafe { coefficients.view().reshape::<Chips, m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>() }
+        contramap::<_, { Transport::Tdma }, (), _>(device, (coefficients.view().relabel::<Chips, m![{ tiles::S<R, Width, Head> }, { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>()
         .tile::<m![{ tiles::S<R, Width, Head> }], 1, m![{ tiles::S<R, Width, Head> } = 1 # ({ tiles::S<R, Width, Head> }), { tiles::T<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }]>(at), landed.view_mut()));
     };
     let land = |device: &mut Device, at: usize, landing: &mut Landing<Width, Head, Chips>| {

@@ -132,15 +132,12 @@ where
             && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
             && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
     } {
-        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-        let gate = unsafe {
-            gate.view()
-                .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>()
-        };
-        let up = unsafe {
-            up.view()
-                .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>()
-        };
+        let gate = gate
+            .view()
+            .relabel::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>();
+        let up = up
+            .view()
+            .relabel::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>();
         let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
             DmTensor::new();
         #[unroll]
@@ -201,12 +198,10 @@ where
     }
     type Elements<E> = m![{ Symbol<Flat<E>> }];
     type Runs<E> = m![{ Elements<E> } / ({ Symbol<Run<E>> })];
-    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
-    let gate = unsafe {
-        gate.view()
-            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
-    };
-    let up = unsafe { up.view().reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+    let gate = gate
+        .view()
+        .relabel::<Chips, Cluster, Slice, Elements<Elem>>();
+    let up = up.view().relabel::<Chips, Cluster, Slice, Elements<Elem>>();
     type Values<D, Chips, Cluster, Slice, E> = DmTensor<D, Chips, Cluster, Slice, Elements<E>>;
     let activated = map(
         &mut *device,

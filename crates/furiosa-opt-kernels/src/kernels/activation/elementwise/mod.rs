@@ -76,8 +76,7 @@ impl<S: M + 'static> Window<S> {
             // Padded to a part (eight cells here) rather than to 8: this branch is instantiated for
             // every `S`, and the reshape below asserts equal sizes for each.
             type Padded<S> = m![{ Symbol<Flat<S>> } = 1 # ({ Segment<S> })];
-            // SAFETY: flattening preserves the contiguous element order.
-            let input = unsafe { input.view().reshape::<Chips, m![{ Symbol<Flat<S>> }]>() };
+            let input = input.view().relabel::<Chips, m![{ Symbol<Flat<S>> }]>();
             let input = contramap::<
                 DmTensor<D, Chips, m![1 # 2], m![1 # 256], Padded<S>>,
                 { Transport::Tdma },
@@ -100,15 +99,16 @@ impl<S: M + 'static> Window<S> {
                         .tile::<m![{ Symbol<Flat<S>> }], 1, m![{ Symbol<Flat<S>> } = 1]>(0),
                 ),
             );
-            // SAFETY: flattening preserves the contiguous element order.
-            return unsafe { result.reshape() };
+            return result.relabel();
         }
 
         let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
         for index in 0..S::SIZE / Window::<Width<S>>::SIZE {
             let input = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                unsafe { input.view().reshape::<Chips, m![{ Symbol<Flat<S>> }]>() }
+                input
+                    .view()
+                    .relabel::<Chips, m![{ Symbol<Flat<S>> }]>()
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
             );
             let output = formula(&mut *device, input);
@@ -123,8 +123,7 @@ impl<S: M + 'static> Window<S> {
                 ),
             );
         }
-        // SAFETY: flattening preserves the contiguous element order.
-        unsafe { result.reshape() }
+        result.relabel()
     }
 
     pub(in crate::kernels) fn combine<
@@ -140,14 +139,14 @@ impl<S: M + 'static> Window<S> {
         for index in 0..S::SIZE / Window::<S>::SIZE {
             let lhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                // SAFETY: flattening keeps the element order.
-                unsafe { lhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                lhs.view()
+                    .relabel::<Chips, m![{ Width<S> }]>()
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
             );
             let rhs = contramap::<Rows<D, S, Chips>, { Transport::Tdma }, (), _>(
                 device,
-                // SAFETY: flattening keeps the element order.
-                unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                rhs.view()
+                    .relabel::<Chips, m![{ Width<S> }]>()
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
             );
             let rhs = contramap::<Registers<S, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -174,8 +173,7 @@ impl<S: M + 'static> Window<S> {
                 ),
             );
         }
-        // SAFETY: flattening preserves the contiguous element order.
-        unsafe { result.reshape() }
+        result.relabel()
     }
 }
 

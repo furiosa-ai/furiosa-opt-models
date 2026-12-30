@@ -270,30 +270,24 @@ impl KvScatter {
         // A slice holds one row, whose heads are one run of the cache.
         let mut token: DmTensor<bf16, Chips, m![1 # 2], m![T # 256], m![KeyValue, Heads, Head]> =
             DmTensor::new();
-        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                unsafe {
-                    keys.view()
-                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                        .reshape::<Chips, m![T # R, Heads, Head]>()
-                },
+                keys.view()
+                    .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                    .relabel::<Chips, m![T # R, Heads, Head]>(),
                 token
                     .view_mut()
                     .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(0),
             ),
         );
-        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                unsafe {
-                    values
-                        .view()
-                        .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
-                        .reshape::<Chips, m![T # R, Heads, Head]>()
-                },
+                values
+                    .view()
+                    .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                    .relabel::<Chips, m![T # R, Heads, Head]>(),
                 token
                     .view_mut()
                     .tile::<m![KeyValue], 1, m![KeyValue = 1 #{!} 2, Heads, Head]>(1),
@@ -318,7 +312,7 @@ impl KvScatter {
             slots
                 .view()
                 .tile::<m![SlotsCap], N, m![SlotsCap = { N } # SlotsCap]>(row)
-                .reshape::<Chips, m![T # SlotsCap]>()
+                .relabel::<Chips, m![T # SlotsCap]>()
                 .alias()
         };
         // SAFETY: host slots are distinct within the layer's allocated block range.
@@ -499,8 +493,7 @@ pub fn store_tile<
     (rows, at): (&mut HbmTensor<D, Chips, m![R, S]>, usize),
 ) {
     type T<R, const N: usize> = Symbol<Tile<R, N>>;
-    // SAFETY: the destination's row tile supplies the tile's outer offset.
-    let tile = unsafe { tile.view().reshape::<Chips, m![R % ({ T<R, N> }), S]>() };
+    let tile = tile.view().relabel::<Chips, m![R % ({ T<R, N> }), S]>();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (

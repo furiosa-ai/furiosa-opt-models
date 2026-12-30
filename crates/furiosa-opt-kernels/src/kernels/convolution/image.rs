@@ -54,18 +54,18 @@ pub fn patchify_channels<
 ) -> Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> {
     const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
     let mut rows: Rows<f32, Grid<H, W, PatchHeight, PatchWidth>, Width> = HbmTensor::new();
-    // SAFETY: each patch's cells keep their addresses under the split image axes.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
-        (image.view(), unsafe {
-            rows.view_mut().reshape::<m![1], m![
+        (
+            image.view(),
+            rows.view_mut().relabel::<m![1], m![
                 H / PatchHeight,
                 W / PatchWidth,
                 C,
                 H % PatchHeight,
                 W % PatchWidth
-            ]>()
-        }),
+            ]>(),
+        ),
     );
     rows
 }
@@ -84,19 +84,16 @@ pub fn unpatchify_channels<
 ) -> Image<Channels, Height, Width> {
     const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
     let mut image: Image<Channels, Height, Width> = HbmTensor::new();
-    // SAFETY: as for [`Pack`].
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
-            unsafe {
-                rows.view().reshape::<m![1], m![
-                    Height / PatchHeight,
-                    Width / PatchWidth,
-                    Channels,
-                    Height % PatchHeight,
-                    Width % PatchWidth
-                ]>()
-            },
+            rows.view().relabel::<m![1], m![
+                Height / PatchHeight,
+                Width / PatchWidth,
+                Channels,
+                Height % PatchHeight,
+                Width % PatchWidth
+            ]>(),
             image.view_mut(),
         ),
     );

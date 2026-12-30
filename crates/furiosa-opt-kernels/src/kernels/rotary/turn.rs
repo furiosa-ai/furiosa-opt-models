@@ -39,10 +39,10 @@ pub fn load_first_turns<T: AxisName, C: M, S: M, Chips: M, R: AxisName, Head: Ax
     rows: &HbmTensor<bf16, Chips, m![R, Head]>,
 ) -> FirstTurns<Chips, C, S, T, Head> {
     type All<R, T> = Symbol<Tiles<R, T>>;
-    // SAFETY: a tile is consecutive rows.
     contramap::<FirstTurns<Chips, C, S, T, Head>, { Transport::Tdma }, (), _>(
         device,
-        unsafe { rows.view().reshape::<Chips, m![{ All<R, T> }, T, Head]>() }
+        rows.view()
+            .relabel::<Chips, m![{ All<R, T> }, T, Head]>()
             .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 # ({ All<R, T> }), T, Head]>(0)
             .relabel::<Chips, m![One # ({ All<R, T> }), T, Head]>(),
     )
@@ -53,10 +53,9 @@ pub fn load_turns<F: AxisName, T: AxisName, Chips: M, C: M, S: M, R: AxisName, H
     device: &mut Device,
     rows: &HbmTensor<bf16, Chips, m![R, Head]>,
 ) -> Turns<Chips, C, S, Symbol<F>, T, Head> {
-    // SAFETY: a tile is consecutive rows.
     contramap::<Turns<Chips, C, S, Symbol<F>, T, Head>, { Transport::Tdma }, (), _>(
         device,
-        unsafe { rows.view().reshape::<Chips, m![F, T, Head]>() },
+        rows.view().relabel::<Chips, m![F, T, Head]>(),
     )
 }
 
@@ -82,12 +81,10 @@ pub fn turn<Chips: M, C: M, S: M, F: AxisName, T: AxisName, H: M, Head: AxisName
     for part in 0..2 {
         let low = operand(device, low, (tile, part));
         let high = operand(device, high, (tile, part));
-        // SAFETY: a head is two halves of consecutive channels.
-        let rows = unsafe {
-            x.view()
-                .reshape::<Chips, C, S, m![T % 8, { H }, Half, Head % 64]>()
-        }
-        .tile::<m![T % 8 / 4], 1, m![T % 8 / 4 = 1 # 2, T % 4, { H }, Half, Head % 64]>(part);
+        let rows = x
+            .view()
+            .relabel::<Chips, C, S, m![T % 8, { H }, Half, Head % 64]>()
+            .tile::<m![T % 8 / 4], 1, m![T % 8 / 4 = 1 # 2, T % 4, { H }, Half, Head % 64]>(part);
         type Place<T, H, Head> = m![T % 8 / 4 = 1 #{!} 2, T % 4, { H }, Turned, Head % 64];
         zip_with(
             &mut *device,
@@ -131,8 +128,7 @@ pub fn turn_by_products<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName>
     let mut factors: DmTensor<bf16, Chips, C, S, m![R % 8, Turned, Half, Head % 64]> =
         DmTensor::new();
     let mut land = |device: &mut Device, rows: &HbmTensor<bf16, Chips, m![R, Head]>, half| {
-        // SAFETY: a row's coefficients are two halves of consecutive channels.
-        let rows = unsafe { rows.view().reshape::<Chips, m![R, Turned, Head % 64]>() };
+        let rows = rows.view().relabel::<Chips, m![R, Turned, Head % 64]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -166,12 +162,10 @@ pub fn turn_by_products<Chips: M, C: M, S: M, R: AxisName, H: M, Head: AxisName>
                 R % 8 / 4 = 1 # 2, R % 4, Turned, Half, Head % 64
             ]>(part),
         );
-        // SAFETY: a head is two halves of consecutive channels.
-        let rows = unsafe {
-            x.view()
-                .reshape::<Chips, C, S, m![R % 8, { H }, Half, Head % 64]>()
-        }
-        .tile::<m![R % 8 / 4], 1, m![R % 8 / 4 = 1 # 2, R % 4, { H }, Half, Head % 64]>(part);
+        let rows = x
+            .view()
+            .relabel::<Chips, C, S, m![R % 8, { H }, Half, Head % 64]>()
+            .tile::<m![R % 8 / 4], 1, m![R % 8 / 4 = 1 # 2, R % 4, { H }, Half, Head % 64]>(part);
         let products = map(
             &mut *device,
             Map::<
@@ -216,8 +210,7 @@ pub fn store_queries<
     at: usize,
 ) {
     type All<R, T> = Symbol<Tiles<R, T>>;
-    // SAFETY: a tile is consecutive rows, and slices hold the heads in order.
-    let to = unsafe { to.view_mut().reshape::<Chips, m![{ All<R, T> }, T, { C }, { B }, Leading, Head]>() }
+    let to = to.view_mut().relabel::<Chips, m![{ All<R, T> }, T, { C }, { B }, Leading, Head]>()
         .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 #{!} ({ All<R, T> }), T, { C }, { B }, Leading, Head]>(at);
     // SAFETY: the selected heads are the first two of three.
     contramap::<_, { Transport::Tdma }, (), _>(
@@ -252,12 +245,10 @@ pub fn store_cluster<
     at: usize,
 ) {
     type All<R, T> = Symbol<Tiles<R, T>>;
-    // SAFETY: a tile is consecutive rows, and block `b` holds head `b`.
-    let to = unsafe {
-        to.view_mut()
-            .reshape::<Chips, m![{ All<R, T> }, T, { B }, Head]>()
-    }
-    .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 #{!} ({ All<R, T> }), T, { B }, Head]>(at);
+    let to = to
+        .view_mut()
+        .relabel::<Chips, m![{ All<R, T> }, T, { B }, Head]>()
+        .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 #{!} ({ All<R, T> }), T, { B }, Head]>(at);
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
@@ -274,14 +265,11 @@ fn operand<Chips: M, C: M, S: M, F: AxisName, T: AxisName, Head: AxisName>(
     turns: &Turns<Chips, C, S, Symbol<F>, T, Head>,
     (tile, part): (usize, usize),
 ) -> VrfTensor<f32, Chips, C, S, m![T % 4, Turned, Head % 64]> {
-    // SAFETY: a row's coefficients are two halves of consecutive channels.
-    let turns = unsafe {
-        turns
-            .view()
-            .reshape::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
-    }
-    .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
-    .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
+    let turns = turns
+        .view()
+        .relabel::<Chips, C, S, m![F, T % 8, Turned, Head % 64]>()
+        .tile::<m![F], 1, m![F = 1 # F, T % 8, Turned, Head % 64]>(tile)
+        .tile::<m![T % 8 / 4], 1, m![F = 1 # F, T % 8 / 4 = 1 # 2, T % 4, Turned, Head % 64]>(part);
     type Order<T, Head> = Packets<
         m![T % 4, Turned, Head % 64 / 8],
         m![Head % 8],

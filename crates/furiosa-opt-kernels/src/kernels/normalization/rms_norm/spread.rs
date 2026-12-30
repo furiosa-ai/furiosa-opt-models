@@ -105,8 +105,7 @@ where
             ),
             rows.view(),
         );
-        // SAFETY: every slice of a row holds the same statistic.
-        let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = unsafe { mean.reshape() };
+        let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = mean.relabel();
         let inverse = map(
             &mut *device,
             Map::<

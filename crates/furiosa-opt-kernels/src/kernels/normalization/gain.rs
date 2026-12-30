@@ -84,8 +84,7 @@ pub(crate) fn normalize_rows<
     type Batched<Rows, Width> = m![Rows / ({ Batch<Rows> }), { Batch<Rows> }, Width];
     let mut output: HbmTensor<bf16, Chips, Batched<Rows, Width>> = HbmTensor::new();
     for at in 0..<m![Rows / ({ Batch<Rows> })] as M>::SIZE {
-        // SAFETY: the batches split the rows in order.
-        let rows = unsafe { input.view().reshape::<Chips, Batched<Rows, Width>>() };
+        let rows = input.view().relabel::<Chips, Batched<Rows, Width>>();
         let rows = contramap::<Spread<Width, Tile<Rows, 128>, Chips>, { Transport::Tdma }, (), _>(
             device,
             rows.tile::<m![Rows / ({ Batch<Rows> })], 1, m![

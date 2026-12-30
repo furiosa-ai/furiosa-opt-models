@@ -568,8 +568,7 @@ where
         _,
     >(device, &input);
     let heads: DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
-            // SAFETY: a head is its two halves in order.
-            unsafe { heads.reshape() };
+        heads.relabel();
     let mut prefix: DmTensor<
         bf16,
         Chip,
@@ -711,12 +710,10 @@ where
         HeadSlices<Heads>,
         m![Half, {Symbol<Row<Head>>} = (Rotated / 2)],
     > = unsafe { output.reshape() };
-    // SAFETY: join the existing consecutive halves without changing their scalar type.
-    let heads: HeadTile<Heads, Head, bf16, Chip> = unsafe { heads.reshape() };
+    let heads: HeadTile<Heads, Head, bf16, Chip> = heads.relabel();
     let heads = <bf16 as ConvertTo<Out>>::convert_to(device, heads);
-    // SAFETY: recover the same consecutive halves after element conversion.
     let mut heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Half, {Symbol<Row<Head>>}]> =
-        unsafe { heads.reshape() };
+        heads.relabel();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
@@ -730,9 +727,7 @@ where
                 ]>(0),
         ),
     );
-    let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> =
-            // SAFETY: a head is its two halves in order.
-            unsafe { heads.reshape() };
+    let heads: DmTensor<Out, Chip, Cluster, HeadSlices<Heads>, m![Head]> = heads.relabel();
     contramap::<HbmTensor<Out, Chip, m![{ Heads }, Head]>, { Transport::Tdma }, (), _>(
         device, &heads,
     )
@@ -1083,7 +1078,6 @@ pub(crate) fn rotate_intra<
     let load_table = |device: &mut Device,
                       table: &CoefficientRows<Cap, Head, Chips>|
      -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
-        // SAFETY: `Cap` divides by `RowElem::Tile` and each head splits into two equal halves.
         let raw = contramap::<
             DmTensor<bf16, Chips, C, S, m![{ RowElem }, OutputHalf, { Symbol<Row<Head>> }]>,
             { Transport::Tdma },
@@ -1091,23 +1085,22 @@ pub(crate) fn rotate_intra<
             _,
         >(
             device,
-            unsafe {
-                table.view().reshape::<Chips, m![
+            table
+                .view()
+                .relabel::<Chips, m![
                     { CapTiles<Cap, RowElem> },
                     { TileAxis<RowElem> },
                     OutputHalf,
                     { Symbol<Row<Head>> }
                 ]>()
-            }
-            .tile::<CapTiles<Cap, RowElem>, 1, m![
-                { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }),
-                { TileAxis<RowElem> },
-                OutputHalf,
-                { Symbol<Row<Head>> }
-            ]>(row_tile),
+                .tile::<CapTiles<Cap, RowElem>, 1, m![
+                    { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }),
+                    { TileAxis<RowElem> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(row_tile),
         );
-        // SAFETY: `OutputHalf * Row<Head> == Head` in contiguous element order.
-        unsafe { raw.reshape() }
+        raw.relabel()
     };
     let low_dm = load_table(device, low_table);
     let high_dm = load_table(device, high_table);
@@ -1134,24 +1127,18 @@ where
     type Tiles<RowElem, Head> = m![{ FlatRows<RowElem> } / ({ Step<RowElem, Head> })];
     type Chunk<RowElem, Head> = m![{ FlatRows<RowElem> } % ({ Step<RowElem, Head> })];
 
-    // SAFETY: flattening preserves contiguous row order and splits each head into halves.
-    let low_dm = unsafe {
-        low_dm.reshape::<
+    let low_dm = low_dm.relabel::<
         Chips,
         C,
         S,
         m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
-    >()
-    };
-    // SAFETY: as the low coefficients.
-    let high_dm = unsafe {
-        high_dm.reshape::<
+    >();
+    let high_dm = high_dm.relabel::<
         Chips,
         C,
         S,
         m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
-    >()
-    };
+    >();
     let stage_chunk = |device: &mut Device,
                        rows: DmTensorView<
         '_,
@@ -1181,15 +1168,12 @@ where
             _,
         >(device, rows)
     };
-    // SAFETY: a head is its two halves in order.
-    let halves = unsafe {
-        input.view().reshape::<
+    let halves = input.view().relabel::<
         Chips,
         C,
         S,
         m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
-    >()
-    };
+    >();
     let mut output: DmTensor<
         bf16,
         Chips,

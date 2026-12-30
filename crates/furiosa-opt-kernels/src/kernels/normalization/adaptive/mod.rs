@@ -128,12 +128,11 @@ pub(crate) fn store<R: AxisName, W: AxisName, X: M>(
     rows: &mut Rows<R, W, X>,
     at: usize,
 ) {
-    // SAFETY: the tiles split the rows in order; every cell keeps its address.
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
             tile.view(),
-            unsafe { rows.view_mut().reshape::<X, Banded<R, W>>() }.tile::<m![
+            rows.view_mut().relabel::<X, Banded<R, W>>().tile::<m![
                 { Symbol<Strips<R>> }
             ], 1, m![
                 { Symbol<Strips<R>> } = 1 #{!} ({ Symbol<Strips<R>> }),

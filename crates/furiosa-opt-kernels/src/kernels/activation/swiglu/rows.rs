@@ -211,13 +211,9 @@ pub(crate) fn gate_prefix<I: AxisName, R: AxisName, B: AxisName, Chips: M>(
 fn tiled<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
     input: &HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
 ) -> Tiled<'_, I, R, U, Chips> {
-    // SAFETY: a packed row is its gate features followed by its up features, and the tiles split
-    // the rows in order.
-    unsafe {
-        input
-            .view()
-            .reshape::<Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>()
-    }
+    input
+        .view()
+        .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>()
 }
 
 /// Writes the gate and up halves of tile `at` of `rows` to `gate` and `up`.
@@ -258,12 +254,9 @@ fn store<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
     output: &mut HbmTensor<bf16, Chips, m![R, I]>,
     at: usize,
 ) {
-    // SAFETY: the tiles split the rows in order.
-    let rows = unsafe {
-        output
-            .view_mut()
-            .reshape::<Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>()
-    };
+    let rows = output
+        .view_mut()
+        .relabel::<Chips, m![{ Ts<R, U> }, { T<R, U> }, I]>();
     contramap::<_, { Transport::Tdma }, (), _>(device, (product.view(), rows.tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 #{!} ({ Ts<R, U> }), { T<R, U> }, I]>(
             at,
         )));
