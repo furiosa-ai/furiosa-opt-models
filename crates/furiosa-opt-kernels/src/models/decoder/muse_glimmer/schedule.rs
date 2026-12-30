@@ -20,7 +20,7 @@ use crate::functional::attention::gqa::tile::{self, History, Pass};
 use crate::functional::linear::fp8::rows::{self as projection, Landed, Projected, Quantized};
 use crate::functional::normalization::{self, Centered, Gain};
 use crate::functional::rotary::Rotation;
-use crate::functional::rotary::turn::{load_first_turns, turn};
+use crate::functional::rotary::turn::turn_by_products;
 use crate::functional::scalar;
 use crate::models::decoder::gemma4::Layers;
 use crate::models::decoder::rows::{Reads, Together};
@@ -195,8 +195,8 @@ fn layer<Position, Windows: AxisName>(
     let queries = normalize(device, &queries, &norm.epsilon, Some(&scale.0));
     let (queries, keys) = match rotation {
         Some(rotation) => (
-            turned(device, &queries, rotation),
-            turned(device, &keys, rotation),
+            turn_by_products(device, &queries, rotation),
+            turn_by_products(device, &keys, rotation),
         ),
         None => (queries, keys),
     };
@@ -379,20 +379,6 @@ fn normalize<Count: AxisName>(
         Map::<Heads<Count>, Eights>::on(|x| x.narrow().mul(&scale).widen()),
         normed.view(),
     )
-}
-
-/// Heads turned by the rotation of their rows.
-#[inline]
-fn turned<Count: AxisName>(
-    device: &mut Device,
-    heads: &Heads<Count>,
-    rotation: &Rotation<Head, Chip, Batch>,
-) -> Heads<Count> {
-    let low =
-        load_first_turns::<Batch, HeadCluster, HeadSlices<Count>, _, _, _>(device, &rotation.low);
-    let high =
-        load_first_turns::<Batch, HeadCluster, HeadSlices<Count>, _, _, _>(device, &rotation.high);
-    turn(device, heads, (&low, &high), 0)
 }
 
 /// Every live row's key and value in its slot of the cache.
