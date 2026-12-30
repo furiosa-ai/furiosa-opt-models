@@ -107,36 +107,6 @@ impl<Windows: AxisName> Reads<Windows> {
     }
 }
 
-/// Rows `8 * tile..` of a wider launch's operand, sharing its storage.
-fn eight<D: MaterializableScalar, R: AxisName, E: M>(
-    operand: &HbmTensor<D, Chip, m![R, { E }]>,
-    tile: usize,
-) -> HbmTensor<D, Chip, m![Capacity, { E }]> {
-    // SAFETY: a launch only reads its operands, and a tile is eight consecutive rows.
-    unsafe {
-        operand
-            .view()
-            .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { E }]>(tile)
-            .alias::<Chip, m![R % 8, { E }]>()
-            .reshape()
-    }
-}
-
-/// [`eight`] of an operand that holds one value a row.
-fn eight_values<R: AxisName>(
-    operand: &HbmTensor<i32, Chip, m![R]>,
-    tile: usize,
-) -> HbmTensor<i32, Chip, m![Capacity]> {
-    // SAFETY: as `eight`.
-    unsafe {
-        operand
-            .view()
-            .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8]>(tile)
-            .alias::<Chip, m![R % 8]>()
-            .reshape()
-    }
-}
-
 impl<Windows: AxisName, R: AxisName> Reads<Windows, R> {
     /// Rows `8 * tile..`, as the leaves that take a launch of eight read them.
     pub(crate) fn tile(&self, tile: usize) -> Reads<Windows> {
@@ -147,30 +117,6 @@ impl<Windows: AxisName, R: AxisName> Reads<Windows, R> {
             bias: eight::<_, R, m![Windows, Cache]>(&self.bias, tile),
             rest: eight_values(&self.rest, tile),
         }
-    }
-}
-
-/// The ids of rows `8 * tile..` of a wider launch.
-pub(crate) fn ids<R: AxisName>(tokens: &Ids<R>, tile: usize) -> Ids<Capacity> {
-    const { assert!(R::SIZE.is_multiple_of(Capacity::SIZE)) };
-    // SAFETY: whole packets of eight ids are the ids in order, and a launch only reads them.
-    unsafe {
-        let tokens = tokens
-            .view()
-            .reshape::<Chip, m![R]>()
-            .alias::<Chip, m![R]>();
-        eight_values(&tokens, tile).reshape()
-    }
-}
-
-/// Rows `8 * tile..` of a wider launch's rotation.
-pub(crate) fn turns<Rotated: AxisName, R: AxisName>(
-    rotation: &Rotation<Rotated, Chip, R>,
-    tile: usize,
-) -> Rotation<Rotated, Chip, Capacity> {
-    Rotation {
-        low: eight::<_, R, m![Rotated]>(&rotation.low, tile),
-        high: eight::<_, R, m![Rotated]>(&rotation.high, tile),
     }
 }
 
@@ -410,6 +356,60 @@ where
         }
         // SAFETY: a launch's heads are its rows' heads in order.
         unsafe { attended.reshape() }
+    }
+}
+
+/// Rows `8 * tile..` of a wider launch's operand, sharing its storage.
+fn eight<D: MaterializableScalar, R: AxisName, E: M>(
+    operand: &HbmTensor<D, Chip, m![R, { E }]>,
+    tile: usize,
+) -> HbmTensor<D, Chip, m![Capacity, { E }]> {
+    // SAFETY: a launch only reads its operands, and a tile is eight consecutive rows.
+    unsafe {
+        operand
+            .view()
+            .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8, { E }]>(tile)
+            .alias::<Chip, m![R % 8, { E }]>()
+            .reshape()
+    }
+}
+
+/// [`eight`] of an operand that holds one value a row.
+fn eight_values<R: AxisName>(
+    operand: &HbmTensor<i32, Chip, m![R]>,
+    tile: usize,
+) -> HbmTensor<i32, Chip, m![Capacity]> {
+    // SAFETY: as `eight`.
+    unsafe {
+        operand
+            .view()
+            .tile::<m![R / 8], 1, m![R / 8 = 1 # (R / 8), R % 8]>(tile)
+            .alias::<Chip, m![R % 8]>()
+            .reshape()
+    }
+}
+
+/// The ids of rows `8 * tile..` of a wider launch.
+pub(crate) fn ids<R: AxisName>(tokens: &Ids<R>, tile: usize) -> Ids<Capacity> {
+    const { assert!(R::SIZE.is_multiple_of(Capacity::SIZE)) };
+    // SAFETY: whole packets of eight ids are the ids in order, and a launch only reads them.
+    unsafe {
+        let tokens = tokens
+            .view()
+            .reshape::<Chip, m![R]>()
+            .alias::<Chip, m![R]>();
+        eight_values(&tokens, tile).reshape()
+    }
+}
+
+/// Rows `8 * tile..` of a wider launch's rotation.
+pub(crate) fn turns<Rotated: AxisName, R: AxisName>(
+    rotation: &Rotation<Rotated, Chip, R>,
+    tile: usize,
+) -> Rotation<Rotated, Chip, Capacity> {
+    Rotation {
+        low: eight::<_, R, m![Rotated]>(&rotation.low, tile),
+        high: eight::<_, R, m![Rotated]>(&rotation.high, tile),
     }
 }
 

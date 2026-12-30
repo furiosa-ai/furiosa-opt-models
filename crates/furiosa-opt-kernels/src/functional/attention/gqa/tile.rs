@@ -68,6 +68,12 @@ pub(crate) struct Landed<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head:
 
 type At<R> = m![R / 16 = 1 # (R / 16)];
 
+/// What each shard's keys give: its part of the values, and the log-sum-exp that weighs it.
+type Part<R, KvHeads, Groups, Head, const SCALE: usize> = (
+    shard::Partial<Shard<R, KvHeads, Groups, Head, SCALE>>,
+    shard::Local<Shard<R, KvHeads, Groups, Head, SCALE>>,
+);
+
 #[inline]
 fn window<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Windows: AxisName>(
     device: &mut Device,
@@ -222,12 +228,6 @@ pub(crate) fn attend<
         },
     )
 }
-
-/// What each shard's keys give: its part of the values, and the log-sum-exp that weighs it.
-type Part<R, KvHeads, Groups, Head, const SCALE: usize> = (
-    shard::Partial<Shard<R, KvHeads, Groups, Head, SCALE>>,
-    shard::Local<Shard<R, KvHeads, Groups, Head, SCALE>>,
-);
 
 #[inline]
 fn weigh<R: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>(

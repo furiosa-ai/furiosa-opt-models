@@ -94,9 +94,8 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
             .forward(&mut *device, &rows.tokens);
         let embedded = Gather.forward(&mut *device, (&table.weight.tensor, &offsets));
         let embedded = spread(device, live, &embedded);
-        let mut hidden = first
-            .weight
-            .normalize(&mut *device, &embedded, &first.epsilon);
+        let Rms { weight, epsilon } = first;
+        let mut hidden = weight.normalize(&mut *device, &embedded, epsilon);
         for period in 0..FULL {
             let first = period * RUN;
             let mut heads = land_heads(device, &sliding_layers[first]);
@@ -125,6 +124,14 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Scheduled<ForCausalLM> {
     }
 }
 
+/// The weights that multiply a layer's first rows, as they land.
+struct HeadWeights {
+    keys: Landed<Hidden, KvWidth>,
+    values: Landed<Hidden, KvWidth>,
+    queries: Landed<Hidden, Width>,
+    gate: Landed<Hidden, Width>,
+}
+
 /// What the passes of a group's layers read of their caches.
 fn history<'i, Windows: AxisName>(
     reads: &'i Reads<Windows, Batch>,
@@ -136,14 +143,6 @@ fn history<'i, Windows: AxisName>(
         bias: &reads.bias,
         longest,
     }
-}
-
-/// The weights that multiply a layer's first rows, as they land.
-struct HeadWeights {
-    keys: Landed<Hidden, KvWidth>,
-    values: Landed<Hidden, KvWidth>,
-    queries: Landed<Hidden, Width>,
-    gate: Landed<Hidden, Width>,
 }
 
 #[inline]

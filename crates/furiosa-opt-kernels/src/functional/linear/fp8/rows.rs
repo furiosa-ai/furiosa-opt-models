@@ -314,6 +314,33 @@ type Divisors<I, O, R> = Register<I, O, m![{ Blocks<I> }, R % 8]>;
 /// The scales of a slab's weights in registers.
 type SlabScales<I, O> = Register<I, O, m![{ Carried<I, O> } / 4, { Blocks<I> }, 1 # 8]>;
 
+/// Where eight rows of a slab's outputs go among the outputs.
+type Place<I, O, R> = m![
+    R / 8 = 1 #{!} (R / 8),
+    R % 8,
+    { Slabs<I, O> } = 1 #{!} ({ Slabs<I, O> }),
+    { Carried<I, O> }
+];
+
+/// What a projection's first slab multiplies with, issued before its rows are ready.
+pub(crate) struct Landed<I: AxisName, O: AxisName> {
+    scales: Sliced<f32, I, O, m![{ Pairs<I> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
+    slab: Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]>,
+}
+
+/// Each live row projected as it would be alone.
+pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    live: Live<(), R>,
+    weight: &Weight<I, O>,
+    rows: &Rows<R, I>,
+) -> Rows<R, O> {
+    let rows = Quantized::new(&mut *device, live, rows);
+    let landed = land(&mut *device, weight);
+    let projected = project(&mut *device, live, weight, landed, &rows);
+    store(device, live, &projected)
+}
+
 /// Tile `tile` of `rows` in the registers of the slices that project it.
 #[inline]
 fn fill<I: AxisName, O: AxisName, R: AxisName>(
@@ -413,14 +440,6 @@ fn multiply<I: AxisName, O: AxisName, R: AxisName, E: M>(
     );
 }
 
-/// Where eight rows of a slab's outputs go among the outputs.
-type Place<I, O, R> = m![
-    R / 8 = 1 #{!} (R / 8),
-    R % 8,
-    { Slabs<I, O> } = 1 #{!} ({ Slabs<I, O> }),
-    { Carried<I, O> }
-];
-
 #[inline]
 fn place<'o, I: AxisName, O: AxisName, R: AxisName>(
     output: &'o mut Projected<I, O, R>,
@@ -430,12 +449,6 @@ fn place<'o, I: AxisName, O: AxisName, R: AxisName>(
         .view_mut()
         .tile::<m![R / 8], 1, m![R / 8 = 1 #{!} (R / 8), R % 8, { Outputs<I, O> }]>(tile)
         .tile::<Slabs<I, O>, 1, Place<I, O, R>>(slab)
-}
-
-/// What a projection's first slab multiplies with, issued before its rows are ready.
-pub(crate) struct Landed<I: AxisName, O: AxisName> {
-    scales: Sliced<f32, I, O, m![{ Pairs<I> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
-    slab: Sliced<f8e4m3, I, O, m![{ Carried<I, O> }, { Inputs<I> }]>,
 }
 
 /// Issues the scales and the first slab of `weight`.
@@ -555,19 +568,6 @@ pub(crate) fn store<I: AxisName, O: AxisName, R: AxisName>(
         );
     }
     rows
-}
-
-/// Each live row projected as it would be alone.
-pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
-    device: &mut Device,
-    live: Live<(), R>,
-    weight: &Weight<I, O>,
-    rows: &Rows<R, I>,
-) -> Rows<R, O> {
-    let rows = Quantized::new(&mut *device, live, rows);
-    let landed = land(&mut *device, weight);
-    let projected = project(&mut *device, live, weight, landed, &rows);
-    store(device, live, &projected)
 }
 
 #[cfg(test)]
