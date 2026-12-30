@@ -466,9 +466,7 @@ impl GenerationExecutor for DecoderExecutor {
         let limits = self.limits.input.clone();
         tokio::task::spawn_blocking(move || processor.prepare_prompt(&request, &limits))
             .await
-            .map_err(|error| {
-                ServeError::Internal(format!("prompt tokenization task: {error}"))
-            })?
+            .map_err(|error| ServeError::Internal(format!("prompt tokenization task: {error}")))?
     }
 
     fn external_cache_salt(

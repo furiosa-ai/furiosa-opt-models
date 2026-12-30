@@ -45,10 +45,9 @@ impl ServingEngine {
         input: GenerateInput,
     ) -> Result<Vec<u32>, ServeError> {
         self.ensure_accepting()?;
-        let executor = self
-            .executors(alias)?
-            .generation()
-            .ok_or_else(|| ServeError::Unsupported(format!("model {alias:?} does not support generation")))?;
+        let executor = self.executors(alias)?.generation().ok_or_else(|| {
+            ServeError::Unsupported(format!("model {alias:?} does not support generation"))
+        })?;
         executor.prepare_prompt(input).await
     }
 
@@ -59,10 +58,9 @@ impl ServingEngine {
         tenant: Option<&str>,
         adapter: Option<&str>,
     ) -> Result<String, ServeError> {
-        let executor = self
-            .executors(alias)?
-            .generation()
-            .ok_or_else(|| ServeError::Unsupported(format!("model {alias:?} does not support generation")))?;
+        let executor = self.executors(alias)?.generation().ok_or_else(|| {
+            ServeError::Unsupported(format!("model {alias:?} does not support generation"))
+        })?;
         executor.external_cache_salt(tenant, adapter)
     }
 

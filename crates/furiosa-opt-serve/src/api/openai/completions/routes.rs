@@ -15,7 +15,7 @@ pub(crate) async fn chat_completions(
 /// private route so the public OpenAI Chat Completions schema remains unchanged.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RayChatCompletionRequest {
+pub(crate) struct RayChatCompletionRequest {
     request: ChatCompletionRequest,
     prompt_token_ids: Vec<u32>,
     cache_salt: String,

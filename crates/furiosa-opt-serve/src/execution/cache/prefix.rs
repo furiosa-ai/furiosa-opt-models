@@ -447,7 +447,10 @@ impl PrefixIndex {
             }
             current = node.parent;
         }
-        Ok(Some((candidate.node_id, candidate.namespace.as_ref().clone())))
+        Ok(Some((
+            candidate.node_id,
+            candidate.namespace.as_ref().clone(),
+        )))
     }
 }
 

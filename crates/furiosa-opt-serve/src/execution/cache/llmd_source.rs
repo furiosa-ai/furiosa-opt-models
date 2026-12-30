@@ -263,9 +263,9 @@ fn answer_replay(
     data_parallel_rank: u32,
     profile: EventWireProfile,
 ) -> Result<(), ServeError> {
-    let request = socket.recv_multipart(0).map_err(|error| {
-        ServeError::Transport(format!("receive KV replay request: {error}"))
-    })?;
+    let request = socket
+        .recv_multipart(0)
+        .map_err(|error| ServeError::Transport(format!("receive KV replay request: {error}")))?;
     if request.len() != 3 || !request[1].is_empty() || request[2].len() != 8 {
         return Err(ServeError::InvalidRequest(
             "invalid Dynamo KV replay request frames".into(),
@@ -300,18 +300,12 @@ fn answer_replay(
     };
 
     for batch in batches {
-        let frames = encode_live_message(
-            profile,
-            topic,
-            &batch,
-            data_parallel_rank,
-            publisher_id,
-        )?;
+        let frames = encode_live_message(profile, topic, &batch, data_parallel_rank, publisher_id)?;
         let mut response = vec![identity.clone(), Vec::new()];
         response.extend(frames);
-        socket.send_multipart(response.iter(), 0).map_err(|error| {
-            ServeError::Transport(format!("send KV replay batch: {error}"))
-        })?;
+        socket
+            .send_multipart(response.iter(), 0)
+            .map_err(|error| ServeError::Transport(format!("send KV replay batch: {error}")))?;
     }
     let mut done = vec![identity, Vec::new(), topic.as_bytes().to_vec()];
     done.push(u64::MAX.to_be_bytes().to_vec());
@@ -618,13 +612,12 @@ mod tests {
         snapshot_socket.connect(&snapshot_address).unwrap();
         sleep(Duration::from_millis(100));
 
-        let namespace = CacheNamespace::new("native-scope").with_event_identity(
-            CacheEventIdentity {
+        let namespace =
+            CacheNamespace::new("native-scope").with_event_identity(CacheEventIdentity {
                 model_name: "test-model".into(),
                 llmd_cache_salt: "[\"revision\",\"tenant\"]".into(),
                 llmd_lora_name: None,
-            },
-        );
+            });
         let mut sequence = cache.reserve_sequence(namespace, vec![1, 2, 3, 4]).unwrap();
         sequence.reserve_append(0, &[1, 2, 3, 4]).unwrap();
         sequence.commit_append(0, 4).unwrap();

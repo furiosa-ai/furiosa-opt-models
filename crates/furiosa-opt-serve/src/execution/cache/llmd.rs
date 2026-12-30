@@ -7,8 +7,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    CacheEventIdentity, EventWireProfile, PrefixCacheEvent, PrefixEventBlock,
-    PrefixEventSnapshot, ServeError, events::PrefixEventBatch,
+    CacheEventIdentity, EventWireProfile, PrefixCacheEvent, PrefixEventBlock, PrefixEventSnapshot,
+    ServeError, events::PrefixEventBatch,
 };
 
 const EVENT_MEDIUM: &str = "GPU";
@@ -492,14 +492,7 @@ mod tests {
             token_ids: vec![1, 2],
             block_size: 2,
         });
-        let encoded = encode_batch(
-            1.5,
-            &[event],
-            0,
-            [0x5a; 16],
-            EventWireProfile::Llmd,
-        )
-        .unwrap();
+        let encoded = encode_batch(1.5, &[event], 0, [0x5a; 16], EventWireProfile::Llmd).unwrap();
         let expected = decode_hex(include_str!("../../../testdata/llmd-v1.1-vllm-event.hex"));
         assert_eq!(encoded, expected);
     }
