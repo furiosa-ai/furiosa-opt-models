@@ -135,7 +135,17 @@ mod tests {
             "pipeline_parallel": 2, "chips": [0, 1],
         }))
         .unwrap();
-        let placement = model.resolve_placement().unwrap();
+        assert!(
+            matches!(model.resolve_placement(), Err(ServeError::Unsupported(message))
+            if message == "decoder pipeline parallelism is unsupported by the native model API")
+        );
+        // Configuration rejects PP first; exercise the loader's independent guard directly.
+        let placement = crate::placement::ModelPlacement::decoder(
+            ModelTopology::new(model.tensor_parallel, model.pipeline_parallel).unwrap(),
+            vec![model.chips.clone()],
+            &model.alias,
+        )
+        .unwrap();
         let result = DecoderGroupLoadPlan::resolve(
             &snapshot,
             placement.decoder_topology().unwrap(),
