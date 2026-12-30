@@ -1,6 +1,8 @@
 //! The FP8 block linear of one row: E4M3 codes whose activations quantize at run time in groups
 //! of 128 inputs, each block's sum scaled before the blocks add.
 
+use furiosa_opt_std::prelude::*;
+
 use super::super::projection::{Block, Cluster, Reduced, Slices};
 use super::Vector;
 use crate::Module;
@@ -9,11 +11,8 @@ use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::Along;
-use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, contract, contramap, map, reduce,
-};
+use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
 use crate::tensor::quantization::{BlockScales, Blocks, Quantization, Scaled};
-use furiosa_opt_std::prelude::*;
 
 axes![
     Group = 128, // the inputs of one quantization group, apart from the group they belong to
@@ -88,7 +87,7 @@ impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16
             reduce(
                 &mut *device,
                 Reduce::<
-                    { Monoid::Max },
+                    { ReduceOp::Max },
                     DmTensor<f32, _, _, _, _>,
                     Along<Group, Eighths<I>, Half<I>>,
                 >::on(
@@ -167,7 +166,7 @@ impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16
                         .first()
                         .mul(&activation)
                         .mul1(&scale)
-                        .reduce::<{ Monoid::Sum }, I, Elements<O>, m![(1 # 8) % 4]>()
+                        .reduce::<{ ReduceOp::Sum }, I, Elements<O>, m![(1 # 8) % 4]>()
                         .pad()
                 }),
                 (
@@ -182,7 +181,7 @@ impl<I: AxisName, O: AxisName, Chips: M + 'static> Module<HbmTensorView<'_, bf16
         let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> = reduce(
             &mut *device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 _,
                 reduce::Slices<Packets<m![O % ({ Block<O> })], m![1 # 8], Dense>>,
             >::new(),

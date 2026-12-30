@@ -42,12 +42,12 @@ impl<A, Place> Call<Alone> for (A, Place) {
     }
 }
 
-impl<A, Place, Row> Call<Alone> for (A, Place, Prefix<Row>) {
+impl<A, Place, Row: M> Call<Alone> for (A, Place, Prefix<Row>) {
     type Inputs = A;
-    type Sink = (Place, Prefix<Row>);
+    type Sink = (Place, Leading<Row>);
 
     fn split(self) -> (Self::Inputs, Self::Sink) {
-        (self.0, (self.1, self.2))
+        (self.0, (self.1, Leading::new(self.2.0)))
     }
 }
 
@@ -87,11 +87,11 @@ impl<A, B, Held, Place> Call<Twice> for (A, B, Held, Place) {
     }
 }
 
-impl<A, B, Held, Place, Row> Call<Twice> for (A, B, Held, Place, Prefix<Row>) {
+impl<A, B, Held, Place, Row: M> Call<Twice> for (A, B, Held, Place, Prefix<Row>) {
     type Inputs = (A, B, Held);
-    type Sink = (Place, Prefix<Row>);
+    type Sink = (Place, Leading<Row>);
 
     fn split(self) -> (Self::Inputs, Self::Sink) {
-        ((self.0, self.1, self.2), (self.3, self.4))
+        ((self.0, self.1, self.2), (self.3, Leading::new(self.4.0)))
     }
 }

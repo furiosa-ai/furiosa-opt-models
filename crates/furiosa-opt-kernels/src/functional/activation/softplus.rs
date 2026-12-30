@@ -1,12 +1,12 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
-use super::elementwise::{Elements, Registers, Rows, Stored, Window};
-use crate::Module;
+use furiosa_opt_std::prelude::*;
 
+use super::elementwise::{Elements, Registers, Rows, Window};
+use crate::Module;
 use crate::primitives::hardware::ve::Own;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
@@ -15,7 +15,9 @@ const THRESHOLD: f32 = 20.0;
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Softplus;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Softplus {
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
+    Module<&HbmTensor<D, Chips, S>> for Softplus
+{
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `max(log(1 + exp(min(x, 20))), x)` in FP32, in three DM round trips; the log

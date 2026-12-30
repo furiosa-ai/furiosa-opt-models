@@ -9,8 +9,8 @@ use furiosa_opt_kernels::primitives::hardware::ve::{Dense, Packets, Turned};
 use furiosa_opt_kernels::primitives::reduce::{Across, Along, Down, Slices};
 use furiosa_opt_kernels::primitives::zip_with::{Interleave, Unzip};
 use furiosa_opt_kernels::primitives::{
-    Contract, Keyed, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap, flat_map, map,
-    reduce, scan, zip_with,
+    Contract, Keyed, Map, Reduce, Transport, ZipWith, contract, contramap, flat_map, map, reduce,
+    scan, zip_with,
 };
 use furiosa_opt_kernels::tests::open;
 use furiosa_opt_std::prelude::*;
@@ -100,7 +100,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
         contramap::<Vrf<f32, m![Value]>, { Transport::Direct(Tu::Sub) }, (), _>(device, first);
     let scaled = zip_with(
         device,
-        ZipWith::<Whole<f32>>::on(|x, held| x.fma_neg_scale(held, 0.5)),
+        ZipWith::<Whole<f32>>::on(|x, held| x.mul_add(-0.5, held)),
         (a.view(), &held),
     );
     let summed = zip_with(
@@ -113,7 +113,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     let means = reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             Dm<f32, m![Row]>,
             Along<Value, ByRow, m![Row], Turned<m![Row / 2], m![Row % 2]>>,
         >::on(
@@ -141,7 +141,7 @@ fn floats(device: &mut Device, left: &Table<bf16>, right: &Table<bf16>) -> Float
     >(device, floor.view());
     let peaks = reduce(
         device,
-        Reduce::<{ Monoid::Max }, Peaks, Across<m![Owner], Key>>::on(
+        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![Owner], Key>>::on(
             |x| x.mul(0.5),
             |peak| peak.pad().max(&floor),
         ),
@@ -274,7 +274,7 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
     );
     let sums = reduce(
         device,
-        Reduce::<{ Monoid::Sum }, Dm<f32, m![Row]>, Along<Value, ByRow, m![Row], Dense>>::on(
+        Reduce::<{ ReduceOp::Sum }, Dm<f32, m![Row]>, Along<Value, ByRow, m![Row], Dense>>::on(
             |x| x.narrow(),
             |sum| sum.pad(),
         ),
@@ -283,7 +283,7 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
     let columns = reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             Dm<f32, m![Value]>,
             Down<Row, ByValue, m![Value / 8], m![Value % 8]>,
         >::on(|x| x.narrow(), |sum| sum.widen()),
@@ -306,16 +306,15 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
         unsafe { table.view().reshape::<Chip, m![Owner, Pick, Value]>() }
             .tile::<m![Pick], 1, m![Owner, Pick = 1 # 8, Value]>(0)
             .to_dm(&mut device.tdma);
-    let largest =
-        reduce(
-            device,
-            Reduce::<
-                { Monoid::Max },
-                Dm<f32, m![Value]>,
-                Slices<Packets<m![Value / 8], m![Value % 8]>>,
-            >::new(),
-            owned.view(),
-        );
+    let largest = reduce(
+        device,
+        Reduce::<
+            { ReduceOp::Max },
+            Dm<f32, m![Value]>,
+            Slices<Packets<m![Value / 8], m![Value % 8]>>,
+        >::new(),
+        owned.view(),
+    );
     (
         doubled.to_hbm(&mut device.tdma),
         live.to_hbm(&mut device.tdma),
@@ -404,12 +403,12 @@ fn words(
     );
     let less = zip_with(
         device,
-        ZipWith::<Whole<i32>>::words(|x, held| x.lt(held)),
+        ZipWith::<Whole<i32>>::words(|x, held| x.sub(held).shr1(31)),
         (a.view(), &held),
     );
     let equal = zip_with(
         device,
-        ZipWith::<Whole<i32>>::words(|x, held| x.and(3).eq(held)),
+        ZipWith::<Whole<i32>>::words(|x, held| x.and(3).xor(held).sub(1).shr1(31)),
         (a.view(), 2),
     );
     let joined = zip_with(
@@ -420,7 +419,7 @@ fn words(
     type Rows = Along<Value, ByRow, m![Row], Dense>;
     let sums = reduce(
         device,
-        Reduce::<{ Monoid::Sum }, Dm<i32, m![Row]>, Rows>::words(
+        Reduce::<{ ReduceOp::Sum }, Dm<i32, m![Row]>, Rows>::words(
             |x| x.mul(2).narrow(),
             |sum| sum.pad().plus(5),
         ),
@@ -428,7 +427,7 @@ fn words(
     );
     let peaks = reduce(
         device,
-        Reduce::<{ Monoid::Max }, Dm<i32, m![Row]>, Rows>::words(
+        Reduce::<{ ReduceOp::Max }, Dm<i32, m![Row]>, Rows>::words(
             |x| x.shr(1).narrow(),
             |peak| peak.pad(),
         ),
@@ -436,7 +435,7 @@ fn words(
     );
     let least = reduce(
         device,
-        Reduce::<{ Monoid::Min }, Dm<i32, m![Row]>, Rows>::words(|x| x.narrow(), |x| x.pad()),
+        Reduce::<{ ReduceOp::Min }, Dm<i32, m![Row]>, Rows>::words(|x| x.narrow(), |x| x.pad()),
         a.view(),
     );
     let counts: Dm<i32, m![Step, Lane]> = counts.to_dm(&mut device.tdma);
@@ -671,7 +670,7 @@ mod eights {
     use furiosa_opt_kernels::primitives::reduce::Slices;
     use furiosa_opt_kernels::primitives::zip_with::Interleave;
     use furiosa_opt_kernels::primitives::{
-        Map, Monoid, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
+        Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
     };
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -890,7 +889,7 @@ mod eights {
         let whole = reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 DmTensor<bf16, Chip, Clusters, m![1 # 8, Owner, 1 # 8], m![Output]>,
                 Slices<Packets<m![Output], m![1 # 8], Turned<m![1], m![Output]>>>,
             >::after(|x| x.first().mul(&scale).pad()),

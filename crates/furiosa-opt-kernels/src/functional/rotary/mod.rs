@@ -1,10 +1,15 @@
 //! Rotary position embedding: each head's channel pairs rotated by the angles of its row's
 //! position.
 
+use core::fmt;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
+use crate::functional::activation::elementwise::Flat;
 use crate::functional::activation::elementwise::cast::Convert;
 use crate::functional::activation::elementwise::multiply::QueryScale;
-use crate::functional::activation::elementwise::{Flat, Stored};
 use crate::functional::attention::RowGroups;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::linear::Groups;
@@ -19,9 +24,6 @@ use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use core::fmt;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
@@ -925,7 +927,14 @@ impl<Rotated: AxisName, Chips: M, Rows: AxisName> fmt::Debug for Rotation<Rotate
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: Stored<Lane = f32>, Chip: M>
+impl<
+    Head: AxisName,
+    Rotated: AxisName,
+    Q: M,
+    K: M,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chip: M,
+>
     crate::Module<(
         (
             HbmTensor<bf16, Chip, m![{ Q }, Head]>,
@@ -964,7 +973,7 @@ type HeadRows<Rows, Slice, Group, Head> =
     Live<DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Group> }, Head]>, Rows>;
 
 impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated, D, Chip> {
-    fn rotate<Heads: M, Out: Stored<Lane = f32>>(
+    fn rotate<Heads: M, Out: CommitScalar<Lane = f32> + FetchCast<f32>>(
         &self,
         device: &mut Device,
         input: HbmTensor<bf16, Chip, m![{ Heads }, Head]>,
@@ -2484,7 +2493,10 @@ pub(crate) fn rotate<
     input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
     low: &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
     high: &DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
-) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
     const {
         assert!(
             C::SIZE == CCoeff::SIZE && S::SIZE == SCoeff::SIZE,
@@ -2561,6 +2573,7 @@ fn rotate_dm<const T: Tu, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis
     high_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
 ) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
 where
+    Device: AsMut<TuContext<T>>,
 {
     const {
         assert!(
@@ -2812,6 +2825,7 @@ fn rotate_vrf<
     high: &VrfTensor<f32, Chips, C, S, VrfE>,
 ) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>
 where
+    Device: AsMut<TuContext<T>>,
 {
     check_vrf::<Head, Rotated, RowElem, VrfE>();
     let half_chunks = const { Rotated::SIZE / 32 };

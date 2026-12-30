@@ -6,16 +6,15 @@
 //! - The vector engine meets one partial a row and block where a restoration meets the block's 16
 //!   codes, so up to eight rows cost less than restoring the weight alone.
 
-use crate::primitives::hardware::layout::Flat;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
-
+use crate::primitives::hardware::layout::Flat;
 use crate::primitives::hardware::ve::{Looked, Packets, Turned};
-use crate::primitives::{Contract, Monoid, Transport, contract, contramap};
+use crate::primitives::{Contract, Transport, contract, contramap};
 
 /// Rows that the lanes of a register hold.
 const LANES: usize = 8;
@@ -161,13 +160,13 @@ where
                     .mul(&scales)
                     .mul1(factor)
                     .reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         In,
                         m![{ m![{ Outs<Out, Chunk> }, { Group }] }, { Lane } / 4],
                         m![{ Lane } % 4],
                     >()
                     .widen()
-                    .reduce_slices::<{ Monoid::Sum }, _, Outs<Out, Chunk>>()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, Outs<Out, Chunk>>()
             }),
             (
                 codes.clone().tile::<Passes<Out, Chunk>, 1, m![

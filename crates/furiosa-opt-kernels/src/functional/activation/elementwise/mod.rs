@@ -1,19 +1,19 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::primitives::Transport;
 use crate::primitives::hardware::engine::SLICES;
 pub(crate) use crate::primitives::hardware::layout::Flat;
-
-pub(crate) use crate::primitives::hardware::ve::Stored;
 use crate::primitives::{ZipWith, contramap, zip_with};
 pub use accumulate::{accumulate_sum, accumulate_tile};
 pub use add::Add;
 pub(crate) use add::zero;
 pub use cast::Convert;
-use furiosa_opt_std::prelude::*;
 pub use multiply::Multiply;
-use std::marker::PhantomData;
 
 pub mod accumulate;
 pub mod add;
@@ -73,7 +73,7 @@ pub(super) type Registers<S, Chips = m![1]> =
 impl<S: M + 'static> Window<S> {
     /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
     /// on its way back; a single element pads to a vector of eight.
-    pub(in crate::functional) fn map<D: Stored<Lane = f32>, Chips: M>(
+    pub(in crate::functional) fn map<D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M>(
         device: &mut Device,
         input: &HbmTensor<D, Chips, S>,
         formula: impl Fn(&mut Device, Rows<D, S, Chips>) -> Rows<f32, S, Chips>,
@@ -94,7 +94,7 @@ impl<S: M + 'static> Window<S> {
             let input: Rows<D, S, Chips> = unsafe { input.reshape() };
             let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
             let output = formula(&mut *device, input);
-            let output = D::narrow(device, output);
+            let output = output.round_to(&mut device.main);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -118,7 +118,7 @@ impl<S: M + 'static> Window<S> {
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
             );
             let output = formula(&mut *device, input);
-            let output = D::narrow(device, output);
+            let output = output.round_to(&mut device.main);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -133,7 +133,11 @@ impl<S: M + 'static> Window<S> {
         unsafe { result.reshape() }
     }
 
-    pub(in crate::functional) fn combine<D: Stored<Lane = f32>, const MULTIPLY: bool, Chips: M>(
+    pub(in crate::functional) fn combine<
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        const MULTIPLY: bool,
+        Chips: M,
+    >(
         device: &mut Device,
         lhs: &HbmTensor<D, Chips, S>,
         rhs: &HbmTensor<D, Chips, S>,
@@ -165,7 +169,7 @@ impl<S: M + 'static> Window<S> {
                 ),
                 (lhs.view(), &rhs),
             );
-            let output = D::narrow(device, output);
+            let output = output.round_to(&mut device.main);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

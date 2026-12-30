@@ -1,12 +1,12 @@
 //! Peaks, weights and running products of a query block across spans.
 
-use crate::primitives::hardware::ve::Packets;
-use crate::primitives::reduce::Along;
-use crate::primitives::{Monoid, Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use furiosa_opt_std::prelude::*;
 
 use super::score::head_mut;
 use super::*;
+use crate::primitives::hardware::ve::Packets;
+use crate::primitives::reduce::Along;
+use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 
 /// Largest of the slices' peaks, in every slice of the span.
 pub fn span_peak<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
@@ -16,7 +16,7 @@ pub fn span_peak<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Peak<Chips, KvHeads, Groups>,
             reduce::Slices<
                 Packets<m![Groups, Queries % { TILE_ROWS } / 4], m![Queries % 4, 1 # 2]>,
@@ -44,7 +44,7 @@ pub fn visible_peak<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
         reduce(
             device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Peak<Chips, KvHeads, Groups>,
                 Along<
                     Keys,

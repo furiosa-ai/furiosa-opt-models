@@ -1,6 +1,5 @@
 //! SnakeBeta over the fixed-point copy of an up-sampled signal: `u + sin^2(alpha u) / beta`, with
 //! the sine argument reduced to one period exactly in fixed point.
-use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
@@ -10,10 +9,11 @@ use furiosa_opt_std::prelude::*;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
 use crate::Module;
-use crate::primitives::hardware::ve::Packets;
+use crate::primitives::hardware::ve::{Packets, cos_first};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::Chip;
+use crate::tensor::memory::Transfer;
 
 /// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
 /// `I` or `F`, owned or borrowed.
@@ -73,18 +73,15 @@ where
             device,
             ZipWith::<Self::Output, Interleave<m![{ Row<S> }, Phase, C / 8]>>::words(
                 |copies, ()| {
-                    copies
+                    let turns = copies
                         .mul_fixed(&periods, ())
                         .shl1(12, ())
                         .shr1(11, ())
                         .add((), &offset)
                         .from_fixed(INTEGER)
                         .narrow()
-                        .mul(TAU, ())
-                        .cos_first()
-                        .mul1(&weight, ())
-                        .zip_add()
-                        .widen()
+                        .mul(TAU, ());
+                    cos_first(turns).mul1(&weight, ()).zip_add().widen()
                 },
             ),
             (fixed.view(), fixed.view(), ()),

@@ -1,12 +1,13 @@
+use furiosa_opt_std::prelude::*;
+
 use crate::functional::attention::softmax::merge::merge;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Transposed;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
+    Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
-use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
 
@@ -161,7 +162,7 @@ pub(crate) trait Partition: Sized {
         let max: Statistics<Self, Count> = reduce(
             device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Statistics<Self, Count>,
                 Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
             >::on(|x| x.narrow(), |m| m.pad()),
@@ -182,7 +183,7 @@ pub(crate) trait Partition: Sized {
         let sum: Local<Self, Count> = reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Local<Self, Count>,
                 Along<Self::Key, WideKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
             >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32)),
@@ -221,7 +222,7 @@ pub(crate) trait Partition: Sized {
         let max: Statistics<Self, Count> = reduce(
             device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Statistics<Self, Count>,
                 Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
             >::on(|x| x.narrow(), |m| m.pad()),
@@ -242,7 +243,7 @@ pub(crate) trait Partition: Sized {
         let sum: Local<Self, Count> = reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Local<Self, Count>,
                 Along<Self::Key, NarrowKeys<Self, Count>, m![{ Count }, { Self::Groups }]>,
             >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32)),
@@ -370,7 +371,7 @@ pub(crate) trait Partition: Sized {
         let folded: Partial<Self> = reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Partial<Self>,
                 Down<
                     Summand,
@@ -406,7 +407,7 @@ const PRESENT: TagGuard =
 fn qk_logits<
     G: Partition,
     Count: M,
-    Out: crate::primitives::hardware::ve::Stored<Lane = f32>,
+    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
     Q: M,
     K: M,
     B: M,

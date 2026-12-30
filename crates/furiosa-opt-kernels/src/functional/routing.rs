@@ -6,6 +6,10 @@
 //! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::functional::linear::collective::{AllReduce, ChipMap};
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::normalization::{Chunk, FeatureSlices};
@@ -13,12 +17,10 @@ use crate::functional::scalar;
 use crate::primitives::hardware::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Down};
-use crate::primitives::{Map, Monoid, Transport, contramap, map};
+use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use crate::{Module, primitives};
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// Each row's FP32 probabilities, paired with its selected experts, each in the first word of an
 /// eight-byte pair.
@@ -123,7 +125,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
         primitives::reduce(
             &mut *device,
             primitives::Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Largest<R, Selected, C>,
                 OverExperts<Experts, m![1 # 2]>,
             >::words(|key| key.narrow(), |largest| largest.pad()),
@@ -159,7 +161,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
             primitives::reduce(
                 &mut *device,
                 primitives::Reduce::<
-                    { Monoid::Max },
+                    { ReduceOp::Max },
                     Largest<R, Selected, C>,
                     OverExperts<Experts, m![1 # 2]>,
                 >::words(
@@ -182,7 +184,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
         }
         let maximum = primitives::reduce(
             &mut *device,
-            primitives::Reduce::<{ Monoid::Max }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+            primitives::Reduce::<{ ReduceOp::Max }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
                 |logit| logit.narrow(),
                 |maximum| maximum.pad(),
             ),
@@ -191,7 +193,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
         let maximum = scalar::register(device, &maximum);
         let total = primitives::reduce(
             &mut *device,
-            primitives::Reduce::<{ Monoid::Sum }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
+            primitives::Reduce::<{ ReduceOp::Sum }, PerRow<f32, R, C>, OverExperts<Experts>>::on(
                 |logit| logit.narrow().sub(&maximum).exp(),
                 |total| total.pad(),
             ),
@@ -247,7 +249,7 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normaliz
         let sum = primitives::reduce(
             &mut *device,
             primitives::Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 PerRow<f32, R, C>,
                 Along<K, OfSelection<m![K]>, m![1]>,
             >::on(|p| p.first(), |sum| sum.pad()),
@@ -360,7 +362,7 @@ fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
         primitives::reduce(
             &mut *device,
             primitives::Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 DmTensor<f32, C, Cluster, FeatureSlices<W>, Place<R, W>>,
                 Down<K, Order<R, K, W>, m![{ Lanes<R> }, W % ({ Cs<W> }) / 8], m![W % 8]>,
             >::on(|x| x.narrow().mul(&weight), |sum| sum.widen()),

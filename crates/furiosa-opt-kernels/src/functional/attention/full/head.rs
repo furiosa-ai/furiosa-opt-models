@@ -1,3 +1,7 @@
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::HeadNorm;
 use crate::Module;
 use crate::functional::Begin;
@@ -5,15 +9,12 @@ use crate::functional::F32;
 use crate::functional::normalization::Scaled;
 use crate::functional::normalization::span::kernel;
 use crate::functional::normalization::tiling::whole;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
-use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Chip;
 use crate::tensor::Parameter;
 use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 axes![Replica = 512];
 pub type Replicated<Head> = m![Replica, Head];
@@ -83,7 +84,7 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
         let variance: DmTensor<f32, Chip, C, P, m![{ T<L, K> }, 1 # 8]> = reduce(
             &mut *device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 DmTensor<f32, _, _, _, _>,
                 Along<Head, Packets<m![{ T<L, K> }, Head / 8], m![Head % 8]>, T<L, K>, m![1 # 2]>,
             >::on(

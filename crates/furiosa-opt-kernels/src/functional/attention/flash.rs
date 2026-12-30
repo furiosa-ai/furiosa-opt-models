@@ -13,6 +13,10 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Error;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
@@ -21,12 +25,10 @@ use crate::primitives::hardware::ve::{Narrowed, Packets, Routed, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Contract, Monoid, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
+    Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
 use crate::tensor::Chip;
 use crate::tensor::scalar;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 mod single_pass;
 
@@ -1091,7 +1093,7 @@ fn raise<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEY
     let local: Peak<Chips, G, R, GROUP, K, KEYS> = reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Peak<Chips, G, R, GROUP, K, KEYS>,
             Along<
                 K,
@@ -1112,7 +1114,7 @@ fn raise<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEY
     let raised: DmTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]> = reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             DmTensor<f32, Chips, Cluster, Agreed<G>, m![R % { GROUP }]>,
             reduce::Slices<Packets<m![R % { GROUP } / 8], m![R % 8]>>,
             { Tu::Sub },
@@ -1132,8 +1134,8 @@ fn exponentiate<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, co
 ) -> Scores<Chips, G, R, GROUP, K, KEYS> {
     zip_with(
         device,
-        ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(|x, (top, scale)| {
-            x.fma_neg_scale(top, scale).neg_exp()
+        ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(|x, (top, scale): (_, f32)| {
+            x.mul_add(-scale, top).neg_exp()
         }),
         (scores.view(), (top, scale)),
     )
@@ -1185,7 +1187,7 @@ fn decay<const SLICE: usize, Chips: M, G: M, R: AxisName, const GROUP: usize>(
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             DecayOperand<Chips, G, R, GROUP, SLICE>,
             reduce::Slices<Packets<m![R % { GROUP } / 8], m![R % 8]>, m![R % { SLICE } / 8]>,
         >::on(|x| x.narrow().sub(raised).exp().widen()),
@@ -1391,7 +1393,7 @@ fn multiply<
                 Packets<m![{ Sums<R, C, GROUP, SLICE> }, R % 2], m![C % 8]>,
             >,
         >::then(LaneMode::Interleaved, |x| {
-            x.reduce_slices::<{ Monoid::Sum }, _, m![R % { SLICE } / 2, C / 16, C % 16 / 8, R % 2]>(
+            x.reduce_slices::<{ ReduceOp::Sum }, _, m![R % { SLICE } / 2, C / 16, C % 16 / 8, R % 2]>(
             )
         }),
         (weights.view(), &value, product.view_mut()),

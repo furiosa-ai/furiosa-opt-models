@@ -7,20 +7,20 @@
 //! - A block's FP32 sum takes the row's activation scale, then the block's weight scale; the blocks
 //!   add up within the slice and the panels across the owner's slices.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::Module;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::Along;
-use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, contract, contramap, map, reduce,
-};
+use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{BlockScales, Quantization, Scaled};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The most blocks a panel holds: eight rows of its codes then take half of the tensor registers.
 const DEPTH: usize = 32;
@@ -180,7 +180,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
         let activation: Sliced<f32, I, O, m![{ Blocks<I, O> }, R]> = reduce(
             &mut *device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 DmTensor<f32, _, _, _, _>,
                 Along<
                     Group,
@@ -262,7 +262,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
                         .narrow()
                         .mul(&activation)
                         .mul1(&scale)
-                        .reduce::<{ Monoid::Sum }, I, m![{ Carried<I, O> }, R / 4], m![R % 4]>()
+                        .reduce::<{ ReduceOp::Sum }, I, m![{ Carried<I, O> }, R / 4], m![R % 4]>()
                         .widen()
                 }),
                 (
@@ -280,7 +280,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
             reduce(
                 &mut *device,
                 Reduce::<
-                    { Monoid::Sum },
+                    { ReduceOp::Sum },
                     _,
                     reduce::Slices<
                         Packets<

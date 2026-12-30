@@ -6,19 +6,20 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
-use crate::tensor::memory::Transfer;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
 
 use crate::Module;
 use crate::functional::Begin;
 use crate::functional::activation::SwiGlu;
-use crate::functional::activation::elementwise::{Flat, Stored};
+use crate::functional::activation::elementwise::Flat;
 use crate::functional::normalization::span::Owned;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
+use crate::tensor::memory::Transfer;
 
 mod rows;
 pub mod spans;
@@ -188,7 +189,15 @@ impl<E: M + 'static> AxisName for Run<E> {
     const SIZE: usize = if E::SIZE.is_multiple_of(64) { 64 } else { 8 };
 }
 
-impl<'a, 'b, D: Stored<Lane = f32>, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+impl<
+    'a,
+    'b,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M + 'static,
+>
     Module<(
         &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
         &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
@@ -215,7 +224,7 @@ pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M
     map(
         device,
         Map::<DmTensor<bf16, Chips, Cluster, Slice, E>, Packets<Time, m![O % 8]>>::on(|x| {
-            x.narrow().silu().widen()
+            x.narrow().stash().sigmoid().mul(Stash).widen()
         }),
         gate.view(),
     )
@@ -248,7 +257,7 @@ pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time
 /// `silu(gate) * up` on `UNIT`, in FP32 and rounded once.
 pub(crate) fn swiglu<
     const UNIT: Tu,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
@@ -257,7 +266,10 @@ pub(crate) fn swiglu<
     device: &mut Device,
     gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
     up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
     const {
         assert!(
             Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -306,7 +318,7 @@ pub(crate) fn swiglu<
             map(
                 &mut *device,
                 Map::<DmTensor<D, Chips, Cluster, Slice, Place<Elem>>, Eights<Elem>, UNIT>::on(
-                    |x| x.narrow().silu().mul1(&up).widen(),
+                    |x| x.narrow().stash().sigmoid().mul(Stash).mul1(&up).widen(),
                 ),
                 (
                     gate_c,
@@ -322,7 +334,7 @@ pub(crate) fn swiglu<
 
 fn swiglu_stream<
     const T: Tu,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
@@ -333,6 +345,7 @@ fn swiglu_stream<
     up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
 ) -> DmTensor<D, Chips, Cluster, Slice, Elem>
 where
+    Device: AsMut<TuContext<T>>,
 {
     const {
         assert!(
@@ -355,7 +368,7 @@ where
             Values<D, Chips, Cluster, Slice, Elem>,
             Packets<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>,
             T,
-        >::on(|x| x.narrow().silu().widen()),
+        >::on(|x| x.narrow().stash().sigmoid().mul(Stash).widen()),
         gate,
     );
     let product = zip_with(

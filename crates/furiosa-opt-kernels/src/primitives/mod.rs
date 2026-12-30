@@ -6,7 +6,7 @@
 //! | [`contramap`] | Nothing: its destination names where every value comes from | DMA, switch, registers, chips |
 //! | [`map`] | A function of every value | One vector-engine pass |
 //! | [`zip_with`] | A function of the values of two tensors at one place | One vector-engine pass |
-//! | [`reduce`] | An axis combined under a [`Monoid`] | One vector-engine pass |
+//! | [`reduce`] | An axis combined under a [`ReduceOp`] | One vector-engine pass |
 //! | [`contract`] | The products of two tensors, summed over the axes they share | One contraction |
 //! | [`scan`] | The running sum along an axis | One vector-engine pass |
 //! | [`flat_map`] | The rows that indices name at run time, read or written | DMA |
@@ -14,7 +14,8 @@
 //! A primitive takes the device, then what to compute, then its operands and where the result goes.
 //! What moves values is named by types alone: `contramap::<Dst, { Transport::Tdma }, (), _>(device,
 //! &source)`. What computes takes its pass as a value, which holds the stage function over a
-//! [`Value`](hardware::ve::Value): `map(device, Map::<Roots>::on(|x| x.rsqrt()), source.view())`.
+//! [`VectorTensor`](furiosa_opt_std::prelude::VectorTensor):
+//! `map(device, Map::<Roots>::on(|x| x.rsqrt()), source.view())`.
 //! Stage functions compose inside one pass: `|x| x.mul(inverse).mul1(gain)` is still one command.
 //!
 //! A pass whose order is not that of its destination names its
@@ -30,7 +31,6 @@ pub(crate) use contramap::Contramap;
 pub use contramap::contramap;
 pub use flat_map::{Entry, EntryMut, Keyed, Lengths, flat_map};
 pub use hardware::engine::{Prefix, Transport};
-pub use hardware::ve::Monoid;
 pub use map::{Map, map};
 pub use reduce::{Reduce, reduce};
 pub use scan::scan;

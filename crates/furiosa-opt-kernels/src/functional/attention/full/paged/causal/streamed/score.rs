@@ -1,12 +1,12 @@
 //! Query-key scores and their peaks.
 
-use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Routed};
-use crate::primitives::reduce::Along;
-use crate::primitives::{Contract, Monoid, Reduce, Transport, contract, contramap, reduce};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
+use crate::primitives::contract::Nest;
+use crate::primitives::hardware::ve::{Packets, Routed};
+use crate::primitives::reduce::Along;
+use crate::primitives::{Contract, Reduce, Transport, contract, contramap, reduce};
 
 /// Fills the operand registers with query block `.1`.
 pub fn register_queries<
@@ -90,7 +90,7 @@ pub fn visible_peaks<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             DmTensor<f32, _, _, _, _>,
             Along<
                 Keys<KvHeads>,

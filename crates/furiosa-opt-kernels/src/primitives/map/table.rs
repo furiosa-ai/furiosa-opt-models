@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::*;
 use super::{Converted, Map};
 use crate::primitives::Command;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Eights, Looked, Order, Packets, Sink, Stages, Stored,
+    Alone, Call, Eight, Eights, Looked, Order, Packets, Stages, Target,
 };
 
 impl<Dst, Code, Time: M, Packet: M, Kept, FetchTime, Fetch>
@@ -78,10 +78,10 @@ impl<'a, Args, K, R, In, Code, Out, X, C, S, Source, Elem, O, F> Command<Args>
     for Map<DmTensor<Out, X, C, S, Elem>, Looked<Code, O>, { Tu::Main }, F>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + TableLookupCast<Code>,
     Code: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -102,8 +102,9 @@ where
             .fetch_cast::<F::As>()
             .collect::<O::Time, O::Packet>()
             .vector_init();
-        sink.store(Out::trim::<_, _, _, _, _, _, _, O::Kept>(
-            self.0.run(stream, ()),
-        ))
+        self.0
+            .run(stream, ())
+            .trim_as::<Out, O::Kept>()
+            .commit_to(sink)
     }
 }

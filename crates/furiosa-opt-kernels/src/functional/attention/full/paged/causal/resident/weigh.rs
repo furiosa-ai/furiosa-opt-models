@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::*;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::Packets;
-use crate::primitives::{Contract, Monoid, Transport, contract};
+use crate::primitives::{Contract, Transport, contract};
 
 /// Sums a span's values and ones by the weights of head `.0.1`.
 pub fn weigh<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
@@ -48,7 +48,7 @@ pub fn weigh<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: Axis
                 Packets<m![{ Sums<Groups, Head> }, Groups % 2], m![{ Ch<Head> } % 8]>,
             >,
         >::then(LaneMode::Interleaved, |x| {
-            x.reduce_slices::<{ Monoid::Sum }, _, m![{ Row }, { Ch<Head> } / 8]>()
+            x.reduce_slices::<{ ReduceOp::Sum }, _, m![{ Row }, { Ch<Head> } / 8]>()
         }),
         (weights, &value, product),
     );

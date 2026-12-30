@@ -9,7 +9,7 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, Sink};
+use crate::primitives::hardware::ve::{Alone, Call, Order, Packets, Target};
 
 /// The packets of `Order` turned: `Time` packets of the values `Kept`.
 pub struct Transposed<Order, Time, Kept>(PhantomData<fn() -> (Order, Time, Kept)>);
@@ -55,7 +55,7 @@ impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Main) }, Transposed<O, Turned, Kept>>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: Sink<D, X, C, S, E, Output = R>,
+    K: Target<E> + CommitTarget<D, X, C, S, <K as Target<E>>::Element, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
@@ -71,7 +71,7 @@ impl<'a, Args, K, R, D, X: M, C: M, S: M, Source: M, E: M, O, Turned: M, Kept: M
     for Contramap<DmTensor<D, X, C, S, E>, { Transport::Te(Tu::Sub) }, Transposed<O, Turned, Kept>>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: Sink<D, X, C, S, E, Output = R>,
+    K: Target<E> + CommitTarget<D, X, C, S, <K as Target<E>>::Element, Output = R>,
     D: MaterializableScalar,
     O: Order<D>,
 {
@@ -91,7 +91,7 @@ fn turn<const T: Tu, O, Turned: M, Kept: M, D, X: M, C: M, S: M, Source: M, E: M
 where
     O: Order<D>,
     D: MaterializableScalar,
-    K: Sink<D, X, C, S, E>,
+    K: Target<E> + CommitTarget<D, X, C, S, <K as Target<E>>::Element>,
 {
     const {
         assert!(
@@ -99,13 +99,12 @@ where
             "a transpose packet must be one 32-byte flit"
         );
     }
-    sink.store(
-        unit.begin(source)
-            .fetch::<O::FetchTime, O::Fetch>()
-            .collect::<O::Time, O::Packet>()
-            .transpose::<Turned, m![{ Kept } # ({ Symbol<Packet<D>> })]>()
-            .commit_trim::<Kept>(),
-    )
+    unit.begin(source)
+        .fetch::<O::FetchTime, O::Fetch>()
+        .collect::<O::Time, O::Packet>()
+        .transpose::<Turned, m![{ Kept } # ({ Symbol<Packet<D>> })]>()
+        .commit_trim::<Kept>()
+        .commit_to(sink)
 }
 
 #[cfg(test)]
@@ -114,7 +113,8 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::primitives::{Transport, contramap};
     use crate::tests::DEVICE;
-    use furiosa_opt_std::{prelude::*, runtime::launch};
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     axes![Lane = 128, Padded = 136, Key = 80];
     type Squares = m![Key / 8, Lane / 8, Key % 8, Lane % 8];

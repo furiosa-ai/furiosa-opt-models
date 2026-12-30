@@ -1,3 +1,9 @@
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude;
+use furiosa_opt_std::prelude::*;
+
 use super::tiling;
 use super::tiling::{BAND, Routing};
 use crate::Module;
@@ -7,14 +13,10 @@ use crate::functional::normalization::Part;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::hardware::layout::RowGroups as Layout;
-use crate::primitives::hardware::ve::{Packets, Routed, Turned};
+use crate::primitives::hardware::ve::{Packets, Routed, Target, Turned};
 use crate::primitives::hardware::{layout, ve};
-use crate::primitives::{Contract, Map, Monoid, Transport, contract, contramap, map};
+use crate::primitives::{Contract, Map, Transport, contract, contramap, map};
 use crate::tensor::live::Live;
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude;
-use furiosa_opt_std::prelude::*;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
 struct Config {
@@ -924,7 +926,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     ) -> K::Output
     where
         D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
-        K: ve::Sink<f32, X, C, S, Elem>,
+        K: Target<Elem> + CommitTarget<f32, X, C, S, <K as Target<Elem>>::Element>,
     {
         contract(
             device,
@@ -966,7 +968,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     where
         Kept: ve::Lays<T, m![{ Lane } # 8]>,
         D: MaterializableScalar + ContractionCast<Output = f32> + ContractionWeight<D> + Cast<f32>,
-        T: ve::Stored<Lane = f32>,
+        T: CommitScalar<Lane = f32> + FetchCast<f32>,
         F: for<'l> Fn(
             ve::Fetched<'l, { Tu::Main }, X, C, S, m![{ Rows }, { Time }], m![{ Lane } # 8]>,
         ) -> ve::Past8<
@@ -982,7 +984,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             Stashed,
             ORDER,
         >,
-        K: ve::Sink<T, X, C, To, Elem>,
+        K: Target<Elem> + CommitTarget<T, X, C, To, <K as Target<Elem>>::Element>,
     {
         contract(
             device,
@@ -1111,7 +1113,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             device,
             operands,
             |x| {
-                x.reduce_slices::<{ Monoid::Sum }, _, m![
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                     Out % ({ Block<In, Out> }),
                     { Count<Rows, B> }
                 ]>()
@@ -1164,7 +1166,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             |x| {
                 x.plain()
                     .plus(&self.0)
-                    .reduce_slices::<{ Monoid::Sum }, _, m![
+                    .reduce_slices::<{ ReduceOp::Sum }, _, m![
                         Out % ({ Block<In, Out> }),
                         { Count<Rows, B> }
                     ]>()
@@ -1215,7 +1217,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             device,
             operands,
             |x| {
-                x.reduce_slices::<{ Monoid::Sum }, _, m![
+                x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                     Out % ({ Block<In, Out> }),
                     { Count<Rows, B> }
                 ]>()

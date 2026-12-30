@@ -85,6 +85,7 @@ pub(crate) fn norm_parts<const UNIT: Tu, const EPSILON: usize, D, Width, X, C, S
     gain: &DmTensor<bf16, X, GC, S, m![Width % ({ Part })]>,
 ) -> Parts<bf16, X, C, S, Rows, Width, Part>
 where
+    Device: AsMut<TuContext<UNIT>>,
     D: MaterializableScalar + FetchCast<f32>,
     Width: AxisName,
     X: M,
@@ -112,6 +113,7 @@ pub(crate) fn norm_rows<const UNIT: Tu, const EPSILON: usize, Width, X, C, S, Ro
     gain: &DmTensor<bf16, X, C, S, m![Width]>,
 ) -> Wholes<X, C, S, Rows, Width>
 where
+    Device: AsMut<TuContext<UNIT>>,
     Width: AxisName,
     X: M,
     C: M,

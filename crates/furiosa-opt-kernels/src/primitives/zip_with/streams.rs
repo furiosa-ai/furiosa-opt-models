@@ -8,10 +8,9 @@ use furiosa_opt_std::prelude::*;
 
 use super::ZipWith;
 use crate::primitives::Command;
-use crate::primitives::hardware::engine::unit;
 use crate::primitives::hardware::ve::{
-    Alone, Both, Call, Eight, Eights, Fours, Halves, Joined, Packets, Quarters, Rounds, Sink,
-    Split, Stages, Stored, Twice, run,
+    Alone, Both, Call, Eight, Eights, Fours, Halves, Joined, Packets, Quarters, Rounds, Split,
+    Stages, Target, Twice, run,
 };
 
 /// How two streams share a pass: `Inner` packets of the one, then as many of the other, `Outer`
@@ -184,6 +183,7 @@ impl<
         F,
     >
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<
             Twice,
             Inputs = (
@@ -193,9 +193,9 @@ where
             ),
             Sink = K,
         >,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -222,7 +222,9 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let ((first, second, held), sink) = args.split();
-        let begun = unit::<T>(device).begin_interleaved::<By, _, _, _, _, _>(first, second);
+        let begun = device
+            .tu::<T>()
+            .begin_interleaved::<By, _, _, _, _, _>(first, second);
         run::<
             T,
             Reads<Axis, Outer, Inner, Elem, WIDTH>,
@@ -266,10 +268,11 @@ impl<
 > Command<Args>
     for ZipWith<DmTensor<Out, X, C, S, Elem>, Interleave<Outer, Inner, WIDTH, Axis, ()>, T, F>
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -296,7 +299,7 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let (source, sink) = args.split();
-        let begun = unit::<T>(device).begin(source);
+        let begun = device.tu::<T>().begin(source);
         run::<
             T,
             Reads<Axis, Outer, Inner, Elem, WIDTH>,

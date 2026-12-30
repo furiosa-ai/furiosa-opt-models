@@ -1,11 +1,12 @@
-//! The values of an axis combined under a [`Monoid`], in one vector-engine pass.
+//! The values of an axis combined under a [`ReduceOp`], in one vector-engine pass.
+
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
 
 use super::Command;
 use super::hardware::layout::SizeOf;
-pub use super::hardware::ve::{Monoid, Span};
 use crate::primitives::hardware::layout::has_copies;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub(crate) use intra::Everywhere;
 pub use intra::{Along, Down};
 pub use slices::{Across, Slices};
@@ -13,6 +14,11 @@ pub use slices::{Across, Slices};
 mod around;
 mod intra;
 mod slices;
+
+/// A number known at run time: every aligned run of `2^n` slices combines, and all of its slices
+/// hold the result.
+#[derive(Clone, Copy, Debug)]
+pub struct Span(pub usize);
 
 /// A pass of `UNIT` that combines an axis under `BY` and ends in `Dst`, and the functions that it
 /// computes before and after.
@@ -23,12 +29,12 @@ mod slices;
 /// - [`Down`]: an axis of a slice, in every lane by itself;
 /// - [`Across`]: an axis whose rows go to a slice each;
 /// - [`Slices`]: the slices that `Dst` does not tell apart.
-pub struct Reduce<const BY: Monoid, Dst, Over, const UNIT: Tu = { Tu::Main }, F = ()>(
+pub struct Reduce<const BY: ReduceOp, Dst, Over, const UNIT: Tu = { Tu::Main }, F = ()>(
     F,
     PhantomData<fn() -> (Dst, Over)>,
 );
 
-impl<const BY: Monoid, Dst, Over, const UNIT: Tu, F: Clone> Clone
+impl<const BY: ReduceOp, Dst, Over, const UNIT: Tu, F: Clone> Clone
     for Reduce<BY, Dst, Over, UNIT, F>
 {
     fn clone(&self) -> Self {
@@ -36,7 +42,10 @@ impl<const BY: Monoid, Dst, Over, const UNIT: Tu, F: Clone> Clone
     }
 }
 
-impl<const BY: Monoid, Dst, Over, const UNIT: Tu, F: Copy> Copy for Reduce<BY, Dst, Over, UNIT, F> {}
+impl<const BY: ReduceOp, Dst, Over, const UNIT: Tu, F: Copy> Copy
+    for Reduce<BY, Dst, Over, UNIT, F>
+{
+}
 
 /// The slices a reduction over `Width` in `Part` chunks reduces across.
 pub(crate) trait SliceReduce<Width: AxisName, Part: Count>: M {
@@ -77,12 +86,12 @@ impl<Width: AxisName, Part: Count, Outer: M + 'static, Inner: SliceReduce<Width,
 
 /// A function of every value of an axis, combined under `BY`, in the pass that `pass` names.
 ///
-/// `reduce(device, Reduce::<{ Monoid::Sum }, Dst, Along<Width, Order, Row>>::on(|x| x.narrow(),
+/// `reduce(device, Reduce::<{ ReduceOp::Sum }, Dst, Along<Width, Order, Row>>::on(|x| x.narrow(),
 /// |x| x.pad()), source.view())`
 ///
 /// `args` is the source, then the part of a tensor that takes the result, if it is not a tensor of
 /// its own.
-pub fn reduce<const BY: Monoid, Dst, Over, const UNIT: Tu, F, Args>(
+pub fn reduce<const BY: ReduceOp, Dst, Over, const UNIT: Tu, F, Args>(
     device: &mut Device,
     pass: Reduce<BY, Dst, Over, UNIT, F>,
     args: Args,

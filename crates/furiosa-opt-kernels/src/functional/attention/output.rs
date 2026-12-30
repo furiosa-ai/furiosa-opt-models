@@ -1,3 +1,8 @@
+use core::marker::PhantomData;
+use std::borrow::Borrow;
+
+use furiosa_opt_std::prelude::*;
+
 use super::{geometry, gqa};
 use crate::Module;
 use crate::functional::linear::{Groups, Linear};
@@ -9,13 +14,10 @@ use crate::primitives::hardware::layout;
 use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout};
 use crate::primitives::hardware::ve::{Packets, Routed, Turned};
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Contract, Monoid, Transport, ZipWith, contract, contramap, zip_with};
+use crate::primitives::{Contract, Transport, ZipWith, contract, contramap, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{GroupScales, Quantization, Scaled};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
 
 type Hidden = geometry::Hidden<4096>;
 type QWidth = geometry::QueryWidth<4096>;
@@ -227,7 +229,7 @@ where
                                 Sums<Width, Rows>,
                             >,
                         >::then(LaneMode::Interleaved, |x| {
-                            x.reduce_slices::<{ Monoid::Sum }, _, Each<Width, Rows>>()
+                            x.reduce_slices::<{ ReduceOp::Sum }, _, Each<Width, Rows>>()
                         }),
                         (weight.view(), &lanes, output),
                     );

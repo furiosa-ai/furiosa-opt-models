@@ -21,19 +21,21 @@
 
 // Public types are bounded by traits that only this crate implements.
 #![allow(private_bounds, private_interfaces)]
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::linear;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
-use crate::primitives::{Contract, Monoid, Transport, contract, contramap};
+use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, Parameter, memory};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
-use furiosa_opt_std::prelude::*;
 use tiling::{Group, Narrow, Outputs, Slabs, Strategy};
 
 pub mod activation;
@@ -586,7 +588,7 @@ impl<
                         Packets<Each<D, In, Out, Tap, S>, m![Out % 8]>,
                     >,
                 >::then(LaneMode::Interleaved, |x| {
-                    x.reduce_slices::<{ Monoid::Sum }, _, Each<D, In, Out, Tap, S>>()
+                    x.reduce_slices::<{ ReduceOp::Sum }, _, Each<D, In, Out, Tap, S>>()
                         .plain()
                         .narrow()
                         .add(&bias)

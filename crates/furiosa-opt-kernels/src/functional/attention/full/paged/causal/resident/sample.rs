@@ -1,12 +1,12 @@
 //! A first peak of each query over a few keys of every slice.
 
-use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve::{Packets, Routed};
-use crate::primitives::reduce::Along;
-use crate::primitives::{Contract, Monoid, Reduce, Transport, contract, contramap, reduce};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
+use crate::primitives::contract::Nest;
+use crate::primitives::hardware::ve::{Packets, Routed};
+use crate::primitives::reduce::Along;
+use crate::primitives::{Contract, Reduce, Transport, contract, contramap, reduce};
 
 /// Fills the operand registers with the first sixteen keys a slice holds of head `.1`.
 pub fn register_sample<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>(
@@ -87,7 +87,7 @@ pub fn sample_peak<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Peak<Chips, KvHeads, Groups>,
             Along<Keys, Order<Groups>, Rows<Groups>, m![1 # 2]>,
         >::on(|x| x.narrow(), |x| x.pad()),

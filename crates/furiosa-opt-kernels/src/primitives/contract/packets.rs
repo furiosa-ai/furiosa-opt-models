@@ -2,14 +2,14 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::{self, VeOrder};
-use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::prelude::stage::VeOrder;
+use furiosa_opt_std::prelude::{stage, *};
 
 use super::Contract;
 use super::streams::Streams;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Prefix, Transport};
-use crate::primitives::hardware::ve::{Fetched, Lays, Packets, Past8, Sink, Stored, Value};
+use crate::primitives::hardware::ve::{Fetched, Lays, Packets, Past8, Target};
 
 /// The packets of a [`Contract`], each an order of its packets in time and of one packet's values:
 ///
@@ -143,8 +143,8 @@ impl<
 where
     Input: Streams<'a, BY, Stream, X, C, S>,
     D: Scalar + ContractionWeight<Input::Element> + Cast<f32>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
-    Out: Stored<Lane = f32>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
+    Out: CommitScalar<Lane = f32>,
     X: M,
     C: M,
     S: M,
@@ -239,8 +239,8 @@ impl<
 where
     Input: Streams<'a, BY, Stream, X, C, S>,
     D: Scalar + ContractionWeight<Input::Element> + Cast<f32>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
-    Out: Stored,
+    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -302,7 +302,7 @@ where
             SumPacket,
             Depth,
         >(stream, held, lanes, steps);
-        let ended = f(Value(sums.vector_init())).0.vector_final();
+        let ended = f(sums.vector_init()).vector_final();
         Kept::lay::<_, _, _, _, _, _, Elem, _>(ended, sink)
     }
 }

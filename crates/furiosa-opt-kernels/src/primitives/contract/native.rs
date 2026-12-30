@@ -9,7 +9,6 @@ use super::sums::{store, store_turned, turn};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{SLICES, Transport};
 use crate::primitives::hardware::layout::{AxisFactor, SizeOf};
-use crate::primitives::hardware::ve::Stored;
 
 const BF16_BYTES: usize = 2;
 const BF16_CHUNK: usize = 32;
@@ -24,7 +23,7 @@ impl<DstD, Chips, Cluster, DstCluster, Slice, DstSlice, Lane, TrfRows, K, Weight
         &DmTensor<bf16, Chips, Cluster, Slice, WeightElem>,
     )> for Contract<DmTensor<DstD, Chips, DstCluster, DstSlice, DstElem>>
 where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     DstCluster: M,
@@ -89,7 +88,7 @@ where
                     store(contracted, staged.view_mut());
                     staged
                 } else {
-                    DstD::trim::<_, _, _, _, _, _, _, Lane>(sum_slices::<
+                    sum_slices::<
                         _,
                         _,
                         _,
@@ -97,7 +96,7 @@ where
                         _,
                         RowPair<Outs<WeightElem, K>, Lane, DstElem>,
                         _,
-                    >(contracted))
+                    >(contracted).trim_as::<DstD, Lane>()
                     .commit()
                 }
             };

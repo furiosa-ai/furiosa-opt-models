@@ -1,16 +1,15 @@
 //! Quantize: rounds values into NVFP4, E2M1 codes with one E4M3 scale per 16 consecutive
 //! values, bit for bit as the reference quantizer does.
 
-use crate::functional::activation::elementwise::cast::Finite;
-use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Dense, Packets};
-use crate::primitives::reduce::Along;
-use crate::primitives::{
-    Map, Monoid, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
-};
 use core::marker::PhantomData;
+
 use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
+
+use crate::functional::activation::elementwise::cast::Finite;
+use crate::primitives::hardware::ve::{Dense, Packets, Target};
+use crate::primitives::reduce::Along;
+use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
 
 // The 16 values one E4M3 scale covers, apart from the block they belong to.
 axes![Group = 16];
@@ -42,7 +41,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         let scale: DmTensor<f8e4m3, X, C, S, Units> = reduce(
             &mut *device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 DmTensor<f8e4m3, _, _, _, _>,
                 Along<
                     Group,
@@ -132,7 +131,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
         sink: To,
     ) -> To::Output
     where
-        To: ve::Sink<bf16, X, C, S, Elem>,
+        To: Target<Elem> + CommitTarget<bf16, X, C, S, <To as Target<Elem>>::Element>,
     {
         map(
             device,

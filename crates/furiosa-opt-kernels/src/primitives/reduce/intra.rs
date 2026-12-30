@@ -2,16 +2,15 @@
 
 use core::marker::PhantomData;
 
-use furiosa_opt_std::prelude::stage::VeOrder::{self, IntraFirst};
-use furiosa_opt_std::prelude::stage::{IntraSliceReduce, Tag};
+use furiosa_opt_std::prelude::stage::VeOrder::IntraFirst;
+use furiosa_opt_std::prelude::stage::{IntraSliceReduce, Tag, VeOrder};
 use furiosa_opt_std::prelude::*;
 
+use super::Reduce;
 use super::around::Around;
-use super::{Monoid, Reduce};
 use crate::primitives::Command;
-use crate::primitives::hardware::engine::unit;
 use crate::primitives::hardware::ve::{
-    Alone, Call, Eight, Fetched, Four, Lays, Order, Packets, Sink, Stages, Stored, Tags, read, run,
+    Alone, Call, Eight, Fetched, Four, Lays, Order, Packets, Stages, Tags, Target, read, run,
 };
 
 /// Axis `Axis` reduced to one value for each of `Rows`, the lanes of a packet too.
@@ -54,7 +53,7 @@ pub(super) type Left<
 > = Four<'l, T, IntraSliceReduce, X, C, S, Time, m![{ Packet } % 4], D, Stashed, ORDER>;
 
 impl<
-    const BY: Monoid,
+    const BY: ReduceOp,
     const T: Tu,
     Dst,
     Axis,
@@ -185,7 +184,7 @@ impl<
 impl<
     'a,
     const T: Tu,
-    const BY: Monoid,
+    const BY: ReduceOp,
     Args,
     K,
     R,
@@ -214,10 +213,11 @@ impl<
         F,
     >
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -234,14 +234,14 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let (input, sink) = args.split();
-        let begun = unit::<T>(device).begin(input);
+        let begun = device.tu::<T>().begin(input);
         run::<T, O, Kept, _, Elem, _, _, _, _, _, _, _, _, _, _, _, _>(begun, (&self.0, ()), sink)
     }
 }
 
 impl<
     'a,
-    const BY: Monoid,
+    const BY: ReduceOp,
     In,
     Out,
     X,

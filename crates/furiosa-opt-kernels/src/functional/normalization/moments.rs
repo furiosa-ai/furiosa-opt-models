@@ -3,10 +3,9 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::Flat;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, map, reduce};
+use crate::primitives::{Map, Reduce, map, reduce};
 
 /// Each of `Lead`'s parts `K` of an axis.
 type Parts<Lead, K> = Packets<m![{ Lead }, { K } / 8], m![{ K } % 8]>;
@@ -29,21 +28,23 @@ pub fn square_sum<
     type Sums<X, C, S, Lead> = DmTensor<f32, X, C, S, m![{ Lead }, 1 # 8]>;
     type Order<Lead, A, P> = Parts<Lead, Modulo<Symbol<A>, P>>;
     if const { SrcS::CONST.eq(DstS::CONST) } {
-        let sums = reduce(
-            device,
-            Reduce::<{ Monoid::Sum }, Sums<X, C, SrcS, Lead>, Along<A, Order<Lead, A, P>, Lead>>::on(
-                |x| x.narrow().square(),
-                |sum| sum.pad(),
-            ),
-            input.view(),
-        );
+        let sums =
+            reduce(
+                device,
+                Reduce::<
+                    { ReduceOp::Sum },
+                    Sums<X, C, SrcS, Lead>,
+                    Along<A, Order<Lead, A, P>, Lead>,
+                >::on(|x| x.narrow().square(), |sum| sum.pad()),
+                input.view(),
+            );
         // SAFETY: both slices are one mapping, as checked above.
         unsafe { sums.reshape() }
     } else {
         reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Sums<X, C, DstS, Lead>,
                 Along<A, Order<Lead, A, P>, Lead, m![1 # 8], Everywhere>,
             >::on(|x| x.narrow().square(), |sum| sum.pad()),
@@ -96,7 +97,7 @@ pub fn inv_norm<
         reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 DmTensor<f32, X, C, DstS, FlatE<E>>,
                 reduce::Slices<Eights<E>>,
             >::on(|x| {

@@ -8,10 +8,11 @@
 //! - A summand of log-sum-exp negative infinity has no keys and no share; its partial may be any
 //!   bits, so a non-finite partial is cleared before it is weighted, as zero times NaN is NaN.
 
+use furiosa_opt_std::prelude::*;
+
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Down, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, ZipWith, map, reduce, zip_with};
-use furiosa_opt_std::prelude::*;
+use crate::primitives::{Map, Reduce, ZipWith, map, reduce, zip_with};
 
 /// The tag of a stream whose first comparison failed.
 const FIRST: TagGuard =
@@ -49,7 +50,7 @@ pub(crate) fn merge<
 ) -> DmTensor<bf16, Chip, Cluster, Merged, O> {
     let top: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = reduce(
         device,
-        Reduce::<{ Monoid::Max }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
+        Reduce::<{ ReduceOp::Max }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
             |x| x.first(),
             |largest| largest.pad(),
         ),
@@ -59,7 +60,7 @@ pub(crate) fn merge<
     let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { top.reshape() };
     let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = reduce(
         device,
-        Reduce::<{ Monoid::Sum }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
+        Reduce::<{ ReduceOp::Sum }, VrfTensor<f32, _, _, _, _>, Summands<S, SliceTime, R>>::on(
             |x| x.first().sub(Branched::rf(FIRST, &top)).exp(),
             |sum| sum.pad().plus(regularizer),
         )
@@ -102,7 +103,7 @@ pub(crate) fn merge<
     reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             DmTensor<bf16, Chip, Cluster, Merged, O>,
             Down<
                 S,

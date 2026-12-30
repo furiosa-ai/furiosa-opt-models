@@ -7,7 +7,7 @@ use super::Contramap;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Transport, VRF};
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Alone, Call, Order, Sink};
+use crate::primitives::hardware::ve::{Alone, Call, Order, Target};
 use crate::tensor::quantization::{Quantization, Scaled};
 
 mod registers;
@@ -119,7 +119,7 @@ impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args
     for Contramap<DmTensor<V, X, C, S, Elem>, { MAIN }, O>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: Sink<V, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<V, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
@@ -137,7 +137,7 @@ impl<'a, Args, K, R, D, V, X: M, C: M, S: M, Source: M, Elem: M, O> Command<Args
     for Contramap<DmTensor<V, X, C, S, Elem>, { SUB }, O>
 where
     Args: Call<Alone, Inputs = DmTensorView<'a, D, X, C, S, Source>, Sink = K>,
-    K: Sink<V, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<V, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
@@ -173,15 +173,14 @@ where
     O: Order<D, DmTensor<V, X, C, S, Elem>, Kept: M>,
     D: MaterializableScalar + FetchCast<V>,
     V: MaterializableScalar,
-    K: Sink<V, X, C, S, Elem>,
+    K: Target<Elem> + CommitTarget<V, X, C, S, <K as Target<Elem>>::Element>,
 {
-    sink.store(
-        unit.begin(source)
-            .fetch::<O::FetchTime, O::Fetch>()
-            .fetch_cast::<V>()
-            .collect::<O::Time, O::Packet>()
-            .commit_trim::<O::Kept>(),
-    )
+    unit.begin(source)
+        .fetch::<O::FetchTime, O::Fetch>()
+        .fetch_cast::<V>()
+        .collect::<O::Time, O::Packet>()
+        .commit_trim::<O::Kept>()
+        .commit_to(sink)
 }
 
 pub(super) fn check_vrf<DstD: VeScalar, Elem: M>() {

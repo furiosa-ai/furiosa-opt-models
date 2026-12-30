@@ -4,7 +4,6 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::ve::{Stored, Word};
 
 /// The packets of `stream` stored in `into`.
 pub(super) fn store<P, D, X, C, S, To, Time, Pkt, Elem>(
@@ -12,7 +11,7 @@ pub(super) fn store<P, D, X, C, S, To, Time, Pkt, Elem>(
     into: DmTensorViewMut<'_, D, X, C, To, Elem>,
 ) where
     P: CanApplyCast + CanApplyCommitTrim,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32>,
     X: M,
     C: M,
     S: M,
@@ -21,7 +20,7 @@ pub(super) fn store<P, D, X, C, S, To, Time, Pkt, Elem>(
     Pkt: M,
     Elem: M,
 {
-    D::trim::<_, _, _, _, _, _, _, Pkt>(stream).commit_view(into);
+    stream.trim_as::<D, Pkt>().commit_view(into);
 }
 
 /// The packets of `stream`, `Outer` before `Inner`, stored with `Outer` innermost.
@@ -30,7 +29,7 @@ pub(super) fn store_turned<P, D, X, C, S, To, Time, Pkt, Outer, Inner, Elem>(
     into: DmTensorViewMut<'_, D, X, C, To, Elem>,
 ) where
     P: CanApplyCast + CanApplyTranspose,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32>,
     X: M,
     C: M,
     S: M,
@@ -41,18 +40,9 @@ pub(super) fn store_turned<P, D, X, C, S, To, Time, Pkt, Outer, Inner, Elem>(
     Inner: M,
     Elem: M,
 {
-    D::turn::<
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        m![{ Outer } / ({ Symbol<Word<D>> }), { Inner }, { Pkt }],
-        m![{ Outer } % ({ Symbol<Word<D>> })],
-    >(stream)
-    .commit_view(into);
+    stream
+        .turn_as::<D, m![{ Outer } / ({ D::Word }), { Inner }, { Pkt }], m![{ Outer } % ({ D::Word })]>()
+        .commit_view(into);
 }
 
 /// Packets of `Pkt` moved to their place in `into`, `Out` before `Inner`.
@@ -86,7 +76,7 @@ pub(super) fn turn<D, X, C, S, Outer, Inner, Pkt, Source, Elem>(
     source: DmTensorView<'_, D, X, C, S, Source>,
     into: DmTensorViewMut<'_, D, X, C, S, Elem>,
 ) where
-    D: MaterializableScalar,
+    D: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -102,9 +92,9 @@ pub(super) fn turn<D, X, C, S, Outer, Inner, Pkt, Source, Elem>(
         .fetch::<m![{ Inner }, { Outer }], Pkt>()
         .collect::<m![{ Inner }, { Outer }], m![{ Pkt } # ({ Symbol<Packet<D>> })]>()
         .transpose::<
-            m![{ Inner }, { Outer } / ({ Symbol<Word<D>> }), { Pkt }],
-            m![{ Outer } % ({ Symbol<Word<D>> }) # ({ Symbol<Packet<D>> })],
+            m![{ Inner }, { Outer } / ({ D::Word }), { Pkt }],
+            m![{ Outer } % ({ D::Word }) # ({ Symbol<Packet<D>> })],
         >()
-        .commit_trim::<m![{ Outer } % ({ Symbol<Word<D>> })]>()
+        .commit_trim::<m![{ Outer } % ({ D::Word })]>()
         .commit_view(into);
 }

@@ -7,9 +7,8 @@ use furiosa_opt_std::prelude::stage::{
 };
 use furiosa_opt_std::prelude::*;
 
-use super::pair::Pair as Streams;
-use super::value::{Eight, Fetched, Stream, Value};
-use super::{Alone, Beside, Lays, Order, Sink, Stored, read};
+use super::stream::{Eight, Fetched, Stream};
+use super::{Alone, Beside, Lays, Order, Target, read};
 
 /// The comparisons that tag every value of a stream of `D`, if it takes any.
 pub(crate) type Tags<D> = Option<[Cmp<D>; 4]>;
@@ -102,10 +101,7 @@ where
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();
-        (self.0)(Value(stream))
-            .0
-            .vector_widen_concat()
-            .vector_final()
+        (self.0)(stream).vector_widen_concat().vector_final()
     }
 }
 
@@ -141,10 +137,7 @@ where
         let stream = stream
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split();
-        (self.0)(Value(stream), held)
-            .0
-            .vector_widen_concat()
-            .vector_final()
+        (self.0)(stream, held).vector_widen_concat().vector_final()
     }
 }
 
@@ -158,11 +151,11 @@ pub(crate) type Quarters<Outer, Inner, Elem, const WIDTH: usize> =
 
 /// Two streams before any stage.
 pub(crate) type Both<'l, const T: Tu, X, C, S, Time, Packet, As> =
-    Streams<'l, T, Tag, X, C, S, Time, Packet, As, { Way::Way8 }>;
+    VectorTensorPair<'l, T, As, Tag, X, C, S, Time, Packet, { Way::Way8 }>;
 
 /// Two streams four lanes wide, and the one they join in.
 pub(crate) type Split<'l, const T: Tu, X, C, S, Time, Elem> =
-    Streams<'l, T, Narrow, X, C, S, Time, m![{ Elem } % 4]>;
+    VectorTensorPair<'l, T, f32, Narrow, X, C, S, Time, m![{ Elem } % 4], { Way::Way4 }>;
 pub(crate) type Joined<'l, const T: Tu, Stage, X, C, S, Time, Elem> =
     Stream<'l, T, Stage, X, C, S, Time, m![{ Elem } % 4], f32, Fresh, Zipped>;
 
@@ -212,10 +205,7 @@ where
         let halves = stream
             .vector_intra_slice_unzip::<Axis, Rounds<Outer, Inner, Elem, WIDTH>>()
             .vector_narrow_split();
-        (self.0)(Streams(halves), held)
-            .0
-            .vector_widen_concat()
-            .vector_final()
+        (self.0)(halves, held).vector_widen_concat().vector_final()
     }
 }
 
@@ -246,8 +236,8 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Rows, Packet> {
-        let halves = Streams(stream.vector_intra_slice_unzip::<Axis, Rows>());
-        (self.f)(halves, held).0.vector_final()
+        let halves = stream.vector_intra_slice_unzip::<Axis, Rows>();
+        (self.f)(halves, held).vector_final()
     }
 }
 
@@ -269,9 +259,7 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         (): (),
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        (self.f)(Value(stream.vector_intra_slice_tag(tagging(self.tags))))
-            .0
-            .vector_final()
+        (self.f)(stream.vector_intra_slice_tag(tagging(self.tags))).vector_final()
     }
 }
 
@@ -294,8 +282,8 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, D, X, C, S, Time, Packet> {
-        let stream = Value(stream.vector_intra_slice_tag(tagging(self.tags)));
-        (self.f)(stream, held).0.vector_final()
+        let stream = stream.vector_intra_slice_tag(tagging(self.tags));
+        (self.f)(stream, held).vector_final()
     }
 }
 
@@ -316,7 +304,7 @@ where
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Packet>,
         held: Held,
     ) -> VectorFinalTensor<'l, T, f32, X, C, S, Time, Packet> {
-        (self.0)(Value(stream), held).0.vector_final()
+        (self.0)(stream, held).vector_final()
     }
 }
 
@@ -357,9 +345,9 @@ where
     O: Order<In>,
     Kept: Lays<Out, Lanes>,
     B: Stages<T, X, C, S, O::Time, O::Packet, To, Rows, Lanes, Out::Lane, Held>,
-    K: Sink<Out, X, C, To, Elem>,
+    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element>,
     In: MaterializableScalar + FetchCast<B::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,

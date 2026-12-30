@@ -4,8 +4,6 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{Sink, Stored};
-
 /// The first value of every packet, one after another.
 pub struct Dense;
 
@@ -15,57 +13,76 @@ pub struct Turned<Time, Kept>(PhantomData<fn() -> (Time, Kept)>);
 /// `Kept` of every packet, rounded as they are stored, which leaves the cast engine free.
 pub(crate) struct Narrowed<Kept>(PhantomData<fn() -> Kept>);
 
-/// A layout of packets of `Packet` in a tensor of `D`.
-pub(crate) trait Lays<D: Stored, Packet: M> {
-    fn lay<const T: Tu, P, Chip: M, Cluster: M, Slice: M, Time: M, Elem: M, S>(
-        stream: TuTensor<'_, { T }, P, D::Lane, Chip, Cluster, Slice, Time, Packet>,
-        sink: S,
-    ) -> S::Output
-    where
-        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Sink<D, Chip, Cluster, Slice, Elem>;
+/// Where a pass ends: a view keeps its own element, whatever `Elem` the pass reads its order from.
+pub(crate) trait Target<Elem> {
+    type Element: M;
 }
 
-impl<D: Stored, Packet: M, Kept: M> Lays<D, Packet> for Kept {
+impl<Elem: M> Target<Elem> for () {
+    type Element = Elem;
+}
+
+impl<D: Scalar, Chip: M, Cluster: M, Slice: M, Element: M, Elem> Target<Elem>
+    for DmTensorViewMut<'_, D, Chip, Cluster, Slice, Element>
+{
+    type Element = Element;
+}
+
+impl<Place: Target<Elem>, Row: M, Elem> Target<Elem> for (Place, Leading<Row>) {
+    type Element = Place::Element;
+}
+
+/// A layout of packets of `Packet` in a tensor of `D`.
+pub(crate) trait Lays<D: CommitScalar, Packet: M> {
     fn lay<const T: Tu, P, Chip: M, Cluster: M, Slice: M, Time: M, Elem: M, S>(
         stream: TuTensor<'_, { T }, P, D::Lane, Chip, Cluster, Slice, Time, Packet>,
         sink: S,
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Sink<D, Chip, Cluster, Slice, Elem>,
+        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>;
+}
+
+impl<D: CommitScalar, Packet: M, Kept: M> Lays<D, Packet> for Kept {
+    fn lay<const T: Tu, P, Chip: M, Cluster: M, Slice: M, Time: M, Elem: M, S>(
+        stream: TuTensor<'_, { T }, P, D::Lane, Chip, Cluster, Slice, Time, Packet>,
+        sink: S,
+    ) -> S::Output
+    where
+        P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
+        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
     {
-        sink.store(D::trim::<_, _, _, _, _, _, _, Kept>(stream))
+        stream.trim_as::<D, Kept>().commit_to(sink)
     }
 }
 
-impl<D: Stored> Lays<D, m![1 # 8]> for Dense {
+impl<D: CommitScalar> Lays<D, m![1 # 8]> for Dense {
     fn lay<const T: Tu, P, Chip: M, Cluster: M, Slice: M, Time: M, Elem: M, S>(
         stream: TuTensor<'_, { T }, P, D::Lane, Chip, Cluster, Slice, Time, m![1 # 8]>,
         sink: S,
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Sink<D, Chip, Cluster, Slice, Elem>,
+        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
     {
-        sink.store(D::pack(stream))
+        stream.pack_as::<D>().commit_to(sink)
     }
 }
 
-impl<D: Stored, Packet: M, Turn: M, Kept: M> Lays<D, Packet> for Turned<Turn, Kept> {
+impl<D: CommitScalar, Packet: M, Turn: M, Kept: M> Lays<D, Packet> for Turned<Turn, Kept> {
     fn lay<const T: Tu, P, Chip: M, Cluster: M, Slice: M, Time: M, Elem: M, S>(
         stream: TuTensor<'_, { T }, P, D::Lane, Chip, Cluster, Slice, Time, Packet>,
         sink: S,
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Sink<D, Chip, Cluster, Slice, Elem>,
+        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
     {
-        sink.store(D::turn::<_, _, _, _, _, _, _, Turn, Kept>(stream))
+        stream.turn_as::<D, Turn, Kept>().commit_to(sink)
     }
 }
 
-impl<D: Stored, Packet: M, Kept: M> Lays<D, Packet> for Narrowed<Kept>
+impl<D: CommitScalar, Packet: M, Kept: M> Lays<D, Packet> for Narrowed<Kept>
 where
     D::Lane: CommitCast<D>,
 {
@@ -75,8 +92,11 @@ where
     ) -> S::Output
     where
         P: CanApplyCast + CanApplyCommitTrim + CanApplyTranspose,
-        S: Sink<D, Chip, Cluster, Slice, Elem>,
+        S: Target<Elem> + CommitTarget<D, Chip, Cluster, Slice, <S as Target<Elem>>::Element>,
     {
-        sink.store(stream.commit_trim::<Kept>().commit_cast::<D>())
+        stream
+            .commit_trim::<Kept>()
+            .commit_cast::<D>()
+            .commit_to(sink)
     }
 }

@@ -1,15 +1,15 @@
 //! Activation functions, each one function of one element, the gated MLP's SwiGLU, and the
 //! elementwise arithmetic they share.
 
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::attention::packed::Timestep;
 use crate::functional::normalization::Spread;
-
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use elementwise::{Flat, Registers, Rows, Stored, Window};
-use furiosa_opt_std::prelude::*;
+use elementwise::{Flat, Registers, Rows, Window};
 pub use softplus::Softplus;
 
 pub mod elementwise;
@@ -53,8 +53,8 @@ impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Re
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct QuickGelu;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for QuickGelu
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for QuickGelu
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -74,8 +74,8 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTenso
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Gelu;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for Gelu
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for Gelu
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -105,8 +105,8 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTenso
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct NewGelu;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for NewGelu
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for NewGelu
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -119,7 +119,9 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTenso
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Silu;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
+    Module<&HbmTensor<D, Chips, S>> for Silu
+{
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
@@ -127,7 +129,7 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips
         Window::<S>::map(device, input, |device, input| {
             map(
                 device,
-                Map::<Rows<f32, S, Chips>>::on(|x| x.silu()),
+                Map::<Rows<f32, S, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
                 input.view(),
             )
         })
@@ -138,7 +140,9 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Sigmoid;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
+    Module<&HbmTensor<D, Chips, S>> for Sigmoid
+{
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -156,8 +160,8 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips
 #[derive(Default, Clone, Copy, DeviceSend, Transfer)]
 pub struct Tanh;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for Tanh
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for Tanh
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -186,7 +190,7 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W,
     ) -> Self::Output {
         let value = map(
             device,
-            Map::<Spread<W, R, Chips>>::on(|x| x.silu()),
+            Map::<Spread<W, R, Chips>>::on(|x| x.stash().sigmoid().mul(Stash)),
             input.value().view(),
         );
         input.with(value)
@@ -208,13 +212,17 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
             (),
             _,
         >(device, time);
-        map(device, Map::<Self::Output>::on(|x| x.silu()), in_dm.view())
+        map(
+            device,
+            Map::<Self::Output>::on(|x| x.stash().sigmoid().mul(Stash)),
+            in_dm.view(),
+        )
     }
 }
 
 /// `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3)))` in FP32 over three DM round trips:
 /// `1 + 0.044715 x^2`, the tanh of it times `sqrt(2/pi) x`, the product.
-fn new_gelu_rows<D: Stored<Lane = f32>, X: M, C: M, S: M, E: M + 'static>(
+fn new_gelu_rows<D: CommitScalar<Lane = f32> + FetchCast<f32>, X: M, C: M, S: M, E: M + 'static>(
     device: &mut Device,
     input: &DmTensor<D, X, C, S, E>,
 ) -> DmTensor<f32, X, C, S, E> {

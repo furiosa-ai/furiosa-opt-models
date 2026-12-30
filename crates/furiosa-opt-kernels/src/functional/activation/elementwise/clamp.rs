@@ -1,14 +1,15 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
-use super::{Elements, Rows, Stored, Window};
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
+use super::{Elements, Rows, Window};
 use crate::Module;
 use crate::functional::F32;
-
 use crate::primitives::hardware::ve::Own;
 use crate::primitives::{Map, map};
 use crate::tensor::memory::Transfer;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
 #[derive(DeviceSend, Transfer)]
@@ -28,8 +29,13 @@ impl<Lower, Upper> Default for Clamp<Lower, Upper> {
     }
 }
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
-    Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+impl<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    S: M + 'static,
+    Chips: M,
+    const LOWER: usize,
+    const UPPER: usize,
+> Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
 {
     type Output = HbmTensor<D, Chips, S>;
 

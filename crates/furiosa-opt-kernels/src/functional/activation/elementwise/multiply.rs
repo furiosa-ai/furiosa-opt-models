@@ -1,6 +1,10 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
-use super::{Batch, BatchMut, Extent, Rows, Slices, Stored, Width, Window};
+use std::num::NonZeroUsize;
+
+use furiosa_opt_std::prelude::*;
+
+use super::{Batch, BatchMut, Extent, Rows, Slices, Width, Window};
 use crate::Module;
 use crate::functional::normalization::{Chunk, Spread};
 use crate::functional::scalar;
@@ -9,15 +13,13 @@ use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::num::NonZeroUsize;
 
 /// Multiply a single-chip tensor by an FP32 scalar; the kernel requires eight padded cells.
 #[derive(DeviceSend, Transfer)]
 pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for Scale
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for Scale
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -30,7 +32,7 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTenso
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
 pub struct Multiply;
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M>
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)> for Multiply
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -49,7 +51,7 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M>
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
 pub struct QueryScale;
 
-impl<'s, D: Stored<Lane = f32>, S: M + 'static, K, Chips: M + 'static>
+impl<'s, D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, K, Chips: M + 'static>
     Module<(
         (HbmTensor<D, Chips, S>, K),
         &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
@@ -112,8 +114,8 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
     }
 }
 
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
-    for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M + 'static>
+    Module<&HbmTensor<D, Chips, S>> for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -124,7 +126,10 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M + 'static> Module<&HbmTenso
 
 /// `input` times the FP32 scalar in the first cell of `factor`, rounded to `D` once.
 impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
-    pub(in crate::functional) fn rows<D: Stored<Lane = f32>, S: M + 'static>(
+    pub(in crate::functional) fn rows<
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
+        S: M + 'static,
+    >(
         device: &mut Device,
         input: &HbmTensor<D, Chips, S>,
         factor: &HbmTensor<f32, Chips, F>,
@@ -149,7 +154,7 @@ impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
                 ZipWith::<Rows<f32, S, Chips>>::on(|x, scale| x.mul(scale)),
                 (input.view(), &scale),
             );
-            let output = D::narrow(device, output);
+            let output = output.round_to(&mut device.main);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

@@ -1,6 +1,8 @@
 //! Elementwise sums, in FP32 and rounded once.
 
-use super::{Flat, Registers, Rows, Stored, Window};
+use furiosa_opt_std::prelude::*;
+
+use super::{Flat, Registers, Rows, Window};
 use crate::Module;
 use crate::functional::normalization::adaptive::gated;
 use crate::functional::normalization::span::Owned;
@@ -8,13 +10,11 @@ use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows, span,
 };
 use crate::primitives::hardware::layout::Single;
-pub(crate) use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Own, Packets};
+use crate::primitives::hardware::ve::{Own, Packets, Target};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Map, Prefix, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
 
 type Elements<E> = m![{ Symbol<Flat<E>> }];
 
@@ -45,7 +45,8 @@ impl Add {
         sink: Out,
     ) -> Out::Output
     where
-        Out: ve::Sink<bf16, Chip, Cluster, Slice, Element>,
+        Out: Target<Element>
+            + CommitTarget<bf16, Chip, Cluster, Slice, <Out as Target<Element>>::Element>,
     {
         zip_with(
             device,
@@ -80,7 +81,7 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
 }
 
 /// One ordinary pointwise window from each operand, preserving the HBM mapper's rounding.
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M>
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add
 {
     type Output = Rows<D, S, Chips>;
@@ -99,13 +100,13 @@ impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M>
             ZipWith::<Rows<f32, S, Chips>>::on(|x, y| x.add(y)),
             (left.view(), &right),
         );
-        D::narrow(device, sum)
+        sum.round_to(&mut device.main)
     }
 }
 
 // --8<-- [start:add]
 /// HBM inputs and output retain their element type and physical layout.
-impl<D: Stored<Lane = f32>, S: M + 'static, Chips: M>
+impl<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'static, Chips: M>
     Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)> for Add
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -335,7 +336,13 @@ impl<W: AxisName, R: AxisName, Chips: M>
 }
 
 /// A zeroed data memory tensor, such as the start of a tiled reduction.
-pub(crate) fn zero<D: Stored<Lane = f32>, Chips: M, Cluster: M, Slice: M, Elem: M>(
+pub(crate) fn zero<
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    Elem: M,
+>(
     device: &mut Device,
 ) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
     let mut out: DmTensor<D, Chips, Cluster, Slice, Elem> = DmTensor::new();
@@ -347,7 +354,7 @@ pub(crate) fn zero<D: Stored<Lane = f32>, Chips: M, Cluster: M, Slice: M, Elem: 
 /// from data memory.
 pub(crate) fn add<
     const UNIT: Tu,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,
@@ -356,7 +363,10 @@ pub(crate) fn add<
     device: &mut Device,
     left: DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
     right: DmTensorView<'_, D, Chips, Cluster, Slice, Elem>,
-) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+) -> DmTensor<D, Chips, Cluster, Slice, Elem>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
     const {
         assert!(
             Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
@@ -382,7 +392,7 @@ pub(crate) fn add<
 
 /// `left + right` in FP32, not rounded: the second term waits in registers.
 pub(crate) fn add_held<
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     Cluster: M,
     Slice: M,

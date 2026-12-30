@@ -11,7 +11,7 @@ use crate::primitives::hardware::layout::AxisFactor;
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
-    Command, Contramap, Map, Monoid, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
+    Command, Contramap, Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
 };
 use crate::tensor::quantization::{Quantization, Scaled};
 
@@ -43,7 +43,10 @@ impl<E: M + 'static> AxisName for FetchWidth<E> {
 pub(crate) fn magnitude<const T: Tu, A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
     device: &mut Device,
     input: &Dm<bf16, X, C, S, Pair<Lead, K>>,
-) -> Dm<f32, X, C, S, Lead> {
+) -> Dm<f32, X, C, S, Lead>
+where
+    Device: AsMut<TuContext<T>>,
+{
     const {
         assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
         assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
@@ -51,7 +54,7 @@ pub(crate) fn magnitude<const T: Tu, A: AxisName, X: M, C: M, S: M, Lead: M, K: 
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Dm<f32, X, C, S, Lead>,
             Along<A, Packets<m![{ Lead }, { K } / 8], m![{ K } % 8]>, Lead, Dense>,
             T,
@@ -83,7 +86,7 @@ pub(crate) fn magnitude_of_parts<
     reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Dm<f32, X, C, S, Lead>,
             Along<A, Order<A, P, Parts, Lead>, Lead, Dense>,
             { Tu::Sub },
@@ -96,7 +99,10 @@ pub(crate) fn magnitude_of_parts<
 pub(crate) fn scale_amax<const T: Tu, X: M, C: M, S: M, E: M + 'static>(
     device: &mut Device,
     amax: &Dm<f32, X, C, S, E>,
-) -> Dm<f32, X, C, S, E> {
+) -> Dm<f32, X, C, S, E>
+where
+    Device: AsMut<TuContext<T>>,
+{
     const {
         assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
     }
@@ -126,7 +132,10 @@ pub(crate) fn scale_rows<
 >(
     device: &mut Device,
     input: &Dm<bf16, X, C, SrcS, Pair<Lead, K>>,
-) -> Dm<f32, X, C, DstS, Lead> {
+) -> Dm<f32, X, C, DstS, Lead>
+where
+    Device: AsMut<TuContext<T>>,
+{
     const {
         assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
         assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(2));
@@ -142,7 +151,7 @@ pub(crate) fn scale_rows<
         let scales = reduce(
             device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Dm<f32, X, C, SrcS, Lead>,
                 Along<K::Axis, Order<Lead, K>, Lead, Dense>,
                 T,
@@ -158,7 +167,7 @@ pub(crate) fn scale_rows<
         reduce(
             device,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Dm<f32, X, C, DstS, Lead>,
                 Along<K::Axis, Order<Lead, K>, Lead, Dense, Everywhere>,
                 T,
@@ -185,7 +194,10 @@ pub(crate) fn encode<
     device: &mut Device,
     input: &Dm<bf16, X, C, S, Pair<Lead, Inner>>,
     scale: &VrfTensor<f32, X, C, S, V>,
-) -> Dm<f8e4m3, X, C, S, Pair<Lead, Inner>> {
+) -> Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>
+where
+    Device: AsMut<TuContext<T>>,
+{
     const {
         assert!(Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8));
     }
@@ -242,7 +254,10 @@ pub(crate) fn encode_chunks<
     device: &mut Device,
     input: &Dm<f32, X, C, S, Pair<Lead, Elem>>,
     scale: &VrfTensor<f32, X, C, S, V>,
-) -> Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>> {
+) -> Dm<f8e4m3, X, C, S, Pair<Chunks, Pair<Lead, Chunk>>>
+where
+    Device: AsMut<TuContext<T>>,
+{
     const {
         assert!(
             Chunks::SIZE * Chunk::SIZE == Elem::SIZE && Chunk::SIZE.is_multiple_of(8),
@@ -277,6 +292,7 @@ pub(crate) fn quantize<const T: Tu, X, C, S, ScaleS, Lead, K>(
     { Quantization::Fp8Channel },
 >
 where
+    Device: AsMut<TuContext<T>>,
     X: M,
     C: M,
     S: M + 'static,

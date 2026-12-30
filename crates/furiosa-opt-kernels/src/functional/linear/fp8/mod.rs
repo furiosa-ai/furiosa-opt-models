@@ -1,18 +1,20 @@
 //! E4M3 projections, named by the granularity of their scales.
 
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::Module;
 use crate::functional::activation::elementwise::cast::convert;
 use crate::functional::scalar;
-use crate::primitives::hardware::ve::{Packets, Stored, Turned};
-use crate::primitives::{Monoid, Reduce, Transport, ZipWith, contramap, reduce, zip_with};
+use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory};
 use crate::tensor::quantization::{Quantization, Scaled};
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
 pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
@@ -57,7 +59,7 @@ pub struct TensorScaled<
 }
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
-impl<I: AxisName, Out: AxisName, D: Stored<Lane = f32>, Chips: M, W, S>
+impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
     Module<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
 where
     f32: CastEngineCast<D>,
@@ -97,7 +99,7 @@ where
     S: Borrow<Scale<Chips>>,
 {
     /// The projection in tiles of `ROWS` outputs of `T` per slice; the forward picks the tiling.
-    fn tiled<T: Stored<Lane = f32>, const ROWS: usize>(
+    fn tiled<T: CommitScalar<Lane = f32> + FetchCast<f32>, const ROWS: usize>(
         &self,
         device: &mut Device,
         input: HbmTensorView<'_, bf16, Chips, m![I]>,
@@ -191,7 +193,7 @@ where
             let value: DmTensor<T, Chips, Cluster, Reduced<Out>, Elements<Out, ROWS>> = reduce(
                 device,
                 Reduce::<
-                    { Monoid::Sum },
+                    { ReduceOp::Sum },
                     DmTensor<_, _, _, _, Elements<Out, ROWS>>,
                     reduce::Slices<
                         Packets<Elements<Out, ROWS>, m![1 # 8], Turned<m![1], Elements<Out, ROWS>>>,
@@ -213,7 +215,7 @@ where
     }
 }
 
-impl<I: AxisName, Out: AxisName, D: Stored<Lane = f32>, Chips: M, W, S>
+impl<I: AxisName, Out: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>, Chips: M, W, S>
     Module<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
 where
     f32: CastEngineCast<D>,
@@ -232,7 +234,7 @@ impl<
     Out: AxisName,
     Heads: AxisName,
     Head: AxisName,
-    D: Stored<Lane = f32>,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     Chips: M,
     W,
     S,
@@ -272,7 +274,7 @@ mod tests {
     const LIVE: usize = 11;
 
     #[device(chip = 1)]
-    fn projected<I: AxisName, O: AxisName, D: Stored<Lane = f32>>(
+    fn projected<I: AxisName, O: AxisName, D: CommitScalar<Lane = f32> + FetchCast<f32>>(
         device: &mut Device,
         linear: &TensorScaled<I, O, D>,
         input: &Vector<I>,

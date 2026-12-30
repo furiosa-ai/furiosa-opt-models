@@ -7,23 +7,21 @@ use furiosa_opt_std::prelude::stage::{
 };
 use furiosa_opt_std::prelude::*;
 
+use super::Reduce;
 use super::intra::{Everywhere, Left, Within};
-use super::{Monoid, Reduce};
-use crate::primitives::hardware::ve::{
-    Eight, Fetched, Four, Reduced, Stages, Tags, Value, tagging,
-};
+use crate::primitives::hardware::ve::{Eight, Fetched, Four, Stages, Tags, tagging};
 
 /// The stage functions of a reduction over `Over`, with the tags of its source: `f` before the
 /// reduction and `g` after it. Under `()`, `f` tags its stream itself.
 #[derive(Clone, Copy, Debug)]
-pub struct Around<const BY: Monoid, Over, Opening, F, G> {
+pub struct Around<const BY: ReduceOp, Over, Opening, F, G> {
     opening: Opening,
     f: F,
     g: G,
     over: PhantomData<fn() -> Over>,
 }
 
-impl<const BY: Monoid, Over, Opening, F, G> Around<BY, Over, Opening, F, G> {
+impl<const BY: ReduceOp, Over, Opening, F, G> Around<BY, Over, Opening, F, G> {
     pub(super) const fn new(opening: Opening, f: F, g: G) -> Self {
         Self {
             opening,
@@ -34,7 +32,7 @@ impl<const BY: Monoid, Over, Opening, F, G> Around<BY, Over, Opening, F, G> {
     }
 }
 
-impl<const BY: Monoid, const T: Tu, Dst, Over, As: VeScalar, F, G>
+impl<const BY: ReduceOp, const T: Tu, Dst, Over, As: VeScalar, F, G>
     Reduce<BY, Dst, Over, T, Around<BY, Over, Tags<As>, F, G>>
 {
     /// Each value under the tag of the four `comparisons` it passes, for guarded operands.
@@ -45,7 +43,7 @@ impl<const BY: Monoid, const T: Tu, Dst, Over, As: VeScalar, F, G>
 }
 
 impl<
-    const BY: Monoid,
+    const BY: ReduceOp,
     const T: Tu,
     X,
     C,
@@ -81,7 +79,7 @@ where
     Mid: M,
     Rows: M,
     Packet: M,
-    D: Reduced,
+    D: VeScalar,
     Out: VeScalar,
     F: for<'l> Fn(
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
@@ -102,14 +100,14 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, S, Rows, Packet> {
-        let rows = (self.f)(Value(stream.vector_intra_slice_tag(tagging(self.opening))))
+        let rows = (self.f)(stream.vector_intra_slice_tag(tagging(self.opening)))
             .reduce::<BY, Axis, _, _>();
-        (self.g)(rows).0.vector_final()
+        (self.g)(rows).vector_final()
     }
 }
 
 impl<
-    const BY: Monoid,
+    const BY: ReduceOp,
     const T: Tu,
     X,
     C,
@@ -147,8 +145,8 @@ where
     Mid: M,
     Rows: M,
     Packet: M,
-    D: Reduced,
-    Out: Reduced,
+    D: VeScalar,
+    Out: VeScalar,
     F: for<'l> Fn(
         Eight<'l, T, Tag, X, C, S, Time, Lanes, As>,
     ) -> Four<'l, T, First, X, C, S, Part, Few, D, Stashed>,
@@ -168,17 +166,16 @@ where
         stream: VectorInitTensor<'l, T, As, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, To, Rows, Packet> {
-        let rows = (self.f)(Value(stream.vector_intra_slice_tag(tagging(self.opening))))
+        let rows = (self.f)(stream.vector_intra_slice_tag(tagging(self.opening)))
             .reduce::<BY, Axis, _, _>();
         (self.g)(rows)
             .reduce_slices::<BY, To, Rows>()
-            .0
             .vector_final()
     }
 }
 
 impl<
-    const BY: Monoid,
+    const BY: ReduceOp,
     const T: Tu,
     X,
     C,
@@ -212,7 +209,7 @@ where
     Mid: M,
     Rows: M,
     Packet: M,
-    D: Reduced,
+    D: VeScalar,
     Out: VeScalar,
     F: for<'l> Fn(
         Fetched<'l, T, X, C, S, Time, Lanes>,
@@ -233,7 +230,7 @@ where
         stream: VectorInitTensor<'l, T, f32, X, C, S, Time, Lanes>,
         (): (),
     ) -> VectorFinalTensor<'l, T, Out, X, C, S, Rows, Packet> {
-        let rows = (self.f)(Value(stream)).reduce::<BY, Axis, _, _>();
-        (self.g)(rows).0.vector_final()
+        let rows = (self.f)(stream).reduce::<BY, Axis, _, _>();
+        (self.g)(rows).vector_final()
     }
 }

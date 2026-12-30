@@ -10,6 +10,8 @@
 //!   tile by tile.
 //! - [`map`] is how each tensor of a layer lies over clusters, slices and a slice's memory.
 
+use furiosa_opt_std::prelude::*;
+
 use super::{Capacity, ClDown, ClInter, ClO, Intermediate, MlpWeight, OWeight, Reach, Spec, Stack};
 use crate::Module;
 use crate::functional::activation::elementwise::add::add;
@@ -32,13 +34,12 @@ use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Slices;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Contract, Monoid, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
+    Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
 use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::quantization::Quantization;
-use furiosa_opt_std::prelude::*;
 use map::*;
 
 mod map;
@@ -2455,17 +2456,13 @@ fn half_of<Cluster: M, Slice: M, Half: M + 'static, Rest: M>(
 }
 
 /// The largest of each row's maxima over the slices that hold parts of `Over`.
-fn max_slices<
-    const UNIT: Tu,
-    Over: AxisName,
-    C: M,
-    SrcS: M + 'static,
-    DstS: M + 'static,
-    Rows: M,
->(
+fn max_slices<const UNIT: Tu, Over: AxisName, C: M, SrcS: M + 'static, DstS: M + 'static, Rows: M>(
     device: &mut Device,
     maxima: &DmTensor<f32, Chip, C, SrcS, Rows>,
-) -> DmTensor<f32, Chip, C, DstS, Rows> {
+) -> DmTensor<f32, Chip, C, DstS, Rows>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
     const {
         assert!(
             reduces_only_axis::<Over>(SrcS::CONST, DstS::CONST),
@@ -2474,7 +2471,12 @@ fn max_slices<
     }
     reduce(
         device,
-        Reduce::<{ Monoid::Max }, _, Slices<Packets<m![{ Rows } / 8], m![{ Rows } % 8]>>, UNIT>::new(),
+        Reduce::<
+            { ReduceOp::Max },
+            DmTensor<f32, Chip, C, DstS, Rows>,
+            Slices<Packets<m![{ Rows } / 8], m![{ Rows } % 8]>>,
+            UNIT,
+        >::new(),
         maxima.view(),
     )
 }
@@ -2491,7 +2493,10 @@ fn max_clusters<
     device: &mut Device,
     own: &DmTensor<f32, Chip, SrcC, S, Rows>,
     peer: &DmTensor<f32, Chip, SrcC, S, Rows>,
-) -> DmTensor<f32, Chip, DstC, S, Rows> {
+) -> DmTensor<f32, Chip, DstC, S, Rows>
+where
+    Device: AsMut<TuContext<UNIT>>,
+{
     let largest = zip_with(
         device,
         ZipWith::<DmTensor<f32, Chip, SrcC, S, Rows>, Interleave<m![{ Rows } / 8]>, UNIT>::eights(

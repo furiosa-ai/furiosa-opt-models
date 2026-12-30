@@ -1,6 +1,5 @@
 //! A norm of rows in data memory on either unit: a row whole in its slice, or in parts across slices.
 
-use crate::primitives::hardware::layout::Flat;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -8,10 +7,10 @@ use furiosa_opt_std::prelude::*;
 use super::gain::{Learned, whole_lanes};
 use super::share;
 use crate::primitives::hardware::engine::VRF;
-
+use crate::primitives::hardware::layout::Flat;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere, SliceReduce};
-use crate::primitives::{Map, Monoid, Reduce, map, reduce};
+use crate::primitives::{Map, Reduce, map, reduce};
 
 /// As many of a tile's rows as a register holds the factors of, beside a gain of `Part` features.
 #[derive(Clone, Debug)]
@@ -49,6 +48,7 @@ fn divide<const FETCHED: usize, const T: Tu, D, X, C, S, Rows, E>(
     gain: impl FnOnce(&mut Device) -> VrfTensor<f32, X, C, S, E>,
 ) -> DmTensor<bf16, X, C, S, m![{ Rows }, { E }]>
 where
+    Device: AsMut<TuContext<T>>,
     D: MaterializableScalar + FetchCast<f32>,
     X: M,
     C: M,
@@ -123,6 +123,7 @@ pub(super) fn by_part<const T: Tu, const EPSILON: usize, D, Width, X, C, S, Rows
     gain: &impl Learned<Width, X, C, S, Part>,
 ) -> DmTensor<bf16, X, C, S, m![{ Rows }, Width % ({ Part })]>
 where
+    Device: AsMut<TuContext<T>>,
     D: MaterializableScalar + FetchCast<f32>,
     Width: AxisName,
     X: M,
@@ -136,7 +137,7 @@ where
     let squares = reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             RowSquares<X, C, S::Reduced, Rows>,
             Along<Width, Order<Rows, Width, Part>, Rows, m![1 # 8], Everywhere>,
             T,
@@ -163,6 +164,7 @@ pub(super) fn whole<const T: Tu, const EPSILON: usize, Width, X, C, S, Rows>(
     gain: &DmTensor<bf16, X, C, S, m![Width]>,
 ) -> DmTensor<bf16, X, C, S, m![{ Rows }, Width]>
 where
+    Device: AsMut<TuContext<T>>,
     Width: AxisName,
     X: M,
     C: M,
@@ -172,7 +174,7 @@ where
     let squares = reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             RowSquares<X, C, S, Rows>,
             Along<Width, Eights<Rows, m![Width], 16>, Rows>,
             T,

@@ -1,12 +1,11 @@
 use super::*;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
+    Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
 
 axes![
@@ -792,7 +791,7 @@ fn softmax_safe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName>(
     let m: Stat<Tiles, KvHeads, Groups> = reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Stat<Tiles, KvHeads, Groups>,
             Along<
                 <Half as Panel>::Keys,

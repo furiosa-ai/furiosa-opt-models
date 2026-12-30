@@ -14,6 +14,8 @@
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 
+use furiosa_opt_std::prelude::*;
+
 use super::{
     Agreed, AgreedTop, Attended, ChannelMajor, Cluster, Copies, Groups, Head, Key, KeyCount,
     KeyRegister, OnlineSoftmax as Softmax, Peak, Queries, Query, QuerySlices, Rows, START,
@@ -28,11 +30,10 @@ use crate::primitives::contramap::direct;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
-    Contract, Monoid, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
+    Contract, Reduce, Transport, ZipWith, contract, contramap, reduce, zip_with,
 };
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
-use furiosa_opt_std::prelude::*;
 
 mod half;
 
@@ -756,7 +757,7 @@ fn raise<Chips: M, K: AxisName, const KEYS: usize>(
     let raised: DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]> = reduce(
         device,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             DmTensor<f32, Chips, Cluster, Agreed, m![Rows % 512]>,
             Along<
                 K,
@@ -800,9 +801,9 @@ fn weigh<Chips: M, K: AxisName, const KEYS: usize>(
             );
         zip_with(
             device,
-            ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(|x, (operand, scale)| {
-                x.fma_neg_scale(operand, scale).neg_exp()
-            }),
+            ZipWith::<DmTensor<bf16, _, _, _, _>, (), { Tu::Sub }>::on(
+                |x, (operand, scale): (_, f32)| x.mul_add(-scale, operand).neg_exp(),
+            ),
             (scores.view(), (&operand, scale)),
         )
     };
@@ -885,7 +886,7 @@ fn multiply<Chips: M, K: AxisName, const KEYS: usize>(
                 Packets<m![{ Sums }, Rows % 2], m![Channel % 8]>,
             >,
         >::then(LaneMode::Interleaved, |x| {
-            x.reduce_slices::<{ Monoid::Sum }, _, m![Rows % 16 / 2, Channel / 8, Rows % 2]>()
+            x.reduce_slices::<{ ReduceOp::Sum }, _, m![Rows % 16 / 2, Channel / 8, Rows % 2]>()
         }),
         (weights.view(), &value, product.view_mut()),
     );

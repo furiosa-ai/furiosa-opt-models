@@ -1,14 +1,14 @@
+use furiosa_opt_std::prelude::*;
+
 use super::tiling::{capacity, last};
 use crate::Module;
 use crate::functional::normalization::rms_norm::share;
 use crate::functional::normalization::{FeatureSlices, Offset, Part};
 use crate::primitives::Prefix;
-
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Monoid, Reduce, Transport, contramap, reduce};
+use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
-use furiosa_opt_std::prelude::*;
 pub(crate) use residency::{Fill, Selection, Spill};
 
 pub(crate) mod kernel;
@@ -92,7 +92,7 @@ impl<Width: AxisName, const EPSILON: usize>
             reduce(
                 &mut *context,
                 Reduce::<
-                    { Monoid::Sum },
+                    { ReduceOp::Sum },
                     DmTensor<
                         f32,
                         Chip,
@@ -124,7 +124,7 @@ impl<Width: AxisName, const EPSILON: usize>
             reduce(
                 &mut *context,
                 Reduce::<
-                    { Monoid::Sum },
+                    { ReduceOp::Sum },
                     DmTensor<f32, Chip, m![Span / (Span / 2)], m![256], m![{ Half }, 1 # 8]>,
                     Along<Width, kernel::Eights<Half, Offset<Width>>, Half, m![1 # 2], Everywhere>,
                 >::on(

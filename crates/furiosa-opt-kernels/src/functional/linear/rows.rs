@@ -10,15 +10,17 @@
 //! - A bias adds `bias / parts` to every K group's partial sums before the reduction, so each
 //!   output still rounds once; FP32 outputs hold the reduced sums unrounded.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::kernel::Tiling;
 use super::{Matrix, tiling};
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Packets, Stored, Turned};
-use crate::primitives::{Contract, Map, Monoid, Transport, contramap, map};
+use crate::primitives::hardware::ve::{Packets, Turned};
+use crate::primitives::{Contract, Map, Transport, contramap, map};
 use crate::{Module, primitives};
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 pub(crate) use live::Projection as LiveProjection;
 
 pub(crate) mod grouped;
@@ -543,7 +545,7 @@ pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
 }
 
 /// How a block's FP32 sums are stored: rounded once to BF16, or as they are.
-pub(crate) trait Rounding: Stored<Lane = f32> {
+pub(crate) trait Rounding: CommitScalar<Lane = f32> + FetchCast<f32> {
     /// The outputs of a stored packet.
     type Packet<O: AxisName>: M;
 
@@ -596,7 +598,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for
         contract(
             device,
             (weight, register),
-            |x| x.reduce_slices::<{ Monoid::Sum }, _, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(),
+            |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(),
             kept,
         );
     }
@@ -643,7 +645,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             |x| {
                 x.plain()
                     .plus(offsets)
-                    .reduce_slices::<{ Monoid::Sum }, _, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>()
+                    .reduce_slices::<{ ReduceOp::Sum }, _, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>()
             },
             kept,
         );

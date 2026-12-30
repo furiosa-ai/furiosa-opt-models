@@ -1,12 +1,12 @@
+use furiosa_opt_std::prelude;
+
 use super::*;
 use crate::primitives::contract::Nest;
-
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, ZipWith, contract, map, reduce, zip_with,
+    Contract, Map, Reduce, Transport, ZipWith, contract, map, reduce, zip_with,
 };
-use furiosa_opt_std::prelude;
 
 const ADMITTED: TagGuard =
     TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -49,7 +49,7 @@ pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
     let total: Local<KvHeads, Groups> = reduce(
         context,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             Local<KvHeads, Groups>,
             Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
         >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
@@ -139,7 +139,7 @@ pub(crate) fn maximum<K: AxisName, KvHeads: AxisName, Groups: AxisName, Q: M>(
     reduce(
         context,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Scalar<KvHeads, Groups>,
             Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
         >::on(|x| x.narrow(), |m| m.pad()),
@@ -157,7 +157,7 @@ fn add_total<K: AxisName, KvHeads: AxisName, Groups: AxisName, T: AxisName, Q: M
     reduce(
         context,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             Local<KvHeads, Groups>,
             Along<
                 K,
@@ -244,7 +244,7 @@ pub(crate) fn causal_softmax<
     let top: Scalar<KvHeads, Groups> = reduce(
         context,
         Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Scalar<KvHeads, Groups>,
             Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
         >::untagged(

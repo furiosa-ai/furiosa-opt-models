@@ -1,5 +1,10 @@
 //! Rows over the feature slices of a cluster, and rows in HBM a tile at a time.
 
+use core::borrow::Borrow;
+
+use furiosa_opt_std::prelude::stage::Way::Way4;
+use furiosa_opt_std::prelude::*;
+
 use super::super::{
     Chunk, Cluster, FeatureSlices, Lines, Operand, Spread, Tile, TilePart, TileParts, TileRows,
 };
@@ -7,15 +12,11 @@ use super::gain::Learned;
 use super::{RmsNorm, share};
 use crate::Module;
 use crate::functional::scalar;
-
 use crate::primitives::hardware::layout::Single;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Parameter;
-use core::borrow::Borrow;
-use furiosa_opt_std::prelude::stage::Way::Way4;
-use furiosa_opt_std::prelude::*;
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Table>
     Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Table>
@@ -114,7 +115,7 @@ where
                 let mean = reduce(
                     &mut *device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         Mean<R, Width, Chips>,
                         Along<Width, Eights<Width>, m![1], m![1 # 8], Everywhere>,
                     >::on(
@@ -218,7 +219,7 @@ where
     let variance = reduce(
         &mut *device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]>,
             Along<Width, RowEights<Width, Rows>, m![Rows], m![1 # 8], Everywhere>,
         >::on(

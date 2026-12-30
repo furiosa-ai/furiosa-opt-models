@@ -3,16 +3,14 @@
 
 use furiosa_opt_std::prelude::*;
 
-use commit::commit_packed;
-use lanes::{Feed, Operands, Scales};
-use unpacked::commit_unpacked;
-
 use super::layout::{self, FetchPo, Packet, PacketKStep, PacketPk, PacketPo};
 use super::{Contract, Operand, VRF_SCALE_LIMIT};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
-use crate::primitives::hardware::ve::Stored;
 use crate::tensor::quantization::{Quantization, Scaled};
+use commit::commit_packed;
+use lanes::{Feed, Operands, Scales};
+use unpacked::commit_unpacked;
 
 mod commit;
 mod lanes;
@@ -70,7 +68,7 @@ impl<
         &VrfTensor<f32, Chips, ActCluster, ScaleSlice, WeightScaleVrf>,
     )> for Contract<DmTensor<DstD, Chips, DstCluster, DstSlice, DstElem>>
 where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     ActCluster: M,
     ActSlice: M + 'static,
@@ -173,7 +171,7 @@ impl<DstD, Chips, Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem, ScaleElem
         &VrfTensor<f32, Chips, Cluster, DstSlice, ScaleElem>,
     )> for Contract<DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>>
 where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     Slice: M + 'static,

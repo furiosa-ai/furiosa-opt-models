@@ -1,6 +1,10 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
-use crate::functional::activation::elementwise::Stored;
+use std::borrow::Borrow;
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::functional::activation::elementwise::add::Add;
 use crate::functional::attention::table::{ByteOffset, Offset};
 use crate::functional::embedding::gather::Gather;
@@ -14,9 +18,6 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::{Chip, Parameter, live};
 use crate::{Module, primitives};
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
-use std::marker::PhantomData;
 
 pub mod gather;
 pub mod scatter;
@@ -388,7 +389,15 @@ pub struct Factorized<Table> {
 
 /// Each item's position row: the sum of its coordinates' table rows, read at the rows' byte
 /// offsets, in FP32 and rounded once.
-impl<'x, 't, P: M, W: AxisName, R: AxisName, D: Stored<Lane = f32>, Chips: M + 'static>
+impl<
+    'x,
+    't,
+    P: M,
+    W: AxisName,
+    R: AxisName,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chips: M + 'static,
+>
     Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,
@@ -411,7 +420,14 @@ impl<'x, 't, P: M, W: AxisName, R: AxisName, D: Stored<Lane = f32>, Chips: M + '
 }
 
 /// The owned table runs as its borrowed view.
-impl<'x, P: M, W: AxisName, R: AxisName, D: Stored<Lane = f32>, Chips: M + 'static>
+impl<
+    'x,
+    P: M,
+    W: AxisName,
+    R: AxisName,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Chips: M + 'static,
+>
     Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,

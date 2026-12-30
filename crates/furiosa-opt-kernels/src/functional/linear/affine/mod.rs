@@ -1,16 +1,17 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::embedding::gather;
 use crate::functional::normalization;
 use crate::functional::normalization::{Cluster, FeatureSlices};
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Monoid, Reduce, Transport, ZipWith, contramap, reduce, zip_with};
+use crate::primitives::{Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 pub mod output;
 pub mod query;
@@ -175,7 +176,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
                 let sums: Sums<Rows> = reduce(
                     device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         Sums<Rows>,
                         Along<In, Order<In, Rows>, m![Rows], m![1 # 8], Everywhere>,
                     >::on(|x| x.narrow().mul(&weight), |sum| sum.pad()),

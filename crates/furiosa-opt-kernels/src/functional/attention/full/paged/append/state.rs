@@ -1,10 +1,7 @@
 use super::*;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Down;
-use crate::primitives::{
-    Map, Monoid, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with,
-};
+use crate::primitives::{Map, Reduce, Transport, ZipWith, contramap, map, reduce, zip_with};
 
 pub(crate) const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -27,7 +24,7 @@ pub(crate) type Running<KvHeads, Groups, T> = DmTensor<
 
 /// The weighted values of `S` panels of a tile, summed in every lane.
 type PanelSum<KvHeads, Groups, Head, S> = Reduce<
-    { Monoid::Sum },
+    { ReduceOp::Sum },
     DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Head]>,
     Down<
         S,

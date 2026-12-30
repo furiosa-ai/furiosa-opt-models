@@ -3,6 +3,8 @@
 //! - The clusters split a tile's rows and share every weight. A register of 64 rows meets each
 //!   weight, and the slices of 32 input parts sum their partials.
 
+use furiosa_opt_std::prelude::*;
+
 use super::block::mapping::*;
 use super::block::{BlockWeights, Enter, Leave, Request};
 use super::denoiser::Denoiser;
@@ -17,11 +19,10 @@ use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::{Across, Along, Everywhere, SliceReduce};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
+    Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
 use crate::tensor::memory;
 use crate::{Module, Scheduled};
-use furiosa_opt_std::prelude::*;
 
 const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
 const EPSILON: f32 = 1e-5;
@@ -513,7 +514,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let squares = reduce(
                     device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         HeadMean,
                         Along<
                             Head,
@@ -902,9 +903,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         zip_with(
                             device,
                             ZipWith::<Weights, (), { Tu::Sub }>::on(
-                                |score, peak: &Vrf<_, _, _>| {
-                                    score.fma_neg_scale(peak, SCALE).neg_exp()
-                                },
+                                |score, peak: &Vrf<_, _, _>| score.mul_add(-SCALE, peak).neg_exp(),
                             ),
                             (scored.scores.view(), &spread),
                         )
@@ -946,7 +945,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     );
                     let peak = reduce(
                         device,
-                        Reduce::<{ Monoid::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
                             |score| score.mul(SCALE),
                             |peak| peak.pad().max(&previous),
                         ),
@@ -1054,7 +1053,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let sums: Sums = zero(device);
                     let peak = reduce(
                         device,
-                        Reduce::<{ Monoid::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
                             |score| score.mul(SCALE),
                             |peak| peak.pad().max(&previous),
                         ),
@@ -1324,9 +1323,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         zip_with(
                             device,
                             ZipWith::<Weights, (), { Tu::Sub }>::on(
-                                |score, peak: &Vrf<_, _, _>| {
-                                    score.fma_neg_scale(peak, SCALE).neg_exp()
-                                },
+                                |score, peak: &Vrf<_, _, _>| score.mul_add(-SCALE, peak).neg_exp(),
                             ),
                             (scored.scores.view(), &spread),
                         )
@@ -1368,7 +1365,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     );
                     let peak = reduce(
                         device,
-                        Reduce::<{ Monoid::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
                             |score| score.mul(SCALE),
                             |peak| peak.pad().max(&previous),
                         ),
@@ -1476,7 +1473,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let sums: Sums = zero(device);
                     let peak = reduce(
                         device,
-                        Reduce::<{ Monoid::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
+                        Reduce::<{ ReduceOp::Max }, Peaks, Across<m![QueryShare], KeyBlock>>::on(
                             |score| score.mul(SCALE),
                             |peak| peak.pad().max(&previous),
                         ),
@@ -1875,7 +1872,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let up = up.view().tile::<m![Row / 8], 1, InterHalfRow>(half);
                     let up = contramap::<InterRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, up);
                     let into = gated.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(half);
-                    zip_with(device, ZipWith::<InterHalfRows>::on(|gate, up| gate.silu().mul1(up)), (
+                    zip_with(device, ZipWith::<InterHalfRows>::on(|gate, up| gate.stash().sigmoid().mul(Stash).mul1(up)), (
                             gate.view().tile::<m![Row / 8], 1, InterHalfRow>(half),
                             &up,
                             into,
@@ -2075,7 +2072,7 @@ fn mean_square(device: &mut Device, rows: &Rows) -> RowsMean {
     let mean: Dm<TileCluster, Reduced, m![Row], f32> = reduce(
         device,
         Reduce::<
-            { Monoid::Sum },
+            { ReduceOp::Sum },
             Dm<TileCluster, Reduced, m![Row], f32>,
             Along<
                 Width,

@@ -1,13 +1,13 @@
 //! Unpacked FP8 contraction sums: scaling and layout scatter into the destination.
 
+use furiosa_opt_std::prelude::*;
+
 use super::commit::{commit_scaled, commit_scaled_transposed};
 use super::lanes::{Feed, Operands, Scales};
 use super::{OutSlice, Rows, Unpacked};
 use crate::primitives::contract::layout::{DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use crate::primitives::contract::sums::turn;
 use crate::primitives::contract::{Operand, layout};
-use crate::primitives::hardware::ve::Stored;
-use furiosa_opt_std::prelude::*;
 
 pub(super) fn commit_unpacked<
     DstD,
@@ -28,7 +28,7 @@ pub(super) fn commit_unpacked<
     scales: Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>,
     dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
 ) where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     Slice: M + 'static,

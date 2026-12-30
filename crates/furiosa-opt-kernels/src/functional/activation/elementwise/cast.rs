@@ -1,14 +1,15 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
-use super::{Flat, Stored};
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
+use super::Flat;
 use crate::Module;
 use crate::primitives::hardware::layout;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{Map, map};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 /// A narrow float format, by the largest finite magnitude its quantizers scale a group to.
 pub(crate) trait Finite {
@@ -91,8 +92,15 @@ type Order<D, E> = Packets<
     m![{ Symbol<Flat<E>> } % ({ Symbol<layout::Packet<D>> })],
 >;
 
-impl<'a, In: Stored<Lane = f32>, Out: Stored<Lane = f32>, X: M, C: M, S: M, E: M + 'static>
-    Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
+impl<
+    'a,
+    In: CommitScalar<Lane = f32> + FetchCast<f32>,
+    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
+    X: M,
+    C: M,
+    S: M,
+    E: M + 'static,
+> Module<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
 {
     type Output = DmTensor<Out, X, C, S, E>;
 

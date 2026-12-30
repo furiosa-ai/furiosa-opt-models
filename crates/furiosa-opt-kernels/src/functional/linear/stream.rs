@@ -7,6 +7,11 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
+use core::marker::PhantomData;
+use std::borrow::Borrow;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::embedding::gather;
 use crate::functional::linear::argmax::Candidates;
@@ -15,11 +20,8 @@ use crate::functional::normalization;
 use crate::functional::normalization::{FeatureSlices, Spread};
 use crate::primitives::hardware::layout::{RowGroups as Layout, Tile};
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::{Monoid, Transport, contramap};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
 
 /// A slice's data memory is sixteen pages of 32 KiB.
 const PAGE: usize = 32 * 1024;
@@ -200,7 +202,7 @@ where
                     &mut *device,
                     (weight, &lanes),
                     |x| {
-                        x.reduce_slices::<{ Monoid::Sum }, _, m![
+                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                             V % ({ PassRows<Hidden, V> }),
                             { Groups<Rows> }
                         ]>()
@@ -284,7 +286,7 @@ where
                     &mut *device,
                     (weight, &lanes),
                     |x| {
-                        x.reduce_slices::<{ Monoid::Sum }, _, m![
+                        x.reduce_slices::<{ ReduceOp::Sum }, _, m![
                             V % ({ PassRows<Hidden, V> }),
                             Rows % ({ RowTile<Rows> }) / 8
                         ]>()

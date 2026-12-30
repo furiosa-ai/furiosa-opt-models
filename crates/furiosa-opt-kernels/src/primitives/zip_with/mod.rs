@@ -6,14 +6,13 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
-pub use streams::{Between, Interleave, Term, Unzip};
-
 use super::Command;
-use super::hardware::engine::unit;
 use super::hardware::ve::{
     Beside, Call, Eight, Eights, Fetched, Fours, Lays, Order, Own, Packets, Plain, Quarter, Rounds,
-    Sink, Stages, Stored, Twice, Untagged, run,
+    Stages, Twice, Untagged, run,
 };
+use crate::primitives::hardware::ve::Target;
+pub use streams::{Between, Interleave, Term, Unzip};
 
 mod streams;
 
@@ -120,10 +119,11 @@ impl<
 > Command<Args>
     for ZipWith<DmTensor<Out, X, C, S, Elem>, Packets<Time, Packet, Kept, Wide, Fetch>, T, F>
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<Beside, Inputs = (DmTensorView<'a, In, X, C, S, Source>, Held), Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -139,7 +139,7 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let ((input, held), sink) = args.split();
-        let begun = unit::<T>(device).begin(input);
+        let begun = device.tu::<T>().begin(input);
         run::<
             T,
             Packets<Time, Packet, Kept, Wide, Fetch>,
@@ -190,11 +190,12 @@ impl<
         F,
     >
 where
+    Device: AsMut<TuContext<T>>,
     Args:
         Call<Twice, Inputs = (DmTensorView<'a, In, X, C, S, Source>, SwitchConfig, Held), Sink = K>,
-    K: Sink<Out, X, C, To, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, To, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -222,7 +223,8 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let ((source, route, held), sink) = args.split();
-        let stream = unit::<T>(device)
+        let stream = device
+            .tu::<T>()
             .begin(source)
             .fetch::<m![{ Outer }, { Inner }], m![{ Elem } % { WIDTH }]>()
             .fetch_cast::<F::As>()
@@ -230,7 +232,7 @@ where
             .collect::<m![{ Outer }, { Inner }, Axis, { Elem } % { WIDTH } / 8], m![{ Elem } % 8]>()
             .vector_init();
         let joined = self.0.run(stream, held);
-        sink.store(Out::trim::<_, _, _, _, _, _, _, m![{ Elem } % 8]>(joined))
+        joined.trim_as::<Out, m![{ Elem } % 8]>().commit_to(sink)
     }
 }
 

@@ -10,6 +10,10 @@
 //! - A slice restores each weight tile once and contracts it with every live batch; the parts'
 //!   FP32 sums add before the output scale, once, as for one row.
 
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::linear::decode::Coded;
 use crate::functional::linear::kernel::Contraction;
@@ -17,17 +21,14 @@ use crate::functional::linear::quantize::{Group, Quantization};
 use crate::functional::linear::tiling;
 use crate::functional::normalization::Spread;
 use crate::primitives::hardware::engine::VRF;
-
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::{Monoid, Reduce, Transport, contramap, reduce};
+use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{
     self, GroupScales, InputScales, ScalePoint, Scaled, TensorScale,
 };
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// A launch's rows, each one contiguous feature vector.
 type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
@@ -403,7 +404,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
         reduce(
             &mut *device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 DmTensor<bf16, _, _, _, _>,
                 reduce::Slices<
                     Packets<

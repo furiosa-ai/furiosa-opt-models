@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::{Contract, Monoid, Transport, contract};
+use crate::primitives::{Contract, Transport, contract};
 
 /// `Lane` by `Groups` rows of `In % Chunk` inputs, input quads outermost.
 pub(crate) type RowRegister<X, C, S, Lane, Groups, In, Chunk> = TrfTensor<
@@ -99,7 +99,7 @@ pub(crate) fn project_rows<
             { Transport::Direct(Tu::Main) },
             Loops<Lane, Groups, In, Chunk, Out, KEPT>,
         >::then(LaneMode::Interleaved, |x| {
-            x.reduce_slices::<{ Monoid::Sum }, _, Kept<Out, KEPT>>()
+            x.reduce_slices::<{ ReduceOp::Sum }, _, Kept<Out, KEPT>>()
         }),
         (weight.view(), register, into),
     );

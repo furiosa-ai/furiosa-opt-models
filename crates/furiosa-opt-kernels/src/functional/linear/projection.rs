@@ -1,17 +1,19 @@
 //! Single-row BF16 projections that read the weight four output rows of each block at a time.
 
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::kernel::{Contraction, Tiling};
 use super::{Affine, Matrix};
 use crate::Module;
 use crate::functional::normalization::Spread;
 pub(super) use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
 use crate::primitives::hardware::ve::Turned;
-use crate::primitives::{Monoid, Transport, contramap};
+use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::quantization::{Quantization, Scaled};
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
@@ -115,7 +117,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
             >(
                 &mut *device,
                 (&tile, &input),
-                |x| x.reduce_slices::<{ Monoid::Sum }, _, m![{ Elements<O> }, 1]>(),
+                |x| x.reduce_slices::<{ ReduceOp::Sum }, _, m![{ Elements<O> }, 1]>(),
                 output
                     .view_mut()
                     .tile::<m![O % ({ Block<O> })], 4, m![{ Elements<O> } #{!} ({ Block<O> })]>(

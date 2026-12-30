@@ -4,7 +4,7 @@ use crate::primitives::contract::Nest;
 use crate::primitives::hardware::ve::{Looked, Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
-    Contract, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
+    Contract, Map, Reduce, Transport, ZipWith, contract, contramap, map, reduce, zip_with,
 };
 
 /// Keys and values as the pool stores them, and the schedule that fits their fetch rate.
@@ -135,7 +135,7 @@ impl ItemKvScalar for bf16 {
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, (raw, Prefix::<m![T / 8]>::new(units))),
+            (keys, lanes, (raw, Leading::<m![T / 8]>::new(units))),
         );
     }
 
@@ -272,7 +272,7 @@ impl ItemKvScalar for f8e4m3 {
                     >,
                 >,
             >::then(LaneMode::Interleaved, |x| x.scale(scale)),
-            (keys, lanes, (raw, Prefix::<m![T / 8]>::new(units))),
+            (keys, lanes, (raw, Leading::<m![T / 8]>::new(units))),
         );
     }
 
@@ -522,7 +522,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = reduce(
             context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
             >::untagged(
@@ -539,7 +539,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let top: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = reduce(
             context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 reduce::Slices<Packets<R, m![1 # 8]>>,
             >::new()
@@ -566,7 +566,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = reduce(
             context,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 Along<T, Packets<m![{ R }, T / 8], m![T % 8]>, R>,
             >::on(|x| x.narrow(), |s| s.pad().plus(1e-6f32 / 2.0)),
@@ -575,7 +575,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let mass: Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips> = reduce(
             context,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Self::ItemDm<S, f32, m![{ R }, 1 # 8], Chips>,
                 reduce::Slices<Packets<R, m![1 # 8]>>,
             >::new()
@@ -617,7 +617,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     >,
                 >,
             >::then(LaneMode::Sequential, |x| {
-                x.reduce_span::<{ Monoid::Sum }>(reduce::Span(depth))
+                x.reduce_span::<{ ReduceOp::Sum }>(depth)
                     .plain()
                     .narrow()
                     .div(&total)

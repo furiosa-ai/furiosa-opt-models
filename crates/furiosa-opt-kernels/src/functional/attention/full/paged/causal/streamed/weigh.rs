@@ -1,12 +1,11 @@
 //! Attention weights and the values they sum.
 
-use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve;
-use crate::primitives::hardware::ve::{Packets, Routed};
-use crate::primitives::{Contract, Transport, ZipWith, contract, contramap, zip_with};
 use furiosa_opt_std::prelude::*;
 
 use super::*;
+use crate::primitives::contract::Nest;
+use crate::primitives::hardware::ve::{Packets, Routed};
+use crate::primitives::{Contract, Transport, ZipWith, contract, contramap, zip_with};
 
 /// Weights `exp(scale * score - peak)` of the keys each query sees.
 pub fn exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
@@ -19,9 +18,10 @@ pub fn exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName>(
     zip_with(
         device,
         ZipWith::<Weights<Chips, KvHeads, Groups>>::eights(|x, (hidden, top)| {
-            let seen =
-                ve::Value::tagged(x, hidden).select(HIDDEN, const { f32::from_bits(LOWEST) });
-            seen.narrow().fma_neg_scale(top, scale).neg_exp().widen()
+            let seen = x
+                .tagged(hidden)
+                .select(HIDDEN, const { f32::from_bits(LOWEST) });
+            seen.narrow().mul_add(-scale, top).neg_exp().widen()
         }),
         (raw.view(), (hidden, top)),
     )

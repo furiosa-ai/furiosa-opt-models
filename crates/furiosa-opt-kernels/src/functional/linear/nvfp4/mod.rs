@@ -1,18 +1,19 @@
 //! One contiguous row through an NVFP4 projection whose tensor scale multiplies the reduced sum
 //! ([`ScalePoint::Late`]), its inputs in BF16 or quantized as the weights are.
 
+use furiosa_opt_std::prelude::*;
+
 use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use super::quantize::{Group, Quantization};
 use crate::Module;
 use crate::functional::scalar;
 use crate::primitives::hardware::ve::{Packets, Turned};
-use crate::primitives::{Monoid, Reduce, Transport, contramap, reduce};
+use crate::primitives::{Reduce, Transport, contramap, reduce};
 use crate::tensor::Chip;
 use crate::tensor::quantization::{
     self, GroupScales, InputScales, ScalePoint, Scaled, TensorScale,
 };
-use furiosa_opt_std::prelude::*;
 
 pub(crate) mod blocks;
 mod rows;
@@ -140,7 +141,7 @@ where
             let value: DmTensor<bf16, Chip, Cluster, Reduced<O>, Elements<O>> = reduce(
                 device,
                 Reduce::<
-                    { Monoid::Sum },
+                    { ReduceOp::Sum },
                     DmTensor<_, _, _, _, Elements<O>>,
                     reduce::Slices<Packets<Elements<O>, m![1 # 8], Turned<m![1], Elements<O>>>>,
                 >::after(|x| x.first().mul(&scale).pad()),

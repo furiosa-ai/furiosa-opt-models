@@ -107,12 +107,7 @@ pub fn score_exponents<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, 
         Scoring::<Weights<Chips, KvHeads, Groups>, Groups, Head>::then(
             LaneMode::Interleaved,
             |x| {
-                let weights = x
-                    .plain()
-                    .narrow()
-                    .fma_neg_scale(base, scale)
-                    .neg_exp()
-                    .widen();
+                let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
                 weights.min(CEILING)
             },
         ),
@@ -131,12 +126,7 @@ pub fn score_shifted<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, He
     contract(
         device,
         Scoring::<Scores<Chips, KvHeads, Groups>, Groups, Head>::then(LaneMode::Interleaved, |x| {
-            let weights = x
-                .plain()
-                .narrow()
-                .fma_neg_scale(base, scale)
-                .neg_exp()
-                .widen();
+            let weights = x.plain().narrow().mul_add(-scale, base).neg_exp().widen();
             weights.min(CEILING)
         }),
         ((query.view(), SPREAD), key, ()),

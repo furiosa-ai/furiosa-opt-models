@@ -1,16 +1,18 @@
 //! Adaptive final RMS norm and gated residual add.
 
+use std::borrow::Borrow;
+use std::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::attention::packed::Rows;
 use crate::functional::normalization::rms_norm::share;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Parameter;
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-use std::borrow::Borrow;
-use std::marker::PhantomData;
 
 pub mod gated;
 
@@ -105,7 +107,7 @@ where
                 let variance = reduce(
                     &mut *device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         DmTensor<f32, X, Half, m![Strip % 32 / 8, 64], m![Strip % 8, 1 # 8]>,
                         Along<Width, Eights<Width>, m![Strip % 8], m![1 # 8], Everywhere>,
                     >::on(

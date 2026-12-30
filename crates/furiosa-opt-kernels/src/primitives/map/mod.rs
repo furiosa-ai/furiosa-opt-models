@@ -4,12 +4,11 @@ use furiosa_opt_std::prelude::stage::{Narrow, Tag};
 use furiosa_opt_std::prelude::*;
 
 use super::Command;
-use super::hardware::engine::unit;
 use super::hardware::layout::Packet as Flit;
 use super::hardware::ve::{
-    Alone, Call, Eight, Eights, Fours, Lays, Order, Own, Packets, Plain, Quarter, Sink, Stages,
-    Stored, read, run,
+    Alone, Call, Eight, Eights, Fours, Lays, Order, Own, Packets, Plain, Quarter, Stages, read, run,
 };
+use crate::primitives::hardware::ve::Target;
 
 mod table;
 
@@ -67,7 +66,7 @@ impl<const T: Tu, Out: MaterializableScalar, X: M, C: M, S: M, Elem: M>
     }
 
     /// [`words`](Self::words), each value tagged by the four `comparisons` it passes, for
-    /// [`select`](super::hardware::ve::Value::select) and guarded operands.
+    /// [`select`](VectorTensor::select) and guarded operands.
     pub const fn tagged<D: VeScalar, F, Stage, Stashed>(
         comparisons: [Cmp<i32>; 4],
         f: F,
@@ -116,7 +115,7 @@ impl<const T: Tu, X: M, C: M, S: M, Elem: M> Map<VrfTensor<f32, X, C, S, Elem>, 
 
 impl<X: M, C: M, S: M, Elem: M> Map<VrfTensor<i4, X, C, S, Elem>> {
     /// The tags of every value under four `comparisons`, for a stream
-    /// [`tagged`](super::hardware::ve::Value::tagged) by them.
+    /// [`tagged`](VectorTensor::tagged) by them.
     pub const fn tags<D: VeScalar>(
         comparisons: [Cmp<D>; 4],
     ) -> Map<VrfTensor<i4, X, C, S, Elem>, (), { Tu::Main }, [Cmp<D>; 4]> {
@@ -199,10 +198,11 @@ impl<
 > Command<Args>
     for Map<DmTensor<Out, X, C, S, Elem>, Packets<Time, Packet, Kept, Wide, Fetch>, T, F>
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<F::As>,
-    Out: Stored,
+    Out: CommitScalar,
     X: M,
     C: M,
     S: M,
@@ -218,7 +218,7 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let (input, sink) = args.split();
-        let begun = unit::<T>(device).begin(input);
+        let begun = device.tu::<T>().begin(input);
         run::<
             T,
             Packets<Time, Packet, Kept, Wide, Fetch>,
@@ -330,8 +330,9 @@ impl<'a, const T: Tu, Args, K, R, In, Out, X, C, S, Source, Elem, Time, Packet, 
     Command<Args>
     for Map<DmTensor<Out, X, C, S, Elem>, Converted<Packets<Time, Packet, Kept, Wide, Fetch>>, T>
 where
+    Device: AsMut<TuContext<T>>,
     Args: Call<Alone, Inputs = DmTensorView<'a, In, X, C, S, Source>, Sink = K>,
-    K: Sink<Out, X, C, S, Elem, Output = R>,
+    K: Target<Elem> + CommitTarget<Out, X, C, S, <K as Target<Elem>>::Element, Output = R>,
     In: MaterializableScalar + FetchCast<f32>,
     Out: MaterializableScalar,
     f32: CastEngineCast<Out>,
@@ -349,15 +350,13 @@ where
 
     fn execute(self, device: &mut Device, args: Args) -> R {
         let (input, sink) = args.split();
-        sink.store(
-            unit::<T>(device)
+        device.tu::<T>()
                 .begin(input)
                 .fetch::<<Packets<Time, Packet, Kept, Wide, Fetch> as Order<In>>::FetchTime, <Packets<Time, Packet, Kept, Wide, Fetch> as Order<In>>::Fetch>()
                 .fetch_cast::<f32>()
                 .collect::<Time, Packet>()
                 .cast::<Out, m![{ Packet } # ({ Symbol<Flit<Out>> })]>()
-                .commit_trim::<Kept>(),
-        )
+                .commit_trim::<Kept>().commit_to(sink)
     }
 }
 

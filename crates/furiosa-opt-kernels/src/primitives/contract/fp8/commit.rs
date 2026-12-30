@@ -10,7 +10,6 @@ use crate::primitives::contract::layout::{
 };
 use crate::primitives::contract::sums::{reorder, store, store_turned, turn};
 use crate::primitives::hardware::layout::SizeOf;
-use crate::primitives::hardware::ve::Stored;
 
 pub(super) fn commit_packed<
     DstD,
@@ -31,7 +30,7 @@ pub(super) fn commit_packed<
     scales: Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>,
     dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
 ) where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     Slice: M + 'static,
@@ -219,7 +218,7 @@ pub(super) fn commit_scaled<
     scales: Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>,
     dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
 ) where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     Slice: M + 'static,
@@ -269,7 +268,7 @@ pub(super) fn commit_scaled_transposed<
     scales: Scales<'_, Chips, Cluster, DstSlice, WeightScale, ActScale>,
     dst: DmTensorViewMut<'_, DstD, Chips, Cluster, DstSlice, DstElem>,
 ) where
-    DstD: Stored<Lane = f32>,
+    DstD: CommitScalar<Lane = f32>,
     Chips: M,
     Cluster: M,
     Slice: M + 'static,

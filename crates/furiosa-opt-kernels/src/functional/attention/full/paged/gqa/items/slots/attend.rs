@@ -5,7 +5,7 @@ use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{
-    Contract, Entry, Keyed, Lengths, Map, Monoid, Reduce, Transport, ZipWith, contract, contramap,
+    Contract, Entry, Keyed, Lengths, Map, Reduce, Transport, ZipWith, contract, contramap,
     flat_map, map, reduce, zip_with,
 };
 use crate::tensor::cache::Block;
@@ -455,7 +455,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let local: Self::SlotsLocal<Chips, J> = reduce(
             context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Self::SlotsLocal<Chips, J>,
                 Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
             >::untagged(
@@ -511,7 +511,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let local: Self::SlotsLocal<Chips, J> = reduce(
             context,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Self::SlotsLocal<Chips, J>,
                 Along<T, Packets<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>, Self::SlotsRows<J>>,
             >::on(|x| x.narrow(), |s| s.pad()),
@@ -542,7 +542,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         reduce(
             context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::after(|x| x.max(&before))
@@ -575,7 +575,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let now: Self::SlotsLocal<Chips, J> = reduce(
             context,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
@@ -600,7 +600,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
                 >,
             >::then(LaneMode::Sequential, |x| {
-                x.reduce_span::<{ Monoid::Sum }>(reduce::Span(slices))
+                x.reduce_span::<{ ReduceOp::Sum }>(slices)
             }),
             (values.view(), &weights, ()),
         );
@@ -646,7 +646,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         reduce(
             context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
@@ -659,7 +659,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         reduce(
             context,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Self::SlotsLocal<Chips, J>,
                 reduce::Slices<Packets<Self::SlotsRows<J>, m![1 # 8]>>,
             >::new()
@@ -716,7 +716,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                         Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
                     >,
                 >::then(LaneMode::Sequential, |x| {
-                    x.reduce_span::<{ Monoid::Sum }>(reduce::Span(tables.1))
+                    x.reduce_span::<{ ReduceOp::Sum }>(tables.1)
                 }),
                 (values.view(), &weights, new.sum.view_mut()),
             );
@@ -784,7 +784,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                         Packets<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>,
                     >,
                 >::then(LaneMode::Sequential, |x| {
-                    x.reduce_span::<{ Monoid::Sum }>(reduce::Span(tables.1))
+                    x.reduce_span::<{ ReduceOp::Sum }>(tables.1)
                 }),
                 (values.view(), &weights, ()),
             );

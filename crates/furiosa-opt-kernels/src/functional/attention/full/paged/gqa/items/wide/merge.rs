@@ -9,7 +9,6 @@
 use super::*;
 use crate::Module;
 use crate::functional::attention::softmax::merge::merge;
-
 use crate::primitives::{
     Keyed, Lengths, Map, Transport, ZipWith, contramap, flat_map, map, zip_with,
 };
@@ -113,7 +112,7 @@ impl<
         );
         let live = zip_with(
             context,
-            ZipWith::<Jobs<m![Eight, Input], Chips>>::words(|x, limits| x.lt(limits)),
+            ZipWith::<Jobs<m![Eight, Input], Chips>>::words(|x, limits| x.sub(limits).shr1(31)),
             (ordinals.view(), &limits),
         );
         // Each job input's slot as a byte offset, `size` bytes a slot.

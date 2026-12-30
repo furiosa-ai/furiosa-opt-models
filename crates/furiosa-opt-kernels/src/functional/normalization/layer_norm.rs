@@ -1,13 +1,13 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
+use furiosa_opt_std::prelude::*;
+
 use super::{Lines, Operand, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
 
 /// FP32 bits of the epsilon a [`LayerNorm`] adds when its type names none, `torch.nn.LayerNorm`'s.
 pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
@@ -138,7 +138,7 @@ where
                     };
                 let total = reduce(
                     &mut *device,
-                    Reduce::<{ Monoid::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
+                    Reduce::<{ ReduceOp::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
                         |x| x.narrow(),
                         |sum| sum.div(const { W::SIZE as f32 }).pad(),
                     ),
@@ -152,7 +152,7 @@ where
                     );
                 let spread = reduce(
                     &mut *device,
-                    Reduce::<{ Monoid::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
+                    Reduce::<{ ReduceOp::Sum }, Statistic<R, W, Chips>, Total<W>>::on(
                         |x| x.narrow().sub(&mean).square(),
                         |sum| sum.div(const { W::SIZE as f32 }).pad(),
                     ),

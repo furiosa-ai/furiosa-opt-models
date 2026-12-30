@@ -1,5 +1,10 @@
 //! Dense attention over caller-supplied visible keys.
 
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use super::{Flash, Rows, Scale, Strategy, flash};
 use crate::Module;
 use crate::functional::attention::packed;
@@ -9,9 +14,6 @@ use crate::functional::linear::Linear;
 use crate::functional::{F32, linear, normalization};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
@@ -271,7 +273,7 @@ pub(crate) mod heads {
 
     use crate::primitives::hardware::ve::Packets;
     use crate::primitives::reduce::Along;
-    use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+    use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
     use crate::tensor::live::Live;
     use core::borrow::Borrow;
     use furiosa_opt_std::prelude::*;
@@ -553,7 +555,7 @@ pub(crate) mod heads {
         use super::H;
         use crate::primitives::hardware::ve::Packets;
         use crate::primitives::reduce::Along;
-        use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+        use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
         use crate::tensor::live::Live;
         use core::borrow::Borrow;
         use furiosa_opt_std::prelude::*;
@@ -1012,7 +1014,7 @@ pub(crate) mod heads {
                 let mean: Statistic<Width, Head, Chips, Q> = reduce(
                     device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         Statistic<Width, Head, Chips, Q>,
                         Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
                     >::on(
@@ -1139,7 +1141,7 @@ pub(crate) mod heads {
                 let mean: Statistic<Width, Head, Chips, Q> = reduce(
                     device,
                     Reduce::<
-                        { Monoid::Sum },
+                        { ReduceOp::Sum },
                         Statistic<Width, Head, Chips, Q>,
                         Along<Head, super::Norm<Q, Head>, m![{ Q }]>,
                     >::on(
@@ -1272,7 +1274,7 @@ pub(crate) mod heads {
         let mean: Statistic<C, W, Head, X> = reduce(
             device,
             Reduce::<
-                { Monoid::Sum },
+                { ReduceOp::Sum },
                 Statistic<C, W, Head, X>,
                 Along<Head, Norm<Rows<C, W, Head>, Head>, Rows<C, W, Head>>,
             >::on(

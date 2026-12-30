@@ -1,5 +1,10 @@
 //! Indexed reductions over explicitly supplied device operands.
 
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
 use crate::Module;
 use crate::functional::activation::elementwise;
 use crate::functional::linear::Groups;
@@ -8,17 +13,13 @@ use crate::functional::linear::stream::{
 };
 use crate::functional::scalar;
 use crate::primitives::contramap::ClusterSwap;
-use crate::primitives::hardware::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
-
 use crate::primitives::hardware::layout::Single;
+use crate::primitives::hardware::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Down, Everywhere};
-use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
+use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
-use core::borrow::Borrow;
-use core::marker::PhantomData;
-use furiosa_opt_std::prelude::*;
 
 /// Max-reduce nonnegative weights into zero-initialized output bins.
 /// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.
@@ -121,7 +122,7 @@ impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, C
         type Whole<V> = Along<V, Order<V>, m![1], m![1 # 8], Everywhere>;
         let maximum = reduce(
             &mut *device,
-            Reduce::<{ Monoid::Max }, Reduced<f32, Chip>, Whole<V>>::on(
+            Reduce::<{ ReduceOp::Max }, Reduced<f32, Chip>, Whole<V>>::on(
                 |logit| logit.narrow(),
                 |maximum| maximum.pad(),
             ),
@@ -159,7 +160,7 @@ impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, C
         );
         let rank = reduce(
             &mut *device,
-            Reduce::<{ Monoid::Max }, Reduced<i32, Chip>, Whole<V>>::words(
+            Reduce::<{ ReduceOp::Max }, Reduced<i32, Chip>, Whole<V>>::words(
                 |rank| rank.narrow(),
                 |rank| rank.pad(),
             ),
@@ -284,7 +285,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         >;
         type OverPass<Hidden, V, Rows> = OverSummaries<V, P<Hidden, V>, Groups<Rows>, Rows>;
         reduce(&mut *context, Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Kept<Chips, f32, Hidden, V, Rows>,
             OverPass<Hidden, V, Rows>,
         >::on(
@@ -325,7 +326,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         // Only a maximum's difference is zero, the scale taking the rest past -2^26 or to -inf: exp
         // is 1 at the maxima, 0 elsewhere, and its largest token-number product is the first's.
         reduce(context, Reduce::<
-            { Monoid::Max },
+            { ReduceOp::Max },
             Kept<Chips, i32, Hidden, V, Rows>,
             OverPass<Hidden, V, Rows>,
         >::on(
@@ -378,7 +379,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         let local = reduce(
             &mut *context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows>,
                 OverSummaries<V, Index<Hidden, V>, Groups<Rows>, Rows>,
             >::on(|maximum| maximum.narrow(), |maximum| maximum.widen()),
@@ -396,7 +397,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         let maximum = reduce(
             &mut *context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 Global<Chips, f32, V, Rows>,
                 OverSummaries<V, Blocks<Hidden, V>, Groups<Rows>, Rows>,
             >::on(|maximum| maximum.narrow(), |maximum| maximum.widen()),
@@ -576,7 +577,7 @@ fn tied_rank<V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'stati
         reduce(
             &mut *context,
             Reduce::<
-                { Monoid::Max },
+                { ReduceOp::Max },
                 DmTensor<i32, Chips, stream::Cluster<V>, Slices, Place<Rows>>,
                 OverSummaries<V, Count, Batch<Rows>, Rows>,
             >::on(
