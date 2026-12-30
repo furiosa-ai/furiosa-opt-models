@@ -8,7 +8,7 @@
 use crate::Module;
 use crate::functional::convolution::frames;
 use crate::functional::convolution::frames::{Frames, Pads, Stereo, Window};
-use crate::primitives::contramap::Columns;
+use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
@@ -56,13 +56,20 @@ impl<'x, S: Window, X: M> Module<&'x Channels<S, X>> for Lift {
             _,
         >(&mut *device, (channels.view(), rows.view_mut()));
         let mut lifted = Frames::<f32, Lifted, S, X>::new();
-        let mut ones: DmTensor<f32, X, m![1 # 2], m![1 # 256], m![Stereo, Latent]> =
-            DmTensor::new();
-        ones.view_mut().memset(0.0, &mut device.sub);
-        // Device memsets cover whole eight bytes; the second one is written on a zero coefficient.
-        ones.view_mut()
-            .tile::<m![Latent], 2, m![Stereo, Latent = 2 #{!} Latent]>(0)
-            .memset(1.0, &mut device.sub);
+        let mut ones = contramap::<
+            DmTensor<f32, X, m![1 # 2], m![1 # 256], m![Stereo, Latent]>,
+            { Transport::Direct(Tu::Sub) },
+            (),
+            _,
+        >(&mut *device, Fill::<0>);
+        // A fill covers whole eight bytes; the second one is written on a zero coefficient.
+        let first = ones
+            .view_mut()
+            .tile::<m![Latent], 2, m![Stereo, Latent = 2 #{!} Latent]>(0);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            (Fill::<{ 1.0_f32.to_bits() }>, first),
+        );
         {
             // SAFETY: a lifted row is its two halves in order; only that axis is split.
             let interior: HbmTensorViewMut<

@@ -17,7 +17,7 @@ use super::super::block::mapping::*;
 use super::{SCALE, at, at_mut};
 use crate::kernels::activation::elementwise::zero;
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Columns;
+use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::hardware::ve::{Packets, Routed};
 use crate::primitives::reduce::Across;
 use crate::primitives::{
@@ -296,8 +296,10 @@ impl<Slots: AxisName, Copies: M> Tiles<'_, Slots, Copies> {
         mut attended: JoinedHeads,
     ) -> JoinedHeads {
         // The row maximum of no rows.
-        let mut floor = Peaks::new();
-        floor.view_mut().memset(NEG_LARGE, &mut device.sub);
+        let floor = contramap::<Peaks, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            Fill::<{ NEG_LARGE.to_bits() }>,
+        );
         // Decays the sums before the scored span, weighs the scored one and scores the next. The
         // weights outlast the score, so what they read is copied first, beside the decay.
         let advance = |device: &mut Device,

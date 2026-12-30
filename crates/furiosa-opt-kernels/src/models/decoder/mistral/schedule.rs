@@ -28,7 +28,7 @@ use crate::modules::attention::items::PagedItems;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
 use crate::modules::language::Embedding;
-use crate::primitives::contramap::{AllGather, Permute};
+use crate::primitives::contramap::{AllGather, Fill, Permute};
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
 use crate::tensor::cache::Layer;
@@ -1227,11 +1227,10 @@ fn attend_streamed<const ROWS: usize, Beside>(
         excess: DmTensor::new(),
         peaks: DmTensor::new(),
         held: DmTensor::new(),
-        values: {
-            let mut ones = DmTensor::new();
-            ones.view_mut().memset(ONE, &mut device.sub);
-            ones
-        },
+        values: contramap::<streamed::Values<Chips, Kv, Head>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            Fill::<{ ONE.to_bits() as u32 }>,
+        ),
     };
     let inv = dma::<DmTensor<f32, Chips, Cluster<Kv>, Slices<Kv>, ScaleScalar>, _>(device, inv);
     let spaced: Spaced<Chips, Kv> =
@@ -1429,8 +1428,10 @@ fn attend_resident<const ROWS: usize>(
     let mut landed = Landed::<Chips, Kv, Head>::new();
     land_span(device, (&pages.blocks, cache), 0, &mut landed);
     let mut keys = SpanKeys::new();
-    let mut values = SpanValues::new();
-    values.view_mut().memset(ONE, &mut device.sub);
+    let mut values = contramap::<SpanValues, { Transport::Direct(Tu::Sub) }, (), _>(
+        &mut *device,
+        Fill::<{ ONE.to_bits() as u32 }>,
+    );
     let mut running = Running {
         peaks: DmTensor::new(),
         products: DmTensor::new(),
@@ -1623,8 +1624,10 @@ fn attend_first(
     let mut product = SpanProduct::new();
     let key = register_keys(device, keys, 0);
     let value = register_values(device, values, 0);
-    let mut zeros = ExcessI32::<Chips, LocalKvHeads>::new();
-    zeros.view_mut().memset(0, &mut device.sub);
+    let zeros = contramap::<ExcessI32<Chips, LocalKvHeads>, { Transport::Direct(Tu::Sub) }, (), _>(
+        &mut *device,
+        Fill::<0>,
+    );
     let raw = score(device, scale, &queries[0], &key);
     let tags = limits.tag(device, &zeros);
     let key = register_keys(device, keys, 1);
@@ -1664,8 +1667,10 @@ fn attend_later(
     let key = register_keys(device, keys, 0);
     let base = held_peak(device, &running.peaks, (block, 0));
     let value = register_values(device, values, 0);
-    let mut zeros = ExcessI32::<Chips, LocalKvHeads>::new();
-    zeros.view_mut().memset(0, &mut device.sub);
+    let zeros = contramap::<ExcessI32<Chips, LocalKvHeads>, { Transport::Direct(Tu::Sub) }, (), _>(
+        &mut *device,
+        Fill::<0>,
+    );
     let raw = score_shifted(device, scale, &queries[0], &key, &base);
     let tags = limits.tag(device, &zeros);
     let key = register_keys(device, keys, 1);
