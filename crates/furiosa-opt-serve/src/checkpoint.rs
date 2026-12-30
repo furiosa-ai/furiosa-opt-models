@@ -144,32 +144,44 @@ impl CheckpointSnapshot {
                 "Hub checkpoint {location:?} requires a pinned 40-character commit SHA"
             ))
         })?;
-        let client = HFClient::new().map_err(|error| {
-            ServeError::ModelUnavailable(format!("create Hugging Face Hub client: {error}"))
+        // The synchronous API also serves Tokio callers; its download runtime owns a thread.
+        let path = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let client = HFClient::new().map_err(|error| {
+                        ServeError::ModelUnavailable(format!(
+                            "create Hugging Face Hub client: {error}"
+                        ))
+                    })?;
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| {
+                            ServeError::ModelUnavailable(format!(
+                                "create Hugging Face Hub download runtime: {error}"
+                            ))
+                        })?;
+                    runtime
+                        .block_on(async {
+                            client
+                                .model(owner, name)
+                                .snapshot_download()
+                                .revision(revision.as_str().to_owned())
+                                .send()
+                                .await
+                        })
+                        .map_err(|error| {
+                            ServeError::ModelUnavailable(format!(
+                                "resolve Hub checkpoint {location:?} at {}: {error}",
+                                revision.as_str()
+                            ))
+                        })
+                })
+                .join()
+                .map_err(|_| {
+                    ServeError::ModelUnavailable("Hub checkpoint download thread panicked".into())
+                })?
         })?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                ServeError::ModelUnavailable(format!(
-                    "create Hugging Face Hub download runtime: {error}"
-                ))
-            })?;
-        let path = runtime
-            .block_on(async {
-                client
-                    .model(owner, name)
-                    .snapshot_download()
-                    .revision(revision.as_str().to_owned())
-                    .send()
-                    .await
-            })
-            .map_err(|error| {
-                ServeError::ModelUnavailable(format!(
-                    "resolve Hub checkpoint {location:?} at {}: {error}",
-                    revision.as_str()
-                ))
-            })?;
         let identity = format!("hf://{location}@{}", revision.as_str());
         Ok(Self {
             path,
