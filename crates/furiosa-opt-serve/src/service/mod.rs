@@ -11,6 +11,7 @@ use crate::{
 
 mod benchmark;
 mod builder;
+mod control;
 mod dispatch;
 mod executors;
 mod inspection;
@@ -25,7 +26,7 @@ pub use builder::ServeEngineBuilder;
 
 pub use crate::ports::GenerationStream;
 pub(crate) use crate::ports::{
-    ClassificationExecutor, EncodeExecutor, GenerationExecutor, RerankExecutor,
+    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor, RerankExecutor,
     VideoGenerationExecutor,
 };
 use executors::{ExecutorRegistration, TaskExecutors};

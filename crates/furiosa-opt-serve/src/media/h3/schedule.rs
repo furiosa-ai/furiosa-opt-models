@@ -41,6 +41,8 @@ pub(super) struct H3DenoiseSchedule {
     video: Arc<[f32]>,
     audio: Arc<[f32]>,
     index: usize,
+    tea_cache: Option<crate::profiles::TeaCacheConfig>,
+    cache_state: crate::execution::model::TeaCacheState,
 }
 
 impl H3DenoiseSchedule {
@@ -49,8 +51,17 @@ impl H3DenoiseSchedule {
         pipeline: &VideoPipelineInstance,
         request_seed: Option<u64>,
     ) -> Result<Self, ServeError> {
+        Self::with_options(pipeline, request_seed, INFERENCE_STEPS, None, None).await
+    }
+    pub(super) async fn with_options(
+        pipeline: &VideoPipelineInstance,
+        request_seed: Option<u64>,
+        steps: usize,
+        shifts: Option<[f32; 2]>,
+        tea_cache: Option<crate::profiles::TeaCacheConfig>,
+    ) -> Result<Self, ServeError> {
         let seed = request_seed.unwrap_or_else(|| rand::rng().next_u64());
-        let shifts = pipeline.shifts();
+        let shifts = shifts.unwrap_or_else(|| pipeline.shifts());
         let video_shift = checked_shift(f64::from(shifts[0]), "video")?;
         let audio_shift = checked_shift(f64::from(shifts[1]), "audio")?;
         let audio_values = H3Input::T2VA_AUDIO_ROWS[0] * H3Input::T2VA_AUDIO_ROWS[1];
@@ -67,17 +78,27 @@ impl H3DenoiseSchedule {
         .await
         .map_err(|error| ServeError::Internal(format!("H3 noise task failed: {error}")))??;
         Ok(Self {
-            video_sigmas: shifted_sigmas(video_shift)?,
-            audio_sigmas: shifted_sigmas(audio_shift)?,
+            video_sigmas: if steps == INFERENCE_STEPS {
+                shifted_sigmas(video_shift)?
+            } else {
+                sigma_steps(video_shift, steps)?
+            },
+            audio_sigmas: if steps == INFERENCE_STEPS {
+                shifted_sigmas(audio_shift)?
+            } else {
+                sigma_steps(audio_shift, steps)?
+            },
             video: Arc::from(video_noise),
             audio: Arc::from(audio_noise),
             index: 0,
+            tea_cache,
+            cache_state: Default::default(),
         })
     }
 
     /// Return current sigma/timestep values, or `None` after all 50 denoiser calls.
     fn current(&self) -> Option<H3DenoiseStep> {
-        (self.index < INFERENCE_STEPS).then(|| H3DenoiseStep {
+        (self.index + 1 < self.video_sigmas.len()).then(|| H3DenoiseStep {
             video_sigma: self.video_sigmas[self.index],
             video_sigma_next: self.video_sigmas[self.index + 1],
             audio_sigma: self.audio_sigmas[self.index],
@@ -143,9 +164,22 @@ impl H3DenoiseSchedule {
             let video = Arc::clone(&self.video);
             let audio = Arc::clone(&self.audio);
             let times = [step.video_timestep(), step.audio_timestep()];
-            let output = pipeline
-                .denoise_step(&prompt_rows, video, audio, times)
-                .await?;
+            let output = if self.tea_cache.is_none() {
+                pipeline
+                    .denoise_step(&prompt_rows, video, audio, times)
+                    .await?
+            } else {
+                pipeline
+                    .denoise_cached(
+                        &prompt_rows,
+                        video,
+                        audio,
+                        times,
+                        self.tea_cache.as_ref(),
+                        &mut self.cache_state,
+                    )
+                    .await?
+            };
             self.advance(&output.0, &output.1)?;
         }
 
@@ -190,14 +224,15 @@ fn checked_shift(value: f64, modality: &str) -> Result<f32, ServeError> {
 }
 
 fn shifted_sigmas(shift: f32) -> Result<Vec<f32>, ServeError> {
+    sigma_steps(shift, INFERENCE_STEPS)
+}
+fn sigma_steps(shift: f32, steps: usize) -> Result<Vec<f32>, ServeError> {
     let mut sigmas = Vec::new();
-    sigmas
-        .try_reserve_exact(INFERENCE_STEPS + 1)
-        .map_err(|error| {
-            ServeError::Capacity(format!("H3 sigma schedule allocation failed: {error}"))
-        })?;
-    let base_step = -1.0_f32 / INFERENCE_STEPS as f32;
-    for point in 0..=INFERENCE_STEPS {
+    sigmas.try_reserve_exact(steps + 1).map_err(|error| {
+        ServeError::Capacity(format!("H3 sigma schedule allocation failed: {error}"))
+    })?;
+    let base_step = -1.0_f32 / steps as f32;
+    for point in 0..=steps {
         // torch.linspace(1, 0, N + 1, dtype=float32) uses start + index * step.
         let base = 1.0_f32 + point as f32 * base_step;
         let sigma = shift * base / (1.0 + (shift - 1.0) * base);
@@ -258,4 +293,23 @@ fn euler_eta0(
         output.push(next);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn request_steps_preserve_shifted_endpoints_and_atomic_euler_updates() {
+        let sigmas = sigma_steps(3.0, 4).unwrap();
+        assert_eq!(sigmas.len(), 5);
+        assert_eq!(sigmas[0], 1.0);
+        assert_eq!(sigmas[4], 0.0);
+        assert!(sigmas.windows(2).all(|pair| pair[0] > pair[1]));
+        assert_eq!(shifted_sigmas(3.0).unwrap(), sigma_steps(3.0, 50).unwrap());
+        assert_eq!(
+            euler_eta0(&[1.0], &[2.0], 1.0, 0.5, "video").unwrap(),
+            [2.0]
+        );
+        assert!(euler_eta0(&[1.0], &[f32::NAN], 1.0, 0.5, "video").is_err());
+    }
 }

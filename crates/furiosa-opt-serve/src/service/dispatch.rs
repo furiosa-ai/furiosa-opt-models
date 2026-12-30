@@ -292,8 +292,7 @@ impl ServeEngine {
         Ok(Box::pin(stream))
     }
 
-    /// Parse and validate an embedding request; no embedding task is configured by this frontend.
-    /// Unsupported requests retain the HTTP adapter's explicit rejection contract.
+    /// Pool validated native hidden rows into sequence or token embeddings.
     pub async fn embed(
         &self,
         request: ServiceRequest<EmbeddingInput>,
@@ -318,10 +317,27 @@ impl ServeEngine {
         let model = alias.as_str();
         preflight_embedding(&input, &self.inner.config.limits)?;
         self.inner.catalog.require_task(&model, TaskKind::Embed)?;
-        let _ = (metadata, cancel);
-        Err(ServeError::Unsupported(
-            "pooled embedding execution is unsupported by this frontend".into(),
-        ))
+        let count = input.count();
+        let executors = self.inner.executors.get(model).ok_or_else(|| {
+            ServeError::ModelUnavailable(format!("model {model:?} has no loaded execution group"))
+        })?;
+        let executor = executors.embedding().ok_or_else(|| {
+            ServeError::ModelUnavailable(format!("model {model:?} has no embedding executor"))
+        })?;
+        let response = executor
+            .embed(input, metadata.into_context(), cancel)
+            .await?;
+        if response.embeddings.len() != count
+            || response
+                .embeddings
+                .iter()
+                .any(|row| row.is_empty() || row.iter().any(|value| !value.is_finite()))
+        {
+            return Err(ServeError::Device(
+                "embedding output has invalid count, width or values".into(),
+            ));
+        }
+        Ok(ServiceResponse::new(alias, response))
     }
 
     /// Score one query against its candidate documents without entering token scheduling.
@@ -517,6 +533,18 @@ impl ServeEngine {
             .ok_or_else(|| ServeError::NotFound(alias.to_owned()))
     }
 
+    pub(crate) fn reasoning_parser(
+        &self,
+        alias: &str,
+    ) -> Result<Option<crate::profiles::ReasoningParser>, ServeError> {
+        self.inner
+            .config
+            .models
+            .iter()
+            .find(|model| model.alias == alias)
+            .map(|model| model.reasoning_parser)
+            .ok_or_else(|| ServeError::NotFound(alias.to_owned()))
+    }
     /// Stop new requests, then drain every registered executor before returning.
     pub async fn shutdown(&self) -> Result<(), ServeError> {
         let mut complete = self.inner.shutdown_complete.lock().await;

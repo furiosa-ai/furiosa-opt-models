@@ -32,7 +32,7 @@ impl TaskKind {
         }
         match output {
             Some(furiosa_opt_models::decoder::Kind::Tokens) => Some(Self::Generate),
-            Some(furiosa_opt_models::decoder::Kind::Hidden) => None,
+            Some(furiosa_opt_models::decoder::Kind::Hidden) => Some(Self::Embed),
             Some(furiosa_opt_models::decoder::Kind::Scores) => None,
             None => Some(Self::Encode),
         }
@@ -104,11 +104,7 @@ pub fn engine_registry(models: &[crate::execution::EngineModelInfo]) -> Vec<Engi
 pub(crate) fn registered_topologies(chips: usize) -> Vec<ModelTopology> {
     // Required decoder/encoder routes are single-chip. Pipeline chip ownership is independent
     // of decoder TP/PP degrees; data-parallel replicas each use the single-chip model contract.
-    if chips == 1 {
-        vec![ModelTopology::SINGLE]
-    } else {
-        Vec::new()
-    }
+    ModelTopology::new(chips, 1).into_iter().collect()
 }
 
 #[derive(Clone, Debug, Default)]

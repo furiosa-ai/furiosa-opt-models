@@ -174,7 +174,19 @@ fn preflight_embedding_input(
     request: &EmbeddingInput,
     limits: &InputLimits,
 ) -> Result<(), ServeError> {
-    preflight_texts(request.inputs().iter().map(String::as_str), limits)
+    if let Some(tokens) = request.token_ids() {
+        if tokens
+            .iter()
+            .any(|tokens| tokens.is_empty() || tokens.len() > limits.max_prompt_tokens)
+        {
+            return Err(ServeError::InvalidRequest(
+                "embedding tokens exceed the input limit".into(),
+            ));
+        }
+        Ok(())
+    } else {
+        preflight_texts(request.inputs().iter().map(String::as_str), limits)
+    }
 }
 
 /// Bound one query plus its reranking candidates before tokenization.
@@ -370,7 +382,7 @@ pub(crate) fn preflight_embedding(
     request: &EmbeddingInput,
     limits: &RequestLimits,
 ) -> Result<(), ServeError> {
-    check_batch_bound(request.inputs().len(), limits, "embedding")?;
+    check_batch_bound(request.count(), limits, "embedding")?;
     preflight_embedding_input(request, &limits.input)
 }
 

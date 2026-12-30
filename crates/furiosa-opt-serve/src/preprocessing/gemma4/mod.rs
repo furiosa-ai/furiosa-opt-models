@@ -94,8 +94,8 @@ impl Gemma4MediaProcessor {
         let Some(profile) = load_gemma4_media_profile(snapshot.path())? else {
             return Ok(None);
         };
-        let config: Value =
-            serde_json::from_str(&fs::read_to_string(snapshot.path().join("config.json"))?)?;
+        let checkpoint_config = snapshot.config("config.json")?;
+        let config = &checkpoint_config;
         let is_gemma4 = config["model_type"].as_str() == Some("gemma4")
             || config["architectures"].as_array().is_some_and(|names| {
                 names

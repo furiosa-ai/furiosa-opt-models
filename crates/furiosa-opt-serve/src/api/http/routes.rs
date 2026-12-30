@@ -31,6 +31,8 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub(super) struct NativeGenerateRequest {
     model: String,
+    #[serde(default)]
+    adapter: Option<String>,
     prompt: Prompt,
     #[serde(default = "default_max_tokens")]
     max_output_tokens: usize,
@@ -121,7 +123,8 @@ pub(super) async fn native_generate(
     let wire = parse_json(request)?;
     let cancel = CancellationToken::new();
     let input = GenerateInput::new(wire.prompt, wire.max_output_tokens, wire.sampling)?;
-    let request = ServiceRequest::new(wire.model, input)?;
+    let request = ServiceRequest::new(wire.model, input)?
+        .with_metadata(crate::RequestMetadata::default().with_adapter(wire.adapter));
     let stream = engine.generate(request, cancel.clone()).await?;
     Ok(stream_response(stream, cancel))
 }
@@ -266,4 +269,19 @@ pub(crate) fn relay_generation_stream(
 
 pub(crate) fn default_max_tokens() -> usize {
     128
+}
+
+pub(super) async fn model_control(
+    axum::extract::State(engine): axum::extract::State<ServeEngine>,
+    axum::extract::Path(model): axum::extract::Path<String>,
+    request: Result<axum::Json<crate::ModelControl>, axum::extract::rejection::JsonRejection>,
+) -> Result<axum::Json<crate::ServiceResponse<crate::ModelControlResponse>>, ServeError> {
+    let operation = parse_json(request)?;
+    let response = engine
+        .control(
+            crate::ServiceRequest::new(model, operation)?,
+            CancellationToken::new(),
+        )
+        .await?;
+    Ok(axum::Json(response))
 }

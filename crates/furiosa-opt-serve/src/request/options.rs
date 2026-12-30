@@ -43,11 +43,20 @@ impl Default for SamplingOptions {
 
 impl SamplingOptions {
     pub fn validate(&self) -> Result<(), crate::ServeError> {
-        if self.temperature != 0.0
-            || self.top_p != 1.0
-            || self.top_k.is_some()
-            || self.min_p.is_some()
-            || self.seed.is_some()
+        if !self.temperature.is_finite()
+            || self.temperature < 0.0
+            || !self.top_p.is_finite()
+            || !(0.0..=1.0).contains(&self.top_p)
+            || self.top_k == Some(0)
+            || self
+                .min_p
+                .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            return Err(crate::ServeError::InvalidRequest(
+                "invalid sampling controls".into(),
+            ));
+        }
+        if (self.temperature != 0.0 && self.top_k != Some(1))
             || self.min_tokens != 0
             || self.repetition_penalty != 1.0
             || self.presence_penalty != 0.0

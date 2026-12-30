@@ -7,12 +7,9 @@ use furiosa_opt_models::decoder::Keep;
 use crate::execution::{GenerationStopMatcher, StopConditions, StopReason};
 use crate::{
     error::ServeError,
-    execution::{
-        cache::CacheNamespace,
-        model::{
-            CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput,
-            DecoderStepError,
-        },
+    execution::model::{
+        CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput,
+        DecoderStepError,
     },
     lifecycle::check_lifecycle,
     request::{FinishReason, GenerationEvent},
@@ -22,7 +19,7 @@ use crate::{
 
 use super::{Command, PendingDelta, PreparedGeneration, RuntimeSequence, WorkerState};
 
-pub(super) fn admit(state: &mut WorkerState, command: Command) {
+pub(super) async fn admit(state: &mut WorkerState, command: Command) {
     metrics::histogram!("opt_serve_group_mailbox_wait_seconds")
         .record(command.enqueued_at.elapsed().as_secs_f64());
     if let Err(error) = check_lifecycle(&command.cancel, command.context.deadline()) {
@@ -47,6 +44,17 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         max_output_tokens,
         sampling,
     } = generation;
+    let ids = token_ids
+        .iter()
+        .map(|&token| i64::from(token))
+        .collect::<Vec<_>>();
+    if let Err(error) = furiosa_opt_models::decoder::validate_token_ids(
+        &ids,
+        state.group.profile().decoder().vocabulary(),
+    ) {
+        let _ = accepted.send(Err(error.into()));
+        return;
+    }
     let request_id = context.id().clone();
     let max_context = token_ids
         .len()
@@ -71,21 +79,37 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         )));
         return;
     }
-    let namespace = CacheNamespace::new(format!(
-        "{}|tenant={}",
-        state.cache_namespace_prefix,
-        context.tenant().unwrap_or("default")
-    ));
+    let adapter_name = context.adapter().map(str::to_owned);
+    let adapter = match adapter_name
+        .as_deref()
+        .map(|name| state.group.adapter(name))
+        .transpose()
+    {
+        Ok(adapter) => adapter,
+        Err(error) => {
+            let _ = accepted.send(Err(error));
+            return;
+        }
+    };
+    let namespace = crate::execution::request_namespace(
+        &state.cache_namespace_prefix,
+        context.tenant().unwrap_or("default"),
+        context.adapter(),
+    );
     let namespace = match media_digest {
         Some(digest) => namespace.with_media_digest(digest),
         None => namespace,
     };
     let prompt_tokens: Arc<[u32]> = token_ids.into();
-    let lease = match state.group.reserve_sequence_with_prefix_limit(
-        namespace,
-        prompt_tokens.clone(),
-        max_cached_prefix_tokens,
-    ) {
+    let lease = match state
+        .group
+        .reserve_restored(
+            namespace.clone(),
+            prompt_tokens.to_vec(),
+            max_cached_prefix_tokens,
+        )
+        .await
+    {
         Ok(lease) => lease,
         Err(error) => {
             let _ = accepted.send(Err(error.into()));
@@ -125,6 +149,7 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
     };
     let sequence = RuntimeSequence {
         choice_index,
+        initial_prompt_tokens: prompt_tokens.clone(),
         prompt_tokens,
         media_segments,
         atomic_spans,
@@ -135,7 +160,11 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         visible_text: String::new(),
         pending_deltas: VecDeque::new(),
         pending_token: None,
+        adapter,
+        adapter_name,
+        namespace,
         max_output_tokens,
+        skip_special_tokens: sampling.skip_special_tokens,
         stop_matcher,
         cached_prompt_tokens,
         deadline: context.deadline(),
@@ -167,6 +196,17 @@ pub(super) async fn execute_step(
     let work = plan.work().to_vec();
     let mut calls = Vec::with_capacity(work.len());
     let mut executed_work = Vec::new();
+    let mut lookahead = Vec::new();
+    let used_rows: usize = work
+        .iter()
+        .map(|item| match item.kind() {
+            WorkKind::Prefill { token_count } => token_count,
+            WorkKind::Decode => 1,
+        })
+        .sum();
+    let mut spare_rows = state.step_budget.saturating_sub(used_rows);
+    let mut prompt_slots = state.group.profile().decoder().prompt_slots().unwrap_or(usize::MAX)
+        .saturating_sub(work.iter().filter(|item| matches!(item.kind(), WorkKind::Prefill { token_count } if token_count > 1)).count());
     for item in &work {
         let sequence_id = item.sequence();
         let Some(sequence) = state.sequences.get(&sequence_id) else {
@@ -184,7 +224,7 @@ pub(super) async fn execute_step(
             .as_ref()
             .ok_or_else(|| ServeError::Internal("live sequence has no cache lease".into()))?
             .committed_tokens();
-        let (tokens, keep) = match item.kind() {
+        let (mut tokens, mut keep) = match item.kind() {
             WorkKind::Prefill { token_count } => {
                 let end = input_start
                     .checked_add(token_count)
@@ -204,6 +244,42 @@ pub(super) async fn execute_step(
                 (vec![token], Keep::Last)
             }
         };
+        let mut verifying = false;
+        if matches!(item.kind(), WorkKind::Decode) && spare_rows > 0 && prompt_slots > 0 {
+            let mut history = sequence.initial_prompt_tokens.to_vec();
+            history.extend_from_slice(&sequence.generated_tokens);
+            let count = spare_rows
+                .min(state.speculation.width())
+                .min(
+                    sequence
+                        .max_output_tokens
+                        .saturating_sub(sequence.generated_tokens.len())
+                        .saturating_sub(1),
+                )
+                .min(
+                    state
+                        .group
+                        .profile()
+                        .decoder()
+                        .context_window()
+                        .saturating_sub(input_start + 1),
+                );
+            let proposed = if state.speculation.is_model() {
+                state
+                    .group
+                    .propose_draft(&history, count, &sequence.cancel, sequence.deadline)
+                    .await?
+            } else {
+                state.speculation.propose(&history, count)
+            };
+            if !proposed.is_empty() {
+                spare_rows -= proposed.len();
+                prompt_slots -= 1;
+                tokens.extend(proposed);
+                keep = Keep::All;
+                verifying = true;
+            }
+        }
         let append_end = input_start + tokens.len();
         let mut media_features = Vec::new();
         let cancel = sequence.cancel.clone();
@@ -246,24 +322,40 @@ pub(super) async fn execute_step(
                 }
             }
         }
-        let reserve = state
-            .sequences
-            .get_mut(&sequence_id)
-            .and_then(|sequence| sequence.lease.as_mut())
-            .ok_or_else(|| ServeError::Internal("live sequence has no cache lease".into()))?
-            .reserve_append(input_start, &tokens);
-        if let Err(error) = reserve {
-            restore_decoder_calls(state, calls)?;
-            state.scheduler.abort_step(plan)?;
-            finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
-            return Ok(());
+        if lookahead.is_empty() && matches!(item.kind(), WorkKind::Prefill { .. }) {
+            let sequence = &state.sequences[&sequence_id];
+            let rows = if state.group.profile().decoder().prompt_slots() == Some(0) {
+                1
+            } else {
+                state.step_budget
+            };
+            let end = append_end
+                .saturating_add(rows)
+                .min(sequence.prompt_tokens.len());
+            if end > append_end && sequence.atomic_spans.is_empty() {
+                lookahead.push(crate::execution::model::decoder::PrefillLookahead {
+                    lease_id: sequence.lease.as_ref().expect("owned lease").id(),
+                    start: append_end,
+                    tokens: sequence.prompt_tokens[append_end..end].to_vec(),
+                    keep: if end == sequence.prompt_tokens.len() {
+                        Keep::Last
+                    } else {
+                        Keep::None
+                    },
+                });
+            }
         }
         let lease = state
             .sequences
             .get_mut(&sequence_id)
             .and_then(|sequence| sequence.lease.take())
             .ok_or_else(|| ServeError::Internal("live sequence has no cache lease".into()))?;
-        let mut call = DecoderCall::new(Some(sequence_id), lease, input_start, tokens, keep);
+        let mut call = DecoderCall::new(Some(sequence_id), lease, input_start, tokens, keep)
+            .with_adapter(state.sequences[&sequence_id].adapter.clone())
+            .with_lifecycle(cancel.clone(), deadline);
+        if verifying {
+            call = call.verifying();
+        }
         for features in media_features {
             call = call.with_media_features(features);
         }
@@ -296,12 +388,40 @@ pub(super) async fn execute_step(
         }
     };
     let step_started = Instant::now();
-    let result = match state.group.run_step(batch).await {
+    let result = match state.group.run_step_lookahead(batch, lookahead).await {
         Ok(result) => result,
         Err(DecoderStepError::Rejected { batch, cause }) => {
             restore_decoder_calls(state, batch.into_calls())?;
             state.scheduler.abort_step(plan)?;
             let cause: ServeError = cause.into();
+            if matches!(cause, ServeError::Capacity(_))
+                && state.pressure_sequence.is_none()
+                && state.sequences.len() > 1
+            {
+                let chosen = executed_work[0].sequence();
+                for (&id, sequence) in &mut state.sequences {
+                    if id == chosen {
+                        continue;
+                    }
+                    let Some(old) = sequence.lease.take() else {
+                        continue;
+                    };
+                    drop(old);
+                    let mut known = sequence.initial_prompt_tokens.to_vec();
+                    known.extend_from_slice(&sequence.generated_tokens);
+                    sequence.prompt_tokens = known.into();
+                    sequence.pending_token = None;
+                    let namespace = sequence.namespace.clone();
+                    sequence.lease = Some(state.group.reserve_sequence_with_prefix_limit(
+                        namespace,
+                        sequence.prompt_tokens.to_vec(),
+                        0,
+                    )?);
+                }
+                state.pressure_sequence = Some(chosen);
+                metrics::counter!("opt_serve_cache_preemptions_total").increment(1);
+                return Ok(());
+            }
             let (kind, message) = match cause {
                 ServeError::Capacity(message) => (0, message),
                 ServeError::InvalidRequest(message) => (1, message),
@@ -381,45 +501,43 @@ pub(super) async fn execute_step(
                     0
                 }
             }
-            WorkKind::Decode => 1,
+            WorkKind::Decode => retained_rows.max(1),
         };
         if retained_rows != expected_rows {
             return Err(ServeError::Device(format!(
                 "generation decoder retained {retained_rows} rows, expected {expected_rows}"
             )));
         }
-        let mut output_token = None;
-        match rows.output() {
-            DecoderOutput::Tokens => {
-                if retained_rows == 1 {
-                    let token = *rows
-                        .tokens()
-                        .and_then(|tokens| tokens.get(output_at))
-                        .ok_or_else(|| ServeError::Device("decoder token row is missing".into()))?;
-                    output_token = Some(checked_output_token(token)?);
-                }
-                output_at += retained_rows;
-            }
-            output_mode => {
+        let tokens = match rows.output() {
+            DecoderOutput::Tokens => rows
+                .tokens()
+                .ok_or_else(|| ServeError::Device("decoder token rows are missing".into()))?,
+            mode => {
                 return Err(ServeError::Unsupported(format!(
-                    "generation received unsupported decoder output {output_mode:?}"
+                    "generation received unsupported decoder output {mode:?}"
                 )));
             }
-        }
-        if prefill_finishes != output_token.is_some() {
+        };
+        let output_tokens = tokens
+            .get(output_at..output_at + retained_rows)
+            .ok_or_else(|| ServeError::Device("decoder token rows are missing".into()))?
+            .iter()
+            .map(|&token| checked_output_token(token))
+            .collect::<Result<Vec<_>, _>>()?;
+        output_at += retained_rows;
+        if prefill_finishes != !output_tokens.is_empty() {
             return Err(ServeError::Device(
                 "decoder output selection disagrees with prompt completion".into(),
             ));
         }
-        let lifecycle_error = state
-            .sequences
-            .get(&sequence_id)
-            .and_then(|sequence| check_lifecycle(&sequence.cancel, sequence.deadline).err());
-        if let Some(error) = lifecycle_error {
-            finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
-            continue;
-        }
-        if let Some(token) = output_token {
+        for token in output_tokens {
+            let Some(sequence) = state.sequences.get(&sequence_id) else {
+                break;
+            };
+            if let Err(error) = check_lifecycle(&sequence.cancel, sequence.deadline) {
+                finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
+                break;
+            }
             emit_token(state, sequence_id, token).await?;
         }
     }
@@ -494,7 +612,8 @@ async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Resu
             .get_mut(&id)
             .ok_or_else(|| ServeError::Internal(format!("missing sequence {}", id.get())))?;
         sequence.generated_tokens.push(token);
-        let decoded = processor.decode_tokens(&sequence.generated_tokens, true);
+        let decoded =
+            processor.decode_tokens(&sequence.generated_tokens, sequence.skip_special_tokens);
         sequence.generated_tokens.pop();
         let full_text = decoded?;
         let decoded_delta = full_text
@@ -646,6 +765,14 @@ async fn finish_sequence(
     metrics::histogram!("opt_serve_generation_worker_lifetime_seconds")
         .record(sequence.started_at.elapsed().as_secs_f64());
     state.scheduler.finish(id);
+    if state.pressure_sequence == Some(id) {
+        state.pressure_sequence = None;
+    }
+    if terminal.as_ref().is_some_and(Result::is_ok) {
+        let mut history = sequence.initial_prompt_tokens.to_vec();
+        history.extend_from_slice(&sequence.generated_tokens);
+        state.speculation.remember(history);
+    }
     let outcome = match terminal.as_ref() {
         Some(Ok(FinishReason::Stop)) => Some("stop"),
         Some(Ok(FinishReason::Length)) => Some("length"),
@@ -672,7 +799,7 @@ async fn finish_sequence(
             let _ = sequence
                 .events
                 .send(Ok(GenerationEvent::Usage {
-                    prompt_tokens: sequence.prompt_tokens.len(),
+                    prompt_tokens: sequence.initial_prompt_tokens.len(),
                     cached_tokens: sequence.cached_prompt_tokens,
                     completion_tokens: sequence.generated_tokens.len(),
                 }))

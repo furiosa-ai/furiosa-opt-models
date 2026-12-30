@@ -126,9 +126,35 @@ pub struct ModelConfig {
     /// Explicit parser for model generated tool-call JSON. No format is inferred from architecture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_parser: Option<ChatToolParser>,
+    #[serde(default)]
+    pub reasoning_parser: Option<crate::profiles::ReasoningParser>,
     /// Explicit score-task profile for a decoder whose registered output is `scores`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_profile: Option<ScoringTaskProfile>,
+    /// Explicit native architecture, for example Qwen3Model when pooling a causal checkpoint.
+    #[serde(default)]
+    pub architecture: Option<String>,
+    #[serde(default)]
+    pub quantization: Option<crate::profiles::LoadQuantization>,
+    #[serde(default)]
+    pub batch_invariant: bool,
+    #[serde(default)]
+    pub tea_cache: Option<crate::profiles::TeaCacheConfig>,
+    #[serde(default)]
+    pub hf_overrides: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub enable_sleep_mode: bool,
+    /// Host memory available for evicted completed KV prefixes; zero keeps only device prefixes.
+    #[serde(default)]
+    pub host_kv_cache_bytes: usize,
+    #[serde(default)]
+    pub enable_lora: bool,
+    #[serde(default = "default_adapter_capacity")]
+    pub adapter_capacity: usize,
+    #[serde(default)]
+    pub adapters: Vec<crate::profiles::AdapterConfig>,
+    #[serde(default)]
+    pub speculation: Option<crate::profiles::SpeculationConfig>,
     /// Exact HTTP(S) origins allowed for this model's `image_url`, `audio_url`, and `video_url` parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_url_origins: Vec<String>,
@@ -176,7 +202,28 @@ pub enum DecoderOutputMode {
 }
 
 impl ModelConfig {
+    pub(crate) fn decoder_options(&self, chips: usize) -> furiosa_opt_models::decoder::Options {
+        let mut options = furiosa_opt_models::decoder::Options::default().chips(chips);
+        if let Some(architecture) = &self.architecture {
+            options = options.architecture(architecture);
+        }
+        if self.batch_invariant || self.speculation.is_some() {
+            options = options.batch_invariant();
+        }
+        if self.enable_lora {
+            options = options.adapters();
+        }
+        if let Some(quantization) = self.quantization {
+            options = options.quantization(quantization.engine());
+        }
+        options
+    }
+
     pub fn validate(&self) -> Result<(), ServeError> {
+        if let Some(config) = &self.tea_cache {
+            config.validate()?;
+        }
+
         self.resolve_placement().map(|_| ())
     }
 
@@ -242,14 +289,42 @@ impl ModelConfig {
                 self.alias
             )));
         }
-        if self.tensor_parallel != 1 || self.pipeline_parallel != 1 {
-            return Err(ServeError::Unsupported("this frontend supports single-chip decoder replicas; TP/PP are unsupported, and H3 uses explicit four-chip placement".into()));
-        }
-        if self.decoder_output == DecoderOutputMode::Hidden {
+        if self.pipeline_parallel != 1 {
             return Err(ServeError::Unsupported(
-                "pooled embedding serving is unsupported".into(),
+                "decoder pipeline parallelism is unsupported by the native model API".into(),
             ));
         }
+        if self.enable_sleep_mode && self.host_kv_cache_bytes > 0 {
+            return Err(ServeError::Config(
+                "sleep mode and host KV offloading cannot share the cache being released".into(),
+            ));
+        }
+        if let Some(speculation) = &self.speculation {
+            speculation.validate()?;
+        }
+        if self.enable_lora && self.adapter_capacity == 0 {
+            return Err(ServeError::Config(
+                "adapter_capacity must be positive when LoRA is enabled".into(),
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        for adapter in &self.adapters {
+            if !self.enable_lora
+                || adapter.name.trim().is_empty()
+                || !names.insert(&adapter.name)
+                || adapter.checkpoint.trim().is_empty()
+            {
+                return Err(ServeError::Config(
+                    "adapters need enabled LoRA, unique nonempty names and checkpoints".into(),
+                ));
+            }
+        }
+        if self.adapters.len() > self.adapter_capacity {
+            return Err(ServeError::Config(
+                "initial adapters exceed adapter_capacity".into(),
+            ));
+        }
+
         let configured_topology = ModelTopology::new(self.tensor_parallel, self.pipeline_parallel)
             .map_err(|error| {
                 ServeError::Config(format!(
@@ -564,4 +639,8 @@ mod request_limits_tests {
 
         assert!(matches!(limits.validate(), Err(ServeError::Config(_))));
     }
+}
+
+fn default_adapter_capacity() -> usize {
+    16
 }

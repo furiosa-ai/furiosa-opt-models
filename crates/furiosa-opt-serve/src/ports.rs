@@ -10,9 +10,9 @@ use crate::{
     catalog::TaskCapabilities,
     error::ServeError,
     request::{
-        ClassificationInput, ClassificationResponse, EncodeInput, EncodeResponse, GenerateInput,
-        GenerationEvent, RequestContext, RerankInput, RerankResponse, VideoGenerationInput,
-        VideoGenerationResponse,
+        ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
+        EncodeInput, EncodeResponse, GenerateInput, GenerationEvent, RequestContext, RerankInput,
+        RerankResponse, VideoGenerationInput, VideoGenerationResponse,
     },
 };
 
@@ -45,6 +45,24 @@ pub(crate) trait GenerationExecutor: Send + Sync + 'static {
         context: RequestContext,
         cancel: CancellationToken,
     ) -> Result<GenerationStream, ServeError>;
+}
+
+/// A hidden-output decoder that pools or returns token embeddings.
+#[async_trait]
+pub(crate) trait EmbeddingExecutor: Send + Sync + 'static {
+    fn capability(&self) -> TaskCapabilities;
+    fn is_ready(&self) -> bool {
+        true
+    }
+    async fn shutdown(&self) -> Result<(), ServeError> {
+        Ok(())
+    }
+    async fn embed(
+        &self,
+        input: EmbeddingInput,
+        context: RequestContext,
+        cancel: CancellationToken,
+    ) -> Result<EmbeddingResponse, ServeError>;
 }
 
 /// A model that runs native image, audio, or video encoding requests.
@@ -136,4 +154,13 @@ pub(crate) trait VideoGenerationExecutor: Send + Sync + 'static {
         context: RequestContext,
         cancel: CancellationToken,
     ) -> Result<VideoGenerationResponse, ServeError>;
+}
+
+/// Native model lifecycle and PEFT management, kept separate from task dispatch.
+#[async_trait]
+pub(crate) trait ModelController: Send + Sync + 'static {
+    async fn control(
+        &self,
+        operation: crate::request::ModelControl,
+    ) -> Result<crate::request::ModelControlResponse, ServeError>;
 }

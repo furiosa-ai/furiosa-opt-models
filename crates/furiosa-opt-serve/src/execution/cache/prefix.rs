@@ -291,13 +291,8 @@ impl PrefixIndex {
         Ok(())
     }
 
-    /// Evict least-recently-used index leaf with no live request or device-work references.
-    pub(super) fn evict_lru_leaf(
-        &mut self,
-        pools: &mut BTreeMap<PoolId, BlockPool>,
-    ) -> Result<bool, ServeError> {
-        let candidate = self
-            .lru
+    fn eviction_candidate(&self, pools: &BTreeMap<PoolId, BlockPool>) -> Option<PrefixCandidate> {
+        self.lru
             .iter()
             .find(|candidate| {
                 let Some(root) = self.namespaces.get(candidate.namespace.as_ref()) else {
@@ -318,7 +313,27 @@ impl PrefixIndex {
                         })
                     })
             })
-            .cloned();
+            .cloned()
+    }
+
+    pub(super) fn backup_candidate(
+        &self,
+        pools: &BTreeMap<PoolId, BlockPool>,
+    ) -> Option<(CacheNamespace, Vec<u32>)> {
+        let candidate = self.eviction_candidate(pools)?;
+        let tokens = path_edges(&candidate.path)
+            .into_iter()
+            .flat_map(|edge| edge.iter().copied())
+            .collect();
+        Some((candidate.namespace.as_ref().clone(), tokens))
+    }
+
+    /// Evict least-recently-used index leaf with no live request or device-work references.
+    pub(super) fn evict_lru_leaf(
+        &mut self,
+        pools: &mut BTreeMap<PoolId, BlockPool>,
+    ) -> Result<bool, ServeError> {
+        let candidate = self.eviction_candidate(pools);
         let Some(candidate) = candidate else {
             return Ok(false);
         };

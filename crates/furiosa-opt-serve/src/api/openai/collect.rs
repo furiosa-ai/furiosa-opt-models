@@ -40,15 +40,28 @@ pub(super) async fn collect_response(
         .choices
         .into_iter()
         .map(|choice| {
-            let tool_calls = parse_tool_output(&choice.text, tool_context)?;
+            let (reasoning_content, text) = match tool_context.and_then(|context| context.reasoning)
+            {
+                Some(parser) => {
+                    let (reasoning, content) = parser.split(&choice.text, true);
+                    (Some(reasoning), content)
+                }
+                None => (None, choice.text),
+            };
+            let tool_calls = parse_tool_output(&text, tool_context)?;
             let (content, tool_calls, finish_reason) = match tool_calls {
-                Some(tool_calls) => (None, tool_calls, "tool_calls"),
-                None => (Some(choice.text), Vec::new(), choice.finish_reason),
+                Some(tool_calls) => (
+                    tool_context.and_then(|context| context.parser.content(&text)),
+                    tool_calls,
+                    "tool_calls",
+                ),
+                None => (Some(text), Vec::new(), choice.finish_reason),
             };
             Ok(ChatCompletionChoice {
                 index: choice.index,
                 message: AssistantMessage {
                     role: "assistant",
+                    reasoning_content,
                     content,
                     tool_calls,
                 },

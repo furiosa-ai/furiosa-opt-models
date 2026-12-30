@@ -5,7 +5,7 @@
 
 mod batch;
 mod cache_layout;
-mod decoder;
+pub(crate) mod decoder;
 mod group;
 mod h3;
 mod inspection;
@@ -16,7 +16,9 @@ pub(crate) use crate::checkpoint::{CheckpointRevision, CheckpointSnapshot};
 pub(crate) use batch::{
     CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,
 };
+pub(crate) use group::draft_plan;
 pub(crate) use group::{CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan};
+pub(crate) use h3::TeaCacheState;
 pub(crate) use h3::{H3LatentLayout, VideoPipelineInstance, VideoPipelineLoadPlan};
 pub use inspection::EngineModelInfo;
 pub(crate) use inspection::{inspect_checkpoint, inspect_checkpoint_async};

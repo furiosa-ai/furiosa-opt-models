@@ -113,6 +113,11 @@ impl StreamFormat for ChatCompletionStream {
             .buffered_text
             .get(choice)
             .ok_or_else(|| ServeError::Internal(format!("unknown tool choice {choice}")))?;
+        let (reasoning, content) = context
+            .reasoning
+            .map(|parser| parser.split(text, true))
+            .unwrap_or_else(|| (String::new(), text.clone()));
+        let text = &content;
         if let Some(tool_calls) = parse_tool_output(text, Some(context))? {
             let calls = tool_calls
                 .into_iter()
@@ -134,10 +139,13 @@ impl StreamFormat for ChatCompletionStream {
                 "object": "chat.completion.chunk",
                 "created": self.created,
                 "model": self.model,
-                "choices": [{"index": choice, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]
+                "choices": [{"index": choice, "delta": {"tool_calls": calls, "reasoning_content": reasoning, "content": context.parser.content(text)}, "finish_reason": "tool_calls"}]
             })]);
         }
-        let mut events = Vec::with_capacity(2);
+        let mut events = Vec::with_capacity(3);
+        if !reasoning.is_empty() {
+            events.push(json!({ "id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model, "choices": [{"index": choice, "delta": {"reasoning_content": reasoning}, "finish_reason": null}] }));
+        }
         if !text.is_empty() {
             events.push(json!({
                 "id": self.id,

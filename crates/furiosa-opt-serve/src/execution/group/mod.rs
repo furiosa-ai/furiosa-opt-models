@@ -38,6 +38,7 @@ use super::{
     ScoreOutput, WorkerMessage, cache_namespace_prefix, task_for_output,
 };
 
+mod control;
 mod generation;
 mod tasks;
 
@@ -47,6 +48,7 @@ use tasks::execute_scores;
 struct RuntimeSequence {
     choice_index: usize,
     prompt_tokens: Arc<[u32]>,
+    initial_prompt_tokens: Arc<[u32]>,
     media_segments: Vec<PreparedMediaSegment>,
     atomic_spans: Vec<Range<usize>>,
     lease: Option<SequenceCacheLease>,
@@ -56,7 +58,11 @@ struct RuntimeSequence {
     visible_text: String,
     pending_deltas: VecDeque<PendingDelta>,
     pending_token: Option<u32>,
+    adapter: Option<furiosa_opt_models::decoder::Adapter>,
+    adapter_name: Option<String>,
+    namespace: CacheNamespace,
     max_output_tokens: usize,
+    skip_special_tokens: bool,
     stop_matcher: GenerationStopMatcher,
     cached_prompt_tokens: usize,
     deadline: Option<Instant>,
@@ -76,12 +82,19 @@ struct WorkerState {
     processor: Arc<Processor>,
     sequences: BTreeMap<SequenceId, RuntimeSequence>,
     cache_namespace_prefix: String,
+    model_config: ModelConfig,
+    snapshot: CheckpointSnapshot,
+    paused: bool,
+    speculation: super::speculative::Speculation,
+    step_budget: usize,
+    pressure_sequence: Option<SequenceId>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkerInfo {
     pub(super) window: usize,
     pub(super) rows: usize,
+    pub(super) output_width: Option<usize>,
     pub(super) output: DecoderOutput,
 }
 
@@ -157,6 +170,8 @@ impl DecoderGroupHandle {
     pub(super) async fn score(
         &self,
         inputs: Vec<Vec<u32>>,
+        all: bool,
+        adapter: Option<String>,
         tenant: String,
         cancel: CancellationToken,
         deadline: Option<Instant>,
@@ -171,6 +186,8 @@ impl DecoderGroupHandle {
         self.commands
             .try_send(WorkerMessage::Score {
                 inputs,
+                all,
+                adapter,
                 tenant,
                 cancel,
                 deadline,
@@ -232,6 +249,19 @@ pub(super) fn run_group_thread(
             return;
         }
     };
+    for adapter in &model.adapters {
+        let operation = crate::request::ModelControl::LoadAdapter {
+            name: adapter.name.clone(),
+            checkpoint: adapter.checkpoint.clone(),
+            revision: adapter.revision.clone(),
+            pinned: adapter.pinned,
+            replace: false,
+        };
+        if let Err(error) = runtime.block_on(control::operate(&mut state, operation)) {
+            let _ = ready.send(Err(error.to_string()));
+            return;
+        }
+    }
     if ready.send(Ok(info)).is_err() {
         return;
     }
@@ -267,16 +297,83 @@ async fn initialize_worker(
     processor: Arc<Processor>,
     devices: crate::devices::Devices,
 ) -> Result<(WorkerState, WorkerInfo), ServeError> {
-    let cache_budget = CacheBudget::new(model.kv_cache_blocks, model.max_kv_cache_bytes_per_group)?;
-    let load_plan = DecoderGroupLoadPlan::resolve(
-        snapshot,
-        topology,
-        placement,
-        model.decoder_output.execution_output(),
-        cache_budget,
-    )?;
+    let draft_plan =
+        crate::execution::model::draft_plan(model, snapshot, topology.tensor_parallel())?;
+    if let Some(requested) = draft_plan
+        .as_ref()
+        .and_then(|draft| draft.placement.as_ref())
+    {
+        if requested.chips.len() != topology.tensor_parallel()
+            || requested
+                .chips
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != requested.chips.len()
+        {
+            return Err(ServeError::Config(
+                "draft placement requires one distinct chip per rank".into(),
+            ));
+        }
+        if requested.chips.as_slice() != placement.chips()
+            && requested
+                .chips
+                .iter()
+                .any(|chip| placement.chips().contains(chip))
+        {
+            return Err(ServeError::Config(
+                "draft placement partially overlaps target".into(),
+            ));
+        }
+    }
+    let mut blocks = model.kv_cache_blocks;
+    if let Some(draft) = &draft_plan {
+        let target = crate::execution::model::decoder::DecoderLoadPlan::resolve(
+            snapshot,
+            model.decoder_options(topology.tensor_parallel()),
+            model.decoder_output.execution_output(),
+        )?;
+        let target_bytes = crate::execution::model::decoder::DecoderInstance::required_cache_bytes(
+            target.spec(),
+            topology.tensor_parallel(),
+            1,
+        )?;
+        let draft_bytes = crate::execution::model::decoder::DecoderInstance::required_cache_bytes(
+            draft.plan.spec(),
+            topology.tensor_parallel(),
+            1,
+        )?;
+        let colocated = draft
+            .placement
+            .as_ref()
+            .is_none_or(|requested| requested.chips.as_slice() == placement.chips());
+        let bytes = if colocated {
+            target_bytes
+                .checked_add(draft_bytes)
+                .ok_or_else(|| ServeError::Config("target/draft KV byte budget overflows".into()))?
+        } else {
+            draft_bytes
+        };
+        blocks = blocks.min(model.max_kv_cache_bytes_per_group / bytes);
+        blocks = blocks.min(
+            draft
+                .plan
+                .spec()
+                .cache
+                .iter()
+                .map(furiosa_opt_models::decoder::cache::Spec::capacity)
+                .min()
+                .unwrap_or(0),
+        );
+    }
+    let cache_budget = CacheBudget::new(blocks, model.max_kv_cache_bytes_per_group)?;
+    let load_plan =
+        DecoderGroupLoadPlan::resolve(snapshot, topology, placement, cache_budget, model)?;
     task_for_output(load_plan.output(), model.task_profile.as_ref())?;
-    let group = load_plan.load(&devices)?;
+    let mut group = load_plan.load(&devices)?;
+    if let Some(draft) = draft_plan {
+        group.attach_draft(draft, cache_budget, &devices, model.enable_sleep_mode)?;
+    }
     let profile = group.profile().decoder();
     let output = profile.output();
     if profile.row_limit() == 0 || profile.context_window() == 0 {
@@ -291,6 +388,7 @@ async fn initialize_worker(
     effective_scheduler.prefill_chunk_tokens = effective_scheduler
         .prefill_chunk_tokens
         .min(effective_scheduler.step_token_budget);
+    let step_budget = effective_scheduler.step_token_budget;
     let scheduler = Scheduler::new(effective_scheduler)?.with_prompt_slots(profile.prompt_slots());
     let cache_namespace_prefix = cache_namespace_prefix(model, snapshot);
     Ok((
@@ -300,10 +398,17 @@ async fn initialize_worker(
             processor,
             sequences: BTreeMap::new(),
             cache_namespace_prefix,
+            model_config: model.clone(),
+            snapshot: snapshot.clone(),
+            paused: false,
+            speculation: super::speculative::Speculation::new(model.speculation.clone()),
+            step_budget,
+            pressure_sequence: None,
         },
         WorkerInfo {
             window: profile.context_window(),
             rows: profile.row_limit(),
+            output_width: profile.output_width(),
             output,
         },
     ))
@@ -342,6 +447,9 @@ async fn run_worker(
             .sequences
             .iter()
             .map(|(id, sequence)| {
+                if state.pressure_sequence.is_some_and(|chosen| chosen != *id) {
+                    return Ok(SequenceReadiness::Idle { sequence_id: *id });
+                }
                 let prompt_start = sequence
                     .lease
                     .as_ref()
@@ -383,7 +491,25 @@ async fn run_worker(
             }
         };
         let plan = match state.scheduler.plan_step(&readiness) {
-            Ok(Some(plan)) => plan,
+            Ok(Some(mut plan)) => {
+                let status = state.group.status(0);
+                let pinned = status
+                    .adapters
+                    .iter()
+                    .filter(|adapter| adapter.pinned)
+                    .map(|adapter| adapter.name.clone())
+                    .collect();
+                if let Some(id) = state.pressure_sequence {
+                    plan.retain_sequence(id);
+                }
+                plan.limit_adapters(state.group.adapter_slots(), pinned, |id| {
+                    state
+                        .sequences
+                        .get(&id)
+                        .and_then(|sequence| sequence.adapter_name.clone())
+                });
+                plan
+            }
             Ok(None) => {
                 if commands_closed {
                     if commands.is_empty() {
@@ -424,9 +550,21 @@ async fn handle_message(
     healthy: &AtomicBool,
 ) -> bool {
     match message {
+        WorkerMessage::Control { command, reply } => {
+            let result = control::handle(state, command).await;
+            healthy.store(state.group.is_ready(), Ordering::Release);
+            let _ = reply.send(result);
+            false
+        }
         WorkerMessage::Shutdown => unreachable!("shutdown is handled by the worker loop"),
         WorkerMessage::Submit(command) => {
-            admit(state, command);
+            if state.paused {
+                let _ = command.accepted.send(Err(ServeError::ModelUnavailable(
+                    "model admission is paused".into(),
+                )));
+                return false;
+            }
+            admit(state, command).await;
             false
         }
         WorkerMessage::ProbePrefix {
@@ -434,8 +572,7 @@ async fn handle_message(
             tokens,
             reply,
         } => {
-            let reusable = &tokens[..tokens.len().saturating_sub(1)];
-            let cached_prefix_tokens = state.group.probe_prefix(&namespace, reusable);
+            let cached_prefix_tokens = state.group.probe_prefix(&namespace, &tokens);
             let _ = reply.send(PrefixProbe {
                 cached_prefix_tokens,
             });
@@ -443,12 +580,21 @@ async fn handle_message(
         }
         WorkerMessage::Score {
             inputs,
+            all,
+            adapter,
             tenant,
             cancel,
             deadline,
             reply,
         } => {
-            let result = execute_scores(state, inputs, tenant, cancel, deadline).await;
+            if state.paused {
+                let _ = reply.send(Err(ServeError::ModelUnavailable(
+                    "model admission is paused".into(),
+                )));
+                return false;
+            }
+            let result =
+                execute_scores(state, inputs, all, adapter, tenant, cancel, deadline).await;
             let failure = match &result {
                 Err(ServeError::Device(message)) => Some(message.clone()),
                 _ => None,

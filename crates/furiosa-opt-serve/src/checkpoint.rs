@@ -37,9 +37,25 @@ impl CheckpointRevision {
 pub struct CheckpointSnapshot {
     path: PathBuf,
     identity: String,
+    overrides: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl CheckpointSnapshot {
+    /// Read processor metadata with the same root-config overrides used by model loading.
+    pub(crate) fn config(&self, name: &str) -> Result<serde_json::Value, ServeError> {
+        let mut value = match fs::read(self.path.join(name)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(error.into()),
+        };
+        if name == "config.json" && !self.overrides.is_empty() {
+            let object = value.as_object_mut().ok_or_else(|| {
+                ServeError::Config("HF overrides require an object config.json".into())
+            })?;
+            object.extend(self.overrides.clone());
+        }
+        Ok(value)
+    }
     /// Resolve one local directory or `owner/name` Hub model at a pinned commit.
     pub fn resolve(
         location: impl AsRef<Path>,
@@ -61,7 +77,11 @@ impl CheckpointSnapshot {
                 }
                 let path = fs::canonicalize(&local_path)?;
                 let identity = format!("file://{}", path.display());
-                Ok(Self { path, identity })
+                Ok(Self {
+                    path,
+                    identity,
+                    overrides: Default::default(),
+                })
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Self::resolve_hub(&location_label, revision)
@@ -72,7 +92,30 @@ impl CheckpointSnapshot {
 
     /// Open the resolved files as an opt-models checkpoint.
     pub fn open(&self) -> Result<Checkpoint, ServeError> {
-        Checkpoint::open(&self.path).map_err(Into::into)
+        let mut checkpoint = Checkpoint::open(&self.path)?;
+        if !self.overrides.is_empty() {
+            let config = checkpoint
+                .configs
+                .get_mut("config.json")
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| {
+                    ServeError::Config("HF overrides require an object config.json".into())
+                })?;
+            config.extend(
+                self.overrides
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Ok(checkpoint)
+    }
+
+    pub(crate) fn with_overrides(
+        mut self,
+        overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        self.overrides = overrides.clone();
+        self
     }
 
     /// Return the canonical identity used to isolate model-specific caches.
@@ -128,6 +171,10 @@ impl CheckpointSnapshot {
                 ))
             })?;
         let identity = format!("hf://{location}@{}", revision.as_str());
-        Ok(Self { path, identity })
+        Ok(Self {
+            path,
+            identity,
+            overrides: Default::default(),
+        })
     }
 }

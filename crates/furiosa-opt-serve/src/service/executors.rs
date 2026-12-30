@@ -5,14 +5,15 @@ use crate::{
     error::ServeError,
     lifecycle::join_shutdowns,
     ports::{
-        ClassificationExecutor, EncodeExecutor, GenerationExecutor, RerankExecutor,
-        VideoGenerationExecutor,
+        ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor,
+        ModelController, RerankExecutor, VideoGenerationExecutor,
     },
 };
 use std::sync::Arc;
 
 pub(super) enum ExecutorRegistration {
     Generate(Arc<dyn GenerationExecutor>),
+    Embed(Arc<dyn EmbeddingExecutor>),
     Encode(Arc<dyn EncodeExecutor>),
     Rerank(Arc<dyn RerankExecutor>),
     Classify(Arc<dyn ClassificationExecutor>),
@@ -21,7 +22,9 @@ pub(super) enum ExecutorRegistration {
 
 #[derive(Default)]
 pub(super) struct TaskExecutors {
+    controller: Option<Arc<dyn ModelController>>,
     generate: Option<RegisteredExecutor<dyn GenerationExecutor>>,
+    embed: Option<RegisteredExecutor<dyn EmbeddingExecutor>>,
     encode: Option<RegisteredExecutor<dyn EncodeExecutor>>,
     rerank: Option<RegisteredExecutor<dyn RerankExecutor>>,
     classify: Option<RegisteredExecutor<dyn ClassificationExecutor>>,
@@ -34,8 +37,21 @@ struct RegisteredExecutor<E: ?Sized> {
 }
 
 impl TaskExecutors {
+    pub(super) fn controller(&self) -> Option<Arc<dyn ModelController>> {
+        self.controller.clone()
+    }
+    pub(super) fn with_controller(&mut self, controller: Arc<dyn ModelController>) {
+        self.controller = Some(controller);
+    }
+
     pub(super) fn generation(&self) -> Option<&dyn GenerationExecutor> {
         self.generate
+            .as_ref()
+            .map(|registered| registered.executor.as_ref())
+    }
+
+    pub(super) fn embedding(&self) -> Option<&dyn EmbeddingExecutor> {
+        self.embed
             .as_ref()
             .map(|registered| registered.executor.as_ref())
     }
@@ -78,6 +94,18 @@ impl TaskExecutors {
                     )));
                 }
                 self.generate = Some(RegisteredExecutor {
+                    capability,
+                    executor,
+                });
+            }
+            ExecutorRegistration::Embed(executor) => {
+                let capability = executor.capability();
+                if self.embed.is_some() || capability.task() != TaskKind::Embed {
+                    return Err(ServeError::Config(format!(
+                        "model {alias:?} has a duplicate or mismatched embedding executor"
+                    )));
+                }
+                self.embed = Some(RegisteredExecutor {
                     capability,
                     executor,
                 });
@@ -150,6 +178,11 @@ impl TaskExecutors {
             .map(|executor| executor.capability.clone())
             .into_iter()
             .chain(
+                self.embed
+                    .as_ref()
+                    .map(|executor| executor.capability.clone()),
+            )
+            .chain(
                 self.encode
                     .as_ref()
                     .map(|executor| executor.capability.clone()),
@@ -174,6 +207,9 @@ impl TaskExecutors {
 
     pub(super) fn is_ready(&self) -> bool {
         let readiness = [
+            self.embed
+                .as_ref()
+                .map(|executor| executor.executor.is_ready()),
             self.generate
                 .as_ref()
                 .map(|executor| executor.executor.is_ready()),
@@ -194,7 +230,8 @@ impl TaskExecutors {
     }
 
     pub(super) fn is_loaded(&self) -> bool {
-        self.generate.is_some()
+        self.embed.is_some()
+            || self.generate.is_some()
             || self.encode.is_some()
             || self.rerank.is_some()
             || self.classify.is_some()
@@ -207,6 +244,11 @@ impl TaskExecutors {
                 .as_ref()
                 .map(|executor| executor.executor.shutdown())
                 .into_iter()
+                .chain(
+                    self.embed
+                        .as_ref()
+                        .map(|executor| executor.executor.shutdown()),
+                )
                 .chain(
                     self.encode
                         .as_ref()

@@ -148,6 +148,22 @@ impl SequenceCacheLease {
         Ok(())
     }
 
+    pub(crate) fn restored_prefix(&mut self, tokens: usize) -> Result<(), ServeError> {
+        if tokens < self.committed_tokens
+            || self
+                .prompt_tokens
+                .as_ref()
+                .is_none_or(|prompt| tokens >= prompt.len())
+        {
+            return Err(ServeError::Internal(
+                "restored prefix must leave a prompt token".into(),
+            ));
+        }
+        self.committed_tokens = tokens;
+        self.cached_prefix_tokens = tokens;
+        Ok(())
+    }
+
     pub(crate) fn request_pages(&self) -> &RequestPages {
         &self.pages
     }

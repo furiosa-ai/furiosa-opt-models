@@ -23,6 +23,16 @@ impl<X> DecoderRoot<X> {
             Self::Scores(model) => model.spec(),
         }
     }
+    pub(crate) fn adapter(
+        &self,
+        checkpoint: &Checkpoint,
+    ) -> Result<decoder::Adapter<host::Storage>, ServeError> {
+        Ok(match self {
+            Self::Tokens(model) => model.adapter(checkpoint)?,
+            Self::Hidden(model) => model.adapter(checkpoint)?,
+            Self::Scores(model) => model.adapter(checkpoint)?,
+        })
+    }
     pub(crate) fn output(&self) -> DecoderOutput {
         match self {
             Self::Tokens(_) => DecoderOutput::Tokens,
@@ -50,7 +60,32 @@ impl DecoderRoot<host::Storage> {
         let hidden = furiosa_opt_models::Decoder::<host::Storage>::new(checkpoint, options);
         hidden.map(Self::Hidden).map_err(Into::into)
     }
-    fn load(
+    pub(crate) fn selected(
+        checkpoint: &Checkpoint,
+        options: decoder::Options,
+        output: Option<DecoderOutput>,
+    ) -> Result<Self, ServeError> {
+        match output {
+            Some(DecoderOutput::Tokens) => Ok(Self::Tokens(furiosa_opt_models::CausalLM::new(
+                checkpoint, options,
+            )?)),
+            Some(DecoderOutput::Hidden) => Ok(Self::Hidden(furiosa_opt_models::Decoder::new(
+                checkpoint, options,
+            )?)),
+            Some(DecoderOutput::Scores) => Ok(Self::Scores(furiosa_opt_models::Classifier::new(
+                checkpoint, options,
+            )?)),
+            None => Self::new(checkpoint, options),
+        }
+    }
+    pub(crate) fn stage(&self) -> Result<DecoderRoot<host::Dram>, ServeError> {
+        Ok(match self {
+            Self::Tokens(model) => DecoderRoot::Tokens(model.to_host()?),
+            Self::Hidden(model) => DecoderRoot::Hidden(model.to_host()?),
+            Self::Scores(model) => DecoderRoot::Scores(model.to_host()?),
+        })
+    }
+    pub(crate) fn load(
         &self,
         device: &mut Device,
     ) -> Result<DecoderRoot<furiosa_opt_models::device::Dram>, ServeError> {
@@ -58,6 +93,19 @@ impl DecoderRoot<host::Storage> {
             Self::Tokens(model) => DecoderRoot::Tokens(model.to_host()?.to_device(device)?),
             Self::Hidden(model) => DecoderRoot::Hidden(model.to_host()?.to_device(device)?),
             Self::Scores(model) => DecoderRoot::Scores(model.to_host()?.to_device(device)?),
+        })
+    }
+}
+
+impl DecoderRoot<host::Dram> {
+    pub(crate) fn place(
+        &self,
+        device: &mut Device,
+    ) -> Result<DecoderRoot<furiosa_opt_models::device::Dram>, ServeError> {
+        Ok(match self {
+            Self::Tokens(model) => DecoderRoot::Tokens(model.to_device(device)?),
+            Self::Hidden(model) => DecoderRoot::Hidden(model.to_device(device)?),
+            Self::Scores(model) => DecoderRoot::Scores(model.to_device(device)?),
         })
     }
 }
@@ -74,7 +122,7 @@ impl DecoderRoot<furiosa_opt_models::device::Dram> {
             Self::Scores(model) => model.metadata(sequences, cache)?,
         })
     }
-    fn forward(
+    pub(crate) fn forward(
         &self,
         device: &mut Device,
         input: &decoder::Input,
@@ -90,7 +138,7 @@ impl DecoderRoot<furiosa_opt_models::device::Dram> {
 }
 
 pub(crate) struct LoadedDecoder {
-    pub(crate) model: DecoderRoot<furiosa_opt_models::device::Dram>,
+    pub(crate) model: super::residency::ResidentDecoder,
     pub(crate) vocabulary: usize,
     pub(crate) output_width: Option<usize>,
 }
@@ -104,10 +152,14 @@ impl DecoderLoadPlan {
     pub fn resolve(
         snapshot: &CheckpointSnapshot,
         options: decoder::Options,
+        output: Option<DecoderOutput>,
     ) -> Result<Self, ServeError> {
         let checkpoint = snapshot.open()?;
-        let model = DecoderRoot::new(&checkpoint, options)?;
+        let model = DecoderRoot::selected(&checkpoint, options, output)?;
         Ok(Self { checkpoint, model })
+    }
+    pub(crate) fn spec(&self) -> &decoder::Spec {
+        self.model.spec()
     }
     pub fn output(&self) -> DecoderOutput {
         self.model.output()
@@ -126,6 +178,7 @@ impl DecoderLoadPlan {
     pub(crate) fn load_served(
         &self,
         device: &mut Device,
+        keep_host: bool,
     ) -> Result<Box<LoadedDecoder>, ServeError> {
         let config = &self.checkpoint.configs["config.json"];
         let config = config.get("text_config").unwrap_or(config);
@@ -144,7 +197,7 @@ impl DecoderLoadPlan {
             DecoderOutput::Scores => self.model.spec().num_labels,
         };
         Ok(Box::new(LoadedDecoder {
-            model: self.model.load(device)?,
+            model: super::residency::ResidentDecoder::load(&self.model, device, keep_host)?,
             vocabulary,
             output_width,
         }))
@@ -152,12 +205,16 @@ impl DecoderLoadPlan {
 }
 
 pub struct DecoderInstance {
-    decoder: Box<LoadedDecoder>,
-    cache: Vec<decoder::Cache>,
-    limits: decoder::Spec,
+    pub(super) decoder: Box<LoadedDecoder>,
+    pub(super) cache: Vec<decoder::Cache>,
+    pub(super) limits: decoder::Spec,
     pub(super) profile: DecoderProfile,
-    request_cache_id: Option<u64>,
+    pub(super) request_cache_id: Option<u64>,
     request_pool_indexes: Vec<usize>,
+    pub(super) budget: CacheBudget,
+    pub(super) adapters: std::collections::BTreeMap<String, super::residency::LoadedAdapter>,
+    pub(super) adapter_clock: u64,
+    pub(super) prepared_prefill: Option<super::step::PreparedPrefill>,
     pub(super) request_cache: Option<PagedCache>,
 }
 
@@ -203,6 +260,10 @@ impl DecoderInstance {
             profile,
             request_cache_id: None,
             request_pool_indexes,
+            budget,
+            adapters: Default::default(),
+            adapter_clock: 0,
+            prepared_prefill: None,
             request_cache: None,
         })
     }

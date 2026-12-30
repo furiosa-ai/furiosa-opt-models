@@ -59,8 +59,12 @@ fn inspect_checkpoint_snapshot(
 ) -> Result<(EngineModelInfo, Option<Processor>), ServeError> {
     let checkpoint = checkpoint_snapshot.open()?;
     let inspect_decoder = || {
-        let options = decoder::Options::default().chips(placement.decoder_topology()?.chips());
-        let decoder = DecoderRoot::<host::Storage>::new(&checkpoint, options)?;
+        let options = model.decoder_options(placement.decoder_topology()?.chips());
+        let decoder = DecoderRoot::<host::Storage>::selected(
+            &checkpoint,
+            options,
+            model.decoder_output.execution_output(),
+        )?;
         let spec = decoder.spec();
         let output: decoder::Kind = decoder.output().into();
         let info = model_info(
@@ -131,17 +135,6 @@ fn inspect_checkpoint_snapshot(
             )));
         }
     }
-    if model.tool_parser.is_some() {
-        return Err(ServeError::Unsupported(
-            "tool parsing and constrained generation are unsupported by this greedy frontend"
-                .into(),
-        ));
-    }
-    if output == Some(furiosa_opt_models::decoder::Kind::Hidden) {
-        return Err(ServeError::Unsupported(
-            "pooled embedding serving is unavailable".into(),
-        ));
-    }
     if model.task_profile.is_some() && output != Some(furiosa_opt_models::decoder::Kind::Scores) {
         return Err(ServeError::Unsupported(
             "scoring profiles require a score-output decoder".into(),
@@ -183,6 +176,7 @@ fn model_info(
 
 fn open_checkpoint(model: &ModelConfig) -> Result<CheckpointSnapshot, ServeError> {
     resolve_checkpoint(&model.checkpoint, model.revision.as_deref())
+        .map(|snapshot| snapshot.with_overrides(&model.hf_overrides))
 }
 
 fn resolve_checkpoint(

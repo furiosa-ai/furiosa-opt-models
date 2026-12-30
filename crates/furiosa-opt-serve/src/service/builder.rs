@@ -17,8 +17,9 @@ use crate::{
 };
 
 use super::{
-    ClassificationExecutor, EncodeExecutor, ExecutorRegistration, GenerationExecutor,
-    RerankExecutor, ServeEngine, ServeInner, TaskExecutors, VideoGenerationExecutor,
+    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, ExecutorRegistration,
+    GenerationExecutor, RerankExecutor, ServeEngine, ServeInner, TaskExecutors,
+    VideoGenerationExecutor,
 };
 
 pub struct ServeEngineBuilder {
@@ -118,6 +119,7 @@ impl ServeEngineBuilder {
                         devices.clone(),
                     )
                     .await?;
+                    registered.with_controller(executor.clone());
                     match task {
                         TaskKind::Generate => {
                             let executor: Arc<dyn GenerationExecutor> = executor;
@@ -125,9 +127,9 @@ impl ServeEngineBuilder {
                                 .register(&model.alias, ExecutorRegistration::Generate(executor))?;
                         }
                         TaskKind::Embed => {
-                            return Err(ServeError::Unsupported(
-                                "pooled embedding execution is unsupported by this frontend".into(),
-                            ));
+                            let executor: Arc<dyn EmbeddingExecutor> = executor;
+                            registered
+                                .register(&model.alias, ExecutorRegistration::Embed(executor))?;
                         }
                         TaskKind::Rerank => {
                             let executor: Arc<dyn RerankExecutor> = executor;

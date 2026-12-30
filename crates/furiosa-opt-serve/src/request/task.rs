@@ -381,22 +381,75 @@ impl JsonSchemaConstraint {
 #[derive(Debug)]
 pub struct EmbeddingInput {
     inputs: Vec<String>,
+    token_ids: Option<Vec<Vec<u32>>>,
     dimensions: Option<usize>,
+    pooling: crate::profiles::EmbeddingPooling,
+    normalize: bool,
+    return_tokens: bool,
 }
 
 impl EmbeddingInput {
     pub fn new(inputs: Vec<String>, dimensions: Option<usize>) -> Result<Self, ServeError> {
-        let input = Self { inputs, dimensions };
+        let input = Self {
+            inputs,
+            token_ids: None,
+            dimensions,
+            pooling: Default::default(),
+            normalize: true,
+            return_tokens: false,
+        };
         input.validate()?;
         Ok(input)
     }
 
+    pub fn from_token_ids(
+        tokens: Vec<Vec<u32>>,
+        dimensions: Option<usize>,
+    ) -> Result<Self, ServeError> {
+        if tokens.is_empty() || tokens.iter().any(Vec::is_empty) {
+            return Err(ServeError::InvalidRequest(
+                "embedding token sequences must be nonempty".into(),
+            ));
+        }
+        let mut input = Self::new(vec!["token input".into(); tokens.len()], dimensions)?;
+        input.inputs.clear();
+        input.token_ids = Some(tokens);
+        Ok(input)
+    }
+    pub fn token_ids(&self) -> Option<&[Vec<u32>]> {
+        self.token_ids.as_deref()
+    }
+    pub fn count(&self) -> usize {
+        self.token_ids.as_ref().map_or(self.inputs.len(), Vec::len)
+    }
     pub fn inputs(&self) -> &[String] {
         &self.inputs
     }
 
     pub const fn dimensions(&self) -> Option<usize> {
         self.dimensions
+    }
+
+    pub fn with_pooling(mut self, pooling: crate::profiles::EmbeddingPooling) -> Self {
+        self.pooling = pooling;
+        self
+    }
+    pub fn with_normalization(mut self, normalize: bool) -> Self {
+        self.normalize = normalize;
+        self
+    }
+    pub fn with_token_embeddings(mut self, enabled: bool) -> Self {
+        self.return_tokens = enabled;
+        self
+    }
+    pub fn pooling(&self) -> crate::profiles::EmbeddingPooling {
+        self.pooling
+    }
+    pub fn normalize(&self) -> bool {
+        self.normalize
+    }
+    pub fn return_token_embeddings(&self) -> bool {
+        self.return_tokens || self.pooling == crate::profiles::EmbeddingPooling::All
     }
 
     fn validate(&self) -> Result<(), ServeError> {
@@ -622,15 +675,38 @@ impl ClassificationResponse {
 pub struct VideoGenerationInput {
     prompt: String,
     seed: Option<u64>,
+    steps: usize,
+    shifts: Option<[f32; 2]>,
 }
 
 impl VideoGenerationInput {
     pub fn new(prompt: String, seed: Option<u64>) -> Result<Self, ServeError> {
-        let input = Self { prompt, seed };
+        let input = Self {
+            prompt,
+            seed,
+            steps: 50,
+            shifts: None,
+        };
         input.validate()?;
         Ok(input)
     }
 
+    pub fn with_schedule(
+        mut self,
+        steps: Option<usize>,
+        shifts: Option<[f32; 2]>,
+    ) -> Result<Self, ServeError> {
+        self.steps = steps.unwrap_or(50);
+        self.shifts = shifts;
+        self.validate()?;
+        Ok(self)
+    }
+    pub const fn steps(&self) -> usize {
+        self.steps
+    }
+    pub const fn shifts(&self) -> Option<[f32; 2]> {
+        self.shifts
+    }
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
@@ -640,6 +716,15 @@ impl VideoGenerationInput {
     }
 
     fn validate(&self) -> Result<(), ServeError> {
+        if self.steps == 0
+            || self
+                .shifts
+                .is_some_and(|shifts| shifts.iter().any(|v| !v.is_finite() || *v <= 0.0))
+        {
+            return Err(ServeError::InvalidRequest(
+                "H3 requires positive steps and positive finite sigma shifts".into(),
+            ));
+        }
         if self.prompt.trim().is_empty() {
             return Err(ServeError::InvalidRequest(
                 "video prompt must not be empty".into(),
@@ -671,6 +756,8 @@ impl VideoGenerationResponse {
 pub struct EmbeddingResponse {
     pub embeddings: Vec<Vec<f32>>,
     pub prompt_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_embeddings: Option<Vec<Vec<Vec<f32>>>>,
 }
 
 impl GenerateInput {
@@ -727,6 +814,9 @@ pub struct SamplingConfig {
     pub stop: Vec<String>,
     pub include_stop_str_in_output: bool,
     pub prompt_logprobs: Option<usize>,
+    pub ignore_eos: bool,
+    pub skip_special_tokens: bool,
+    pub chat_template_kwargs: std::collections::BTreeMap<String, Value>,
 }
 
 impl Default for SamplingConfig {
@@ -736,6 +826,9 @@ impl Default for SamplingConfig {
             stop: Vec::new(),
             include_stop_str_in_output: false,
             prompt_logprobs: None,
+            ignore_eos: false,
+            skip_special_tokens: true,
+            chat_template_kwargs: Default::default(),
         }
     }
 }
@@ -743,6 +836,15 @@ impl Default for SamplingConfig {
 impl SamplingConfig {
     pub fn validate(&self) -> Result<(), ServeError> {
         self.sampler.validate()?;
+        if ["messages", "tools", "bos_token", "eos_token"]
+            .iter()
+            .any(|key| self.chat_template_kwargs.contains_key(*key))
+        {
+            return Err(ServeError::InvalidRequest(
+                "chat_template_kwargs cannot replace request messages, tools or checkpoint tokens"
+                    .into(),
+            ));
+        }
         if self.prompt_logprobs.is_some() {
             return Err(ServeError::Unsupported(
                 "prompt logprobs require vocabulary logits, which this frontend does not expose"

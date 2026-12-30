@@ -5,11 +5,15 @@ use std::time::Instant;
 
 use crate::ServeError;
 
+mod control;
 mod id;
 mod options;
 mod task;
 
 pub use crate::profiles::{ClassificationActivation, RerankPairTemplate, ScoringTaskProfile};
+pub use control::{
+    AdapterInfo, ModelControl, ModelControlResponse, ModelGroupStatus, ResidencyTag,
+};
 pub use id::RequestId;
 pub use options::SamplingOptions;
 pub use task::*;
@@ -40,6 +44,7 @@ impl ModelAlias {
 pub struct RequestMetadata {
     id: Option<RequestId>,
     tenant: Option<String>,
+    adapter: Option<String>,
     deadline: Option<Instant>,
     choice_index: usize,
 }
@@ -52,6 +57,11 @@ impl RequestMetadata {
 
     pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
         self.tenant = tenant;
+        self
+    }
+
+    pub fn with_adapter(mut self, adapter: Option<String>) -> Self {
+        self.adapter = adapter;
         self
     }
 
@@ -73,6 +83,7 @@ impl RequestMetadata {
         RequestContext {
             id: self.id.unwrap_or_default(),
             tenant: self.tenant,
+            adapter: self.adapter,
             deadline: self.deadline,
             choice_index: self.choice_index,
         }
@@ -84,6 +95,7 @@ impl RequestMetadata {
 pub struct RequestContext {
     id: RequestId,
     tenant: Option<String>,
+    adapter: Option<String>,
     deadline: Option<Instant>,
     choice_index: usize,
 }
@@ -95,6 +107,10 @@ impl RequestContext {
 
     pub fn tenant(&self) -> Option<&str> {
         self.tenant.as_deref()
+    }
+
+    pub fn adapter(&self) -> Option<&str> {
+        self.adapter.as_deref()
     }
 
     pub const fn deadline(&self) -> Option<Instant> {

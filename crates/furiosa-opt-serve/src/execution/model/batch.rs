@@ -70,6 +70,12 @@ pub struct DecoderCall {
     pub(super) input_start: usize,
     pub(super) token_ids: Vec<u32>,
     pub(super) keep: decoder::Keep,
+    pub(super) verify_drafts: bool,
+    pub(super) lifecycle: Option<(
+        tokio_util::sync::CancellationToken,
+        Option<std::time::Instant>,
+    )>,
+    pub(super) adapter: Option<decoder::Adapter>,
     pub(super) media_features: Vec<EncodedPromptMediaRows>,
 }
 
@@ -96,8 +102,35 @@ impl DecoderCall {
             input_start,
             token_ids,
             keep,
+            verify_drafts: false,
+            lifecycle: None,
+            adapter: None,
             media_features: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_lifecycle(
+        mut self,
+        cancel: tokio_util::sync::CancellationToken,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        self.lifecycle = Some((cancel, deadline));
+        self
+    }
+    pub(super) fn check_lifecycle(&self) -> Result<(), ServeError> {
+        if let Some((cancel, deadline)) = &self.lifecycle {
+            crate::lifecycle::check_lifecycle(cancel, *deadline)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn verifying(mut self) -> Self {
+        self.verify_drafts = true;
+        self
+    }
+
+    pub(crate) fn with_adapter(mut self, adapter: Option<decoder::Adapter>) -> Self {
+        self.adapter = adapter;
+        self
     }
 
     /// Attach same-device HBM media rows to the prompt span they replace.

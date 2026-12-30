@@ -19,6 +19,17 @@ pub(crate) async fn chat_completions(
     let echo_prefix = chat_echo_prefix(&wire.messages, wire.echo.unwrap_or(false))?;
     let tools = chat_tools(wire.tools.clone())?;
     let tool_choice = requested_tool_choice(wire.tool_choice.as_ref(), &tools)?;
+    let reasoning = if wire
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|args| args.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        None
+    } else {
+        engine.reasoning_parser(&wire.model)?
+    };
     let tool_context = if !tools.is_empty() && tool_choice != RequestedToolChoice::None {
         let parser = engine.chat_tool_parser(&wire.model)?.ok_or_else(|| {
             ServeError::Unsupported(format!(
@@ -26,11 +37,6 @@ pub(crate) async fn chat_completions(
                 wire.model
             ))
         })?;
-        if parser != ChatToolParser::OpenAiJson {
-            return Err(ServeError::Unsupported(
-                "configured chat tool parser is not supported by this adapter".into(),
-            ));
-        }
         let selected_tools = match &tool_choice {
             RequestedToolChoice::Named(name) => tools
                 .iter()
@@ -44,12 +50,22 @@ pub(crate) async fn chat_completions(
             tools: selected_tools,
             choice: tool_choice,
             parallel: wire.parallel_tool_calls.unwrap_or(true),
+            reasoning,
         })
     } else {
-        None
+        reasoning.map(|reasoning| ToolResponseContext {
+            parser: ChatToolParser::OpenAiJson,
+            tools: Vec::new(),
+            choice: RequestedToolChoice::None,
+            parallel: false,
+            reasoning: Some(reasoning),
+        })
     };
     let mut output_constraint = chat_output_constraint(wire.response_format.as_ref())?;
-    if tool_context.is_some() {
+    if tool_context
+        .as_ref()
+        .is_some_and(|context| !context.tools.is_empty())
+    {
         if output_constraint.is_some() {
             return Err(ServeError::InvalidRequest(
                 "response_format cannot be combined with active tools".into(),
@@ -73,7 +89,7 @@ pub(crate) async fn chat_completions(
         }
     }
     let choice_count = requested_choices(wire.n)?;
-    let sampling = OpenAiSamplingOptions {
+    let mut sampling = OpenAiSamplingOptions {
         temperature: wire.temperature,
         top_p: wire.top_p,
         top_k: wire.top_k,
@@ -91,6 +107,9 @@ pub(crate) async fn chat_completions(
         prompt_logprobs: wire.prompt_logprobs,
     }
     .into_engine_config()?;
+    sampling.ignore_eos = wire.ignore_eos.unwrap_or(false);
+    sampling.skip_special_tokens = wire.skip_special_tokens.unwrap_or(tool_context.is_none());
+    sampling.chat_template_kwargs = wire.chat_template_kwargs.unwrap_or_default();
 
     if output_constraint.is_some() {
         return Err(ServeError::Unsupported(
@@ -100,7 +119,10 @@ pub(crate) async fn chat_completions(
     let media_url_fetcher = engine.media_url_fetcher(&wire.model)?;
     let prompt = prompt(
         wire.messages,
-        tool_context.as_ref().map(|context| context.tools.clone()),
+        tool_context
+            .as_ref()
+            .filter(|context| !context.tools.is_empty())
+            .map(|context| context.tools.clone()),
         engine.max_media_bytes(),
         media_url_fetcher.as_ref(),
     )
@@ -132,7 +154,8 @@ pub(crate) async fn chat_completions(
     let request = ServiceRequest::new(model.clone(), input)?.with_metadata(
         RequestMetadata::default()
             .with_id(request_id)
-            .with_tenant(wire.user),
+            .with_tenant(wire.user)
+            .with_adapter(wire.adapter),
     );
     let created = unix_seconds();
     let generation = engine
@@ -191,7 +214,7 @@ pub(crate) async fn completions(
     let prompt_count = wire.prompt.count();
     let output_count = engine.validate_prompt_batch_bounds(prompt_count, choice_count)?;
 
-    let sampling = OpenAiSamplingOptions {
+    let mut sampling = OpenAiSamplingOptions {
         temperature: wire.temperature,
         top_p: wire.top_p,
         top_k: wire.top_k,
@@ -209,6 +232,8 @@ pub(crate) async fn completions(
         prompt_logprobs: wire.prompt_logprobs,
     }
     .into_engine_config()?;
+    sampling.ignore_eos = wire.ignore_eos.unwrap_or(false);
+    sampling.skip_special_tokens = wire.skip_special_tokens.unwrap_or(true);
 
     let prompts = completion_prompts(wire.prompt, echo)?;
 
@@ -231,7 +256,8 @@ pub(crate) async fn completions(
         .collect::<Result<Vec<_>, _>>()?;
     let metadata = RequestMetadata::default()
         .with_id(request_id)
-        .with_tenant(wire.user);
+        .with_tenant(wire.user)
+        .with_adapter(wire.adapter);
     let created = unix_seconds();
     let cancel = CancellationToken::new();
     let generation = engine

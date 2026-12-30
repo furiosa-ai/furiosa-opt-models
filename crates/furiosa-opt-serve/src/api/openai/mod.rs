@@ -47,7 +47,10 @@ use stream::{ChatCompletionStream, TextCompletionStream, stream_response};
 pub(crate) struct ChatCompletionRequest {
     request_id: Option<String>,
     model: String,
+    #[serde(default)]
+    adapter: Option<String>,
     messages: Vec<ChatCompletionMessage>,
+    chat_template_kwargs: Option<std::collections::BTreeMap<String, Value>>,
     echo: Option<bool>,
     max_tokens: Option<usize>,
     max_completion_tokens: Option<usize>,
@@ -59,6 +62,8 @@ pub(crate) struct ChatCompletionRequest {
     top_k: Option<usize>,
     min_p: Option<f32>,
     seed: Option<i64>,
+    ignore_eos: Option<bool>,
+    skip_special_tokens: Option<bool>,
     stop: Option<StopParam>,
     include_stop_str_in_output: Option<bool>,
     stop_token_ids: Option<Vec<u32>>,
@@ -142,6 +147,7 @@ struct ToolResponseContext {
     tools: Vec<ChatToolDefinition>,
     choice: RequestedToolChoice,
     parallel: bool,
+    reasoning: Option<crate::profiles::ReasoningParser>,
 }
 
 #[derive(Serialize)]
@@ -167,6 +173,8 @@ fn default_tool_parameters() -> Value {
 pub(crate) struct CompletionRequest {
     request_id: Option<String>,
     model: String,
+    #[serde(default)]
+    adapter: Option<String>,
     prompt: CompletionPrompt,
     echo: Option<bool>,
     max_tokens: Option<usize>,
@@ -178,6 +186,8 @@ pub(crate) struct CompletionRequest {
     top_k: Option<usize>,
     min_p: Option<f32>,
     seed: Option<i64>,
+    ignore_eos: Option<bool>,
+    skip_special_tokens: Option<bool>,
     stop: Option<StopParam>,
     include_stop_str_in_output: Option<bool>,
     stop_token_ids: Option<Vec<u32>>,
@@ -373,6 +383,9 @@ impl OpenAiSamplingOptions {
             stop,
             include_stop_str_in_output: self.include_stop_str_in_output.unwrap_or(false),
             prompt_logprobs: self.prompt_logprobs,
+            ignore_eos: false,
+            skip_special_tokens: true,
+            chat_template_kwargs: Default::default(),
         };
         sampling.validate()?;
         Ok(sampling)
@@ -414,6 +427,8 @@ struct ChatCompletionChoice {
 
 #[derive(Serialize)]
 struct AssistantMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
     role: &'static str,
     content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

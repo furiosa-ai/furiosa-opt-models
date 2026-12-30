@@ -41,8 +41,11 @@ use crate::{
 };
 use scoring::{finalize_classification_scores, finalize_rerank_scores};
 
+mod control;
+mod embedding;
 mod group;
 mod scoring;
+mod speculative;
 mod stop;
 
 use crate::profiles::ScoringTaskProfile;
@@ -59,15 +62,11 @@ fn task_for_output(
     output: DecoderOutput,
     scoring_profile: Option<&ScoringTaskProfile>,
 ) -> Result<TaskKind, ServeError> {
-    match output {
-        output => TaskKind::from_decoder_output(output.into())
-            .or_else(|| scoring_profile.map(ScoringTaskProfile::task))
-            .ok_or_else(|| {
-                ServeError::Unsupported(
-                    "score output requires an explicit scoring task profile".into(),
-                )
-            }),
-    }
+    TaskKind::from_decoder_output(output.into())
+        .or_else(|| scoring_profile.map(ScoringTaskProfile::task))
+        .ok_or_else(|| {
+            ServeError::Unsupported("score output requires an explicit scoring task profile".into())
+        })
 }
 
 /// A type-erased Rust decoder worker. Each worker thread creates and owns its Device, model and HBM
@@ -82,6 +81,7 @@ pub(crate) struct EngineExecutor {
     router: Arc<Mutex<DpRouter>>,
     context_window: usize,
     row_limit: usize,
+    output_width: Option<usize>,
     step_row_budget: usize,
     output: DecoderOutput,
     task: TaskKind,
@@ -120,7 +120,18 @@ struct PreparedGeneration {
     sampling: SamplingConfig,
 }
 
+#[derive(Clone)]
+enum ControlCommand {
+    CheckIdle,
+    Resume,
+    Operate(crate::request::ModelControl),
+}
+
 enum WorkerMessage {
+    Control {
+        command: ControlCommand,
+        reply: tokio::sync::oneshot::Sender<Result<crate::request::ModelGroupStatus, ServeError>>,
+    },
     Submit(Command),
     ProbePrefix {
         namespace: CacheNamespace,
@@ -129,6 +140,8 @@ enum WorkerMessage {
     },
     Score {
         inputs: Vec<Vec<u32>>,
+        all: bool,
+        adapter: Option<String>,
         tenant: String,
         cancel: CancellationToken,
         deadline: Option<Instant>,
@@ -143,6 +156,7 @@ struct PrefixProbe {
 }
 
 struct ScoreOutput {
+    token_rows: Vec<Vec<Vec<f32>>>,
     rows: Vec<Vec<f32>>,
     prompt_tokens: usize,
 }
@@ -166,13 +180,8 @@ impl EngineExecutor {
             Some(processor) => processor,
             None => Processor::load(&snapshot)?,
         });
-        let selected = DecoderGroupLoadPlan::resolve(
-            &snapshot,
-            topology,
-            first_group,
-            model.decoder_output.execution_output(),
-            cache_budget,
-        )?;
+        let selected =
+            DecoderGroupLoadPlan::resolve(&snapshot, topology, first_group, cache_budget, &model)?;
         let output = selected.output();
         let scoring_profile = model.task_profile.clone();
         let task = task_for_output(output, scoring_profile.as_ref())?;
@@ -277,6 +286,7 @@ impl EngineExecutor {
             router: Arc::new(Mutex::new(router)),
             context_window: info.window,
             row_limit: info.rows,
+            output_width: info.output_width,
             step_row_budget,
             output: info.output,
             task,
@@ -307,11 +317,15 @@ impl EngineExecutor {
     async fn score_inputs(
         &self,
         inputs: Vec<Vec<u32>>,
+        all: bool,
         context: &RequestContext,
         cancel: &CancellationToken,
     ) -> Result<ScoreOutput, ServeError> {
-        if self.output != DecoderOutput::Scores
-            || !matches!(self.task, TaskKind::Rerank | TaskKind::Classify)
+        if !matches!(self.output, DecoderOutput::Scores | DecoderOutput::Hidden)
+            || !matches!(
+                self.task,
+                TaskKind::Rerank | TaskKind::Classify | TaskKind::Embed
+            )
         {
             return Err(ServeError::Unsupported(
                 "configured decoder does not expose a score task".into(),
@@ -336,8 +350,7 @@ impl EngineExecutor {
             .ok_or_else(|| ServeError::InvalidRequest("score token count overflows".into()))?;
         check_lifecycle(cancel, context.deadline())?;
         let tenant = context.tenant().unwrap_or("default").to_owned();
-        let namespace =
-            CacheNamespace::new(format!("{}|tenant={tenant}", self.cache_namespace_prefix));
+        let namespace = request_namespace(&self.cache_namespace_prefix, &tenant, context.adapter());
         let probe_inputs = inputs
             .iter()
             .map(|tokens| Arc::<[u32]>::from(tokens.clone()))
@@ -370,7 +383,14 @@ impl EngineExecutor {
             .get(group_index)
             .ok_or_else(|| ServeError::Internal("router selected an unknown DP group".into()))?;
         let response = worker
-            .score(inputs, tenant, cancel.clone(), context.deadline())
+            .score(
+                inputs,
+                all,
+                context.adapter().map(str::to_owned),
+                tenant,
+                cancel.clone(),
+                context.deadline(),
+            )
             .await?;
         check_lifecycle(cancel, context.deadline())?;
         Ok(response)
@@ -476,13 +496,20 @@ impl EngineExecutor {
         }
         check_lifecycle(&cancel, context.deadline())?;
         let max_output_tokens = request.max_output_tokens();
-        let sampling = request.sampling().clone();
+        let mut sampling = request.sampling().clone();
+        if !sampling.ignore_eos {
+            for &token in self.processor.eos_token_ids() {
+                if !sampling.sampler.stop_token_ids.contains(&token) {
+                    sampling.sampler.stop_token_ids.push(token);
+                }
+            }
+        }
         drop(request);
-        let namespace = CacheNamespace::new(format!(
-            "{}|tenant={}",
-            self.cache_namespace_prefix,
-            context.tenant().unwrap_or("default")
-        ));
+        let namespace = request_namespace(
+            &self.cache_namespace_prefix,
+            context.tenant().unwrap_or("default"),
+            context.adapter(),
+        );
         let namespace = match media_digest {
             Some(digest) => namespace.with_media_digest(digest),
             None => namespace,
@@ -612,7 +639,7 @@ impl EngineExecutor {
             )?;
             inputs.push(tokens);
         }
-        let scored = self.score_inputs(inputs, &context, &cancel).await?;
+        let scored = self.score_inputs(inputs, false, &context, &cancel).await?;
         let scalar_scores = scored
             .rows
             .iter()
@@ -667,7 +694,7 @@ impl EngineExecutor {
             check_lifecycle(&cancel, context.deadline())?;
             inputs.push(self.processor.prepare_text(input, &limits)?);
         }
-        let scored = self.score_inputs(inputs, &context, &cancel).await?;
+        let scored = self.score_inputs(inputs, false, &context, &cancel).await?;
         let response = finalize_classification_scores(
             &scored.rows,
             scored.prompt_tokens,
@@ -797,4 +824,35 @@ fn prefix_before_atomic_span(prefix_tokens: usize, atomic_spans: &[Range<usize>]
         .iter()
         .find(|span| span.start < prefix_tokens && prefix_tokens < span.end)
         .map_or(prefix_tokens, |span| span.start)
+}
+
+fn request_namespace(model: &str, tenant: &str, adapter: Option<&str>) -> CacheNamespace {
+    CacheNamespace::new(
+        serde_json::to_string(&(model, tenant, adapter))
+            .expect("request namespace strings serialize"),
+    )
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    #[test]
+    fn prefixes_are_separate_for_models_tenants_and_adapters_without_delimiter_collisions() {
+        assert_ne!(
+            request_namespace("a:b", "c", None),
+            request_namespace("a", "b:c", None)
+        );
+        assert_ne!(
+            request_namespace("m", "a", None),
+            request_namespace("m", "b", None)
+        );
+        assert_ne!(
+            request_namespace("m", "a", None),
+            request_namespace("m", "a", Some("adapter"))
+        );
+        assert_ne!(
+            request_namespace("m", "a", Some("x")),
+            request_namespace("m", "a", Some("y"))
+        );
+    }
 }

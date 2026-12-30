@@ -411,15 +411,11 @@ impl BenchmarkPlan {
                 Prompt::TokenIds(token_ids)
             }
         };
-        if self.ignore_eos {
-            return Err(ServeError::Unsupported(
-                "ignore_eos benchmark control is unsupported by the greedy frontend".into(),
-            ));
-        }
         Ok(GenerateInput::new(
             prompt,
             self.max_output_tokens.get(),
             SamplingConfig {
+                ignore_eos: self.ignore_eos,
                 sampler: SamplingOptions {
                     temperature: 0.0,
                     ..SamplingOptions::default()

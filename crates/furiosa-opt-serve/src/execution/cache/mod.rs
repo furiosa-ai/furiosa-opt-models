@@ -240,6 +240,16 @@ impl PagedCache {
         tokens: &[u32],
         max_tokens: usize,
     ) -> Result<PrefixReuse, ServeError> {
+        self.acquire_prefix_inner(namespace, tokens, max_tokens, true)
+    }
+
+    fn acquire_prefix_inner(
+        &self,
+        namespace: &CacheNamespace,
+        tokens: &[u32],
+        max_tokens: usize,
+        record: bool,
+    ) -> Result<PrefixReuse, ServeError> {
         let mut cache = self
             .inner
             .lock()
@@ -257,13 +267,15 @@ impl PagedCache {
                 0,
             ),
         };
-        metrics::counter!(
-            "opt_engine_kv_cache_prefix_lookups_total",
-            "result" => if hit.tokens == 0 { "miss" } else { "hit" }
-        )
-        .increment(1);
-        metrics::counter!("opt_engine_kv_cache_prefix_hit_tokens_total")
-            .increment(u64::try_from(hit.tokens).unwrap_or(u64::MAX));
+        if record {
+            metrics::counter!(
+                "opt_engine_kv_cache_prefix_lookups_total",
+                "result" => if hit.tokens == 0 { "miss" } else { "hit" }
+            )
+            .increment(1);
+            metrics::counter!("opt_engine_kv_cache_prefix_hit_tokens_total")
+                .increment(u64::try_from(hit.tokens).unwrap_or(u64::MAX));
+        }
         let mut by_pool = vec![Vec::new(); cache.pools.len()];
         let mut retained = Vec::new();
         for quantum in hit.pages_by_quantum {
@@ -297,6 +309,44 @@ impl PagedCache {
                 by_pool,
             },
         })
+    }
+
+    pub(crate) fn prefix_quantum(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|cache| cache.prefix_index.as_ref().map(|index| index.quantum))
+            .unwrap_or(1)
+    }
+    pub(crate) fn oldest_prefix(
+        &self,
+    ) -> Result<Option<(CacheNamespace, Vec<u32>, RequestPages)>, ServeError> {
+        let candidate = {
+            let cache = self
+                .inner
+                .lock()
+                .map_err(|_| ServeError::Internal("paged-cache lock poisoned".into()))?;
+            cache
+                .prefix_index
+                .as_ref()
+                .and_then(|index| index.backup_candidate(&cache.pools))
+        };
+        let Some((namespace, tokens)) = candidate else {
+            return Ok(None);
+        };
+        let mut query = tokens.clone();
+        query.push(0);
+        let reuse = self.acquire_prefix_inner(&namespace, &query, tokens.len(), false)?;
+        if reuse.tokens != tokens.len() {
+            return Ok(None);
+        }
+        Ok(Some((namespace, tokens, reuse.pages)))
+    }
+    pub(crate) fn evict_unused_prefix(&self) -> Result<bool, ServeError> {
+        self.inner
+            .lock()
+            .map_err(|_| ServeError::Internal("paged-cache lock poisoned".into()))?
+            .evict_lru_prefix()
     }
 
     /// Allocate pages for a token extent, evicting unused prefix leaves under pressure.

@@ -39,6 +39,7 @@ pub struct Processor {
     tool_chat_template: Option<String>,
     bos_token: Option<String>,
     eos_token: Option<String>,
+    eos_token_ids: Vec<u32>,
 }
 
 enum TokenizerBackend {
@@ -139,6 +140,25 @@ pub enum ProcessedMedia {
 }
 
 impl Processor {
+    pub(crate) fn same_vocabulary(&self, other: &Self) -> bool {
+        fn mapping(backend: &TokenizerBackend) -> std::collections::BTreeMap<String, u32> {
+            match backend {
+                TokenizerBackend::HuggingFace(tokenizer) => {
+                    tokenizer.get_vocab(true).into_iter().collect()
+                }
+                TokenizerBackend::SentencePiece { processor, .. } => (0..processor.vocab().len())
+                    .filter_map(|id| {
+                        let id = i32::try_from(id).ok()?;
+                        processor
+                            .id_to_piece(id)
+                            .map(|piece| (piece.to_owned(), id as u32))
+                    })
+                    .collect(),
+            }
+        }
+        mapping(&self.tokenizer) == mapping(&other.tokenizer)
+    }
+
     pub fn load(snapshot: &CheckpointSnapshot) -> Result<Self, ServeError> {
         let checkpoint = snapshot.path();
         let config_path = checkpoint.join("tokenizer_config.json");
@@ -170,6 +190,42 @@ impl Processor {
                     .filter(|template| template.contains("tools"))
                     .cloned()
             });
+        let checkpoint_config = snapshot.config("config.json")?;
+        let root_config = &checkpoint_config;
+        let root_config = root_config.get("text_config").unwrap_or(root_config);
+        let generation_path = checkpoint.join("generation_config.json");
+        let generation: Value = if generation_path.exists() {
+            serde_json::from_slice(&fs::read(generation_path)?)?
+        } else {
+            Value::Null
+        };
+        let mut eos_token_ids = Vec::new();
+        for value in [
+            generation.get("eos_token_id"),
+            root_config.get("eos_token_id"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(values) = value.as_array() {
+                eos_token_ids.extend(
+                    values
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|v| u32::try_from(v).ok()),
+                );
+            } else if let Some(value) = value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                eos_token_ids.push(value);
+            }
+        }
+        if let Some(token) = special_token(&config, "eos_token")
+            .as_deref()
+            .and_then(|token| tokenizer.token_id(token))
+        {
+            eos_token_ids.push(token);
+        }
+        eos_token_ids.sort_unstable();
+        eos_token_ids.dedup();
         Ok(Self {
             tokenizer,
             media_processor,
@@ -178,9 +234,13 @@ impl Processor {
             tool_chat_template,
             bos_token: special_token(&config, "bos_token"),
             eos_token: special_token(&config, "eos_token"),
+            eos_token_ids,
         })
     }
 
+    pub(crate) fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
     pub fn decode_tokens(
         &self,
         tokens: &[u32],
@@ -212,7 +272,11 @@ impl Processor {
         Ok(())
     }
 
-    fn encode_prompt(&self, prompt: &Prompt) -> Result<Vec<u32>, ServeError> {
+    fn encode_prompt(
+        &self,
+        prompt: &Prompt,
+        kwargs: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<Vec<u32>, ServeError> {
         let (text, add_special_tokens) = match prompt {
             Prompt::Text(text) => (text.clone(), true),
             Prompt::TokenIds(token_ids) => {
@@ -232,9 +296,47 @@ impl Processor {
                 }
                 return Ok(token_ids.clone());
             }
-            Prompt::Chat(messages) => (self.render_chat(messages)?, false),
+            Prompt::Chat(messages) => {
+                if kwargs.is_empty() {
+                    (self.render_chat(messages)?, false)
+                } else {
+                    let template = self.chat_template.as_ref().ok_or_else(|| {
+                        ServeError::Unsupported("checkpoint has no tokenizer chat_template".into())
+                    })?;
+                    let messages = messages
+                        .iter()
+                        .map(|m| ChatConversationMessage {
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                            name: None,
+                            tool_call_id: None,
+                            tool_calls: Vec::new(),
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        self.render_chat_template(template, &messages, None, None, Some(kwargs))?,
+                        false,
+                    )
+                }
+            }
             Prompt::ChatWithTools { messages, tools } => {
-                (self.render_chat_with_tools(messages, tools)?, false)
+                if kwargs.is_empty() {
+                    (self.render_chat_with_tools(messages, tools)?, false)
+                } else {
+                    let template = self.tool_chat_template.as_ref().ok_or_else(|| {
+                        ServeError::Unsupported("checkpoint has no tool-use chat_template".into())
+                    })?;
+                    (
+                        self.render_chat_template(
+                            template,
+                            messages,
+                            None,
+                            Some(tools),
+                            Some(kwargs),
+                        )?,
+                        false,
+                    )
+                }
             }
             Prompt::Media(parts) => {
                 let mut text = String::new();
@@ -267,7 +369,10 @@ impl Processor {
         limits: &InputLimits,
     ) -> Result<Vec<u32>, ServeError> {
         preflight_generate(request, limits)?;
-        check_prompt_length(self.encode_prompt(request.prompt())?, limits)
+        check_prompt_length(
+            self.encode_prompt(request.prompt(), &request.sampling().chat_template_kwargs)?,
+            limits,
+        )
     }
 
     /// Tokenize text and preprocess media into placeholder-aligned features for decoder execution.
@@ -338,7 +443,13 @@ impl Processor {
                         tool_calls: Vec::new(),
                     },
                 ];
-                self.render_chat_template(QWEN3_RERANK_CHAT_TEMPLATE, &messages, Some(false), None)?
+                self.render_chat_template(
+                    QWEN3_RERANK_CHAT_TEMPLATE,
+                    &messages,
+                    Some(false),
+                    None,
+                    None,
+                )?
             }
         };
         let tokens = self.encode_text(&rendered, false)?;
@@ -374,7 +485,7 @@ impl Processor {
         let template = self.tool_chat_template.as_ref().ok_or_else(|| {
             ServeError::Unsupported("checkpoint has no tool-use chat template".into())
         })?;
-        self.render_chat_template(template, messages, None, Some(tools))
+        self.render_chat_template(template, messages, None, Some(tools), None)
     }
 
     fn render_chat_with_thinking(
@@ -395,7 +506,7 @@ impl Processor {
                 tool_calls: Vec::new(),
             })
             .collect::<Vec<_>>();
-        self.render_chat_template(template, &messages, enable_thinking, None)
+        self.render_chat_template(template, &messages, enable_thinking, None, None)
     }
 
     fn render_chat_template(
@@ -404,6 +515,7 @@ impl Processor {
         messages: &[ChatConversationMessage],
         enable_thinking: Option<bool>,
         tools: Option<&[ChatToolDefinition]>,
+        kwargs: Option<&std::collections::BTreeMap<String, Value>>,
     ) -> Result<String, ServeError> {
         let messages = messages
             .iter()
@@ -492,6 +604,16 @@ impl Processor {
                             }))
                             .collect::<Vec<_>>()
                     );
+                }
+                if let Some(kwargs) = kwargs {
+                    context
+                        .as_object_mut()
+                        .expect("template context object")
+                        .extend(
+                            kwargs
+                                .iter()
+                                .map(|(key, value)| (key.clone(), value.clone())),
+                        );
                 }
                 template.render(context)
             })

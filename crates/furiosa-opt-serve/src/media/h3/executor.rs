@@ -38,6 +38,7 @@ const H3_MAX_PROMPT_TOKENS: usize = 2048;
 /// H3's fixed four-chip pipeline, with one active request per pipeline group.
 pub(crate) struct H3VideoExecutor {
     alias: String,
+    tea_cache: Option<crate::profiles::TeaCacheConfig>,
     workers: Vec<VideoGroupHandle>,
     next_group: AtomicUsize,
     processor: Arc<Processor>,
@@ -62,7 +63,8 @@ enum VideoCommand {
 
 struct GenerateCommand {
     tokens: Vec<i32>,
-    seed: Option<u64>,
+    input: VideoGenerationInput,
+    tea_cache: Option<crate::profiles::TeaCacheConfig>,
     context: RequestContext,
     cancel: CancellationToken,
     reply: tokio::sync::oneshot::Sender<Result<VideoGenerationResponse, ServeError>>,
@@ -72,7 +74,8 @@ impl VideoGroupHandle {
     async fn generate(
         &self,
         tokens: Vec<i32>,
-        seed: Option<u64>,
+        input: VideoGenerationInput,
+        tea_cache: Option<crate::profiles::TeaCacheConfig>,
         context: RequestContext,
         cancel: CancellationToken,
     ) -> Result<VideoGenerationResponse, ServeError> {
@@ -80,7 +83,8 @@ impl VideoGroupHandle {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let command = VideoCommand::Generate(GenerateCommand {
             tokens,
-            seed,
+            input,
+            tea_cache,
             context,
             cancel: cancel.clone(),
             reply,
@@ -219,6 +223,7 @@ impl H3VideoExecutor {
 
         Ok(Arc::new(Self {
             alias: model.alias,
+            tea_cache: model.tea_cache,
             workers,
             next_group: AtomicUsize::new(0),
             processor: Arc::new(processor),
@@ -335,7 +340,9 @@ impl VideoGenerationExecutor for H3VideoExecutor {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.select_worker()?;
-        worker.generate(tokens, input.seed(), context, cancel).await
+        worker
+            .generate(tokens, input, self.tea_cache.clone(), context, cancel)
+            .await
     }
 }
 
@@ -402,7 +409,21 @@ async fn run_video_request(
     command: &GenerateCommand,
 ) -> Result<VideoGenerationResponse, ServeError> {
     check_lifecycle(&command.cancel, command.context.deadline())?;
-    let mut schedule = H3DenoiseSchedule::new(pipeline, command.seed).await?;
+    let mut schedule = if command.input.steps() == 50
+        && command.input.shifts().is_none()
+        && command.tea_cache.is_none()
+    {
+        H3DenoiseSchedule::new(pipeline, command.input.seed()).await?
+    } else {
+        H3DenoiseSchedule::with_options(
+            pipeline,
+            command.input.seed(),
+            command.input.steps(),
+            command.input.shifts(),
+            command.tea_cache,
+        )
+        .await?
+    };
     check_lifecycle(&command.cancel, command.context.deadline())?;
     let decoded = schedule
         .generate_latents(pipeline, &command.tokens, &command.context, &command.cancel)

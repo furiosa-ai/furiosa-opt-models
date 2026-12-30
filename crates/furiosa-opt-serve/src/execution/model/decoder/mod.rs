@@ -1,7 +1,9 @@
 //! Loaded decoder facade. Preflight/load and accepted-step execution live in separate modules.
 
 pub(super) mod load;
+mod residency;
 mod step;
+pub(crate) use step::PrefillLookahead;
 
 pub use load::{DecoderInstance, DecoderLoadPlan};
 

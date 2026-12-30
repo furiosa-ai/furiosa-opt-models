@@ -1,6 +1,5 @@
 use crate::topology::ModelTopology;
 use crate::{ServeError, execution::CheckpointSnapshot};
-use furiosa_opt_models::decoder;
 use furiosa_opt_std::prelude::Device;
 use std::num::NonZeroUsize;
 
@@ -36,6 +35,8 @@ pub struct DecoderGroupLoadPlan {
     topology: ModelTopology,
     stages: Vec<DecoderStageLoadPlan>,
     cache_budget: CacheBudget,
+    keep_host: bool,
+    host_kv_bytes: usize,
 }
 
 struct DecoderStageLoadPlan {
@@ -54,17 +55,21 @@ impl DecoderGroupLoadPlan {
         snapshot: &CheckpointSnapshot,
         topology: ModelTopology,
         placement: ModelGroupPlacement,
-        output: Option<DecoderOutput>,
         cache_budget: CacheBudget,
+        model: &crate::ModelConfig,
     ) -> Result<Self, ServeError> {
-        if topology != ModelTopology::SINGLE {
+        if topology.pipeline_parallel() != 1 {
             return Err(ServeError::Unsupported(
                 "the selected model profile does not support tensor or pipeline parallel execution"
                     .into(),
             ));
         }
-        let full_model =
-            DecoderLoadPlan::resolve(snapshot, decoder_options(topology.tensor_parallel(), 1)?)?;
+        let output = model.decoder_output.execution_output();
+        let full_model = DecoderLoadPlan::resolve(
+            snapshot,
+            model.decoder_options(topology.tensor_parallel()),
+            output,
+        )?;
         if output.is_some_and(|expected| expected != full_model.output()) {
             return Err(ServeError::Unsupported(
                 "requested output differs from the registered decoder profile".into(),
@@ -89,6 +94,8 @@ impl DecoderGroupLoadPlan {
             topology,
             stages,
             cache_budget,
+            keep_host: model.enable_sleep_mode,
+            host_kv_bytes: model.host_kv_cache_bytes,
         })
     }
 
@@ -127,7 +134,7 @@ impl DecoderGroupLoadPlan {
                         placement.stage()
                     ))
                 })?;
-            let model = stage.decoder.load_served(&mut device)?;
+            let model = stage.decoder.load_served(&mut device, self.keep_host)?;
             loaded_stages.push(LoadedDecoderStage { device, model });
         }
 
@@ -176,15 +183,8 @@ impl DecoderGroupLoadPlan {
             cache,
             profile,
             poisoned: false,
+            draft: None,
+            host_prefixes: super::offload::HostPrefixes::new(self.host_kv_bytes),
         })
     }
-}
-
-fn decoder_options(
-    tensor_parallel: usize,
-    pipeline_parallel: usize,
-) -> Result<decoder::Options, ServeError> {
-    let topology = ModelTopology::new(tensor_parallel, pipeline_parallel)
-        .map_err(|error| ServeError::Config(error.to_string()))?;
-    Ok(decoder::Options::default().chips(topology.chips()))
 }

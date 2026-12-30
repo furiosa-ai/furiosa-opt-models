@@ -8,7 +8,9 @@ use super::instance::DecoderGroupInstance;
 impl DecoderGroupInstance {
     /// Probe reusable tokens without exposing cache pages or pool geometry.
     pub fn probe_prefix(&self, namespace: &CacheNamespace, tokens: &[u32]) -> usize {
-        self.cache.probe_prefix(namespace, tokens)
+        self.cache
+            .probe_prefix(namespace, &tokens[..tokens.len().saturating_sub(1)])
+            .max(self.host_prefix_tokens(namespace, tokens))
     }
 
     /// Reserve one generation lease in this group's logical cache.

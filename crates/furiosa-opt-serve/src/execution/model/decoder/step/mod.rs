@@ -1,6 +1,9 @@
 //! One decoder step's validation, device work, output collection, and commit boundary.
 
 mod complete;
+mod lookahead;
+pub(crate) use lookahead::PrefillLookahead;
+pub(super) use lookahead::PreparedPrefill;
 mod prepare;
 
 use super::super::batch::{
@@ -62,23 +65,48 @@ impl PendingDecoderStep {
                 format!("decoder completion failed: {error}"),
             )));
         }
-        let rows = match read_output(device, &output, profile, &plan).await {
+        let mut rows = match read_output(device, &output, profile, &plan).await {
             Ok(rows) => rows,
             Err(cause) => {
                 request_cache.retire();
                 return Err(DecoderStepError::FailedAfterAccept(cause));
             }
         };
-        for call in &mut batch.calls {
-            if let Err(cause) = call
-                .lease
-                .commit_append(call.input_start, call.token_ids.len())
-            {
+        let mut at = 0;
+        let mut verified = Vec::new();
+        for (index, call) in batch.calls.iter_mut().enumerate() {
+            let retained = rows.rows_per_call[index];
+            let accepted = if call.verify_drafts {
+                let targets = rows.tokens.as_ref().ok_or_else(|| {
+                    DecoderStepError::FailedAfterAccept(ServeError::Device(
+                        "speculation requires token output".into(),
+                    ))
+                })?;
+                let end = at + retained;
+                let selected = crate::execution::speculative::accepted(
+                    &targets[at..end],
+                    &call.token_ids[1..],
+                );
+                verified.extend_from_slice(&targets[at..at + selected]);
+                rows.rows_per_call[index] = selected;
+                selected
+            } else {
+                if let Some(tokens) = &rows.tokens {
+                    verified.extend_from_slice(&tokens[at..at + retained]);
+                }
+                call.token_ids.len()
+            };
+            at += retained;
+            if let Err(cause) = call.lease.commit_append(call.input_start, accepted) {
                 request_cache.retire();
                 return Err(DecoderStepError::FailedAfterAccept(cause));
             }
         }
 
+        if rows.tokens.is_some() {
+            rows.shape = vec![verified.len()];
+            rows.tokens = Some(verified);
+        }
         Ok(DecoderBatchResult {
             rows,
             sequences: batch
@@ -94,16 +122,51 @@ impl PendingDecoderStep {
 }
 
 impl DecoderInstance {
+    pub(crate) fn preflight(&self, batch: &DecoderBatch) -> Result<(), ServeError> {
+        let cache = self
+            .request_cache
+            .as_ref()
+            .ok_or_else(|| ServeError::ModelUnavailable("KV cache is asleep".into()))?;
+        validate_batch(batch, cache, self.profile).map(|_| ())
+    }
     /// Run one frontend-planned batch and commit leases only after output collection succeeds.
     pub async fn run_step(
         &mut self,
         device: &mut Device,
         batch: DecoderBatch,
     ) -> Result<DecoderBatchResult, DecoderStepError> {
-        self.run_step_uncommitted(device, batch)
-            .await?
-            .complete(device, self.profile)
-            .await
+        self.run_step_lookahead(device, batch, Vec::new()).await
+    }
+
+    pub(crate) async fn run_step_lookahead(
+        &mut self,
+        device: &mut Device,
+        batch: DecoderBatch,
+        hints: Vec<PrefillLookahead>,
+    ) -> Result<DecoderBatchResult, DecoderStepError> {
+        let mut pending = self
+            .run_step_uncommitted(device, batch, !hints.is_empty())
+            .await?;
+        // Capacity or a changed plan only forfeits lookahead. Prior accepted work still drains,
+        // validates, and commits through the same completion path.
+        let prepared = pending.prepare_prefill(self, device, hints).await;
+        let result = pending.complete(device, self.profile).await?;
+        self.prepared_prefill = match prepared {
+            Ok(prepared) => prepared,
+            Err(
+                ServeError::Capacity(_)
+                | ServeError::InvalidRequest(_)
+                | ServeError::Cancelled
+                | ServeError::Timeout,
+            ) => None,
+            Err(cause) => {
+                if let Some(cache) = &self.request_cache {
+                    cache.retire();
+                }
+                return Err(DecoderStepError::FailedAfterAccept(cause));
+            }
+        };
+        Ok(result)
     }
 
     /// Execute one token-input decoder while retaining cache leases until completion.
@@ -111,6 +174,7 @@ impl DecoderInstance {
         &mut self,
         device: &mut Device,
         mut batch: DecoderBatch,
+        fence_empty: bool,
     ) -> Result<PendingDecoderStep, DecoderStepError> {
         let reject = |batch, cause| DecoderStepError::Rejected { batch, cause };
         let Some(request_cache) = self.request_cache.clone() else {
@@ -120,27 +184,49 @@ impl DecoderInstance {
             ));
         };
 
-        let plan = match validate_batch(&batch, &request_cache, self.profile) {
+        let mut plan = match validate_batch(&batch, &request_cache, self.profile) {
             Ok(plan) => plan,
             Err(cause) => return Err(reject(batch, cause)),
         };
+        if fence_empty && plan.expected_output_rows == 0 {
+            plan.fence_empty();
+        }
         if let Err(cause) = reserve_cache(&mut batch, &request_cache, &plan) {
             return Err(reject(batch, cause));
         }
 
-        let (input, metadata) =
-            match upload_requests(self, device, &request_cache, &batch, &plan).await {
-                Ok(requests) => requests,
-                Err(cause) => {
-                    return Err(reject_after_growth(
-                        batch,
-                        plan.calls.iter().map(|call| call.page_counts.as_slice()),
-                        &request_cache,
-                        cause,
-                    ));
-                }
-            };
+        let prepared = self
+            .prepared_prefill
+            .take()
+            .filter(|prepared| prepared.matches(&batch, plan.fence_call.is_some()));
+        let uploaded = match prepared {
+            Some(prepared) => Ok(prepared.into_inputs()),
+            None => upload_requests(self, device, &request_cache, &batch, &plan).await,
+        };
+        let (input, metadata) = match uploaded {
+            Ok(requests) => requests,
+            Err(cause) => {
+                return Err(reject_after_growth(
+                    batch,
+                    plan.calls.iter().map(|call| call.page_counts.as_slice()),
+                    &request_cache,
+                    cause,
+                ));
+            }
+        };
 
+        if let Some(cause) = batch
+            .calls
+            .iter()
+            .find_map(|call| call.check_lifecycle().err())
+        {
+            return Err(reject_after_growth(
+                batch,
+                plan.calls.iter().map(|call| call.page_counts.as_slice()),
+                &request_cache,
+                cause,
+            ));
+        }
         let submitted_at = Instant::now();
         let output = match submit(self, device, &input, &metadata) {
             Ok(output) => output,

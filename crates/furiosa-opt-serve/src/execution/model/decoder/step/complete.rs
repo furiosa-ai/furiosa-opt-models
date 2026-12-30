@@ -57,8 +57,15 @@ pub(super) async fn read_output(
             let transfer_started = Instant::now();
             let transfer_result = crate::execution::model::read_i32(output, device, 0).await;
             record_output_transfer(profile, &transfer_result, transfer_started);
-            let tokens = transfer_result
+            let mut tokens = transfer_result
                 .map_err(|error| ServeError::Device(format!("read decoder tokens: {error}")))?;
+            if tokens.len() != plan.expected_output_rows {
+                return Err(ServeError::Device(
+                    "decoder token count differs from output shape".into(),
+                ));
+            }
+            tokens.truncate(plan.logical_rows());
+            shape = vec![tokens.len()];
             Ok(DecoderRows {
                 output: DecoderOutput::Tokens,
                 shape,
@@ -112,6 +119,8 @@ pub(super) async fn read_output(
                     shape[1] = logical_width;
                 }
             }
+            values.truncate(plan.logical_rows() * shape[1]);
+            shape[0] = plan.logical_rows();
             Ok(DecoderRows {
                 output: output_kind,
                 shape,

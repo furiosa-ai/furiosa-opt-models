@@ -1,5 +1,7 @@
 mod layout;
+mod teacache;
 pub(crate) use layout::H3LatentLayout;
+pub(crate) use teacache::TeaCacheState;
 
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_models::{Diffusion, Dtype, Tensor, diffusion, host};
@@ -62,6 +64,25 @@ impl VideoPipelineInstance {
         audio: Arc<[f32]>,
         timesteps: [f32; 2],
     ) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        self.denoise_cached(
+            metadata,
+            video,
+            audio,
+            timesteps,
+            None,
+            &mut TeaCacheState::default(),
+        )
+        .await
+    }
+    pub(crate) async fn denoise_cached(
+        &self,
+        metadata: &diffusion::Metadata,
+        video: Arc<[f32]>,
+        audio: Arc<[f32]>,
+        timesteps: [f32; 2],
+        cache: Option<&crate::profiles::TeaCacheConfig>,
+        state: &mut TeaCacheState,
+    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
         let mut loaded = self.loaded.lock().await;
         let LoadedPipeline { model, device } = &mut *loaded;
         let video = upload(
@@ -83,17 +104,100 @@ impl VideoPipelineInstance {
             .experts()
             .remove("default")
             .ok_or_else(|| io::Error::other("pipeline has no default denoiser"))?;
-        let output = expert
-            .forward(
-                device,
-                &diffusion::Step {
-                    time,
-                    latent: diffusion::Latent::AudioVideo { video, audio },
-                },
-                metadata,
-            )
-            .await
-            .map_err(io::Error::other)?;
+        let step = diffusion::Step {
+            time,
+            latent: diffusion::Latent::AudioVideo { video, audio },
+        };
+        let output = if let Some(config) = cache {
+            let (mut hidden, time) = expert
+                .embed()
+                .forward(device, &step, metadata)
+                .await
+                .map_err(io::Error::other)?;
+            let (first, rest) = expert
+                .blocks()
+                .split_first()
+                .ok_or_else(|| io::Error::other("H3 expert has no blocks"))?;
+            hidden = first
+                .forward(device, &hidden, &time, metadata)
+                .await
+                .map_err(io::Error::other)?;
+            let probe = super::read_f32_values(&hidden, device, 0).await?;
+            let full = state.full(&probe, config);
+            if full {
+                state.previous = None;
+                state.residual = None;
+                for layer in rest {
+                    hidden = layer
+                        .forward(device, &hidden, &time, metadata)
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                let final_rows = super::read_f32_values(&hidden, device, 0).await?;
+                state.residual = Some(
+                    final_rows
+                        .iter()
+                        .zip(&probe)
+                        .map(|(&final_row, &probe)| {
+                            let residual = final_row - probe;
+                            if hidden.dtype() == Dtype::Bf16 {
+                                furiosa_opt_std::prelude::bf16::from_f32(residual).to_f32()
+                            } else {
+                                residual
+                            }
+                        })
+                        .collect(),
+                );
+            } else {
+                let residual = state
+                    .residual
+                    .as_ref()
+                    .expect("cache decision requires residual");
+                let reused = probe
+                    .iter()
+                    .zip(residual)
+                    .map(|(&probe, &residual)| probe + residual)
+                    .collect::<Vec<_>>();
+                let bytes = match hidden.dtype() {
+                    Dtype::Bf16 => reused
+                        .iter()
+                        .flat_map(|&value| {
+                            furiosa_opt_std::prelude::bf16::from_f32(value)
+                                .to_bits()
+                                .to_le_bytes()
+                        })
+                        .collect(),
+                    Dtype::F32 => floats(&reused),
+                    dtype => {
+                        return Err(io::Error::other(format!(
+                            "TeaCache does not support hidden dtype {dtype:?}"
+                        )));
+                    }
+                };
+                let host = Tensor::<host::Storage>::from_bytes(
+                    bytes,
+                    hidden.shape().to_vec(),
+                    hidden.dtype(),
+                )
+                .map_err(io::Error::other)?;
+                host.to_device(device)
+                    .output(&mut hidden)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            let output = expert
+                .head()
+                .forward(device, &hidden, &time, metadata)
+                .await
+                .map_err(io::Error::other)?;
+            state.previous = Some(probe);
+            output
+        } else {
+            expert
+                .forward(device, &step, metadata)
+                .await
+                .map_err(io::Error::other)?
+        };
         let diffusion::Output::AudioVideo { video, audio } = output else {
             return Err(io::Error::other("H3 did not return audio/video velocities"));
         };

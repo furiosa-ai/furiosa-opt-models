@@ -1,89 +1,109 @@
-//! Run scoring tasks on the owning execution group.
-
-use std::time::Instant;
-
-use furiosa_opt_models::decoder::Keep;
-use tokio_util::sync::CancellationToken;
-
+//! Collect floating model rows on their owning group, preserving input and token order.
+use super::{ScoreOutput, WorkerState, decoder_step_error};
 use crate::{
-    error::ServeError,
-    execution::{
-        cache::CacheNamespace,
-        model::{DecoderBatch, DecoderCall, DecoderOutput, DecoderStepError},
-    },
+    ServeError,
+    execution::model::{DecoderBatch, DecoderCall, DecoderOutput, DecoderStepError},
     lifecycle::check_lifecycle,
 };
-
-use super::{ScoreOutput, WorkerState, decoder_step_error};
+use furiosa_opt_models::decoder::Keep;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub(super) async fn execute_scores(
     state: &mut WorkerState,
     inputs: Vec<Vec<u32>>,
+    all: bool,
+    adapter_name: Option<String>,
     tenant: String,
     cancel: CancellationToken,
     deadline: Option<Instant>,
 ) -> Result<ScoreOutput, ServeError> {
-    if state.group.profile().decoder().output() != DecoderOutput::Scores {
+    let profile = state.group.profile().decoder();
+    if !matches!(
+        profile.output(),
+        DecoderOutput::Scores | DecoderOutput::Hidden
+    ) {
         return Err(ServeError::Unsupported(
-            "engine decoder does not return score rows".into(),
+            "model does not return floating rows".into(),
         ));
     }
-    if inputs.is_empty() || inputs.iter().any(Vec::is_empty) {
+    if inputs.is_empty()
+        || inputs.iter().any(Vec::is_empty)
+        || inputs
+            .iter()
+            .any(|input| input.len() > profile.context_window())
+    {
         return Err(ServeError::InvalidRequest(
-            "score task inputs must contain non-empty token sequences".into(),
+            "floating task requires nonempty sequences within the model context".into(),
         ));
     }
     let prompt_tokens = inputs
         .iter()
         .try_fold(0usize, |total, input| total.checked_add(input.len()))
-        .ok_or_else(|| ServeError::InvalidRequest("score token count overflows".into()))?;
-    let namespace =
-        CacheNamespace::new(format!("{}|tenant={tenant}", state.cache_namespace_prefix));
-    let mut batch_row_limit = state.group.profile().decoder().row_limit();
-    let context_window = state.group.profile().decoder().context_window();
-    if inputs.iter().any(|tokens| tokens.len() > context_window) {
-        return Err(ServeError::InvalidRequest(
-            "score task input exceeds the engine context window".into(),
-        ));
-    }
+        .ok_or_else(|| ServeError::InvalidRequest("task token count overflows".into()))?;
+    let namespace = crate::execution::request_namespace(
+        &state.cache_namespace_prefix,
+        &tenant,
+        adapter_name.as_deref(),
+    );
+    let adapter = adapter_name
+        .as_deref()
+        .map(|name| state.group.adapter(name))
+        .transpose()?;
     let mut leases = Vec::with_capacity(inputs.len());
     for tokens in &inputs {
         check_lifecycle(&cancel, deadline)?;
+        let limit = if all {
+            0
+        } else {
+            tokens.len().saturating_sub(1)
+        };
         leases.push(Some(
             state
                 .group
-                .reserve_sequence(namespace.clone(), tokens.clone())?,
+                .reserve_restored(namespace.clone(), tokens.clone(), limit)
+                .await?,
         ));
     }
-    let mut output_rows = vec![None; inputs.len()];
+    let mut rows = vec![Vec::new(); inputs.len()];
+    let mut token_rows = vec![Vec::new(); inputs.len()];
+    let mut batch_limit = profile.row_limit();
     loop {
         check_lifecycle(&cancel, deadline)?;
-        let mut row_budget = batch_row_limit;
+        let mut remaining = batch_limit;
+        let mut prompts = 0;
         let mut calls = Vec::new();
         let mut indices = Vec::new();
         for (index, tokens) in inputs.iter().enumerate() {
             let Some(lease) = leases[index].take() else {
                 continue;
             };
-            let input_start = lease.committed_tokens();
-            if input_start >= tokens.len() {
+            let start = lease.committed_tokens();
+            if start >= tokens.len() {
                 continue;
             }
-            if row_budget == 0 {
+            if remaining == 0 {
                 leases[index] = Some(lease);
                 break;
             }
-            let token_count = (tokens.len() - input_start).min(row_budget);
-            let token_end = input_start + token_count;
-            calls.push(DecoderCall::new(
-                None,
-                lease,
-                input_start,
-                tokens[input_start..token_end].to_vec(),
-                Keep::Last,
-            ));
+            let mut count = (tokens.len() - start).min(remaining);
+            if profile.prompt_slots().is_some_and(|slots| prompts >= slots) {
+                count = count.min(1);
+            }
+            prompts += usize::from(count > 1);
+            calls.push(
+                DecoderCall::new(
+                    None,
+                    lease,
+                    start,
+                    tokens[start..start + count].to_vec(),
+                    if all { Keep::All } else { Keep::Last },
+                )
+                .with_adapter(adapter.clone())
+                .with_lifecycle(cancel.clone(), deadline),
+            );
             indices.push(index);
-            row_budget -= token_count;
+            remaining -= count;
         }
         if calls.is_empty() {
             break;
@@ -93,76 +113,78 @@ pub(super) async fn execute_scores(
         let result = match state.group.run_step(batch).await {
             Ok(result) => result,
             Err(DecoderStepError::Rejected { batch, cause })
-                if matches!(&cause, ServeError::Capacity(_)) && batch_row_limit > 1 =>
+                if matches!(cause, ServeError::Capacity(_)) && batch_limit > 1 =>
             {
                 for (index, call) in indices.into_iter().zip(batch.into_calls()) {
                     leases[index] = Some(call.into_parts().lease);
                 }
-                batch_row_limit = (batch_row_limit / 2).max(1);
+                batch_limit = (batch_limit / 2).max(1);
                 continue;
             }
             Err(error) => return Err(decoder_step_error(error)),
         };
         let (output, completed) = result.into_parts();
-        let valid_shape = match output.shape() {
-            [rows] => *rows == indices.len(),
-            [rows, width] => *rows == indices.len() && *width > 0,
-            _ => false,
-        };
-        if output.rows_per_call().len() != indices.len()
-            || output.rows_per_call().iter().any(|count| *count != 1)
-            || completed.len() != indices.len()
-            || !valid_shape
-        {
-            return Err(ServeError::Device(format!(
-                "score decoder returned shape {:?} and {} leases for {} calls",
-                output.shape(),
-                completed.len(),
-                indices.len()
-            )));
-        }
+        let counts = output.rows_per_call();
+        let total: usize = counts.iter().sum();
         let width = match output.shape() {
-            [_] => 1,
-            [_, width] => *width,
-            _ => unreachable!("score output shape was validated above"),
+            [count] if *count == total => 1,
+            [count, width] if *count == total && *width > 0 => *width,
+            _ => {
+                return Err(ServeError::Device(
+                    "floating model output has invalid shape".into(),
+                ));
+            }
         };
         let values = output
             .values()
-            .ok_or_else(|| ServeError::Device("score output is not floating point".into()))?;
-        if values.len()
-            != indices
-                .len()
-                .checked_mul(width)
-                .ok_or_else(|| ServeError::Device("score output value count overflows".into()))?
+            .ok_or_else(|| ServeError::Device("floating model returned token IDs".into()))?;
+        if counts.len() != indices.len()
+            || completed.len() != indices.len()
+            || values.len()
+                != total
+                    .checked_mul(width)
+                    .ok_or_else(|| ServeError::Device("floating output size overflows".into()))?
+            || values.iter().any(|value| !value.is_finite())
         {
             return Err(ServeError::Device(
-                "score decoder value count does not match its shape".into(),
+                "floating model output has invalid count or values".into(),
             ));
         }
-        for (row, (index, completed)) in indices.into_iter().zip(completed).enumerate() {
-            let (sequence_id, lease) = completed.into_parts();
-            if sequence_id.is_some() {
+        let mut cursor = 0;
+        for ((index, completed), &count) in indices.into_iter().zip(completed).zip(counts) {
+            let (sequence, lease) = completed.into_parts();
+            if sequence.is_some() || count == 0 {
                 return Err(ServeError::Device(
-                    "score decoder returned a generation sequence identity".into(),
+                    "floating task returned an invalid sequence or empty rows".into(),
                 ));
             }
-            let start = row * width;
-            let end = start + width;
+            for row in values[cursor * width..(cursor + count) * width].chunks_exact(width) {
+                rows[index] = row.to_vec();
+                if all {
+                    token_rows[index].push(row.to_vec());
+                }
+            }
+            cursor += count;
             if lease.committed_tokens() < inputs[index].len() {
                 leases[index] = Some(lease);
             }
-            output_rows[index] = Some(values[start..end].to_vec());
         }
     }
-    let rows = output_rows
-        .into_iter()
-        .map(|row| {
-            row.ok_or_else(|| ServeError::Internal("score input produced no decoder output".into()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    if rows.iter().any(Vec::is_empty)
+        || (all
+            && token_rows
+                .iter()
+                .zip(&inputs)
+                .any(|(rows, tokens)| rows.len() != tokens.len()))
+    {
+        return Err(ServeError::Device(
+            "floating task did not return every requested row".into(),
+        ));
+    }
     check_lifecycle(&cancel, deadline)?;
     Ok(ScoreOutput {
         rows,
+        token_rows,
         prompt_tokens,
     })
 }

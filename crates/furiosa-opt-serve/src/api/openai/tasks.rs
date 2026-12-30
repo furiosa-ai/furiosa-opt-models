@@ -38,17 +38,27 @@ struct ModelListEntry {
 enum OpenAiEmbeddingInput {
     One(String),
     Many(Vec<String>),
+    TokenIds(Vec<u32>),
+    TokenBatch(Vec<Vec<u32>>),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OpenAiEmbeddingRequest {
     model: String,
+    #[serde(default)]
+    adapter: Option<String>,
     input: OpenAiEmbeddingInput,
     #[serde(default)]
     dimensions: Option<usize>,
     #[serde(default)]
     encoding_format: Option<String>,
+    #[serde(default)]
+    pooling: Option<crate::profiles::EmbeddingPooling>,
+    #[serde(default)]
+    normalize: Option<bool>,
+    #[serde(default)]
+    return_token_embeddings: bool,
     #[serde(default)]
     user: Option<String>,
 }
@@ -105,6 +115,8 @@ pub(crate) struct OpenAiVideoGenerationRequest {
     num_frames: Option<usize>,
     #[serde(default)]
     num_inference_steps: Option<usize>,
+    #[serde(default)]
+    sigma_shift_scales: Option<[f32; 2]>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
@@ -180,19 +192,49 @@ pub(crate) async fn embeddings(
             "unsupported encoding_format {encoding_format:?}; expected \"float\" or \"base64\""
         )));
     }
-    let inputs = match wire.input {
-        OpenAiEmbeddingInput::One(input) => vec![input],
-        OpenAiEmbeddingInput::Many(inputs) => inputs,
-    };
-    let input = EmbeddingInput::new(inputs, wire.dimensions)?;
-    let request = ServiceRequest::new(wire.model, input)?
-        .with_metadata(RequestMetadata::default().with_tenant(wire.user));
+    let input = match wire.input {
+        OpenAiEmbeddingInput::One(input) => EmbeddingInput::new(vec![input], wire.dimensions)?,
+        OpenAiEmbeddingInput::Many(inputs) => EmbeddingInput::new(inputs, wire.dimensions)?,
+        OpenAiEmbeddingInput::TokenIds(tokens) => {
+            EmbeddingInput::from_token_ids(vec![tokens], wire.dimensions)?
+        }
+        OpenAiEmbeddingInput::TokenBatch(tokens) => {
+            EmbeddingInput::from_token_ids(tokens, wire.dimensions)?
+        }
+    }
+    .with_pooling(wire.pooling.unwrap_or_default())
+    .with_normalization(wire.normalize.unwrap_or(true))
+    .with_token_embeddings(wire.return_token_embeddings);
+    let request = ServiceRequest::new(wire.model, input)?.with_metadata(
+        RequestMetadata::default()
+            .with_tenant(wire.user)
+            .with_adapter(wire.adapter),
+    );
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    engine.embed(request, cancel).await?;
-    Err(ServeError::Unsupported(
-        "pooled embedding execution is unsupported".into(),
-    ))
+    let response = engine.embed(request, cancel).await?;
+    let output = response.output();
+    let data = output
+        .embeddings
+        .iter()
+        .enumerate()
+        .map(|(index, embedding)| {
+            let values = if encoding_format == "base64" {
+                let bytes = embedding
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<_>>();
+                serde_json::json!(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes
+                ))
+            } else {
+                serde_json::json!(embedding)
+            };
+            serde_json::json!({"object":"embedding","index":index,"embedding":values})
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({"object":"list","model":response.model().as_str(),"data":data,"usage":{"prompt_tokens":output.prompt_tokens,"total_tokens":output.prompt_tokens},"token_embeddings":output.token_embeddings})).into_response())
 }
 
 pub(crate) async fn rerank(
@@ -341,14 +383,15 @@ pub(crate) async fn generate_video(
             .is_some_and(|seconds| seconds != "5")
         || wire.fps.is_some_and(|fps| !fps.is_finite() || fps != 24.0)
         || wire.num_frames.is_some_and(|frames| frames != 124)
-        || wire.num_inference_steps.is_some_and(|steps| steps != 50)
     {
         return Err(ServeError::Unsupported(
-            "the H3 synchronous profile fixes size=1344x768, seconds=5, fps=24, num_frames=124, and num_inference_steps=50".into(),
+            "the H3 synchronous profile fixes size=1344x768, seconds=5, fps=24, num_frames=124"
+                .into(),
         ));
     }
     let id = RequestId::new();
-    let input = VideoGenerationInput::new(wire.prompt, wire.seed)?;
+    let input = VideoGenerationInput::new(wire.prompt, wire.seed)?
+        .with_schedule(wire.num_inference_steps, wire.sigma_shift_scales)?;
     let request = ServiceRequest::new(wire.model, input)?.with_metadata(
         RequestMetadata::default()
             .with_id(id.clone())

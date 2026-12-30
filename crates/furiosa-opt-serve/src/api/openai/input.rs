@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 
 use crate::{
     RequestId,
-    config::ChatToolParser,
     error::ServeError,
     media::MediaUrlFetcher,
     request::{
@@ -623,8 +622,8 @@ pub(super) fn parse_tool_output(
     let Some(context) = context else {
         return Ok(None);
     };
-    match context.parser {
-        ChatToolParser::OpenAiJson => {}
+    if context.tools.is_empty() {
+        return Ok(None);
     }
     let parsed = context
         .parser

@@ -8,7 +8,7 @@ Its public `ServeEngine` API owns model discovery, task dispatch, admission, sch
 
 The service runs on one host, with all required chips and model processes there and one process by default. Multi-host execution remains future work.
 
-Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders with paged KV caches, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The frontend selects default engine decoder options; quantization overrides, LoRA, and batch invariance are not exposed. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
+Decoder serving covers the capabilities provided by the repository's vLLM and SGLang adapters: greedy generation, hidden-row pooling, score profiles, speculative proposals, completed-prefix reuse and host KV copies, LoRA, checkpoint reload, sleep/wake, online FP8 per-tensor conversion, HF configuration overrides, and batch invariance. Automatic Qwen tool calls and reasoning are parsed on the host. Registered quantized checkpoints use the native loader. Non-greedy sampling, logprobs, grammar, decoder media overrides, and decoder TP/PP are refused by the current integration execution paths and remain unsupported here. The standalone Gemma4 media producer and MiniMax H3 FL2VA pipeline have separate task APIs; H3 uses its fixed four-chip geometry with configurable denoising steps, modality sigma shifts, and optional TeaCache.
 
 The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect` checks each configured checkpoint against opt-models.
 
@@ -63,19 +63,37 @@ The scheduler bounds live sequences, queued requests, queued prompt tokens, pref
 
 Data-parallel routing selects a healthy group using the configured policy and retains each request's route lease through completion. The frontend carries opaque cache leases and reuses only completed page-aligned prefixes; opt-models provides physical page storage and model execution.
 
+Known next-prefill token operands and native metadata are prepared and uploaded after the current launch, before its completion wait. The pending step keeps the only cache lease; the next launch uses prepared operands only after successful commit and an exact input match. An internal retained fence row lets logically empty output steps overlap without publishing a token. Greedy decode depends on the prior token, so this lookahead applies to known prefills. Cancellation is checked before uploads/submission and after completion; prepared operands never submit a cancelled request's next cache write.
+
+Target verification accepts a draft prefix plus the first mismatch or bonus token. Only its accepted input positions commit; rejected draft KV is private and overwritten by the next call. Ngram proposals use request history, suffix proposals also use bounded completed responses, and a native draft model runs causal chains or configured parallel masks. Drafts must match tokenizer IDs and paged block sizes and cover the target window. Colocated target/draft KV shares the configured byte budget; an explicit disjoint draft placement is also accepted.
+
+Host KV copies retain completed prefixes within `host_kv_cache_bytes`. Restores allocate fresh device pages and keep model, tenant, and adapter namespaces separate. Cache pressure retracts other requests' KV and recomputes their known tokens while one request progresses; output tokens and stop state survive this frontend scheduling choice. A context that cannot fit even alone still reports capacity failure.
+
 ## Tasks and media
 
 The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-models's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. The `media::h3` module owns H3's worker and schedule, while `execution::model` owns its engine load/readback and latent geometry; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected. Native media encoders split large calls at their own compiled limits; cancellation is checked before upload, before submission, and after completion, so an accepted call finishes its internal chunks before cancellation is observed.
 
+## Model options and management
+
+`architecture`, `quantization = "fp8_per_tensor"`, `batch_invariant`, and `hf_overrides` feed the validated native root. Use `decoder_output = "hidden"` with an embedding root (or `architecture = "Qwen3Model"` for a causal Qwen3 checkpoint) to pool hidden rows. `tool_parser = "qwen25"` and `reasoning_parser = "qwen3"` parse automatic calls and thinking; `chat_template_kwargs` controls the checkpoint template, including `enable_thinking`. Forced tool choices remain grammar requests and are refused.
+
+`enable_lora`, `adapter_capacity`, and optional named `adapters` configure PEFT handles. Requests select an `adapter`; management operations load, unload, pin, list, or replace its checkpoint. Unpinned handles evict by recency; pinned handles respect native slots, and prefix namespaces include the adapter name. Loaded or replaced weights invalidate cached prefixes.
+
+`enable_sleep_mode` retains host weights for level-1 sleep. `sleep`, `wake`, and `reload` operate on weight/KV tags; level 2 rereads the checkpoint. Management requires idle groups and serializes admission while it operates. Accepted management finishes if its HTTP caller disconnects. The native offload connector's sleep/offload exclusion is preserved. Draft weights and scratch KV follow target lifecycle operations.
+
+H3 video requests accept `num_inference_steps` and `[video, audio]` `sigma_shift_scales`; omitted values keep 50 steps and checkpoint shifts. A model's `tea_cache` config accepts the stock H3 threshold and five polynomial coefficients and resets residual/probe state for every request. Width, height, frame count, and audio/video latent packing remain the compiled FL2VA profile.
+
 ## Interfaces and deployment
 
-The HTTP API exposes task routes and operational endpoints, while native Rust task methods accept typed inputs for media and scoring. The embeddings route remains present and returns an unsupported-task error. Authentication and resource limits are configured for deployment.
+The HTTP API exposes task routes and operational endpoints; typed Rust methods cover the same tasks. Hidden-output models serve `/v1/embeddings` with FIRST, LAST, MEAN, or token pooling, optional dimension truncation before normalization, and float/base64 response encoding. Text and token-ID batches are accepted. Authentication and resource limits are configured for deployment.
 
 | Interface | Routes or operations |
 | --- | --- |
 | Health and operations | `GET /health`, `GET /ready`, `GET /metrics` |
 | Model discovery | `GET /v1/models` |
 | Generation | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/native/generate` |
+| Embeddings | `POST /v1/embeddings` |
+| Model management | `POST /v1/models/{model}/control` |
 | Scoring | `POST /v1/rerank`, `POST /classify` |
 | Media | `POST /v1/encode`, `POST /v1/videos/sync` |
 
@@ -97,6 +115,23 @@ The frontend follows established scheduling, prefix-cache, and media conventions
 | Parallelism | Model execution declares concrete supported topologies. | Use single-chip decoder replicas and the separate MiniMax H3 media-pipeline placement. |
 
 ## Implementation references
+
+The capability union is traced to the active repository integration paths below. Framework scheduler classes, stock samplers that the adapters refuse, and connector wire protocols are not additional model capabilities.
+
+| Capability | Integration source (under `integrations/`) | Native frontend owner (under `src/`) |
+| --- | --- | --- |
+| Greedy output, keep contracts, prompt slots, vocabulary admission | vLLM `decoder/runner.py`, `decoder/inputs.py`; SGLang `decoder/runner.py`, `decoder/inputs.py` | `execution/group/generation.rs`, `execution/model/decoder/step/` |
+| Hidden FIRST/LAST/MEAN/token pooling and score heads | vLLM `decoder/runner.py::Pooling`; SGLang `decoder/runner.py::Pooling` | `execution/embedding.rs`, `execution/group/tasks.rs`, `execution/scoring.rs` |
+| Prefix reuse and native host KV copies | Both `decoder/cache/` paths | `execution/cache/`, `execution/model/group/offload.rs` |
+| Ngram, suffix, causal draft chains, parallel masks | vLLM `decoder/speculative/`; SGLang `decoder/speculative/` (ngram/model/masks) | `execution/speculative.rs`, `execution/model/group/draft.rs` |
+| Online FP8 tensor conversion, stored quantization, HF overrides, batch invariance | vLLM `decoder/config.py`, `checkpoint.py`; SGLang `decoder/config.py`, `checkpoint.py` | `config.rs`, `checkpoint.rs`, `execution/model/decoder/load.rs` |
+| LoRA load/remove/pin/reload | vLLM `decoder/lora.py` | `execution/model/decoder/residency.rs`, `execution/control.rs` |
+| Weight/KV sleep, wake and checkpoint reload | Both `decoder/runner.py` control paths | `execution/group/control.rs`, `execution/model/group/instance.rs` |
+| Automatic tools, reasoning, template options | SGLang stock server path reached by `decoder/runner.py`; repository `tests/npu/test_server.py` | `service/tool_call.rs`, `api/openai/`, `preprocessing/` |
+| Gemma4 image/audio/video tensor producer | Both `encoder/runner.py`, `encoder/inputs.py` paths | `media/executor.rs`, `execution/model/media_encoding/` |
+| H3 FL2VA schedule and TeaCache | vLLM `diffusion/inputs.py`, `diffusion/runner.py`, `diffusion/teacache.py`; SGLang `diffusion/` | `media/h3/`, `execution/model/h3/` |
+
+Decoder media consumption, prompt embeddings, non-greedy sampling/logprobs/logit changes, forced grammar, watermarking, FP8 KV, decoder TP/PP, EAGLE/MTP/Medusa/MLP, and non-FL2VA diffusion components are refused by both current integration paths. These remain explicit rejections. The standalone encoder emits cacheable tensor payloads through its HTTP API; each framework keeps its own producer connector protocol and encoder-cache scheduling. Native encoders finish their internal chunks before cancellation is observed, and model management runs only on idle groups.
 
 The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect` to inspect configured checkpoints.
 

@@ -33,14 +33,19 @@ pub use config::{
 };
 pub use error::{Result, ServeError};
 pub use execution::EngineModelInfo;
+pub use profiles::{
+    AdapterConfig, EmbeddingPooling, LoadQuantization, ReasoningParser, SpeculationConfig,
+    TeaCacheConfig,
+};
 pub use request::RequestId;
 pub use request::{
-    AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatMessage,
-    ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
+    AdapterInfo, AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition,
+    ChatMessage, ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
     ClassificationResponse, ClassificationResult, ContentPart, EmbeddingInput, EmbeddingResponse,
     EncodeInput, EncodeItem, EncodeResponse, EncodedMedia, FinishReason, GenerateInput,
-    GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, Prompt, RequestContext,
-    RequestMetadata, RerankInput, RerankPairTemplate, RerankResponse, RerankResult, SamplingConfig,
+    GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, ModelControl,
+    ModelControlResponse, ModelGroupStatus, Prompt, RequestContext, RequestMetadata, RerankInput,
+    RerankPairTemplate, RerankResponse, RerankResult, ResidencyTag, SamplingConfig,
     SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse, VideoFrame,
     VideoGenerationInput, VideoGenerationResponse,
 };

@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, mem::size_of};
 pub(super) struct StepPlan {
     pub(super) calls: Vec<CallPlan>,
     pub(super) expected_output_rows: usize,
+    pub(super) fence_call: Option<usize>,
 }
 
 /// One validated call's append extent, output selection, and pre-reservation cache shape.
@@ -22,6 +23,14 @@ pub(super) struct CallPlan {
 }
 
 impl StepPlan {
+    pub(super) fn fence_empty(&mut self) {
+        self.fence_call = Some(self.calls.len() - 1);
+        self.expected_output_rows = 1;
+    }
+    pub(super) fn logical_rows(&self) -> usize {
+        self.calls.iter().map(|c| c.kept_rows).sum()
+    }
+
     pub(super) fn rows_per_call(&self) -> Vec<usize> {
         self.calls.iter().map(|call| call.kept_rows).collect()
     }
@@ -55,6 +64,7 @@ pub(super) fn validate_batch(
         )));
     }
     for call in &batch.calls {
+        call.check_lifecycle()?;
         let ids = call
             .token_ids
             .iter()
@@ -121,6 +131,7 @@ pub(super) fn validate_batch(
     Ok(StepPlan {
         calls,
         expected_output_rows,
+        fence_call: None,
     })
 }
 
@@ -134,7 +145,8 @@ pub(super) fn reserve_cache(
         .calls
         .iter_mut()
         .zip(&plan.calls)
-        .map(|(call, call_plan)| (call.lease.request_pages_mut(), call_plan.extent));
+        .enumerate()
+        .map(|(index, (call, call_plan))| (call.lease.request_pages_mut(), call_plan.extent));
     request_cache.grow_batch_for_tokens(reservations)
 }
 
@@ -150,7 +162,8 @@ pub(super) async fn upload_requests(
         .calls
         .iter()
         .zip(&plan.calls)
-        .map(|(call, call_plan)| {
+        .enumerate()
+        .map(|(index, (call, call_plan))| {
             let rows = instance.rows_for_tokens(
                 request_cache,
                 call.lease.request_pages(),
@@ -163,8 +176,12 @@ pub(super) async fn upload_requests(
                 cache: rows.into_iter().map(decoder::cache::Table::Paged).collect(),
                 position: decoder::Position::Sequential,
                 mask: decoder::Mask::Causal,
-                keep: call.keep.clone(),
-                adapter: None,
+                keep: if plan.fence_call == Some(index) {
+                    decoder::Keep::Last
+                } else {
+                    call.keep.clone()
+                },
+                adapter: call.adapter.clone(),
             })
         })
         .collect::<Result<Vec<_>, ServeError>>()?;
@@ -183,6 +200,9 @@ pub(super) async fn upload_requests(
         bytes.extend_from_slice(&(*id as i32).to_le_bytes());
     }
     let host = Tensor::<host::Storage>::from_bytes(bytes, vec![ids.len()], Dtype::I32)?;
+    for call in &batch.calls {
+        call.check_lifecycle()?;
+    }
     let tokens = host.to_device(device).await?;
     let metadata = metadata.to_device(device).await?;
     Ok((decoder::Input::Ids(tokens), metadata))

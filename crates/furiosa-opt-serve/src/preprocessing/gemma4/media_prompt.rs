@@ -26,7 +26,10 @@ pub(crate) fn prepare_generation(
     preflight_generate(request, limits)?;
     let media_digest = request.prompt().media_digest();
     if !prompt_has_media(request.prompt()) {
-        let token_ids = check_prompt_length(processor.encode_prompt(request.prompt())?, limits)?;
+        let token_ids = check_prompt_length(
+            processor.encode_prompt(request.prompt(), &request.sampling().chat_template_kwargs)?,
+            limits,
+        )?;
         if token_ids.is_empty() {
             return Err(ServeError::InvalidRequest(
                 "tokenizer produced an empty prompt".into(),
@@ -60,6 +63,7 @@ pub(crate) fn prepare_generation(
                     &messages,
                     None,
                     None,
+                    Some(&request.sampling().chat_template_kwargs),
                 )?,
                 false,
             )
@@ -74,6 +78,7 @@ pub(crate) fn prepare_generation(
                     &messages,
                     None,
                     Some(tools),
+                    Some(&request.sampling().chat_template_kwargs),
                 )?,
                 false,
             )

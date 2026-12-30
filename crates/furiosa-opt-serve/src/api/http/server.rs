@@ -86,6 +86,7 @@ async fn serve_http(
         .route("/ready", get(ready))
         .route("/metrics", get(metrics_endpoint))
         .route("/v1/models", get(models))
+        .route("/v1/models/{model}/control", post(super::model_control))
         .route(
             "/v1/chat/completions",
             post(crate::api::openai::chat_completions),

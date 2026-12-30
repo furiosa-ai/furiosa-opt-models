@@ -115,6 +115,27 @@ pub struct StepPlan {
 }
 
 impl StepPlan {
+    pub(crate) fn retain_sequence(&mut self, id: SequenceId) {
+        self.work.retain(|work| work.sequence == id);
+    }
+
+    pub(crate) fn limit_adapters(
+        &mut self,
+        slots: usize,
+        pinned: Vec<String>,
+        mut adapter: impl FnMut(SequenceId) -> Option<String>,
+    ) {
+        let mut names = pinned.into_iter().collect::<std::collections::HashSet<_>>();
+        self.work.retain(|work| match adapter(work.sequence) {
+            None => true,
+            Some(name) if names.contains(&name) => true,
+            Some(name) if names.len() < slots => {
+                names.insert(name);
+                true
+            }
+            Some(_) => false,
+        });
+    }
     pub fn work(&self) -> &[ScheduledWork] {
         &self.work
     }
