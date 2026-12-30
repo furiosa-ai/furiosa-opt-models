@@ -486,8 +486,9 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
                 heads
             };
-            // The cosines and sines of a row block, in the slices of every head.
-            let angles = |device: &mut Device, block: usize| -> (AngleRegister, AngleRegister) {
+            // The gain of the heads' norm, and the cosines and sines of a row block in the slices of
+            // every head.
+            let turns = |device: &mut Device, block: usize| -> Turns {
                 let cos = contramap::<AngleCopies, { Transport::Tdma }, (), _>(
                     device,
                     (&request.cos, block),
@@ -498,16 +499,23 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     (&request.sin, block),
                 );
                 let sin: Angles = sin.relabel();
-                (
-                    contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &cos),
-                    contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &sin),
-                )
+                Turns {
+                    cos: contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(
+                        device, &cos,
+                    ),
+                    sin: contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(
+                        device, &sin,
+                    ),
+                    gain: contramap::<HeadGainRegister, { Transport::Direct(Tu::Sub) }, (), _>(
+                        device, &gain,
+                    ),
+                }
             };
             // Normalizes a block's heads and rotates them by their rows' angles: `low * cos - high
             // * sin` of a head's halves, then `low * sin + high * cos`.
             let rotate = |device: &mut Device,
                           raw: &PartHeads,
-                          (cos, sin): &(AngleRegister, AngleRegister)|
+                          Turns { cos, sin, gain }: &Turns|
              -> PartHeads {
                 type Turn = ZipWith<HalfHeads, Interleave<m![Row % 8, Head % 64 / 8]>>;
                 let squares = reduce(
@@ -538,13 +546,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     Map::<HeadRoot, (), { Tu::Sub }>::on(|square| square.rsqrt()),
                     squares.view(),
                 );
-                let gain = contramap::<HeadGainRegister, { Transport::Direct(Tu::Sub) }, (), _>(
-                    device, &gain,
-                );
                 let heads = zip_with(
                     device,
                     ZipWith::<PartHeads>::on(|x, (inverse, gain)| x.mul(inverse).mul1(gain)),
-                    (raw.view(), (&inverse, &gain)),
+                    (raw.view(), (&inverse, gain)),
                 );
                 let mut turned = PartHeads::new();
                 let half = |half: usize| heads.view().tile::<m![Head / 64], 1, HalfHead>(half);
@@ -588,7 +593,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         act.view(),
                     ),
                     heads: turn(device, lanes, block, &mut heads.2),
-                    angles: angles(device, block),
+                    turns: turns(device, block),
                 }
             };
             // Loads block `block` of `rows` for the step after the next, and rotates the heads.
@@ -599,7 +604,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let act =
                     contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(device, (rows, block))
                         .relabel();
-                let turned = rotate(device, &step.heads, &step.angles);
+                let turned = rotate(device, &step.heads, &step.turns);
                 (step.register, act, (step.projected, turned))
             };
 
@@ -725,7 +730,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             let last = 2 * ChipAxis::SIZE * row_tiles - 1;
             store(device, &carried.3, last - 1, &mut heads);
             let turned = turn(device, &carried.2, last, &mut heads.2);
-            let turns = angles(device, last);
+            let turns = turns(device, last);
             let turned = rotate(device, &turned, &turns);
             store(device, &turned, last, &mut heads);
 
@@ -774,6 +779,39 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             // The row maximum of no rows.
             let mut floor = Peaks::new();
             floor.view_mut().memset(NEG_LARGE, &mut device.sub);
+            // Decays the sums before the scored span, weighs the scored one and scores the next. The
+            // weights outlast the score, so what they read is copied first, beside the decay.
+            let advance = |device: &mut Device,
+                           queries: &QueryRows,
+                           scored: &Scored|
+             -> (Peaks, Scores, Weights) {
+                let spread = contramap::<PeakCopies, { Transport::Switch(Tu::Sub) }, (), _>(
+                    device,
+                    &scored.peak,
+                );
+                // SAFETY: every key slice of a query group holds the same copy.
+                let spread: PeakSpread = unsafe { spread.reshape() };
+                let factor = zip_with(
+                    device,
+                    ZipWith::<Peaks>::on(|peak, previous: &PeakRegister| {
+                        peak.sub(previous).neg_exp()
+                    }),
+                    (scored.peak.view(), &scored.previous),
+                );
+                let weights = zip_with(
+                    device,
+                    ZipWith::<Weights, (), { Tu::Sub }>::on(|score, peak: &PeakSpread| {
+                        score.mul_add(-SCALE, peak).neg_exp()
+                    }),
+                    (scored.scores.view(), &spread),
+                );
+                let scores = contract(
+                    device,
+                    Contract::<Scores, { Transport::Switch(Tu::Main) }>::new(),
+                    (queries, &scored.key),
+                );
+                (factor, scores, weights)
+            };
 
             // # Whole query tiles, one head slot each
             {
@@ -878,35 +916,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     // not a score.
                     let next_key = keys(device, next_key);
                     let next = values(device, next_values);
-                    // `Main` has time under the exponential, and the engine is free until that
-                    // starts.
-                    let factor = zip_with(
-                        device,
-                        ZipWith::<Peaks>::on(|peak, previous: &PeakRegister| {
-                            peak.sub(previous).neg_exp()
-                        }),
-                        (scored.peak.view(), &scored.previous),
-                    );
-                    let scores = contract(
-                        device,
-                        Contract::<Scores, { Transport::Switch(Tu::Main) }>::new(),
-                        (queries, &scored.key),
-                    );
-                    let weights = {
-                        let spread = contramap::<PeakCopies, { Transport::Switch(Tu::Sub) }, (), _>(
-                            device,
-                            &scored.peak,
-                        );
-                        // SAFETY: every key slice of a query group holds the same copy.
-                        let spread: PeakSpread = unsafe { spread.reshape() };
-                        zip_with(
-                            device,
-                            ZipWith::<Weights, (), { Tu::Sub }>::on(
-                                |score, peak: &Vrf<_, _, _>| score.mul_add(-SCALE, peak).neg_exp(),
-                            ),
-                            (scored.scores.view(), &spread),
-                        )
-                    };
+                    let (factor, scores, weights) = advance(device, queries, scored);
                     let product = contract(
                         device,
                         Contract::<Sums, { Transport::Direct(Tu::Main) }>::new(),
@@ -1298,35 +1308,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     // not a score.
                     let next_key = keys(device, next_key);
                     let next = values(device, next_values);
-                    // `Main` has time under the exponential, and the engine is free until that
-                    // starts.
-                    let factor = zip_with(
-                        device,
-                        ZipWith::<Peaks>::on(|peak, previous: &PeakRegister| {
-                            peak.sub(previous).neg_exp()
-                        }),
-                        (scored.peak.view(), &scored.previous),
-                    );
-                    let scores = contract(
-                        device,
-                        Contract::<Scores, { Transport::Switch(Tu::Main) }>::new(),
-                        (queries, &scored.key),
-                    );
-                    let weights = {
-                        let spread = contramap::<PeakCopies, { Transport::Switch(Tu::Sub) }, (), _>(
-                            device,
-                            &scored.peak,
-                        );
-                        // SAFETY: every key slice of a query group holds the same copy.
-                        let spread: PeakSpread = unsafe { spread.reshape() };
-                        zip_with(
-                            device,
-                            ZipWith::<Weights, (), { Tu::Sub }>::on(
-                                |score, peak: &Vrf<_, _, _>| score.mul_add(-SCALE, peak).neg_exp(),
-                            ),
-                            (scored.scores.view(), &spread),
-                        )
-                    };
+                    let (factor, scores, weights) = advance(device, queries, scored);
                     let product = contract(
                         device,
                         Contract::<Sums, { Transport::Direct(Tu::Main) }>::new(),

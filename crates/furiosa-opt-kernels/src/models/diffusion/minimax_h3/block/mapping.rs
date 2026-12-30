@@ -277,12 +277,19 @@ pub(crate) type PairSlice = m![ValueHalf, ValuePair, 1 # 8, { BlockGroups }];
 pub(crate) type SplitHeads = m![ValueLanes / 8 = 80 #{!} 128];
 pub(crate) type PairHeads = m![ValueLanes / 8 = 32 #{!} 128];
 
+/// What a block's norm and rotation read from registers, filled while a projection holds them up.
+pub(crate) struct Turns {
+    pub(crate) cos: AngleRegister,
+    pub(crate) sin: AngleRegister,
+    pub(crate) gain: HeadGainRegister,
+}
+
 /// A block under projection, and the one before it with what its rotation takes.
 pub(crate) struct Step {
     pub(crate) register: QkvRegister,
     pub(crate) projected: Lanes,
     pub(crate) heads: PartHeads,
-    pub(crate) angles: (AngleRegister, AngleRegister),
+    pub(crate) turns: Turns,
 }
 
 /// Row groups of eight in one half of every group's 16 rows.
@@ -382,7 +389,9 @@ pub(crate) type PeakRegister = Vrf<HeadCluster, QuerySlices, m![QueryRow]>;
 pub(crate) type PeakCopies =
     Vrf<HeadCluster, Pair<m![QueryGroup], m![32]>, m![QueryShare, QueryRow]>;
 pub(crate) type PeakSpread = Vrf<HeadCluster, KeySlices, m![QueryShare, QueryRow]>;
-pub(crate) type SumRuns = Interleave<m![QueryRow / 8, Channel / 8], m![QueryRow % 8]>;
+/// The turns between the sums and what a span adds: a run of rows, which the engine's register cache
+/// holds beside their decay.
+pub(crate) type SumRuns = Interleave<m![Channel / 8], m![QueryRow]>;
 pub(crate) type Sums = Dm<HeadCluster, QuerySlices, m![QueryRow, Channel], f32>;
 pub(crate) type MassRegister = Vrf<HeadCluster, QuerySlices, m![QueryRow, 1 # 8]>;
 /// A row's softmax mass and its weighted values, among the channels of its sums.
