@@ -3,8 +3,7 @@
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Layers, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::kernels::attention::full::head;
-use furiosa_opt_kernels::modules::normalization::head::HeadNorm;
+use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
 use furiosa_opt_kernels::modules::normalization::{LayerNorm, RmsNorm, UnitRmsNorm};
 use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_kernels::tensor::Parameter;
@@ -58,7 +57,7 @@ where
 
 fn replicate_gain<Head: AxisName, Chips: M>(
     gain: HostTensor<f32, m![{ Chips }, { m![Head] }]>,
-) -> HostTensor<bf16, m![{ Chips }, { head::Replicated<Head> }]> {
+) -> HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]> {
     let replicated = gain
         .into_vec()
         .chunks(Head::SIZE)
@@ -66,16 +65,16 @@ fn replicate_gain<Head: AxisName, Chips: M>(
             head.iter()
                 .map(|&value| bf16::from_f32(value))
                 .cycle()
-                .take(<head::Replicated<Head> as M>::SIZE)
+                .take(<Replicated<Head> as M>::SIZE)
         })
         .collect::<Vec<_>>();
     HostTensor::from_vec(replicated)
 }
 
 impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
-    for Parameter<head::Replicated<Head>, Chips, T>
+    for Parameter<Replicated<Head>, Chips, T>
 where
-    T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
+    T: Target<HostReader<bf16, m![{ Chips }, { Replicated<Head> }]>>,
 {
     fn depth() -> Option<usize> {
         T::depth()

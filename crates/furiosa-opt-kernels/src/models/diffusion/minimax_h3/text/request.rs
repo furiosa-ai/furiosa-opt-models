@@ -4,6 +4,7 @@
 use super::super::geometry::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
 use crate::functional::attention::gqa::causal;
+pub use crate::functional::attention::gqa::causal::diagonal_mask;
 use crate::functional::embedding::Ids;
 use crate::functional::linear::panels;
 use crate::functional::linear::panels::Count;

@@ -4,7 +4,7 @@ pub(crate) use crate::kernels::rotary::{
     CoefficientRows, HeadSlice, Qkv, RowAxis, rotate, rotate_heads, rotate_intra, rotate_pair,
     rotate_parts, rotate_rows,
 };
-pub use crate::kernels::rotary::{Phases, Rotation, Row};
+pub use crate::kernels::rotary::{PairFrequencies, Phases, Rotation, Row};
 
 pub(crate) mod ahead {
     pub(crate) use crate::kernels::rotary::ahead::rotate_live;

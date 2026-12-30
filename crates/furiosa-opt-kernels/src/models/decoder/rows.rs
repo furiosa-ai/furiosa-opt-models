@@ -32,6 +32,9 @@ use std::marker::PhantomData;
 /// The rows of a launch.
 pub type Capacity = Eight;
 
+/// Keys a window of cached positions holds.
+pub const KEYS: usize = Cache::SIZE;
+
 /// A launch's rows of `W` features.
 pub type Rows<W> = HbmTensor<bf16, Chip, m![Capacity, W]>;
 

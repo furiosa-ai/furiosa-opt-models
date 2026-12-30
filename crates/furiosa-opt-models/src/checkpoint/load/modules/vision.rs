@@ -3,8 +3,7 @@
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Load, Loader};
-use furiosa_opt_kernels::kernels::embedding::scatter::RegisterShape;
-use furiosa_opt_kernels::modules::vision::Registers;
+use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

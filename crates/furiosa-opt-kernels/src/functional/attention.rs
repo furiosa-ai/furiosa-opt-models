@@ -41,8 +41,8 @@ pub mod full {
 
     pub mod paged {
         pub use crate::kernels::attention::full::paged::{
-            Cache, Context, Items, ItemsShape, LayerPool, Packing, Retained, Tiling, Waves,
-            WideTime128, Work,
+            Cache, Context, Items, ItemsShape, LayerPool, Packing, ReachRows, Retained, Tiling,
+            Waves, WideTime128, Work,
         };
         pub(crate) use crate::kernels::attention::full::paged::{
             Records, Rows, scaled_dot_product_attention, scaled_dot_product_attention_retained,
@@ -53,7 +53,7 @@ pub mod full {
         }
 
         pub mod chunks {
-            pub use crate::kernels::attention::full::paged::chunks::{Cache, Masks};
+            pub use crate::kernels::attention::full::paged::chunks::{Cache, Masks, Packing};
         }
 
         pub mod gqa {
@@ -80,7 +80,7 @@ pub mod gqa {
     pub(crate) use crate::kernels::attention::gqa::{Source, scaled_dot_product_attention};
 
     pub mod causal {
-        pub use crate::kernels::attention::gqa::causal::DiagonalMask;
+        pub use crate::kernels::attention::gqa::causal::{DiagonalMask, diagonal_mask};
         pub(crate) use crate::kernels::attention::gqa::causal::{KvRows, QueryRows, Shards};
     }
 
@@ -108,6 +108,7 @@ pub mod single {
 pub mod table {
     pub(crate) use crate::kernels::attention::table::{Access, Length, Offsets};
     pub use crate::kernels::attention::table::{
-        BlockIndex, FIELDS, KeyValue, Offset, Read, Selection, byte_offset, byte_offsets,
+        BlockIndex, FIELDS, KeyValue, Offset, PADDING_BIAS, Read, Selection, byte_offset,
+        byte_offsets,
     };
 }

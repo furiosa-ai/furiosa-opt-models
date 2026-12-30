@@ -1,6 +1,9 @@
 //! Rotary position embeddings: the layers that rotate query and key heads by their positions.
 
-use crate::functional::rotary::{Rotation, ahead};
+pub use crate::functional::elementwise::multiply::Temperature;
+use crate::functional::rotary::ahead;
+pub use crate::functional::rotary::group::{InputHalf, OutputHalf};
+pub use crate::functional::rotary::{PairFrequencies, Rotation, Row};
 use crate::tensor::Chip;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;

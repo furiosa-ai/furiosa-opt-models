@@ -30,7 +30,7 @@ pub mod fp8 {
 }
 
 pub mod grouped {
-    pub use crate::kernels::linear::grouped::{Grouped, Layout, linear, linear_prefix};
+    pub use crate::kernels::linear::grouped::{Chunk, Grouped, Layout, linear, linear_prefix};
 }
 
 pub(crate) mod kernel {
@@ -40,7 +40,7 @@ pub(crate) mod kernel {
 }
 
 pub mod modulation {
-    pub use crate::kernels::linear::modulation::{ShiftScale, shift_scale};
+    pub use crate::kernels::linear::modulation::{Modulations, ShiftScale, shift_scale};
 }
 
 pub mod nvfp4 {

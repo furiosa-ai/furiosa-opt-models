@@ -1,7 +1,8 @@
 //! Fixed per-tile rotary tables and attention visibility, separate from decoder weights.
 
 use super::Chips;
-use crate::functional::attention::single;
+pub use crate::functional::attention::flash::Span;
+pub use crate::functional::attention::single::{Rotation, Visible};
 use crate::modules::attention;
 use furiosa_opt_std::prelude::*;
 use std::fmt;
@@ -11,8 +12,8 @@ use std::fmt;
 /// Every layer reads these same tables. They hold no latent statistics or mutable scratch.
 #[derive(DeviceSend)]
 pub struct Context<C: M = Chips> {
-    pub rotation: single::Rotation<C>,
-    pub visible: single::Visible<C>,
+    pub rotation: Rotation<C>,
+    pub visible: Visible<C>,
 }
 
 impl<C: M> fmt::Debug for Context<C> {
@@ -26,7 +27,7 @@ impl<C: M> fmt::Debug for Context<C> {
 
 /// Each layer borrows the tile's rotation and visibility for full attention.
 pub type LayerContext<'a, C = Chips> =
-    attention::Context<(), (), (&'a single::Rotation<C>, &'a single::Visible<C>)>;
+    attention::Context<(), (), (&'a Rotation<C>, &'a Visible<C>)>;
 
 impl<C: M> Context<C> {
     /// Borrow the existing tile tables without transferring or duplicating them.

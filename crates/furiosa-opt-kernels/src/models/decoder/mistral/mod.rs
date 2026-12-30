@@ -149,9 +149,10 @@ pub mod nemo {
     };
     use crate::functional::attention::full::paged::causal::CausalChunkPages;
     use crate::functional::attention::full::paged::{
-        Items, ItemsShape, LayerPool, Records, Waves, WideTime128,
+        Items, ItemsShape, LayerPool, ReachRows, Records, Waves, WideTime128,
     };
     use crate::functional::collective::{Part, Shard};
+    use crate::models::decoder::{FIELDS, ItemPacking, Tiling};
     use crate::modules::language::{Argmax, Greedy};
     use crate::modules::linear::Affine;
     use crate::modules::normalization::RmsNorm;
@@ -347,5 +348,17 @@ pub mod nemo {
         } else {
             16 + 4 * cluster + block
         }
+    }
+
+    /// The work items of the rows `segments`, whose blocks are among `ids`, that each attend alone.
+    pub fn pack(segments: &[[i32; FIELDS]], ids: &[i32], tiling: Tiling) -> ItemPacking<f8e4m3> {
+        ItemPacking::new_records::<
+            LocalKvHeads,
+            Groups,
+            Head,
+            Waves<64>,
+            ReachRows<Wide>,
+            WideTime128,
+        >(segments, ids, tiling)
     }
 }

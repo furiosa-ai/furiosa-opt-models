@@ -68,7 +68,7 @@ mod tests {
     use crate::checkpoint::{Stored, Transfer, View, load_at, tree};
     use crate::models::forward;
     use crate::tensor::{Dtype, Tensor, host};
-    use furiosa_opt_kernels::kernels::convolution::frames::{
+    use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::{
         FrameRows, Frames, LEAD, Span, Stereo,
     };
     use furiosa_opt_kernels::tensor::Chip;

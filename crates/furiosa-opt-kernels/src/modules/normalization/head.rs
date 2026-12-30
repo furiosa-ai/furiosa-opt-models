@@ -2,6 +2,7 @@
 
 use crate::Module;
 use crate::functional::attention::Rows;
+pub use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::heads;
 use crate::functional::attention::full::heads::tiles;
 use crate::functional::attention::full::heads::tiles::Major;

@@ -9,9 +9,12 @@
 use crate::Module;
 use crate::functional::attention::Strategy;
 #[doc(inline)]
-pub use crate::functional::attention::full::paged::{Tiling, chunks::Masks};
+pub use crate::functional::attention::full::paged::{
+    Packing as ItemPacking, Tiling,
+    chunks::{Masks, Packing as ChunkPacking},
+};
 #[doc(inline)]
-pub use crate::functional::attention::table::{BlockIndex, FIELDS};
+pub use crate::functional::attention::table::{BlockIndex, FIELDS, PADDING_BIAS};
 #[doc(inline)]
 pub use crate::functional::linear::affine::{COLUMNS, Columns};
 use crate::modules::attention::dot_product::Attention;

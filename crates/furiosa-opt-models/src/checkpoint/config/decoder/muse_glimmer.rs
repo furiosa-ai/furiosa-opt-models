@@ -5,10 +5,9 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::common::{language::language, projections::Projections};
 use crate::checkpoint::config::{fixed, parse};
-use furiosa_opt_kernels::kernels::attention::geometry::QueryWidth;
 use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-    EPSILON, FULL, FullWindows, Head, Hidden, Intermediate, KvHeads, PERIOD, Queries, SLIDING,
-    THETA, Vocabulary, WINDOW,
+    EPSILON, FULL, FullWindows, Head, Hidden, Intermediate, KvHeads, PERIOD, Queries, QueryWidth,
+    SLIDING, THETA, Vocabulary, WINDOW,
 };
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::AxisName;
@@ -26,7 +25,7 @@ struct Own {
 
 pub(crate) fn check(source: View<'_>) -> Result<(), Error> {
     const {
-        assert!(QueryWidth::<4096>::SIZE == Queries::SIZE * Head::SIZE);
+        assert!(QueryWidth::SIZE == Queries::SIZE * Head::SIZE);
     }
     let fields = |text: &Value| {
         parse::<Fields>(text)?.check(&Compiled {

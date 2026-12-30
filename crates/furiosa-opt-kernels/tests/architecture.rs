@@ -549,6 +549,7 @@ fn functions_have_torch_names() {
                 "rms_norm",
                 "linear_joint",
                 "copy_tokens",
+                "diagonal_mask",
                 "scale",
                 "byte_offset",
                 "byte_offsets",
@@ -935,6 +936,30 @@ fn only_the_registry_chooses_how_a_model_runs() {
         .map(|(path, _)| path)
         .collect();
     assert!(chosen.is_empty(), "choose in the registry: {chosen:#?}");
+}
+
+/// The engine launches models: what it packs, binds or loads for one is named by the model, the
+/// module or the tensor that takes it, in its tests too.
+#[test]
+fn the_engine_names_no_kernel_or_primitive() {
+    let below = ["functional", "kernels", "primitives"]
+        .map(|layer| format!("furiosa_opt_kernels::{layer}"));
+    let named: Vec<_> = sources("../furiosa-opt-models/src")
+        .into_iter()
+        .filter(|(_, text)| {
+            let code = code(text);
+            // A test module's `use` is indented.
+            let text: Vec<_> = text.lines().map(str::trim_start).collect();
+            (imports(&text.join("\n")).iter())
+                .any(|(_, path)| below.iter().any(|b| path.starts_with(b)))
+                || below.iter().any(|below| code.contains(below))
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        named.is_empty(),
+        "name it in a module or a model: {named:#?}"
+    );
 }
 
 /// The engine's models and registry read its checkpoints, which name neither.

@@ -307,20 +307,17 @@ mod tests {
     use crate::checkpoint::tree::{HostLeaf, Staged, Stored, stage};
     use crate::checkpoint::{Checkpoint, Load, Transfer, load_at};
     use crate::{Dtype, Error, Tensor, host};
-    use furiosa_opt_kernels::kernels::attention::full::{Joint, head::Replicated};
-    use furiosa_opt_kernels::kernels::convolution::frames::Edge;
-    use furiosa_opt_kernels::kernels::embedding::scatter::RegisterShape;
-    use furiosa_opt_kernels::kernels::linear::grouped::Grouped;
-    use furiosa_opt_kernels::kernels::linear::sharded::Sharded;
     use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, split, video};
     use furiosa_opt_kernels::modules::activation::SwiGlu;
     use furiosa_opt_kernels::modules::diffusion::HeadModulation;
     use furiosa_opt_kernels::modules::feedforward::Mlp;
     use furiosa_opt_kernels::modules::language::{Classifier, Embedding, Greedy};
-    use furiosa_opt_kernels::modules::linear::{Linear, joint::Projection};
+    use furiosa_opt_kernels::modules::linear::grouped::Grouped;
+    use furiosa_opt_kernels::modules::linear::joint::{Joint, Projection};
+    use furiosa_opt_kernels::modules::linear::{Linear, Sharded};
     use furiosa_opt_kernels::modules::lora::{GateUp, RANK, Term};
-    use furiosa_opt_kernels::modules::normalization::head::HeadNorm;
-    use furiosa_opt_kernels::modules::vision::Registers;
+    use furiosa_opt_kernels::modules::normalization::head::{HeadNorm, Replicated};
+    use furiosa_opt_kernels::modules::vision::{RegisterShape, Registers, Run};
     use furiosa_opt_kernels::tensor::memory::Visit;
     use furiosa_opt_kernels::tensor::quantization::{
         Activations, BlockScales, Cancelled, InputScales, Quantization, ScalePoint, Scaled,
@@ -766,11 +763,7 @@ mod tests {
                         0,
                         8,
                         Chip,
-                        HbmTensor<
-                            f32,
-                            Chip,
-                            m![{ Symbol<furiosa_opt_kernels::kernels::embedding::scatter::Run<8>> }, Hidden],
-                        >,
+                        HbmTensor<f32, Chip, m![{ Symbol<Run<8>> }, Hidden]>,
                         { RegisterShape::Batched(4) },
                     >,
                 >(plain(), &[("", &[1, 4, 128], FP32, Values)]),
@@ -863,7 +856,7 @@ mod tests {
                 0xad9c_918b_efcb_93e1,
             ),
         ];
-        let _ = (RANK, std::mem::size_of::<(GateUp<()>, Edge)>());
+        let _ = (RANK, std::mem::size_of::<(GateUp<()>, audio::Edge)>());
         let mut wrong = Vec::new();
         for (name, found, expected) in cases {
             match found {

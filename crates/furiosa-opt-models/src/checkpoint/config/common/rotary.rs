@@ -5,8 +5,7 @@
 //! `rope_scaling`. Two spellings of one value must agree.
 
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
-use furiosa_opt_kernels::kernels::activation::elementwise::multiply::Temperature;
-use furiosa_opt_kernels::kernels::rotary::PairFrequencies;
+use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Temperature};
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::{Map, Value};

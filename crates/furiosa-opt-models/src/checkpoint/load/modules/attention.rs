@@ -1,7 +1,7 @@
 //! [`Load`] implementation for a joint query, key and value projection.
 
-use furiosa_opt_kernels::kernels::attention::full::Joint;
-use furiosa_opt_kernels::modules::linear::{Linear, joint};
+use furiosa_opt_kernels::modules::linear::Linear;
+use furiosa_opt_kernels::modules::linear::joint::{Joint, Projection};
 use furiosa_opt_kernels::modules::rotary::Rotary;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
@@ -45,7 +45,7 @@ fn joint_qkv<In: AxisName, W: AxisName, Chips: M, Head: AxisName, Rotated: AxisN
 
 /// Projects every row on each chip, so each takes all heads.
 impl<In: AxisName, W: AxisName, Chips: M + 'static, T, Head: AxisName, Rotated: AxisName> Load
-    for joint::Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
+    for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated>
 where
     Linear<In, Joint<W>, Chips, T>:
         Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,

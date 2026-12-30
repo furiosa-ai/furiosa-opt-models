@@ -1,6 +1,6 @@
 use crate::Module;
 use crate::functional::attention::full;
-use crate::functional::attention::full::Joint;
+pub use crate::functional::attention::full::Joint;
 use crate::modules::linear::Linear;
 use crate::tensor::memory::Transfer;
 use core::borrow::Borrow;

@@ -8,15 +8,13 @@ use crate::models::decoder::{Limits, cache};
 use crate::models::{submit, viewed};
 use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::kernels::attention::full::paged::{
-    self, Items, ReachRows, Tiling, Waves, WideTime128,
-};
-use furiosa_opt_kernels::kernels::rotary::Rotation;
+use furiosa_opt_kernels::models::decoder::mistral::Head;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
-    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, ForCausalLM, Input, LocalKvHeads, MaxRows,
-    THETA, Tokens, Wide,
+    AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, DecodeItems, ForCausalLM, Input, MaxRows,
+    THETA, Tokens, Wide, pack,
 };
-use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
+use furiosa_opt_kernels::models::decoder::{ItemPacking, Tiling};
+use furiosa_opt_kernels::modules::rotary::Rotation;
 use furiosa_opt_kernels::tensor::cache::Block;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -79,10 +77,11 @@ impl Work {
     }
 }
 
-type Packing = paged::Packing<f8e4m3>;
-
 /// The work items of `rows`, each a launch row's cached positions and its request's blocks.
-fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling) -> Packing {
+fn items<'a>(
+    rows: impl IntoIterator<Item = (usize, &'a [u32])>,
+    tiling: Tiling,
+) -> ItemPacking<f8e4m3> {
     let (mut segments, mut ids) = (Vec::new(), Vec::<i32>::new());
     for (row, (cached, blocks)) in rows.into_iter().enumerate() {
         let blocks = &blocks[..(cached + 1).div_ceil(Block::SIZE)];
@@ -90,9 +89,7 @@ fn items<'a>(rows: impl IntoIterator<Item = (usize, &'a [u32])>, tiling: Tiling)
         ids.extend(blocks.iter().map(|&id| id as i32));
         ids.resize(ids.len().next_multiple_of(RUN), 0);
     }
-    Packing::new_records::<LocalKvHeads, Groups, Head, Waves<64>, ReachRows<Wide>, WideTime128>(
-        &segments, &ids, tiling,
-    )
+    pack(&segments, &ids, tiling)
 }
 
 /// The launch of `work`.
@@ -173,7 +170,7 @@ fn bind(tokens: &HbmBuffer, views: &mut dyn Iterator<Item = HbmBuffer>) -> Resul
             blocks: alias(&next()?, ..)?,
             positions: alias(&next()?, ..)?,
         },
-        items: Items::bind(next)?,
+        items: DecodeItems::bind(next)?,
     })
 }
 

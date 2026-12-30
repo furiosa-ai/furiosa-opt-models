@@ -13,9 +13,8 @@
 use super::embeddings::Chips;
 use crate::Module;
 use crate::functional::convolution;
-use crate::functional::convolution::frames::{
-    Doubled, Edge, Factor, Phase, Scaled, Span, Stereo, Zero,
-};
+use crate::functional::convolution::frames::{Doubled, Factor, Phase, Scaled, Zero};
+pub use crate::functional::convolution::frames::{Edge, FrameRows, Frames, LEAD, Span, Stereo};
 use crate::functional::convolution::transpose::{Half, Phased, Quad, Three};
 use crate::functional::convolution::{Produced, Reach, Split, transpose};
 use crate::models::diffusion::minimax_h3::audio::latent::Lift;

@@ -27,7 +27,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 pub use input::{Hidden, Parts};
 use parameters::Bf16Rounded;
-pub use rotation::{Context, LayerContext};
+pub use rotation::{Context, LayerContext, Rotation, Span};
 
 pub mod input;
 pub mod parameters;

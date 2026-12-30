@@ -9,7 +9,6 @@ use crate::checkpoint::tree::{
     upload,
 };
 use crate::models::forward;
-use furiosa_opt_kernels::kernels::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::Chips, geometry::DEFAULT_MAX_TEXT, text,
 };
@@ -20,7 +19,7 @@ use std::sync::Arc;
 
 pub(crate) use parameters::{Delta, Parameters};
 use text::request::Prepared as HostPrompt;
-use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens};
+use text::request::{ChunkRows, DiagonalMask, HiddenChunk, RotationTable, Tokens, diagonal_mask};
 
 mod budget;
 mod parameters;

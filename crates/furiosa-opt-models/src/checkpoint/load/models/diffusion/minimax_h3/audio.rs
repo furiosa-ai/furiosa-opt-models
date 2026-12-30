@@ -6,7 +6,7 @@ mod waveform;
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::kernels::convolution::frames::Edge;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::Edge;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::input::{
     BiasLayout, C1024, Folded, K7, Layout,
 };

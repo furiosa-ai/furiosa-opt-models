@@ -8,6 +8,7 @@
 //! return FP32 results.
 
 use crate::functional::collective::ChipMap;
+pub use crate::functional::embedding::gather::RowStorage;
 use crate::functional::linear::modulation;
 use crate::models::diffusion::minimax_h3::final_norm::FinalNorm;
 use crate::models::diffusion::minimax_h3::split;

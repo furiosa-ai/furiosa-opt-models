@@ -13,14 +13,10 @@ pub(crate) mod muse_glimmer;
 pub(crate) mod qwen3;
 
 use super::{Refusal, fixed};
-use furiosa_opt_kernels::kernels::attention::gqa;
-use furiosa_opt_std::prelude::AxisName;
+use furiosa_opt_kernels::models::decoder::rows::KEYS;
 use serde::Deserialize;
 
 const LAYERS: [&str; 2] = ["sliding_attention", "full_attention"];
-
-/// The keys one cache window holds.
-const KEYS: usize = gqa::Cache::SIZE;
 
 /// The fields that decoders of two attention groups read.
 #[derive(Deserialize)]

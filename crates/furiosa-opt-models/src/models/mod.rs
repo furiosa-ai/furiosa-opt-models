@@ -113,24 +113,19 @@ impl AsRef<Self> for Options {
 mod tests {
     use super::forward;
     use furiosa_opt_kernels::Module;
-    use furiosa_opt_kernels::primitives::{Transport, contramap};
     use furiosa_opt_std::prelude::*;
 
     type Scalar = HbmTensor<f32, m![1], m![1]>;
 
-    /// Returns a copy of its input; its call also reads an env and borrows a state.
+    /// Returns a scalar; its call reads an input and an env and borrows a state.
     #[derive(DeviceSend)]
     struct Echo;
 
     impl<'a> Module<(&'a Scalar, &'a Scalar, &'a mut Scalar)> for Echo {
         type Output = Scalar;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            (input, _, _): (&'a Scalar, &'a Scalar, &'a mut Scalar),
-        ) -> Scalar {
-            contramap::<Self::Output, { Transport::Tdma }, (), _>(device, input)
+        fn forward(&self, _: &mut Device, _: (&'a Scalar, &'a Scalar, &'a mut Scalar)) -> Scalar {
+            HbmTensor::new()
         }
     }
 

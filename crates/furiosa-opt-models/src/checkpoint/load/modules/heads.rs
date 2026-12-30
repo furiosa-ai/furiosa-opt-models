@@ -5,7 +5,7 @@ use crate::Error;
 use crate::checkpoint::config::common::classifier::Tokens;
 use crate::checkpoint::load::{HostReader, RawReader, Target, padded};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::kernels::linear::affine::COLUMNS;
+use furiosa_opt_kernels::models::decoder::COLUMNS;
 use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
 use furiosa_opt_kernels::modules::linear::Affine;
 use furiosa_opt_kernels::tensor::memory::Memory;

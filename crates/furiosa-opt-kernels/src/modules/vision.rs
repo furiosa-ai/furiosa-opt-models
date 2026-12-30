@@ -1,7 +1,7 @@
 //! Patch embeddings and learned-query pooling shared by vision encoders.
 use crate::Module;
 use crate::functional::embedding::scatter;
-use crate::functional::embedding::scatter::{RegisterShape, Run};
+pub use crate::functional::embedding::scatter::{RegisterShape, Run};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

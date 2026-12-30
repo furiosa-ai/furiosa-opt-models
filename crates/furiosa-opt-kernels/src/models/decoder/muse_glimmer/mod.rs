@@ -4,7 +4,7 @@
 
 use super::gemma4::Layers;
 use crate::Module;
-use crate::functional::attention::geometry::{QueryGroups, QueryWidth};
+use crate::functional::attention::geometry::QueryGroups;
 use crate::functional::attention::{Strategy, geometry};
 use crate::functional::normalization::Centered;
 use crate::functional::rotary::Rotation;
@@ -51,6 +51,10 @@ axes![
 ];
 
 pub type Hidden = geometry::Hidden<6656>;
+pub type QueryWidth = geometry::QueryWidth<4096>;
+
+/// Rows that attend together at most.
+pub type Pass = Sixteen;
 
 /// Layers whose rows attend [`WINDOW`] positions, and those that attend all of them.
 pub const SLIDING: usize = 39;
@@ -173,7 +177,7 @@ type Layer<Position> = SandwichNorm<
         attention::Cached<
             NormalizedQkv<
                 Projection<
-                    Heads<Queries, QueryWidth<4096>>,
+                    Heads<Queries, QueryWidth>,
                     Heads<KvHeads, KvWidth>,
                     Heads<KvHeads, KvWidth>,
                 >,
@@ -190,11 +194,11 @@ type Layer<Position> = SandwichNorm<
                     { Strategy::Windows },
                 >,
             >,
-            Reshape<m![Capacity, { Symbol<QueryWidth<4096>> }]>,
+            Reshape<m![Capacity, QueryWidth]>,
         >,
-        ActivatedGate<Linear<Hidden, QueryWidth<4096>>, Sigmoid>,
+        ActivatedGate<Linear<Hidden, QueryWidth>, Sigmoid>,
         Multiply,
-        Linear<QueryWidth<4096>, Hidden>,
+        Linear<QueryWidth, Hidden>,
     >,
     Glu<
         Linear<Hidden, Intermediate>,
@@ -279,7 +283,7 @@ impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for ForCausalLM {
 #[derive(DeviceSend)]
 pub struct Input {
     pub rows: rows::Input<Rotation<Head, Chip, Batch>, SlidingWindows, FullWindows, Batch>,
-    pub longest: [HbmTensor<i32, Chip, m![Batch / Sixteen]>; 2],
+    pub longest: [HbmTensor<i32, Chip, m![Batch / Pass]>; 2],
 }
 
 /// The sliding layers' caches and the full ones', each in layer order.

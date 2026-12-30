@@ -3,7 +3,7 @@
 use super::Linear;
 use crate::Module;
 use crate::functional::linear::grouped;
-use crate::functional::linear::grouped::{Grouped, Layout};
+pub use crate::functional::linear::grouped::{Chunk, Grouped, Layout};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Memory;
 use core::borrow::Borrow;

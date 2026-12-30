@@ -16,8 +16,9 @@ use super::{Cache, Input, Keep, Limits, Mask, Position, Sequence};
 use crate::Error;
 use crate::models;
 use crate::tensor::{Dtype, Rows, Tensor, copy_buffers, device, host};
-use furiosa_opt_kernels::kernels::attention::full::paged::{self, chunks};
-use furiosa_opt_kernels::models::decoder::{self, Config, FIELDS, Head, KvHeads, Rank, Tiling};
+use furiosa_opt_kernels::models::decoder::{
+    self, ChunkPacking, Config, FIELDS, Head, ItemPacking, KvHeads, Rank, Tiling,
+};
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, ops::Range};
@@ -441,8 +442,7 @@ impl<'a> Packed<'a> {
             true => Tiling::Fixed,
             false => Tiling::Adaptive,
         };
-        let items =
-            paged::Packing::new::<KvHeads, G, Head, Waves, Reach>(&segments, &history, tiling);
+        let items = ItemPacking::new::<KvHeads, G, Head, Waves, Reach>(&segments, &history, tiling);
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = self.selected()?;
         let count = int(selected.len())?;
@@ -522,9 +522,9 @@ impl<'a> Packed<'a> {
         &self,
         cache: usize,
         batch_invariant: bool,
-    ) -> Result<chunks::Packing<W>, Error> {
+    ) -> Result<ChunkPacking<W>, Error> {
         let stride = Blocks::<KvHeads, Head>::BLOCK_BYTES;
-        let mut plan = chunks::Packing::new::<Sequences>();
+        let mut plan = ChunkPacking::new::<Sequences>();
         let (tile, entries) = (
             plan.lanes.len() / Sequences::SIZE,
             plan.tables.len() / Sequences::SIZE,

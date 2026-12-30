@@ -4,9 +4,9 @@
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::kernels::convolution::Coefficients;
-use furiosa_opt_kernels::kernels::convolution::transpose::Coefficients as TransposeCoefficients;
-use furiosa_opt_kernels::modules::convolution::{Convolution, ConvolutionTranspose};
+use furiosa_opt_kernels::modules::convolution::{
+    Coefficients, Convolution, ConvolutionTranspose, TransposeCoefficients,
+};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

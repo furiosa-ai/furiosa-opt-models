@@ -3,8 +3,7 @@
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Target, padded};
 use crate::checkpoint::{Children, Load, Loader};
-use furiosa_opt_kernels::kernels::linear::modulation::ShiftScale;
-use furiosa_opt_kernels::modules::diffusion::{Adaptive, HeadModulation};
+use furiosa_opt_kernels::modules::diffusion::{Adaptive, HeadModulation, ShiftScale};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

@@ -11,9 +11,8 @@ use crate::Error;
 use crate::checkpoint::tree::{borrow, download, load_device, overwrite, replace};
 use crate::checkpoint::{Delta, Staged};
 use crate::models::forward;
-use furiosa_opt_kernels::kernels::attention::{flash::Span, single};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
-    HeadWidth, Patch as PixelChannels, Rows as TileRows,
+    HeadWidth, Patch as PixelChannels, Rotation, Rows as TileRows, Span,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -221,7 +220,7 @@ fn load_context(device: &mut Device) -> Result<video::Context, Error> {
     let high = load_device(&replicate(table(high)), device)?;
     let visible = load_device(&visible, device)?;
     Ok(video::Context {
-        rotation: single::Rotation { low, high },
+        rotation: Rotation { low, high },
         visible,
     })
 }

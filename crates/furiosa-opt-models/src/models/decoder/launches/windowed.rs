@@ -9,13 +9,10 @@ use crate::models::decoder::{Limits, cache};
 use crate::models::{submit, viewed};
 use crate::tensor::{Tensor, alias, host};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::kernels::attention::gqa;
-use furiosa_opt_kernels::kernels::attention::table::PADDING_BIAS;
-use furiosa_opt_kernels::kernels::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::models::decoder::gemma4::{self, Gemma4ForCausalLM, Layers};
-use furiosa_opt_kernels::models::decoder::rows::{self, Reads};
-use furiosa_opt_kernels::models::decoder::{BlockIndex, muse_glimmer};
-use furiosa_opt_kernels::primitives::layout::Sixteen;
+use furiosa_opt_kernels::models::decoder::rows::{self, KEYS, Reads};
+use furiosa_opt_kernels::models::decoder::{BlockIndex, PADDING_BIAS, muse_glimmer};
+use furiosa_opt_kernels::modules::rotary::{PairFrequencies, Rotation};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
@@ -41,7 +38,7 @@ fn reads<K: AxisName, H: AxisName, W: AxisName, R: AxisName>(
     rows: &[(usize, &[u32])],
     window: usize,
 ) -> [Array; 5] {
-    let (blocks, keys) = (W::SIZE * BlockIndex::SIZE, W::SIZE * gqa::Cache::SIZE);
+    let (blocks, keys) = (W::SIZE * BlockIndex::SIZE, W::SIZE * KEYS);
     let block = |id: u32| (id as usize * Blocks::<K, H>::BLOCK_BYTES) as i32;
     let count = held::<R>(rows.len());
     let mut slots = vec![0; count];
@@ -196,7 +193,7 @@ group!(
 fn limits<Sliding: Group, Full: Group, const S: usize, const F: usize>() -> Limits {
     let (sliding, full) = Layers::<[(); S], [(); F]>::POSITIONS;
     Limits {
-        window: Full::Windows::SIZE * gqa::Cache::SIZE,
+        window: Full::Windows::SIZE * KEYS,
         rows: ROWS,
         prompt_slots: None,
         cache: vec![Sliding::spec(&sliding), Full::spec(&full)],
@@ -338,9 +335,11 @@ where
         let mut launches =
             stage::<MuseSliding, MuseFull, muse_glimmer::Batch>(packed, &[pairs.pairs()]);
         for launch in &mut launches {
-            launch
-                .arrays
-                .extend(passes::<muse_glimmer::Batch, Sixteen, Sixteen>(launch));
+            launch.arrays.extend(passes::<
+                muse_glimmer::Batch,
+                muse_glimmer::Pass,
+                muse_glimmer::Pass,
+            >(launch));
         }
         packed.launches(launches)
     }
@@ -453,10 +452,10 @@ mod tests {
                     .map(|(values, _)| values);
             let row = |values: &[i32]| values[values.len() / Capacity::SIZE..].to_vec();
             let (table, lengths, bias) = (row(&table), row(&lengths), row(&bias));
-            let seen: Vec<usize> = (0..SlidingWindows::SIZE * gqa::Cache::SIZE)
+            let seen: Vec<usize> = (0..SlidingWindows::SIZE * KEYS)
                 .filter(|&key| bias[key] == 0)
                 .map(|key| {
-                    let (window, block) = (key / gqa::Cache::SIZE, key / Block::SIZE);
+                    let (window, block) = (key / KEYS, key / Block::SIZE);
                     assert!(window as i32 <= rest[1]);
                     assert!(((block % BlockIndex::SIZE) as i32) < lengths[window]);
                     let id = (table[block] / stride) as usize;
@@ -485,8 +484,11 @@ mod tests {
                 assert_eq!(values.len() * Batch::SIZE, words * count);
             }
             let mut expected = vec![0; Batch::SIZE / PASS];
-            expected[last] = (WINDOW / gqa::Cache::SIZE) as i32 - 1;
-            assert_eq!(longest::<Batch, Sixteen>(&arrays[4].0).0, expected);
+            expected[last] = (WINDOW / KEYS) as i32 - 1;
+            assert_eq!(
+                longest::<Batch, muse_glimmer::Pass>(&arrays[4].0).0,
+                expected
+            );
         }
     }
 

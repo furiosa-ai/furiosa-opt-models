@@ -4,12 +4,10 @@ use crate::Error;
 use crate::checkpoint::View;
 use crate::checkpoint::config::{Refusal, fixed, parse, positive};
 use crate::checkpoint::pipeline::{self, Component, INDEX};
-use furiosa_opt_kernels::kernels::attention::flash;
-use furiosa_opt_kernels::kernels::convolution::frames::Stereo;
-use furiosa_opt_kernels::kernels::linear::modulation;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     audio, denoiser, embeddings, split, text, transformer, video,
 };
+use furiosa_opt_kernels::modules::diffusion::{Modulations, ShiftScale};
 use furiosa_opt_std::prelude::AxisName;
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,7 +138,7 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
         (
             "attention_head_dim",
             read.attention_head_dim,
-            flash::Head::SIZE,
+            transformer::Head::SIZE,
         ),
         (
             "ffn_hidden_size",
@@ -172,12 +170,12 @@ fn transformer(config: &Value) -> Result<f32, Refusal> {
         (
             "adaln_out_features",
             read.adaln_out_features,
-            <modulation::Modulations<embeddings::Width>>::SIZE,
+            <Modulations<embeddings::Width>>::SIZE,
         ),
         (
             "final_adaln_out_features",
             read.final_adaln_out_features,
-            <modulation::ShiftScale<embeddings::Width>>::SIZE,
+            <ShiftScale<embeddings::Width>>::SIZE,
         ),
         ("rope_inv_freq_len", read.rope_inv_freq_len, 16),
     ] {
@@ -385,7 +383,7 @@ fn audio(config: &Value) -> Result<Statistics<32>, Refusal> {
         embeddings::Latent::SIZE,
     )?;
     fixed("sample_rate", read.sample_rate, 32_000)?;
-    fixed("output_channel", read.output_channel, Stereo::SIZE)?;
+    fixed("output_channel", read.output_channel, audio::Stereo::SIZE)?;
     Statistics::read(config)
 }
 

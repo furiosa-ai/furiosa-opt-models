@@ -22,7 +22,7 @@ pub mod lerp {
 
 pub mod multiply {
     pub(crate) use crate::kernels::activation::elementwise::multiply::mul_scalar;
-    pub use crate::kernels::activation::elementwise::multiply::{mul, mul_rows};
+    pub use crate::kernels::activation::elementwise::multiply::{Temperature, mul, mul_rows};
 }
 
 pub mod rescale {

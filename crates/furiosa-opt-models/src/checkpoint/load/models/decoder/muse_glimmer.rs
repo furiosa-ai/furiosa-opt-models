@@ -76,11 +76,10 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Stored, Transfer, load_at};
     use crate::tensor::Tensor;
     use crate::{Dtype, Error};
-    use furiosa_opt_kernels::kernels::attention::geometry::QueryWidth;
     use furiosa_opt_kernels::models::decoder::gemma4::Layers;
     use furiosa_opt_kernels::models::decoder::muse_glimmer;
     use furiosa_opt_kernels::models::decoder::muse_glimmer::{
-        Hidden, Intermediate, KvWidth, Vocabulary,
+        Hidden, Intermediate, KvWidth, QueryWidth, Vocabulary,
     };
     use furiosa_opt_kernels::tensor::Chip;
     use furiosa_opt_std::prelude::*;
@@ -90,7 +89,7 @@ mod tests {
     fn stored() -> BTreeMap<String, Tensor<crate::tensor::host::Storage>> {
         const HIDDEN: usize = Hidden::SIZE;
         const INNER: usize = Intermediate::SIZE;
-        const WIDTH: usize = QueryWidth::<4096>::SIZE;
+        const WIDTH: usize = QueryWidth::SIZE;
         let zeros = |dtype: Dtype, shape: &[usize]| {
             let bytes = vec![0; dtype.size() * shape.iter().product::<usize>()];
             Tensor::<crate::tensor::host::Storage>::from_bytes(bytes, shape.to_vec(), dtype)

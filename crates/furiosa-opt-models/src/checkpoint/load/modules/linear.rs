@@ -2,9 +2,8 @@
 
 use std::marker::PhantomData;
 
-use furiosa_opt_kernels::kernels::linear::grouped::{self, Chunk, Grouped};
-use furiosa_opt_kernels::kernels::linear::sharded::Sharded;
-use furiosa_opt_kernels::modules::linear::{Affine, Linear};
+use furiosa_opt_kernels::modules::linear::grouped::{self, Chunk, Grouped};
+use furiosa_opt_kernels::modules::linear::{Affine, Linear, Sharded};
 use furiosa_opt_kernels::tensor::Parameter;
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;

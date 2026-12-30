@@ -6,7 +6,8 @@
 use super::embeddings::{EPSILON, Width};
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::{Flash, Strategy, flash, full, geometry};
+pub use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
+use crate::functional::attention::{Flash, Strategy, full, geometry};
 use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::dot_product::Attention;
@@ -81,7 +82,7 @@ pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
     attention::Positioned<
         attention::NormalizedQkv<
-            Projection<Dense<W, full::Joint<A>, X>, flash::Head, Unrotated>,
+            Projection<Dense<W, full::Joint<A>, X>, Head, Unrotated>,
             HeadNorm<Unrotated, X>,
             HeadNorm<Unrotated, X>,
         >,
@@ -99,9 +100,9 @@ pub type RefinerFeedForward<W = Width, F = Expanded, X = Dram> =
 
 /// The gain is FP32, reordered with Q/K, and epsilon is generated on every chip during loading.
 pub type HeadNorm<R = Rotated, X = Dram> = head::HeadNorm<
-    flash::Head,
+    Head,
     Chips,
-    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<flash::Head> }]>,
+    <X as Memory>::Tensor<f32, Chips, m![{ Symbol<Head> }]>,
     <X as Memory>::Tensor<f32, Chips, m![1]>,
     EPSILON,
     R,
@@ -113,7 +114,7 @@ pub type Norm<W = Width, X = Dram> =
 pub type Dense<I, O, X = Dram> = Linear<I, O, Chips, <X as Memory>::Tensor<bf16, Chips, m![O, I]>>;
 
 /// Score multiplier fixed by the 128-feature heads.
-pub const SCALE: usize = geometry::scale(flash::Head::SIZE);
+pub const SCALE: usize = geometry::scale(Head::SIZE);
 pub(super) const REFINER_DEPTH: usize = 2;
 
 axes![
@@ -130,7 +131,7 @@ pub struct Heads<W>(PhantomData<W>);
 impl<W: AxisName> AxisName for Heads<W> {
     const NAME: Ident = Ident::new("Heads");
     const SIZE: usize = {
-        assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(flash::Head::SIZE));
-        W::SIZE / flash::Head::SIZE
+        assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE));
+        W::SIZE / Head::SIZE
     };
 }

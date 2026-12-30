@@ -6,12 +6,10 @@ use crate::checkpoint::config::{Refusal, fixed};
 use crate::checkpoint::load::quantization::nvfp4;
 use crate::checkpoint::tree::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::kernels::rotary;
-use furiosa_opt_kernels::kernels::rotary::group::{InputHalf, OutputHalf};
 use furiosa_opt_kernels::models::decoder::{
     Config, ForCausalLM, Head, HeadNorm, Positions, Rotations,
 };
-use furiosa_opt_kernels::modules::rotary::SplitHalf;
+use furiosa_opt_kernels::modules::rotary::{InputHalf, OutputHalf, Row, SplitHalf};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -93,7 +91,7 @@ fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
 /// The table a load reads for dimensions `C`.
 type Table<const C: Config> = m![
     { Symbol<Rotations<C>> },
-    { Symbol<rotary::Row<Head>> },
+    { Symbol<Row<Head>> },
     OutputHalf,
     InputHalf
 ];

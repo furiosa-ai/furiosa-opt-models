@@ -7,12 +7,10 @@ use crate::checkpoint::tree::borrow;
 use crate::models::forward;
 use crate::tensor::alias;
 use crate::{Error, Tensor};
-use furiosa_opt_kernels::kernels::attention::flash;
-use furiosa_opt_kernels::kernels::embedding::gather::RowStorage;
-use furiosa_opt_kernels::kernels::shape::packed::Span;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
-    embeddings::{self, Chips, Condition as Encoded, Width},
+    embeddings::{self, Chips, Condition as Encoded, RowStorage, Width},
+    geometry::PromptRows,
     transformer,
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
@@ -25,12 +23,11 @@ type Layer<X = Dram> =
     transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, X>;
 type Norm<X = Dram> = transformer::Norm<Width, X>;
 type RefinerKeys = Rows<3>;
-type PromptRows = Symbol<Span<DEFAULT_MAX_TEXT, DEFAULT_MAX_TEXT>>;
 type Hidden = HbmTensor<bf16, Chips, m![{ PromptRows }, Width]>;
 type EncodedRow = HbmTensor<bf16, Chips, m![Encoded]>;
 type Offsets = HbmTensor<i32, Chips, m![{ PromptRows }]>;
-type Visible = flash::Visible<RefinerKeys, Chips>;
-type KeyCount = flash::KeyCount<RefinerKeys, Chips>;
+type Visible = transformer::Visible<RefinerKeys, Chips>;
+type KeyCount = transformer::KeyCount<RefinerKeys, Chips>;
 
 /// Primes the projection, refiner-layer and final-norm entries on `device`.
 pub(super) fn prime(device: &Device) -> Result<(), Error> {
@@ -143,10 +140,10 @@ impl TextInputs {
         let offsets = (0..DEFAULT_MAX_TEXT).map(|row| (row.min(tokens) * BYTES) as i32);
         let offsets = HostTensor::<i32, m![{ PromptRows }]>::from_vec(offsets);
         let offsets = offsets.to_hbm(&mut device.pdma).await?;
-        let keys = RefinerKeys::SIZE * flash::Span::SIZE;
+        let keys = RefinerKeys::SIZE * transformer::Span::SIZE;
         let visible = (0..keys).map(|row| bf16::from_f32(if row < tokens { 1. } else { 0. }));
         let visible =
-            HostTensor::<bf16, m![{ Symbol<RefinerKeys> }, { Symbol<flash::Span> }]>::from_vec(
+            HostTensor::<bf16, m![{ Symbol<RefinerKeys> }, { Symbol<transformer::Span> }]>::from_vec(
                 visible,
             );
         let visible = visible.to_hbm(&mut device.pdma).await?;
