@@ -8,8 +8,8 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
+from furiosa_opt_vllm.decoder.causal import draw
 from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls, prompt_prefix
-from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
 

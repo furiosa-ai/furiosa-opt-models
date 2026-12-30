@@ -7,7 +7,9 @@ from typing import NamedTuple, final
 
 import pytest
 import torch
-from tests.integrations.reference import GreedyCache, Reference
+from tests.integrations.greedy import GreedyCache
+from tests.integrations.quantization import quantize_nvfp4
+from tests.integrations.reference import Reference
 
 
 def test_quantize_nvfp4_matches_vllm() -> None:
@@ -107,7 +109,7 @@ def test_quantize_nvfp4_matches_vllm() -> None:
         ),
     ]
     for rows, global_scale in cases:
-        actual_codes, actual_scales = Reference.quantize_nvfp4(rows, global_scale, 16)
+        actual_codes, actual_scales = quantize_nvfp4(rows, global_scale, 16)
         expected_codes, expected_scales = ref_nvfp4_quant(rows, global_scale, 16)
         assert torch.equal(actual_codes.view(torch.int32), expected_codes.view(torch.int32))
         assert torch.equal(actual_scales.view(torch.int32), expected_scales.view(torch.int32))

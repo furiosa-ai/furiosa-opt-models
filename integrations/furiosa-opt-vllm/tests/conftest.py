@@ -5,7 +5,6 @@ This conftest provides that scoped entry point while support stays explicitly im
 """
 
 from support import (  # noqa: F401
-    adapters,
     flags,
     options,
     platform_env,
@@ -20,5 +19,6 @@ from support import (  # noqa: F401
     serving,
     tokenizer,
 )
+from support.lora import adapters  # noqa: F401
 
 pytest_plugins = ["tests.integrations.conftest"]

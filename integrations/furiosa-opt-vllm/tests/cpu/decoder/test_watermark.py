@@ -10,7 +10,7 @@ from typing import Final, Literal, Required, TypedDict
 import numpy as np
 import pytest
 import torch
-from test_sampling import admitted, scheduled
+from support.batches import admitted, scheduled
 from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode

@@ -34,7 +34,7 @@ from typing_extensions import override
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.config import refuse
 from furiosa_opt_sglang.decoder.cache import Cache
-from furiosa_opt_sglang.decoder.config import HOST_TIER
+from furiosa_opt_sglang.decoder.config.cache import HOST_TIER
 
 if TYPE_CHECKING:
     from threading import Event

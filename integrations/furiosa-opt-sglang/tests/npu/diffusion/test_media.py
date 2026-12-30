@@ -7,7 +7,8 @@ from typing import Final
 
 import pytest
 from tests.integrations import media
-from tests.integrations.conftest import INVENTORY, Device
+from tests.integrations.device import Device
+from tests.integrations.inventory import INVENTORY
 
 from furiosa_opt_sglang.diffusion.inputs import CHIPS
 
@@ -17,8 +18,8 @@ pytestmark = pytest.mark.checkpoint(id=MODEL, source="local")
 
 
 def test_t2va_generation(checkpoint: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    entry = INVENTORY.entry(MODEL)
-    expected = entry["media"]
+    generation = INVENTORY.generation(MODEL)
+    expected = generation["media"]
     monkeypatch.setenv("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
     monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "furiosa_opt_sglang.diffusion")
 
@@ -32,7 +33,7 @@ def test_t2va_generation(checkpoint: Path, monkeypatch: pytest.MonkeyPatch) -> N
             batching_max_size=1,
         )
         try:
-            result = generator.generate(dict(entry["request"]))
+            result = generator.generate(dict(generation["request"]))
         finally:
             generator.shutdown()
     assert result is not None

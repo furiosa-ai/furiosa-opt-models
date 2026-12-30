@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 import pytest
-from tests.integrations.conftest import INVENTORY, REPO_ROOT, Device
+from tests.integrations.device import Device
+from tests.integrations.inventory import INVENTORY, REPO_ROOT
 
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "amd/PARD-Qwen3-0.6B"
@@ -41,8 +42,8 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Source
-    from furiosa_opt_sglang.decoder.config import DRAFT_PLACEMENT_ENV, DraftPlacement
-    from furiosa_opt_sglang.decoder.runner import Decoder
+    from furiosa_opt_sglang.decoder.config.drafting import DRAFT_PLACEMENT_ENV, DraftPlacement
+    from furiosa_opt_sglang.decoder.model import Decoder
     from furiosa_opt_sglang.decoder.speculative import Decoding
     from furiosa_opt_sglang.decoder.speculative import drafter as drafting
     from furiosa_opt_sglang.decoder.speculative.drafter import Drafter

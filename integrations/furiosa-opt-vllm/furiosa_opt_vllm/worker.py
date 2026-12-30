@@ -29,7 +29,8 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from furiosa_opt_vllm import Refused
 from furiosa_opt_vllm.decoder.cache import LAYOUTS
-from furiosa_opt_vllm.decoder.runner import Causal, Pooling
+from furiosa_opt_vllm.decoder.causal import Causal
+from furiosa_opt_vllm.decoder.pooling import Pooling
 from furiosa_opt_vllm.decoder.speculative import Speculation
 from furiosa_opt_vllm.encoder.runner import Encoder
 

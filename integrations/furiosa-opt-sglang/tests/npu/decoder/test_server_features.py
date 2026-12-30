@@ -14,13 +14,8 @@ import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, install, served
-from test_server import chips as chips
-from test_server import plugin as plugin
-from test_server import server as serving
-from tests.integrations.conftest import INVENTORY, Session
-
-server = serving
+from serving import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, install, served
+from tests.integrations.inventory import INVENTORY, Session
 
 
 class Row(TypedDict):
@@ -97,7 +92,6 @@ DETERMINISTIC: Final = [
     "--max-running-requests",
     "16",
 ]
-
 
 POOLING: Final = EMBEDDING_WITNESS | {"flags": [*DETERMINISTIC, "--context-length", "2048"]}
 REQUEST: Final = [100, 101, 102, 103] * 25

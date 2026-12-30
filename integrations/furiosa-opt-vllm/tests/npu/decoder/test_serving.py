@@ -7,11 +7,11 @@ import json
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from support import post
-from tests.integrations.conftest import INVENTORY, Session
+from support.launch import post
+from tests.integrations.inventory import INVENTORY, Session
 
 if TYPE_CHECKING:
-    from tests.integrations.conftest import Row
+    from tests.integrations.inventory import Row
 
 TASK = "text"
 METRICS_WITNESS: Final = "Qwen/Qwen3-0.6B"

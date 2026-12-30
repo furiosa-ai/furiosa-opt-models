@@ -5,19 +5,15 @@ import json
 import shutil
 from collections.abc import Generator
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import pytest
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm
+from support.lora import MODEL, assert_peft_greedy, generate
+from tests.integrations.inventory import INVENTORY
 
 if TYPE_CHECKING:
     from vllm import LLM
-    from vllm.lora.request import LoRARequest
-
-MODEL = "Qwen/Qwen3-0.6B"
-PROMPT = "Explain briefly why the sky is blue."
-TOKENS = 8
 
 
 @pytest.fixture(scope="module")
@@ -36,42 +32,6 @@ def llm() -> Generator["LLM"]:
         max_num_seqs=4,
     ) as llm:
         yield llm
-
-
-def generate(llm: "LLM", requests: "list[LoRARequest | None]") -> list[list[int]]:
-    """The greedy tokens of `PROMPT` under each adapter, generated in one call."""
-    from vllm import SamplingParams
-
-    outputs = llm.generate(
-        [PROMPT] * len(requests),
-        SamplingParams(temperature=0, max_tokens=TOKENS, ignore_eos=True),
-        # vLLM serves a `None` entry with the base model, which its annotation omits.
-        lora_request=cast("list[LoRARequest]", requests),
-    )
-    return [list(output.outputs[0].token_ids) for output in outputs]
-
-
-def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
-    """Each of `tokens` is a greedy token of `PROMPT` and the tokens before it under Transformers
-    with `adapter` merged by PEFT, in FP32: its probability is at least 95% of the highest one's."""
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    reference = AutoModelForCausalLM.from_pretrained(
-        MODEL, revision=INVENTORY.revisions[MODEL], dtype=torch.float32
-    )
-    if adapter is not None:
-        reference = PeftModel.from_pretrained(reference, str(adapter)).merge_and_unload()
-    context = AutoTokenizer.from_pretrained(MODEL, revision=INVENTORY.revisions[MODEL])(
-        PROMPT, return_tensors="pt"
-    ).input_ids
-    with torch.inference_mode():
-        for token in tokens:
-            scores = reference(context).logits[0, -1]
-            # BF16 rounding can tie the two highest scores; compare the chosen probability.
-            assert (scores[token] - scores.max()).exp() >= 0.95, (adapter, tokens)
-            context = torch.cat([context, torch.tensor([[token]])], dim=-1)
 
 
 @pytest.mark.feature(name="LoRA")

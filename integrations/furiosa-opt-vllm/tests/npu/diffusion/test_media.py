@@ -7,7 +7,8 @@ from typing import Final
 
 import pytest
 from tests.integrations import media
-from tests.integrations.conftest import INVENTORY, Device
+from tests.integrations.device import Device
+from tests.integrations.inventory import INVENTORY
 
 from furiosa_opt_vllm.diffusion.inputs import CHIPS
 
@@ -20,8 +21,8 @@ def test_t2va_generation(checkpoint: Path, tmp_path: Path) -> None:
     from vllm_omni.entrypoints.omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    entry = INVENTORY.entry(MODEL)
-    request, expected = entry["request"], entry["media"]
+    generation = INVENTORY.generation(MODEL)
+    request, expected = generation["request"], generation["media"]
     sampling = OmniDiffusionSamplingParams(
         height=expected["height"],
         width=expected["width"],

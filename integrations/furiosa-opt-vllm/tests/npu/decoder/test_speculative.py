@@ -4,21 +4,21 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 import pytest
-from support import Options, leased_llm
-from tests.integrations.conftest import INVENTORY, Row, Session
+from support import Options
+from support.launch import leased_llm
+from support.metrics import ACCEPTED, DRAFTED, counter
+from tests.integrations.inventory import INVENTORY, Row, Session
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind
-from vllm.v1.metrics.reader import Counter
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
+
 TASK = "text"
 WITNESS: Final = "Qwen/Qwen3-0.6B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
-DRAFTED = "vllm:spec_decode_num_draft_tokens"
-ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
 
 
 def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
@@ -42,6 +42,7 @@ class Suffix(TypedDict):
 NGRAM: Final = Ngram(
     method="ngram", num_speculative_tokens=3, prompt_lookup_min=1, prompt_lookup_max=3
 )
+
 SUFFIX: Final = Suffix(method="suffix", num_speculative_tokens=3)
 
 # The tests of one drafter share the engine `llm` starts for it.
@@ -106,15 +107,6 @@ def llm(options: Options, drafter: Ngram | Suffix, _baseline: list[int]) -> Gene
         speculative_config=drafter,
     ) as llm:
         yield llm
-
-
-def counter(llm: LLM, name: str) -> float:
-    """vLLM's counter `name`, summed over its labels."""
-    return sum(
-        metric.value
-        for metric in llm.get_metrics()
-        if isinstance(metric, Counter) and metric.name == name
-    )
 
 
 @drafters

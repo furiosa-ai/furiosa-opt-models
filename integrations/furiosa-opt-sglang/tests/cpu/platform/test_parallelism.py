@@ -3,7 +3,7 @@ option, and serves a tensor degree from one scheduler that drives every chip, on
 replica."""
 
 import pytest
-from tests.integrations.conftest import INVENTORY
+from tests.integrations.inventory import INVENTORY
 
 MODEL = ["--model-path", "Qwen/Qwen3-1.7B", "--revision", INVENTORY.revisions["Qwen/Qwen3-1.7B"]]
 

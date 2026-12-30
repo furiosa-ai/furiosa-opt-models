@@ -7,16 +7,10 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-from support import (
-    chips_for_flags,
-    chips_for_options,
-    parse_flags,
-    parse_options,
-    prefix_caching_enabled,
-    stop,
-)
-from tests.integrations.conftest import INVENTORY, Row
+from support import parse_flags, parse_options, prefix_caching_enabled
+from support.launch import chips_for_flags, chips_for_options, stop
 from tests.integrations.features import Collector
+from tests.integrations.inventory import INVENTORY, Row
 
 
 @pytest.mark.parametrize(

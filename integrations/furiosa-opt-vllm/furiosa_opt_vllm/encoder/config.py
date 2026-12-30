@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypeVar
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, refusing
 from furiosa_opt_vllm.checkpoint import Source
-from furiosa_opt_vllm.decoder.config import online_quantization
+from furiosa_opt_vllm.decoder.config.online import online_quantization
 from furiosa_opt_vllm.encoder.inputs import adapter_for
 
 if TYPE_CHECKING:

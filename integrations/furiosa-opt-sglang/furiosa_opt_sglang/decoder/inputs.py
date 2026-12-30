@@ -23,7 +23,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder.cache import RELEASED
-from furiosa_opt_sglang.decoder.config import verify_ids
+from furiosa_opt_sglang.decoder.config.request import verify_ids
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from huggingface_hub import hf_hub_download
 from support import refused
-from tests.integrations.conftest import INVENTORY
+from tests.integrations.inventory import INVENTORY
 from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_models as engine

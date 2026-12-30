@@ -7,10 +7,8 @@ from urllib.error import HTTPError
 
 import pytest
 from pydantic import BaseModel, ConfigDict
-from test_server import Chips
-from test_server import chips as chips
-from test_server import plugin as plugin
-from tests.integrations.conftest import INVENTORY
+from serving import Chips
+from tests.integrations.inventory import INVENTORY
 
 CHECKPOINT = "Qwen/Qwen3-0.6B"
 

@@ -9,8 +9,9 @@ from typing import NoReturn, final
 
 import pytest
 
-from tests.integrations.conftest import REPO_ROOT, Session
-from tests.integrations.reference import GreedyCache, Reference
+from tests.integrations.greedy import GreedyCache
+from tests.integrations.inventory import REPO_ROOT, Session
+from tests.integrations.reference import Reference
 
 
 @final

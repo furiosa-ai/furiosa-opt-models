@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
     from furiosa_opt_sglang.decoder.inputs import Token
-    from furiosa_opt_sglang.decoder.runner import Decoder
+    from furiosa_opt_sglang.decoder.model import Decoder
 
 RELEASED: Final = (
     "the device memory this call reads is released: resume it, or reload the weights after a "

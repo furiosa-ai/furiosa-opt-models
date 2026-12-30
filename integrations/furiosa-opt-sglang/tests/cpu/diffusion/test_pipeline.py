@@ -14,7 +14,7 @@ import torch
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from tests.integrations.conftest import INVENTORY
+from tests.integrations.inventory import INVENTORY
 
 import furiosa_opt_sglang.diffusion  # noqa: F401
 from furiosa_opt_sglang import Refused
@@ -25,7 +25,7 @@ from furiosa_opt_sglang.diffusion.config import (
 )
 
 MODEL = "MiniMaxAI/MiniMax-H3"
-REQUEST = INVENTORY.entry(MODEL)["request"]
+REQUEST = INVENTORY.generation(MODEL)["request"]
 
 
 @pytest.fixture(autouse=True)

@@ -9,21 +9,15 @@ from __future__ import annotations
 
 import gc
 import os
-import socket
-import subprocess
-import time
-import urllib.request
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Generator
 from importlib import import_module
 from pathlib import Path
-from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Any, Final, Required, TypeVar
+from typing import TYPE_CHECKING, Required
 
 import pytest
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
-from tests.integrations.conftest import INVENTORY, Device, Row, Session
 from tests.integrations.features import FeatureTable
+from tests.integrations.inventory import INVENTORY, Row, Session
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -31,12 +25,10 @@ from typing_extensions import TypedDict
 from vllm.config.cache import CacheDType
 from vllm.config.model import ConvertOption, ModelDType, RunnerOption
 
-if TYPE_CHECKING:
-    from http.client import HTTPResponse
+from support.launch import JSON, serve
 
+if TYPE_CHECKING:
     from _pytest.mark.structures import ParameterSet
-    from pydantic import BaseModel
-    from vllm import LLM
     from vllm.engine.arg_utils import EngineArgs
 
     from furiosa_opt_vllm import Refused
@@ -60,10 +52,6 @@ class Options(TypedDict, total=False):
     language_model_only: bool
     max_model_len: int
     tensor_parallel_size: int
-
-
-# A flag's value, where it is JSON.
-JSON: Final = TypeAdapter[JsonValue](JsonValue)
 
 
 def pytest_sessionstart() -> None:
@@ -182,9 +170,6 @@ def parse_options(row: Row, flags: list[str]) -> Options:
     return TypeAdapter(Options).validate_python(arguments)
 
 
-Reply = TypeVar("Reply", bound="BaseModel")
-
-
 @pytest.fixture(scope="module")
 def serving() -> list[str]:
     """The `vllm serve` flags a module adds to its rows' documented ones."""
@@ -197,136 +182,6 @@ def server(row: Row, flags: list[str], serving: list[str]) -> Generator[str]:
     its own."""
     with serve([row["id"], "--revision", row["revision"], *flags, *serving]) as url:
         yield url
-
-
-def chips_for_options(options: Mapping[str, object]) -> int:
-    """Derive RNGD chip count from `LLM` options: `tp * dp` plus separate draft chips."""
-
-    def positive_int(value: object, default: int = 1) -> int:
-        if isinstance(value, bool):
-            return default
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            return int(value)
-        return default
-
-    tp = positive_int(options.get("tensor_parallel_size"), 1)
-    dp = positive_int(options.get("data_parallel_size"), 1)
-    draft = 0
-    spec = options.get("speculative_config")
-    if isinstance(spec, Mapping) and (spec.get("method") == "draft_model" or "model" in spec):
-        draft = positive_int(spec.get("draft_tensor_parallel_size"), 1)
-    return tp * dp + draft
-
-
-def chips_for_flags(arguments: Sequence[str]) -> int:
-    """Derive RNGD chip count from `vllm serve` CLI flags."""
-    parsed: dict[str, object] = {}
-    items = iter(arguments)
-    for token in items:
-        if token in ("-tp", "--tensor-parallel-size"):
-            parsed["tensor_parallel_size"] = next(items)
-        elif token.startswith("--tensor-parallel-size="):
-            parsed["tensor_parallel_size"] = token.split("=", 1)[1]
-        elif token in ("-dp", "--data-parallel-size"):
-            parsed["data_parallel_size"] = next(items)
-        elif token.startswith("--data-parallel-size="):
-            parsed["data_parallel_size"] = token.split("=", 1)[1]
-        elif token == "--speculative-config":
-            parsed["speculative_config"] = JSON.validate_json(next(items))
-        elif token.startswith("--speculative-config="):
-            parsed["speculative_config"] = JSON.validate_json(token.split("=", 1)[1])
-    return chips_for_options(parsed)
-
-
-@contextmanager
-def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
-    """Run `vllm.LLM` on dynamically leased RNGD chips and release them after shutdown."""
-    from vllm import LLM
-
-    with Device.open(chips_for_options(kwargs)) as device, device.bind():
-        llm: LLM | None = None
-        try:
-            llm = LLM(*args, **kwargs)
-            yield llm
-        finally:
-            if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
-            _ = gc.collect()
-
-
-@contextmanager
-def serve(arguments: list[str]) -> Generator[str]:
-    """The URL of `vllm serve` with `arguments`, on leased chips until its process tree exits."""
-    with Device.open(chips_for_flags(arguments)) as device:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port: int = probe.getsockname()[1]
-        # A group of its own reaches the engine core even when it outlives the server.
-        process = subprocess.Popen(
-            ["vllm", "serve", *arguments, "--port", str(port)],
-            process_group=0,
-            env=device.env(),
-        )
-        url = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 300
-
-        def ready() -> bool:
-            try:
-                response: HTTPResponse = urllib.request.urlopen(f"{url}/health", timeout=5)
-            except OSError:
-                return False
-            with response:
-                return response.status == 200
-
-        try:
-            while not ready():
-                assert process.poll() is None and time.monotonic() < deadline, (
-                    f"vllm serve did not start (exit={process.poll()})"
-                )
-                time.sleep(2)
-            yield url
-        finally:
-            stop(process, 60)
-
-
-def stop(process: subprocess.Popen[bytes], timeout: float) -> None:
-    """End `process` and the processes of its group: terminate them, kill those still running
-    `timeout` seconds later, and wait as long again for them."""
-    import psutil
-
-    def running() -> bool:
-        for member in psutil.process_iter():
-            with suppress(psutil.NoSuchProcess, ProcessLookupError):
-                if (
-                    os.getpgid(member.pid) == process.pid
-                    and member.status() != psutil.STATUS_ZOMBIE
-                ):
-                    return True
-        return False
-
-    for signal in (SIGTERM, SIGKILL):
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal)
-        deadline = time.monotonic() + timeout
-        while process.poll() is None or running():
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.2)
-        else:
-            return
-    raise TimeoutError(f"processes of group {process.pid} outlived SIGKILL by {timeout} s")
-
-
-def post(url: str, request: BaseModel, reply: type[Reply]) -> Reply:
-    """The server's answer to `request` posted to `url`, parsed as vLLM's `reply`."""
-    body = request.model_dump_json(exclude_unset=True).encode()
-    response: HTTPResponse = urllib.request.urlopen(
-        urllib.request.Request(url, body, {"Content-Type": "application/json"}), timeout=300
-    )
-    with response:
-        return reply.model_validate_json(response.read())
 
 
 @pytest.fixture(scope="module")
@@ -395,40 +250,3 @@ def refused(arguments: EngineArgs) -> Refused:
 def refusal(arguments: EngineArgs) -> str:
     """The option the platform refuses while vLLM configures `arguments`."""
     return refused(arguments).option
-
-
-@pytest.fixture(scope="module")
-def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """PEFT checkpoints of Qwen3-0.6B saved by PEFT: of rank 32, the adapter terms' rank, on every
-    attention and MLP projection, of rank 8 under rsLoRA on the attention projections, and of rank
-    4 on the query and output projections, whose larger scale keeps its update as large as the
-    others' on fewer modules.
-
-    Each factor is `0.02 * N(0, 1)`: its update changes the greedy tokens, while a much larger one
-    flattens the scores until BF16 rounding picks the token.
-    """
-    import torch
-    from huggingface_hub import snapshot_download
-    from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM
-
-    model = "Qwen/Qwen3-0.6B"
-    base = snapshot_download(model, revision=INVENTORY.revisions[model])
-    attention = ["q_proj", "k_proj", "v_proj", "o_proj"]
-    mlp = ["gate_proj", "up_proj", "down_proj"]
-    directory = tmp_path_factory.mktemp("adapters")
-    forms = {
-        # An update grows as alpha / r times sqrt(r): alpha 45 at rank 32 keeps rank 16's size.
-        "full": LoraConfig(r=32, lora_alpha=45, target_modules=attention + mlp),
-        "rslora": LoraConfig(r=8, lora_alpha=16, use_rslora=True, target_modules=attention),
-        "partial": LoraConfig(r=4, lora_alpha=32, target_modules=["q_proj", "o_proj"]),
-    }
-    for seed, (name, config) in enumerate(forms.items()):
-        model = get_peft_model(AutoModelForCausalLM.from_pretrained(base), config)
-        generator = torch.Generator().manual_seed(seed)
-        with torch.no_grad():
-            for parameter, value in model.named_parameters():
-                if ".lora_" in parameter:
-                    _ = value.copy_(0.02 * torch.randn(value.shape, generator=generator))
-        model.save_pretrained(str(directory / name))
-    return {name: directory / name for name in forms}

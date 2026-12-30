@@ -7,25 +7,27 @@ from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Final, Literal
 
 import pytest
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm
+from support.metrics import PREEMPTED, counter
+from tests.integrations.inventory import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, PoolingRequestOutput, RequestOutput, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind
-from vllm.v1.metrics.reader import Counter
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from vllm.logprobs import SampleLogprobs
 
+
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
 CONTEXT: Final = 512
 TOPICS: Final = ("the ocean", "volcanoes", "the history of Rome", "how compilers work")
+
 # Each prompt and its answer span most of a context.
 ANSWER: Final = 160
-PREEMPTED: Final = "vllm:num_preemptions"
+
 # vLLM selects V1 for ngram and suffix decoding and on a host without Triton, V2 otherwise.
 RUNNERS: Final = pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
 TOP: Final = 5
@@ -50,15 +52,6 @@ def start(*, blocks: int | None = None, budget: int = 64) -> AbstractContextMana
 def greedy(kind: RequestOutputKind = RequestOutputKind.FINAL_ONLY) -> SamplingParams:
     """Greedy decoding of a full answer, reported as `kind` says."""
     return SamplingParams(temperature=0, max_tokens=ANSWER, ignore_eos=True, output_kind=kind)
-
-
-def counter(llm: LLM, name: str) -> float:
-    """vLLM's counter `name`, summed over its labels."""
-    return sum(
-        metric.value
-        for metric in llm.get_metrics()
-        if isinstance(metric, Counter) and metric.name == name
-    )
 
 
 def answers(reports: Sequence[RequestOutput | PoolingRequestOutput]) -> dict[str, list[int]]:

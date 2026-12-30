@@ -26,8 +26,6 @@ DENOISER: Final = "MiniMaxH3DiTModel"
 
 def partition(path: str, task: str | None) -> str:
     """The partition of the `PIPELINE` checkpoint at `path` that serves `task`."""
-    from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
-        resolve_minimax_h3_partition,
-    )
+    from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_partition
 
     return resolve_minimax_h3_partition(path, task, auto_partition="fl2va")

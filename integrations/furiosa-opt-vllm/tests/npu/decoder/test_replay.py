@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm
+from tests.integrations.inventory import INVENTORY
 from transformers import PreTrainedTokenizerBase
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt

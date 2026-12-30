@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
-    from furiosa_opt_vllm.decoder.runner import Decoder
+    from furiosa_opt_vllm.decoder.model import Decoder
 
 Key = TypeVar("Key")
 

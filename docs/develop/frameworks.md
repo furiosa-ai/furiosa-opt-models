@@ -59,7 +59,7 @@ Drafting with another model is plugin code too: a draft session batches the draf
 
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `CausalLM.forward` and keeps them on the device for the next step.
 Every other step needs scores for the framework's sampler, which a causal model's calls do not return yet, so the plugins refuse it.
-The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/config.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/runner.py).
+The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/decoder/config/request.py) and [`greedy` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/decoder/causal.py).
 
 ## Keep the cache allocation alive
 

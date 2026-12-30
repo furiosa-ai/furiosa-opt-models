@@ -6,7 +6,7 @@ from typing import Final
 import pytest
 from pydantic import ValidationError
 from support import refusal
-from tests.integrations.conftest import INVENTORY
+from tests.integrations.inventory import INVENTORY
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
 

@@ -14,6 +14,7 @@ from vllm.platforms import interface
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import bindings, config
 from furiosa_opt_vllm.decoder import config as decoder
+from furiosa_opt_vllm.decoder.config import offloading, request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -87,8 +88,8 @@ class Platform(interface.Platform):
             # Proposers draft from each step's accepted tokens on the host, so steps never overlap.
             vllm_config.scheduler_config.async_scheduling = False
         _ = config.Section.parse(vllm_config)
-        if (offloading := decoder.offloading_transfer(vllm_config)) is not None:
-            vllm_config.kv_transfer_config = offloading
+        if (transfer := offloading.offloading_transfer(vllm_config)) is not None:
+            vllm_config.kv_transfer_config = transfer
             # vLLM derives its own connector's config after this check, from a size it still sees.
             vllm_config.cache_config.kv_offloading_size = None
         config.refuse_unserved(vllm_config)
@@ -182,4 +183,4 @@ class Platform(interface.Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        decoder.validate_request(processed_inputs, params)
+        request.validate_request(processed_inputs, params)

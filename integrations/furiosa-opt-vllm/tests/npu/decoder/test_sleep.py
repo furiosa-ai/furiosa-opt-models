@@ -13,13 +13,13 @@ import torch
 from huggingface_hub import snapshot_download
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
-from support import leased_llm, post, serve
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm, post, serve
+from tests.integrations.inventory import INVENTORY
 from typing_extensions import TypedDict
 from vllm import LLM, SamplingParams
 
 import furiosa_opt_models as engine
-from furiosa_opt_vllm.decoder.runner import Causal
+from furiosa_opt_vllm.decoder.causal import Causal
 
 if TYPE_CHECKING:
     from collections.abc import Generator

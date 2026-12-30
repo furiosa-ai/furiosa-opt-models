@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.integrations.conftest import Media
+from tests.integrations.inventory import Media
 
 
 def check(path: Path, expected: Media) -> None:

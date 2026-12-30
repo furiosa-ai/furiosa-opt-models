@@ -18,7 +18,8 @@ from furiosa_opt_sglang import Refused, refusing
 from furiosa_opt_sglang.checkpoint import Source
 from furiosa_opt_sglang.config import CACHE_DTYPES
 from furiosa_opt_sglang.decoder.cache import budget
-from furiosa_opt_sglang.decoder.config import DRAFT_PLACEMENT_ENV, DraftPlacement
+from furiosa_opt_sglang.decoder.config.drafting import DRAFT_PLACEMENT_ENV, DraftPlacement
+from furiosa_opt_sglang.decoder.model import Decoder
 from furiosa_opt_sglang.decoder.speculative.draft import (
     DraftRequest,
     DraftSession,
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.decoder.config import Options
-    from furiosa_opt_sglang.decoder.runner import Decoder, Root
+    from furiosa_opt_sglang.decoder.model import Root
     from furiosa_opt_sglang.decoder.speculative import Decoding
 
 
@@ -52,9 +53,6 @@ class Drafter:
     def load(cls, options: ServerArgs, target: Decoder, context: int) -> Drafter:
         """Load the draft `options` name beside `target`, whose requests grow to `context` tokens,
         after matching tokenizer IDs and cache shape."""
-        # The runner imports this module for its proposers.
-        from furiosa_opt_sglang.decoder.runner import Decoder
-
         serving, model = get_serving(), get_model()
         path = options.speculative_draft_model_path
         revision = options.speculative_draft_model_revision

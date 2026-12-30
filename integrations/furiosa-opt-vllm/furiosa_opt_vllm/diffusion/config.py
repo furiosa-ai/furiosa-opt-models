@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
 REVISION: Final = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
-
 SERVED: Final[tuple[Contract[OmniDiffusionConfig], ...]] = (
     Contract("revision", lambda c: c.revision in (None, REVISION), f"requires revision={REVISION}"),
     Contract(

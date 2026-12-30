@@ -50,7 +50,7 @@ python -m pytest integrations/furiosa-opt-vllm/tests -m 'feature(name="Automatic
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
 Shared test setup lives in `tests/integrations/`: chip leases, inventory and reference selection, checkpoints, and feature marks are common to both frameworks.
-`support.py` in the vLLM plugin's `tests/` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
+Each plugin's `tests/` adds what starts its framework on leased chips and stops it: the `support` package for vLLM, with its typed `LLM` options, and `serving.py` for SGLang.
 Shared input contracts are tested in the furiosa-opt-models Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs

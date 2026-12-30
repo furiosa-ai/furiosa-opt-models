@@ -7,7 +7,8 @@ import sys
 def run_isolated(mode: str, checkpoint: str, timeout: int) -> None:
     """Run `mode` on `checkpoint` in an interpreter of its own, on a chip of its own."""
     # The child runs this file as a script, without the repository on its path.
-    from tests.integrations.conftest import INVENTORY, Device
+    from tests.integrations.device import Device
+    from tests.integrations.inventory import INVENTORY
 
     command = [sys.executable, __file__, mode, checkpoint, INVENTORY.revisions[checkpoint]]
     with Device.open(1) as device:
@@ -31,7 +32,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder.runner import Decoder
+    from furiosa_opt_sglang.decoder.model import Decoder
 
     location = Source(checkpoint, revision, {}).fetch()
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
@@ -64,7 +65,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import Source
     from furiosa_opt_sglang.decoder.cache import Cache, Pages
-    from furiosa_opt_sglang.decoder.runner import Decoder
+    from furiosa_opt_sglang.decoder.model import Decoder
 
     location = Source(checkpoint, revision, {}).fetch()
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)

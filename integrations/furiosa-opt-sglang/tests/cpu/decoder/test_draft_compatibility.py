@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from sglang.srt.server_args import prepare_server_args
-from tests.integrations.conftest import INVENTORY
+from tests.integrations.inventory import INVENTORY
 from transformers import AutoConfig
 
 import furiosa_opt_models as engine

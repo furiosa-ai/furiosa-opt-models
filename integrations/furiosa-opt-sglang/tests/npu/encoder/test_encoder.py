@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
-from tests.integrations.conftest import Device
+from tests.integrations.device import Device
 
 from furiosa_opt_sglang.encoder.inputs import adapter_for
 from furiosa_opt_sglang.encoder.runner import Media

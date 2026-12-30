@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from support import leased_llm, post, serve
-from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm, post, serve
+from support.metrics import PREEMPTED, counter
+from tests.integrations.inventory import INVENTORY
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import OffloadingConnectorWorker
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     )
     from vllm.entrypoints.openai.completion.protocol import CompletionResponse
 
+CHECKPOINT: Final = "Qwen/Qwen3-0.6B"
 ANSWER: Final = 32
 BLOCK: Final = 16
 NOTES: Final = (
@@ -77,10 +78,7 @@ def ask(tokenizer: PreTrainedTokenizerBase, people: tuple[tuple[str, str, str], 
 
 def complete(url: str, prompt: list[int]) -> CompletionResponse:
     """The server's greedy answer to `prompt`, with its token IDs."""
-    from vllm.entrypoints.openai.completion.protocol import (
-        CompletionRequest,
-        CompletionResponse,
-    )
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest, CompletionResponse
 
     request = CompletionRequest.model_validate(
         {
@@ -248,7 +246,7 @@ def test_keeps_preempted_requests(
             revision=INVENTORY.revisions[CHECKPOINT],
             dtype="bfloat16",
             generation_config="vllm",
-            max_model_len=CONTEXT,
+            max_model_len=512,
             max_num_seqs=len(requests),
             max_num_batched_tokens=64,
             num_gpu_blocks_override=blocks,
@@ -257,7 +255,9 @@ def test_keeps_preempted_requests(
         )
 
     def answers(llm: LLM) -> list[list[int]]:
-        return [list(output.outputs[0].token_ids) for output in llm.generate(requests, greedy())]
+        # Each prompt and its answer span most of a context.
+        params = SamplingParams(temperature=0, max_tokens=160, ignore_eos=True)
+        return [list(output.outputs[0].token_ids) for output in llm.generate(requests, params)]
 
     with start() as oracle:
         expected = answers(oracle)

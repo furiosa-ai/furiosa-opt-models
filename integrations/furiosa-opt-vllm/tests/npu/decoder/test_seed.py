@@ -6,8 +6,8 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY
+from support.launch import leased_llm
+from tests.integrations.inventory import INVENTORY
 from vllm import SamplingParams
 
 CHECKPOINT: Final = "Qwen/Qwen3-0.6B"

@@ -146,20 +146,22 @@
       "id": "MiniMaxAI/MiniMax-H3",
       "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
       "download": ["FL2VA/*.json"],
-      "subfolder": "FL2VA", "marker": "_minimax_h3",
-      "request": {
-        "prompt": "A paper lantern floats over a quiet lake at dusk.",
-        "task": "t2va",
-        "conditions": [],
-        "target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5.0},
-        "num_inference_steps": 50,
-        "flow_shift": 12.0,
-        "audio_flow_shift": 3.0,
-        "seed": 424242424251
-      },
-      "media": {
-        "height": 768, "width": 1344, "frames": 124, "fps": 24,
-        "sample_rate": 32000, "channels": 2, "samples": 165600
+      "part": {"directory": "FL2VA", "marker": "_minimax_h3"},
+      "generation": {
+        "request": {
+          "prompt": "A paper lantern floats over a quiet lake at dusk.",
+          "task": "t2va",
+          "conditions": [],
+          "target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5.0},
+          "num_inference_steps": 50,
+          "flow_shift": 12.0,
+          "audio_flow_shift": 3.0,
+          "seed": 424242424251
+        },
+        "media": {
+          "height": 768, "width": 1344, "frames": 124, "fps": 24,
+          "sample_rate": 32000, "channels": 2, "samples": 165600
+        }
       }
     },
     {

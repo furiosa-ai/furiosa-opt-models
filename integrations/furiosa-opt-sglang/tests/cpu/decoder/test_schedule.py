@@ -8,7 +8,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.decoder.inputs import Inputs
-from furiosa_opt_sglang.decoder.runner import Module
+from furiosa_opt_sglang.decoder.weights import Module
 
 
 @pytest.mark.parametrize(

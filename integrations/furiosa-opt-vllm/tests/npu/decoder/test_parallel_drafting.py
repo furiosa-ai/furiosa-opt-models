@@ -9,19 +9,22 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY, Device, Session
-from tests.integrations.reference import CausalReference, GreedyCache, Reference
+from support.launch import leased_llm
+from support.metrics import ACCEPTED, DRAFTED, counter
+from tests.integrations.device import Device
+from tests.integrations.greedy import GreedyCache
+from tests.integrations.inventory import INVENTORY, Session
+from tests.integrations.reference import CausalReference, Reference
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
+from furiosa_opt_vllm.decoder.causal import Causal
 from furiosa_opt_vllm.decoder.inputs import State
-from furiosa_opt_vllm.decoder.runner import Active, Causal, Decoder
+from furiosa_opt_vllm.decoder.model import Active, Decoder
 from furiosa_opt_vllm.decoder.speculative import Draft, speculative
 from furiosa_opt_vllm.decoder.speculative.drafter import Drafter
 
@@ -30,16 +33,17 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm.worker import Worker
 
+
 TARGET: Final = "Qwen/Qwen3-1.7B"
 DRAFT: Final = "amd/PARD-Qwen3-0.6B"
 VOCABULARY: Final = 151936
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
+
 PROMPTS: Final = [
     f"Copy the following text exactly, without any explanation:\n{TEXT}",
     "Describe the water cycle.",
 ]
-DRAFTED = "vllm:spec_decode_num_draft_tokens"
-ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
+
 # The tokens each prompt generates at most.
 LENGTH: Final = 64
 
@@ -297,15 +301,6 @@ def llm(request: pytest.FixtureRequest, _baseline: list[list[int]]) -> Generator
             },
         ) as llm:
             yield llm
-
-
-def counter(llm: LLM, name: str) -> float:
-    """vLLM's counter `name`, summed over its labels."""
-    return sum(
-        metric.value
-        for metric in llm.get_metrics()
-        if isinstance(metric, Counter) and metric.name == name
-    )
 
 
 @pytest.mark.feature(name="Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")

@@ -3,8 +3,9 @@
 from typing import TYPE_CHECKING
 
 import pytest
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY, Device
+from support.launch import leased_llm
+from tests.integrations.device import Device
+from tests.integrations.inventory import INVENTORY
 
 if TYPE_CHECKING:
     from support import Options

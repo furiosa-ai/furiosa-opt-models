@@ -16,7 +16,7 @@ import pytest
 from typing_extensions import override
 
 from tests.integrations import conftest
-from tests.integrations.conftest import REPO_ROOT, Inventory
+from tests.integrations.inventory import REPO_ROOT, Inventory
 
 QUANTIZED_FEATURE: Final = "Quantized checkpoints (FP8, NVFP4)"
 

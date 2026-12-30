@@ -89,7 +89,6 @@ class Section(BaseModel):
 
 Subject = TypeVar("Subject")
 
-
 # vLLM's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
 CACHE_DTYPES: Final[Mapping[str, str | None]] = {
@@ -98,7 +97,6 @@ CACHE_DTYPES: Final[Mapping[str, str | None]] = {
     "fp8": "float8_e4m3fn",
     "fp8_e4m3": "float8_e4m3fn",
 }
-
 
 # The checkpoint format of FP8 activations quantized per token, under which each request keeps its
 # own cache.
@@ -256,7 +254,6 @@ SERVED: Final[tuple[Contract[VllmConfig], ...]] = (
         for option in ("mamba_cache_dtype", "mamba_ssm_cache_dtype")
     ),
 )
-
 
 # An encoder-only instance runs no decoder, which each of these configures.
 ENCODER_ONLY: Final[tuple[Contract[VllmConfig], ...]] = (

@@ -13,6 +13,7 @@ from typing_extensions import override
 from furiosa_opt_sglang import config
 from furiosa_opt_sglang.bindings import RECURRENT
 from furiosa_opt_sglang.decoder import config as decoder
+from furiosa_opt_sglang.decoder.config import cache, drafting
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -47,8 +48,8 @@ class Platform(SRTPlatform):
         from furiosa_opt_sglang.encoder import config as encoder
 
         config.refuse_unserved(server_args)
-        decoder.refuse_unserved(server_args)
-        speculation = decoder.speculation(server_args)
+        drafting.refuse_unserved(server_args)
+        speculation = drafting.speculation(server_args)
         speculative = speculation is not None
         raw: dict[str, Any] = server_args._raw_input
         # One scheduler drives every chip of a split model, which SGLang's ranks would each load
@@ -83,9 +84,9 @@ class Platform(SRTPlatform):
             decoder.verify_draft(server_args, tensor)
         state = model_config.hf_config.model_type in RECURRENT
         if state:
-            config.refuse(decoder.RECURRENT, server_args)
+            config.refuse(cache.RECURRENT, server_args)
         if server_args.enable_hierarchical_cache:
-            config.refuse(decoder.HIERARCHICAL, server_args)
+            config.refuse(cache.HIERARCHICAL, server_args)
         server_args.page_size = 1 if state else 16
         # A generation step returns before the device ends it; recurrent state, embeddings and
         # verified drafts are read back within the step, so overlapping only delays their results.

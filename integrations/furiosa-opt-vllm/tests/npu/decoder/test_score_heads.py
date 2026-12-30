@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
-from support import leased_llm
-from tests.integrations.conftest import INVENTORY
-from tests.integrations.reference import ScoreReference
+from support.launch import leased_llm
+from tests.integrations.inventory import INVENTORY
+from tests.integrations.scores import ScoreReference
 
 if TYPE_CHECKING:
     import torch

@@ -67,11 +67,9 @@ CACHE_DTYPES: Final[Mapping[str, str | None]] = {
     "fp8_e4m3": "float8_e4m3fn",
 }
 
-
 # The checkpoint format of FP8 activations quantized per token, under which each request keeps its
 # own cache.
 PER_TOKEN: Final = "naive-quantized"
-
 
 # The operator's choice of the options the platform pins or the engine replaces; SGLang's own
 # defaults for them stand.
@@ -93,9 +91,7 @@ REQUESTED: Final = (
     ),
 )
 
-
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
-
 
 # The options SGLang derived from the operator's flags.
 SERVED: Final = (

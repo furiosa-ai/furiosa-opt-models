@@ -4,7 +4,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from support import leased_llm
+from support.launch import leased_llm
 
 if TYPE_CHECKING:
     from vllm import LLM
