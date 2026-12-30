@@ -23,7 +23,6 @@ __all__ = [
     "Sequence",
     "Spec",
     "cache",
-    "partition",
     "validate_token_ids",
 ]
 
@@ -270,6 +269,18 @@ class Spec:
     r"""
     Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
     """
+    def partition(self, sequences: collections.abc.Sequence[Sequence]) -> list[range]:
+        r"""
+        Partition the sequences in this step into flat row ranges within this model's row and
+        prompt-slot limits, using its cache geometry.
+        A call separates sequences whose physical cache blocks have a read/write or write/write
+        conflict, including partial blocks. Shared committed prefixes remain in one call.
+        The ranges preserve input order; the framework must order a prefix writer before a reader
+        that needs its new history.
+
+        Raises:
+            ValueError: A row limit or cache table is invalid.
+        """
     @property
     def architecture(self) -> builtins.str:
         r"""
@@ -327,23 +338,6 @@ class Spec:
         """
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __repr__(self) -> builtins.str: ...
-
-def partition(
-    sequences: collections.abc.Sequence[Sequence],
-    *,
-    rows: builtins.int,
-    prompt_slots: builtins.int | None = None,
-    cache: collections.abc.Sequence[furiosa_opt_models.decoder.cache.Spec] | None = None,
-) -> list[range]:
-    r"""
-    Partition scheduled sequences' flat rows into bounded calls, in input order.
-    A call separates sequences whose physical cache blocks have a read/write or write/write
-    conflict, including partial blocks. Shared committed prefixes remain in one call.
-    `rows`, `prompt_slots` and `cache` are the corresponding fields of the model's `spec`.
-
-    Raises:
-        ValueError: A row limit or cache table is invalid.
-    """
 
 def validate_token_ids(ids: collections.abc.Sequence[int], vocabulary: builtins.int) -> None:
     r"""

@@ -9,6 +9,7 @@ use super::cache::{self, Cache};
 use super::metadata::{Metadata, Packed};
 use super::{AdapterLimits, Kind, Limits, Sequence};
 use crate::Error;
+use crate::checkpoint::transfer::block_on;
 use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
@@ -24,10 +25,7 @@ use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::thread;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]
@@ -272,17 +270,8 @@ fn kept<T: Scalar, Row: M, Selected: M>(
     if count == 0 {
         // Wait on the launch's full output before releasing it: an empty view may name no work.
         {
-            let mut ready = pin!(tokio::task::unconstrained(buffer.ready()));
-            let mut context = Context::from_waker(Waker::noop());
-            loop {
-                match ready.as_mut().poll(&mut context) {
-                    Poll::Ready(ended) => {
-                        ended?;
-                        break;
-                    }
-                    Poll::Pending => thread::yield_now(),
-                }
-            }
+            let ready = buffer.ready();
+            block_on(ready)?;
         }
         drop(buffer);
         let empty = HbmBuffer::alloc(device, 0)?;
@@ -322,15 +311,7 @@ type MasksOf<const C: Config> = Masks<decoder::Windows<C>>;
 
 /// Places the attention masks of launches over dimensions `C`, waiting on this thread for the copy.
 fn masks<const C: Config>(device: &mut Device) -> Result<Constants, Error> {
-    // A runtime's budget would leave a copy this thread waits for pending for good.
-    let mut placed = pin!(tokio::task::unconstrained(MasksOf::<C>::new(device)));
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        match placed.as_mut().poll(&mut context) {
-            Poll::Ready(masks) => return Ok(Arc::new(masks?)),
-            Poll::Pending => thread::yield_now(),
-        }
-    }
+    Ok(Arc::new(block_on(MasksOf::<C>::new(device))?))
 }
 
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.

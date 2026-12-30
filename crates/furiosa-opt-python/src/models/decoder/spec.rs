@@ -1,9 +1,11 @@
 //! What a decoder root serves: its architecture, precision and the limits of a call.
 
-use super::{cache, optional};
+use super::{Sequence, cache, optional, planning};
+use crate::Error;
 use crate::tensor::Element;
 use furiosa_opt_models::decoder;
 use pyo3::prelude::*;
+use pyo3::types::PyRange;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// Capabilities and compiled limits of a `Decoder`, a `CausalLM` or a `Classifier`.
@@ -15,6 +17,25 @@ pub(crate) struct Spec(pub(super) decoder::Spec);
 #[gen_stub_pymethods]
 #[pymethods]
 impl Spec {
+    /// Partition the sequences in this step into flat row ranges within this model's row and
+    /// prompt-slot limits, using its cache geometry.
+    /// A call separates sequences whose physical cache blocks have a read/write or write/write
+    /// conflict, including partial blocks. Shared committed prefixes remain in one call.
+    /// The ranges preserve input order; the framework must order a prefix writer before a reader
+    /// that needs its new history.
+    ///
+    /// Raises:
+    ///     ValueError: A row limit or cache table is invalid.
+    #[gen_stub(override_return_type(type_repr = "list[range]"))]
+    fn partition<'py>(
+        &self,
+        py: Python<'py>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[Sequence]", imports = ("collections.abc",)))]
+        sequences: Vec<PyRef<'py, Sequence>>,
+    ) -> Result<Vec<Bound<'py, PyRange>>, Error> {
+        planning::partition(py, &self.0, sequences)
+    }
+
     /// The upstream architecture name the model implements.
     #[getter]
     fn architecture(&self) -> &'static str {

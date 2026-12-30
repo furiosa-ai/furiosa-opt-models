@@ -43,8 +43,8 @@ The framework assigns blocks, and the plugin translates its assignment into bloc
     metadata = model.metadata([sequence], caches).to_device(device)
     ```
 
-A scheduler step can hold more rows than one call takes. Both plugins pass its sequences to `decoder.partition(sequences, rows=spec.rows, prompt_slots=spec.prompt_slots, cache=spec.cache)`, which returns ranges of the flat input rows within the model's row and multi-row request limits.
-The shared host planner separates calls when one sequence reads or writes a physical cache block another writes, including a partially cached block. Requests sharing only committed prefix blocks can stay together; a request that needs a prefix written in this step runs after its writer.
+A scheduler step can hold more rows than one call takes. Both plugins pass the sequences in this step to `model.spec.partition(sequences)`, which uses that model's row, prompt-slot and cache geometry limits to return ranges of the flat input rows.
+The shared host planner separates calls when one sequence reads or writes a physical cache block another writes, including a partially cached block. Sequences sharing only committed prefix blocks can stay together. The ranges preserve input order; the framework must order a prefix writer before a reader that needs the history it writes in this step.
 The plugin then calls `model.forward(device, input, metadata, caches)`, where `input` is `furiosa_opt_models.decoder.Input.ids(tokens)`, the rows of every sequence in turn. It keeps the `Device` beside the model and its caches: neither holds it.
 `metadata` runs on the host alone, so the plugin packs a step while the device still runs the one before ([Metadata](../design/architecture.md#metadata)).
 
