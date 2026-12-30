@@ -9,7 +9,7 @@
 //!   projection adds each adapter's update of the rows it selects to its own output; a call without
 //!   adapters keeps the state `()`.
 //! - [`GateUp`] is the update of a feed-forward's packed gate and up projections.
-//! - A projection adds each adapter's update to the rows it writes in HBM ([`Adapters::add`]).
+//! - A projection adds each adapter's update to the rows it writes in HBM (`Adapters::add`).
 //!
 //! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.

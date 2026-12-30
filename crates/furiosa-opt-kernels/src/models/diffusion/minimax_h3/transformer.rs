@@ -79,19 +79,19 @@ where
 
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type Refiner<W = Width, A = Attended, F = Expanded, X = Dram> =
     RefinerStack<[RefinerLayer<W, A, F, X>; REFINER_DEPTH], Norm<W, X>>;
 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Dram> =
     RefinerBlock<RefinerAttention<W, A, X>, RefinerFeedForward<W, F, X>, Norm<W, X>, Add>;
 
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
     Unpositioned<
         attention::NormalizedQkv<
@@ -106,7 +106,7 @@ pub type RefinerAttention<W = Width, A = Attended, X = Dram> = attention::Full<
 
 /// Replicated ordinary dense matrices for the text-only refiner.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type RefinerFeedForward<W = Width, F = Expanded, X = Dram> =
     feedforward::Mlp<Dense<W, GateUp<F>, X>, SwiGlu, Dense<F, W, X>>;
 

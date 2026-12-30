@@ -9,7 +9,7 @@
 //! - The values carry 16 channels of ones after their 128, so one product holds a row's weighted
 //!   values and its mass; the products sum over the key slices onto the slice that holds the row.
 //! - Each span's peaks combine over its key slices into every row's running maximum.
-//! - Scores<C> round to BF16 before they are scaled; the maximum and the products are FP32.
+//! - Scores round to BF16 before they are scaled; the maximum and the products are FP32.
 //! - A call names its live keys, a prefix of the spans' keys; a last span whose live keys fit its
 //!   first half takes that half alone, 32 keys a slice.
 

@@ -1,4 +1,4 @@
-//! Transposed convolution, torch's `conv_transpose1d`: one leaf, [`ConvolutionTranspose`], dense
+//! Transposed convolution, torch's `conv_transpose1d`: one leaf, dense
 //! over phases or depthwise as a band.
 //!
 //! - Dense: `y[s m + p]` for each phase `p` reads `x[m - 1 ..= m + 1]` only, so one three-tap

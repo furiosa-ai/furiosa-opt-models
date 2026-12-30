@@ -10,7 +10,7 @@ pub(crate) mod kernel;
 pub(crate) mod rows;
 pub(crate) mod spread;
 
-/// FP32 bits of the epsilon an [`RmsNorm`] adds when its type names none.
+/// FP32 bits of the epsilon an RMS norm adds when its type names none.
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 /// The epsilon of `EPSILON`'s FP32 bits, split over the `slices` whose mean squares then add up.

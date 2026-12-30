@@ -137,7 +137,7 @@ where
     }
 }
 
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py>
 /// The upstream video-decoder component contract, bound to one latent tile per chip.
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
 /// `X` chooses retained storage; `&X` borrows those same leaves for execution.

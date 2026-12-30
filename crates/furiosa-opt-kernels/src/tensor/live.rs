@@ -9,7 +9,7 @@
 //! - A leaf that computes whole blocks takes live rows in blocks of `B`, bounded and aligned where
 //!   they are made ([`Live::try_blocks`], [`Live::read_blocks`]).
 //! - A module that reads its live rows in tiles of its own sizes runs its work on each
-//!   ([`Live::tiles`]).
+//!   (`Live::tiles`).
 
 use super::scalar::Value;
 use core::fmt;

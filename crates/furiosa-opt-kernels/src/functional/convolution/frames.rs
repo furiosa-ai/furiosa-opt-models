@@ -11,7 +11,7 @@
 //!   computed.
 //! - A span carries its rows, block and live samples as constants, so its window length is a
 //!   constant parameter of the device program rather than an expression over one; a model names
-//!   each span it computes, and how its spans relate ([`Doubled`]).
+//!   each span it computes, and how its spans relate (`Doubled`).
 
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;

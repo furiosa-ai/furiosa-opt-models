@@ -21,7 +21,7 @@ use furiosa_opt_std::prelude::*;
 /// The transformer's input weights, with generic children so each tree can retain prepared host
 /// storage and lend the same HBM weights for execution. Children remain individually callable.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 #[derive(Debug, DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Embeddings<
@@ -65,7 +65,7 @@ pub type Input<In, Out = Width, C = Chips, X = Dram> = split::Resident<
 /// Cosines then sines, an FP32 projection, FP32 SiLU, and an FP32 projection. The two projections
 /// use the ordinary split loader, under the checkpoint's actual `proj_in` and `proj_out` names.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type Timesteps<Hidden = Width, Out = Time, C = Chips, X = Dram> = split::TimeEmbedding<
     Hidden,
     Out,
@@ -91,19 +91,19 @@ type TimestepProjection<In, Out, C, X> = split::Embedding<
 
 /// Video uses timestep 0 and projects to a 2×2 patch of the 24-channel latent.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type VideoHead<W = Width, T = Time, O = Patch, C = Chips, X = Dram> =
     diffusion::Head<Modulation<0, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// Audio uses timestep 1 and projects to the stereo decoder's 32-channel latent.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type AudioHead<W = Width, T = Time, O = Latent, C = Chips, X = Dram> =
     diffusion::Head<Modulation<1, T, W, C, X>, Norm<W, C, X>, Output<O, W, C, X>>;
 
 /// One timestep's final shift/scale: FP32 SiLU, BF16 rounding, biased BF16 projection, BF16 result.
 ///
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py>
 pub type Modulation<const STEP: usize, In = Time, W = Width, C = Chips, X = Dram> = HeadModulation<
     In,
     W,

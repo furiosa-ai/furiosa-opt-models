@@ -70,7 +70,7 @@ pub fn patchify_channels<
     rows
 }
 
-/// The inverse of [`Pack`]'s permuting copy.
+/// The inverse of [`patchify_channels`]'s permuting copy.
 pub fn unpatchify_channels<
     Channels: AxisName,
     Height: AxisName,

@@ -1,4 +1,4 @@
-//! Convolution, torch's `conv1d` and `conv2d`: one leaf, [`Convolution`], whose coefficients come
+//! Convolution, torch's `conv1d` and `conv2d`: one leaf whose coefficients come
 //! in the mapping its strategy contracts with, over time-major frames, or over channel-first
 //! signals and images, which no kernel implements yet.
 //!

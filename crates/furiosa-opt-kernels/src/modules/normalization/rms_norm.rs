@@ -89,7 +89,7 @@ type Unit<Width, const EPSILON: usize, Chips, T> =
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct Rms<Weight, Epsilon> {
-    /// Per-feature gain: a learned scale, a [`Centered`](super::Centered) offset from one, or `()`
+    /// Per-feature gain: a learned scale, a [`Centered`](crate::functional::normalization::Centered) offset from one, or `()`
     /// for unit gain.
     pub weight: Weight,
     /// Device-resident scalar added to the mean square.

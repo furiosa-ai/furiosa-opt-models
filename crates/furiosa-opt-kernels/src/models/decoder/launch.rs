@@ -105,7 +105,7 @@ pub type Scores = HbmTensor<f32, Chip, m![{ Symbol<Capacity> }, { Symbol<Columns
 pub type Input<'a, const C: Config> = language::Input<Capacity, Ids, &'a Operands<C>>;
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
-/// rows it returns; its rows' rotation is gathered in [`Slots`] tiles.
+/// rows it returns; its rows' rotation is gathered in `Slots` tiles.
 pub type Operands<const C: Config> = key_value::Operands<
     Capacity,
     Reach,

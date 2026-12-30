@@ -41,7 +41,7 @@ pub struct Packing<D: Records = bf16> {
 
 impl Packing<bf16> {
     /// The items of decode rows `segments`, block IDs `ids` padded to whole runs, tiled as `tiling`
-    /// says in `Waves` wide waves; `Reach` holds the rows as group tiles, the last [`SINKS`] sinks.
+    /// says in `Waves` wide waves; `Reach` holds the rows as group tiles, the last `SINKS` sinks.
     pub fn new<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
         segments: &[[i32; FIELDS]],
         ids: &[i32],

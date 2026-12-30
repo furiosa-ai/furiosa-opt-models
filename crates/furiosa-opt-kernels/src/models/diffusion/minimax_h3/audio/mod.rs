@@ -32,7 +32,7 @@ pub mod latent;
 pub mod snake;
 pub mod waveform;
 
-/// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py
+/// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py>
 /// The upstream audio-decoder component contract, bound to the stereo latent geometry below.
 /// Lifted stereo latents, the folded input convolution, seven stages, then clamped FP32 samples.
 ///

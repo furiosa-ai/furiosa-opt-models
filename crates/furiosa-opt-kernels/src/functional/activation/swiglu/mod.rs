@@ -2,7 +2,7 @@
 //! the SiLU of the gate to BF16 before the up half multiplies it.
 //!
 //! - Rows in HBM run the projections over rows and their SwiGLU in turn.
-//! - A span's rows on chip run three stages its weight forms ([`spans`]) implement: the gate/up
+//! - A span's rows on chip run three stages its weight forms implement: the gate/up
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
