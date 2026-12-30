@@ -780,6 +780,49 @@ fn only_the_registry_chooses_how_a_model_runs() {
     assert!(chosen.is_empty(), "choose in the registry: {chosen:#?}");
 }
 
+/// The engine's models and registry read its checkpoints, which name neither.
+#[test]
+fn a_checkpoint_names_no_model_that_reads_it() {
+    let upward: Vec<_> = sources("../furiosa-opt-models/src/checkpoint")
+        .into_iter()
+        .filter(|(path, text)| {
+            // A config is checked before any model exists, in its tests too.
+            let text = match path.contains("/checkpoint/config/") {
+                true => text.as_str(),
+                false => shipped(text),
+            };
+            imports(text).iter().any(|(_, path)| {
+                ["crate::models", "crate::registry"]
+                    .iter()
+                    .any(|up| path.starts_with(up))
+            }) || names(&code(text), &["crate::models::", "crate::registry::"])
+        })
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        upward.is_empty(),
+        "move what they share into the checkpoint: {upward:#?}"
+    );
+}
+
+/// A load lies with the module, the quantization or the model it loads.
+#[test]
+fn a_load_is_filed_by_what_it_loads() {
+    const LOAD: &str = "../furiosa-opt-models/src/checkpoint/load/";
+    let misfiled: Vec<_> = sources(LOAD)
+        .into_iter()
+        .filter_map(|(path, _)| {
+            let place = path.strip_prefix(LOAD).unwrap();
+            let filed = ["mod.rs", "modules/", "quantization/", "models/"];
+            (!filed.iter().any(|folder| place.starts_with(folder))).then_some(path)
+        })
+        .collect();
+    assert!(
+        misfiled.is_empty(),
+        "file a load by its subject: {misfiled:#?}"
+    );
+}
+
 /// An alias belongs to the op, the module or the model that takes it, not to all of the models.
 #[test]
 fn the_models_module_owns_no_alias() {

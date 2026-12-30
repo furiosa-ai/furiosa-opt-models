@@ -149,7 +149,7 @@ Opens a checkpoint, chooses a model for it, moves its weights between [memories]
 - **`Checkpoint` is plain data:** JSON documents under their Hugging Face file names, and named stored tensors. It names no architecture, and a caller may build one from tensors already in memory.
   A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
 - **`checkpoint::Load`** maps a checkpoint to the weight tree of a model in `host::Storage`. It checks each tensor's name, dtype and shape and records how the leaf reads it, without copying weight bytes.
-- **`checkpoint::transfer`** carries out the [transitions](#transitions) leaf by leaf: packing, sharding, tied storage, stacked layers and online quantization.
+- **`checkpoint::tree`** carries out the [transitions](#transitions) leaf by leaf: packing, sharding, tied storage, stacked layers and online quantization.
 
 Both are crate-internal ([`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs)).
 

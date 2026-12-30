@@ -22,7 +22,7 @@ Listed by how much each removes.
 | Const assert | `Live::groups` in [`tensor/live.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/live.rs) |
 | Phantom types | `Rows<D, Row>` in [`tensor/rows.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/tensor/rows.rs) |
 | Newtypes, enums | `Keep` in [`models/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/decoder/mod.rs) |
-| Checked constructors | `Rotary::read` in [`checkpoint/config/rotary.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/rotary.rs) |
+| Checked constructors | `Rotary::read` in [`checkpoint/config/common/rotary.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/config/common/rotary.rs) |
 | Typestate | Call order as one type per state |
 
 - Exhaustive `match` makes a new variant a compile error at every use.

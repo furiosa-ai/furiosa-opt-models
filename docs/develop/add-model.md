@@ -164,7 +164,7 @@ This is where a size gets its name:
 | `calls` | How its model is opened, packed and launched |
 
 Exactly one candidate must accept a checkpoint: `check` reads the config and tensor names, and two candidates that both accept one are an error.
-[`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) has a constructor for each kind of decoder (`causal`, `quantized`, `base` and `classifier`), so a row names only the model type, its architecture, its size and its check.
+[`registry/decoder.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/decoder.rs) has a constructor for each way a decoder is launched (`adapted`, `plain` and `launched`), so a row names only the model type, its architecture, its size and its check.
 
 The model's type ends here.
 [`registry::erased`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry/erased.rs) pairs its parameters with the function that runs its calls as a `Model`, and a root holds that behind the `Erased` trait.
