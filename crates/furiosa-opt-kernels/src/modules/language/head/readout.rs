@@ -3,6 +3,7 @@
 use super::{InDm, Tree};
 use crate::Module;
 use crate::functional::embedding::gather::{Span, gather_span, gather_tile};
+use crate::functional::linear::stream::Held;
 use crate::functional::normalization::{Blocked, Spread};
 use crate::modules::indexing::Store;
 use crate::primitives::{Transport, contramap};
@@ -85,11 +86,11 @@ where
                 head: &head,
                 tile,
             };
-            tile.tiles::<_, Rows<128>, Rows<64>, Rows<8>>(
+            tile.tiles::<_, Held<Width>, Held<Width, 2>, Rows<8>>(
                 &mut (&mut *context, &mut *tokens),
                 (
-                    |(device, tokens), index| read.tile::<Rows<128>>(device, tokens, index),
-                    |(device, tokens), index| read.tile::<Rows<64>>(device, tokens, index),
+                    |(device, tokens), index| read.tile::<Held<Width>>(device, tokens, index),
+                    |(device, tokens), index| read.tile::<Held<Width, 2>>(device, tokens, index),
                     |(device, tokens), index| read.tile::<Rows<8>>(device, tokens, index),
                 ),
             );

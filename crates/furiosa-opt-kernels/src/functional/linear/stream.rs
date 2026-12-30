@@ -11,6 +11,7 @@ use crate::functional::linear::argmax::Candidates;
 use crate::functional::linear::{Groups, kernel};
 use crate::functional::normalization;
 use crate::functional::normalization::{FeatureSlices, Spread};
+use crate::primitives::hardware::engine::TRF;
 use crate::primitives::hardware::layout::{RowGroups as Layout, Tile};
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Transport, contramap};
@@ -35,6 +36,9 @@ const RUN: usize = 48;
 
 /// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
 const STEP: usize = 8;
+
+/// Bytes that memory moves at once.
+const BURST: usize = 256;
 
 /// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS`, whole multiples of
 /// `STEP` and two passes within `WEIGHTS`, that split the slice's block of rows into passes.
@@ -67,6 +71,21 @@ impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
 }
 
 type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
+
+/// One of `PARTS` equal parts of the rows a projection's registers hold at once, 128 at most.
+#[derive(Clone, Debug)]
+pub(crate) struct Held<Hidden, const PARTS: usize = 1>(PhantomData<Hidden>);
+
+impl<Hidden: AxisName, const PARTS: usize> AxisName for Held<Hidden, PARTS> {
+    const NAME: Ident = Ident::new("Rows");
+    const SIZE: usize = {
+        let mut rows = 128;
+        while rows * <Chunk<Hidden> as M>::SIZE * size_of::<bf16>() > TRF {
+            rows /= 2;
+        }
+        rows / PARTS
+    };
+}
 
 /// The features of each input row that one slice of a [`Spread`] holds.
 type Feature<Hidden> = Symbol<normalization::Chunk<Hidden>>;
@@ -486,14 +505,20 @@ fn stage<
     }
 }
 
+/// Whether slices share bursts evenly at `bytes` each, or two bursts at least are a slice's own: of any
+/// other share, memory reads the rest of a burst for no slice.
+const fn bursts(bytes: usize) -> bool {
+    bytes.is_multiple_of(BURST) || BURST.is_multiple_of(bytes) || bytes > 2 * BURST
+}
+
 /// Hidden features each slice contracts: whole runs of the `feature` ones a slice of the input
-/// rows holds.
+/// rows holds, in shares of a weight row that take [`bursts`].
 const fn chunk(hidden: usize, feature: usize) -> usize {
     let mut chunk = match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
         true => hidden / 16,
         false => hidden / 32,
     };
-    while !chunk.is_multiple_of(feature) {
+    while !chunk.is_multiple_of(feature) || !bursts(chunk * size_of::<bf16>()) {
         chunk *= 2;
     }
     chunk
