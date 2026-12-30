@@ -27,12 +27,10 @@ extraPaths = [
     "crates/furiosa-opt-python/python",
     "integrations/furiosa-opt-vllm",
     "integrations/furiosa-opt-vllm/tests",
-    "integrations/furiosa-opt-vllm/tests/cpu",
-    "integrations/furiosa-opt-vllm/tests/npu",
+    "integrations/furiosa-opt-vllm/tests/cpu/decoder",
+    "integrations/furiosa-opt-vllm/tests/npu/decoder",
     "integrations/furiosa-opt-sglang",
-    "integrations/furiosa-opt-sglang/tests",
-    "integrations/furiosa-opt-sglang/tests/cpu",
-    "integrations/furiosa-opt-sglang/tests/npu",
+    "integrations/furiosa-opt-sglang/tests/npu/decoder",
 ]
 exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
 reportUnusedCallResult = "warning"

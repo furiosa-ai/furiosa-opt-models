@@ -529,45 +529,36 @@ def test_references_option_and_xdg_default(tmp_path: Path, monkeypatch: pytest.M
     }
 
 
-def test_every_integration_test_file_lives_under_known_root() -> None:
-    """Every pytest file under `integrations/` belongs to a plugin's cpu or npu directory."""
-    root = REPO_ROOT / "integrations"
-    ignored = {"__pycache__", "build", "dist"}
-    found: list[Path] = []
-    for path in sorted(root.rglob("*.py")):
-        rel = path.relative_to(root)
-        if any(
-            part in ignored or part.startswith(".venv") or part.endswith(".egg-info")
-            for part in rel.parts
-        ):
-            continue
-        if path.name.startswith("test_") or path.name.endswith("_test.py"):
-            found.append(rel)
-
-    assert found, "No test files found under integrations/"
-    roots = (
-        Path("furiosa-opt-vllm/tests/cpu"),
-        Path("furiosa-opt-vllm/tests/npu"),
-        Path("furiosa-opt-sglang/tests/cpu"),
-        Path("furiosa-opt-sglang/tests/npu"),
-    )
-    stray = [
-        rel.as_posix() for rel in found if not any(rel.is_relative_to(known) for known in roots)
+@pytest.mark.parametrize("framework", ["vllm", "sglang"])
+def test_every_plugin_test_mirrors_the_plugin_source(framework: str) -> None:
+    """Every test file sits under `cpu/` or `npu/` in the directory of the source it tests, with a
+    basename of its own, as pytest imports test files by basename."""
+    plugin = REPO_ROOT / f"integrations/furiosa-opt-{framework}"
+    source = plugin / f"furiosa_opt_{framework}"
+    components = {path.stem for path in source.iterdir() if not path.name.startswith("_")}
+    found = [
+        path.relative_to(plugin / "tests")
+        for path in sorted(plugin.rglob("test_*.py"))
+        if not any(part.startswith(".venv") or part == "build" for part in path.parts)
     ]
-    assert not stray, f"Test files outside MECE CI discovery roots: {stray}"
-    for known in roots:
-        assert any(rel.is_relative_to(known) for rel in found), f"No tests under {known}"
-    for framework in ("furiosa-opt-vllm", "furiosa-opt-sglang"):
-        cpu_names = {
-            rel.name for rel in found if rel.is_relative_to(Path(f"{framework}/tests/cpu"))
-        }
-        npu_names = {
-            rel.name for rel in found if rel.is_relative_to(Path(f"{framework}/tests/npu"))
-        }
-        overlap = sorted(cpu_names & npu_names)
-        assert not overlap, (
-            f"{framework} has duplicate test basenames across cpu/ and npu/: {overlap}"
-        )
+    stray = [
+        path.as_posix()
+        for path in found
+        if len(path.parts) != 3
+        or path.parts[0] not in ("cpu", "npu")
+        or path.parts[1] not in components
+    ]
+    assert not stray, f"Test files outside a tested source directory: {stray}"
+    assert {path.parts[0] for path in found} == {"cpu", "npu"}
+    names = [path.name for path in found]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    assert not repeated, f"{framework} repeats test basenames: {repeated}"
+
+
+def test_integrations_holds_only_the_plugins() -> None:
+    """Shared test code lives in this package, so `integrations/` holds the plugin packages."""
+    loose = [path.name for path in (REPO_ROOT / "integrations").glob("*.py")]
+    assert not loose, f"Move shared test code to tests/integrations/: {loose}"
 
 
 def make_devices(root: Path, *indices: int) -> Path:

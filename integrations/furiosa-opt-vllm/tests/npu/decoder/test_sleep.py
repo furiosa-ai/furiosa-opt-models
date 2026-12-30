@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -12,7 +13,7 @@ import torch
 from huggingface_hub import snapshot_download
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
-from support import leased_llm
+from support import leased_llm, post, serve
 from tests.integrations.conftest import INVENTORY
 from typing_extensions import TypedDict
 from vllm import LLM, SamplingParams
@@ -22,6 +23,7 @@ from furiosa_opt_vllm.decoder.runner import Causal
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from http.client import HTTPResponse
 
     from furiosa_opt_vllm.worker import FuriosaWorker
 
@@ -41,6 +43,7 @@ class Entry(TypedDict):
 
 HEADER: Final = TypeAdapter(dict[str, JsonValue])
 ENTRIES: Final = TypeAdapter(dict[str, Entry])
+SLEEPING: Final = TypeAdapter(dict[str, bool])
 
 
 @pytest.fixture(scope="module")
@@ -150,6 +153,80 @@ def drop(llm: LLM, name: str) -> None:
         del vars(worker)[name]
 
     _ = llm.collective_rpc(free)
+
+
+# The tests on servers of their own come first: `llm` keeps its chips until the module ends.
+@pytest.fixture
+def server() -> Generator[str]:
+    """`vllm serve` of the checkpoint with sleep mode and vLLM's development endpoints, which serve
+    `/sleep`."""
+    arguments = [
+        CHECKPOINT,
+        "--revision",
+        INVENTORY.revisions[CHECKPOINT],
+        "--dtype",
+        "bfloat16",
+        "--enable-sleep-mode",
+        "--max-model-len",
+        "512",
+    ]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_SERVER_DEV_MODE", "1")
+        with serve(arguments) as url:
+            yield url
+
+
+@pytest.mark.feature("Sleep mode")
+def test_serves_the_sleep_endpoints(server: str) -> None:
+    """`/sleep` at each level and `/wake_up` return the completion of before, and `/is_sleeping`
+    reports the state between them."""
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest, CompletionResponse
+
+    request = CompletionRequest.model_validate(
+        {"model": CHECKPOINT, "prompt": PROMPTS[0], "temperature": 0, "max_tokens": 16}
+    )
+
+    def complete() -> str:
+        return post(f"{server}/v1/completions", request, CompletionResponse).choices[0].text
+
+    def sleeping() -> bool:
+        response: HTTPResponse = urllib.request.urlopen(f"{server}/is_sleeping", timeout=60)
+        with response:
+            return SLEEPING.validate_json(response.read())["is_sleeping"]
+
+    def send(path: str) -> None:
+        response: HTTPResponse = urllib.request.urlopen(
+            urllib.request.Request(f"{server}{path}", method="POST"), timeout=300
+        )
+        with response:
+            assert response.status == 200
+
+    expected = complete()
+    for level in (1, 2):
+        send(f"/sleep?level={level}")
+        assert sleeping()
+        send("/wake_up")
+        assert not sleeping()
+        assert complete() == expected
+
+
+@pytest.mark.feature("Sleep mode")
+def test_refuses_sleep_without_sleep_mode() -> None:
+    """Only a load under `enable_sleep_mode` keeps the host copy that level 1 wakes from, so a
+    server without it releases nothing and answers as before once its scheduling resumes."""
+    with leased_llm(
+        CHECKPOINT,
+        revision=INVENTORY.revisions[CHECKPOINT],
+        dtype="bfloat16",
+        max_model_len=512,
+        num_gpu_blocks_override=BLOCKS,
+    ) as llm:
+        expected = answers(llm)
+        with pytest.raises(Exception, match="enable_sleep_mode"):
+            llm.sleep(level=1)
+        # vLLM pauses the scheduler before the worker sleeps.
+        llm.wake_up(tags=["scheduling"])
+        assert answers(llm) == expected
 
 
 @pytest.mark.feature("Sleep mode")

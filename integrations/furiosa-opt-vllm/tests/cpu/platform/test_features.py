@@ -73,7 +73,7 @@ def test_refuses_unknown() -> None:
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     """Nightly collection runs every text checkpoint and marks only FP8/NVFP4 ones quantized."""
     items = Collector.collect(
-        [Path(__file__).resolve().parents[1] / "npu/test_generation.py"],
+        [Path(__file__).resolve().parents[2] / "npu/decoder/test_generation.py"],
         tmp_path / "collected.json",
     )
     Collector.assert_quantized(items, "test_greedy_matches")

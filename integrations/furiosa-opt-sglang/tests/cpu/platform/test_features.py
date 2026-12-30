@@ -8,7 +8,7 @@ from tests.integrations.features import Collector
 
 def test_nightly_collects_quantized_witnesses(tmp_path: Path) -> None:
     """Nightly collection runs every text checkpoint and marks only FP8/NVFP4 ones quantized."""
-    npu = Path(__file__).resolve().parents[1] / "npu"
+    npu = Path(__file__).resolve().parents[2] / "npu/decoder"
     items = Collector.collect(
         [npu / "test_server_features.py", npu / "test_server.py"],
         tmp_path / "collected.json",

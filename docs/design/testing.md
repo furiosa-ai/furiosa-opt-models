@@ -62,10 +62,10 @@ Test each property at the lowest surface where a caller observes it, named for t
 | Contract | Surface |
 | --- | --- |
 | Device kernel | `launch` on a real device, in [`functional/activation/elementwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/functional/activation/elementwise/add.rs) |
-| vLLM behavior | `LLM.generate`, in [`test_generation.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/npu/test_generation.py) |
-| SGLang behavior | HTTP endpoints, in [`test_server.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_server.py) |
-| Parallelism limits | Startup, in [`test_parallelism_config.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/cpu/test_parallelism_config.py) |
-| Cache transfers | Copy hooks, in [`test_cache.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_cache.py) |
+| vLLM behavior | `LLM.generate`, in [`test_generation.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/npu/decoder/test_generation.py) |
+| SGLang behavior | HTTP endpoints, in [`test_server.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/decoder/test_server.py) |
+| Parallelism limits | Startup, in [`test_parallelism_config.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/tests/cpu/platform/test_parallelism_config.py) |
+| Cache transfers | Copy hooks, in [`test_cache.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/decoder/test_cache.py) |
 
 Write one generic parameterized contract over a data table rather than duplicating per-model or per-option test functions: adding a checkpoint to `docs/models/inventory.json` (served `models` or ancillary `fixtures`) or a refusal case to a table extends coverage without boilerplate test code.
 Use real hardware and the pinned framework version, because a mock shares the code's wrong assumptions.
@@ -80,9 +80,11 @@ Every framework integration suite splits its tests into two mutually exclusive, 
 - `tests/cpu/`: host-only contracts (admission, config refusals, batching, scheduling, host sampling) that never open an RNGD device and run on zero-chip CPU runners.
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
 
+Inside each, a test sits in the directory named after the plugin source it tests: `decoder/`, `encoder/`, `diffusion/` or `platform/`.
+
 Public exports of the installed `furiosa_opt_models` wheel are checked against its type stubs at build time by `mypy.stubtest` (Level 1/2), so they need no separate Python export test.
 Optional plugin dependencies required by feature tests (such as diffusion, Mooncake, or NIXL extras) belong in each plugin's `[project.optional-dependencies].test` so adding a feature needs no CI workflow edits.
-Shared test infrastructure lives in `tests/integrations/` and enforces that no integration test file falls outside those roots or duplicates basenames across `cpu/` and `npu/`.
+Shared test infrastructure lives in `tests/integrations/` and enforces that every plugin test file sits in one of those directories and that no two of a plugin share a basename.
 
 ### Hardware
 

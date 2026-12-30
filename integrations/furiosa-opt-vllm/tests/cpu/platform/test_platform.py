@@ -4,6 +4,7 @@ from typing import Final, Literal, TypedDict, get_args
 import pytest
 import torch
 from pydantic import ValidationError
+from support import refusal, refused
 from tests.integrations.conftest import INVENTORY
 from transformers import (
     AutoConfig,
@@ -173,21 +174,6 @@ class Overrides(TypedDict, total=False):
     use_heterogeneous_vocab: bool
     kv_cache_dtype: CacheDType
     draft_load_config: LoadConfig
-
-
-def refused(arguments: EngineArgs) -> Refused:
-    """The platform's refusal while vLLM configures `arguments`."""
-    # vLLM's configuration is a pydantic dataclass, which wraps the platform's refusal.
-    with pytest.raises(ValidationError) as error:
-        _ = arguments.create_engine_config()
-    refusal = error.value.errors()[0].get("ctx", {}).get("error")
-    assert isinstance(refusal, Refused)
-    return refusal
-
-
-def refusal(arguments: EngineArgs) -> str:
-    """The option the platform refuses while vLLM configures `arguments`."""
-    return refused(arguments).option
 
 
 # Each case is a configuration vLLM serves, which the plugin refuses.

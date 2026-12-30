@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from tests.integrations.conftest import INVENTORY, Device
+from tests.integrations.conftest import INVENTORY, REPO_ROOT, Device
 
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "amd/PARD-Qwen3-0.6B"
@@ -26,8 +26,7 @@ def test_replaces_mask_rows_after_acceptance_and_rejection(disjoint: bool) -> No
         args = [sys.executable, __file__]
         if disjoint:
             args.append("--disjoint")
-        root = str(Path(__file__).resolve().parents[4])
-        paths = os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))
+        paths = os.pathsep.join(filter(None, (str(REPO_ROOT), os.environ.get("PYTHONPATH"))))
         env = device.env() | {"PYTHONPATH": paths}
         _ = subprocess.run(args, check=True, timeout=900, env=env)
 

@@ -1,3 +1,4 @@
+import inspect
 from array import array
 
 import pytest
@@ -7,6 +8,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.decoder.inputs import Inputs
+from furiosa_opt_sglang.decoder.runner import Module
 
 
 @pytest.mark.parametrize(
@@ -93,3 +95,8 @@ def test_sampling_state_is_classified_for_device_selection() -> None:
         "device",
     }
     assert {field.name for field in fields(SamplingBatchInfo)} == checked | neutral
+
+
+def test_model_forward_is_inspectable() -> None:
+    """SGLang derives pipeline proxy support from the runner model's forward parameters."""
+    assert "pp_proxy_tensors" not in inspect.signature(Module.forward).parameters

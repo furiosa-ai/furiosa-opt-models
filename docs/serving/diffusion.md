@@ -152,7 +152,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
     ```bash
     python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-      integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+      integrations/furiosa-opt-vllm/tests/npu/diffusion/test_media.py
     ```
 
 === "SGLang Diffusion"
@@ -161,7 +161,7 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
     ```bash
     python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-      integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+      integrations/furiosa-opt-sglang/tests/npu/diffusion/test_media.py
     ```
 
 #### Native binding reference and lifecycle
@@ -170,7 +170,7 @@ A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/wa
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/diffusion/test_native.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The submodule equivalence case uses deterministic synthetic conditioning and verifies that `embed -> blocks -> head` matches `Denoiser.forward` with only the local checkpoint; only the raw-reference case requires private capture assets.

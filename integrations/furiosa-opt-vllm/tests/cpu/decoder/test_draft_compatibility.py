@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from huggingface_hub import hf_hub_download
-from test_vllm_platform import refused
+from support import refused
 from tests.integrations.conftest import INVENTORY
 from vllm.engine.arg_utils import EngineArgs
 
