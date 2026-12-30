@@ -8,7 +8,7 @@ use super::layout::{self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use super::sums::{store, store_turned, turn};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{SLICES, Transport};
-use crate::primitives::hardware::layout::{AxisFactor, ConstMapping, SizeOf};
+use crate::primitives::hardware::layout::{AxisFactor, SizeOf};
 use crate::primitives::hardware::ve::Stored;
 
 const BF16_BYTES: usize = 2;
@@ -28,13 +28,13 @@ where
     Chips: M,
     Cluster: M,
     DstCluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping + 'static,
-    TrfRows: ConstMapping + 'static,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
+    TrfRows: M + 'static,
     K: AxisFactor + 'static,
-    WeightElem: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    WeightElem: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = DmTensor<DstD, Chips, DstCluster, DstSlice, DstElem>;
 
@@ -55,7 +55,11 @@ where
                 "Native Act-in-TRF DstCluster size must match Cluster"
             );
             assert!(
-                WeightElem::MAP.split_tail(K::SIZE).1.eq(K::MAP),
+                WeightElem::CONST
+                    .try_split_tail(K::SIZE)
+                    .expect("a whole tail")
+                    .1
+                    .eq(K::CONST),
                 "Native Act-in-TRF WeightElem must end with TRF K"
             );
         }
@@ -80,7 +84,7 @@ where
                 DmTensor<D, X, C, S, m![{ RowPair<O, L, E> }, { L }]>;
             let staged: Staged<DstD, Chips, Cluster, DstSlice, Outs<WeightElem, K>, Lane, DstElem> = {
                 let contracted = contract_bf16(&mut device.main, act, weight);
-                if const { Slice::MAP.eq(DstSlice::MAP) } {
+                if const { Slice::CONST.eq(DstSlice::CONST) } {
                     let mut staged = DmTensor::<DstD, Chips, Cluster, DstSlice, _>::new();
                     store(contracted, staged.view_mut());
                     staged
@@ -115,7 +119,7 @@ where
         let contracted = contract_bf16(&mut device.main, act, weight);
         if const { layout::act_out_major::<Lane, DstElem>() } {
             type Kept<O, L, D> = m![{ DstOutCol<O, L, D> }, { DstTrfCol<O, L, D> }];
-            if const { Slice::MAP.eq(DstSlice::MAP) } {
+            if const { Slice::CONST.eq(DstSlice::CONST) } {
                 store(contracted, out.view_mut());
             } else {
                 store(
@@ -125,7 +129,7 @@ where
                     out.view_mut(),
                 );
             }
-        } else if const { Slice::MAP.eq(DstSlice::MAP) } {
+        } else if const { Slice::CONST.eq(DstSlice::CONST) } {
             store_turned::<
                 _,
                 _,

@@ -1,15 +1,12 @@
 //! [`Transport::Switch`]: a pass whose values leave their slice, along a route that two mappings
 //! decide or that the caller gives.
 
-use furiosa_opt_std::prelude::*;
-
 use super::{Contramap, PktElem, PktTime};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::Packet;
-use crate::primitives::hardware::layout::{ConstMapping, SizeOf};
+use crate::primitives::hardware::layout::{Packet, SizeOf, Switched};
 use crate::primitives::hardware::ve::{Beside, Call, Order, Sink};
-
+use furiosa_opt_std::prelude::*;
 use layout::{Extent, Part, Route};
 
 mod broadcast;
@@ -32,10 +29,10 @@ where
     Chips: M,
     SrcCluster: M,
     DstCluster: M,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = DmTensor<D, Chips, DstCluster, DstSlice, DstElem>;
 
@@ -117,12 +114,17 @@ where
 /// Resolves `SwitchConfig` from `(SrcSlice, SrcTime) -> (DstSlice, DstTime)` at compile time.
 const fn switch_config<SrcSlice, SrcTime, DstSlice, DstTime>() -> SwitchConfig
 where
-    SrcSlice: ConstMapping,
-    SrcTime: ConstMapping,
-    DstSlice: ConstMapping,
-    DstTime: ConstMapping,
+    SrcSlice: Switched,
+    SrcTime: M + 'static,
+    DstSlice: M + 'static,
+    DstTime: M + 'static,
 {
-    Route::resolve(SrcSlice::MAP, SrcTime::MAP, DstSlice::MAP, DstTime::MAP)
+    Route::resolve(
+        SrcSlice::CONST,
+        SrcTime::CONST,
+        DstSlice::CONST,
+        DstTime::CONST,
+    )
 }
 
 fn switch_dm<const T: Tu, D, Chips, Cluster, SrcSlice, SrcElem, DstSlice, DstElem>(
@@ -133,13 +135,13 @@ where
     D: MaterializableScalar,
     Chips: M,
     Cluster: M,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    DstElem: M + 'static,
 {
     type Pkt<D> = Symbol<Packet<D>>;
-    type Aligned<S, To> = <S as ConstMapping>::NamedBy<To>;
+    type Aligned<S, To> = <S as Switched>::NamedBy<To>;
     type FlatElem<E> = Symbol<SizeOf<E>>;
     const {
         assert!(
@@ -178,7 +180,7 @@ where
     }
     let config = Route::<SrcSlice, SrcElem, DstSlice, DstElem, Pkt<D>>::CONFIG;
     if const {
-        SrcElem::MAP.try_split_tail(Packet::<D>::SIZE).is_none()
+        SrcElem::CONST.try_split_tail(Packet::<D>::SIZE).is_none()
             || (SrcElem::SIZE == DstElem::SIZE
                 && (SrcElem::SIZE == Packet::<D>::SIZE
                     || matches!(

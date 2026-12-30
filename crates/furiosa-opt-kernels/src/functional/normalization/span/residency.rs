@@ -5,7 +5,6 @@ use super::{Owned, Span};
 use crate::Module;
 use crate::functional::linear::tiling::BAND;
 use crate::functional::normalization::{Blocked, Offset, Part, Spread};
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::{Keyed, Transport, contramap, flat_map};
 use crate::tensor::Chip;
@@ -136,7 +135,7 @@ impl<Hidden: AxisName, Chips: M + 'static>
         (place, live): (&HbmTensor<bf16, Chips, m![Span, Hidden]>, Live<(), Span>),
     ) -> Self::Output {
         const { assert!(Span::SIZE.is_multiple_of(2 * BAND)) };
-        let halves = Hbm::<Chips, Halves<Hidden>>::regroup_view(place.view());
+        let halves = place.view().relabel::<Chips, Halves<Hidden>>();
         let mut rows = Self::Output::new();
         if live.rows() <= 8 {
             contramap::<_, { Transport::Tdma }, (), _>(context, (halves

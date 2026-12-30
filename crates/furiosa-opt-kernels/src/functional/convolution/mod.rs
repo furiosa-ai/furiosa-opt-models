@@ -25,7 +25,7 @@ use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::functional::linear;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::layout::{Dm, Hbm, Single};
+use crate::primitives::hardware::layout::Single;
 use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Monoid, Transport, contract, contramap};
 use crate::tensor::memory::Transfer;
@@ -100,7 +100,7 @@ where
             bias: self.bias.borrow(),
         }
         .forward(&mut *device, (input, DILATION));
-        let mut output: Frames<f32, Out, S, X> = Hbm::<_, _>::regroup(output);
+        let mut output: Frames<f32, Out, S, X> = output.relabel();
         P::fill(device, &mut output, S::SAMPLES);
         output
     }
@@ -191,7 +191,7 @@ where
             >::new(LaneMode::Sequential),
             ((near.view(), far.view()), &register, ()),
         );
-        Dm::<_, _, _, _>::regroup(filtered)
+        filtered.relabel()
     }
 }
 
@@ -217,12 +217,9 @@ where
         type Rows<C, S, X> =
             DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![{ Symbol<Groups<S>> }, Lag, C]>;
         let near: Rows<C, S, X> =
-            Dm::<_, _, _, _>::regroup(frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3));
-        let far: Rows<C, S, X> = Dm::<_, _, _, _>::regroup(frames::rows::<_, _, S, _>(
-            &mut *device,
-            input,
-            LEAD - 3 + 8,
-        ));
+            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3).relabel();
+        let far: Rows<C, S, X> =
+            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 3 + 8).relabel();
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], frames::Blocks<S>, m![Lane, Term, Lag, C]>,
             { Transport::Tdma },
@@ -272,7 +269,7 @@ where
             ((near.view(), far.view()), &register, ()),
         );
         let samples: DmTensor<f32, X, m![Stereo], frames::Blocks<S>, m![{ frames::Row<S> }]> =
-            Dm::<_, _, _, _>::regroup(samples);
+            samples.relabel();
         contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &samples)
     }
 }

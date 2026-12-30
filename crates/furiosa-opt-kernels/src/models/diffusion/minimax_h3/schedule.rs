@@ -11,10 +11,8 @@ use crate::functional::activation::Silu;
 use crate::functional::activation::elementwise::zero;
 use crate::functional::attention::packed::Timestep;
 use crate::functional::linear::register::project_rows;
-use crate::functional::shape::name_copies;
 use crate::primitives::contramap::{AllGather, Columns};
-use crate::primitives::hardware::layout;
-use crate::primitives::hardware::layout::{Hbm, SizeOf};
+use crate::primitives::hardware::layout::SizeOf;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::{Across, Along, Everywhere, SliceReduce};
 use crate::primitives::zip_with::Interleave;
@@ -252,7 +250,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             // The exchanges of the first two tiles run under the others, so both windows are there
             // when the projections start.
             let gain = contramap::<ParamCopies, { Transport::Tdma }, (), _>(device, &weights.norm1);
-            let gain: RowsParam = name_copies(gain);
+            let gain: RowsParam = gain.relabel();
             let last = row_tiles - 1;
             let load = |device: &mut Device, tile: usize| {
                 let at = tile.min(*video_tile);
@@ -372,10 +370,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
         // # Query, key and value heads, normed and turned by their positions a row block at a time
         let (query, key, value) = device.scope("project_heads", |device| {
-            let weight: QkvPanel = name_copies(qkv);
+            let weight: QkvPanel = qkv.relabel();
             let gain =
                 contramap::<HeadGainCopies, { Transport::Tdma }, (), _>(device, &weights.qk_norm);
-            let gain: HeadGain = name_copies(gain);
+            let gain: HeadGain = gain.relabel();
             let mut heads: HeadStore = (Heads::new(), Heads::new(), ValueHeads::new());
 
             // Stores a block's rotated queries and keys.
@@ -494,12 +492,12 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     device,
                     (&request.cos, block),
                 );
-                let cos: Angles = name_copies(cos);
+                let cos: Angles = cos.relabel();
                 let sin = contramap::<AngleCopies, { Transport::Tdma }, (), _>(
                     device,
                     (&request.sin, block),
                 );
-                let sin: Angles = name_copies(sin);
+                let sin: Angles = sin.relabel();
                 (
                     contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &cos),
                     contramap::<AngleRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, &sin),
@@ -598,10 +596,9 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                           step: Step,
                           (rows, block): (&WindowRows, usize)|
              -> (QkvRegister, QkvRows, (Lanes, PartHeads)) {
-                let act = name_copies(contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(
-                    device,
-                    (rows, block),
-                ));
+                let act =
+                    contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(device, (rows, block))
+                        .relabel();
                 let turned = rotate(device, &step.heads, &step.angles);
                 (step.register, act, (step.projected, turned))
             };
@@ -616,14 +613,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     odd_window.reshape()
                 });
             let mut carried: (QkvRows, QkvRows, Lanes, PartHeads) = (
-                name_copies(contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(
-                    device,
-                    (&even, 0),
-                )),
-                name_copies(contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(
-                    device,
-                    (&even, 1),
-                )),
+                contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(device, (&even, 0))
+                    .relabel(),
+                contramap::<QkvRowsCopies, { Transport::Tdma }, (), _>(device, (&even, 1))
+                    .relabel(),
                 zero(device),
                 zero(device),
             );
@@ -1631,10 +1624,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
         // # Output projection of the attended rows, back on the chip that owns them
         let (residual, normed) = device.scope("project_attended", |device| {
             let gain = contramap::<ParamCopies, { Transport::Tdma }, (), _>(device, &weights.norm2);
-            let gain: RowsParam = name_copies(gain);
+            let gain: RowsParam = gain.relabel();
             let weight =
                 contramap::<OutPanelCopies, { Transport::Tdma }, (), _>(device, &weights.out_proj);
-            let weight: OutPanel = name_copies(weight);
+            let weight: OutPanel = weight.relabel();
 
             let (mut residual, mut normed) = (Hidden::new(), Hidden::new());
             let last = row_tiles - 1;
@@ -1782,9 +1775,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
             let mut odd_window = exchange(device, &owned);
             let mut even_owned = own(device, 2);
             let mut act: OutRows =
-                name_copies(contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(
-                    device, &first,
-                ));
+                contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(device, &first).relabel();
             let mut register = contramap::<OutRegister, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 act.view().tile::<m![Row / 8], 1, OutHalf>(0),
@@ -1801,10 +1792,8 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let even_window = exchange(device, &even_owned);
                 let odd_owned = own(device, odd + 2);
                 let odd_act: OutRows =
-                    name_copies(contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(
-                        device,
-                        &odd_window,
-                    ));
+                    contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(device, &odd_window)
+                        .relabel();
                 let second = contramap::<OutRegister, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
                     act.view().tile::<m![Row / 8], 1, OutHalf>(1),
@@ -1832,10 +1821,8 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let staged = stage(device, &out, even);
                 odd_window = exchange(device, &odd_owned);
                 even_owned = own(device, even + 4);
-                act = name_copies(contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(
-                    device,
-                    &even_window,
-                ));
+                act = contramap::<OutRowsCopies, { Transport::Tdma }, (), _>(device, &even_window)
+                    .relabel();
                 let fourth = contramap::<OutRegister, { Transport::Direct(Tu::Sub) }, (), _>(
                     device,
                     odd_act.view().tile::<m![Row / 8], 1, OutHalf>(1),
@@ -1908,9 +1895,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     let mut inter = Intermediate::new();
                     // The first gates need the first rows and one weight, so the other weight loads
                     // under them.
-                    let mut act: UpRows = name_copies(
-                        contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, 0)),
-                    );
+                    let mut act: UpRows = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, 0)).relabel();
                     let mut first = contramap::<UpRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, UpHalf>(0));
                     let gate_w = &contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.gate_proj[half]);
                     let up_w = &contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.up_proj[half]);
@@ -1918,9 +1903,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                         let (even, odd) = (2 * pair, 2 * pair + 1);
                         let (mut gate, mut up) = (InterRows::new(), InterRows::new());
                         project_rows::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, gate_w, gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
-                        let odd_act: UpRows = name_copies(
-                            contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd)),
-                        );
+                        let odd_act: UpRows = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd)).relabel();
                         project_rows::<112, _, _, _, _, _, _, _, _, _, _>(device, &first, up_w, up.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
                         let second = contramap::<UpRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, UpHalf>(1));
                         project_rows::<112, _, _, _, _, _, _, _, _, _, _>(device, &second, gate_w, gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(1));
@@ -1929,9 +1912,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
                         let (mut odd_gate, mut odd_up) = (InterRows::new(), InterRows::new());
                         project_rows::<112, _, _, _, _, _, _, _, _, _, _>(device, &third, gate_w, odd_gate.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
-                        act = name_copies(
-                            contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd + 1)),
-                        );
+                        act = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, odd + 1)).relabel();
                         let gated = swiglu(device, &gate, &up);
                         inter = contramap::<Intermediate, { Transport::Tdma }, (), _>(device, (inter, even, &gated));
                         project_rows::<112, _, _, _, _, _, _, _, _, _, _>(device, &third, up_w, odd_up.view_mut().tile::<m![Row / 8], 1, InterHalfMut>(0));
@@ -1957,7 +1938,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
                 // # `residual + gate * down(inter)` of every row tile, staged as the bands are.
                 let weight = contramap::<DownPanelCopies, { Transport::Tdma }, (), _>(device, &weights.down_proj[half]);
-                let weight: DownPanel = name_copies(weight);
+                let weight: DownPanel = weight.relabel();
                 let load =
                     |device: &mut Device, residual: &Hidden, tile: usize| -> (Parts, PartsParam) {
                         let at = tile.min(*video_tile);
@@ -1978,17 +1959,13 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     }), (down.view(), base.view(), &gate));
                     contramap::<Hidden, { Transport::Tdma }, (), _>(device, (residual, tile, &sum))
                 };
-                let mut act: DownRows = name_copies(
-                    contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, 0)),
-                );
+                let mut act: DownRows = contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, 0)).relabel();
                 let mut first = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(0));
                 for pair in 0..row_tiles / 2 {
                     let (even, odd) = (2 * pair, 2 * pair + 1);
                     let mut down = Parts::new();
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &first, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
-                    let odd_act: DownRows = name_copies(
-                        contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd)),
-                    );
+                    let odd_act: DownRows = contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd)).relabel();
                     let second = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(1));
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &second, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(1));
                     let base = load(device, &residual, even);
@@ -1996,9 +1973,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
 
                     let mut odd_down = Parts::new();
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &third, &weight, odd_down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
-                    act = name_copies(
-                        contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd + 1)),
-                    );
+                    act = contramap::<DownRowsCopies, { Transport::Tdma }, (), _>(device, (&inter, odd + 1)).relabel();
                     let fourth = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, odd_act.view().tile::<m![Row / 8], 1, DownHalf>(1));
                     residual = close(device, &down, &base, residual, even);
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &fourth, &weight, odd_down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(1));
@@ -2037,19 +2012,18 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
             .extent::<m![LocalCap]>()
             .div_ceil(RowTile::SIZE);
 
-        let time = Hbm::<Chip, m![Timestep, { Symbol<embeddings::Time> }]>::view_as(time.view());
+        let time = time
+            .view()
+            .relabel::<Chip, m![Timestep, { Symbol<embeddings::Time> }]>();
         let active = Silu.forward(device, time);
         let mut table = TimeTable::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (request.time.view(), table.view_mut()));
         #[unroll]
         for row in 0..ModRows::SIZE {
-            let from = layout::Dm::<
-                Chip,
-                m![2],
-                m![1 # 256],
-                m![TimeStep, Time / 96 = 28, Time % 96],
-            >::view_as(active.view())
-            .tile::<m![TimeStep], 1, m![TimeStep = 1 # 2, Time / 96 = 28, Time % 96]>(row / 4);
+            let from = active
+                .view()
+                .relabel::<Chip, m![2], m![1 # 256], m![TimeStep, Time / 96 = 28, Time % 96]>()
+                .tile::<m![TimeStep], 1, m![TimeStep = 1 # 2, Time / 96 = 28, Time % 96]>(row / 4);
             let to = table
                 .view_mut()
                 .tile::<m![ModRows], 1, m![ModRows = 1 #{!} 8, Time]>(row)
@@ -2058,8 +2032,8 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
         }
         let mut hidden = Hidden::new();
         for tile in 0..row_tiles {
-            let rows = contramap::<Rows, { Transport::Tdma }, (), _>(device, Hbm::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>::view_as(input
-                    .view())
+            let rows = contramap::<Rows, { Transport::Tdma }, (), _>(device, input
+                    .view().relabel::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
             .tile::<m![PackedCap / 256], 1, m![PackedCap / 256 = 1 # 41, GroupTile, Row, Width]>(
                 tile,
             ));
@@ -2084,10 +2058,10 @@ impl Module<(&Request, &Hidden)> for Leave {
         let mut packed = Packed::new();
         for tile in 0..row_tiles {
             let rows = contramap::<Rows, { Transport::Tdma }, (), _>(device, (input, tile));
-            let to = Hbm::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>::view_mut_as(
-                packed.view_mut(),
-            )
-            .tile::<m![PackedCap / 256], 1, PackedTileMut>(tile);
+            let to = packed
+                .view_mut()
+                .relabel::<Chip, m![PackedCap / 256, GroupTile, Row, Width]>()
+                .tile::<m![PackedCap / 256], 1, PackedTileMut>(tile);
             contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), to));
         }
         packed

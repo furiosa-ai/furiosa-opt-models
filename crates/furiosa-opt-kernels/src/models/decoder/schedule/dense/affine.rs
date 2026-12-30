@@ -1,7 +1,6 @@
 //! BF16 weights as the family stores them, an output row at a time: how each reaches the slices
 //! that multiply it.
 
-use crate::primitives::hardware::layout::ConstMapping;
 use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
 
@@ -49,17 +48,17 @@ pub(crate) trait Config {
     type InterTile: AxisName;
     type Wide: AxisName;
 
-    type RowsIn: ConstMapping + Count + 'static;
-    type RowsPad: ConstMapping + Count + 'static;
-    type HeadsIn: ConstMapping + Count + 'static;
-    type KeysIn: ConstMapping + Count + 'static;
-    type OutputIn: ConstMapping + Count + 'static;
-    type MlpIn: ConstMapping + Count + 'static;
-    type DownIn: ConstMapping + Count + 'static;
-    type HeadsPad: ConstMapping + Count + 'static;
-    type KeysPad: ConstMapping + Count + 'static;
-    type OutputPad: ConstMapping + Count + 'static;
-    type GatePad: ConstMapping + Count + 'static;
+    type RowsIn: M + Count + 'static;
+    type RowsPad: M + Count + 'static;
+    type HeadsIn: M + Count + 'static;
+    type KeysIn: M + Count + 'static;
+    type OutputIn: M + Count + 'static;
+    type MlpIn: M + Count + 'static;
+    type DownIn: M + Count + 'static;
+    type HeadsPad: M + Count + 'static;
+    type KeysPad: M + Count + 'static;
+    type OutputPad: M + Count + 'static;
+    type GatePad: M + Count + 'static;
 }
 
 /// The norm of a layer's query and key heads as the schedule runs it: `()` leaves them as projected.

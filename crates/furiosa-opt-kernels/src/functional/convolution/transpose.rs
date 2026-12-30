@@ -12,7 +12,6 @@ use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
 use crate::Module;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::layout::Dm;
 use crate::primitives::hardware::ve::{Interleaved, Packets, ReadAs};
 use crate::primitives::{Contract, Transport, contract, contramap};
 use crate::tensor::memory::Transfer;
@@ -146,12 +145,9 @@ where
         let band: &UpBand<X> = self.weight.borrow();
         type Rows<D, C, S, X> = DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Group<S> }, Lag, C]>;
         let near: Rows<D, C, S, X> =
-            Dm::<_, _, _, _>::regroup(frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5));
-        let far: Rows<D, C, S, X> = Dm::<_, _, _, _>::regroup(frames::rows::<_, _, S, _>(
-            &mut *device,
-            input,
-            LEAD - 5 + 8,
-        ));
+            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5).relabel();
+        let far: Rows<D, C, S, X> =
+            frames::rows::<_, _, S, _>(&mut *device, input, LEAD - 5 + 8).relabel();
         let band = contramap::<
             DmTensor<bf16, X, m![Stereo], Blocks<S>, m![Quad, Phase, Half, Split, Term, Lag]>,
             { Transport::Tdma },
@@ -202,7 +198,7 @@ where
                 >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
                 ((near.view(), far.view()), &register, ()),
             );
-        Dm::<_, _, _, _>::regroup(fixed)
+        fixed.relabel()
     }
 }
 

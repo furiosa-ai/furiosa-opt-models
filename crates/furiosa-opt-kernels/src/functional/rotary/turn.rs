@@ -1,6 +1,5 @@
 //! Rotary embedding of projected heads in the slices that projected them, eight rows a slice.
 
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::{Between, Interleave};
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
@@ -40,10 +39,9 @@ pub fn load_first_turns<T: AxisName, C: M, S: M, Chips: M, R: AxisName, Head: Ax
     // SAFETY: a tile is consecutive rows.
     contramap::<FirstTurns<Chips, C, S, T, Head>, { Transport::Tdma }, (), _>(
         device,
-        Hbm::<Chips, m![One # ({ All<R, T> }), T, Head]>::regroup_view(
-            unsafe { rows.view().reshape::<Chips, m![{ All<R, T> }, T, Head]>() }
-                .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 # ({ All<R, T> }), T, Head]>(0),
-        ),
+        unsafe { rows.view().reshape::<Chips, m![{ All<R, T> }, T, Head]>() }
+            .tile::<All<R, T>, 1, m![{ All<R, T> } = 1 # ({ All<R, T> }), T, Head]>(0)
+            .relabel::<Chips, m![One # ({ All<R, T> }), T, Head]>(),
     )
 }
 

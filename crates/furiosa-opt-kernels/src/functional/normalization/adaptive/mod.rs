@@ -3,7 +3,6 @@
 use crate::Module;
 use crate::functional::attention::packed::Rows;
 use crate::functional::normalization::rms_norm::share;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Monoid, Reduce, Transport, contramap, map, reduce};
@@ -94,7 +93,9 @@ where
             let rows: Tile<bf16, Width, X> = {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                     device,
-                    Hbm::<X, Banded<R, Width>>::regroup_view(input.view())
+                    input
+                        .view()
+                        .relabel::<X, Banded<R, Width>>()
                         .tile::<m![{ Symbol<Strips<R>> }], 1, m![
                             { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }), Strip, Width
                         ]>(tile),

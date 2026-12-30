@@ -2,7 +2,6 @@
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
 use super::{ChipMap, Part, Rows, Shard};
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
 use crate::{Module, tensor::live::Live};
@@ -211,22 +210,21 @@ impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
         type Slots<const N: usize, W, const T: usize> = m![{ Symbol<Shard<N>> }, { L<T> }, W];
         let mut tiles: [Fresh<Tile<D, N, W, T>>; K] = Default::default();
         if interval.rows() > 0 && interval.start() < HEAD {
-            let source = Hbm::<ChipMap<N>, m![{ L<HEAD> } # S, W]>::view_as(
-                input
-                    .view()
-                    .tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W]>(0),
-            );
-            let target = Hbm::<
-                Broadcast<N>,
-                m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W],
-            >::view_mut_as(
-                Hbm::<Broadcast<N>, Slots<N, W, T>>::view_mut_as(tiles[0].0.view_mut())
-                    .tile::<m![{ L<T> }], HEAD, m![
-                        { Symbol<Shard<N>> },
-                        { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }),
-                        W
-                    ]>(0),
-            );
+            let source = input
+                .view()
+                .tile::<m![S], HEAD, m![S = ({ L<HEAD> }) # S, W]>(0)
+                .relabel::<ChipMap<N>, m![{ L<HEAD> } # S, W]>();
+            let target = tiles[0]
+                .0
+                .view_mut()
+                .relabel::<Broadcast<N>, Slots<N, W, T>>()
+                .tile::<m![{ L<T> }], HEAD, m![
+                    { Symbol<Shard<N>> },
+                    { L<T> } = ({ L<HEAD> }) #{!} ({ L<T> }),
+                    W
+                ]>(0)
+                .relabel::<Broadcast<N>, m![{ Symbol<Shard<N>> }, { L<HEAD> } #{!} ({ L<T> }), W]>(
+                );
             contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
         }
         #[unroll]
@@ -236,13 +234,14 @@ impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
                 && interval.start() < begin + T
                 && interval.start() + interval.rows() > begin
             {
-                let source = Hbm::<ChipMap<N>, m![{ L<T> } # S, W]>::view_as(
-                    input
-                        .view()
-                        .tile::<m![S], T, m![S = ({ L<T> }) # S, W]>(HEAD + T * t),
-                );
-                let target =
-                    Hbm::<Broadcast<N>, Slots<N, W, T>>::view_mut_as(tiles[t + 1].0.view_mut());
+                let source = input
+                    .view()
+                    .tile::<m![S], T, m![S = ({ L<T> }) # S, W]>(HEAD + T * t)
+                    .relabel::<ChipMap<N>, m![{ L<T> } # S, W]>();
+                let target = tiles[t + 1]
+                    .0
+                    .view_mut()
+                    .relabel::<Broadcast<N>, Slots<N, W, T>>();
                 contramap::<_, { Transport::Tdma }, (), _>(device, (source, target));
             }
         }

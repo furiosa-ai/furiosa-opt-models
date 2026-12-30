@@ -1,6 +1,5 @@
 //! The moments of a norm: a sum of squares and its inverse root.
 
-use crate::primitives::hardware::layout::ConstMapping;
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::Flat;
@@ -19,8 +18,8 @@ pub fn square_sum<
     P: Count,
     X: M,
     C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
+    SrcS: M + 'static,
+    DstS: M + 'static,
     Lead: M,
 >(
     device: &mut Device,
@@ -29,7 +28,7 @@ pub fn square_sum<
     const { assert!(P::SIZE > 0 && P::SIZE.is_multiple_of(8)) };
     type Sums<X, C, S, Lead> = DmTensor<f32, X, C, S, m![{ Lead }, 1 # 8]>;
     type Order<Lead, A, P> = Parts<Lead, Modulo<Symbol<A>, P>>;
-    if const { SrcS::MAP.eq(DstS::MAP) } {
+    if const { SrcS::CONST.eq(DstS::CONST) } {
         let sums = reduce(
             device,
             Reduce::<{ Monoid::Sum }, Sums<X, C, SrcS, Lead>, Along<A, Order<Lead, A, P>, Lead>>::on(
@@ -59,8 +58,8 @@ pub fn inv_norm<
     const DIVISOR: usize,
     X: M,
     C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
+    SrcS: M + 'static,
+    DstS: M + 'static,
     E: M + 'static,
     V: M,
 >(
@@ -78,7 +77,7 @@ pub fn inv_norm<
     // SAFETY: flattening preserves slice ownership and removes tail padding.
     let flat = unsafe { sums.view().reshape::<X, C, SrcS, FlatE<E>>() };
     let inv_div = const { 1.0_f32 / (DIVISOR as f32) };
-    let out: DmTensor<f32, X, C, DstS, FlatE<E>> = if const { SrcS::MAP.eq(DstS::MAP) } {
+    let out: DmTensor<f32, X, C, DstS, FlatE<E>> = if const { SrcS::CONST.eq(DstS::CONST) } {
         let same = map(
             device,
             Map::<DmTensor<f32, X, C, SrcS, FlatE<E>>, Eights<E>>::on(|x| {

@@ -5,7 +5,6 @@ use crate::Module;
 use crate::functional::linear::Affine;
 use crate::functional::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::functional::linear::sharded::Sharded;
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -240,7 +239,7 @@ where
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
         let flat: PromptRows<R, I, C> =
-            unsafe { Hbm::<C, m![R, I]>::regroup_view(input.value().view()).alias() };
+            unsafe { input.value().view().relabel::<C, m![R, I]>().alias() };
         input.with(linear_from::<I, O, R, T, C, _>(
             device,
             self.weight.tensor(),

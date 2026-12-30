@@ -5,7 +5,6 @@
 //!   padding rows, which carries the projection's bias exactly at the edges too.
 //! - Parameter loading decides whether an input normalization is folded into the coefficients;
 //!   this operation only prepares the lifted rows.
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
@@ -56,7 +55,7 @@ impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {
                 f32,
                 X,
                 m![Stereo, { Symbol<S> } #{!} ({ frames::FrameRows<S> }), Halves, Latent],
-            > = Hbm::<_, _>::regroup_view_mut(S::interior(&mut lifted));
+            > = S::interior(&mut lifted).relabel();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -76,7 +75,7 @@ impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {
                 f32,
                 X,
                 m![Stereo, { Symbol<S> } #{!} ({ frames::FrameRows<S> }), Halves, Latent],
-            > = Hbm::<_, _>::regroup_view_mut(S::interior(&mut lifted));
+            > = S::interior(&mut lifted).relabel();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

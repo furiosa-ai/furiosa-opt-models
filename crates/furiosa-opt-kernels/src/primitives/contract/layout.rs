@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{DPE_ACC_CAPACITY, DPE_CHUNK_BYTES, LANES, Operand, TRF_HALF, VRF_SCALE_LIMIT};
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout::{ConstMapping, SizeOf};
+use crate::primitives::hardware::layout::SizeOf;
 
 /// Bytes a fused transpose turns: one packet of the engine.
 const FLIT: usize = 32;
@@ -135,7 +135,7 @@ impl<W: Operand<true>, T: Operand, const ELEM_BYTES: usize> Packet<W, T, ELEM_BY
             let (po, pk) = Self::resolve();
             let flit = (DPE_CHUNK_BYTES / 2) / ELEM_BYTES;
             assert!(
-                W::K::MAP.eq(T::K::MAP),
+                W::K::CONST.eq(T::K::CONST),
                 "Act-in-TRF weight K axis must match TRF K axis"
             );
             assert!(
@@ -185,11 +185,8 @@ impl<K: M + 'static, const ELEM_BYTES: usize> AxisName for Unsplit<K, ELEM_BYTES
 #[derive(Clone, Debug)]
 pub(super) struct ActDstRows<OutSlice, Lane, DstElem>(PhantomData<(OutSlice, Lane, DstElem)>);
 
-impl<
-    OutSlice: ConstMapping + 'static,
-    Lane: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
-> AxisName for ActDstRows<OutSlice, Lane, DstElem>
+impl<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static> AxisName
+    for ActDstRows<OutSlice, Lane, DstElem>
 {
     const NAME: Ident = Ident::new("ActDstRows");
     const SIZE: usize = act_rows::<OutSlice, Lane, DstElem>();
@@ -198,11 +195,8 @@ impl<
 #[derive(Clone, Debug)]
 pub(super) struct ActDstOut<OutSlice, Lane, DstElem>(PhantomData<(OutSlice, Lane, DstElem)>);
 
-impl<
-    OutSlice: ConstMapping + 'static,
-    Lane: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
-> AxisName for ActDstOut<OutSlice, Lane, DstElem>
+impl<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static> AxisName
+    for ActDstOut<OutSlice, Lane, DstElem>
 {
     const NAME: Ident = Ident::new("ActDstOut");
     const SIZE: usize = act_out::<OutSlice, Lane, DstElem>();
@@ -210,47 +204,47 @@ impl<
 
 /// Whether a pass lands `po` outputs in each packet of `DstElem`, with every digit in its operand.
 pub(super) const fn packed_act<
-    OutSlice: ConstMapping,
-    TrfRows: ConstMapping,
-    Lane: ConstMapping,
-    DstElem: ConstMapping,
+    OutSlice: M + 'static,
+    TrfRows: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 >(
     po: usize,
 ) -> bool {
     if po <= 1 || !DstElem::SIZE.is_multiple_of(Lane::SIZE) {
         return false;
     }
-    let Some((head, tail)) = DstElem::MAP.try_split_tail(Lane::SIZE) else {
+    let Some((head, tail)) = DstElem::CONST.try_split_tail(Lane::SIZE) else {
         return false;
     };
-    if !tail.eq(Lane::MAP) {
+    if !tail.eq(Lane::CONST) {
         return false;
     }
     let Some((hi_and_rows, out_lo)) = head.try_split_tail(po) else {
         return false;
     };
-    if !OutSlice::MAP.contains_map(out_lo) {
+    if !OutSlice::CONST.contains_map(out_lo) {
         return false;
     }
-    let (out_hi, dst_trf_rows) = hi_and_rows.split_trailing_disjoint(OutSlice::MAP);
-    if out_hi.is_empty() || !OutSlice::MAP.contains_map(out_hi) {
+    let (out_hi, dst_trf_rows) = hi_and_rows.split_trailing_disjoint(OutSlice::CONST);
+    if out_hi.is_empty() || !OutSlice::CONST.contains_map(out_hi) {
         return false;
     }
     let dst_out = out_hi.concat(out_lo);
     OutSlice::SIZE.is_multiple_of(dst_out.size())
         && dst_out.size().is_multiple_of(po)
         && (dst_trf_rows.is_empty()
-            || (TrfRows::MAP.contains_map(dst_trf_rows)
+            || (TrfRows::CONST.contains_map(dst_trf_rows)
                 && TrfRows::SIZE.is_multiple_of(dst_trf_rows.size())))
 }
 
 pub(super) fn check_step<
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Rows: ConstMapping,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Rows: M + 'static,
     K: M,
-    OutSlice: ConstMapping,
+    OutSlice: M + 'static,
     Lane: M,
     TrfOuter: M,
     KStep: M,
@@ -291,39 +285,45 @@ pub(super) fn check_scales<ActScale: M, WeightScale: M>() {
     }
 }
 
-pub(super) const fn act_out_major<Lane: ConstMapping, DstElem: ConstMapping>() -> bool {
+pub(super) const fn act_out_major<Lane: M + 'static, DstElem: M + 'static>() -> bool {
     matches!(
-        DstElem::MAP.try_split_tail(Lane::SIZE),
-        Some((_, tail)) if tail.eq(Lane::MAP)
+        DstElem::CONST.try_split_tail(Lane::SIZE),
+        Some((_, tail)) if tail.eq(Lane::CONST)
     )
 }
 
-pub(super) const fn act_rows<OutSlice: ConstMapping, Lane: ConstMapping, DstElem: ConstMapping>()
+pub(super) const fn act_rows<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>()
 -> usize {
     if act_out_major::<Lane, DstElem>() {
-        DstElem::MAP.trailing_disjoint_size(OutSlice::MAP)
+        DstElem::CONST
+            .split_trailing_disjoint(OutSlice::CONST)
+            .1
+            .size()
     } else {
-        DstElem::MAP.leading_disjoint_size(OutSlice::MAP)
+        DstElem::CONST
+            .split_leading_disjoint(OutSlice::CONST)
+            .0
+            .size()
     }
 }
 
-pub(super) const fn act_out<OutSlice: ConstMapping, Lane: ConstMapping, DstElem: ConstMapping>()
+pub(super) const fn act_out<OutSlice: M + 'static, Lane: M + 'static, DstElem: M + 'static>()
 -> usize {
     DstElem::SIZE / act_rows::<OutSlice, Lane, DstElem>()
 }
 
 pub(super) fn check_scatter<
-    OutSlice: ConstMapping,
-    Rows: ConstMapping,
-    Lane: ConstMapping,
-    DstElem: ConstMapping,
+    OutSlice: M + 'static,
+    Rows: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 >() {
     const {
         let out_major = act_out_major::<Lane, DstElem>();
         let dst_rows = act_rows::<OutSlice, Lane, DstElem>();
         let dst_out = DstElem::SIZE / dst_rows;
         assert!(
-            OutSlice::MAP.disjoint(Rows::MAP),
+            OutSlice::CONST.disjoint(Rows::CONST),
             "Act-in-TRF OutSlice and Rows axes must be disjoint"
         );
         assert!(
@@ -345,9 +345,9 @@ pub(super) fn check_scatter<
 
 pub(super) const fn scatter_transpose<
     DstD: MaterializableScalar,
-    OutSlice: ConstMapping,
-    Lane: ConstMapping,
-    DstElem: ConstMapping,
+    OutSlice: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 >(
     split_k: bool,
 ) -> bool {

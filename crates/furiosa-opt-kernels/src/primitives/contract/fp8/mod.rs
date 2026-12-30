@@ -11,7 +11,6 @@ use super::layout::{self, FetchPo, Packet, PacketKStep, PacketPk, PacketPo};
 use super::{Contract, Operand, VRF_SCALE_LIMIT};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
-use crate::primitives::hardware::layout::ConstMapping;
 use crate::primitives::hardware::ve::Stored;
 use crate::tensor::quantization::{Quantization, Scaled};
 
@@ -74,20 +73,20 @@ where
     DstD: Stored<Lane = f32>,
     Chips: M,
     ActCluster: M,
-    ActSlice: ConstMapping,
-    ScaleSlice: ConstMapping,
+    ActSlice: M + 'static,
+    ScaleSlice: M + 'static,
     WCluster: M,
     WSlice: M,
     DstCluster: M,
     DstSlice: M,
-    Lane: ConstMapping + 'static,
+    Lane: M + 'static,
     TrfElem: Operand,
-    ActScale: ConstMapping,
+    ActScale: M + 'static,
     WeightElem: Operand<true>,
     WeightScaleSlice: M,
     WeightScaleDm: M,
-    WeightScaleVrf: ConstMapping,
-    DstElem: ConstMapping + 'static,
+    WeightScaleVrf: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = DmTensor<DstD, Chips, DstCluster, DstSlice, DstElem>;
 
@@ -125,14 +124,14 @@ where
         layout::check_scales::<ActScale, WeightScaleVrf>();
         const {
             assert!(
-                ScaleSlice::MAP
-                    .concat(ActScale::MAP)
-                    .contains_map(Rows::<TrfElem, Lane>::MAP)
-                    && ScaleSlice::MAP
-                        .concat(WeightScaleVrf::MAP)
-                        .contains_map(OutSlice::<WeightElem>::MAP)
-                    && ActScale::MAP.disjoint(OutSlice::<WeightElem>::MAP)
-                    && WeightScaleVrf::MAP.disjoint(Rows::<TrfElem, Lane>::MAP),
+                ScaleSlice::CONST
+                    .concat(ActScale::CONST)
+                    .contains_map(Rows::<TrfElem, Lane>::CONST)
+                    && ScaleSlice::CONST
+                        .concat(WeightScaleVrf::CONST)
+                        .contains_map(OutSlice::<WeightElem>::CONST)
+                    && ActScale::CONST.disjoint(OutSlice::<WeightElem>::CONST)
+                    && WeightScaleVrf::CONST.disjoint(Rows::<TrfElem, Lane>::CONST),
                 "Fp8Channel scale coverage must cover destination rows and output channels"
             );
         }
@@ -177,13 +176,13 @@ where
     DstD: Stored<Lane = f32>,
     Chips: M,
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping + 'static,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
     TrfElem: Operand,
     WeightElem: Operand<true>,
-    ScaleElem: ConstMapping,
-    DstElem: ConstMapping + 'static,
+    ScaleElem: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = DmTensor<DstD, Chips, Cluster, DstSlice, DstElem>;
 
@@ -203,7 +202,7 @@ where
                 "Fp8Tensor VRF scale exceeds register cache budget"
             );
             assert!(
-                ScaleElem::MAP.disjoint(Rows::<TrfElem, Lane>::MAP),
+                ScaleElem::CONST.disjoint(Rows::<TrfElem, Lane>::CONST),
                 "Fp8Tensor scale must be row-invariant"
             );
             assert!(
@@ -252,7 +251,7 @@ where
     Group: M + 'static,
     RowSlices: M + 'static,
     Ring: M + 'static,
-    Lane: ConstMapping + 'static,
+    Lane: M + 'static,
     RowGroups: M + 'static,
     Low: M + 'static,
     Out: M + 'static,
@@ -332,9 +331,9 @@ where
 fn check_fp8_geometry<Cluster, Slice, DstSlice, Lane, TrfElem, WeightElem>()
 where
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping + 'static,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
     TrfElem: Operand,
     WeightElem: Operand<true>,
 {

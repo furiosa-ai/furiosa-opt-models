@@ -6,7 +6,6 @@ use crate::functional::activation::Silu;
 use crate::functional::attention::packed::{Modality, Timestep};
 use crate::functional::linear::kernel;
 use crate::functional::normalization::Shift;
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
@@ -65,7 +64,7 @@ where
         let mut packed: HbmTensor<bf16, Chips, m![Timestep, { Symbol<ShiftScale<W>> }]> =
             HbmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (projected.view(), packed.view_mut()));
-        let packed = Hbm::<Chips, m![Timestep, Part, W]>::regroup_view(packed.view());
+        let packed = packed.view().relabel::<Chips, m![Timestep, Part, W]>();
         let part = |device: &mut Device, part: usize| -> HbmTensor<bf16, Chips, m![W]> {
             let mut vector = HbmTensor::new();
             contramap::<_, { Transport::Tdma }, (), _>(
@@ -74,9 +73,9 @@ where
                     packed
                         .tile::<m![Timestep], 1, m![Timestep = 1 # 2, Part, W]>(TIMESTEP)
                         .tile::<m![Part], 1, m![Timestep = 1 # 2, Part = 1 # 2, W]>(part),
-                    Hbm::<Chips, m![Timestep = 1 # 2, Part = 1 # 2, W]>::regroup_view_mut(
-                        vector.view_mut(),
-                    ),
+                    vector
+                        .view_mut()
+                        .relabel::<Chips, m![Timestep = 1 # 2, Part = 1 # 2, W]>(),
                 ),
             );
             vector

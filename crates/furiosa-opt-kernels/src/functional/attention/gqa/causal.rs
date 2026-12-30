@@ -4,7 +4,6 @@ use crate::Module;
 use crate::functional::attention::full::paged::chunks::Cache as Panel;
 use crate::functional::attention::gqa::shard::{Local, Partial, Partition};
 use crate::functional::linear::panels::Count;
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::KeyValue;
@@ -140,8 +139,10 @@ impl<
         ),
     ) -> Self::Output {
         const { assert!(QHeads::SIZE == LocalKv::SIZE * Groups::SIZE) };
-        let grouped =
-            Hbm::<Placement, m![Query, LocalKv, Groups, Head]>::regroup_view(query.value().view());
+        let grouped = query
+            .value()
+            .view()
+            .relabel::<Placement, m![Query, LocalKv, Groups, Head]>();
         let attended = Self::attend(
             device,
             grouped,
@@ -150,7 +151,7 @@ impl<
             mask,
             &query.with(()),
         );
-        query.with(Hbm::<_, _>::regroup(attended))
+        query.with(attended.relabel())
     }
 }
 

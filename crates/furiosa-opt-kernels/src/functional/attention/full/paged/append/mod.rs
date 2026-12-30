@@ -1,4 +1,3 @@
-use crate::primitives::hardware::layout::Dm;
 use crate::primitives::{Map, Transport, contramap, map};
 use furiosa_opt_std::prelude::*;
 
@@ -323,7 +322,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         context: &mut Device,
         input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
-        Dm::<_, _, _, _>::reshape(diagonal(context, input))
+        diagonal(context, input).relabel()
     }
     fn to_dm<All: AxisName>(
         context: &mut Device,
@@ -343,7 +342,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             (),
             _,
         >(context, query);
-        Dm::<_, _, _, _>::reshape(in_dm)
+        in_dm.relabel()
     }
     fn scores(
         attention: &Attention<KvHeads, Groups, Head>,
@@ -378,18 +377,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         ),
     ) {
         let (score_rows, mask_rows) = (
-            Dm::<
-                Chip,
+            scores.view().relabel::<Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }],
-            >::view_as(scores.view()),
-            Dm::<
-                Chip,
+                m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }],>(),
+            mask.view().relabel::<Chip,
                 Cluster<KvHeads>,
                 Slice<KvHeads, Groups>,
-                m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }],
-            >::view_as(mask.view()),
+                m![{ Symbol<Self> }, Rows % 8, { Keys<Narrow> }],>(),
         );
         let mut masked = DmTensor::<
             f32,
@@ -1087,7 +1082,7 @@ fn grouped<
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
             m![{ Symbol<SingleTile> }, Rows % 8, Head],
-        > = Dm::<_, _, _, _>::view_as(attended.view());
+        > = attended.view().relabel();
         let row = input.start + (first + i) * 128;
         // SAFETY: whole tiles of consecutive rows, renamed in order.
         contramap::<_, { Transport::Tdma }, (), _>(

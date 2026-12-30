@@ -13,7 +13,6 @@
 use super::kernel::Tiling;
 use super::{Matrix, tiling};
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve;
 use crate::primitives::hardware::ve::{Packets, Stored, Turned};
 use crate::primitives::{Contract, Map, Monoid, Transport, contramap, map};
@@ -713,16 +712,13 @@ where
         kept: &Result<D, I, O, R, Chips, Self::Order>,
         (block, pass): (usize, usize),
     ) {
-        let blocked = Hbm::<
-            Chips,
-            m![
-                O / ({ Np<I, O, R> }),
-                O % ({ Np<I, O, R> }) / ({ Symbol<H> }),
-                { Bs<R> },
-                { B<R> },
-                O % ({ Symbol<H> })
-            ],
-        >::regroup_view_mut(self.view_mut());
+        let blocked = self.view_mut().relabel::<Chips, m![
+            O / ({ Np<I, O, R> }),
+            O % ({ Np<I, O, R> }) / ({ Symbol<H> }),
+            { Bs<R> },
+            { B<R> },
+            O % ({ Symbol<H> })
+        ]>();
         let tile = blocked
             .tile::<m![O / ({ Np<I, O, R> })], 1, m![
                 O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),

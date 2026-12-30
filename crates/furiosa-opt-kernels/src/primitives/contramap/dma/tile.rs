@@ -1,15 +1,13 @@
 //! A tile of an HBM tensor's leading axis, named by its index: the mapping of the tensor in data memory
 //! says how many rows it holds.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::super::Contramap;
 use super::check_dm_bounds;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::ConstMapping;
+use crate::primitives::hardware::layout::{disjoint_axis_dividing, has_axis, leading_axes};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 type Tiles<Cap, C, S, E, I> = m![Cap / ({ Symbol<TileCount<Cap, C, S, E, I>> })];
 type TileRows<Cap, C, S, E, I> =
@@ -27,9 +25,9 @@ type WriteTile<Cap, C, S, E, I> = m![
 #[derive(Clone, Debug)]
 struct MatchedInner<E, I>(PhantomData<(E, I)>);
 
-impl<E: ConstMapping + 'static, I: M + 'static> AxisName for MatchedInner<E, I> {
-    const NAME: Ident = match E::MAP.leading_axes().1 {
-        Some(axis) if axis.full_size == I::SIZE => axis.ident,
+impl<E: M + 'static, I: M + 'static> AxisName for MatchedInner<E, I> {
+    const NAME: Ident = match leading_axes(E::CONST).1 {
+        Some(Factor::Axis { name, size, .. }) if size == I::SIZE => name,
         _ => Ident::new("Inner"),
     };
     const SIZE: usize = I::SIZE;
@@ -41,25 +39,15 @@ struct TileAxis<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
 #[derive(Clone, Debug)]
 struct TileCount<Cap, C, S, E, I>(PhantomData<(Cap, C, S, E, I)>);
 
-impl<
-    Cap: AxisName,
-    C: ConstMapping + 'static,
-    S: ConstMapping + 'static,
-    E: ConstMapping + 'static,
-    I: ConstMapping + 'static,
-> AxisName for TileAxis<Cap, C, S, E, I>
+impl<Cap: AxisName, C: M + 'static, S: M + 'static, E: M + 'static, I: M + 'static> AxisName
+    for TileAxis<Cap, C, S, E, I>
 {
     const NAME: Ident = resolve::<Cap, C, S, E, I>().0;
     const SIZE: usize = resolve::<Cap, C, S, E, I>().1;
 }
 
-impl<
-    Cap: AxisName,
-    C: ConstMapping + 'static,
-    S: ConstMapping + 'static,
-    E: ConstMapping + 'static,
-    I: ConstMapping + 'static,
-> AxisName for TileCount<Cap, C, S, E, I>
+impl<Cap: AxisName, C: M + 'static, S: M + 'static, E: M + 'static, I: M + 'static> AxisName
+    for TileCount<Cap, C, S, E, I>
 {
     const NAME: Ident = Ident::new("TileCount");
     const SIZE: usize = {
@@ -80,10 +68,10 @@ where
     D: MaterializableScalar,
     Chips: M,
     Cap: AxisName,
-    Inner: ConstMapping + 'static,
-    Cluster: ConstMapping + 'static,
-    Slice: ConstMapping + 'static,
-    Elem: ConstMapping + 'static,
+    Inner: M + 'static,
+    Cluster: M + 'static,
+    Slice: M + 'static,
+    Elem: M + 'static,
 {
     type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
 
@@ -93,8 +81,9 @@ where
         (src, index): (&'a HbmTensor<D, Chips, Pair<Symbol<Cap>, Inner>>, usize),
     ) -> Self::Output {
         check_dm_bounds::<Cluster, Slice>();
-        if const { matches!(Elem::MAP.leading_axes().1, Some(axis) if axis.full_size == Inner::SIZE) }
-        {
+        if const {
+            matches!(leading_axes(Elem::CONST).1, Some(Factor::Axis { size, .. }) if size == Inner::SIZE)
+        } {
             read::<_, _, _, _, _, _, _, Symbol<MatchedInner<Elem, Inner>>>(device, src, index)
         } else {
             read::<_, _, _, _, _, _, _, Inner>(device, src, index)
@@ -113,10 +102,10 @@ where
     D: MaterializableScalar,
     Chips: M,
     Cap: AxisName,
-    Inner: ConstMapping + 'static,
-    Cluster: ConstMapping + 'static,
-    Slice: ConstMapping + 'static,
-    Elem: ConstMapping + 'static,
+    Inner: M + 'static,
+    Cluster: M + 'static,
+    Slice: M + 'static,
+    Elem: M + 'static,
 {
     type Output = HbmTensor<D, Chips, Pair<Symbol<Cap>, Inner>>;
 
@@ -152,10 +141,10 @@ fn read<
     D: MaterializableScalar,
     X: M,
     Cap: AxisName,
-    Inner: ConstMapping + 'static,
-    C: ConstMapping + 'static,
-    S: ConstMapping + 'static,
-    E: ConstMapping + 'static,
+    Inner: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
     Named: M,
 >(
     device: &mut Device,
@@ -180,27 +169,22 @@ fn read<
 }
 
 /// The axis a tile runs along, its size, and the rows of it that a tile holds.
-const fn resolve<
-    Cap: AxisName,
-    C: ConstMapping,
-    S: ConstMapping,
-    E: ConstMapping,
-    I: ConstMapping,
->() -> (Ident, usize, usize) {
-    let all = E::MAP.concat(S::MAP).concat(C::MAP);
-    if let Some(axis) = E::MAP.leading_axes().0
-        && axis.full_size > 1
-        && !I::MAP.holds(axis)
+const fn resolve<Cap: AxisName, C: M + 'static, S: M + 'static, E: M + 'static, I: M + 'static>()
+-> (Ident, usize, usize) {
+    let all = E::CONST.concat(S::CONST).concat(C::CONST);
+    if let Some(axis) = leading_axes(E::CONST).0
+        && let Factor::Axis { name, size, .. } = axis
+        && !has_axis(I::CONST, axis)
     {
         let extent = all.extent_of(axis);
         if extent > 1 && Cap::SIZE.is_multiple_of(extent) {
-            return (axis.ident, axis.full_size, extent);
+            return (name, size, extent);
         }
-        if Cap::SIZE.is_multiple_of(axis.full_size) {
-            return (axis.ident, axis.full_size, axis.full_size);
+        if Cap::SIZE.is_multiple_of(size) {
+            return (name, size, size);
         }
     }
-    match all.disjoint_axis_dividing(I::MAP, Cap::SIZE) {
+    match disjoint_axis_dividing(all, I::CONST, Cap::SIZE) {
         Some(info) => info,
         None => (Ident::new("Tile"), 1, 1),
     }

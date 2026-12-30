@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 
 use crate::functional::activation::elementwise::Flat;
 use crate::functional::activation::elementwise::cast::Finite;
-use crate::primitives::hardware::layout::{AxisFactor, ConstMapping};
+use crate::primitives::hardware::layout::AxisFactor;
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
@@ -119,8 +119,8 @@ pub(crate) fn scale_rows<
     const T: Tu,
     X: M,
     C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
+    SrcS: M + 'static,
+    DstS: M + 'static,
     Lead: M,
     K: AxisFactor + 'static,
 >(
@@ -138,7 +138,7 @@ pub(crate) fn scale_rows<
         m![{ Lead }, { K } / ({ Symbol<FetchWidth<K>> })],
         m![{ K } % ({ Symbol<FetchWidth<K>> })],
     >;
-    if const { SrcS::MAP.eq(DstS::MAP) } {
+    if const { SrcS::CONST.eq(DstS::CONST) } {
         let scales = reduce(
             device,
             Reduce::<
@@ -279,8 +279,8 @@ pub(crate) fn quantize<const T: Tu, X, C, S, ScaleS, Lead, K>(
 where
     X: M,
     C: M,
-    S: ConstMapping,
-    ScaleS: ConstMapping,
+    S: M + 'static,
+    ScaleS: M + 'static,
     Lead: M,
     K: AxisFactor + 'static,
     Contramap<VrfTensor<f32, X, C, S, Lead>, { Transport::Direct(Tu::Sub) }>:

@@ -7,7 +7,7 @@ use crate::functional::normalization::span::Owned;
 use crate::functional::normalization::{
     Cluster, Element, FeatureSlices, Offset, Operand, Spread, Tile, TileRows, span,
 };
-use crate::primitives::hardware::layout::{Hbm, Single};
+use crate::primitives::hardware::layout::Single;
 pub(crate) use crate::primitives::hardware::ve;
 use crate::primitives::hardware::ve::{Own, Packets};
 use crate::primitives::zip_with::Interleave;
@@ -245,7 +245,7 @@ impl<W: AxisName, R: AxisName, Chips: M>
         };
         let in_dm = contramap::<Tile<f32, R, W, VECTORS, Chips>, { Transport::Tdma }, (), _>(
             device,
-            Hbm::<Chips, m![W]>::regroup_view(gate.view()),
+            gate.view().relabel::<Chips, m![W]>(),
         );
         type Held<R, W, Chips> = Operand<f32, R, W, VECTORS, Chips>;
         let gate = contramap::<Held<R, W, Chips>, { Transport::Direct(Tu::Sub) }, (), _>(

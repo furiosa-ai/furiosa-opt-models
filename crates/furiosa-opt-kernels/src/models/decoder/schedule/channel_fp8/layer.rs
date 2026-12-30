@@ -10,9 +10,6 @@
 //!   tile by tile.
 //! - [`map`] is how each tensor of a layer lies over clusters, slices and a slice's memory.
 
-use crate::primitives::hardware::layout::{ConstMapping, Dm, Hbm};
-use furiosa_opt_std::prelude::*;
-
 use super::{Capacity, ClDown, ClInter, ClO, Intermediate, MlpWeight, OWeight, Reach, Spec, Stack};
 use crate::Module;
 use crate::functional::activation::elementwise::add::add;
@@ -30,6 +27,7 @@ use crate::models::decoder::Head;
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, RotHbm};
 use crate::primitives::contract::Operand;
 use crate::primitives::contramap::ClusterSwap;
+use crate::primitives::hardware::layout::reduces_only_axis;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::Slices;
 use crate::primitives::zip_with::Interleave;
@@ -40,6 +38,7 @@ use crate::tensor::Chip;
 use crate::tensor::cache::Layer as Slot;
 use crate::tensor::memory::{Depth, Dram};
 use crate::tensor::quantization::Quantization;
+use furiosa_opt_std::prelude::*;
 use map::*;
 
 mod map;
@@ -1067,7 +1066,8 @@ where
         x_hbm
     } else if rows <= <Capacity>::SIZE - Rows128::SIZE {
         // # Tiles of 128 rows
-        use map::{pair, wide::*};
+        use map::pair;
+        use map::wide::*;
         // The gated product of a tile, its rows scaled across both clusters.
         let gated = |device: &mut Device,
                      gate: &InterOut<C, R>,
@@ -1689,7 +1689,9 @@ where
         x_hbm
     } else {
         // # Eight live tiles
-        use map::{pair, wave::*, wide::*};
+        use map::pair;
+        use map::wave::*;
+        use map::wide::*;
         const {
             assert!(
                 <Capacity>::SIZE == Wave::SIZE * Quarter::SIZE * R::SIZE,
@@ -1715,7 +1717,7 @@ where
                           half: usize|
          -> HalfWeight<C> {
             let codes = Depth::layer(&weight.codes, layer);
-            let halves = Hbm::<Chip, WeightHalves<C>>::view_as(codes.view());
+            let halves = codes.view().relabel::<Chip, WeightHalves<C>>();
             contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
                 device,
                 halves.tile::<HalfOf<C>, 1, WeightHalf<C>>(half),
@@ -2148,10 +2150,8 @@ where
                              wave: usize,
                              (gate, up): (InterValues<C>, InterValues<C>)|
                  -> (PartsHbm<C>, RowScalesHbm) {
-                    let (gate, up): (InParts<C, bf16>, InParts<C, bf16>) = (
-                        Dm::<_, _, _, _>::reshape(gate),
-                        Dm::<_, _, _, _>::reshape(up),
-                    );
+                    let (gate, up): (InParts<C, bf16>, InParts<C, bf16>) =
+                        (gate.relabel(), up.relabel());
                     let product = swiglu::<{ Tu::Sub }, _, _, _, _, _>(device, &gate, &up);
                     let max: OutMax<C> = magnitude_of_parts(device, &product);
                     let max = contramap::<GroupMax<C>, { Transport::Switch(Tu::Sub) }, (), _>(
@@ -2459,8 +2459,8 @@ fn max_slices<
     const UNIT: Tu,
     Over: AxisName,
     C: M,
-    SrcS: ConstMapping,
-    DstS: ConstMapping,
+    SrcS: M + 'static,
+    DstS: M + 'static,
     Rows: M,
 >(
     device: &mut Device,
@@ -2468,7 +2468,7 @@ fn max_slices<
 ) -> DmTensor<f32, Chip, C, DstS, Rows> {
     const {
         assert!(
-            SrcS::MAP.reduces_only_axis::<Over>(DstS::MAP),
+            reduces_only_axis::<Over>(SrcS::CONST, DstS::CONST),
             "slices join over the reduced axis alone"
         );
     }
@@ -2483,8 +2483,8 @@ fn max_slices<
 fn max_clusters<
     const UNIT: Tu,
     Over: AxisName,
-    SrcC: ConstMapping,
-    DstC: ConstMapping,
+    SrcC: M + 'static,
+    DstC: M + 'static,
     S: M,
     Rows: M,
 >(
@@ -2506,8 +2506,8 @@ fn max_clusters<
 fn joined<
     Over: AxisName,
     D: MaterializableScalar,
-    SrcC: ConstMapping,
-    DstC: ConstMapping,
+    SrcC: M + 'static,
+    DstC: M + 'static,
     S: M,
     E: M,
 >(
@@ -2515,7 +2515,7 @@ fn joined<
 ) -> DmTensor<D, Chip, DstC, S, E> {
     const {
         assert!(
-            SrcC::MAP.reduces_only_axis::<Over>(DstC::MAP),
+            reduces_only_axis::<Over>(SrcC::CONST, DstC::CONST),
             "clusters join over the reduced axis alone"
         );
     }

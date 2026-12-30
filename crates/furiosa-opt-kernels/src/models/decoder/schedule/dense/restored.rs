@@ -1,7 +1,6 @@
 //! NVFP4 weights, stored a weight tile of a slice at a time: codes and block scales reach DM as
 //! stored, and `Main` restores a tile to BF16 before it is multiplied.
 
-use crate::primitives::hardware::layout::ConstMapping;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -72,15 +71,15 @@ pub trait Config<const EPSILON: usize>: Sized + 'static {
     type InterTile: AxisName;
     type Wide: AxisName;
 
-    type RowsIn: ConstMapping + Count + 'static;
-    type RowsPad: ConstMapping + Count + 'static;
-    type HeadsIn: ConstMapping + Count + 'static;
-    type OutputIn: ConstMapping + Count + 'static;
-    type MlpIn: ConstMapping + Count + 'static;
-    type DownIn: ConstMapping + Count + 'static;
-    type HeadsPad: ConstMapping + Count + 'static;
-    type OutputPad: ConstMapping + Count + 'static;
-    type GatePad: ConstMapping + Count + 'static;
+    type RowsIn: M + Count + 'static;
+    type RowsPad: M + Count + 'static;
+    type HeadsIn: M + Count + 'static;
+    type OutputIn: M + Count + 'static;
+    type MlpIn: M + Count + 'static;
+    type DownIn: M + Count + 'static;
+    type HeadsPad: M + Count + 'static;
+    type OutputPad: M + Count + 'static;
+    type GatePad: M + Count + 'static;
 }
 
 /// [`Spec`] adapter for an NVFP4 decoder implementing [`Config`].

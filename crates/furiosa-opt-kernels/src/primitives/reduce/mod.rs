@@ -1,16 +1,14 @@
 //! The values of an axis combined under a [`Monoid`], in one vector-engine pass.
 
+use super::Command;
+use super::hardware::layout::SizeOf;
+pub use super::hardware::ve::{Monoid, Span};
+use crate::primitives::hardware::layout::has_copies;
 use core::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
-
 pub(crate) use intra::Everywhere;
 pub use intra::{Along, Down};
 pub use slices::{Across, Slices};
-
-use super::Command;
-use super::hardware::layout::{ConstMapping, SizeOf};
-pub use super::hardware::ve::{Monoid, Span};
 
 mod around;
 mod intra;
@@ -64,13 +62,13 @@ impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
     const NO_COPIES: () = ();
 }
 
-impl<Width: AxisName, Part: Count, Outer: ConstMapping, Inner: SliceReduce<Width, Part>>
+impl<Width: AxisName, Part: Count, Outer: M + 'static, Inner: SliceReduce<Width, Part>>
     SliceReduce<Width, Part> for Pair<Outer, Inner>
 {
     type Reduced = Pair<Outer, Inner::Reduced>;
     const NO_COPIES: () = {
         assert!(
-            !Outer::MAP.has_copies(),
+            !has_copies(Outer::CONST),
             "a slice reduction adds the copies of a row"
         );
         Inner::NO_COPIES

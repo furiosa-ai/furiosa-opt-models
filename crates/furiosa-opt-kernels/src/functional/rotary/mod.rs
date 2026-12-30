@@ -11,7 +11,7 @@ use crate::functional::linear::Groups;
 use crate::primitives::contramap::direct;
 use crate::primitives::hardware::layout;
 use crate::primitives::hardware::layout::{
-    BroadcastClusters as Cluster, ConstMap, ConstMapping, Dm, Hbm, Lanes, RowGroups as Layout,
+    BroadcastClusters as Cluster, Lanes, RowGroups as Layout,
 };
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::{Between, Interleave, Unzip};
@@ -1029,8 +1029,8 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
             m![1, 1, OutputHalf, {Symbol<Row<Rotated>>}],
         > = DmTensor::new();
         let (low, high) = (
-            Hbm::<Chip, m![Rotated]>::regroup_view(rotation.low.view()),
-            Hbm::<Chip, m![Rotated]>::regroup_view(rotation.high.view()),
+            rotation.low.view().relabel::<Chip, m![Rotated]>(),
+            rotation.high.view().relabel::<Chip, m![Rotated]>(),
         );
         let low = contramap::<
             DmTensor<bf16, Chip, Cluster, m![256], m![Rotated]>,
@@ -1845,9 +1845,10 @@ impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
             (),
             _,
         >(device, factors);
-        let rows = Dm::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>::regroup_view(
-            query.value().view(),
-        );
+        let rows = query
+            .value()
+            .view()
+            .relabel::<Chip, Cluster, Slice, Grouped<Rows, Query, Head>>();
         let mut scaled: DmTensor<bf16, Chip, Cluster, Slice, Grouped<Rows, Query, Head>> =
             DmTensor::new();
         for group in 0..query.count::<Lanes<Rows>>() {
@@ -1879,7 +1880,7 @@ impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
                 ),
             );
         }
-        let value = Dm::<_, _, _, _>::regroup(scaled);
+        let value = scaled.relabel();
         (query.with(value), key)
     }
 }
@@ -2190,10 +2191,8 @@ impl<
                 C,
                 S::OutHalf,
                 m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
-            >, { Transport::Tdma }, (), _>(device, Hbm::<
-                    Chips,
-                    m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],
-                >::regroup_view(table.view())
+            >, { Transport::Tdma }, (), _>(device, table.view().relabel::<Chips,
+                    m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],>()
             .tile::<Tiles<RowTile, Part>, 1, m![
                 { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
                 { Chunk<RowTile, Part> },
@@ -2290,8 +2289,8 @@ impl<
     Chips: M,
     C: M,
     S: M,
-    Elem: ConstMapping + 'static,
-    VrfE: ConstMapping + 'static,
+    Elem: M + 'static,
+    VrfE: M + 'static,
 >
     crate::Module<(
         &'a DmTensor<bf16, Chips, C, S, Elem>,
@@ -2313,21 +2312,25 @@ impl<
         let (input, low, high) = args;
         type Rows<E, H> = m![{ E } / H];
         const {
-            let (rows, tail) = Elem::MAP.split_tail(Head::SIZE);
+            let (rows, tail) = Elem::CONST
+                .try_split_tail(Head::SIZE)
+                .expect("a whole tail");
             assert!(
-                tail.eq(ConstMap::symbol::<Head>()),
+                tail.eq(Symbol::<Head>::CONST),
                 "VRF Rotary input must end with Head axis"
             );
             assert!(
-                Elem::MAP.eq(rows.concat(ConstMap::symbol::<Head>())),
+                Elem::CONST.eq(rows.concat(Symbol::<Head>::CONST)),
                 "VRF Rotary input must factor cleanly into [Rows, Head]"
             );
         }
-        let view = Dm::<Chips, C, S, m![{ Rows<Elem, Head> }, Head]>::regroup_view(input.view());
+        let view = input
+            .view()
+            .relabel::<Chips, C, S, m![{ Rows<Elem, Head> }, Head]>();
         let out = rotate_vrf::<{ Tu::Main }, Head, Rotated, _, _, _, Rows<Elem, Head>, VrfE>(
             device, view, low, high,
         );
-        Dm::<_, _, _, _>::regroup(out)
+        out.relabel()
     }
 }
 
@@ -2372,15 +2375,12 @@ fn fetch_tiles<Width: AxisName, Head: AxisName, R: AxisName, Chips: M>(
     TileCoefficients<Width, Head, Chips>,
 ) {
     let rows = |device: &mut Device, table: &CoefficientRows<R, Head, Chips>| {
-        let rows = Hbm::<
-            Chips,
-            m![
-                { tiles::S<R, Width, Head> },
-                { tiles::T<Width, Head> },
-                OutputHalf,
-                { Symbol<Row<Head>> }
-            ],
-        >::regroup_view(table.view());
+        let rows = table.view().relabel::<Chips, m![
+            { tiles::S<R, Width, Head> },
+            { tiles::T<Width, Head> },
+            OutputHalf,
+            { Symbol<Row<Head>> }
+        ]>();
         let in_dm = contramap::<
             DmTensor<
                 bf16,
@@ -2720,7 +2720,7 @@ where
     unsafe { output.reshape() }
 }
 
-fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: ConstMapping, VrfE: ConstMapping>() {
+fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: M + 'static, VrfE: M + 'static>() {
     const {
         assert!(
             Rotated::SIZE >= 32 && Rotated::SIZE.is_multiple_of(32),
@@ -2730,13 +2730,15 @@ fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: ConstMapping, VrfE: Con
             Head::SIZE >= Rotated::SIZE && Head::SIZE.is_multiple_of(16),
             "VRF Rotary requires Head >= Rotated and divisible by 16"
         );
-        let (vrf_rows, vrf_tail) = VrfE::MAP.split_tail(Rotated::SIZE);
+        let (vrf_rows, vrf_tail) = VrfE::CONST
+            .try_split_tail(Rotated::SIZE)
+            .expect("a whole tail");
         assert!(
-            vrf_tail.eq(ConstMap::symbol::<Rotated>()),
+            vrf_tail.eq(Symbol::<Rotated>::CONST),
             "VRF Rotary coefficient table must end with Rotated axis"
         );
         assert!(
-            RowElem::MAP.contains_map(vrf_rows),
+            RowElem::CONST.contains_map(vrf_rows),
             "VRF Rotary coefficient leading axes must be contained in input RowElem"
         );
     }
@@ -2801,8 +2803,8 @@ fn rotate_vrf<
     Chips: M,
     C: M,
     S: M,
-    RowElem: ConstMapping + 'static,
-    VrfE: ConstMapping + 'static,
+    RowElem: M + 'static,
+    VrfE: M + 'static,
 >(
     device: &mut Device,
     input: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
@@ -2852,7 +2854,9 @@ where
             _,
             _,
         >(&mut *device, src);
-        let head_chunk = Dm::<Chips, C, S, m![{ RowElem }, Head % 16]>::regroup_view(chunk.view());
+        let head_chunk = chunk
+            .view()
+            .relabel::<Chips, C, S, m![{ RowElem }, Head % 16]>();
         type Place<RowElem, Head> = m![{ RowElem }, Head / 16 = 1 #{!} (Head / 16), Head % 16];
         direct::<
             T,

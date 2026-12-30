@@ -11,7 +11,6 @@ use crate::Module;
 use crate::functional::normalization::RmsNorm;
 use crate::models::decoder::schedule::serve::Axes;
 use crate::models::decoder::{self, Head, KvHeads};
-use crate::primitives::hardware::layout::ConstMapping;
 use crate::primitives::{Command, Contract, Transport, contract};
 use crate::tensor::Chip;
 
@@ -175,21 +174,21 @@ pub trait Spec: Sized + 'static {
     type InterTile: AxisName;
     type Wide: AxisName;
 
-    type RowsIn: ConstMapping + Count + 'static;
-    type RowsPad: ConstMapping + Count + 'static;
-    type HeadsIn: ConstMapping + Count + 'static;
-    type KeysIn: ConstMapping + Count + 'static;
-    type OutputIn: ConstMapping + Count + 'static;
-    type MlpIn: ConstMapping + Count + 'static;
-    type DownIn: ConstMapping + Count + 'static;
-    type HeadsPad: ConstMapping + Count + 'static;
-    type KeysPad: ConstMapping + Count + 'static;
-    type OutputPad: ConstMapping + Count + 'static;
-    type GatePad: ConstMapping + Count + 'static;
+    type RowsIn: M + Count + 'static;
+    type RowsPad: M + Count + 'static;
+    type HeadsIn: M + Count + 'static;
+    type KeysIn: M + Count + 'static;
+    type OutputIn: M + Count + 'static;
+    type MlpIn: M + Count + 'static;
+    type DownIn: M + Count + 'static;
+    type HeadsPad: M + Count + 'static;
+    type KeysPad: M + Count + 'static;
+    type OutputPad: M + Count + 'static;
+    type GatePad: M + Count + 'static;
 
-    type QuerySplit: ConstMapping + 'static;
-    type QueryOut: ConstMapping + 'static;
-    type HeadRows: ConstMapping + Count + 'static;
+    type QuerySplit: M + 'static;
+    type QueryOut: M + 'static;
+    type HeadRows: M + Count + 'static;
 
     type Stack<const L: usize>;
     type Layer;

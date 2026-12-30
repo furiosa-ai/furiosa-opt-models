@@ -1,130 +1,125 @@
 //! Axes that span chips or an outer split, resolved from two mappings at compile time.
 
-use furiosa_opt_std::prelude::Ident;
+use furiosa_opt_std::prelude::*;
 
-use super::map::{ConstAtom, ConstMap};
+use super::relate::has_axis;
 
-impl ConstMap {
-    /// First named axis in `self` absent from `other` whose full extent divides `cap`.
-    pub(crate) const fn disjoint_axis_dividing(
-        self,
-        other: Self,
-        cap: usize,
-    ) -> Option<(Ident, usize, usize)> {
-        let mut unit = None;
-        let mut i = 0;
-        while i < self.len {
-            let atom = self.atoms[i];
-            if atom.named && !other.holds(atom) {
-                let ext = self.extent_of(atom);
-                let fits = ext == atom.full_size && cap.is_multiple_of(ext);
-                if ext > 1 && fits {
-                    return Some((atom.ident, atom.full_size, ext));
-                }
-                if ext == 1 && unit.is_none() {
-                    unit = Some((atom.ident, atom.full_size, ext));
-                }
-            }
-            i += 1;
-        }
-        unit
-    }
-
-    /// Resolves `(ident, full_size, local_half, chunk, rest)` when `hbm`'s leading factor is a
-    /// strided outer split of an axis whose local half lives in `self` (`chips * local == full`).
-    pub(crate) const fn split_outer_join(
-        self,
-        hbm: Self,
-        chips: usize,
-    ) -> Option<(Ident, usize, usize, usize, usize)> {
-        if hbm.len < 2 {
-            return None;
-        }
-        let lead = hbm.atoms[0];
-        if !lead.named
-            || lead.stride <= 1
-            || !lead.extent.is_multiple_of(chips)
-            || !lead.full_size.is_multiple_of(chips)
+/// The first axis of `map` that `other` lacks and whose full extent divides `cap`: its name, its
+/// size and its extent here.
+pub(crate) const fn disjoint_axis_dividing(
+    map: ConstMapping,
+    other: ConstMapping,
+    cap: usize,
+) -> Option<(Ident, usize, usize)> {
+    let mut i = 0;
+    while i < map.factors().len() {
+        let factor = map.factors()[i];
+        if let Factor::Axis { name, size, .. } = factor
+            && !has_axis(other, factor)
+            && map.extent_of(factor) == size
+            && cap.is_multiple_of(size)
         {
-            return None;
+            return Some((name, size, size));
         }
-        if self.extent_of(lead) * chips != hbm.extent_of(lead) {
-            return None;
-        }
-        let mut rest = 1;
-        let mut i = 1;
-        while i < hbm.len {
-            rest *= hbm.atoms[i].extent;
-            i += 1;
-        }
-        Some((
-            lead.ident,
-            lead.full_size,
-            lead.full_size / chips,
-            lead.stride,
-            rest,
-        ))
+        i += 1;
     }
+    None
+}
 
-    /// Resolves `(ident, full_size, local_half, inner_after)` for gathering `chips` copies of one
-    /// axis in `self` into a contiguous axis inside `hbm`, preserving any leading outer prefix.
-    pub(crate) const fn join_axis(
-        self,
-        hbm: Self,
-        chips: usize,
-    ) -> Option<(Ident, usize, usize, usize)> {
-        let mut i = 0;
-        while i < self.len {
-            let atom = self.atoms[i];
-            if atom.named && !hbm.holds(atom) {
-                let half = self.extent_of(atom);
-                if let Some(inner) = self.trailing_after(hbm, None, chips * half) {
-                    return Some((atom.ident, atom.full_size, half, inner));
-                }
-            }
-            i += 1;
-        }
-        let mut i = 0;
-        while i < self.len {
-            let atom = self.atoms[i];
-            if atom.named {
-                let half = self.extent_of(atom);
-                if hbm.extent_of(atom) == half * chips
-                    && let Some(inner) = self.trailing_after(hbm, Some(atom), chips * half)
-                {
-                    return Some((atom.ident, atom.full_size, half, inner));
-                }
-            }
-            i += 1;
-        }
-        None
+/// `(name, size, local half, chunk, rest)` where `hbm` leads with a strided outer split of an axis
+/// whose part on each of `chips` chips lies in `local`.
+pub(crate) const fn split_outer_join(
+    local: ConstMapping,
+    hbm: ConstMapping,
+    chips: usize,
+) -> Option<(Ident, usize, usize, usize, usize)> {
+    let factors = hbm.factors();
+    if factors.len() < 2 {
+        return None;
     }
+    let Factor::Axis {
+        name,
+        size,
+        stride,
+        extent,
+    } = factors[0]
+    else {
+        return None;
+    };
+    if stride <= 1
+        || !extent.is_multiple_of(chips)
+        || !size.is_multiple_of(chips)
+        || local.extent_of(factors[0]) * chips != hbm.extent_of(factors[0])
+    {
+        return None;
+    }
+    Some((name, size, size / chips, stride, inside(hbm, 0)))
+}
 
-    /// The elements of `hbm` inside its digit of `extent`: `axis`'s, or one `self` does not name.
-    const fn trailing_after(
-        self,
-        hbm: Self,
-        axis: Option<ConstAtom>,
-        extent: usize,
-    ) -> Option<usize> {
-        let mut i = 0;
-        while i < hbm.len {
-            let atom = hbm.atoms[i];
-            let matched = match axis {
-                Some(axis) => atom.same_axis(axis),
-                None => atom.named && !self.holds(atom),
-            };
-            if matched && atom.extent == extent {
-                let mut inner = 1;
-                let mut j = i + 1;
-                while j < hbm.len {
-                    inner *= hbm.atoms[j].extent;
-                    j += 1;
-                }
-                return Some(inner);
+/// `(name, size, local half, elements inside)` for joining `chips` parts of one axis of `local`
+/// into a contiguous axis of `hbm`, whatever leads it.
+pub(crate) const fn join_axis(
+    local: ConstMapping,
+    hbm: ConstMapping,
+    chips: usize,
+) -> Option<(Ident, usize, usize, usize)> {
+    let factors = local.factors();
+    let mut i = 0;
+    while i < factors.len() {
+        if let Factor::Axis { name, size, .. } = factors[i]
+            && !has_axis(hbm, factors[i])
+        {
+            let half = local.extent_of(factors[i]);
+            if let Some(inner) = trailing_after(local, hbm, None, chips * half) {
+                return Some((name, size, half, inner));
             }
-            i += 1;
         }
-        None
+        i += 1;
     }
+    let mut i = 0;
+    while i < factors.len() {
+        if let Factor::Axis { name, size, .. } = factors[i] {
+            let half = local.extent_of(factors[i]);
+            if hbm.extent_of(factors[i]) == half * chips
+                && let Some(inner) = trailing_after(local, hbm, Some(factors[i]), chips * half)
+            {
+                return Some((name, size, half, inner));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The elements of `hbm` inside its digit of `extent`: `axis`'s, or one that `local` does not name.
+const fn trailing_after(
+    local: ConstMapping,
+    hbm: ConstMapping,
+    axis: Option<Factor>,
+    extent: usize,
+) -> Option<usize> {
+    let mut i = 0;
+    while i < hbm.factors().len() {
+        let factor = hbm.factors()[i];
+        let matched = match axis {
+            Some(axis) => factor.same_axis(axis),
+            None => matches!(factor, Factor::Axis { .. }) && !has_axis(local, factor),
+        };
+        if matched && factor.extent() == extent {
+            return Some(inside(hbm, i));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The elements inside factor `at`.
+const fn inside(map: ConstMapping, at: usize) -> usize {
+    let mut elements = 1;
+    let mut i = at + 1;
+    while i < map.factors().len() {
+        elements *= map.factors()[i].extent();
+        i += 1;
+    }
+    elements
 }

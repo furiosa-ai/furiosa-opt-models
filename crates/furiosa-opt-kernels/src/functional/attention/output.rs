@@ -6,7 +6,7 @@ use crate::functional::{linear, normalization};
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::layout;
-use crate::primitives::hardware::layout::{Dm, Hbm, Lanes, RowGroups as Layout};
+use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout};
 use crate::primitives::hardware::ve::{Packets, Routed, Turned};
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Contract, Monoid, Transport, ZipWith, contract, contramap, zip_with};
@@ -93,13 +93,15 @@ where
             type Width = geometry::Hidden<4096>;
             type InputWidth = geometry::QueryWidth<4096>;
 
-            let weight = Hbm::<Chip, m![Width, InputWidth]>::view_as(self.weight.borrow().view());
-            let rows = Dm::<
-                Chip,
+            let weight = self
+                .weight
+                .borrow()
+                .view()
+                .relabel::<Chip, m![Width, InputWidth]>();
+            let rows = rows.relabel::<Chip,
                 gqa::Cluster<Rows>,
                 m![InputWidth / (QWidth / KvHeads), { Layout<Rows>::Lanes } # 8 % 4, 1 # 8],
-                m![{ linear::Groups<Rows> }, InputWidth % (QWidth / KvHeads)],
-            >::view_as(rows);
+                m![{ linear::Groups<Rows> }, InputWidth % (QWidth / KvHeads)],>();
             // Every live row through the projection; a tile holding no live row is not contracted.
             let result: Spread<Width, Rows> = {
                 let input = rows;
@@ -264,7 +266,7 @@ where
                 // SAFETY: both clusters now contain the complete sum in the same row-major cells.
                 unsafe { result.reshape() }
             };
-            return live.with(Dm::<_, _, _, _>::reshape(result));
+            return live.with(result.relabel());
         }
         project(self, device, (live, rows))
     }

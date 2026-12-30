@@ -17,7 +17,6 @@ use crate::Error;
 use crate::primitives::contract::Nest;
 use crate::primitives::contramap::Columns;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::{Narrowed, Packets, Routed, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
@@ -623,7 +622,6 @@ type Seen<Chips = Chip, G = Groups, K = Span, const KEYS: usize = 64> =
 // The compiler opens a profile region wherever consecutive commands change source file, so the
 // trips stay in the file of the steps they run.
 mod one {
-    use crate::primitives::hardware::layout::Hbm;
     use core::marker::PhantomData;
 
     use furiosa_opt_std::prelude::*;
@@ -889,20 +887,19 @@ mod one {
                 device,
                 (
                     (
-                        Hbm::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>::regroup_view(
-                            query.view(),
-                        ),
-                        Hbm::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>::regroup_view(
-                            key.view(),
-                        ),
-                        Hbm::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>::regroup_view(
-                            value.view(),
-                        ),
+                        query
+                            .view()
+                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                        key.view()
+                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
+                        value
+                            .view()
+                            .relabel::<Chips, m![{ Symbol<Trips<W>> }, Duo, Quad, Rows, Head]>(),
                     ),
                     visible,
                 ),
             );
-            Hbm::<_, _>::regroup(output)
+            output.relabel()
         }
     }
 
@@ -1277,7 +1274,7 @@ fn keep<const WIDTH: usize, Chips: M, Spans: AxisName, K: AxisName, const KEYS: 
         .view()
         .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
         .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
-    let keys = Hbm::<Chips, m![Spans = 1 # Spans, K # Span]>::regroup_view(keys);
+    let keys = keys.relabel::<Chips, m![Spans = 1 # Spans, K # Span]>();
     let seen = contramap::<
         DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]>,
         { Transport::Tdma },

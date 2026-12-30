@@ -13,7 +13,6 @@ use super::{
 use super::{InDm, Offset, Parts, Pass, Passes, Register, Rounding, Source};
 use crate::Module;
 use crate::functional::linear::grouped::Layout;
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
@@ -165,10 +164,9 @@ impl<'i, 'o, 'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
                               kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
                               output: &mut HbmTensor<bf16, Chips, m![R, W]>,
                               block: usize| {
-                let blocked =
-                    Hbm::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>::regroup_view_mut(
-                        output.view_mut(),
-                    );
+                let blocked = output
+                    .view_mut()
+                    .relabel::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>();
                 let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
                     { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
                 ]>(block);
@@ -207,7 +205,7 @@ impl<'i, 'o, 'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
         } else {
             let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
             self.forward(&mut *device, (input, &mut joint));
-            let parts = Hbm::<Chips, m![R, Parts, W]>::regroup_view(joint.view());
+            let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

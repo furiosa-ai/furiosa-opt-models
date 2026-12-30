@@ -1,7 +1,5 @@
 use furiosa_opt_std::prelude::*;
 
-use super::hardware::layout::ConstMapping;
-
 /// The running sum of each of the eight lanes along `Axis`, in one pass of `Main`.
 ///
 /// It is a primitive beside [`reduce`](super::reduce), not a form of it. A step reads the sum the step
@@ -16,7 +14,7 @@ where
     Cluster: M,
     Slice: M,
     Axis: AxisName,
-    Lane: ConstMapping,
+    Lane: M + 'static,
 {
     use BitReq::{Ignore, One};
     // The host leaves padding zero, so zero is the mark that reads no earlier sum.

@@ -4,14 +4,13 @@
 use furiosa_opt_std::prelude::*;
 
 use super::layout::{BroadcastLayout, Route};
-use crate::primitives::hardware::layout::ConstMap;
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn broadcast1(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
         slice1: usize,
     ) -> Option<SwitchConfig> {
         let Some((ot_outer, ot_moved)) = out_time.try_split_tail(slice1) else {
@@ -41,10 +40,10 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn transposed_bcast1(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
         slice0: usize,
     ) -> Option<SwitchConfig> {
         let Some((ot_outer, ot_moved)) = out_time.try_split_tail(slice0) else {
@@ -74,10 +73,10 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn broadcast01(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
         ratio: usize,
     ) -> Option<SwitchConfig> {
         let Some((s2, s10)) = in_slice.try_split_tail(ratio) else {
@@ -121,10 +120,10 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn permuted_bcast1(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
         slice1: usize,
     ) -> Option<BroadcastLayout> {
         let rem = in_time.size();

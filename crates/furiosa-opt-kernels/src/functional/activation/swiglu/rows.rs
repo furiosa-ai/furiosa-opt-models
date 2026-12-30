@@ -15,7 +15,6 @@ use crate::Module;
 use crate::functional::activation::SwiGlu;
 use crate::functional::linear::rows::RowBlock;
 use crate::functional::linear::tiling::BAND;
-use crate::primitives::hardware::layout::Hbm;
 
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
@@ -209,10 +208,10 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
         if tiles == 0 {
             return input.interval();
         }
-        let rows =
-            Hbm::<Chips, m![{ Ts<R, RowBlock<R>> }, { T<R, RowBlock<R>> }, Term, I]>::regroup_view(
-                input.value().view(),
-            );
+        let rows = input
+            .value()
+            .view()
+            .relabel::<Chips, m![{ Ts<R, RowBlock<R>> }, { T<R, RowBlock<R>> }, Term, I]>();
         let (mut gate, mut up): (
             Part<I, R, RowBlock<R>, Chips>,
             Part<I, R, RowBlock<R>, Chips>,

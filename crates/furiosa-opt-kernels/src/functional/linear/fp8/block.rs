@@ -7,7 +7,6 @@ use crate::Module;
 use crate::functional::activation::elementwise::cast::Finite;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
@@ -223,7 +222,7 @@ impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'stat
         input: &HbmTensor<bf16, Chips, m![Heads, Head]>,
     ) -> Self::Output {
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chips, m![I]> = Hbm::<_, _>::regroup_view(input.view());
+        let input: HbmTensorView<'_, bf16, Chips, m![I]> = input.view().relabel();
         self.forward(device, input)
     }
 }

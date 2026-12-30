@@ -5,8 +5,6 @@ use core::marker::{ConstParamTy, PhantomData};
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::layout::{ConstMap, ConstMapping};
-
 type RouteMarker<S, E, DS, DE, P> = PhantomData<fn() -> (S, E, DS, DE, P)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,10 +62,10 @@ pub(super) struct Extent<const PART: Part, const PRE: bool, SS, SE, DS, DE, P>(
 impl<
     const PART: Part,
     const PRE: bool,
-    SS: ConstMapping + 'static,
-    SE: ConstMapping + 'static,
-    DS: ConstMapping + 'static,
-    DE: ConstMapping + 'static,
+    SS: M + 'static,
+    SE: M + 'static,
+    DS: M + 'static,
+    DE: M + 'static,
     P: Count + 'static,
 > AxisName for Extent<PART, PRE, SS, SE, DS, DE, P>
 {
@@ -110,10 +108,10 @@ pub(super) struct Route<SrcSlice, SrcElem, DstSlice, DstElem, Packet>(
 impl<SrcSlice, SrcElem, DstSlice, DstElem, Packet>
     Route<SrcSlice, SrcElem, DstSlice, DstElem, Packet>
 where
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping,
-    DstSlice: ConstMapping,
-    DstElem: ConstMapping,
+    SrcSlice: M + 'static,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    DstElem: M + 'static,
     Packet: Count,
 {
     pub(super) const CONFIG: SwitchConfig = Self::derive();
@@ -126,30 +124,30 @@ where
             "Switch source and destination elements must divide by packet size"
         );
         if let (Some((src_time, src_pkt)), Some((dst_time, dst_pkt))) = (
-            SrcElem::MAP.try_split_tail(Packet::SIZE),
-            DstElem::MAP.try_split_tail(Packet::SIZE),
+            SrcElem::CONST.try_split_tail(Packet::SIZE),
+            DstElem::CONST.try_split_tail(Packet::SIZE),
         ) {
             assert!(
                 src_pkt.eq(dst_pkt),
                 "Switch must preserve innermost packet axes"
             );
-            return Route::resolve(SrcSlice::MAP, src_time, DstSlice::MAP, dst_time);
+            return Route::resolve(SrcSlice::CONST, src_time, DstSlice::CONST, dst_time);
         }
         assert!(
-            SrcElem::MAP.eq(DstElem::MAP),
+            SrcElem::CONST.eq(DstElem::CONST),
             "Switch flat-flit routing requires identical source and destination element mappings"
         );
-        Route::resolve_flat(SrcSlice::MAP, SrcElem::MAP, DstSlice::MAP)
+        Route::resolve_flat(SrcSlice::CONST, SrcElem::CONST, DstSlice::CONST)
     }
 
     pub(super) const fn inter_layout() -> InterLayout {
         let (Some((in_t, _)), Some((out_t, _))) = (
-            SrcElem::MAP.try_split_tail(Packet::SIZE),
-            DstElem::MAP.try_split_tail(Packet::SIZE),
+            SrcElem::CONST.try_split_tail(Packet::SIZE),
+            DstElem::CONST.try_split_tail(Packet::SIZE),
         ) else {
             return InterLayout::NONE;
         };
-        let (in_s, out_s) = (SrcSlice::MAP, DstSlice::MAP);
+        let (in_s, out_s) = (SrcSlice::CONST, DstSlice::CONST);
         if in_s.size() != out_s.size() || in_t.size() != out_t.size() {
             return InterLayout::NONE;
         }
@@ -170,12 +168,12 @@ where
 
     pub(super) const fn broadcast_layout() -> BroadcastLayout {
         let (Some((in_t, _)), Some((out_t, _))) = (
-            SrcElem::MAP.try_split_tail(Packet::SIZE),
-            DstElem::MAP.try_split_tail(Packet::SIZE),
+            SrcElem::CONST.try_split_tail(Packet::SIZE),
+            DstElem::CONST.try_split_tail(Packet::SIZE),
         ) else {
             return BroadcastLayout::NONE;
         };
-        let (in_s, out_s) = (SrcSlice::MAP, DstSlice::MAP);
+        let (in_s, out_s) = (SrcSlice::CONST, DstSlice::CONST);
         if in_s.size() != out_s.size()
             || out_t.size() <= in_t.size()
             || !out_t.size().is_multiple_of(in_t.size())
@@ -208,10 +206,10 @@ where
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn permuted_inter(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
     ) -> Option<InterLayout> {
         let (slices, in_t) = (in_slice.size(), in_time.size());
         let mut ring = 2;

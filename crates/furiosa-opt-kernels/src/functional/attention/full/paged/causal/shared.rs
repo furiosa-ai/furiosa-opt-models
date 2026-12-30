@@ -1,6 +1,5 @@
 //! Attended heads copied to both chips, as each chip's projection reads every head.
 
-use crate::primitives::hardware::layout::{ConstMapping, Hbm};
 use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -63,19 +62,18 @@ pub fn share_heads<
         { Fill<All> },
         { Heads<All, KvHeads, Groups, Head> }
     ]>(at);
-    let from = Hbm::<
-        Chips,
-        m![
+    let from = own
+        .view()
+        .relabel::<Chips, m![
             { PairOf<All> },
             { Fill<All> },
             { Heads<All, KvHeads, Groups, Head> }
-        ],
-    >::regroup_view(own.view())
-    .tile::<PairOf<All>, 1, m![
-        { PairOf<All> } = 1 # ({ PairOf<All> }),
-        { Fill<All> },
-        { Heads<All, KvHeads, Groups, Head> }
-    ]>(at);
+        ]>()
+        .tile::<PairOf<All>, 1, m![
+            { PairOf<All> } = 1 # ({ PairOf<All> }),
+            { Fill<All> },
+            { Heads<All, KvHeads, Groups, Head> }
+        ]>(at);
     contramap::<_, { Transport::Pdma }, (), _>(device, (from, to));
 }
 
@@ -146,8 +144,8 @@ pub fn normalize_coded<
     Chips: M + 'static,
     C: M,
     S: M,
-    R1: ConstMapping,
-    R2: ConstMapping,
+    R1: M + 'static,
+    R2: M + 'static,
     Head: AxisName,
     Inv: M,
     const ONES: usize,
@@ -209,8 +207,8 @@ pub fn add_products<
     Chips: M + 'static,
     C: M,
     S: M,
-    R1: ConstMapping,
-    R2: ConstMapping,
+    R1: M + 'static,
+    R2: M + 'static,
     Ch: AxisName,
 >(
     device: &mut Device,

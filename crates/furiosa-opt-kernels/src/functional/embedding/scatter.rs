@@ -7,7 +7,7 @@ use crate::functional::attention::table::{Access, Length, Offsets};
 use crate::functional::embedding::gather::RowStorage;
 use crate::functional::linear::argmax::Selected;
 use crate::functional::normalization::{Chunk, RowMajor, Spread};
-use crate::primitives::hardware::layout::{Hbm, Lanes, RowGroups as Layout, Single, Tile};
+use crate::primitives::hardware::layout::{Lanes, RowGroups as Layout, Single, Tile};
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{EntryMut, Keyed, Map, Transport, contramap, flat_map, map};
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
@@ -1018,25 +1018,26 @@ impl KvScatter {
         type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
         const { assert!(T::SIZE == N) };
         let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
-        contramap::<_, { Transport::Tdma }, (), _>(device, (Hbm::<Chips, m![T # R, Heads, Head]>::regroup_view(keys.view()
-                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)), token.view_mut().tile::<
+        contramap::<_, { Transport::Tdma }, (), _>(device, (keys.view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
                 m![KeyValue],
                 1,
                 m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
             >(0)));
-        contramap::<_, { Transport::Tdma }, (), _>(device, (Hbm::<Chips, m![T # R, Heads, Head]>::regroup_view(values
+        contramap::<_, { Transport::Tdma }, (), _>(device, (values
                 .view()
-                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)), token.view_mut().tile::<
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row).relabel::<Chips, m![T # R, Heads, Head]>(), token.view_mut().tile::<
                 m![KeyValue],
                 1,
                 m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
             >(1)));
         // SAFETY: the immutable window contains the chunk's slots in row order.
         let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
-            Hbm::<Chips, m![T # R]>::regroup_view(
-                slots.view().tile::<m![R], N, m![R = { N } # R]>(row),
-            )
-            .alias()
+            slots
+                .view()
+                .tile::<m![R], N, m![R = { N } # R]>(row)
+                .relabel::<Chips, m![T # R]>()
+                .alias()
         };
         flat_map::<HbmTensor<_, _, _>, Keyed<m![Block], m![KeyValue, Heads, Head]>, _>(
             device,

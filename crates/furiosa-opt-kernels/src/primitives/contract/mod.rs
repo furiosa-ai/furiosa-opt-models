@@ -12,7 +12,7 @@ pub use packets::{Epilogue, Nest};
 
 use super::Command;
 use super::hardware::engine::{TRF, Transport, VRF};
-use super::hardware::layout::{AxisFactor, ConstMapping};
+use super::hardware::layout::AxisFactor;
 
 mod fp8;
 mod layout;
@@ -38,24 +38,24 @@ pub(super) const LANES: usize = 8;
 
 /// The elements of an operand: rows of the reduction axis `K`, whole as `[Rows, K]`, or in packets of
 /// `Pk` (`WEIGHT = false` for activations, `WEIGHT = true` for weights).
-pub(crate) trait Operand<const WEIGHT: bool = false>: ConstMapping {
-    type Rows: ConstMapping;
+pub(crate) trait Operand<const WEIGHT: bool = false>: M + 'static {
+    type Rows: M + 'static;
     /// The rows that share a packet of `K`.
-    type Inner: ConstMapping;
+    type Inner: M + 'static;
     type K: AxisFactor;
     /// Elements of `K` in a packet, or none where it is whole.
     const SPLIT: usize;
     const VALID: () = ();
 }
 
-impl<Rows: ConstMapping, K: AxisFactor, const WEIGHT: bool> Operand<WEIGHT> for Pair<Rows, K> {
+impl<Rows: M + 'static, K: AxisFactor, const WEIGHT: bool> Operand<WEIGHT> for Pair<Rows, K> {
     type Rows = Rows;
     type Inner = Rows;
     type K = K;
     const SPLIT: usize = 0;
 }
 
-impl<Inner: ConstMapping, K: AxisFactor, Pk: Count + 'static, KLow: AxisFactor> Operand<false>
+impl<Inner: M + 'static, K: AxisFactor, Pk: Count + 'static, KLow: AxisFactor> Operand<false>
     for Pair<Stride<K, Pk>, Pair<Inner, KLow>>
 {
     type Rows = Inner;
@@ -63,25 +63,29 @@ impl<Inner: ConstMapping, K: AxisFactor, Pk: Count + 'static, KLow: AxisFactor> 
     type K = K;
     const SPLIT: usize = Pk::SIZE;
     const VALID: () = assert!(
-        K::MAP.split_tail(Pk::SIZE).1.eq(KLow::MAP),
+        K::CONST
+            .try_split_tail(Pk::SIZE)
+            .expect("a whole tail")
+            .1
+            .eq(KLow::CONST),
         "the innermost elements of an operand that splits K are K % Pk"
     );
 }
 
-impl<A: ConstMapping, B: ConstMapping, K: AxisFactor> Operand<true> for Pair<A, Pair<B, K>> {
+impl<A: M + 'static, B: M + 'static, K: AxisFactor> Operand<true> for Pair<A, Pair<B, K>> {
     type Rows = Pair<A, B>;
     type Inner = Pair<A, B>;
     type K = K;
     const SPLIT: usize = 0;
     const VALID: () = assert!(
-        !A::MAP.concat(B::MAP).shares_axis(K::MAP),
+        !A::CONST.concat(B::CONST).shares_axis(K::CONST),
         "an operand that splits its reduction axis is [Outer, K / Pk, Inner, K % Pk]"
     );
 }
 
 impl<
-    Outer: ConstMapping,
-    Inner: ConstMapping,
+    Outer: M + 'static,
+    Inner: M + 'static,
     K: AxisFactor,
     Pk: Count + 'static,
     KLow: AxisFactor,
@@ -93,7 +97,11 @@ impl<
     type K = K;
     const SPLIT: usize = Pk::SIZE;
     const VALID: () = assert!(
-        K::MAP.split_tail(Pk::SIZE).1.eq(KLow::MAP),
+        K::CONST
+            .try_split_tail(Pk::SIZE)
+            .expect("a whole tail")
+            .1
+            .eq(KLow::CONST),
         "the innermost elements of an operand that splits K are K % Pk"
     );
 }

@@ -1,4 +1,3 @@
-use crate::primitives::hardware::layout::Hbm;
 use furiosa_opt_std::prelude::*;
 
 use crate::functional::linear::query::Tile;
@@ -46,7 +45,7 @@ impl Group for Tiles<1> {
         let waves = rotation
             .view()
             .tile::<m![S], 1, m![S = 1 # S, Tile, OutputHalf, InputHalf, Half]>(group);
-        Hbm::<_, _>::view_as(waves)
+        waves.relabel()
     }
 
     fn window<All: AxisName, Inner: M>(

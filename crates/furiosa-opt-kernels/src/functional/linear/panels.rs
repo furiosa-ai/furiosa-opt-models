@@ -1,7 +1,5 @@
 //! Contiguous prompt panels and feature blocks within a panel.
 
-use crate::primitives::hardware::layout::Hbm;
-
 use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -98,7 +96,9 @@ pub(crate) fn read_heads<R: AxisName, T: AxisName, C: M, Heads: AxisName, Head: 
 ) -> HbmTensor<bf16, C, m![T, Heads, Head]> {
     // SAFETY: the panel contains a contiguous, aligned group of rows in head order.
     unsafe {
-        Hbm::<C, m![{ N<R, T> }, T, Heads, Head]>::regroup_view(input.view())
+        input
+            .view()
+            .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>()
             .tile::<m![{ N<R, T> }], 1, m![
                 { N<R, T> } = 1 # ({ N<R, T> }), T, Heads, Head
             ]>(panel)
@@ -112,7 +112,9 @@ pub(crate) fn write_heads<R: AxisName, T: AxisName, C: M, Heads: AxisName, Head:
     panel: usize,
     rows: &HbmTensor<bf16, C, m![T, Heads, Head]>,
 ) {
-    let target = Hbm::<C, m![{ N<R, T> }, T, Heads, Head]>::regroup_view_mut(output.view_mut());
+    let target = output
+        .view_mut()
+        .relabel::<C, m![{ N<R, T> }, T, Heads, Head]>();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (

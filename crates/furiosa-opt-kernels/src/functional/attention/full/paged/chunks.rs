@@ -1,7 +1,6 @@
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Attention};
 use crate::functional::embedding::gather::Gather;
-use crate::primitives::hardware::layout::Hbm;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
@@ -690,7 +689,10 @@ where
             };
             // SAFETY: the producer query's head product is contiguous and matches the consumer.
             let query = unsafe {
-                Hbm::<Chip, m![All, KvHeads, Groups, Head]>::view_as(query.view()).alias()
+                query
+                    .view()
+                    .relabel::<Chip, m![All, KvHeads, Groups, Head]>()
+                    .alias()
             };
             append::attend(
                 context,

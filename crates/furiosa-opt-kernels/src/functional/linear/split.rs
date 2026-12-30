@@ -16,7 +16,7 @@ use crate::functional::normalization::adaptive::{
 };
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::layout::{Dm, Hbm};
+
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{
     Contract, Map, Monoid, Transport, ZipWith, contract, contramap, map, zip_with,
@@ -501,8 +501,12 @@ where
         type Chunked<D, Out, X, E> = DmTensor<D, X, Half, Slices<Out>, E>;
         type Lanes<In, Out, X> =
             TrfTensor<bf16, X, Half, Slices<Out>, m![Strip % 8], m![{ S<In> }]>;
-        let stacked =
-            Hbm::<X, m![Part, Out, { S<In> }]>::regroup_view(self.0.weight.tensor().view());
+        let stacked = self
+            .0
+            .weight
+            .tensor()
+            .view()
+            .relabel::<X, m![Part, Out, { S<In> }]>();
         let coefficients =
             |device: &mut Device, part: usize| -> Chunked<bf16, Out, X, m![Out % 128, { S<In> }]> {
                 contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
@@ -549,7 +553,9 @@ where
             let rows =
                 contramap::<Chunked<f32, Out, X, m![Strip % 8, In]>, { Transport::Tdma }, (), _>(
                     device,
-                    Hbm::<X, Banded<R, In>>::regroup_view(input.view())
+                    input
+                        .view()
+                        .relabel::<X, Banded<R, In>>()
                         .tile::<m![{ Symbol<Strips<R>> }], 1, m![
                             { Symbol<Strips<R>> } = 1 # ({ Symbol<Strips<R>> }),
                             Strip,
@@ -587,8 +593,9 @@ where
                         .tile::<m![Part], 1, m![Strip % 8, Part = 1 #{!} 2, In]>(1),
                 ),
             );
-            let parts =
-                Dm::<X, Half, Slices<Out>, m![Strip % 8, { S<In> }]>::regroup_view(parts.view());
+            let parts = parts
+                .view()
+                .relabel::<X, Half, Slices<Out>, m![Strip % 8, { S<In> }]>();
             let lanes: Lanes<In, Out, X> =
                 contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, parts,

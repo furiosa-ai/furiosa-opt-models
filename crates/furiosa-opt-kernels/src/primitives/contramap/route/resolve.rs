@@ -1,17 +1,16 @@
 //! The switch configuration between two mappings: the first of the engine's that moves every slice
 //! where it goes, and a custom broadcast where none does.
 
-use furiosa_opt_std::prelude::*;
-
 use super::layout::Route;
 use crate::primitives::hardware::engine::SLICES;
-use crate::primitives::hardware::layout::ConstMap;
+use crate::primitives::hardware::layout::matches_broadcast;
+use furiosa_opt_std::prelude::*;
 
 impl Route<(), (), (), (), ()> {
     pub(super) const fn resolve_flat(
-        in_slice: ConstMap,
-        elem: ConstMap,
-        out_slice: ConstMap,
+        in_slice: ConstMapping,
+        elem: ConstMapping,
+        out_slice: ConstMapping,
     ) -> SwitchConfig {
         let slices = in_slice.size();
         assert!(
@@ -32,10 +31,10 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn resolve(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
     ) -> SwitchConfig {
         let slices = in_slice.size();
         assert!(
@@ -93,18 +92,18 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn matches_outer(
-        src: ConstMap,
-        dst: ConstMap,
-        in_slice: ConstMap,
-        in_time: ConstMap,
+        src: ConstMapping,
+        dst: ConstMapping,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
     ) -> bool {
-        src.eq(dst) || src.matches_broadcast(dst, in_slice, in_time)
+        src.eq(dst) || matches_broadcast(src, dst, in_slice, in_time)
     }
 
     pub(super) const fn transpose(
-        in_slice: ConstMap,
-        out_slice: ConstMap,
-        in_time: ConstMap,
+        in_slice: ConstMapping,
+        out_slice: ConstMapping,
+        in_time: ConstMapping,
     ) -> Option<SwitchConfig> {
         let slices = in_slice.size();
         let mut ring = 4;
@@ -132,10 +131,10 @@ impl Route<(), (), (), (), ()> {
     }
 
     pub(super) const fn inter_transpose(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
     ) -> Option<SwitchConfig> {
         let (slices, in_t) = (in_slice.size(), in_time.size());
         let mut ring = 2;
@@ -183,17 +182,17 @@ impl Route<(), (), (), (), ()> {
     }
 
     const fn custom_broadcast(
-        in_slice: ConstMap,
-        in_time: ConstMap,
-        out_slice: ConstMap,
-        out_time: ConstMap,
+        in_slice: ConstMapping,
+        in_time: ConstMapping,
+        out_slice: ConstMapping,
+        out_time: ConstMapping,
     ) -> SwitchConfig {
         let (slices, in_t, out_t) = (in_slice.size(), in_time.size(), out_time.size());
         assert!(
             out_t.is_multiple_of(in_t),
             "Switch CustomBroadcast requires OutTime divisible by InTime"
         );
-        let (ot_outer, _) = out_time.split_tail(out_t / in_t);
+        let (ot_outer, _) = out_time.try_split_tail(out_t / in_t).expect("a whole tail");
         assert!(
             ot_outer.eq(in_time),
             "Switch CustomBroadcast must preserve InTime as OutTime outer prefix"

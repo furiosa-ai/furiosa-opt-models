@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::primitives::hardware::layout::{ConstMap, ConstMapping, Packet as Flit};
+use crate::primitives::hardware::layout::Packet as Flit;
 
 /// The order in which a pass reads a tensor, where it is not that of its destination's elements:
 /// `Time` packets of eight values `Packet`.
@@ -99,7 +99,7 @@ impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, FetchTime: M, Fetc
     }
 }
 
-impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, Elem: ConstMapping> Order<In, Dst>
+impl<In: MaterializableScalar, Dst, Time: M, Packet: M, Kept, Elem: M + 'static> Order<In, Dst>
     for Packets<Time, Packet, Kept, Widest<Elem>>
 {
     type Time = Time;
@@ -327,9 +327,9 @@ impl<D: MaterializableScalar, X: M, C: M, S: M, Lane: M, E: M>
 #[derive(Clone, Debug)]
 pub(crate) struct FetchWidth<D, E>(PhantomData<(D, E)>);
 
-impl<D: Scalar, E: ConstMapping> AxisName for FetchWidth<D, E> {
+impl<D: Scalar, E: M + 'static> AxisName for FetchWidth<D, E> {
     const NAME: Ident = Ident::new("Fetched");
-    const SIZE: usize = if D::BITS == 16 && innermost_divisible(E::MAP, 16) {
+    const SIZE: usize = if D::BITS == 16 && innermost_divisible(E::CONST, 16) {
         16
     } else {
         8
@@ -337,7 +337,7 @@ impl<D: Scalar, E: ConstMapping> AxisName for FetchWidth<D, E> {
 }
 
 /// Whether the innermost `factor` elements split at every power of two without sharing an axis.
-pub(crate) const fn innermost_divisible(map: ConstMap, factor: usize) -> bool {
+pub(crate) const fn innermost_divisible(map: ConstMapping, factor: usize) -> bool {
     let Some((_, tail)) = map.try_split_tail(factor) else {
         return false;
     };

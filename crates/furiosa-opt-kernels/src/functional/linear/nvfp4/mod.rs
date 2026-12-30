@@ -6,7 +6,6 @@ use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
 use super::quantize::{Group, Quantization};
 use crate::Module;
 use crate::functional::scalar;
-use crate::primitives::hardware::layout::Dm;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Monoid, Reduce, Transport, contramap, reduce};
 use crate::tensor::Chip;
@@ -119,8 +118,7 @@ where
         };
         let input = contramap::<Half<I>, { Transport::Tdma }, (), _>(device, input);
         let input = self.extra.1.forward(&mut *device, input);
-        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
-            Dm::<_, _, _, _>::reshape(input);
+        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
         let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
             contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,

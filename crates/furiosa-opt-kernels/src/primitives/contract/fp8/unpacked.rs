@@ -6,7 +6,6 @@ use super::{OutSlice, Rows, Unpacked};
 use crate::primitives::contract::layout::{DstOutCol, DstOutRow, DstTrfCol, DstTrfRow};
 use crate::primitives::contract::sums::turn;
 use crate::primitives::contract::{Operand, layout};
-use crate::primitives::hardware::layout::ConstMapping;
 use crate::primitives::hardware::ve::Stored;
 use furiosa_opt_std::prelude::*;
 
@@ -32,12 +31,12 @@ pub(super) fn commit_unpacked<
     DstD: Stored<Lane = f32>,
     Chips: M,
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping + 'static,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
     TrfElem: Operand,
     WeightElem: Operand<true>,
-    DstElem: ConstMapping + 'static,
+    DstElem: M + 'static,
     WeightScale: M,
     ActScale: M,
 {

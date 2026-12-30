@@ -27,7 +27,6 @@ use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
 use crate::primitives::contramap::{AllGather, Permute};
-use crate::primitives::hardware::layout::ConstMapping;
 
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::{Command, Contract, Contramap, Transport, contract, contramap};
@@ -266,9 +265,9 @@ type DownPeerTile<T> =
 
 /// Hardware tile geometry for single-fill (`live <= 256`) paths; `Narrow16` keeps 2 row slices.
 trait TileSpec: AxisName + 'static {
-    type Cl: ConstMapping + 'static;
-    type RowSlices: ConstMapping + 'static;
-    type RowElem: ConstMapping + 'static;
+    type Cl: M + 'static;
+    type RowSlices: M + 'static;
+    type RowElem: M + 'static;
 }
 
 impl TileSpec for Narrow16 {

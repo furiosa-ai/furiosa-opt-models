@@ -10,7 +10,6 @@ use super::super::{Contramap, PktElem, PktTime};
 use super::{MAIN, SUB};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{Prefix, TRF};
-use crate::primitives::hardware::layout::ConstMapping;
 use crate::primitives::hardware::layout::Packet;
 use crate::primitives::hardware::ve::{Interleaved, Order};
 
@@ -31,9 +30,9 @@ where
     C: M,
     SrcS: M,
     S: M,
-    Source: ConstMapping,
-    Lane: ConstMapping,
-    Elem: ConstMapping,
+    Source: M + 'static,
+    Lane: M + 'static,
+    Elem: M + 'static,
 {
     type Output = TrfTensor<D, X, C, S, Lane, Elem>;
 
@@ -55,9 +54,9 @@ where
     C: M,
     SrcS: M,
     S: M,
-    Source: ConstMapping,
-    Lane: ConstMapping,
-    Elem: ConstMapping,
+    Source: M + 'static,
+    Lane: M + 'static,
+    Elem: M + 'static,
 {
     type Output = TrfTensor<D, X, C, S, Lane, Elem>;
 
@@ -185,9 +184,9 @@ where
     C: M,
     SrcS: M,
     S: M,
-    Source: ConstMapping,
-    Lane: ConstMapping,
-    Elem: ConstMapping,
+    Source: M + 'static,
+    Lane: M + 'static,
+    Elem: M + 'static,
 {
     const fn is_half_flit<D: Scalar, Source: M, Lane: M, Elem: M>() -> bool {
         let per_lane = if Lane::SIZE > 0 && Source::SIZE.is_multiple_of(Lane::SIZE) {

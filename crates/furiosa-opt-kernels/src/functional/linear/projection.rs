@@ -5,7 +5,6 @@ use super::{Affine, Matrix};
 use crate::Module;
 use crate::functional::normalization::Spread;
 pub(super) use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::Turned;
 use crate::primitives::{Monoid, Transport, contramap};
 use crate::tensor::Chip;
@@ -238,7 +237,7 @@ where
         input: &HbmTensor<bf16, Chip, m![Heads, Head]>,
     ) -> Self::Output {
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chip, m![I]> = Hbm::<_, _>::regroup_view(input.view());
+        let input: HbmTensorView<'_, bf16, Chip, m![I]> = input.view().relabel();
         self.forward(device, input)
     }
 }

@@ -1,29 +1,26 @@
 //! [`Transport::Switch`] into register files.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::super::direct::check_vrf;
 use super::super::{Contramap, PktElem, PktTime};
 use super::layout::Route;
 use super::{PreTrans, switch_config};
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::{TRF, Transport};
-use crate::primitives::hardware::layout::ConstMapping;
-use crate::primitives::hardware::layout::Packet;
+use crate::primitives::hardware::layout::{Packet, Switched};
 use crate::primitives::hardware::ve::Order;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 #[derive(Clone, Debug)]
 struct WidePkt<D, SS, SE, DS, L, DE>(PhantomData<(D, SS, SE, DS, L, DE)>);
 
 impl<
     D: MaterializableScalar + 'static,
-    SS: ConstMapping + 'static,
-    SE: ConstMapping + 'static,
-    DS: ConstMapping + 'static,
-    L: ConstMapping + 'static,
-    DE: ConstMapping + 'static,
+    SS: Switched,
+    SE: M + 'static,
+    DS: M + 'static,
+    L: M + 'static,
+    DE: M + 'static,
 > AxisName for WidePkt<D, SS, SE, DS, L, DE>
 {
     const NAME: Ident = Ident::new("WidePkt");
@@ -44,11 +41,11 @@ where
     Chips: M,
     SrcCluster: M,
     DstCluster: M,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    Lane: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = TrfTensor<D, Chips, DstCluster, DstSlice, Lane, DstElem>;
 
@@ -72,10 +69,10 @@ where
     Chips: M,
     SrcCluster: M,
     DstCluster: M,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    DstElem: M + 'static,
 {
     type Output = VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>;
 
@@ -206,11 +203,11 @@ const fn trf_wide_packet<D, SrcSlice, SrcElem, DstSlice, Lane, DstElem>()
 -> Option<(usize, SwitchConfig)>
 where
     D: MaterializableScalar,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping,
-    DstElem: ConstMapping,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 {
     let pkt = Packet::<D>::SIZE;
     let max_pkt = 128 / (D::BITS / 8);
@@ -221,18 +218,23 @@ where
     while wide <= max_pkt {
         if SrcElem::SIZE.is_multiple_of(wide)
             && DstElem::SIZE.is_multiple_of(wide)
-            && let Some((src_time, src_pkt)) = SrcElem::MAP.try_split_tail(wide)
-            && let Some((dst_elem_time, dst_pkt)) = DstElem::MAP.try_split_tail(wide)
+            && let Some((src_time, src_pkt)) = SrcElem::CONST.try_split_tail(wide)
+            && let Some((dst_elem_time, dst_pkt)) = DstElem::CONST.try_split_tail(wide)
             && src_pkt.eq(dst_pkt)
         {
-            let out_time = Lane::MAP.concat(dst_elem_time);
+            let out_time = Lane::CONST.concat(dst_elem_time);
             let in_t = src_time.size();
             let out_t = out_time.size();
             if out_t > in_t && out_t.is_multiple_of(in_t) {
                 let ratio = out_t / in_t;
                 if SrcSlice::SIZE.is_multiple_of(ratio)
-                    && let Some(cfg) =
-                        Route::broadcast1(SrcSlice::MAP, src_time, DstSlice::MAP, out_time, ratio)
+                    && let Some(cfg) = Route::broadcast1(
+                        SrcSlice::CONST,
+                        src_time,
+                        DstSlice::CONST,
+                        out_time,
+                        ratio,
+                    )
                 {
                     return Some((wide, cfg));
                 }
@@ -263,11 +265,11 @@ where
     Chips: M,
     SrcCluster: M,
     DstCluster: M,
-    SrcSlice: ConstMapping,
-    SrcElem: ConstMapping + 'static,
-    DstSlice: ConstMapping + 'static,
-    Lane: ConstMapping + 'static,
-    DstElem: ConstMapping + 'static,
+    SrcSlice: Switched,
+    SrcElem: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
+    DstElem: M + 'static,
 {
     const {
         assert!(

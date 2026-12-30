@@ -1,14 +1,12 @@
 //! [`AllGather`]: the parts of several chips, joined on every one of them in one DMA command.
 
-use core::marker::PhantomData;
-
-use furiosa_opt_std::prelude::*;
-
 use super::Contramap;
 use super::dma::copy;
 use crate::primitives::Command;
 use crate::primitives::hardware::engine::Transport;
-use crate::primitives::hardware::layout::{ConstMapping, SizeOf};
+use crate::primitives::hardware::layout::{SizeOf, join_axis, split_outer_join};
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
 
 type EveryChip<Chips> = Resize<Broadcast<8>, Symbol<SizeOf<Chips>>>;
 type Joined<X, C, S, E, H> = m![
@@ -44,11 +42,11 @@ struct JoinDim<const PART: JoinPart, X, C, S, E, H>(PhantomData<(X, C, S, E, H)>
 
 impl<
     const PART: JoinPart,
-    X: ConstMapping + 'static,
-    C: ConstMapping + 'static,
-    S: ConstMapping + 'static,
-    E: ConstMapping + 'static,
-    H: ConstMapping + 'static,
+    X: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+    H: M + 'static,
 > AxisName for JoinDim<PART, X, C, S, E, H>
 {
     const NAME: Ident = match PART {
@@ -85,12 +83,12 @@ impl<D, SrcChips, Cluster, Slice, Elem, DstChips, HbmElem>
     for Contramap<HbmTensor<D, DstChips, HbmElem>, { Transport::Tdma }, AllGather>
 where
     D: MaterializableScalar,
-    SrcChips: ConstMapping + 'static,
-    Cluster: ConstMapping + 'static,
-    Slice: ConstMapping + 'static,
-    Elem: ConstMapping + 'static,
-    DstChips: ConstMapping,
-    HbmElem: ConstMapping + 'static,
+    SrcChips: M + 'static,
+    Cluster: M + 'static,
+    Slice: M + 'static,
+    Elem: M + 'static,
+    DstChips: M + 'static,
+    HbmElem: M + 'static,
 {
     type Output = HbmTensor<D, DstChips, HbmElem>;
 
@@ -106,7 +104,7 @@ where
             );
         }
         let mut dst = HbmTensor::new();
-        if const { HbmElem::MAP.contains_map(SrcChips::MAP) } {
+        if const { HbmElem::CONST.contains_map(SrcChips::CONST) } {
             input.view().to_hbm_view(
                 &mut device.tdma,
                 every_chip::<_, SrcChips, _, _, HbmElem>(&mut dst),
@@ -136,10 +134,10 @@ impl<'a, D, SrcChips, SrcElem, DstChips, HbmElem, const BY: Transport>
     for Contramap<HbmTensor<D, DstChips, HbmElem>, BY, AllGather>
 where
     D: MaterializableScalar,
-    SrcChips: ConstMapping + 'static,
-    SrcElem: ConstMapping + 'static,
-    DstChips: ConstMapping,
-    HbmElem: ConstMapping + 'static,
+    SrcChips: M + 'static,
+    SrcElem: M + 'static,
+    DstChips: M + 'static,
+    HbmElem: M + 'static,
 {
     type Output = HbmTensor<D, DstChips, HbmElem>;
 
@@ -155,7 +153,7 @@ where
             );
         }
         let mut dst = HbmTensor::new();
-        if const { HbmElem::MAP.contains_map(SrcChips::MAP) } {
+        if const { HbmElem::CONST.contains_map(SrcChips::CONST) } {
             copy::<BY, _, _, _, _, _, _, _>(
                 device,
                 input,
@@ -192,13 +190,7 @@ fn every_chip<
     unsafe { dst.view_mut().reshape::<EveryChip<SrcChips>, ViewElem>() }
 }
 
-fn check_join<
-    X: ConstMapping + 'static,
-    C: ConstMapping + 'static,
-    S: ConstMapping + 'static,
-    E: ConstMapping + 'static,
-    H: ConstMapping + 'static,
->() {
+fn check_join<X: M + 'static, C: M + 'static, S: M + 'static, E: M + 'static, H: M + 'static>() {
     const {
         let tail = JoinDim::<{ JoinPart::Tail }, X, C, S, E, H>::SIZE;
         assert!(
@@ -211,42 +203,42 @@ fn check_join<
 }
 
 const fn resolve_join<
-    SrcChips: ConstMapping + 'static,
-    C: ConstMapping,
-    S: ConstMapping,
-    E: ConstMapping,
-    HbmElem: ConstMapping,
+    SrcChips: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+    HbmElem: M + 'static,
 >() -> (Ident, usize, usize, usize) {
-    if HbmElem::MAP.contains_map(SrcChips::MAP) {
+    if HbmElem::CONST.contains_map(SrcChips::CONST) {
         return (Ident::new("Half"), 1, 1, 1);
     }
-    let all = E::MAP.concat(S::MAP).concat(C::MAP);
-    match all.join_axis(HbmElem::MAP, SrcChips::SIZE) {
+    let all = E::CONST.concat(S::CONST).concat(C::CONST);
+    match join_axis(all, HbmElem::CONST, SrcChips::SIZE) {
         Some(found) => found,
         None => (Ident::new("Half"), 1, 1, 1),
     }
 }
 
 const fn joins_outer<
-    X: ConstMapping,
-    C: ConstMapping,
-    S: ConstMapping,
-    E: ConstMapping,
-    H: ConstMapping,
+    X: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+    H: M + 'static,
 >() -> bool {
-    let all = E::MAP.concat(S::MAP).concat(C::MAP);
-    all.split_outer_join(H::MAP, X::SIZE).is_some()
+    let all = E::CONST.concat(S::CONST).concat(C::CONST);
+    split_outer_join(all, H::CONST, X::SIZE).is_some()
 }
 
 const fn resolve_outer<
-    X: ConstMapping,
-    C: ConstMapping,
-    S: ConstMapping,
-    E: ConstMapping,
-    H: ConstMapping,
+    X: M + 'static,
+    C: M + 'static,
+    S: M + 'static,
+    E: M + 'static,
+    H: M + 'static,
 >() -> (Ident, usize, usize, usize, usize) {
-    let all = E::MAP.concat(S::MAP).concat(C::MAP);
-    match all.split_outer_join(H::MAP, X::SIZE) {
+    let all = E::CONST.concat(S::CONST).concat(C::CONST);
+    match split_outer_join(all, H::CONST, X::SIZE) {
         Some(found) => found,
         None => (Ident::new("SplitOuter"), 1, 1, 1, H::SIZE / X::SIZE),
     }

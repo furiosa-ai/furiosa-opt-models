@@ -5,7 +5,6 @@ use super::projection::{Block, Cluster, Reduced, Slices};
 use crate::Module;
 use crate::functional::activation::elementwise::cast::convert;
 use crate::functional::scalar;
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::{Packets, Stored, Turned};
 use crate::primitives::{Monoid, Reduce, Transport, ZipWith, contramap, reduce, zip_with};
 use crate::tensor::Chip;
@@ -251,7 +250,7 @@ where
         input: &HbmTensor<bf16, Chips, m![Heads, Head]>,
     ) -> Self::Output {
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
-        let input: HbmTensorView<'_, bf16, Chips, m![I]> = Hbm::<_, _>::regroup_view(input.view());
+        let input: HbmTensorView<'_, bf16, Chips, m![I]> = input.view().relabel();
         self.forward(device, input)
     }
 }

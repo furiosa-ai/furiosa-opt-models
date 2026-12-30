@@ -9,7 +9,7 @@ use crate::primitives::contract::layout::{
     self, DstOutCol, DstOutRow, DstTrfCol, DstTrfRow, Packet,
 };
 use crate::primitives::contract::sums::{reorder, store, store_turned, turn};
-use crate::primitives::hardware::layout::{ConstMapping, SizeOf};
+use crate::primitives::hardware::layout::SizeOf;
 use crate::primitives::hardware::ve::Stored;
 
 pub(super) fn commit_packed<
@@ -34,12 +34,12 @@ pub(super) fn commit_packed<
     DstD: Stored<Lane = f32>,
     Chips: M,
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
-    Lane: ConstMapping + 'static,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
+    Lane: M + 'static,
     TrfElem: Operand,
     WeightElem: Operand<true>,
-    DstElem: ConstMapping + 'static,
+    DstElem: M + 'static,
     WeightScale: M,
     ActScale: M,
 {
@@ -222,8 +222,8 @@ pub(super) fn commit_scaled<
     DstD: Stored<Lane = f32>,
     Chips: M,
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
     Time: M,
     ReducedTime: M,
     Lane: M,
@@ -233,7 +233,7 @@ pub(super) fn commit_scaled<
     WeightScale: M,
     ActScale: M,
 {
-    if const { Slice::MAP.eq(DstSlice::MAP) } {
+    if const { Slice::CONST.eq(DstSlice::CONST) } {
         let mut raw: DmTensor<f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]> =
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());
@@ -272,8 +272,8 @@ pub(super) fn commit_scaled_transposed<
     DstD: Stored<Lane = f32>,
     Chips: M,
     Cluster: M,
-    Slice: ConstMapping,
-    DstSlice: ConstMapping,
+    Slice: M + 'static,
+    DstSlice: M + 'static,
     Time: M,
     ReducedTime: M,
     Lane: M,
@@ -285,7 +285,7 @@ pub(super) fn commit_scaled_transposed<
     WeightScale: M,
     ActScale: M,
 {
-    if const { Slice::MAP.eq(DstSlice::MAP) } {
+    if const { Slice::CONST.eq(DstSlice::CONST) } {
         let mut raw: DmTensor<f32, Chips, Cluster, DstSlice, m![{ Time }, { Lane }]> =
             DmTensor::new();
         store(operands.lane::<Time>(&mut device.main), raw.view_mut());

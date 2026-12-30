@@ -1,6 +1,5 @@
-//! What the compile-time reflection of a mapping says against the mapping itself.
+//! What the layouts of the kernels take from the constant of a mapping.
 
-use furiosa_opt_kernels::primitives::hardware::layout::ConstMap;
 use furiosa_opt_std::prelude::*;
 use std::collections::BTreeMap;
 
@@ -13,15 +12,16 @@ mod other {
 }
 
 /// The value of each axis that `map` places at element `at`, by the axis's name and size.
-fn coordinates(map: &ConstMap, mut at: usize) -> BTreeMap<(&'static str, usize), usize> {
+fn coordinates(map: &ConstMapping, mut at: usize) -> BTreeMap<(&'static str, usize), usize> {
     let mut found = BTreeMap::new();
-    for atom in map.atoms().iter().rev() {
-        let digit = at % atom.extent;
-        at /= atom.extent;
-        if atom.named {
-            *found
-                .entry((atom.ident.as_str(), atom.full_size))
-                .or_default() += digit * atom.stride;
+    for factor in map.factors().iter().rev() {
+        let digit = at % factor.extent();
+        at /= factor.extent();
+        if let Factor::Axis {
+            name, size, stride, ..
+        } = factor
+        {
+            *found.entry((name.as_str(), *size)).or_default() += digit * stride;
         }
     }
     assert_eq!(at, 0, "an element past the mapping");
@@ -31,23 +31,23 @@ fn coordinates(map: &ConstMap, mut at: usize) -> BTreeMap<(&'static str, usize),
 /// A resize keeps the first elements of an axis, whether or not their count divides it.
 #[test]
 fn resize_keeps_the_leading_elements() {
-    let prefix = |map: ConstMap, size: usize| {
+    let prefix = |map: ConstMapping, size: usize| {
         assert_eq!(map.size(), size);
         for at in 0..size {
             let want = BTreeMap::from([(("Row", 64), at)]);
             assert_eq!(coordinates(&map, at), want, "{at} of {size}");
         }
     };
-    prefix(ConstMap::of::<m![Row = 3]>(), 3);
-    prefix(ConstMap::of::<m![Row = 4]>(), 4);
-    prefix(ConstMap::of::<m![Row = 64]>(), 64);
+    prefix(<m![Row = 3]>::CONST, 3);
+    prefix(<m![Row = 4]>::CONST, 4);
+    prefix(<m![Row = 64]>::CONST, 64);
     assert_eq!(<m![Row = 3]>::SIZE, 3);
 }
 
 /// A prefix of several axes is a product of digits only when it holds whole inner ones.
 #[test]
 fn a_prefix_that_cuts_inner_digits_is_refused() {
-    let whole = ConstMap::of::<m![Outer, Inner]>();
+    let whole = <m![Outer, Inner]>::CONST;
     for size in 0..=2 * whole.size() {
         let held = size <= 8 && size > 0 || matches!(size, 16 | 24 | 32);
         let Some(prefix) = whole.try_prefix(size) else {
@@ -66,31 +66,26 @@ fn a_prefix_that_cuts_inner_digits_is_refused() {
     }
 }
 
-/// The device knows an axis by its name and size: two types that share both collide as one axis
-/// does with itself, and a type that shares the name alone does not.
+/// The device knows an axis by its name: two types that share it collide, and they are one axis only
+/// where they share the size too.
 #[test]
-fn axes_of_one_name_and_size_collide() {
+fn axes_of_one_name_collide() {
     assert_eq!(
         <m![Row]>::to_value(),
         <Symbol<other::Row> as M>::to_value(),
         "the device's own view"
     );
-    let (here, there) = (ConstMap::of::<m![Row]>(), ConstMap::symbol::<other::Row>());
+    let (here, there) = (<m![Row]>::CONST, <Symbol<other::Row>>::CONST);
     assert!(here.eq(there));
     assert!(!here.disjoint(there));
-    assert!(!there.disjoint(ConstMap::of::<m![Row / 8]>()));
+    assert!(!there.disjoint(<m![Row / 8]>::CONST));
     assert!(here.shares_axis(there));
     assert!(here.contains_map(there));
-    assert!(
-        ConstMap::of::<m![Row / 8]>()
-            .disjoint(ConstMap::of::<Modulo<Symbol<other::Row>, Broadcast<8>>>())
-    );
+    assert!(<m![Row / 8]>::CONST.disjoint(<Modulo<Symbol<other::Row>, Broadcast<8>>>::CONST));
 
-    let (narrow, wide) = (
-        ConstMap::of::<m![Inner]>(),
-        ConstMap::symbol::<other::Inner>(),
-    );
+    let (narrow, wide) = (<m![Inner]>::CONST, <Symbol<other::Inner>>::CONST);
     assert!(!narrow.eq(wide));
-    assert!(narrow.disjoint(wide));
-    assert!(!narrow.shares_axis(wide));
+    assert!(!narrow.disjoint(wide));
+    assert!(narrow.shares_axis(wide));
+    assert!(!narrow.contains_map(wide));
 }

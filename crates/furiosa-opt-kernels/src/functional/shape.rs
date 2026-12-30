@@ -1,7 +1,6 @@
 //! Tensors under other axes: reshaped, split into columns, or renamed where they hold copies.
 
 use crate::Module;
-use crate::primitives::hardware::layout::{ConstMapping, Hbm};
 
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -86,7 +85,7 @@ impl<D: Scalar, Chips: M, R: AxisName, T: AxisName, O: AxisName, Heads: AxisName
     ) -> Self::Output {
         const { assert!(O::SIZE == Heads::SIZE * Head::SIZE) };
         let work = input.with(());
-        work.with(Hbm::<_, _>::regroup(input.into_value()))
+        work.with(input.into_value().relabel())
     }
 }
 
@@ -152,27 +151,4 @@ impl<
         const { assert!(Width::SIZE == Left::SIZE + Right::SIZE) };
         todo!("NPU split of each row into its first L and remaining R feature columns")
     }
-}
-
-/// Names the copies of a broadcast: a slice then stands for any index of an axis its values do not
-/// depend on. Moves nothing.
-pub fn name_copies<D: Scalar, X: M, C, S, E, C2, S2>(
-    copies: DmTensor<D, X, C, S, E>,
-) -> DmTensor<D, X, C2, S2, E>
-where
-    C: ConstMapping,
-    S: ConstMapping,
-    E: ConstMapping,
-    C2: ConstMapping,
-    S2: ConstMapping,
-{
-    const {
-        assert!(
-            C::MAP.names_copies(C2::MAP, S::MAP.concat(E::MAP))
-                && S::MAP.names_copies(S2::MAP, C::MAP.concat(E::MAP)),
-            "only the copies of a broadcast take a new name"
-        );
-    }
-    // SAFETY: the assertion leaves every named digit in place and names only equal copies.
-    unsafe { copies.reshape() }
 }

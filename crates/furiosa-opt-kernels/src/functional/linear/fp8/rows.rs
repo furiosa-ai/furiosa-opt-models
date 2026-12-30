@@ -11,7 +11,6 @@ use super::block::{FLOOR, GROUP, Group, RECIPROCAL};
 use crate::Module;
 use crate::primitives::contract::Nest;
 use crate::primitives::hardware::engine::{SLICES, VRF};
-use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::reduce::Along;
 use crate::primitives::{
@@ -214,7 +213,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> f
                 device,
                 codes.view(),
             );
-        let scales = Hbm::<Chip, m![O / 4, I / 128]>::view_as(self.scales.view());
+        let scales = self.scales.view().relabel::<Chip, m![O / 4, I / 128]>();
         let scales = contramap::<
             Sliced<f32, I, O, m![{ Outputs<I, O> } / 4, { Blocks<I, O> }]>,
             { Transport::Tdma },

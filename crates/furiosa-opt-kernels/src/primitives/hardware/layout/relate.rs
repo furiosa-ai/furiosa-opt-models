@@ -1,290 +1,120 @@
-//! What two mappings have in common: the axes, the copies and the digits of each.
+//! What a pass asks of two mappings beyond what [`ConstMapping`] answers.
 
 use furiosa_opt_std::prelude::*;
 
-use super::map::{ConstAtom, ConstMap};
-
-impl ConstMap {
-    /// True when no named axis digit in `self` overlaps any named digit in `other`.
-    pub const fn disjoint(self, other: Self) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            if !other.disjoint_atom(self.atoms[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
+/// Whether `dst` is `src` with its copies under names that neither the slices nor the packets of
+/// the source hold.
+pub(crate) const fn matches_broadcast(
+    src: ConstMapping,
+    dst: ConstMapping,
+    in_slice: ConstMapping,
+    in_time: ConstMapping,
+) -> bool {
+    let (from, to) = (src.factors(), dst.factors());
+    if from.len() != to.len() {
+        return false;
     }
-
-    pub const fn contains_map(self, sub: Self) -> bool {
-        let mut i = 0;
-        while i < sub.len {
-            if !self.contains_atom(sub.atoms[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    pub const fn shares_axis(self, other: Self) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            if self.atoms[i].named && other.holds(self.atoms[i]) {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    /// Whether `dst` is `self` with its copies named by axes that nothing else depends on: neither
-    /// another digit of `dst` nor `held`, what the levels beside it name.
-    pub const fn names_copies(self, dst: Self, held: Self) -> bool {
-        let (mut at, mut copies) = (0, 1);
-        let mut i = 0;
-        while i < dst.len {
-            let name = dst.atoms[i];
-            i += 1;
-            if copies == 1 {
-                if at == self.len {
-                    return false;
-                }
-                let atom = self.atoms[at];
-                at += 1;
-                if atom.eq(name) {
-                    continue;
-                }
-                if atom.named || atom.is_padding() {
-                    return false;
-                }
-                copies = atom.extent;
-            }
-            let (outer, inner) = dst.split_at(i - 1);
-            if name.is_padding()
-                || !copies.is_multiple_of(name.extent)
-                || !held.disjoint_atom(name)
-                || !outer.disjoint_atom(name)
-                || !inner.split_at(1).1.disjoint_atom(name)
-            {
-                return false;
-            }
-            copies /= name.extent;
-        }
-        copies == 1 && at == self.len
-    }
-
-    pub(crate) const fn matches_broadcast(self, dst: Self, in_slice: Self, in_time: Self) -> bool {
-        if self.len != dst.len {
+    let mut i = 0;
+    while i < from.len() {
+        let name = ConstMapping::of(to[i]);
+        let named = matches!(from[i], Factor::Copies { .. })
+            && from[i].extent() == to[i].extent()
+            && in_slice.disjoint(name)
+            && in_time.disjoint(name);
+        if !named && !ConstMapping::of(from[i]).eq(name) {
             return false;
         }
-        let mut i = 0;
-        while i < self.len {
-            let (a, b) = (self.atoms[i], dst.atoms[i]);
-            let bcast = !a.named
-                && !a.is_padding()
-                && a.extent == b.extent
-                && in_slice.disjoint_atom(b)
-                && in_time.disjoint_atom(b);
-            if !a.eq(b) && !bcast {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        i += 1;
     }
+    true
+}
 
-    /// Whether more than one copy of the axes lies in `self`.
-    pub(crate) const fn has_copies(self) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            let atom = self.atoms[i];
-            if !atom.named && !atom.is_padding() && atom.extent > 1 {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
-
-    /// True when `dst` shrinks only digits of `A` while preserving all other named atoms.
-    pub(crate) const fn reduces_only_axis<A: AxisName>(self, dst: Self) -> bool {
-        let axis = ConstAtom::of::<A>();
-        let (src_ext, dst_ext) = (self.extent_of(axis), dst.extent_of(axis));
-        if src_ext <= 1 || dst_ext >= src_ext {
-            return false;
-        }
-        let mut i = 0;
-        let mut j = 0;
-        while i < self.len || j < dst.len {
-            while i < self.len && (!self.atoms[i].named || self.atoms[i].same_axis(axis)) {
-                i += 1;
-            }
-            while j < dst.len && (!dst.atoms[j].named || dst.atoms[j].same_axis(axis)) {
-                j += 1;
-            }
-            if i == self.len && j == dst.len {
-                break;
-            }
-            if i == self.len || j == dst.len {
-                return false;
-            }
-            let (a, b) = (self.atoms[i], dst.atoms[j]);
-            if !a.same_axis(b) || a.stride != b.stride || a.extent != b.extent {
-                return false;
-            }
-            i += 1;
-            j += 1;
-        }
-        let mut k = 0;
-        while k < dst.len {
-            if dst.atoms[k].same_axis(axis) && !self.contains_atom(dst.atoms[k]) {
-                return false;
-            }
-            k += 1;
-        }
-        true
-    }
-
-    /// The axis of the outermost digit, and the axis behind it.
-    pub(crate) const fn leading_axes(self) -> (Option<ConstAtom>, Option<ConstAtom>) {
-        let mut lead = None;
-        let mut i = 0;
-        while i < self.len {
-            let atom = self.atoms[i];
-            i += 1;
-            if atom.is_padding() {
-                continue;
-            }
-            match lead {
-                _ if !atom.named => return (lead, None),
-                None => lead = Some(atom),
-                Some(axis) if atom.same_axis(axis) => {}
-                Some(_) => return (lead, Some(atom)),
-            }
-        }
-        (lead, None)
-    }
-
-    pub(crate) const fn split_trailing_disjoint(self, other: Self) -> (Self, Self) {
-        let mut split = self.len;
-        while split > 0 && other.disjoint_atom(self.atoms[split - 1]) {
-            split -= 1;
-        }
-        self.split_at(split)
-    }
-
-    pub(crate) const fn leading_disjoint_size(self, other: Self) -> usize {
-        let mut split = 0;
-        while split < self.len && other.disjoint_atom(self.atoms[split]) {
-            split += 1;
-        }
-        self.split_at(split).0.size()
-    }
-
-    pub(crate) const fn trailing_disjoint_size(self, other: Self) -> usize {
-        self.split_trailing_disjoint(other).1.size()
-    }
-
-    pub(crate) const fn holds(self, atom: ConstAtom) -> bool {
-        self.position_of(atom).is_some()
-    }
-
-    /// The extent of every digit of `atom`'s axis.
-    pub(crate) const fn extent_of(self, atom: ConstAtom) -> usize {
-        let mut prod = 1;
-        let mut i = 0;
-        while i < self.len {
-            if self.atoms[i].same_axis(atom) {
-                prod *= self.atoms[i].extent;
-            }
-            i += 1;
-        }
-        prod
-    }
-
-    /// Whether both say all that their mappings do, padding of one kind at the same places.
-    pub(super) const fn fills_like(self, other: Self) -> bool {
-        let (mut i, mut j) = (0, 0);
-        loop {
-            while i < self.len && !self.atoms[i].is_padding() {
-                i += 1;
-            }
-            while j < other.len && !other.atoms[j].is_padding() {
-                j += 1;
-            }
-            if i == self.len || j == other.len {
-                return self.exact && other.exact && i == self.len && j == other.len;
-            }
-            if !self.atoms[i].fills_like(other.atoms[j]) {
-                return false;
-            }
-            i += 1;
-            j += 1;
-        }
-    }
-
-    const fn contains_atom(self, atom: ConstAtom) -> bool {
-        if !atom.named {
-            let mut i = 0;
-            while i < self.len {
-                if !self.atoms[i].named && self.atoms[i].extent >= atom.extent {
-                    return true;
-                }
-                i += 1;
-            }
-            return false;
-        }
-        let target_end = atom.stride * atom.extent;
-        let mut pos = atom.stride;
-        while pos < target_end {
-            let mut next = pos;
-            let mut i = 0;
-            while i < self.len {
-                let b = self.atoms[i];
-                if atom.same_axis(b) {
-                    let b_end = b.stride * b.extent;
-                    if b.stride <= pos && b_end > next {
-                        next = b_end;
-                    }
-                }
-                i += 1;
-            }
-            if next == pos {
-                return false;
-            }
-            pos = next;
-        }
-        true
-    }
-
-    const fn disjoint_atom(self, atom: ConstAtom) -> bool {
-        if !atom.named {
+/// Whether more than one copy of the axes lies in `map`.
+pub(crate) const fn has_copies(map: ConstMapping) -> bool {
+    let mut i = 0;
+    while i < map.factors().len() {
+        if matches!(map.factors()[i], Factor::Copies { .. }) {
             return true;
         }
-        let mut j = 0;
-        while j < self.len {
-            let b = self.atoms[j];
-            if atom.same_axis(b) {
-                let (a_end, b_end) = (atom.stride * atom.extent, b.stride * b.extent);
-                if a_end > b.stride && b_end > atom.stride {
-                    return false;
-                }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `dst` shrinks the digits of `A` alone and keeps every other one of `src`.
+pub(crate) const fn reduces_only_axis<A: AxisName>(src: ConstMapping, dst: ConstMapping) -> bool {
+    let axis = Factor::axis::<A>();
+    let (from, to) = (src.factors(), dst.factors());
+    if dst.extent_of(axis) >= src.extent_of(axis) {
+        return false;
+    }
+    let (mut i, mut j) = (0, 0);
+    loop {
+        while i < from.len() && !is_other_axis(from[i], axis) {
+            i += 1;
+        }
+        while j < to.len() && !is_other_axis(to[j], axis) {
+            if to[j].same_axis(axis) && !src.contains(to[j]) {
+                return false;
             }
             j += 1;
         }
-        true
-    }
-
-    const fn position_of(self, atom: ConstAtom) -> Option<usize> {
-        let mut i = 0;
-        while i < self.len {
-            if self.atoms[i].same_axis(atom) {
-                return Some(i);
-            }
-            i += 1;
+        if i == from.len() || j == to.len() {
+            return i == from.len() && j == to.len();
         }
-        None
+        if !ConstMapping::of(from[i]).eq(ConstMapping::of(to[j])) {
+            return false;
+        }
+        (i, j) = (i + 1, j + 1);
+    }
+}
+
+const fn is_other_axis(factor: Factor, axis: Factor) -> bool {
+    matches!(factor, Factor::Axis { .. }) && !factor.same_axis(axis)
+}
+
+/// The axis of the outermost digit, and the axis behind it.
+pub(crate) const fn leading_axes(map: ConstMapping) -> (Option<Factor>, Option<Factor>) {
+    let mut lead = None;
+    let mut i = 0;
+    while i < map.factors().len() {
+        let factor = map.factors()[i];
+        i += 1;
+        match (factor, lead) {
+            (Factor::Padding { .. } | Factor::Opaque { .. }, _) => {}
+            (Factor::Copies { .. }, _) => return (lead, None),
+            (Factor::Axis { .. }, None) => lead = Some(factor),
+            (Factor::Axis { .. }, Some(axis)) if factor.same_axis(axis) => {}
+            (Factor::Axis { .. }, Some(_)) => return (lead, Some(factor)),
+        }
+    }
+    (lead, None)
+}
+
+/// Whether a digit of `factor`'s axis, of its name and size, is in `map`. A chip's part of an axis
+/// has the name of the whole and another size, so [`ConstMapping::holds`] takes the two for one.
+pub(crate) const fn has_axis(map: ConstMapping, factor: Factor) -> bool {
+    let mut i = 0;
+    while i < map.factors().len() {
+        if map.factors()[i].same_axis(factor) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    axes![Rows = 64, Width = 128];
+
+    /// A reduction shrinks the digits of its own axis and no other.
+    #[test]
+    fn a_reduction_shrinks_one_axis() {
+        let both = <m![Rows, Width]>::CONST;
+        assert!(reduces_only_axis::<Width>(both, <m![Rows]>::CONST));
+        assert!(!reduces_only_axis::<Width>(both, <m![Width]>::CONST));
     }
 }
