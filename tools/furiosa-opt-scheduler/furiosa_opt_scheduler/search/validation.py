@@ -1,6 +1,7 @@
 from ..ir.graph import Graph
-from ..ir.plan import Collective, Decided, Factors, Method, Plan, PlanError, Undecided
+from ..ir.plan import Decided, Factors, Method, Plan, PlanError, Undecided
 from ..ir.work import MemorySpace
+from .space.scatter import scattered_axes
 
 __all__ = ["runtime", "check_loop"]
 
@@ -23,7 +24,7 @@ def check_loop(source: Graph, local: Plan[Undecided]) -> None:
     rows = local.ops
     if loop.shard and (local.chips == 1 or loop.shard not in source.axes):
         raise PlanError("invalid chip shard")
-    scattered = {o.outputs[0] for o in rows if o.collective == Collective.REDUCE_SCATTER}
+    scattered = scattered_axes(rows, {t.id: t for t in local.tensors}, local.chips)
     pins = {v.id: v.space for v in source.tensors if v.space}
     for t in local.tensors:
         if t.id in pins:
@@ -32,9 +33,7 @@ def check_loop(source: Graph, local: Plan[Undecided]) -> None:
             continue
         assert t.space
         chip = t.space.chip
-        axis = loop.shard
-        if t.id in scattered:
-            axis = next((a for a, n in reversed(t.axes.items()) if n % local.chips == 0), None)
+        axis = scattered.get(t.id, loop.shard)
         expected = frozenset([axis]) if axis and axis in t.axes else frozenset[str]()
         axes = (
             t.axes

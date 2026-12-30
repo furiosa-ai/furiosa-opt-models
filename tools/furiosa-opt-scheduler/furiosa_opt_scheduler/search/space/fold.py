@@ -21,6 +21,7 @@ from ...machine import Machine
 from .legality import Placement
 from .normalizer import pack
 from .ports import replicate
+from .scatter import scatter_axis, scattered_axes, sequence_parallel
 
 __all__ = [
     "distribute",
@@ -29,6 +30,7 @@ __all__ = [
     "pad_shard",
     "forms",
     "distribute_results",
+    "scattered_axes",
 ]
 
 
@@ -76,6 +78,8 @@ def collectives(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
     yield plan
     if not any(o.collective == Collective.ALL_REDUCE for o in plan.ops):
         return
+    if sp := sequence_parallel(plan):
+        yield sp
     tensors = {t.id: t for t in plan.tensors}
     rows: list[Op[Undecided]] = []
     for op in plan.ops:
@@ -83,7 +87,7 @@ def collectives(plan: Plan[Undecided]) -> Iterator[Plan[Undecided]]:
             rows.append(op)
             continue
         dst = tensors[op.outputs[0]]
-        axis = next((a for a, n in reversed(dst.axes.items()) if n % plan.chips == 0), None)
+        axis = scatter_axis(dst.axes, plan.chips)
         if not axis:
             return
         name = f"{dst.id}_shard"

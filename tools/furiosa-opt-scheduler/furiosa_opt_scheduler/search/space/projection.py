@@ -2,42 +2,31 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
-from math import ceil, gcd, prod
+from math import gcd, prod
 
-from ...cost.atoms import divisors
 from ...cost.logical import Floor
 from ...ir.graph import Graph
-from ...ir.plan import Collective, Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
+from ...ir.plan import Factors, Kind, Layout, Partition, Plan, Tensor, Undecided
 from ...ir.work import MemorySpace as Mem
 from .alignment import Alignment, Site, Style
 from .fold import distribute_results
 from .legality import DM_ALIGNMENT_BYTES, Limits, Placement
 from .ports import align
+from .scatter import scattered_axes
+from .stripe import extents, pinned_splits, recurrent_slice, recurrent_stripe
 
-__all__ = ["Projection", "project", "splits", "extents"]
-
-
-def extents(n: int, quantum: int, limits: Limits, shard: bool) -> list[int]:
-    chip = limits.machine.chip
-    sizes = {d for d in divisors(n) if not d % gcd(n, quantum)}
-    if shard:
-        width = limits.machine.chips * chip.clusters
-        sizes.update(
-            (width, ceil(n / width) * width, ceil(n / (width * quantum)) * width * quantum)
-        )
-    packet = chip.cluster.pe.tu.ve.ways
-    stripe = chip.slices // chip.clusters
-    step = stripe // chip.cluster.pe.tu.dpe.mac_rows * packet
-    if n >= step:
-        sizes.update(range(step, n + 1, step))
-    return sorted(sizes, reverse=True)
+__all__ = ["Projection", "project", "splits", "extents", "recurrent_stripe"]
 
 
 def splits(
     graph: Graph, point: Factors, region: Plan[Undecided] | None = None
 ) -> Iterator[Factors]:
     plan = region or graph.bind(point)
-    if graph.chips == 1 or any(t.space for t in plan.tensors):
+    if graph.chips == 1:
+        yield {}
+        return
+    if any(t.space for t in plan.tensors):
+        yield from pinned_splits(plan)
         yield {}
         return
     written = {n for o in plan.ops for n in o.outputs}
@@ -138,10 +127,11 @@ class Projection:
             for name in op.inputs:
                 roles[tuple(tensors[name].axes)].update(op.reduce_axes)
         aligned = not recurrent and any(o.kind == Kind.CONTRACT for o in plan.ops)
-        outer = [a for a in sizes if a in self.common and a != axis]
-        stripe = next((a for a in outer if sizes[a] % slices == 0), None)
+        per_cluster = {a: sizes[a] // (chip.clusters if a == axis else 1) for a in sizes}
+        outer = [a for a in sizes if a in self.common and per_cluster[a] > 1]
         fan = slices // rows
-        scattered = {o.outputs[0] for o in plan.ops if o.collective == Collective.REDUCE_SCATTER}
+        stripe = recurrent_stripe(outer, per_cluster, rows, slices) if recurrent else None
+        scattered = scattered_axes(plan.ops, tensors, plan.chips)
         for t in plan.tensors:
             if t.space:
                 continue
@@ -150,8 +140,8 @@ class Projection:
                 {"_": plan.chips} if plan.chips > 1 else {}
             )
             if t.id in scattered:
-                dim = next((a for a, n in reversed(t.axes.items()) if n % plan.chips == 0), None)
-                if not dim or shape[dim] % plan.chips:
+                dim = scattered[t.id]
+                if dim not in shape or shape[dim] % plan.chips:
                     return
                 split = {dim: plan.chips}
                 shape[dim] //= plan.chips
@@ -167,15 +157,10 @@ class Projection:
             sl: Factors = {}
             if aligned:
                 pass
-            elif recurrent and stripe and inner in shape and sizes[inner] % fan == 0:
-                if stripe in shape:
-                    sl = {stripe: rows, inner: fan}
-                else:
-                    sl = {"_": rows, inner: fan}
-                    if t.id in regs:
-                        lane = {inner: rows}
-            elif recurrent and stripe and stripe in shape:
-                sl = {stripe: slices}
+            elif recurrent and stripe and (inner not in shape or sizes[inner] % fan == 0):
+                sl, needs_lane = recurrent_slice(stripe, shape, inner, rows, fan)
+                if needs_lane and t.id in regs:
+                    lane = {inner: rows}
             else:
                 count = slices
                 while count > 1 and (prod(shape.values()) * t.dtype.bits) % (
