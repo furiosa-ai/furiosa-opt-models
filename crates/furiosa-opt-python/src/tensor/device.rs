@@ -21,6 +21,12 @@ use tokio::runtime::Runtime;
 #[derive(Clone, PartialEq)]
 pub(crate) struct Placement(furiosa_opt_std::Placement);
 
+impl Placement {
+    pub(super) fn chip_count(&self) -> usize {
+        self.0.chips.len()
+    }
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl Placement {

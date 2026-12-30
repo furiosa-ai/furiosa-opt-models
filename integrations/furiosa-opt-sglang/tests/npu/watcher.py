@@ -17,15 +17,15 @@ SCRATCH: Final = 1 << 30
 
 
 def register() -> None:
-    from furiosa_opt_sglang.decoder.cache import offload
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
     log = Path(__file__).with_name("allocations.jsonl")
     written = {}
-    host = offload.Host
+    host = adapter.Host
     init, alloc = host.__init__, host.alloc
 
     def initialize(
-        self: offload.Host,
+        self: adapter.Host,
         cache: Cache,
         ratio: float,
         size: int,
@@ -49,7 +49,7 @@ def register() -> None:
 
         self.copier.copy_out = backup
 
-    def allocate(self: offload.Host, need_size: int) -> torch.Tensor | None:
+    def allocate(self: adapter.Host, need_size: int) -> torch.Tensor | None:
         indices = alloc(self, need_size)
         if indices is not None:
             pages = {slot // self.page_size for slot in indices.tolist()}

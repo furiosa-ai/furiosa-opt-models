@@ -10,10 +10,10 @@ import pytest
 def test_hierarchical_cache_requires_positive_page_size() -> None:
     import torch
 
-    from furiosa_opt_sglang.decoder.cache import offload
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
     with pytest.raises(ValueError, match="page size must be positive"):
-        _ = offload.pages(torch.empty(0, dtype=torch.int64), 0)
+        _ = adapter.pages(torch.empty(0, dtype=torch.int64), 0)
 
 
 def test_engine_generation_waits_for_hicache_load_completion() -> None:
@@ -81,7 +81,7 @@ def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> Non
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def __init__(self) -> None:
@@ -130,7 +130,7 @@ def test_async_layer_copies_can_be_settled_individually() -> None:
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def wait(self) -> None:
@@ -175,7 +175,7 @@ def test_host_page_reallocation_waits_for_prior_copy(monkeypatch) -> None:
     import torch
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def __init__(self) -> None:
@@ -223,7 +223,7 @@ def test_host_page_reallocation_waits_for_prior_copy(monkeypatch) -> None:
 def test_async_completion_event_waits_for_operation_and_propagates_failure() -> None:
     from threading import Event
 
-    from furiosa_opt_sglang import transfer
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
 
     class CpuEvent:
         def query(self) -> bool:
@@ -260,8 +260,8 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     from sglang.srt.mem_cache.l2_transfer import L2Transfer
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
-    from furiosa_opt_sglang import transfer
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class DeviceEvent:
         def __init__(self, on_wait=None) -> None:
@@ -392,7 +392,7 @@ def test_host_page_reallocation_drains_all_copies_before_freeing_on_error(monkey
     import torch
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def __init__(self, *, fail: bool = False) -> None:
@@ -460,7 +460,7 @@ def test_host_page_reallocation_drains_all_copies_before_freeing_on_error(monkey
 def test_host_page_copy_waits_do_not_block_an_unrelated_page() -> None:
     from threading import Event, Lock, Thread
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def __init__(self) -> None:
@@ -499,7 +499,7 @@ def test_host_page_copy_waits_do_not_block_an_unrelated_page() -> None:
 def test_copier_submissions_are_serialized_across_pages() -> None:
     from threading import Event, Lock, Thread, current_thread
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class Copy:
         def done(self) -> bool:
@@ -602,7 +602,14 @@ def transfer_concurrency() -> None:
     host_base.shared_host_layout_domains = lambda _pools: []
     sys.modules[host_base.__name__] = host_base
 
-    from furiosa_opt_sglang import transfer
+    # Import the transfer module without initializing the cache or host-pool adapter.
+    plugin = Path(__file__).resolve().parents[2] / "furiosa_opt_sglang"
+    for suffix in ("decoder.cache", "decoder.cache.offload"):
+        package(f"furiosa_opt_sglang.{suffix}").__path__ = [
+            str(plugin.joinpath(*suffix.split(".")))
+        ]
+
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
 
     events = []
 
@@ -764,14 +771,14 @@ def transfer_concurrency() -> None:
 
 
 def test_host_pool_allocates_all_requested_pages(monkeypatch) -> None:
-    from furiosa_opt_sglang.decoder.cache import offload
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
         def __init__(self, buffer_bytes, buffer_count):
             self.args = (buffer_bytes, buffer_count)
 
-    monkeypatch.setattr(offload, "PagePool", HostBufferPool, raising=False)
+    monkeypatch.setattr(adapter, "PagePool", HostBufferPool, raising=False)
     host = Host.__new__(Host)
     host.storage_layout = type("Layout", (), {"buffer_bytes": 64})()
     host.page_num = 9
@@ -786,8 +793,8 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
     import torch
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
-    from furiosa_opt_sglang.decoder.cache import offload
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     storage_layout = SimpleNamespace(layer_ranges=[[(0, 64)]], buffer_bytes=64)
 
@@ -818,8 +825,8 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
         def buffer_count_for_budget(_buffer_bytes, _budget_bytes):
             return 2
 
-    monkeypatch.setattr(offload, "PageCopies", Copier)
-    monkeypatch.setattr(offload, "PagePool", HostBufferPool)
+    monkeypatch.setattr(adapter, "PageCopies", Copier)
+    monkeypatch.setattr(adapter, "PagePool", HostBufferPool)
     monkeypatch.setattr(HostKVCache, "_allocate_host_buffer", lambda _self: None)
 
     host = Host(Cache(), ratio=0.5, size=0, page_size=16)
@@ -840,21 +847,21 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
     page_mib: int,
     expected_pages: int,
 ) -> None:
-    from furiosa_opt_sglang.decoder.cache import offload
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
         @staticmethod
         def buffer_count_for_budget(buffer_bytes: int, budget_bytes: int) -> int:
             return budget_bytes // buffer_bytes
 
-    monkeypatch.setattr(offload, "PagePool", HostBufferPool, raising=False)
-    monkeypatch.setattr(offload.HostKVCache, "_allocate_host_buffer", lambda self: None)
+    monkeypatch.setattr(adapter, "PagePool", HostBufferPool, raising=False)
+    monkeypatch.setattr(adapter.HostKVCache, "_allocate_host_buffer", lambda self: None)
     host = Host.__new__(Host)
     host.storage_layout = type("Layout", (), {"buffer_bytes": page_mib << 20})()
     host._host_budget_bytes = budget_mib << 20
     host.page_size = 16
-    caplog.set_level("INFO", logger=offload.logger.name)
+    caplog.set_level("INFO", logger=adapter.logger.name)
 
     host._allocate_host_buffer()
 
@@ -864,7 +871,7 @@ def test_sglang_host_capacity_uses_whole_pages_within_budget(
 
 
 def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _take_coalescing_option
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _take_coalescing_option
 
     options = {"coalescing": True, "file_storage_path": "/tmp/cache"}
 
@@ -874,14 +881,14 @@ def test_sglang_coalescing_option_leaves_storage_config_unchanged() -> None:
 
 @pytest.mark.parametrize("backend", ["sim", "dynamic"])
 def test_native_no_io_or_custom_storage_backend_passes_through(backend: str) -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_selection
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_selection
 
     options = {"backend_option": "unchanged"}
     assert _storage_backend_selection(backend, options) == (backend, options)
 
 
 def test_shared_memory_storage_rejects_process_local_engine_pages() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_selection
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_selection
 
     with pytest.raises(ValueError, match="'shm'.*requires a shared-memory HostKVCache"):
         _storage_backend_selection("shm", None)
@@ -890,7 +897,8 @@ def test_shared_memory_storage_rejects_process_local_engine_pages() -> None:
 def test_strategy_rejects_unsupported_backend_before_host_allocation(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    from furiosa_opt_sglang.decoder.cache import Cache, offload
+    from furiosa_opt_sglang.decoder.cache import Cache
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
     class Storage:
         spec = SimpleNamespace(layers=[0])
@@ -902,13 +910,13 @@ def test_strategy_rejects_unsupported_backend_before_host_allocation(monkeypatch
     cache.pages = SimpleNamespace(chips=1)
     params = SimpleNamespace(mtp_draft_device_pools=(), tp_cache_group=object())
     monkeypatch.setattr(
-        offload,
+        adapter,
         "Host",
         lambda *_args, **_kwargs: pytest.fail("unsupported storage allocated a host pool"),
     )
 
     with pytest.raises(ValueError, match="'shm'.*requires a shared-memory HostKVCache"):
-        offload.Strategy().build(
+        adapter.Strategy().build(
             cache=None,
             kvcache=cache,
             params=params,
@@ -924,37 +932,37 @@ def test_strategy_rejects_unsupported_backend_before_host_allocation(monkeypatch
         (
             "file",
             "furiosa_file",
-            "furiosa_opt_sglang.storage",
+            "furiosa_opt_sglang.decoder.cache.offload.storage",
             "FuriosaHiCacheFile",
         ),
         (
             "mooncake",
             "furiosa_mooncake",
-            "furiosa_opt_sglang.mooncake",
+            "furiosa_opt_sglang.decoder.cache.offload.mooncake",
             "FuriosaHiCacheMooncake",
         ),
         (
             "mori",
             "furiosa_mori",
-            "furiosa_opt_sglang.umbp",
+            "furiosa_opt_sglang.decoder.cache.offload.umbp",
             "FuriosaHiCacheUMBPStore",
         ),
         (
             "seaweedfs",
             "furiosa_seaweedfs",
-            "furiosa_opt_sglang.seaweedfs",
+            "furiosa_opt_sglang.decoder.cache.offload.seaweedfs",
             "FuriosaHiCacheSeaweedFSStore",
         ),
         (
             "hf3fs",
             "furiosa_hf3fs",
-            "furiosa_opt_sglang.hf3fs",
+            "furiosa_opt_sglang.decoder.cache.offload.hf3fs",
             "FuriosaHiCacheHF3FS",
         ),
         (
             "nixl",
             "furiosa_nixl",
-            "furiosa_opt_sglang.nixl",
+            "furiosa_opt_sglang.decoder.cache.offload.nixl",
             "FuriosaHiCacheNixl",
         ),
     ],
@@ -965,7 +973,7 @@ def test_page_specific_storage_backends_use_furiosa_adapters(
     module_path: str,
     class_name: str,
 ) -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_selection
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_selection
 
     options = {"backend_option": "unchanged"}
     selected, selected_options = _storage_backend_selection(backend, options, page_bytes=64)
@@ -992,7 +1000,7 @@ def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) 
     )
     from sglang.srt.mem_cache.storage import StorageBackendFactory
 
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_selection
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_selection
 
     backend_type, extra_config = _storage_backend_selection("file", None, page_bytes=64)
     calls: list[tuple[str, list[str]]] = []
@@ -1065,7 +1073,7 @@ def test_dynamic_storage_controller_routes_to_page_adapter_methods(monkeypatch) 
 def test_data_storage_backends_without_engine_page_adapter_are_rejected(
     backend: str, reason: str
 ) -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_selection
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_selection
 
     with pytest.raises(ValueError, match=f"backend {backend!r} is unsupported: .*{reason}"):
         _storage_backend_selection(backend, None)
@@ -1074,7 +1082,7 @@ def test_data_storage_backends_without_engine_page_adapter_are_rejected(
 def test_host_page_metadata_uses_pinned_regions_in_page_order() -> None:
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
         def regions(self):
@@ -1094,7 +1102,7 @@ def test_host_page_metadata_uses_pinned_regions_in_page_order() -> None:
 def test_host_page_metadata_rejects_partial_or_invalid_pages() -> None:
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
         def regions(self):
@@ -1112,7 +1120,7 @@ def test_host_page_metadata_rejects_partial_or_invalid_pages() -> None:
 
 
 def test_host_page_alignment_checks_each_allocated_region() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class HostBufferPool:
         def __init__(self, regions):
@@ -1146,8 +1154,8 @@ def test_nixl_uses_page_descriptors_and_holds_leases_to_completion(monkeypatch) 
 
     from sglang.srt.mem_cache.storage.nixl.hicache_nixl import HiCacheNixl
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
-    from furiosa_opt_sglang.nixl import FuriosaHiCacheNixl
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
+    from furiosa_opt_sglang.decoder.cache.offload.nixl import FuriosaHiCacheNixl
 
     state = {"active": 0, "registered": [], "deregistered": []}
 
@@ -1224,7 +1232,7 @@ def test_seaweedfs_reads_and_writes_through_engine_page_view(monkeypatch) -> Non
     import torch
     from sglang.srt.mem_cache.hicache_storage import PoolName
 
-    from furiosa_opt_sglang.seaweedfs import FuriosaHiCacheSeaweedFSStore
+    from furiosa_opt_sglang.decoder.cache.offload.seaweedfs import FuriosaHiCacheSeaweedFSStore
 
     payload = bytearray(range(16))
     page = torch.frombuffer(payload, dtype=torch.uint8)
@@ -1271,7 +1279,7 @@ def test_hf3fs_uses_native_factory_and_keeps_flat_page_keys(monkeypatch) -> None
     import torch
     from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import HiCacheHF3FS
 
-    from furiosa_opt_sglang.hf3fs import FuriosaHiCacheHF3FS
+    from furiosa_opt_sglang.decoder.cache.offload.hf3fs import FuriosaHiCacheHF3FS
 
     native = object.__new__(HiCacheHF3FS)
     factory_calls = []
@@ -1324,7 +1332,7 @@ def test_hf3fs_uses_native_factory_and_keeps_flat_page_keys(monkeypatch) -> None
 
 
 def test_umbp_registers_each_engine_region_once_and_uses_native_close() -> None:
-    from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore
+    from furiosa_opt_sglang.decoder.cache.offload.umbp import FuriosaHiCacheUMBPStore
 
     class HostCache:
         def regions(self):
@@ -1368,7 +1376,7 @@ def test_umbp_pointer_batch_holds_engine_page_access_until_completion() -> None:
     import torch
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
 
-    from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore
+    from furiosa_opt_sglang.decoder.cache.offload.umbp import FuriosaHiCacheUMBPStore
 
     class Buffer:
         def __init__(self, state):
@@ -1442,7 +1450,7 @@ def test_backup_routes_every_model_group() -> None:
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     copied = []
     completion = SimpleNamespace(done=lambda: True, wait=lambda: None)
@@ -1463,7 +1471,7 @@ def test_backup_routes_every_model_group() -> None:
 
 
 def test_sglang_coalescing_option_must_be_boolean() -> None:
-    from furiosa_opt_sglang.decoder.cache.offload import _take_coalescing_option
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _take_coalescing_option
 
     with pytest.raises(ValueError, match="coalescing must be a boolean"):
         _ = _take_coalescing_option({"coalescing": "yes"})
@@ -1477,8 +1485,8 @@ def test_file_storage_round_trips_engine_host_page(tmp_path) -> None:
         PoolTransfer,
     )
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
-    from furiosa_opt_sglang.storage import FuriosaHiCacheFile
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
+    from furiosa_opt_sglang.decoder.cache.offload.storage import FuriosaHiCacheFile
 
     class HostBufferPool:
         buffer_bytes = 12
@@ -1554,7 +1562,7 @@ def test_sparse_layers_restore_by_model_id() -> None:
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     selected = []
     host = Host.__new__(Host)

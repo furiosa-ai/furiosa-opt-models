@@ -12,7 +12,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeS
 
 import furiosa_opt_models as engine
 from furiosa_opt_models.cache_transfer import PageLayout
-from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
+from furiosa_opt_sglang.decoder.cache.offload.mooncake import FuriosaHiCacheMooncake
 
 
 class _Page:

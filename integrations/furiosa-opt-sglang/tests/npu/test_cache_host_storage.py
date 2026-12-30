@@ -14,7 +14,7 @@ def test_native_storage_contract_reads_engine_host_pages() -> None:
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
     from furiosa_opt_models.cache_transfer import PagePool
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     class PageStorage(HiCacheStorage):
         """Test backend using only SGLang's standard HostKVCache and batch APIs."""

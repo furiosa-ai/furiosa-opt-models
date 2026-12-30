@@ -198,7 +198,7 @@ HOST_TIER: Final = (
 
 
 def storage_backend(value: str | None) -> bool:
-    from furiosa_opt_sglang.decoder.cache.offload import _storage_backend_adapter
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import _storage_backend_adapter
 
     try:
         _storage_backend_adapter(value)

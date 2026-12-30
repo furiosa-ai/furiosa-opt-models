@@ -272,7 +272,7 @@ impl PageCopies {
         device: &Device,
         layout: Option<Py<PageLayout>>,
     ) -> Result<Self, Error> {
-        let chips = device.placement.chips.len();
+        let chips = device.placement.chip_count();
         let refs = caches.iter().map(|cache| &cache.0).collect::<Vec<_>>();
         // Validate object identity even when only a subset appears in a supplied layout.
         let actual = Layout::of(&refs, chips)?;
@@ -404,7 +404,7 @@ impl PageCopies {
         layer_id: Option<usize>,
     ) -> PyResult<PageTransfer> {
         let layout = self.layout.borrow(py);
-        if layout.layout.chips() != device.placement.chips.len() {
+        if layout.layout.chips() != device.placement.chip_count() {
             return Err(PyValueError::new_err(
                 "page layout differs from device placement",
             ));

@@ -46,7 +46,7 @@ def _backend(
 ) -> Any:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
 
-    from furiosa_opt_sglang.mooncake import FuriosaHiCacheMooncake
+    from furiosa_opt_sglang.decoder.cache.offload.mooncake import FuriosaHiCacheMooncake
 
     storage_config = HiCacheStorageConfig(
         tp_rank=0,

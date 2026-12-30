@@ -36,8 +36,8 @@ from furiosa_opt_models.cache_transfer import (
 )
 from furiosa_opt_models.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.decoder.cache import Cache
+from furiosa_opt_sglang.decoder.cache.offload.transfer import AsyncL2TransferEngine
 from furiosa_opt_sglang.decoder.config import HOST_TIER, refuse
-from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +118,15 @@ def _storage_backend_adapter(storage_backend: str | None) -> tuple[str, str] | N
             " contract"
         )
     adapters = {
-        "file": ("furiosa_opt_sglang.storage", "FuriosaHiCacheFile"),
-        "mooncake": ("furiosa_opt_sglang.mooncake", "FuriosaHiCacheMooncake"),
-        "mori": ("furiosa_opt_sglang.umbp", "FuriosaHiCacheUMBPStore"),
-        "seaweedfs": ("furiosa_opt_sglang.seaweedfs", "FuriosaHiCacheSeaweedFSStore"),
-        "hf3fs": ("furiosa_opt_sglang.hf3fs", "FuriosaHiCacheHF3FS"),
-        "nixl": ("furiosa_opt_sglang.nixl", "FuriosaHiCacheNixl"),
+        "file": ("furiosa_opt_sglang.decoder.cache.offload.storage", "FuriosaHiCacheFile"),
+        "mooncake": ("furiosa_opt_sglang.decoder.cache.offload.mooncake", "FuriosaHiCacheMooncake"),
+        "mori": ("furiosa_opt_sglang.decoder.cache.offload.umbp", "FuriosaHiCacheUMBPStore"),
+        "seaweedfs": (
+            "furiosa_opt_sglang.decoder.cache.offload.seaweedfs",
+            "FuriosaHiCacheSeaweedFSStore",
+        ),
+        "hf3fs": ("furiosa_opt_sglang.decoder.cache.offload.hf3fs", "FuriosaHiCacheHF3FS"),
+        "nixl": ("furiosa_opt_sglang.decoder.cache.offload.nixl", "FuriosaHiCacheNixl"),
     }
     adapter = adapters.get(storage_backend)
     if adapter is None:

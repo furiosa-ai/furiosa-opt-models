@@ -1,4 +1,4 @@
-"""Configuration and admission helpers for the vLLM host offloading adapter."""
+"""Decoder offloading configuration and admission, independent of cache connector initialization."""
 
 from __future__ import annotations
 

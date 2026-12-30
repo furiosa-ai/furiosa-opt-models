@@ -393,7 +393,7 @@ def test_vllm_chunk_store_round_trips_layer_major_pages(
     "module", [None, "furiosa_opt_vllm.decoder.cache.offload.spec", "other.spec"]
 )
 def test_spec_admission_matches_connector_normalization(module: str | None) -> None:
-    from furiosa_opt_vllm.offloading import prepare_spec, supported_spec
+    from furiosa_opt_vllm.decoder.offloading import prepare_spec, supported_spec
 
     extra = {"spec_name": "FuriosaOffloadingSpec", "spec_module_path": module}
     admitted = supported_spec(extra)

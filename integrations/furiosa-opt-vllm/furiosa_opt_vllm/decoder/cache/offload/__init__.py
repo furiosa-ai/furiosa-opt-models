@@ -33,7 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 from furiosa_opt_vllm.decoder.cache.offload.worker import Host, Worker
-from furiosa_opt_vllm.offloading import prepare_spec
+from furiosa_opt_vllm.decoder.offloading import prepare_spec
 
 from .spec import FuriosaOffloadingSpec
 

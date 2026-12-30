@@ -9,7 +9,7 @@ from sglang.srt.mem_cache.storage.seaweedfs.seaweedfs_store import SeaweedFSStor
 from typing_extensions import override
 
 from furiosa_opt_models.cache_transfer import PagePool
-from furiosa_opt_sglang.decoder.cache.offload import storage_pages
+from furiosa_opt_sglang.decoder.cache.offload.adapter import storage_pages
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig

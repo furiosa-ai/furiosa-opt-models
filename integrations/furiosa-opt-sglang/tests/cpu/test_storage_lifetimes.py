@@ -67,13 +67,13 @@ def test_v2_pointer_storages_hold_page_lease_through_native_call(
         except ImportError as error:
             pytest.skip(f"SGLang NIXL optional dependency is unavailable: {error}")
 
-        from furiosa_opt_sglang.nixl import FuriosaHiCacheNixl as Adapter
+        from furiosa_opt_sglang.decoder.cache.offload.nixl import FuriosaHiCacheNixl as Adapter
 
         native = HiCacheNixl
     else:
         from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
 
-        from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore as Adapter
+        from furiosa_opt_sglang.decoder.cache.offload.umbp import FuriosaHiCacheUMBPStore as Adapter
 
         native = UMBPStore
 
@@ -116,13 +116,13 @@ def test_v1_pointer_storages_acquire_reversed_pages_in_global_order(
         except ImportError as error:
             pytest.skip(f"SGLang NIXL optional dependency is unavailable: {error}")
 
-        from furiosa_opt_sglang.nixl import FuriosaHiCacheNixl as Adapter
+        from furiosa_opt_sglang.decoder.cache.offload.nixl import FuriosaHiCacheNixl as Adapter
 
         native = HiCacheNixl
     else:
         from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
 
-        from furiosa_opt_sglang.umbp import FuriosaHiCacheUMBPStore as Adapter
+        from furiosa_opt_sglang.decoder.cache.offload.umbp import FuriosaHiCacheUMBPStore as Adapter
 
         native = UMBPStore
 
@@ -156,7 +156,7 @@ def test_seaweedfs_v1_holds_engine_page_lease_through_native_call(
     import torch
     from sglang.srt.mem_cache.storage.seaweedfs.seaweedfs_store import SeaweedFSStore
 
-    from furiosa_opt_sglang.seaweedfs import FuriosaHiCacheSeaweedFSStore
+    from furiosa_opt_sglang.decoder.cache.offload.seaweedfs import FuriosaHiCacheSeaweedFSStore
 
     host = _HostPool()
     store = object.__new__(FuriosaHiCacheSeaweedFSStore)
@@ -182,7 +182,7 @@ def test_seaweedfs_v2_serializes_export_with_other_page_submission(operation, mo
     from sglang.srt.mem_cache.hicache_storage import PoolName
 
     from furiosa_opt_models.cache_transfer import PagePool
-    from furiosa_opt_sglang.seaweedfs import FuriosaHiCacheSeaweedFSStore
+    from furiosa_opt_sglang.decoder.cache.offload.seaweedfs import FuriosaHiCacheSeaweedFSStore
 
     cache = PagePool.__new__(PagePool)
     cache._guard = RLock()
@@ -254,7 +254,7 @@ def test_hf3fs_keeps_page_views_and_guard_until_native_futures_finish(operation,
     import torch
 
     from furiosa_opt_models.cache_transfer import PagePool
-    from furiosa_opt_sglang.hf3fs import FuriosaHiCacheHF3FS
+    from furiosa_opt_sglang.decoder.cache.offload.hf3fs import FuriosaHiCacheHF3FS
 
     cache = PagePool.__new__(PagePool)
     cache._guard = RLock()

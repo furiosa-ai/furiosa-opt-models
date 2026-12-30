@@ -33,12 +33,12 @@ from vllm import envs
 
 import furiosa_opt_models as engine
 from furiosa_opt_vllm import Refused, checkpoint
-from furiosa_opt_vllm.offloading import (
+from furiosa_opt_vllm.decoder.offloading import (
     CONNECTOR,
     CONNECTOR_MODULE,
     supported_spec,
 )
-from furiosa_opt_vllm.offloading import offloading_extra as offloading_options
+from furiosa_opt_vllm.decoder.offloading import offloading_extra as offloading_options
 
 if TYPE_CHECKING:
     from vllm.config import (

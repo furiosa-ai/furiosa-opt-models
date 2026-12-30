@@ -10,7 +10,7 @@ def test_sglang_file_backend_keeps_inline_default_and_closes_configured_pools() 
     pytest.importorskip("sglang")
     from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 
-    from furiosa_opt_sglang.storage import FuriosaHiCacheFile, _io_executor
+    from furiosa_opt_sglang.decoder.cache.offload.storage import FuriosaHiCacheFile, _io_executor
 
     class HostPool:
         page_size = 1
@@ -61,8 +61,8 @@ def test_failed_load_submission_publishes_a_failed_decoder_fence(monkeypatch) ->
 
     import torch
 
-    from furiosa_opt_sglang import transfer
     from furiosa_opt_sglang.decoder.cache import Cache
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
 
     class Lane:
         def __init__(self, _name):
@@ -108,7 +108,7 @@ def test_shutdown_reports_completed_failures_without_event_queries() -> None:
     from threading import Lock
     from types import SimpleNamespace
 
-    from furiosa_opt_sglang import transfer
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
 
     engine = transfer.AsyncL2TransferEngine.__new__(transfer.AsyncL2TransferEngine)
     engine._lock = Lock()
@@ -136,7 +136,7 @@ def test_file_native_factory_reads_configured_worker_counts(monkeypatch):
     config = SimpleNamespace(
         extra_config={
             "backend_name": "furiosa_file",
-            "module_path": "furiosa_opt_sglang.storage",
+            "module_path": "furiosa_opt_sglang.decoder.cache.offload.storage",
             "class_name": "FuriosaHiCacheFile",
             "n_read_threads": 2,
             "n_write_threads": 3,
@@ -157,7 +157,7 @@ def test_completed_reservations_release_prior_request_history():
 
     import torch
 
-    from furiosa_opt_sglang.decoder.cache.offload import Host
+    from furiosa_opt_sglang.decoder.cache.offload.adapter import Host
 
     host = Host.__new__(Host)
     host.page_size = 2
@@ -179,7 +179,7 @@ def test_completed_reservations_release_prior_request_history():
 def test_completion_query_rechecks_failure_published_with_ready():
     from types import SimpleNamespace
 
-    from furiosa_opt_sglang import transfer
+    from furiosa_opt_sglang.decoder.cache.offload import transfer
 
     result = transfer._TransferResult()
 

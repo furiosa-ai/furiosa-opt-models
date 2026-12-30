@@ -16,9 +16,9 @@ def test_hierarchical_cache_moves_whole_pages(slots: Sequence[int], pages: list[
     """SGLang's hierarchical cache names the pages it moves by their token slots, in its order."""
     import torch
 
-    from furiosa_opt_sglang.decoder.cache import offload
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
-    assert offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16) == pages
+    assert adapter.pages(torch.tensor(list(slots), dtype=torch.int64), 16) == pages
 
 
 @pytest.mark.parametrize(
@@ -34,10 +34,10 @@ def test_hierarchical_cache_refuses_partial_pages(slots: Sequence[int], reason: 
     """Token slots that are not whole pages of consecutive slots name no pages."""
     import torch
 
-    from furiosa_opt_sglang.decoder.cache import offload
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
     with pytest.raises(ValueError, match=reason):
-        _ = offload.pages(torch.tensor(list(slots), dtype=torch.int64), 16)
+        _ = adapter.pages(torch.tensor(list(slots), dtype=torch.int64), 16)
 
 
 @pytest.mark.parametrize(
@@ -49,11 +49,11 @@ def test_hierarchical_cache_refuses_other_slot_tensors(
     """Token slots in a tensor other than a 1-D integer tensor name no pages."""
     import torch
 
-    from furiosa_opt_sglang.decoder.cache import offload
+    from furiosa_opt_sglang.decoder.cache.offload import adapter
 
     dtype = torch.float32 if floating else torch.int64
     with pytest.raises(ValueError, match="by a 1-D integer tensor"):
-        _ = offload.pages(torch.arange(16, 32, dtype=dtype).reshape(shape), 16)
+        _ = adapter.pages(torch.arange(16, 32, dtype=dtype).reshape(shape), 16)
 
 
 def test_mamba_state_fits_the_framework_pool() -> None:

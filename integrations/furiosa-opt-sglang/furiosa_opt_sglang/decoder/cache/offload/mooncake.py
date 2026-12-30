@@ -19,7 +19,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from typing_extensions import override
 
-from furiosa_opt_sglang.decoder.cache.offload import pages as token_pages
+from furiosa_opt_sglang.decoder.cache.offload.adapter import pages as token_pages
 
 if TYPE_CHECKING:
     import torch
