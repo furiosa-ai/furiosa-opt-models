@@ -142,3 +142,30 @@ def test_unbound_scalar_diagnostic(tmp_path: Path) -> None:
     msg = loaded.error.message
     assert "input.live" in msg
     assert "--scalar 0=<value>" in msg
+
+
+def test_price_diff_per_side_bindings(tmp_path: Path) -> None:
+    """`price --diff` accepts distinct right-side scalar and param bindings via `--diff-*`."""
+    before, after, report = (tmp_path / name for name in ("before", "after", "report"))
+    read = dma(0, fresh(1), (DRAM, MAIN))
+    before.write_text(document([loop(3, {"Var": 13}, [read])]))
+    after.write_text(document([loop(4, {"Var": 19}, [read]), loop(5, {"Var": 22}, [read])]))
+    argv = [
+        "price",
+        "--diff",
+        str(before),
+        str(after),
+        "--scalar",
+        "13=2",
+        "--diff-scalar",
+        "19=2",
+        "22=2",
+        "--out",
+        str(report),
+    ]
+    assert run_cli(argv) == ExitCode.OK
+    delta = json.loads(report.read_bytes())["points"][0]
+    assert delta["sign"] == "+" and delta["delta_us"] == pytest.approx(delta["before_us"])
+    assert run_cli(["price", "--dump-visa", str(before), "--diff-scalar", "19=2"]) == (
+        ExitCode.INPUT_ERROR
+    )

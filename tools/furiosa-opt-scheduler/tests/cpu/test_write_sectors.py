@@ -11,7 +11,16 @@ from furiosa_opt_scheduler.ir.visa.arms import write_burst
 from furiosa_opt_scheduler.ir.visa.dma import lower_dma
 from furiosa_opt_scheduler.ir.visa.schema import RawTensorOp, RawVisaShape
 from furiosa_opt_scheduler.ir.visa.tu import lower_tu
-from furiosa_opt_scheduler.ir.work import Engine, Hbm, HbmDirection, Link, LinkKind, Sram, Ve
+from furiosa_opt_scheduler.ir.work import (
+    ComputeUnit,
+    Engine,
+    Hbm,
+    HbmDirection,
+    Link,
+    LinkKind,
+    Sram,
+    Ve,
+)
 from furiosa_opt_scheduler.machine import Machine, MemoryContention
 from furiosa_opt_scheduler.result import Ok
 
@@ -188,3 +197,42 @@ def test_gather_scatter_bank_contention() -> None:
     rw = simulate_fluid(make_graph((seq_rd, scatter)), mach)
     assert isinstance(gw, Ok) and isinstance(rw, Ok)
     assert gw.value[1].midpoint > rw.value[1].midpoint * 1.35
+
+
+def test_prefix_gather_list_cost_and_hold() -> None:
+    """Prefix-list gathers price per-list plus per-entry walk and hold command issue."""
+    mach = Machine()
+    g16x32 = Hbm(
+        "g1", 8_388_608, 16384, HbmDirection.GATHER, Engine.TDMA, 2, 8, 512, requests=512, lists=16
+    )
+    g16x1 = Hbm(
+        "g2", 262_144, 16384, HbmDirection.GATHER, Engine.TDMA, 2, 8, 512, requests=16, lists=16
+    )
+    g1x32 = Hbm(
+        "g3", 524_288, 16384, HbmDirection.GATHER, Engine.TDMA, 1, 1, 32, requests=32, lists=1
+    )
+    assert (
+        24.0 <= duration(g16x32, MemoryContention.UNCONTENDED, mach).midpoint.microseconds <= 27.0
+    )
+    assert 13.5 <= duration(g16x1, MemoryContention.UNCONTENDED, mach).midpoint.microseconds <= 16.0
+    assert 1.5 <= ItemProfile.of(g1x32, mach).hold.midpoint.microseconds <= 2.2
+    ve = Ve("v", 1_000_000, 1, ComputeUnit.MAIN)
+    res = simulate_fluid(make_graph((g16x32, ve)), mach)
+    assert isinstance(res, Ok)
+    assert res.value[0][1].start == ItemProfile.of(g16x32, mach).hold
+
+
+def test_short_run_read_write_asymmetry() -> None:
+    """Sub-beat reads use sub256 read rate; short writes scale without a 17.5 us floor."""
+    mach = Machine()
+    rd8 = Hbm("r8", 1_038_336, 8, HbmDirection.READ, Engine.TDMA, 2, 8, 416)
+    rd_d = duration(rd8, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
+    assert 35.0 <= rd_d <= 45.0
+    wr_small = Hbm("ws", 4096, 32, HbmDirection.WRITE, Engine.TDMA, 2, 2, 16)
+    wr_med = Hbm("wm", 86_016, 64, HbmDirection.WRITE, Engine.TDMA, 2, 6, 336)
+    assert (
+        1.5 <= duration(wr_small, MemoryContention.UNCONTENDED, mach).midpoint.microseconds <= 5.5
+    )
+    assert (
+        10.5 <= duration(wr_med, MemoryContention.UNCONTENDED, mach).midpoint.microseconds <= 12.5
+    )

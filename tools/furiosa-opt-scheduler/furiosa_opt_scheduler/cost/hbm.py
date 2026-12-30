@@ -35,6 +35,10 @@ def hold(item: Hbm, machine: Machine) -> Interval:
     dma = machine.chip.dma
     if not item.requests:
         return dma.launch.interval
+    if item.lists > 0:
+        return dma.launch.interval.max(
+            dma.gather_per_list * item.lists + dma.gather_list_entry * item.requests
+        )
     clusters = min(machine.chip.clusters, max(1, item.active_clusters or machine.chip.clusters))
     requests = item.requests * item.replicas / clusters
     return dma.launch.interval.max(dma.gather_base.interval + dma.gather_per_req * requests)
@@ -70,7 +74,7 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
     elif item.direction is HbmDirection.GATHER or partial_read or short_write or unaligned_stride:
         raw_rate = hbm.gather
     cap = min(raw_rate.nominal, hbm.peak, hbm.sequential.nominal)
-    if partial_read and read_quantum < burst < 2 * hbm.read_sector:
+    if partial_read and (burst < hbm.bus_width // 8 or read_quantum < burst < 2 * hbm.read_sector):
         cap = min(cap, hbm.sub256_read_rate.nominal)
     match item.cliff:
         case HbmCliff.DOUBLE_PADDED:
@@ -94,13 +98,10 @@ def duration(item: Hbm, machine: Machine, contention: MemoryContention) -> Inter
         else:
             transfer = transfer.max(write_bytes / (hbm.sequential * occ))
     if short_write:
-        bursts = (size + burst - 1) // burst
         root = math.sqrt(hbm.write_sector / burst)
-        rmw = root if item.replicas > 1 else 1.0
-        transfer = transfer.max((size * rmw) / (hbm.sub256_write_rate * occ))
-        active = max(1, item.active_slices or chip.slices)
-        transfer = transfer.max(hbm.partial_burst_penalty * min(1.0, bursts / active))
+        transfer = transfer.max((size * root) / (hbm.sub256_write_rate * occ))
         if burst < hbm.bus_width // 8:
+            bursts = (size + burst - 1) // burst
             waves = bursts / (chip.slices * dma.fifo_depth)
             transfer = transfer.max(hbm.partial_burst_penalty * (waves * root))
     return (transfer + dma.launch.interval).max(hold(item, machine))

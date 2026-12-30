@@ -128,3 +128,58 @@ def test_zip_chain() -> None:
 def test_invalid_mask(mask: int) -> None:
     with pytest.raises(ValidationError):
         chain(mask, Stage.SFU, "Map")
+
+
+def test_small_row_monotonicity() -> None:
+    """Single-row gated feed-forward must not cost more than an eight-row batch."""
+    monoid = dict(op="+", identity=0)
+
+    def ff_graph(rows: int) -> Graph:
+        tensors = [
+            dict(id=i, axes=list(a), dtype=d, **({"memory": "Hbm"} if h else {}))
+            for i, a, d, h in (
+                ("x", "RH", "bf16", True),
+                ("wg", "IH", "f8e4m3", True),
+                ("wu", "IH", "f8e4m3", True),
+                ("wd", "HI", "f8e4m3", True),
+                ("g", "RI", "bf16", False),
+                ("u", "RI", "bf16", False),
+                ("p", "RI", "bf16", False),
+                ("y", "RH", "bf16", True),
+            )
+        ]
+        ops = [
+            *[
+                dict(
+                    id=i,
+                    kind="Fold",
+                    inputs=[a, b],
+                    outputs=[c],
+                    dtype="bf16",
+                    monoid=monoid,
+                    reduce_axes=[r],
+                    product="mul",
+                )
+                for i, a, b, c, r in (("gate", "x", "wg", "g", "H"), ("up", "x", "wu", "u", "H"))
+            ],
+            dict(id="act", kind="ZipWith", inputs=["g", "u"], outputs=["p"], dtype="bf16"),
+            dict(
+                id="down",
+                kind="Fold",
+                inputs=["p", "wd"],
+                outputs=["y"],
+                dtype="bf16",
+                monoid=monoid,
+                reduce_axes=["I"],
+                product="mul",
+            ),
+        ]
+        return Graph.model_validate_json(
+            json.dumps(dict(chips=1, axes=dict(R=rows, H=6656, I=19968), tensors=tensors, ops=ops))
+        )
+
+    one, eight = solve(ff_graph(1)), solve(ff_graph(8))
+    assert isinstance(one, Certificate) and isinstance(eight, Certificate)
+    one.verify(ff_graph(1))
+    eight.verify(ff_graph(8))
+    assert one.proof.upper_us <= eight.proof.upper_us <= 385.0

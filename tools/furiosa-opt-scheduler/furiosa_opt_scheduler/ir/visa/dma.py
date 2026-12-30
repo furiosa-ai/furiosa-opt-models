@@ -57,7 +57,8 @@ def live_gather(item: wk.Item, requests: int) -> Result[wk.Hbm, str]:
     size, remainder = divmod(item.bytes_count * requests, item.requests)
     if remainder:
         return Err("gather binding does not select whole bytes")
-    return Ok(replace(item, bytes_count=size, requests=requests))
+    lists = min(item.lists, requests) if item.lists > 0 else 0
+    return Ok(replace(item, bytes_count=size, requests=requests, lists=lists))
 
 
 def resolve_dma_engine(raw: str | None, default: DmaChannel = wk.Engine.TDMA) -> DmaChannel:

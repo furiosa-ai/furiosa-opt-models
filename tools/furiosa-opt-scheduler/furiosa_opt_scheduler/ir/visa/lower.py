@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import dataclasses as dc
+import math
 
 from ...result import Err, Ok, Result
 from .. import work as wk
 from ..mapping import Scalar
 from .broadcast import Placement, parse_broadcast
 from .dma import lower_dma, lower_redist, resolve_dma_engine, sram_alloc
-from .schema import RawTensorOp, RawVisaShape, VisaBroadcast, VisaOpKind
+from .schema import RawTensorOp, RawVisaShape, VisaAxisLevel, VisaBroadcast, VisaOpKind
 from .tu import lower_tu, shape_axes
 
 __all__ = [
@@ -61,12 +62,22 @@ def lower_op_strict(
                 return Ok(())
             pl = Placement.of(args.values_shape)
             reqs = args.indices_shape.elements()[0] if args.indices_shape is not None else 0
+            ls = op.prefix.lengths_shape if op.prefix is not None else None
+            lists = (
+                math.prod(
+                    max(m.active_size(), 1)
+                    for a, m in ls.mappings.items()
+                    if a != VisaAxisLevel.CHIP
+                )
+                if ls is not None and ls.mappings
+                else 0
+            )
             ax = shape_axes(args.values_shape, args.indices_shape)
             ch = resolve_dma_engine(eng, wk.Engine.TDMA)
             return Ok((wk.Hbm(
                 origin, total_b, max(slice_b, 1), wk.HbmDirection.GATHER, ch,
-                pl.clusters, pl.pes, pl.slices, requests=reqs if reqs > 0 else None, axes=ax,
-                pe_mask=pl.pe_mask,
+                pl.clusters, pl.pes, pl.slices, requests=reqs if reqs > 0 else None,
+                lists=lists, axes=ax, pe_mask=pl.pe_mask,
             ),))  # fmt: skip
         case VisaOpKind.DMA_SCATTER:
             total_b, slice_b = bytes_of(args.updates_shape, args.element_type)

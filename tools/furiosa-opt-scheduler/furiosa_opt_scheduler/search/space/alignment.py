@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
-from math import prod
+from math import gcd, prod
 
 from ...cost.atoms import split_atoms
 from ...ir import mapping as mp
@@ -40,7 +40,9 @@ class Site:
 
     def bits(self, digits: Digits) -> int:
         held = sum(d is not COPY for d in digits)
-        return prod(self.local.values()) * self.tensor.dtype.bits >> held
+        raw = prod(self.local.values()) * self.tensor.dtype.bits >> held
+        align = DM_ALIGNMENT_BYTES * 8
+        return raw * (align // gcd(raw, align)) if raw else 0
 
     def store(self, digits: Digits, packet: int) -> Layout:
         def parts(axis: str) -> Iterator[mp.Factor]:
@@ -59,7 +61,11 @@ class Site:
 
     def stream(self, stored: Layout, digits: Digits, need: Digits, packet: int) -> Layout:
         """Orders gathered coordinates as one ring broadcast delivers them."""
-        factors = mp.to_factors(stored.element, self.axes) or ()
+        factors = tuple(
+            f
+            for f in (mp.to_factors(stored.element, self.axes) or ())
+            if f.kind is not mp.FactorKind.PAD
+        )
         lanes = packet * 8 // self.tensor.dtype.bits
         found = split_atoms(tuple((f.axis, f.stride, f.extent) for f in factors), lanes)
         time, lane = found or ((), ())
@@ -69,6 +75,10 @@ class Site:
         )
 
     def layout(self, digits: Digits, element: list[mp.Factor]) -> Layout:
+        align = DM_ALIGNMENT_BYTES * 8
+        raw = prod(f.extent for f in element) * self.tensor.dtype.bits
+        if raw and (pad := align // gcd(raw, align)) > 1:
+            element = [mp.Factor("#", 0, pad, mp.FactorKind.PAD), *element]
         return self.space.model_copy(
             update={
                 "slice": mp.factors_to_mapping(digits, self.axes),
@@ -153,19 +163,13 @@ class Alignment:
         cluster = self.limits.machine.chip.cluster
         width = cluster.pes * cluster.pe.slices
         left = site.local.copy()
-        volume = prod(left.values()) * site.tensor.dtype.bits
         rows = [a for a in left if a in self.rows]
         others = [a for a in left if a not in self.rows]
         digits: list[mp.Factor] = []
         for limit, names in (self.style.fan, rows), (width, others), (width, rows):
             for a in names:
-                while (
-                    1 << len(digits) < limit
-                    and left[a] % 2 == 0
-                    and volume % (16 * DM_ALIGNMENT_BYTES) == 0
-                ):
+                while 1 << len(digits) < limit and left[a] % 2 == 0:
                     left[a] //= 2
-                    volume //= 2
                     digits.append(mp.Factor(a, left[a], 2))
             if limit == self.style.fan and not rows:
                 digits += [COPY] * (limit.bit_length() - 1)

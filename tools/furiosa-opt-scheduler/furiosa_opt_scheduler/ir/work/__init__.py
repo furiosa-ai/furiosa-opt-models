@@ -155,12 +155,18 @@ class Hbm:
     replicas: int = 1
     stride: int | None = None
     requests: int | None = None
+    lists: int = 0
     cliff: HbmCliff = HbmCliff.NONE
     axes: tuple[str, ...] = field(default=(), compare=False)
     pe_mask: int = 0
 
     def __post_init__(self) -> None:
-        assert self.channel in (Engine.TDMA, Engine.PDMA) and self.burst >= 1 and self.replicas >= 1
+        assert (
+            self.channel in (Engine.TDMA, Engine.PDMA)
+            and self.burst >= 1
+            and self.replicas >= 1
+            and self.lists >= 0
+        )
 
     @property
     def engine(self) -> Engine:

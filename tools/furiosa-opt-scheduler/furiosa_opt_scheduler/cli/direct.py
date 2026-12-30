@@ -78,10 +78,26 @@ class DirectOpts:
     runtime: Bindings = ()
     scalar: Bindings = ()
     param: Bindings = ()
+    diff_trip: Bindings = ()
+    diff_runtime: Bindings = ()
+    diff_scalar: Bindings = ()
+    diff_param: Bindings = ()
     check_hazards: bool = False
     diff: tuple[Path, Path] | None = None
     bg_pcie_gbps: float = 0.0
     host_us: Annotated[float, Parameter(name="--inter-step-host-us")] = 0.0
+
+    def has_diff_bindings(self) -> bool:
+        return bool(self.diff_trip or self.diff_runtime or self.diff_scalar or self.diff_param)
+
+    def for_diff(self) -> DirectOpts:
+        return replace(
+            self,
+            trip=self.diff_trip or self.trip,
+            runtime=self.diff_runtime or self.runtime,
+            scalar=self.diff_scalar or self.scalar,
+            param=self.diff_param or self.param,
+        )
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -173,6 +189,8 @@ def price(
     --bg-pcie-gbps reserves decimal GB/s per chip."""
     if (dump_visa is None) == (opts.diff is None):
         return Err(input_error("specify exactly one of --dump-visa and --diff"))
+    if opts.diff is None and opts.has_diff_bindings():
+        return Err(input_error("--diff-* bindings require --diff"))
     if not math.isfinite(opts.host_us) or opts.host_us < 0:
         return Err(input_error("--inter-step-host-us must be finite and nonnegative"))
     try:
@@ -187,11 +205,12 @@ def price(
             report = single.value.report
         else:
             assert opts.diff is not None
+            after_opts = opts.for_diff()
             with ProcessPoolExecutor(
                 max_workers=1, mp_context=multiprocessing.get_context("spawn")
             ) as pool:
                 future = pool.submit(opts.replay, opts.diff[0], arm, curve)
-                after = opts.replay(opts.diff[1], arm, curve)
+                after = after_opts.replay(opts.diff[1], arm, curve)
                 before = future.result()
             if isinstance(before, Err):
                 return before

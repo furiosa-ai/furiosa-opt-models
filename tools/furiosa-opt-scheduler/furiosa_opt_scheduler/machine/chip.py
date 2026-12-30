@@ -293,6 +293,8 @@ class Dma:
     gather_per_req: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.00215), Duration(0.00015))
     )
+    gather_per_list: Overhead = Overhead(Duration(0.9), Duration(0.1))
+    gather_list_entry: Overhead = Overhead(Duration(0.022), Duration(0.002))
     fifo_depth: int = 4
     pdma_small_swap_threshold: int = 1_363_149
     pdma_small_swap_bw: Rate = field(default_factory=lambda: Rate(5.7e9, 0.05))
