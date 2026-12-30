@@ -2,7 +2,6 @@
 served generation contract."""
 
 import json
-import os
 import shutil
 from array import array
 from collections.abc import Callable, Generator
@@ -15,7 +14,7 @@ import pytest
 import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load, save
-from test_server import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, served
+from test_server import DEFAULT, EMBEDDING_WITNESS, TOP, Chips, install, served
 from test_server import chips as chips
 from test_server import plugin as plugin
 from test_server import server as serving
@@ -289,12 +288,6 @@ def test_resumes_the_served_weights(
                 assert changed == other
 
 
-# A test-only SGLang plugin, which its distribution's entry point beside it loads into every SGLang
-# process whose path holds this directory: `/server_info` reports the served decoder's free device
-# memory.
-PROBE: Final = Path(__file__).resolve().parent / "probe"
-
-
 @pytest.mark.feature("Sleep mode")
 def test_releases_the_memory_of_each_tag(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips, monkeypatch: pytest.MonkeyPatch
@@ -311,9 +304,9 @@ def test_releases_the_memory_of_each_tag(
     weights = sum(parameter.nbytes for parameter in model.parameters())
     # A token's keys and values in every layer, in BF16.
     token = 2 * config.num_hidden_layers * config.num_key_value_heads * config.head_dim * 2
-    monkeypatch.setenv(
-        "PYTHONPATH", os.pathsep.join([str(PROBE), os.environ.get("PYTHONPATH", "")])
-    )
+    # `/server_info` then reports the served decoder's free device memory.
+    probe = install(tmp_path_factory.mktemp("memory_probe"), "memory_probe")
+    monkeypatch.setenv("PYTHONPATH", probe)
     row = {
         "id": SLEEPING,
         "revision": INVENTORY.revisions[SLEEPING],

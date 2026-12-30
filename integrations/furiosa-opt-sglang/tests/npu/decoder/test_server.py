@@ -93,6 +93,20 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         metafunc.parametrize("server", served(selected), indirect=True)
 
 
+def install(directory: Path, name: str) -> str:
+    """The `PYTHONPATH` under which each server process loads `fixtures/<name>.py` as an SGLang
+    plugin, which SGLang finds by the entry point of a distribution in `directory`."""
+    module = Path(__file__).parent / f"fixtures/{name}.py"
+    (directory / module.name).symlink_to(module)
+    metadata = directory / f"{name}-0.dist-info"
+    metadata.mkdir()
+    _ = (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 0\n")
+    _ = (metadata / "entry_points.txt").write_text(
+        f"[sglang.srt.plugins]\n{name} = {name}:register\n"
+    )
+    return os.pathsep.join(filter(None, [str(directory), os.environ.get("PYTHONPATH")]))
+
+
 def served(rows: Sequence[Mapping[str, Any]]) -> list[Any]:
     """`rows` as server parameters keyed by checkpoint ID, marking quantized rows alone."""
     return [
@@ -873,17 +887,8 @@ def test_reloads_reallocated_host_pages(
         _ = generate(server, prefix, tokens=1)
         resident = generate(server, reloaded_prompt)
     assert resident["meta_info"]["cached_tokens"] == 4 * PAGE
-    # SGLang loads the watcher in each server process as the plugin of a distribution here.
     plugin = tmp_path_factory.mktemp("watcher")
-    (plugin / "watcher.py").symlink_to(Path(__file__).with_name("watcher.py"))
-    (plugin / "watcher-0.dist-info").mkdir()
-    _ = (plugin / "watcher-0.dist-info/METADATA").write_text(
-        "Metadata-Version: 2.1\nName: watcher\nVersion: 0\n"
-    )
-    _ = (plugin / "watcher-0.dist-info/entry_points.txt").write_text(
-        "[sglang.srt.plugins]\nwatcher = watcher:register\n"
-    )
-    path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
+    path = install(plugin, "watcher")
     hierarchical = DEFAULT | {"flags": [*flags, *WRITE_BACK], "env": {"PYTHONPATH": path}}
     with chips.serve(tmp_path_factory, hierarchical) as server:
         # The last prompt evicts both others: SGLang frees a page beyond a prefill's own pages.
