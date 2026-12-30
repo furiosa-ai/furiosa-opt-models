@@ -4,6 +4,7 @@ use super::{Flat, Registers, Rows, Window};
 use crate::kernels::normalization::{
     Cluster, Element, FeatureSlices, Operand, Spread, Tile, TileRows,
 };
+use crate::primitives::contramap::Fill;
 use crate::primitives::hardware::ve::{Own, Packets, Sink};
 use crate::primitives::layout::Single;
 use crate::primitives::zip_with::Interleave;
@@ -59,7 +60,7 @@ pub(crate) fn add_pair<D: CommitScalar<Lane = f32> + FetchCast<f32>, S: M + 'sta
         ZipWith::<Rows<f32, S, Chips>>::on(|x, y| x.add(y)),
         (left.view(), &right),
     );
-    sum.round_to(&mut device.main)
+    map(device, Map::<Rows<D, S, Chips>>::round(), sum)
 }
 
 // --8<-- [start:add]
@@ -206,9 +207,9 @@ pub(crate) fn zero<
 >(
     device: &mut Device,
 ) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
-    let mut out: DmTensor<D, Chips, Cluster, Slice, Elem> = DmTensor::new();
-    out.view_mut().memset(D::ZERO, &mut device.sub);
-    out
+    contramap::<DmTensor<D, Chips, Cluster, Slice, Elem>, { Transport::Direct(Tu::Sub) }, (), _>(
+        device, Fill::<0>,
+    )
 }
 
 /// `left + right` on `UNIT` in any common layout: FP32 inside, rounded once, both terms streamed

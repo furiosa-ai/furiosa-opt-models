@@ -3,7 +3,7 @@
 
 use crate::primitives::hardware::engine::SLICES;
 pub(crate) use crate::primitives::layout::Flat;
-use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 pub use accumulate::{accumulate_sum, accumulate_tile};
 pub(crate) use add::zero;
 use furiosa_opt_std::prelude::*;
@@ -88,7 +88,7 @@ impl<S: M + 'static> Window<S> {
             let input: Rows<D, S, Chips> = unsafe { input.reshape() };
             let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
             let output = formula(&mut *device, input);
-            let output = output.round_to(&mut device.main);
+            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -112,7 +112,7 @@ impl<S: M + 'static> Window<S> {
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index),
             );
             let output = formula(&mut *device, input);
-            let output = output.round_to(&mut device.main);
+            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (
@@ -163,7 +163,7 @@ impl<S: M + 'static> Window<S> {
                 ),
                 (lhs.view(), &rhs),
             );
-            let output = output.round_to(&mut device.main);
+            let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

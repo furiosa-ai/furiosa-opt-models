@@ -1,6 +1,7 @@
 //! Rows gathered by byte offset or by position.
 
 use crate::kernels::normalization::{Blocked, Offset, Spread};
+use crate::primitives::contramap::upload;
 use crate::primitives::layout::RowGroups as Layout;
 use crate::primitives::{Entry, Keyed, Lengths, Transport, contramap, flat_map};
 use crate::tensor::Chip;
@@ -40,8 +41,7 @@ impl<'a, D: Scalar, W: AxisName, R: AxisName, Chips: M + 'static> Rows<'a, D, W,
             ));
         }
         let rows = i32::try_from(source.len()).expect("an envelope's rows fit I32");
-        let count = HostTensor::<i32, m![1]>::from_vec([rows])
-            .to_hbm(&mut device.pdma)
+        let count = upload(device, &HostTensor::<i32, m![1]>::from_vec([rows]))
             .await
             .map_err(io::Error::other)?;
         Ok(Self {

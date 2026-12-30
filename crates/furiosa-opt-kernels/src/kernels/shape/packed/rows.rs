@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::kernels::shape::packed::Rows;
+use crate::primitives::contramap::{Fill, upload};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
@@ -202,11 +203,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A
         let counts = layout.counts()?;
         let mut values = Vec::with_capacity(10);
         for count in counts {
-            values.push(
-                HostTensor::<i32, m![1]>::from_vec([count])
-                    .to_hbm::<C, m![1]>(&mut device.pdma)
-                    .await?,
-            );
+            values.push(upload(device, &HostTensor::<i32, m![1]>::from_vec([count])).await?);
         }
         let counts = values
             .try_into()
@@ -422,9 +419,8 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
 ) {
     if count > 0 {
         type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Batch<1>> }, W]>;
-        let mut zero: Row<W, C> = DmTensor::new();
-        zero.view_mut()
-            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        let zero =
+            contramap::<Row<W, C>, { Transport::Direct(Tu::Sub) }, (), _>(&mut *device, Fill::<0>);
         for row in 0..count {
             let target = output
                 .view_mut()

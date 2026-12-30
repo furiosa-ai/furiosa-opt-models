@@ -13,6 +13,7 @@
 //!   constant parameter of the device program rather than an expression over one; a model names
 //!   each span it computes, and how its spans relate (`Doubled`).
 
+use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 
@@ -144,7 +145,7 @@ pub type Upsampled<D, C, S, X = Chip> =
     DmTensor<D, X, m![Stereo], Blocks<S>, m![{ Row<S> }, Phase, C]>;
 
 /// `LEAD` padding rows of each stereo channel, as one value for every row.
-type Fill<D, C, X> = DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, PadAxis, C]>;
+type PadRows<D, C, X> = DmTensor<D, X, m![1 # 2], m![1 # 256], m![Stereo, PadAxis, C]>;
 
 /// What the padding rows of a frame hold, for the consumer of the frame.
 pub(crate) trait Pads {
@@ -166,8 +167,10 @@ impl Pads for Zero {
         frames: &mut Frames<D, C, S, X>,
         samples: usize,
     ) {
-        let mut zeros: Fill<D, C, X> = DmTensor::new();
-        zeros.view_mut().memset(D::ZERO, &mut device.sub);
+        let zeros = contramap::<PadRows<D, C, X>, { Transport::Direct(Tu::Sub) }, (), _>(
+            &mut *device,
+            Fill::<0>,
+        );
         contramap::<_, { Transport::Tdma }, (), _>(device, (zeros.view(), padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
@@ -198,9 +201,9 @@ impl Pads for Edge {
             (),
             _,
         >(device, edge(frames, LEAD + samples - 1));
-        let mut head: Fill<D, C, X> = DmTensor::new();
+        let mut head: PadRows<D, C, X> = DmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (first.view(), head.view_mut()));
-        let mut tail: Fill<D, C, X> = DmTensor::new();
+        let mut tail: PadRows<D, C, X> = DmTensor::new();
         contramap::<_, { Transport::Tdma }, (), _>(device, (last.view(), tail.view_mut()));
         contramap::<_, { Transport::Tdma }, (), _>(device, (head.view(), padding(frames, 0)));
         contramap::<_, { Transport::Tdma }, (), _>(

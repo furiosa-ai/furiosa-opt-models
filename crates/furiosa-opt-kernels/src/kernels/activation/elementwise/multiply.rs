@@ -4,7 +4,7 @@ use super::{Batch, BatchMut, Extent, Rows, Slices, Width, Window};
 use crate::kernels::normalization::{Chunk, Spread};
 use crate::kernels::scalar;
 use crate::primitives::zip_with::Interleave;
-use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
@@ -68,7 +68,7 @@ pub(crate) fn scale_elements<
             ZipWith::<Rows<f32, S, Chips>>::on(|x, scale| x.mul(scale)),
             (input.view(), &scale),
         );
-        let output = output.round_to(&mut device.main);
+        let output = map(&mut *device, Map::<Rows<D, S, Chips>>::round(), output);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
