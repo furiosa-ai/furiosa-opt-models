@@ -562,7 +562,7 @@ async fn automatic_function_tools_use_the_shared_parser_and_stream_argument_life
                 token_ids: vec![1],
                 text: output,
             });
-            events.remove(2);
+            let _ = events.remove(2);
         }
         let mut wire = request();
         wire["tools"] = json!([function_tool()]);
