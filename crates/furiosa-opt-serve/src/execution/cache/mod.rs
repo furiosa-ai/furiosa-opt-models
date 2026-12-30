@@ -14,6 +14,7 @@ use prefix::{PrefixHit, PrefixIndex};
 
 use crate::ServeError;
 use crate::request::MediaDigest;
+use furiosa_opt_models::serving::routing::{KV_CACHE_USAGE_RATIO_METRIC, kv_cache_usage_ratio};
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
@@ -36,10 +37,12 @@ fn subtract_metric_blocks(total: &AtomicU64, count: usize) {
 
 /// Refresh process-wide live KV block gauges before a metrics scrape.
 pub fn record_kv_cache_occupancy() {
-    metrics::gauge!("opt_engine_kv_cache_blocks_capacity")
-        .set(KV_CACHE_CAPACITY_BLOCKS.load(Ordering::Relaxed) as f64);
-    metrics::gauge!("opt_engine_kv_cache_blocks_resident")
-        .set(KV_CACHE_RESIDENT_BLOCKS.load(Ordering::Relaxed) as f64);
+    let capacity = KV_CACHE_CAPACITY_BLOCKS.load(Ordering::Relaxed);
+    let resident = KV_CACHE_RESIDENT_BLOCKS.load(Ordering::Relaxed);
+    metrics::gauge!("opt_engine_kv_cache_blocks_capacity").set(capacity as f64);
+    metrics::gauge!("opt_engine_kv_cache_blocks_resident").set(resident as f64);
+    metrics::gauge!(KV_CACHE_USAGE_RATIO_METRIC)
+        .set(kv_cache_usage_ratio(resident, capacity).unwrap_or(0.0));
 }
 
 fn next_sequence_lease_id() -> Result<u64, ServeError> {

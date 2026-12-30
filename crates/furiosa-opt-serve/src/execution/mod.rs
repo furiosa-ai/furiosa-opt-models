@@ -240,6 +240,7 @@ impl DecoderExecutor {
             let healthy = Arc::new(AtomicBool::new(false));
             let task = tokio::spawn(run_group_actor(
                 model.clone(),
+                group_index,
                 snapshot.clone(),
                 topology,
                 group_placement,
@@ -306,7 +307,7 @@ impl DecoderExecutor {
                 "loaded opt-models decoder group"
             );
         }
-        let router = DpRouter::new(router_profile, route_states)?;
+        let router = DpRouter::new(router_profile, model.alias.clone(), route_states)?;
         let info = common_info.expect("positive DP degree has at least one group");
         Ok(Arc::new(Self {
             workers,

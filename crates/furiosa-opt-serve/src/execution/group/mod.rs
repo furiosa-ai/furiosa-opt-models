@@ -75,6 +75,7 @@ struct PendingDelta {
 }
 
 struct WorkerState {
+    group_index: usize,
     sequences: BTreeMap<SequenceId, RuntimeSequence>,
     group: DecoderGroupInstance,
     scheduler: Scheduler,
@@ -227,6 +228,7 @@ impl DecoderGroupHandle {
 
 pub(super) async fn run_group_actor(
     model: ModelConfig,
+    group_index: usize,
     snapshot: CheckpointSnapshot,
     topology: ModelTopology,
     placement: ModelGroupPlacement,
@@ -246,6 +248,7 @@ pub(super) async fn run_group_actor(
     let result = std::panic::AssertUnwindSafe(async {
         let (mut state, info) = match initialize_worker(
             &model,
+            group_index,
             &snapshot,
             topology,
             placement,
@@ -324,12 +327,14 @@ pub(super) async fn run_group_actor(
             let _ = ready.send(Err(failure));
         }
     }
+    crate::metrics::record_scheduler_routing_load(&model.alias, group_index, 0, 0);
     healthy.store(false, Ordering::Release);
     stopped.send_replace(true);
 }
 
 async fn initialize_worker(
     model: &ModelConfig,
+    group_index: usize,
     snapshot: &CheckpointSnapshot,
     topology: ModelTopology,
     placement: ModelGroupPlacement,
@@ -459,6 +464,7 @@ async fn initialize_worker(
     let cache_namespace_prefix = cache_namespace_prefix(model, snapshot);
     Ok((
         WorkerState {
+            group_index,
             group,
             scheduler,
             processor,
@@ -486,6 +492,7 @@ async fn run_worker(
     mut commands: mpsc::Receiver<WorkerMessage>,
     healthy: &AtomicBool,
 ) {
+    record_scheduler_routing_load(&state);
     let mut commands_closed = false;
     loop {
         match commands.try_recv() {
@@ -620,6 +627,15 @@ async fn run_worker(
             return;
         }
     }
+}
+
+fn record_scheduler_routing_load(state: &WorkerState) {
+    crate::metrics::record_scheduler_routing_load(
+        &state.model_config.alias,
+        state.group_index,
+        state.scheduler.queued_len(),
+        state.scheduler.active_len(),
+    );
 }
 
 async fn handle_message(

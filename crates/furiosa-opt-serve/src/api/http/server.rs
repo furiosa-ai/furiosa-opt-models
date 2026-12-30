@@ -205,6 +205,7 @@ pub(super) fn token_matches(token: &str, expected_hash: &[u8; 32]) -> bool {
 
 async fn metrics_endpoint(Extension(handle): Extension<PrometheusHandle>) -> Response {
     crate::execution::cache::record_kv_cache_occupancy();
+    crate::metrics::refresh_routing_load_metrics();
     let mut response = handle.render().into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
