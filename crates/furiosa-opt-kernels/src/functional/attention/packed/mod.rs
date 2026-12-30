@@ -7,7 +7,7 @@
 //!   (video 0, text 1, audio 2). Text and video rows take the video timestep 0, audio rows the
 //!   audio timestep 1, so a span's table row is a constant.
 
-use crate::functional::attention::sequence::Sum;
+use crate::functional::shape::Sum;
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 pub use rows::{RowInputs, RowLayout, join_into, join_rows};

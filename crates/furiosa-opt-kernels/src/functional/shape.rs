@@ -2,6 +2,16 @@
 
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+/// An axis of `A` then `B`.
+#[derive(Clone, Debug)]
+pub struct Sum<A, B>(PhantomData<(A, B)>);
+
+impl<A: AxisName, B: AxisName> AxisName for Sum<A, B> {
+    const NAME: Ident = Ident::new("Sum");
+    const SIZE: usize = A::SIZE + B::SIZE;
+}
 
 /// The same data-memory cells under other axis names.
 pub fn reshape_on_chip<D, SX, SC, SS, SE, DX, DC, DS, DE>(

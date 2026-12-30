@@ -21,6 +21,7 @@ pub mod normalization;
 pub mod recurrent;
 pub mod residual;
 pub mod rotary;
+pub mod sequence;
 pub mod shape;
 pub mod transformer;
 pub mod vision;

@@ -10,6 +10,9 @@ use crate::functional::activation::swiglu;
 use crate::functional::attention::{geometry, latent};
 use crate::models::decoder::mixtral::TopKRouter;
 use crate::modules::activation::Silu;
+use crate::modules::attention::compressed;
+use crate::modules::attention::compressed::Key;
+use crate::modules::attention::compressed::Scatter;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
 use crate::modules::feedforward::glu::Glu;
@@ -29,13 +32,13 @@ pub type DeepseekV2ForCausalLM = language::Decoder<
     Embedding,
     Layers<
         [PreNorm<
-            attention::Latent<Projection, latent::Scatter, Attend, Output>,
+            attention::Latent<Projection, Scatter, Attend, Output>,
             Mlp<DenseWidth>,
             Norm,
             Add,
         >; DENSE_LAYERS],
         [PreNorm<
-            attention::Latent<Projection, latent::Scatter, Attend, Output>,
+            attention::Latent<Projection, Scatter, Attend, Output>,
             feedforward::Moe<feedforward::Routed<Router, ExpertMlp, Reduce>, Mlp<SharedWidth>, Add>,
             Norm,
             Add,
@@ -193,7 +196,7 @@ type Projection = attention::LatentProjection<
     RmsNorm<Latent>,
     Frequencies<Rotary>,
     Adjacent<Rotary>,
-    latent::Key<Heads, Content, Value, Latent>,
+    Key<Heads, Content, Value, Latent>,
 >;
 
 type Query = SplitQuery<
@@ -210,12 +213,12 @@ type KeyValue =
 
 type Matrix<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
-type Attend = latent::Attention<Heads, Latent, Rotary, Tokens>;
+type Attend = compressed::Attention<Heads, Latent, Rotary, Tokens>;
 
 type Output =
-    LatentOutput<latent::Value<Heads, Content, Value, Latent>, Linear<OutputWidth, Hidden>>;
+    LatentOutput<compressed::Value<Heads, Content, Value, Latent>, Linear<OutputWidth, Hidden>>;
 
-pub type Attention = attention::Latent<Projection, latent::Scatter, Attend, Output>;
+pub type Attention = attention::Latent<Projection, Scatter, Attend, Output>;
 
 type Mlp<I> =
     RowMlp<Hidden, Glu<Matrix<Hidden, I>, Silu, Matrix<Hidden, I>, Multiply, Matrix<I, Hidden>>>;

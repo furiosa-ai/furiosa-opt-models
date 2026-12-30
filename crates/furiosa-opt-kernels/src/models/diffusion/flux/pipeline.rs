@@ -1,10 +1,10 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
 use super::{AXES, ConditionBatch, Head, Width};
 use crate::Module;
-use crate::functional::attention::sequence::Sum;
 use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
 use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Vector};
+use crate::functional::shape::Sum;
 use crate::models::diffusion::{autoencoder_kl, guidance};
 use crate::models::encoder::clip;
 use crate::models::encoder_decoder::t5;

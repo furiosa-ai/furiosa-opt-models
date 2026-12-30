@@ -14,6 +14,7 @@ use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub(crate) mod cache;
+pub mod compressed;
 mod cross;
 mod full;
 mod joint;

@@ -4,9 +4,10 @@
 //!   declares `guidance_embeds`, embeds the guidance scale; a timestep-distilled one has none.
 pub use super::dit::Width;
 use crate::Module;
-use crate::functional::attention::{Attention, sequence};
+use crate::functional::attention::Attention;
 use crate::functional::convolution::image;
 use crate::functional::rotary;
+use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::diffusion::{
     AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation, gated,
@@ -14,6 +15,7 @@ use crate::modules::diffusion::{
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
+use crate::modules::sequence::{Columns, Concat, Split, Suffix};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
@@ -121,12 +123,8 @@ impl<T: DeviceSend, const GUIDED: bool> DeviceSend for Guidance<T, GUIDED> {
 }
 
 /// Dual-stream layers followed by joint-stream layers, retaining image rows only.
-pub type Body<I, T> = diffusion::DualStream<
-    [Dual<I, T>; LAYERS],
-    Join,
-    [Single; SINGLE_LAYERS],
-    sequence::Suffix<T, I>,
->;
+pub type Body<I, T> =
+    diffusion::DualStream<[Dual<I, T>; LAYERS], Join, [Single; SINGLE_LAYERS], Suffix<T, I>>;
 
 type Dual<I, T> = diffusion::Dual<
     diffusion::Stream<
@@ -147,7 +145,7 @@ type Dual<I, T> = diffusion::Dual<
         JoinQkv,
         Adjacent<Head>,
         Attend,
-        sequence::Split<T, I>,
+        Split<T, I>,
         Linear<Width<3072>, Width<3072>>,
         Linear<Width<3072>, Width<3072>>,
     >,
@@ -190,12 +188,12 @@ pub type Projection = attention::NormalizedQkv<
 pub struct JoinQkv;
 
 impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
-    type Output = Qkv<sequence::Sum<A, B>>;
+    type Output = Qkv<Sum<A, B>>;
 
     fn forward(&self, device: &mut Device, (first, second): (&Qkv<A>, &Qkv<B>)) -> Self::Output {
-        let query = sequence::Concat.forward(&mut *device, (&first.0, &second.0));
-        let key = sequence::Concat.forward(&mut *device, (&first.1, &second.1));
-        let value = sequence::Concat.forward(device, (&first.2, &second.2));
+        let query = Concat.forward(&mut *device, (&first.0, &second.0));
+        let key = Concat.forward(&mut *device, (&first.1, &second.1));
+        let value = Concat.forward(device, (&first.2, &second.2));
         (query, key, value)
     }
 }
@@ -247,7 +245,7 @@ type Single = diffusion::Single<
     AdaptiveNorm,
     attention::Unprojected<PositionedQkv<Projection, Adjacent<Head>>, Attend>,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
-    sequence::Columns<Width<15360>>,
+    Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,
     gated::Add,
 >;
@@ -257,14 +255,14 @@ type Single = diffusion::Single<
 pub struct Join;
 
 impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
-    type Output = (Hidden<sequence::Sum<A, B>>, ());
+    type Output = (Hidden<Sum<A, B>>, ());
 
     fn forward(
         &self,
         device: &mut Device,
         (first, second): &(Hidden<A>, Hidden<B>),
     ) -> Self::Output {
-        (sequence::Concat.forward(device, (first, second)), ())
+        (Concat.forward(device, (first, second)), ())
     }
 }
 
@@ -272,7 +270,7 @@ impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
 pub type Sample<R> = Rows<f32, R, Latent>;
 
 /// Rotary phases for text rows followed by image rows.
-pub type Phases<I, T> = rotary::Phases<sequence::Sum<T, I>, Head>;
+pub type Phases<I, T> = rotary::Phases<Sum<T, I>, Head>;
 
 type Hidden<R> = Rows<f32, R, Width<3072>>;
 

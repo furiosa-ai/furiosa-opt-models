@@ -1,17 +1,12 @@
-//! Concatenation and selection of contiguous token rows and feature columns.
+//! Token sequences and feature columns joined and split.
+
 use crate::Module;
+use crate::functional::shape::Sum;
 use crate::tensor::memory::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-#[derive(Clone, Debug)]
-pub struct Sum<A, B>(PhantomData<(A, B)>);
-
-impl<A: AxisName, B: AxisName> AxisName for Sum<A, B> {
-    const NAME: Ident = Ident::new("Sum");
-    const SIZE: usize = A::SIZE + B::SIZE;
-}
-
+/// Token rows of two sequences in one, the first before the second.
 #[derive(Clone, Copy, DeviceSend)]
 pub struct Concat;
 
@@ -25,6 +20,7 @@ impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<f32, A, W>, &Rows<f32,
     }
 }
 
+/// A joined sequence as its two parts.
 #[derive(DeviceSend)]
 pub struct Split<A, B>(pub PhantomData<(A, B)>);
 
@@ -50,6 +46,7 @@ impl<W: AxisName, A: AxisName, B: AxisName> Module<&Rows<f32, Sum<A, B>, W>> for
     }
 }
 
+/// The rows of a joined sequence after its first part.
 #[derive(DeviceSend)]
 pub struct Suffix<A, B>(pub PhantomData<(A, B)>);
 
@@ -77,6 +74,7 @@ impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<f32, Sum<A, B>, W>, ()
     }
 }
 
+/// Feature columns of two inputs in one row, the first's before the second's.
 #[derive(DeviceSend)]
 pub struct Columns<Output>(pub PhantomData<Output>);
 
