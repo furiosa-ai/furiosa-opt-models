@@ -1,8 +1,7 @@
 //! Row contractions over checked contiguous prefixes or runtime intervals of a tiled gather.
 
 use super::{
-    Chunked, InDm, Matrix, Offset, Passes, Register, Result, Rounding, RowBlock, Sink, Source,
-    Weight,
+    Chunked, InDm, Load, Matrix, Offset, Passes, Register, Result, RowBlock, Store, Weight,
 };
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -65,11 +64,11 @@ where
         work: Live<(), X::Envelope, U>,
         output: &mut Y,
     ) where
-        D: Rounding,
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
         LE: M,
         RE: M,
-        X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
+        X: Load<I, O, R, Chips, Order = LE>,
+        Y: Store<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
         self.run_prefix(
@@ -99,11 +98,11 @@ where
             &mut Result<D, I, O, R, Chips, RE>,
         ),
     ) where
-        D: Rounding,
+        D: CommitScalar<Lane = f32> + FetchCast<f32>,
         LE: M,
         RE: M,
-        X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
+        X: Load<I, O, R, Chips, Order = LE>,
+        Y: Store<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
         const {

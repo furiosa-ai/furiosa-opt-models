@@ -1,7 +1,7 @@
 //! Contract two gate/up weights from one input tile and store their rounded SwiGLU product.
 
 use super::live::{Projection, Slab};
-use super::{B, Nr, Offset, Result, Rows, Sink, Source};
+use super::{B, Load, Nr, Offset, Result, Rows, Store};
 use crate::kernels::activation::swiglu::product_dm;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
@@ -17,8 +17,8 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
         output: &mut Y,
     ) where
         LE: M,
-        X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<bf16, I, O, R, Chips, Envelope = X::Envelope, Order = Rows<I, O, R>>,
+        X: Load<I, O, R, Chips, Order = LE>,
+        Y: Store<bf16, I, O, R, Chips, Envelope = X::Envelope, Order = Rows<I, O, R>>,
         U: AxisName,
     {
         type Time<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> }) / 8];

@@ -1283,7 +1283,6 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
                 &mut result,
                 at,
             );
-            // SAFETY: the bands split the rows in order; every cell keeps its address.
             contramap::<_, { Transport::Tdma }, (), _>(
                 device,
                 (

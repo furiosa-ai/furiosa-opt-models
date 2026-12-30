@@ -18,7 +18,7 @@ use super::kernel::Tiling;
 use super::{Matrix, tiling};
 use crate::primitives;
 use crate::primitives::contract::Nest;
-use crate::primitives::hardware::ve;
+use crate::primitives::hardware::{layout, ve};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, contramap, map};
 pub(crate) use live::Projection as LiveProjection;
@@ -225,7 +225,7 @@ type Heads<I, O, R, H> = m![
 axes![Parts = 3];
 
 /// Rows a projection reads: row-major, or head-major as heads of `H` features.
-pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Load<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     /// Capacity in rows of the backing storage.
     type Envelope: AxisName;
 
@@ -241,7 +241,7 @@ pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     );
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Load<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![R, I]>
 {
     type Envelope = R;
@@ -265,7 +265,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, R, Chips>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Load<I, O, R, Chips>
     for HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>
 {
     type Envelope = R;
@@ -308,7 +308,7 @@ pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     fn pass(&self, device: &mut Device, pass: usize) -> Self::Pass;
 
     /// One block's rows by the pass's weight: every output of the pass for the cluster's rows.
-    fn contract<D: Rounding, E: M>(
+    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
         device: &mut Device,
         pass: (&Weight<I, O, R, Chips>, &Self::Pass),
         register: &Register<I, O, R, Chips>,
@@ -316,26 +316,8 @@ pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     );
 }
 
-/// How a block's FP32 sums are stored: rounded once to BF16, or as they are.
-pub(crate) trait Rounding: CommitScalar<Lane = f32> + FetchCast<f32> {
-    /// The outputs of a stored packet.
-    type Packet<O: AxisName>: M;
-
-    /// A slice's stored packets of eight rows.
-    type Grouped<I: AxisName, O: AxisName, R: AxisName>: M;
-}
-
-impl Rounding for bf16 {
-    type Packet<O: AxisName> = m![O % 4];
-    type Grouped<I: AxisName, O: AxisName, R: AxisName> =
-        m![O % ({ Nr<I, O, R> }) / 4, { B<R> } % 8];
-}
-
-impl Rounding for f32 {
-    type Packet<O: AxisName> = m![O % 2];
-    type Grouped<I: AxisName, O: AxisName, R: AxisName> =
-        m![O % ({ Nr<I, O, R> }) / 2, { B<R> } % 8];
-}
+/// The outputs of a stored packet, eight bytes of `D`: sums rounded once to BF16, or as they are.
+type Packed<D> = m![{ Symbol<layout::Packet<D>> } / 4];
 
 // The outputs stay one stream digit until the lane fold: the accumulator check reads a split
 // digit outside the reduced one as reduced, and counts every output as a slot.
@@ -361,7 +343,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for
 
     fn pass(&self, _: &mut Device, _: usize) {}
 
-    fn contract<D: Rounding, E: M>(
+    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
         device: &mut Device,
         (weight, ()): (&Weight<I, O, R, Chips>, &()),
         register: &Register<I, O, R, Chips>,
@@ -405,7 +387,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
         )
     }
 
-    fn contract<D: Rounding, E: M>(
+    fn contract<D: CommitScalar<Lane = f32> + FetchCast<f32>, E: M>(
         device: &mut Device,
         (weight, offsets): (&Weight<I, O, R, Chips>, &Offsets<I, O, R, Chips>),
         register: &Register<I, O, R, Chips>,
@@ -425,7 +407,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
 }
 
 /// Rows a projection writes: row-major, or head-major as heads of `H` features.
-pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Store<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     /// Capacity in rows of the backing storage.
     type Envelope: AxisName;
 
@@ -442,7 +424,7 @@ pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: Axis
 }
 
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
-    Sink<D, I, O, R, Chips> for HbmTensor<D, Chips, m![R, O]>
+    Store<D, I, O, R, Chips> for HbmTensor<D, Chips, m![R, O]>
 {
     type Envelope = R;
     type Order = Rows<I, O, R>;
@@ -466,7 +448,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<D, I, O, R, Chips, H> Sink<D, I, O, R, Chips>
+impl<D, I, O, R, Chips, H> Store<D, I, O, R, Chips>
     for HbmTensor<D, Chips, m![O / ({ Symbol<H> }), R, O % ({ Symbol<H> })]>
 where
     D: MaterializableScalar,
@@ -523,11 +505,11 @@ pub(crate) fn project<I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T>(
     R: AxisName,
     Chips: M,
     Bias: Offset<I, O, R, Chips>,
-    Out: Rounding,
+    Out: CommitScalar<Lane = f32> + FetchCast<f32>,
     SourceOrder: M,
     SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    T: Sink<Out, I, O, R, Chips, Order = SinkOrder>,
+    S: Load<I, O, R, Chips, Order = SourceOrder>,
+    T: Store<Out, I, O, R, Chips, Order = SinkOrder>,
 {
     for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
         project_pass(
@@ -610,23 +592,23 @@ pub(crate) fn project_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: 
 }
 
 /// Weight pass `pass` over every block of `rows`, each block's result through `store`.
-fn project_pass<I, O, R, Chips, Bias, D, SourceOrder, SinkOrder, S, Store>(
+fn project_pass<I, O, R, Chips, Bias, D, SourceOrder, SinkOrder, S, Write>(
     device: &mut Device,
     (weight, bias): (&HbmTensor<bf16, Chips, m![O, I]>, &Bias),
     rows: &S,
     pass: usize,
-    mut store: Store,
+    mut store: Write,
 ) where
     I: AxisName,
     O: AxisName,
     R: AxisName,
     Chips: M,
     Bias: Offset<I, O, R, Chips>,
-    D: Rounding,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     SourceOrder: M,
     SinkOrder: M,
-    S: Source<I, O, R, Chips, Order = SourceOrder>,
-    Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
+    S: Load<I, O, R, Chips, Order = SourceOrder>,
+    Write: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
 {
     let fill = |device: &mut Device, in_dm: &InDm<I, O, R, Chips, SourceOrder>| {
         contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
@@ -674,7 +656,7 @@ fn contract<
     O: AxisName,
     R: AxisName,
     Chips: M,
-    D: Rounding,
+    D: CommitScalar<Lane = f32> + FetchCast<f32>,
     E: M,
     F,
     Reduced: M,
@@ -731,7 +713,10 @@ fn contract<
                 Packets<
                     Folded<I, O, R>,
                     m![{ B<R> } % 8],
-                    Turned<D::Grouped<I, O, R>, D::Packet<O>>,
+                    Turned<
+                        m![O % ({ Nr<I, O, R> }) / ({ Packed<D> }), { B<R> } % 8],
+                        m![O % ({ Packed<D> })],
+                    >,
                 >,
             >,
         >::then(LaneMode::Interleaved, f),

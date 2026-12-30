@@ -1,6 +1,6 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
-use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
+use super::{InDm, KeptOutputs, LiveProjection, Load, PassOutputs, Result, RowBlock, Rows, Store};
 use crate::kernels::linear::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
@@ -15,11 +15,11 @@ type BlockedPanel<W, H, T, C> = HbmTensor<bf16, C, FeatureBlock<W, H, T>>;
 pub(crate) type PromptRows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type RowPanel<T, W, C> = HbmTensor<bf16, C, m![T, W]>;
 
-impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C>
+impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Load<I, O, T, C>
     for FeaturePanels<I, H, R, T, C>
 {
     type Envelope = R;
-    type Order = <BlockedPanel<I, H, T, C> as Source<I, O, T, C>>::Order;
+    type Order = <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::Order;
 
     fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
@@ -29,7 +29,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sour
                 .tile::<m![{ N<R, T> }], 1, m![{ N<R, T> } = 1 # ({ N<R, T> }), { FeatureBlock<I, H, T> }]>(panel)
                 .alias()
         };
-        <BlockedPanel<I, H, T, C> as Source<I, O, T, C>>::to_dm(&input, device, 0, landed);
+        <BlockedPanel<I, H, T, C> as Load<I, O, T, C>>::to_dm(&input, device, 0, landed);
     }
 }
 
@@ -42,15 +42,15 @@ pub(crate) struct Output<'a, R: AxisName, O: AxisName, T: AxisName, C: M>(
     core::marker::PhantomData<T>,
 );
 
-impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C>
+impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Load<I, O, T, C>
     for Input<'_, R, I, T, C>
 {
     type Envelope = R;
-    type Order = <RowPanel<T, I, C> as Source<I, O, T, C>>::Order;
+    type Order = <RowPanel<T, I, C> as Load<I, O, T, C>>::Order;
 
     fn to_dm(&self, device: &mut Device, panel: usize, landed: &mut InDm<I, O, T, C, Self::Order>) {
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
-        <RowPanel<T, I, C> as Source<I, O, T, C>>::to_dm(
+        <RowPanel<T, I, C> as Load<I, O, T, C>>::to_dm(
             &read::<R, T, _, _, _>(self.0, panel),
             device,
             0,
@@ -59,7 +59,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Source<I, O, T, C
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
+impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Store<bf16, I, O, T, C>
     for Output<'_, R, O, T, C>
 {
     type Envelope = R;
@@ -89,7 +89,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, 
 }
 
 /// Store a pass's slice-local feature groups contiguously across the rows.
-impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
+impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Store<bf16, I, O, T, C>
     for FeaturePanels<O, H, R, T, C>
 {
     type Envelope = R;
@@ -144,11 +144,11 @@ struct HeadOutput<'a, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M>(
     &'a mut FeaturePanels<O, H, R, T, C>,
 );
 
-impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, T, C>
+impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Store<bf16, I, O, T, C>
     for HeadOutput<'_, O, H, R, T, C>
 {
     type Envelope = R;
-    type Order = <BlockedPanel<O, H, T, C> as Sink<bf16, I, O, T, C>>::Order;
+    type Order = <BlockedPanel<O, H, T, C> as Store<bf16, I, O, T, C>>::Order;
 
     fn store(
         &mut self,
@@ -205,7 +205,7 @@ where
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C, Envelope = R>,
+    X: Load<I, O, T, C, Envelope = R>,
 {
     let mut output = FeaturePanels::<O, H, R, T, C>::new();
     project(device, weight, input, work, &mut HeadOutput(&mut output));
@@ -218,7 +218,7 @@ pub(crate) fn linear_from<
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C, Envelope = R>,
+    X: Load<I, O, T, C, Envelope = R>,
 >(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
@@ -248,8 +248,8 @@ fn project<I, O, R, T, C, X, Y>(
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C, Envelope = R>,
-    Y: Sink<bf16, I, O, T, C, Envelope = R>,
+    X: Load<I, O, T, C, Envelope = R>,
+    Y: Store<bf16, I, O, T, C, Envelope = R>,
 {
     LiveProjection::<I, O, T, C, ()>::new(weight, &()).prefix::<bf16, _, _, _, _, _>(
         device,
@@ -265,7 +265,7 @@ pub(crate) fn swiglu<
     R: AxisName,
     T: AxisName,
     C: M,
-    X: Source<I, O, T, C, Envelope = R>,
+    X: Load<I, O, T, C, Envelope = R>,
 >(
     device: &mut Device,
     gate: &HbmTensor<bf16, C, m![O, I]>,
