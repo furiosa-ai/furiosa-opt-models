@@ -17,12 +17,12 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Partition an ordered paged batch through `spec`, without Python `Sequence` or `Table` objects.
 /// Each tuple holds the appended token count, cached token count and block IDs of each cache.
-/// This private Python composition bridge delegates every partition rule to Rust `Spec.partition`.
+/// This Python composition bridge delegates every partition rule to Rust `Spec.partition`.
 ///
 /// Raises:
 ///     ValueError: A token count, row limit or cache table is invalid.
 ///     OverflowError: A count or block ID is outside its unsigned integer type.
-#[gen_stub_pyfunction(module = "furiosa_opt_models._common")]
+#[gen_stub_pyfunction(module = "furiosa_opt_models.common")]
 #[pyfunction]
 #[gen_stub(override_return_type(type_repr = "list[range]"))]
 fn partition_paged<'py>(

@@ -378,7 +378,7 @@ mod tests {
             decoder::cache::register(&cache).unwrap();
             module.add_submodule(&cache).unwrap();
             scope.set_item("decoder", module).unwrap();
-            let common = PyModule::new(py, "_common").unwrap();
+            let common = PyModule::new(py, "common").unwrap();
             crate::common::register(&common).unwrap();
             scope.set_item("common", common).unwrap();
             let classes = [
