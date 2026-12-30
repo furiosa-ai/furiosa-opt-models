@@ -121,6 +121,8 @@ impl<I: AxisName, O: AxisName> AxisName for Slab<I, O> {
 
 type Inputs<I, O> = m![I % ({ Symbol<Panel<I, O>> })];
 type Blocks<I, O> = m![I % ({ Symbol<Panel<I, O>> }) / 128];
+/// The pairs of blocks whose scales a panel reads as one run each.
+type Pairs<I, O> = m![I % ({ Symbol<Panel<I, O>> }) / 256];
 type Outputs<I, O> = m![O % ({ Symbol<Owned<I, O>> })];
 type Slabs<I, O> = m![O % ({ Symbol<Owned<I, O>> }) / ({ Symbol<Slab<I, O>> })];
 type Carried<I, O> = m![O % ({ Symbol<Slab<I, O>> })];
@@ -211,9 +213,8 @@ pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
             device,
             codes.view(),
         );
-    let scales = scales.view().relabel::<Chip, m![O / 4, I / 128]>();
     let scales = contramap::<
-        Sliced<f32, I, O, m![{ Outputs<I, O> } / 4, { Blocks<I, O> }]>,
+        Sliced<f32, I, O, m![{ Pairs<I, O> }, { Outputs<I, O> } / 4, I % 256 / 128]>,
         { Transport::Tdma },
         (),
         _,
@@ -239,9 +240,10 @@ pub(crate) fn project_live<I: AxisName, O: AxisName, R: AxisName>(
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 scales.view().tile::<Slabs<I, O>, 1, m![
+                    { Pairs<I, O> },
                     { Slabs<I, O> } = 1 # ({ Slabs<I, O> }),
                     { Carried<I, O> } / 4,
-                    { Blocks<I, O> }
+                    I % 256 / 128
                 ]>(slab),
             );
         contract(

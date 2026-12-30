@@ -12,7 +12,6 @@
 use std::iter;
 use std::sync::Arc;
 
-use furiosa_opt_kernels::tensor::quantization::Blocks;
 pub use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::*;
 
@@ -98,16 +97,14 @@ impl Finite {
     }
 }
 
-/// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form `BlockScales`:
-/// each block row once per four output rows, each input half's blocks padded to an even count.
+/// A checkpoint's `[out / 128, in / 128]` block scales `grid` in the device form `BlockScales`: a pair
+/// of input blocks after another, each block row once per four output rows.
 pub(crate) fn fp8_block_layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
-    let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
-    (0..Out::SIZE / 4)
-        .flat_map(|tile| (0..2 * padded).map(move |at| (tile, at / padded, at % padded)))
-        .map(|(tile, side, block)| match block < half {
-            true => grid[tile * 4 / GROUP * (2 * half) + side * half + block],
-            false => 0.0,
-        })
+    let blocks = In::SIZE / GROUP;
+    (0..blocks / 2)
+        .flat_map(|pair| (0..Out::SIZE / 4).map(move |tile| (pair, tile)))
+        .flat_map(|(pair, tile)| [0, 1].map(|block| tile * 4 / GROUP * blocks + 2 * pair + block))
+        .map(|at| grid[at])
         .collect()
 }
 

@@ -9,7 +9,7 @@ use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::ve::{Dense, Packets};
 use crate::primitives::reduce::Along;
 use crate::primitives::{Contract, Map, Reduce, Transport, contract, contramap, map, reduce};
-use crate::tensor::quantization::{BlockScales, Blocks, Quantization};
+use crate::tensor::quantization::{BlockScales, Quantization};
 use furiosa_opt_std::prelude::*;
 
 axes![
@@ -31,8 +31,6 @@ type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tiles<O> = m![O % ({ Block<O> }) / 4];
 /// The 128-input blocks of the input half a slice holds.
 type Half<I> = m![I % (I / 2) / 128];
-/// A half's blocks, padded as the weight scales store them.
-type Padded<I> = m![{ Half<I> } # ({ Symbol<Blocks<I>> })];
 
 type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I / 2)]>;
 type Grouped<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, Group]>;
@@ -60,7 +58,8 @@ pub(crate) fn row<I: AxisName, O: AxisName, Chips: M + 'static>(
         assert!(
             I::SIZE > 0
                     && O::SIZE > 0
-                    && I::SIZE.is_multiple_of(2 * GROUP)
+                    // Each half holds whole pairs of blocks, as the weight scales store them.
+                    && I::SIZE.is_multiple_of(4 * GROUP)
                     && O::SIZE.is_multiple_of(256)
                     // The activation and weight scales of a half share one slice's VRF.
                     && 2 * (I::SIZE / (2 * GROUP)) * 32 <= VRF
@@ -107,18 +106,12 @@ pub(crate) fn row<I: AxisName, O: AxisName, Chips: M + 'static>(
             device,
             quantized.view(),
         );
-    // SAFETY: an output block and its tiles split the outputs in order.
-    let weight_scale = unsafe {
-        weight_scales.view().reshape::<Chips, m![
-            O / ({ Block<O> }), { Tiles<O> }, I / (I / 2), { Padded<I> }
-        ]>()
-    };
     let weight_scale = contramap::<
-        DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Tiles<O> }, { Padded<I> }]>,
+        DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Tiles<O> }, { Half<I> }]>,
         { Transport::Tdma },
         (),
         _,
-    >(device, weight_scale);
+    >(device, weight_scales);
     let mut halves: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![O % ({ Block<O> }), 1 # 8]> =
         DmTensor::new();
     for tile in 0..(O::SIZE / 256) {
@@ -137,7 +130,7 @@ pub(crate) fn row<I: AxisName, O: AxisName, Chips: M + 'static>(
             contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                 device,
                 weight_scale.view().tile::<Tiles<O>, 1, m![
-                    { Tiles<O> } = 1 # ({ Tiles<O> }), { Padded<I> }
+                    { Tiles<O> } = 1 # ({ Tiles<O> }), { Half<I> }
                 ]>(tile),
             );
         // The two scale products sit in one vector chain with the block sum; the halves add up
@@ -252,12 +245,11 @@ pub(super) mod tests {
     }
 
     pub(in super::super) fn layout<In: AxisName, Out: AxisName>(grid: &[f32]) -> Vec<f32> {
-        let (half, padded) = (In::SIZE / (2 * GROUP), Blocks::<In>::SIZE);
-        (0..Out::SIZE / 4)
-            .flat_map(|tile| (0..2 * padded).map(move |at| (tile, at / padded, at % padded)))
-            .map(|(tile, side, block)| match block < half {
-                true => grid[tile * 4 / GROUP * (2 * half) + side * half + block],
-                false => 0.0,
+        let blocks = In::SIZE / GROUP;
+        (0..blocks / 2)
+            .flat_map(|pair| (0..Out::SIZE / 4).map(move |tile| (pair, tile)))
+            .flat_map(|(pair, tile)| {
+                [0, 1].map(|block| grid[tile * 4 / GROUP * blocks + 2 * pair + block])
             })
             .collect()
     }

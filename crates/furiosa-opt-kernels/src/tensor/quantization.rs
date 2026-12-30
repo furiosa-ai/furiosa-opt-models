@@ -161,23 +161,10 @@ pub type Shape<In, Out> = PhantomData<fn() -> (In, Out)>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Transfer)]
 pub struct Cancelled;
 
-/// One FP32 weight scale per four output rows and `GROUP` inputs, in [output, input] order, with
-/// the blocks of each input half padded to an even count: a checkpoint's block scale repeats over
-/// the four-row tiles of its block.
-pub type BlockScales<In, Out, const GROUP: usize = 128> = m![
-    Out / 4,
-    In / (In / 2),
-    In % (In / 2) / { GROUP } # ({ Symbol<Blocks<In, GROUP>> })
-];
-
-/// The `GROUP`-input blocks of one input half, padded to an even count so that a row of FP32
-/// scales fills whole 8-byte SRAM words.
-pub struct Blocks<In, const GROUP: usize = 128>(PhantomData<In>);
-
-impl<In: AxisName, const GROUP: usize> AxisName for Blocks<In, GROUP> {
-    const NAME: Ident = Ident::new("Blocks");
-    const SIZE: usize = (In::SIZE / (2 * GROUP)).next_multiple_of(2);
-}
+/// One FP32 weight scale per four output rows and 128 inputs, two blocks of inputs after another: a
+/// slice that multiplies a panel of inputs reads its scales as one run, and a row of a pair fills an
+/// 8-byte SRAM word. A checkpoint's block scale repeats over the four-row tiles of its block.
+pub type BlockScales<In, Out> = m![In / 256, Out / 4, In % 256 / 128];
 
 /// One scale for each `GROUP` consecutive inputs of an output row.
 pub type GroupScales<In, Out, const GROUP: usize = 16> = m![Out, In / { GROUP }];
