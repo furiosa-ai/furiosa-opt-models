@@ -25,13 +25,8 @@ type ValueTile<Head, P> = m![{ PanelOf<P> }, Cache % 16, Head % 16];
 type Keys<P> = m![{ Symbol<<P as Panel>::Keys> }];
 type PanelCount<P, W> = m![{ Symbol<<P as Panel>::Count<W>> }];
 type Tiles<T> = m![{ Symbol<T> }];
-pub(crate) type Group<KvHeads, Groups, Head, T> = DmTensor<
-    bf16,
-    Chip,
-    Cluster<KvHeads>,
-    Slice<KvHeads, Groups>,
-    m![{ Tiles<T> }, Rows % 8, Head],
->;
+pub(crate) type Group<KvHeads, Groups, Head, T> =
+    DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Tiles<T> }, Row % 8, Head]>;
 
 pub(crate) type InDm<KvHeads, Head, P> = DmTensor<
     bf16,
@@ -53,7 +48,7 @@ pub(crate) type Keyed<KvHeads, Groups, P, T> = DmTensor<
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ Tiles<T> }, Rows % 8, { Keys<P> }],
+    m![{ Tiles<T> }, Row % 8, { Keys<P> }],
 >;
 
 /// Each of `T` tiles' scaled scores over a `P`-wide block, one row of 128 keys per panel, in F32
@@ -63,7 +58,7 @@ pub(crate) type PanelScores<KvHeads, Groups, P, T> = DmTensor<
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ Tiles<T> }, Rows % 8, { Panels<P> }, Cache],
+    m![{ Tiles<T> }, Row % 8, { Panels<P> }, Cache],
 >;
 /// Each of `T` tiles' weighted values of every panel of a `P`-wide block.
 pub(crate) type Partials<KvHeads, Groups, Head, P, T> = DmTensor<
@@ -71,7 +66,7 @@ pub(crate) type Partials<KvHeads, Groups, Head, P, T> = DmTensor<
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
+    m![{ Tiles<T> }, { Panels<P> }, Row % 8, Head],
 >;
 
 /// The score windows of a `P`-wide block: its 512-key windows, or the block when it is narrower.
@@ -137,7 +132,7 @@ type Weighted<KvHeads, Groups, Head, T> = DmTensor<
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ Tiles<T> }, Span128, Rows % 8, Head],
+    m![{ Tiles<T> }, Span128, Row % 8, Head],
 >;
 
 /// The partial last panel's key mask: tagged where a key lies at or past the committed history.
@@ -296,7 +291,7 @@ fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Tiles<T> }, Rows % 8, { Keys<P::Window> }],
+            m![{ Tiles<T> }, Row % 8, { Keys<P::Window> }],
         >()
         };
         #[unroll]
@@ -311,11 +306,11 @@ fn probabilities<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
             );
             // SAFETY: a window's keys are consecutive in each row, the windows in key order.
             let slot = unsafe { probabilities.view_mut().reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                        m![{ Tiles<T> }, Rows % 8, { Windowed<P> }, { Keys<P::Window> }]>() }
+                        m![{ Tiles<T> }, Row % 8, { Windowed<P> }, { Keys<P::Window> }]>() }
                     .tile::<m![{ Symbol<T> }], 1,
-                        m![{ TileSlot<T> }, Rows % 8, { Windowed<P> }, { Keys<P::Window> }]>(t)
+                        m![{ TileSlot<T> }, Row % 8, { Windowed<P> }, { Keys<P::Window> }]>(t)
                     .tile::<Windowed<P>, 1,
-                        m![{ TileSlot<T> }, Rows % 8, { WindowSlot<P> }, { Keys<P::Window> }]>(w);
+                        m![{ TileSlot<T> }, Row % 8, { WindowSlot<P> }, { Keys<P::Window> }]>(w);
             panel::exponents(context, (rows.clone(), &top), slot, t);
         }
     }
@@ -361,15 +356,15 @@ pub(crate) fn totals<P: Panel, KvHeads: AxisName, Groups: AxisName, T: AxisName>
             { Transport::Direct(Tu::Main) },
             Nest<
                 Packets<
-                    m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32, { Keys<P> } % 32 / 16],
+                    m![{ Tiles<T> }, Row % 8, { Keys<P> } / 32, { Keys<P> } % 32 / 16],
                     m![{ Keys<P> } % 16],
                     m![{ Keys<P> } % 16],
-                    m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32],
+                    m![{ Tiles<T> }, Row % 8, { Keys<P> } / 32],
                     m![{ Keys<P> } % 32],
                 >,
-                Packets<m![{ Tiles<T> }, Rows % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>,
-                Packets<m![{ Tiles<T> }, Rows % 8], m![1]>,
-                Packets<m![{ Tiles<T> }, Rows % 8], m![1 # 8]>,
+                Packets<m![{ Tiles<T> }, Row % 8, { Keys<P> } / 32], m![{ Keys<P> } % 32]>,
+                Packets<m![{ Tiles<T> }, Row % 8], m![1]>,
+                Packets<m![{ Tiles<T> }, Row % 8], m![1 # 8]>,
             >,
         >::then(LaneMode::Sequential, |x| x.plain()),
         (probabilities.view(), &ones, total.view_mut()),
@@ -546,27 +541,27 @@ pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: 
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Tiles<T> }, Rows % 8, Span1024, Cache],
+        m![{ Tiles<T> }, Row % 8, Span1024, Cache],
     >()
     };
     // Two rows of 16 keys a packet: the fetch reads 32 contiguous bytes a row, as fast as the
     // DPE consumes them, where 8-key pieces halve the rate.
     type Pairs<T> = Packets<
-        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Rows % 2],
+        m![{ Tiles<T> }, Row % 8 / 2, Span1024, Cache / 16, Row % 2],
         m![Cache % 16],
         m![Cache % 16],
-        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16],
-        m![Rows % 2, Cache % 16],
+        m![{ Tiles<T> }, Row % 8 / 2, Span1024, Cache / 16],
+        m![Row % 2, Cache % 16],
     >;
     type Products<Head, T> = Packets<
-        m![{ Tiles<T> }, Rows % 8 / 2, Span1024, Cache / 16, Head % 16 / 8],
-        m![Rows % 2, Cache % 16],
+        m![{ Tiles<T> }, Row % 8 / 2, Span1024, Cache / 16, Head % 16 / 8],
+        m![Row % 2, Cache % 16],
     >;
-    type Added<Head, T> = Packets<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8], m![Rows % 2]>;
+    type Added<Head, T> = Packets<m![{ Tiles<T> }, Row % 8 / 2, Head % 16 / 8], m![Row % 2]>;
     type Sums<Head, T> = Packets<
-        m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 8, Head % 8],
-        m![Rows % 2 # 8],
-        Turned<m![{ Tiles<T> }, Rows % 8 / 2, Head % 16 / 2, Rows % 2], m![Head % 2]>,
+        m![{ Tiles<T> }, Row % 8 / 2, Head % 16 / 8, Head % 8],
+        m![Row % 2 # 8],
+        Turned<m![{ Tiles<T> }, Row % 8 / 2, Head % 16 / 2, Row % 2], m![Head % 2]>,
     >;
     let mut weighted = Weighted::<KvHeads, Groups, Head, T>::new();
     // Every tile's probabilities over a 1024-key block times the block's head dimensions `d`,
@@ -578,7 +573,7 @@ pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: 
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Tiles<T> }, Rows % 8, Span1024, Cache],
+        m![{ Tiles<T> }, Row % 8, Span1024, Cache],
     >,
                       value: &Dims<KvHeads, Groups, Head>,
                       weighted: &mut Weighted<KvHeads, Groups, Head, T>,
@@ -591,7 +586,7 @@ pub(crate) fn fold_wide<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: 
                     probabilities.clone(),
                     value,
                     weighted.view_mut().tile::<m![Head / 16], 1,
-                        m![{ Tiles<T> }, Span128, Rows % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d),
+                        m![{ Tiles<T> }, Span128, Row % 8, Head / 16 = 1 #{!} 8, Head % 16]>(d),
                 ));
     };
     #[unroll]
@@ -633,7 +628,7 @@ pub(crate) fn score<
         key,
         scores
             .view_mut()
-            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Rows % 8, { PanelSlot<P> }, Cache]>(s),
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Row % 8, { PanelSlot<P> }, Cache]>(s),
     );
 }
 
@@ -659,19 +654,19 @@ pub(crate) fn score_tiles<
             { Transport::Direct(Tu::Main) },
             Nest<
                 Packets<
-                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Rows % 2],
+                    m![{ Tiles<T> }, Row % 8 / 2, Cache / 8 % 8, Head / 16, Row % 2],
                     m![Head % 16],
                     m![Head % 16],
-                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16],
-                    m![Rows % 2, Head % 16],
+                    m![{ Tiles<T> }, Row % 8 / 2, Cache / 8 % 8, Head / 16],
+                    m![Row % 2, Head % 16],
                 >,
                 Packets<
-                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
-                    m![Rows % 2, Head % 16],
+                    m![{ Tiles<T> }, Row % 8 / 2, Cache / 8 % 8, Head / 16, Cache / 64],
+                    m![Row % 2, Head % 16],
                 >,
-                Packets<m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64], m![Rows % 2]>,
+                Packets<m![{ Tiles<T> }, Row % 8 / 2, Cache / 8 % 8, Cache / 64], m![Row % 2]>,
                 Packets<
-                    m![{ Tiles<T> }, Rows % 8 / 2, Cache / 8 % 8, Cache / 64, Rows % 2],
+                    m![{ Tiles<T> }, Row % 8 / 2, Cache / 8 % 8, Cache / 64, Row % 2],
                     m![Cache % 8],
                 >,
             >,
@@ -691,7 +686,7 @@ pub(crate) fn weigh<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisNam
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Tiles<T> }, Rows % 8, { Panels<P> }, Cache],
+        m![{ Tiles<T> }, Row % 8, { Panels<P> }, Cache],
     >,
     value: &fresh::Values<KvHeads, Groups, Head>,
     partials: &mut DmTensor<
@@ -699,7 +694,7 @@ pub(crate) fn weigh<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisNam
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Tiles<T> }, { Panels<P> }, Rows % 8, Head],
+        m![{ Tiles<T> }, { Panels<P> }, Row % 8, Head],
     >,
     s: usize,
 ) {
@@ -707,11 +702,11 @@ pub(crate) fn weigh<P: Panel, KvHeads: AxisName, Groups: AxisName, Head: AxisNam
         context,
         probabilities
             .clone()
-            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Rows % 8, { PanelOf<P> }, Cache]>(s),
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, Row % 8, { PanelOf<P> }, Cache]>(s),
         value,
         partials
             .view_mut()
-            .tile::<Panels<P>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Rows % 8, Head]>(s),
+            .tile::<Panels<P>, 1, m![{ Tiles<T> }, { PanelSlot<P> }, Row % 8, Head]>(s),
     );
 }
 
@@ -737,21 +732,21 @@ pub(crate) fn weigh_tiles<
             { Transport::Direct(Tu::Main) },
             Nest<
                 Packets<
-                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
-                    m![Rows % 4 / 2, Cache % 8],
-                    m![Rows % 4 / 2, Cache % 8],
-                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8],
-                    m![Rows % 8 / 2, Cache % 8],
+                    m![{ Tiles<T> }, Row % 2, Head / 32, Cache / 8, Row % 8 / 4],
+                    m![Row % 4 / 2, Cache % 8],
+                    m![Row % 4 / 2, Cache % 8],
+                    m![{ Tiles<T> }, Row % 2, Head / 32, Cache / 8],
+                    m![Row % 8 / 2, Cache % 8],
                 >,
                 Packets<
-                    m![{ Tiles<T> }, Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
-                    m![Rows % 8 / 2, Cache % 8],
+                    m![{ Tiles<T> }, Row % 2, Head / 32, Cache / 8, Head % 32 / 8],
+                    m![Row % 8 / 2, Cache % 8],
                 >,
-                Packets<m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8], m![Rows % 8 / 2]>,
+                Packets<m![{ Tiles<T> }, Row % 2, Head / 32, Head % 32 / 8], m![Row % 8 / 2]>,
                 Packets<
-                    m![{ Tiles<T> }, Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
-                    m![Rows % 8 / 2 # 8],
-                    Turned<m![{ Tiles<T> }, Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2]>,
+                    m![{ Tiles<T> }, Row % 2, Head / 32, Head % 32 / 8, Head % 8],
+                    m![Row % 8 / 2 # 8],
+                    Turned<m![{ Tiles<T> }, Row % 2, Head / 2, Row % 8 / 2], m![Head % 2]>,
                 >,
             >,
         >::then(LaneMode::Sequential, |x| x.plain()),
@@ -816,11 +811,11 @@ pub(crate) fn mask_scores<KvHeads: AxisName, Groups: AxisName>(
             (
                 scores
                     .view()
-                    .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 # 8, Cache]>(row),
+                    .tile::<m![Row % 8], 1, m![Row % 8 = 1 # 8, Cache]>(row),
                 mask,
                 output
                     .view_mut()
-                    .tile::<m![Rows % 8], 1, m![Rows % 8 = 1 #{!} 8, Cache]>(row),
+                    .tile::<m![Row % 8], 1, m![Row % 8 = 1 #{!} 8, Cache]>(row),
             ),
         );
     }

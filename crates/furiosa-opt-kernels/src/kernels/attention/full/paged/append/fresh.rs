@@ -150,7 +150,7 @@ pub(crate) fn fresh_scores<KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
     key: &Keys<KvHeads, Groups, Head>,
     output: DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
 ) {
-    type Tiles = m![Rows % 8 / 2, Cache / 8 % 8];
+    type Tiles = m![Row % 8 / 2, Cache / 8 % 8];
     contract(
         context,
         Contract::<
@@ -158,15 +158,15 @@ pub(crate) fn fresh_scores<KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
             { Transport::Direct(Tu::Main) },
             Nest<
                 Packets<
-                    m![{ Tiles }, Head / 16, Rows % 2],
+                    m![{ Tiles }, Head / 16, Row % 2],
                     m![Head % 16],
                     m![Head % 16],
                     m![{ Tiles }, Head / 16],
-                    m![Rows % 2, Head % 16],
+                    m![Row % 2, Head % 16],
                 >,
-                Packets<m![{ Tiles }, Head / 16, Cache / 64], m![Rows % 2, Head % 16]>,
-                Packets<m![{ Tiles }, Cache / 64], m![Rows % 2]>,
-                Packets<m![{ Tiles }, Cache / 64, Rows % 2], m![Cache % 8]>,
+                Packets<m![{ Tiles }, Head / 16, Cache / 64], m![Row % 2, Head % 16]>,
+                Packets<m![{ Tiles }, Cache / 64], m![Row % 2]>,
+                Packets<m![{ Tiles }, Cache / 64, Row % 2], m![Cache % 8]>,
             >,
         >::then(LaneMode::Interleaved, |x| {
             x.plain().narrow().mul(attention.scale).widen()
@@ -308,8 +308,8 @@ pub(crate) fn cut<KvHeads: AxisName, Head: AxisName, V: M>(
         _,
     >(
         context,
-        unsafe { causal.view().reshape::<Chip, m![Rows, Cache]>() }
-            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Cache]>(last),
+        unsafe { causal.view().reshape::<Chip, m![Row, Cache]>() }
+            .tile::<m![Row], 1, m![Row = 1 # Row, Cache]>(last),
     );
     let distance: history::Distance<KvHeads> = map(
         &mut *context,

@@ -7,29 +7,24 @@ pub(crate) const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
 /// The attended values and the log-sum-exp of `T` query tiles, one tile per step of `T`.
-pub(crate) type Carry<KvHeads, Groups, Head, T> = DmTensor<
-    f32,
-    Chip,
-    Cluster<KvHeads>,
-    Slice<KvHeads, Groups>,
-    m![{ Symbol<T> }, Rows % 8, Head],
->;
+pub(crate) type Carry<KvHeads, Groups, Head, T> =
+    DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ Symbol<T> }, Row % 8, Head]>;
 pub(crate) type Running<KvHeads, Groups, T> = DmTensor<
     f32,
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ Symbol<T> }, Rows % 8, 1 # 8],
+    m![{ Symbol<T> }, Row % 8, 1 # 8],
 >;
 
 /// The weighted values of `S` panels of a tile, summed in every lane.
 type PanelSum<KvHeads, Groups, Head, S> = Reduce<
     { ReduceOp::Sum },
-    DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Head]>,
+    DmTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]>,
     Down<
         S,
-        Packets<m![Rows % 8, Head / 8, { Symbol<S> }], m![Head % 8]>,
-        m![Rows % 8, Head / 8],
+        Packets<m![Row % 8, Head / 8, { Symbol<S> }], m![Head % 8]>,
+        m![Row % 8, Head / 8],
         m![Head % 8],
     >,
 >;
@@ -64,13 +59,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, E: M>
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Rows % 8, { E }],
+        m![{ Symbol<T> }, Row % 8, { E }],
     >
 {
-    type Group = m![{ Symbol<T> }, Rows % 8, { E }];
-    type GroupSlot = m![{ Symbol<T> }, Rows % 8, { E }];
-    type Tile = m![{ TileOf<T> }, Rows % 8, { E }];
-    type TileSlot = m![{ TileSlot<T> }, Rows % 8, { E }];
+    type Group = m![{ Symbol<T> }, Row % 8, { E }];
+    type GroupSlot = m![{ Symbol<T> }, Row % 8, { E }];
+    type Tile = m![{ TileOf<T> }, Row % 8, { E }];
+    type TileSlot = m![{ TileSlot<T> }, Row % 8, { E }];
     fn group(
         &self,
     ) -> DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Self::Group> {
@@ -165,7 +160,7 @@ pub(crate) fn merge<
     );
     let top: Scalar<KvHeads, Groups> = map(
         context,
-        Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Rows % 8], m![1 # 8]>>::on(|x| x.max(&held)),
+        Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8], m![1 # 8]>>::on(|x| x.max(&held)),
         lse.clone(),
     );
     let old_mass = shift(
@@ -184,7 +179,7 @@ pub(crate) fn merge<
     );
     zip_with(
         context,
-        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, 1 # 8]>>::eights(|x, top| {
+        ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, 1 # 8]>>::eights(|x, top| {
             x.plain().first().ln().add(top).pad()
         }),
         (
@@ -199,7 +194,7 @@ pub(crate) fn merge<
     let share = |context: &mut Device, mass: &Local<KvHeads, Groups>| -> Scalar<KvHeads, Groups> {
         map(
             context,
-            Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Rows % 8], m![1 # 8]>>::on(|x| {
+            Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8], m![1 # 8]>>::on(|x| {
                 x.first().div(&divisor).pad()
             }),
             mass.view(),
@@ -215,14 +210,14 @@ pub(crate) fn merge<
     );
     let new_share = share(context, &new_mass);
     let new_value = rescale::<Head, _, _, _>(context, partial, &new_share);
-    let value: VrfTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Head]> =
+    let value: VrfTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]> =
         contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             context,
             new_value.view(),
         );
     zip_with(
         context,
-        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, Head]>>::eights(|x, value| {
+        ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, Head]>>::eights(|x, value| {
             x.plain().plus(value)
         }),
         (
@@ -252,11 +247,11 @@ pub(crate) fn seed<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, { Symbol<S> }, Rows % 8, Head],
+        m![{ Symbol<T> }, { Symbol<S> }, Row % 8, Head],
     >,
     total: &Running<KvHeads, Groups, T>,
 ) {
-    type Panels<Head, T, S> = m![{ TileOf<T> }, { Symbol<S> }, Rows % 8, Head];
+    type Panels<Head, T, S> = m![{ TileOf<T> }, { Symbol<S> }, Row % 8, Head];
     #[unroll]
     for t in 0..T::SIZE {
         let total = operand(
@@ -297,7 +292,7 @@ pub(crate) fn seed_prefix<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, { Symbol<W> }, Rows % 8, Head],
+        m![{ Symbol<T> }, { Symbol<W> }, Row % 8, Head],
     >,
     total: &Running<KvHeads, Groups, T>,
     t: usize,
@@ -311,10 +306,10 @@ pub(crate) fn seed_prefix<
     // SAFETY: the first S panels keep their positions in the tile's W-panel footprint.
     let panels = unsafe {
         partials.view()
-            .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, { Symbol<W> }, Rows % 8, Head]>(t)
+            .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, { Symbol<W> }, Row % 8, Head]>(t)
             .tile::<m![{ Symbol<W> }], PANELS,
-                m![{ TileOf<T> }, { Symbol<W> } = { PANELS } # ({ Symbol<W> }), Rows % 8, Head]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                m![{ TileOf<T> }, { Symbol<S> } # ({ Symbol<W> }), Rows % 8, Head]>()
+                m![{ TileOf<T> }, { Symbol<W> } = { PANELS } # ({ Symbol<W> }), Row % 8, Head]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
+                m![{ TileOf<T> }, { Symbol<S> } # ({ Symbol<W> }), Row % 8, Head]>()
     };
     reduce(
         context,
@@ -341,17 +336,17 @@ pub(crate) fn absorb<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, { Symbol<S> }, Rows % 8, Head],
+        m![{ Symbol<T> }, { Symbol<S> }, Row % 8, Head],
     >,
     total: &Running<KvHeads, Groups, T>,
 ) {
-    type Panels<Head, T, S> = m![{ TileOf<T> }, { Symbol<S> }, Rows % 8, Head];
+    type Panels<Head, T, S> = m![{ TileOf<T> }, { Symbol<S> }, Row % 8, Head];
     let held: VrfTensor<
         f32,
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Rows % 8, 1 # 8],
+        m![{ Symbol<T> }, Row % 8, 1 # 8],
     > = contramap::<VrfTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
         context,
         running.group(),
@@ -363,7 +358,7 @@ pub(crate) fn absorb<
     );
     zip_with(
         context,
-        ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<T> }, Rows % 8, 1 # 8]>>::eights(|x, held| {
+        ZipWith::<DmTensor<f32, _, _, _, m![{ Symbol<T> }, Row % 8, 1 # 8]>>::eights(|x, held| {
             x.plain().first().ln().add(held).pad()
         }),
         (mass.view(), &held, running.group_mut()),
@@ -382,19 +377,14 @@ pub(crate) fn absorb<
             kept.view()
                 .tile::<m![{ Symbol<T> }], 1, TileStatistic<T>>(t),
         );
-        let old: VrfTensor<
-            f32,
-            Chip,
-            Cluster<KvHeads>,
-            Slice<KvHeads, Groups>,
-            m![Rows % 8, Head],
-        > = map(
-            context,
-            Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Rows % 8, Head / 8], m![Head % 8]>>::on(
-                |x| x.narrow().mul(&kept).widen(),
-            ),
-            carry.tile(t),
-        );
+        let old: VrfTensor<f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, Head]> =
+            map(
+                context,
+                Map::<VrfTensor<f32, _, _, _, _>, Packets<m![Row % 8, Head / 8], m![Head % 8]>>::on(
+                    |x| x.narrow().mul(&kept).widen(),
+                ),
+                carry.tile(t),
+            );
         let divisor = operand(
             context,
             mass.view()

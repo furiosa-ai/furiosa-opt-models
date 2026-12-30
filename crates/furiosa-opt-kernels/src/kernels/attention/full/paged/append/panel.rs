@@ -20,10 +20,10 @@ pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![Rows % 8, { Symbol<K> }],
+        m![Row % 8, { Symbol<K> }],
     >,
 ) -> (
-    DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, { Symbol<K> }]>,
+    DmTensor<bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Row % 8, { Symbol<K> }]>,
     Local<KvHeads, Groups>,
 ) {
     let mut probabilities = DmTensor::new();
@@ -34,7 +34,7 @@ pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![Rows % 8, { Symbol<K> }],
+        m![Row % 8, { Symbol<K> }],
     > = zip_with(
         context,
         ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, maximum| {
@@ -51,7 +51,7 @@ pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
         Reduce::<
             { ReduceOp::Sum },
             Local<KvHeads, Groups>,
-            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+            Along<K, Packets<m![Row % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Row % 8]>,
         >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
         exponent.view(),
     );
@@ -59,7 +59,7 @@ pub(crate) fn normalize<KvHeads: AxisName, Groups: AxisName, K: AxisName>(
     let divisor = state::operand(context, total.view());
     zip_with(
         context,
-        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::on(|x, divisor| {
+        ZipWith::<DmTensor<bf16, _, _, _, m![Row % 8, { Symbol<K> }]>>::on(|x, divisor| {
             x.div(divisor)
         }),
         (exponent.view(), &divisor, probabilities.view_mut()),
@@ -77,7 +77,7 @@ pub(crate) fn mask<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
         >,
         DmTensorView<
             '_,
@@ -85,7 +85,7 @@ pub(crate) fn mask<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
         >,
     ),
     output: &mut DmTensor<
@@ -93,7 +93,7 @@ pub(crate) fn mask<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+        m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
     >,
     t: usize,
 ) {
@@ -103,7 +103,7 @@ pub(crate) fn mask<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![Rows % 8, { Symbol<K> }],
+        m![Row % 8, { Symbol<K> }],
     > = map(
         context,
         Map::<VrfTensor<i4, _, _, _, _>>::tags([
@@ -112,21 +112,21 @@ pub(crate) fn mask<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName
             Cmp::False,
             Cmp::False,
         ]),
-        mask.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t),
+        mask.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
     );
     zip_with(
         context,
-        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(|x, visible| {
+        ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(|x, visible| {
             x.tagged(visible)
                 .and(Branched::imm(state::PRESENT, 0.0f32))
                 .plus(Branched::imm(state::PRESENT, f32::NEG_INFINITY))
         }),
         (
-            scores.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t),
+            scores.tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
             &visible,
             output
                 .view_mut()
-                .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> }]>(t),
+                .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }]>(t),
         ),
     );
 }
@@ -141,7 +141,7 @@ pub(crate) fn maximum<K: AxisName, KvHeads: AxisName, Groups: AxisName, Q: M>(
         Reduce::<
             { ReduceOp::Max },
             Scalar<KvHeads, Groups>,
-            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+            Along<K, Packets<m![Row % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Row % 8]>,
         >::on(|x| x.narrow(), |m| m.pad()),
         scores,
     )
@@ -162,13 +162,13 @@ fn add_total<K: AxisName, KvHeads: AxisName, Groups: AxisName, T: AxisName, Q: M
             Along<
                 K,
                 Packets<
-                    m![Rows % 8, { Symbol<K> } / 8],
+                    m![Row % 8, { Symbol<K> } / 8],
                     m![{ Symbol<K> } % 8],
                     m![{ Symbol<K> } % 8],
-                    m![Rows % 8, { Symbol<K> } / 16],
+                    m![Row % 8, { Symbol<K> } / 16],
                     m![{ Symbol<K> } % 16],
                 >,
-                m![Rows % 8],
+                m![Row % 8],
             >,
         >::on(|x| x.narrow(), |s| s.pad().max(1e-30f32)),
         (
@@ -200,7 +200,7 @@ pub(crate) fn causal_softmax<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<W> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<W> }],
         >,
         DmTensorView<
             '_,
@@ -208,7 +208,7 @@ pub(crate) fn causal_softmax<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<W> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<W> }],
         >,
     ),
     (exponent, total, lse): (
@@ -217,7 +217,7 @@ pub(crate) fn causal_softmax<
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<W> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<W> }],
         >,
         &mut state::Running<KvHeads, Groups, T>,
         DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, L>,
@@ -229,7 +229,7 @@ pub(crate) fn causal_softmax<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![Rows % 8, { Symbol<K> }],
+        m![Row % 8, { Symbol<K> }],
     > = map(
         context,
         Map::<VrfTensor<i4, _, _, _, _>>::tags([
@@ -246,7 +246,7 @@ pub(crate) fn causal_softmax<
         Reduce::<
             { ReduceOp::Max },
             Scalar<KvHeads, Groups>,
-            Along<K, Packets<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Rows % 8]>,
+            Along<K, Packets<m![Row % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>, m![Row % 8]>,
         >::untagged(
             |x| {
                 x.tagged(&visible)
@@ -260,7 +260,7 @@ pub(crate) fn causal_softmax<
     );
     zip_with(
         context,
-        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(
+        ZipWith::<DmTensor<bf16, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(
             |x, (visible, top)| {
                 x.tagged(visible)
                     .and(Branched::imm(state::PRESENT, 0.0f32))
@@ -277,8 +277,8 @@ pub(crate) fn causal_softmax<
             unsafe {
                 exponent
                         .view_mut()
-                        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<W> }]>(t)
-                        .tile::<m![{ Symbol<W> }], KEYS, m![{ TileSlot<T> }, Rows % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
+                        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<W> }]>(t)
+                        .tile::<m![{ Symbol<W> }], KEYS, m![{ TileSlot<T> }, Row % 8, { Symbol<W> } = { KEYS } #{!} ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![{ TileSlot<T> }, Row % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
             },
         ),
     );
@@ -317,7 +317,7 @@ fn prefix<
         Chip,
         Cluster<KvHeads>,
         Slice<KvHeads, Groups>,
-        m![{ Symbol<T> }, Rows % 8, { Symbol<W> }],
+        m![{ Symbol<T> }, Row % 8, { Symbol<W> }],
     >,
     t: usize,
 ) -> DmTensorView<
@@ -326,15 +326,15 @@ fn prefix<
     Chip,
     Cluster<KvHeads>,
     Slice<KvHeads, Groups>,
-    m![{ TileOf<T> }, Rows % 8, { Symbol<K> } # ({ Symbol<W> })],
+    m![{ TileOf<T> }, Row % 8, { Symbol<K> } # ({ Symbol<W> })],
 > {
-    type Row<T, W> = m![{ TileOf<T> }, Rows % 8, { Symbol<W> }];
+    type Cells<T, W> = m![{ TileOf<T> }, Row % 8, { Symbol<W> }];
     // SAFETY: the first K keys of the row keep their positions in its W-key footprint.
     unsafe {
-        row.tile::<m![{ Symbol<T> }], 1, Row<T, W>>(t)
+        row.tile::<m![{ Symbol<T> }], 1, Cells<T, W>>(t)
             .tile::<m![{ Symbol<W> }], KEYS,
-                m![{ TileOf<T> }, Rows % 8, { Symbol<W> } = { KEYS } # ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
-                m![{ TileOf<T> }, Rows % 8, { Symbol<K> } # ({ Symbol<W> })]>()
+                m![{ TileOf<T> }, Row % 8, { Symbol<W> } = { KEYS } # ({ Symbol<W> })]>(0).reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
+                m![{ TileOf<T> }, Row % 8, { Symbol<K> } # ({ Symbol<W> })]>()
     }
 }
 
@@ -350,7 +350,7 @@ pub(crate) fn exponentiate<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: 
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
         >,
         &Scalar<KvHeads, Groups>,
     ),
@@ -360,7 +360,7 @@ pub(crate) fn exponentiate<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: 
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
         >,
         &mut state::Running<KvHeads, Groups, T>,
     ),
@@ -369,13 +369,13 @@ pub(crate) fn exponentiate<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: 
     let (exponent, total) = output;
     let slot = exponent
         .view_mut()
-        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> }]>(t);
+        .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Row % 8, { Symbol<K> }]>(t);
     exponents(context, input, slot, t);
     add_total::<K, _, _, _, _>(
         context,
         exponent
             .view()
-            .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Rows % 8, { Symbol<K> }]>(t),
+            .tile::<m![{ Symbol<T> }], 1, m![{ TileOf<T> }, Row % 8, { Symbol<K> }]>(t),
         total,
         t,
     );
@@ -392,17 +392,17 @@ pub(crate) fn exponents<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: Axi
             Chip,
             Cluster<KvHeads>,
             Slice<KvHeads, Groups>,
-            m![{ Symbol<T> }, Rows % 8, { Symbol<K> }],
+            m![{ Symbol<T> }, Row % 8, { Symbol<K> }],
         >,
         &Scalar<KvHeads, Groups>,
     ),
     exponent: DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, O>,
     t: usize,
 ) {
-    type Row<T, K> = m![{ TileOf<T> }, Rows % 8, { Symbol<K> }];
+    type Cells<T, K> = m![{ TileOf<T> }, Row % 8, { Symbol<K> }];
     zip_with(
         context,
-        ZipWith::<DmTensor<bf16, _, _, _, m![Rows % 8, { Symbol<K> }]>>::eights(|x, top| {
+        ZipWith::<DmTensor<bf16, _, _, _, m![Row % 8, { Symbol<K> }]>>::eights(|x, top| {
             x.compared([Cmp::Equal(f32::NEG_INFINITY); 4])
                 .narrow()
                 .sub(Branched::rf(state::PRESENT, top))
@@ -410,7 +410,7 @@ pub(crate) fn exponents<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: Axi
                 .widen()
         }),
         (
-            scores.tile::<m![{ Symbol<T> }], 1, Row<T, K>>(t),
+            scores.tile::<m![{ Symbol<T> }], 1, Cells<T, K>>(t),
             top,
             exponent,
         ),
@@ -428,7 +428,7 @@ pub(crate) fn log_sum_exp<KvHeads: AxisName, Groups: AxisName, Q: M, L: M>(
 ) {
     zip_with(
         context,
-        ZipWith::<DmTensor<f32, _, _, _, m![Rows % 8, 1 # 8]>>::eights(|x, top| {
+        ZipWith::<DmTensor<f32, _, _, _, m![Row % 8, 1 # 8]>>::eights(|x, top| {
             x.plain().first().ln().add(top).pad()
         }),
         (total, top, lse),
@@ -449,21 +449,21 @@ pub(crate) fn weight<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: M>(
             { Transport::Direct(Tu::Main) },
             Nest<
                 Packets<
-                    m![Rows % 2, Head / 32, Cache / 8, Rows % 8 / 4],
-                    m![Rows % 4 / 2, Cache % 8],
-                    m![Rows % 4 / 2, Cache % 8],
-                    m![Rows % 2, Head / 32, Cache / 8],
-                    m![Rows % 8 / 2, Cache % 8],
+                    m![Row % 2, Head / 32, Cache / 8, Row % 8 / 4],
+                    m![Row % 4 / 2, Cache % 8],
+                    m![Row % 4 / 2, Cache % 8],
+                    m![Row % 2, Head / 32, Cache / 8],
+                    m![Row % 8 / 2, Cache % 8],
                 >,
                 Packets<
-                    m![Rows % 2, Head / 32, Cache / 8, Head % 32 / 8],
-                    m![Rows % 8 / 2, Cache % 8],
+                    m![Row % 2, Head / 32, Cache / 8, Head % 32 / 8],
+                    m![Row % 8 / 2, Cache % 8],
                 >,
-                Packets<m![Rows % 2, Head / 32, Head % 32 / 8], m![Rows % 8 / 2]>,
+                Packets<m![Row % 2, Head / 32, Head % 32 / 8], m![Row % 8 / 2]>,
                 Packets<
-                    m![Rows % 2, Head / 32, Head % 32 / 8, Head % 8],
-                    m![Rows % 8 / 2 # 8],
-                    Turned<m![Rows % 2, Head / 2, Rows % 8 / 2], m![Head % 2]>,
+                    m![Row % 2, Head / 32, Head % 32 / 8, Head % 8],
+                    m![Row % 8 / 2 # 8],
+                    Turned<m![Row % 2, Head / 2, Row % 8 / 2], m![Head % 2]>,
                 >,
             >,
         >::then(LaneMode::Sequential, |x| x.plain()),
