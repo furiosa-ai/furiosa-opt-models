@@ -122,6 +122,7 @@ fn measure((repo, revision): (&str, &str)) {
                     mask: Mask::Causal,
                     keep: Keep::Last,
                     adapter: None,
+                    sampling: None,
                 })
                 .collect();
             let metadata = model

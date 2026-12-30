@@ -1159,6 +1159,7 @@ mod tests {
                     mask: crate::models::decoder::Mask::Causal,
                     keep: crate::models::decoder::Keep::Last,
                     adapter: None,
+                    sampling: None,
                 }
             })
             .collect();

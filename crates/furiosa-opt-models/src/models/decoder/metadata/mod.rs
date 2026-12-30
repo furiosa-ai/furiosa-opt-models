@@ -285,6 +285,9 @@ pub(crate) fn split(
     }
     let mut tables: Vec<Vec<&[u32]>> = Vec::with_capacity(sequences.len());
     for sequence in sequences {
+        if sequence.sampling.is_some() {
+            return Err(unsupported("sampled tokens are not served"));
+        }
         match &sequence.mask {
             Mask::Causal => {}
             Mask::Full => return Err(unsupported("full visibility masks are not served")),
@@ -467,6 +470,7 @@ pub(crate) fn split(
                 mask: Mask::Causal,
                 keep,
                 adapter: sequence.adapter.clone(),
+                sampling: sequence.sampling,
             });
             count += len;
             prompts += usize::from(len > 1);
@@ -657,8 +661,8 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::super::AdapterLimits;
     use super::super::adapters::tests::MockTree;
+    use super::super::{AdapterLimits, Sampling};
     use super::*;
     use furiosa_opt_kernels::models::decoder::llama;
     use furiosa_opt_kernels::models::decoder::qwen3::{QWEN3_0_6B, QWEN3_4B, QWEN3_8B};
@@ -700,6 +704,7 @@ mod tests {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         }
     }
 
@@ -973,6 +978,18 @@ mod tests {
                     ..plain()
                 },
                 "only paged cache tables are served",
+            ),
+            (
+                Sequence {
+                    sampling: Some(Sampling {
+                        temperature: 1.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        uniform: 0.5,
+                    }),
+                    ..plain()
+                },
+                "sampled tokens are not served",
             ),
             (masked(Mask::Full), "full visibility masks are not served"),
             (

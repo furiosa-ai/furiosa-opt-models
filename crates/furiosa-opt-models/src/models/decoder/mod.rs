@@ -219,6 +219,17 @@ pub enum Mask {
     Custom(Tensor),
 }
 
+/// How a decoder draws the token of a row that it does not pick greedily.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temperature: f32,
+    /// The highest scores a draw picks from; zero for all the decoder keeps.
+    pub top_k: usize,
+    pub top_p: f32,
+    /// The uniform variate of the draw, in `[0, 1)`.
+    pub uniform: f32,
+}
+
 /// One sequence's part of a call.
 #[derive(Clone, Debug)]
 pub struct Sequence {
@@ -232,6 +243,8 @@ pub struct Sequence {
     pub mask: Mask,
     pub keep: Keep,
     pub adapter: Option<Adapter>,
+    /// How the kept rows' tokens are drawn; greedily without one.
+    pub sampling: Option<Sampling>,
 }
 
 /// Choices for building a decoder root; a choice the registry refuses is reported before any

@@ -397,6 +397,7 @@ mod tests {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         };
         let batches = super::muse_glimmer::pack(&[prompt], 0, 0, false)?;
         let kept: Vec<_> = batches.iter().flat_map(|(_, batch)| &batch.kept).collect();

@@ -271,6 +271,7 @@ fn empty_prefill_finishes_before_cached_decode() {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         };
         let metadata = model
             .metadata(&[sequence], &[&cache])
@@ -832,6 +833,7 @@ fn continues_the_prompt_quantized_at_load() {
                     mask: Mask::Causal,
                     keep: Keep::Last,
                     adapter: None,
+                    sampling: None,
                 };
                 let metadata = model
                     .metadata(&[sequence], &[&cache])
@@ -912,6 +914,7 @@ async fn batch(
             mask: Mask::Causal,
             keep: keep.clone(),
             adapter: None,
+            sampling: None,
         });
     }
     let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();
@@ -1131,6 +1134,7 @@ async fn lora_run(
             mask: Mask::Causal,
             keep: Keep::All,
             adapter: adapter.cloned(),
+            sampling: None,
         });
     }
     let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();

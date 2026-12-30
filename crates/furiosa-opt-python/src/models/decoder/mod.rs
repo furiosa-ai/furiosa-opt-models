@@ -33,7 +33,7 @@ pub(crate) use adapter::Adapter;
 pub(crate) use cache::Cache;
 use input::Input;
 use metadata::Metadata;
-use sequence::{Keep, Mask, Position, Sequence};
+use sequence::{Keep, Mask, Position, Sampling, Sequence};
 use spec::{AdapterLimits, Spec};
 
 pyo3_stub_gen::reexport_module_members!("furiosa_opt_models.decoder" from "furiosa_opt_models.decoder.cache"; "Cache");
@@ -433,6 +433,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Position>()?;
     module.add_class::<Mask>()?;
     module.add_class::<Keep>()?;
+    module.add_class::<Sampling>()?;
     module.add_class::<Spec>()?;
     module.add_class::<AdapterLimits>()?;
     module.add_class::<Cache>()?;

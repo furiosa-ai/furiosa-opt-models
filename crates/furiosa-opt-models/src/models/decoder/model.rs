@@ -546,6 +546,7 @@ mod tests {
             mask: Mask::Causal,
             keep: Keep::Last,
             adapter: None,
+            sampling: None,
         };
         let metadata = decoder.metadata(&[sequence], &[&cache])?;
         let metadata = metadata.to_device(&mut device).await?;
