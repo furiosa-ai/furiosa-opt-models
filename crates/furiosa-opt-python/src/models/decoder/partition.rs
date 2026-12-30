@@ -17,5 +17,5 @@ pub(super) fn partition<'py>(
         .map(|sequence| sequence.read())
         .collect::<Result<Vec<_>, _>>()?;
     let calls = py.detach(|| spec.partition(&sequences))?;
-    crate::common::ranges(py, calls)
+    crate::decoder_calls::ranges(py, calls)
 }
