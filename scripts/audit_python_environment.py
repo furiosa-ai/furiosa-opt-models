@@ -18,12 +18,13 @@ from audit_python_license_metadata import (
     expression_is_allowed,
     load_clarifications,
     normalized,
-    pypi_info,
     project_manifests,
+    pypi_info,
     verify_license_evidence,
 )
-
 from license_expression import get_spdx_licensing
+
+NOTICE_FREE_LICENSES = frozenset({"0BSD", "CC0-1.0"})
 
 
 def distributions(environment: Path | None) -> list[importlib.metadata.Distribution]:
@@ -57,9 +58,7 @@ def audit_distribution(
     source_reviewed = False
 
     if not expression:
-        _, info, error = pypi_info(
-            key[0], {f"{name} [installed environment]: =={version}"}
-        )
+        _, info, error = pypi_info(key[0], {f"{name} [installed environment]: =={version}"})
         if info:
             expression = info.get("license_expression")
         if not expression and clarification:
@@ -87,8 +86,7 @@ def audit_distribution(
     detail = expression
     if source_reviewed and clarification:
         detail += (
-            f"; source {clarification['evidence-url']} "
-            f"(SHA-256 {clarification['evidence-sha256']})"
+            f"; source {clarification['evidence-url']} (SHA-256 {clarification['evidence-sha256']})"
         )
     return name, version, status, detail
 
@@ -110,6 +108,42 @@ def missing_license_files(
         if not any(path.endswith(suffix) for path in installed for suffix in suffixes):
             missing.append(license_file)
     return missing
+
+
+def installed_license_material(
+    distribution: importlib.metadata.Distribution,
+) -> list[str]:
+    """Find license or notice files included in an installed distribution."""
+    prefixes = ("license", "notice", "copying", "copyright")
+    material = []
+    for path in distribution.files or ():
+        if not path.name.casefold().startswith(prefixes):
+            continue
+        try:
+            installed = distribution.locate_file(path)
+            if installed.is_file() and installed.stat().st_size:
+                material.append(path.as_posix())
+        except OSError:
+            continue
+    return sorted(material)
+
+
+def requires_license_material(expression: str, licensing) -> bool | None:
+    """Return whether an approved SPDX expression needs retained license text."""
+    try:
+        parsed = licensing.parse(expression, validate=True)
+    except Exception:
+        return None
+
+    def requires(term) -> bool:
+        operator = str(getattr(term, "operator", "")).strip()
+        if operator in {"AND", "OR"}:
+            return any(requires(choice) for choice in term.args)
+        identifier = str(getattr(term, "key", None) or term)
+        identifier = identifier.split(" WITH ", maxsplit=1)[0]
+        return identifier not in NOTICE_FREE_LICENSES
+
+    return requires(parsed)
 
 
 def main() -> int:
@@ -157,24 +191,52 @@ def main() -> int:
         len(distribution.metadata.get_all("License-File") or [])
         for distribution in packages.values()
     )
-    packages_without_license_files = sum(
-        not distribution.metadata.get_all("License-File") for distribution in packages.values()
-    )
     checked_notice_files = 0
+    without_license_metadata = []
+    result_by_key = {
+        (normalized(name), version): (status, detail) for name, version, status, detail in rows
+    }
     for distribution in packages.values():
         declared = distribution.metadata.get_all("License-File") or []
-        missing = missing_license_files(distribution)
-        checked_notice_files += len(declared) - len(missing)
-        rows.extend(
-            (
-                distribution.metadata.get("Name") or "unknown",
-                distribution.version,
-                "Unresolved",
-                f"declared License-File {license_file!r} is missing from the installed "
-                "distribution",
+        name = distribution.metadata.get("Name") or "unknown"
+        version = distribution.version
+        if declared:
+            missing = missing_license_files(distribution)
+            checked_notice_files += len(declared) - len(missing)
+            rows.extend(
+                (
+                    name,
+                    version,
+                    "Unresolved",
+                    f"declared License-File {license_file!r} is missing from the installed "
+                    "distribution",
+                )
+                for license_file in missing
             )
-            for license_file in missing
+            continue
+
+        status, detail = result_by_key.get(
+            (normalized(name), version), ("Unresolved", "license expression was not resolved")
         )
+        expression = detail.split("; source ", maxsplit=1)[0]
+        material = installed_license_material(distribution)
+        notice_requirement = requires_license_material(expression, licensing)
+        if not material and notice_requirement is not False:
+            reason = (
+                f"license {expression!r} requires retained license/notice material"
+                if notice_requirement
+                else "license/notice obligations are unknown"
+            )
+            rows.append(
+                (
+                    name,
+                    version,
+                    "Unresolved",
+                    f"no License-File metadata or installed license/notice file; {reason}; "
+                    "manual release review required",
+                )
+            )
+        without_license_metadata.append((name, version, expression, material))
     rows.sort(key=lambda row: (normalized(row[0]), row[1]))
     installed = {(normalized(name), version) for name, version, _, _ in rows}
     verified = {
@@ -206,7 +268,7 @@ def main() -> int:
         f"{sum(status in {'Unresolved', 'SPDX mismatch'} for _, _, status, _ in rows)} "
         "unresolved or disallowed. "
         f"Verified {checked_notice_files}/{notice_files} upstream-declared license files; "
-        f"{packages_without_license_files} distributions declare no License-File metadata.",
+        f"{len(without_license_metadata)} distributions declare no License-File metadata.",
         "",
         "| Package | Installed version | Result | SPDX expression or reason |",
         "|---|---:|---|---|",
@@ -214,6 +276,25 @@ def main() -> int:
     for name, version, status, detail in rows:
         detail = re.sub(r"\s+", " ", detail).replace("|", "\\|")
         lines.append(f"| `{name}` | `{version}` | **{status}** | {detail} |")
+    if without_license_metadata:
+        lines.extend(
+            [
+                "",
+                "## Distributions without License-File metadata",
+                "",
+                "Packages without declared license files are listed for release review.",
+                "",
+                "| Package | Installed version | SPDX expression or result | "
+                "Installed license/notice files |",
+                "|---|---:|---|---|",
+            ]
+        )
+        for name, version, expression, material in sorted(
+            without_license_metadata, key=lambda row: (normalized(row[0]), row[1])
+        ):
+            files = ", ".join(f"`{path}`" for path in material) or "None"
+            expression = re.sub(r"\s+", " ", expression).replace("|", "\\|")
+            lines.append(f"| `{name}` | `{version}` | {expression} | {files} |")
     report = "\n".join(lines) + "\n"
     print(report, end="")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
