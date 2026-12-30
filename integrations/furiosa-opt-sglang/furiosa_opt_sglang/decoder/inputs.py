@@ -160,7 +160,7 @@ def forward(
     storage, loaded = runner.model.pool.storage, decoder.active
     if storage is None:
         raise RuntimeError(RELEASED)
-    inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
+    inputs, block, device = snapshot.tokens, runner.model.pool.page_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
     blocks = [
         (pool.req_to_token[req.kv.req_pool_idx, : past + len(tokens) : block] // block).tolist()

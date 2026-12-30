@@ -154,7 +154,7 @@ class Worker(BaseSpecWorker):
     def decoding(self, request: Req, cached: int) -> Decoding:
         """`request`, of which SGLang caches `cached` tokens, with the blocks its drafts reach."""
         runner = self.target_worker.runner
-        block = runner.model.decoder.cache.block_size
+        block = runner.model.pool.page_size
         tokens = request.origin_input_ids + request.output_ids
         if cached != len(tokens) - 1:
             raise ValueError(f"SGLang caches {cached} of a decoding request's {len(tokens)} tokens")
