@@ -10,6 +10,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder import inputs
 from furiosa_opt_sglang.decoder.inputs import Inputs
+from furiosa_opt_sglang.decoder.speculative import Decoding, Worker
 
 
 @pytest.mark.parametrize(
@@ -72,10 +73,8 @@ def test_partitions_one_primitive_batch_before_building_calls(
     loaded = SimpleNamespace(spec=spec, forward=lambda *args: output)
     runner = SimpleNamespace(
         model=SimpleNamespace(
-            decoder=SimpleNamespace(
-                active=loaded, cache=SimpleNamespace(block_size=2), device=device, vocabulary=16
-            ),
-            pool=SimpleNamespace(storage=storage),
+            decoder=SimpleNamespace(active=loaded, device=device, vocabulary=16),
+            pool=SimpleNamespace(storage=storage, page_size=2),
         ),
         req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[0, 1, 2], [0, 1, 4]])),
     )
@@ -108,6 +107,22 @@ def test_partitions_one_primitive_batch_before_building_calls(
         assert result == [([], output), ([(0, 2), (1, 0)], output)]
         assert packed[0][0][3] == engine.decoder.Keep.Nothing()
         assert all(row[3] == engine.decoder.Keep.Last() for row in packed[1])
+
+
+def test_uses_pool_pages_for_decoding_requests() -> None:
+    """Draft block IDs use the validated Python page size without reading a native decoder spec."""
+    runner = SimpleNamespace(
+        model=SimpleNamespace(pool=SimpleNamespace(page_size=2)),
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[0, 1, 4, 5, 8]])),
+    )
+    worker = SimpleNamespace(
+        target_worker=SimpleNamespace(runner=runner, model_config=SimpleNamespace(context_len=8)),
+        width=3,
+    )
+    request = SimpleNamespace(
+        rid="a", origin_input_ids=[4, 5], output_ids=[6], kv=SimpleNamespace(req_pool_idx=0)
+    )
+    assert Worker.decoding(worker, request, 2) == Decoding("a", [4, 5, 6], 2, (0, 2, 4))
 
 
 def test_uploads_ids_through_one_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
