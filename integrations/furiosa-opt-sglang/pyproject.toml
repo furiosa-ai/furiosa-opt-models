@@ -16,20 +16,20 @@ dependencies = [
     "huggingface-hub>=0.34",
     "typing-extensions>=4.12",
     "numpy>=1.26",
-    "torch==2.13.0",
-    "torchvision==0.28.0",
+    "torch==2.14.1",
+    "torchvision==0.29.2",
 ]
 
 [project.optional-dependencies]
 # pytest 9.2 reads Node._id instead of _nodeid, breaking pytest-xdist 3.8 loadgroup grouping.
-# The srt_empty profile omits Triton; the CPU test environment needs the version paired with torch 2.13.0.
+# The srt_empty profile omits Triton; tests pin the version required by torch 2.14.1.
 test = [
     "furiosa-opt-sglang[diffusion]",
     "pytest>=8,<9.2",
     "pytest-timeout>=2",
     "pytest-xdist>=3",
     "av>=15.1",
-    "triton==3.7.1",
+    "triton==3.8.0",
 ]
 diffusion = [
     "addict==2.4.0",
