@@ -64,10 +64,10 @@ impl<Width: AxisName, Part: Count + 'static> SliceReduce<Width, Part>
     const NO_COPIES: () = ();
 }
 
-impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
-    for Padding<Stride<Symbol<Width>, Part>, Broadcast<256>>
+impl<Width: AxisName, Part: Count + 'static, Padded: Count + 'static> SliceReduce<Width, Part>
+    for Padding<Stride<Symbol<Width>, Part>, Padded>
 {
-    type Reduced = Broadcast<256>;
+    type Reduced = Copies<Self>;
     const NO_COPIES: () = ();
 }
 
