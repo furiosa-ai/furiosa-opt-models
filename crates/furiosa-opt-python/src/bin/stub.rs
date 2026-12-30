@@ -255,6 +255,8 @@ fn type_package(module: &mut Module) -> Vec<Receivers> {
         ("mapping", &[&[DEVICE][..]][..]),
         ("is_pinned", &[&[HOST]]),
         ("detach", &[&[STORAGE]]),
+        ("read_from_file", &[&[HOST]]),
+        ("write_to_file", &[&[HOST]]),
         ("numpy", &[&[HOST]]),
         ("__dlpack__", &[&[HOST]]),
         ("__dlpack_device__", &[&[HOST]]),

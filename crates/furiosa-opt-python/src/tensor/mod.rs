@@ -28,6 +28,10 @@ use pyo3::types::{PyByteArray, PyMemoryView, PySlice, PySliceMethods};
 use pyo3::{ffi, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::ffi::{c_int, c_void};
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
 
 mod device;
 mod dlpack;
@@ -356,6 +360,55 @@ impl Tensor {
         Ok(Self::from_storage(py.detach(|| stored.detach())))
     }
 
+    /// Read `size` bytes at `offset` of the file `path` into this host tensor. Other threads and
+    /// transfers use the tensor's memory while the file is read.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Dram`.
+    ///     ValueError: `size` is not the tensor's `nbytes`.
+    ///     BufferError: A `memoryview` or another export of the bytes is held.
+    ///     OSError: Opening or reading `path` fails.
+    fn read_from_file(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        offset: u64,
+        size: usize,
+    ) -> PyResult<()> {
+        let (view, _, _) = self.as_host()?;
+        if size != view.len() {
+            return Err(PyValueError::new_err(format!(
+                "read size {size} does not match the tensor's {} bytes",
+                view.len()
+            )));
+        }
+        let read = py.detach(|| -> io::Result<Vec<u8>> {
+            let mut bytes = vec![0; size];
+            File::open(path)?.read_exact_at(&mut bytes, offset)?;
+            Ok(bytes)
+        })?;
+        Ok(view.write(py, |bytes| bytes.copy_from_slice(&read))?)
+    }
+
+    /// Write this host tensor's bytes to `path` from byte `offset` of the file on, which is created
+    /// when missing and keeps its other bytes. Other threads and transfers use the tensor's memory
+    /// while the file is written.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `host.Dram`.
+    ///     BufferError: A `memoryview` or another export of the bytes is held.
+    ///     OSError: Opening or writing `path` fails.
+    ///     RuntimeError: A copy that wrote the bytes failed.
+    #[pyo3(signature = (path, offset=0))]
+    fn write_to_file(&self, py: Python<'_>, path: PathBuf, offset: u64) -> PyResult<()> {
+        let bytes = self.read_host_bytes(py)?;
+        py.detach(|| -> io::Result<()> {
+            let file = (File::options().create(true).truncate(false).write(true)).open(path)?;
+            file.write_all_at(&bytes, offset)
+        })?;
+        Ok(())
+    }
+
     /// Size of each axis.
     #[getter]
     fn shape(&self) -> Vec<usize> {
@@ -669,6 +722,49 @@ assert engine.Tensor([1, 2]).to_device(device).mapping == ('1', 'd0')
 assert engine.Tensor(7).to_device(device).mapping == ('1', '1')
 ",
         );
+    }
+
+    /// A host slice writes its bytes at an offset of a file, keeps the file's other bytes, and
+    /// reads them back; a path that cannot be opened or an offset no file has raises its `OSError`.
+    #[test]
+    fn stores_host_slices_in_files() {
+        run(c"
+import pathlib
+import tempfile
+
+with tempfile.TemporaryDirectory() as root:
+    path = pathlib.Path(root) / 'blocks'
+    host = Tensor(list(range(16)), dtype='uint8')
+    host.write_to_file(path)
+    host[12:16].write_to_file(str(path), 4)
+    assert path.read_bytes() == bytes([*range(4), 12, 13, 14, 15, *range(8, 16)])
+    back = Tensor.empty([8], 'uint8')
+    back[2:6].read_from_file(path, 4, 4)
+    assert bytes(back) == bytes([0, 0, 12, 13, 14, 15, 0, 0])
+    for move, error in (
+        (lambda: host.write_to_file(root), IsADirectoryError),
+        (lambda: host.write_to_file(path, 2**63), OSError),
+        (lambda: host.read_from_file(path, 2**63, 16), OSError),
+        (lambda: host.read_from_file(path, 8, 16), OSError),
+        (lambda: host.read_from_file(path, 0, 8), ValueError),
+    ):
+        try:
+            move()
+        except error:
+            pass
+        else:
+            raise AssertionError(f'must be refused with {error}')
+    with memoryview(host[:4]):
+        host[4:8].read_from_file(path, 0, 4)
+        for move in (lambda: host.write_to_file(path), lambda: host.read_from_file(path, 0, 16)):
+            try:
+                move()
+            except BufferError:
+                pass
+            else:
+                raise AssertionError('exported bytes must be refused')
+    assert bytes(host[4:8]) == bytes(range(4))
+");
     }
 
     /// A slice shares its rows; one that skips rows, or of a scalar, raises `ValueError`.
