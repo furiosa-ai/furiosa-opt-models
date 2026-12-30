@@ -808,7 +808,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
         });
 
         // # Output projection of the attended rows, back on the chip that owns them
-        let (residual, normed) = device.scope("project_attended", |device| {
+        let (residual, normed, gate_weight) = device.scope("project_attended", |device| {
             let gain = contramap::<ParamCopies, { Transport::Tdma }, (), _>(device, &weights.norm2);
             let gain: RowsParam = gain.relabel();
             let weight =
@@ -1027,6 +1027,8 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let staged = stage(device, &odd_out, odd);
                 (residual, normed) = close(device, staged, odd, (residual, normed));
             }
+            // Of an even number of tiles the last is not alone in its trip, and the weight follows.
+            let mut gate_weight = UpPanel::new();
             for _ in 0..row_tiles % 2 {
                 let mut out = Parts::new();
                 project_rows::<168, _, _, _, _, _, _, _, _, _, _>(
@@ -1039,6 +1041,8 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     device,
                     act.view().tile::<m![Row / 8], 1, OutHalf>(1),
                 );
+                // No more rows come, so the gates' weight has room beside this one.
+                gate_weight = gate_panel(device, weights, 0);
                 project_rows::<168, _, _, _, _, _, _, _, _, _, _>(
                     device,
                     &second,
@@ -1048,7 +1052,10 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 let staged = stage(device, &out, row_tiles - 1);
                 (residual, normed) = close(device, staged, row_tiles - 1, (residual, normed));
             }
-            (residual, normed)
+            for _ in 0..(row_tiles + 1) % 2 {
+                gate_weight = gate_panel(device, weights, 0);
+            }
+            (residual, normed, gate_weight)
         });
 
         // # Gated feed-forward: `down(silu(gate(x)) * up(x))`
@@ -1069,7 +1076,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                 }
                 gated
             };
-            let mut residual = residual;
+            let (mut residual, mut gate_weight) = (residual, gate_weight);
             // Half of the intermediate features at a time.
             #[unroll]
             for half in 0..2 {
@@ -1083,7 +1090,7 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     // under them.
                     let mut act: UpRows = contramap::<UpRowsCopies, { Transport::Tdma }, (), _>(device, (&normed, 0)).relabel();
                     let mut first = contramap::<UpRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, UpHalf>(0));
-                    let gate_w = &contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.gate_proj[half]);
+                    let gate_w = &gate_weight;
                     let up_w = &contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.up_proj[half]);
                     for pair in 0..bands / 2 {
                         let (even, odd) = (2 * pair, 2 * pair + 1);
@@ -1167,14 +1174,24 @@ impl Module<(&Request, &Hidden, &TimeTable)> for BlockWeights {
                     first = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(0));
                     residual = close(device, &odd_down, &base, residual, odd);
                 }
+                let mut next = UpPanel::new();
                 for _ in 0..row_tiles % 2 {
                     let tile = row_tiles - 1;
                     let mut down = Parts::new();
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &first, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(0));
                     let second = contramap::<DownRegister, { Transport::Direct(Tu::Sub) }, (), _>(device, act.view().tile::<m![Row / 8], 1, DownHalf>(1));
+                    if half == 0 {
+                        next = gate_panel(device, weights, 1);
+                    }
                     project_rows::<168, _, _, _, _, _, _, _, _, _, _>(device, &second, &weight, down.view_mut().tile::<m![Row / 8], 1, PartsHalf>(1));
                     let base = load(device, &residual, tile);
                     residual = close(device, &down, &base, residual, tile);
+                }
+                if half == 0 {
+                    for _ in 0..(row_tiles + 1) % 2 {
+                        next = gate_panel(device, weights, 1);
+                    }
+                    gate_weight = next;
                 }
             }
             residual
@@ -1256,6 +1273,11 @@ impl Module<(&Request, &Hidden)> for Leave {
         }
         packed
     }
+}
+
+/// The weight of half `half` of the feed-forward's gates.
+fn gate_panel(device: &mut Device, weights: &BlockWeights, half: usize) -> UpPanel {
+    contramap::<UpPanel, { Transport::Tdma }, (), _>(device, &weights.gate_proj[half])
 }
 
 /// Each row's mean of squares and the epsilon, in every slice that holds a part of its features.
