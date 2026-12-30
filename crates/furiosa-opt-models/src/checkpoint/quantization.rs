@@ -13,7 +13,9 @@ use std::iter;
 use std::sync::Arc;
 
 pub use furiosa_opt_kernels::tensor::quantization::Quantization;
+use furiosa_opt_kernels::tensor::quantization::{CodePanels, PANEL, ScalePanels};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 
 use super::config::quantization::QuantConfig;
 use super::{Checkpoint, Children, Loader, Reader, View};
@@ -406,12 +408,51 @@ pub(crate) fn fp8_folded<In: M + 'static, Out: M + 'static>(
     Ok((folded, rows))
 }
 
-/// A reader of the packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position,
-/// replicated on `C`.
-pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(
+/// An order in which a kernel stores an NVFP4 weight's codes, and its block scales with them.
+pub(crate) trait CodeMatrix: M + Sized + 'static {
+    type In: AxisName;
+    type Out: AxisName;
+    /// One scale for each 16 inputs of an output.
+    type Scales: M + 'static;
+
+    /// A checkpoint's values, `Out` rows of equal bytes, in this order.
+    fn lay(rows: &[u8]) -> Vec<u8>;
+}
+
+impl<In: AxisName, Out: AxisName> CodeMatrix for m![Out, In] {
+    type In = In;
+    type Out = Out;
+    type Scales = m![Out, In / 16];
+
+    fn lay(rows: &[u8]) -> Vec<u8> {
+        rows.to_vec()
+    }
+}
+
+impl<In: AxisName, Out: AxisName> CodeMatrix for CodePanels<In, Out> {
+    type In = In;
+    type Out = Out;
+    type Scales = ScalePanels<In, Out>;
+
+    fn lay(rows: &[u8]) -> Vec<u8> {
+        let (row, panels) = (rows.len() / Out::SIZE, In::SIZE / PANEL);
+        let width = row / panels;
+        (0..panels)
+            .into_par_iter()
+            .flat_map_iter(|at| {
+                (rows.chunks_exact(row)).flat_map(move |row| &row[at * width..][..width])
+            })
+            .copied()
+            .collect()
+    }
+}
+
+/// A reader of the packed E2M1 codes (`[Out, In / 2]` U8) at `loader`'s current position, in the
+/// order `E`, replicated on `C`.
+pub(crate) fn nvfp4_codes<C: M + 'static, E: CodeMatrix>(
     loader: &mut Loader<'_>,
-) -> Result<Reader<HostTensor<f4e2m1, m![{ C }, { m![Out, In] }]>>, Error> {
-    let (rows, bytes) = (Out::SIZE, In::SIZE / 2);
+) -> Result<Reader<HostTensor<f4e2m1, m![{ C }, { E }]>>, Error> {
+    let (rows, bytes) = (E::Out::SIZE, E::In::SIZE / 2);
     loader.reader(
         |dtype, stored| match dtype == Dtype::U8 && stored == [rows, bytes] {
             true => Ok(()),
@@ -419,7 +460,7 @@ pub(crate) fn nvfp4_codes<C: M + 'static, In: AxisName, Out: AxisName>(
                 "expected U8 [{rows}, {bytes}], two E2M1 codes a byte"
             )),
         },
-        |view| TensorView::packed(view.data().repeat(C::SIZE)),
+        |view| TensorView::packed(E::lay(view.data()).repeat(C::SIZE)),
     )
 }
 

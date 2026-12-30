@@ -19,8 +19,8 @@ use super::ops::linear::block_scales;
 use super::{HostReader, Layers, RawReader, Target};
 use crate::Error;
 use crate::checkpoint::quantization::{
-    QuantizedSource, SCALE_SPELLINGS, fp8_block_layout, fp8_channels, fp8_channels_bf16,
-    fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
+    CodeMatrix, QuantizedSource, SCALE_SPELLINGS, fp8_block_layout, fp8_channels,
+    fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::transfer::Leaf;
 use crate::checkpoint::{Children, Load, Loader, Reader};
@@ -176,22 +176,20 @@ where
 
 /// An NVFP4 weight whose codes the checkpoint stores as `name` and whose tensor scales `extra`
 /// loads.
-fn load_nvfp4<In: AxisName, Out: AxisName, W, S, const Q: Quantization, Extra>(
+fn load_nvfp4<E: CodeMatrix, W, S, const Q: Quantization, Extra>(
     loader: &mut Loader<'_>,
     name: &str,
     extra: impl FnOnce(&mut Loader<'_>) -> Result<Extra, Error>,
 ) -> Result<Scaled<W, S, Q, Extra>, Error>
 where
-    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { E }]>>,
+    S: Target<HostReader<f8e4m3, E::Scales>>,
 {
     loader.strict(|l| {
         let mut children = Children::default();
-        let codes =
-            children.ask(l.field("codes", name, |l| l.leaf(nvfp4_codes::<Chip, In, Out>)))?;
-        let scales = children.ask(l.field("scales", "weight_scale", |l| {
-            l.leaf(block_scales::<In, Out>)
-        }))?;
+        let codes = children.ask(l.field("codes", name, |l| l.leaf(nvfp4_codes::<Chip, E>)))?;
+        let scales =
+            children.ask(l.field("scales", "weight_scale", |l| l.leaf(block_scales::<E>)))?;
         let extra = children.ask(l.field("extra", "", extra))?;
         let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
         Ok(Scaled {
@@ -217,7 +215,7 @@ where
     S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight_packed", |l| {
+        load_nvfp4::<m![Out, In], _, _, _, _>(loader, "weight_packed", |l| {
             ignore_inputs(l);
             l.field("scale", "weight_global_scale", T::load)
         })
@@ -233,7 +231,7 @@ where
     S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight", |l| {
+        load_nvfp4::<m![Out, In], _, _, _, _>(loader, "weight", |l| {
             ignore_inputs(l);
             Ok((l.field("scale", "weight_scale_2", T::load)?, ()))
         })
@@ -261,7 +259,7 @@ fn late_scales(
 }
 
 /// A ModelOpt projection whose inputs quantize too, by the checkpoint's calibrated input scale.
-impl<In: AxisName, Out: AxisName, W, S, T> Load
+impl<W, S, T> Load
     for Scaled<
         W,
         S,
@@ -269,9 +267,9 @@ impl<In: AxisName, Out: AxisName, W, S, T> Load
         (T, InputScales<T>),
     >
 where
-    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element = m![Out, In]>
-        + Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
-    S: Target<HostReader<f8e4m3, m![Out, In / 16]>>,
+    W: Leaf<Scalar = f4e2m1, Chip = Chip, Element: CodeMatrix>
+        + Target<HostReader<f4e2m1, m![{ Chip }, { W::Element }]>>,
+    S: Target<HostReader<f8e4m3, <W::Element as CodeMatrix>::Scales>>,
     (T, T, T): Target<(
         HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
         HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
@@ -279,7 +277,7 @@ where
     )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        load_nvfp4::<In, Out, _, _, _, _>(loader, "weight", |l| {
+        load_nvfp4::<W::Element, _, _, _, _>(loader, "weight", |l| {
             let (output, global, restore) = l.leaf(late_scales)?;
             Ok((output, InputScales { global, restore }))
         })

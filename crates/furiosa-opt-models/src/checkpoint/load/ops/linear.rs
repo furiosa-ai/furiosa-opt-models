@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::checkpoint::load::{HostReader, RawReader, Target, quantization};
-use crate::checkpoint::quantization::{nvfp4_codes, nvfp4_scales};
+use crate::checkpoint::quantization::{CodeMatrix, nvfp4_codes, nvfp4_scales};
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
@@ -194,11 +194,11 @@ where
     }
 }
 
-/// An NVFP4 weight's scales, one for each 16 inputs of an output.
-pub(in crate::checkpoint::load) fn block_scales<I: AxisName, O: AxisName>(
+/// An NVFP4 weight's scales, one for each 16 inputs of an output, in the order of codes `E`.
+pub(in crate::checkpoint::load) fn block_scales<E: CodeMatrix>(
     loader: &mut Loader<'_>,
-) -> Result<HostReader<f8e4m3, m![O, I / 16]>, Error> {
-    let shape = [O::SIZE, I::SIZE / 16];
+) -> Result<HostReader<f8e4m3, E::Scales>, Error> {
+    let shape = [E::Out::SIZE, E::In::SIZE / 16];
     loader.reader(
         |dtype, stored| match dtype == Dtype::F8E4M3 && stored == shape {
             true => Ok(()),
@@ -206,7 +206,7 @@ pub(in crate::checkpoint::load) fn block_scales<I: AxisName, O: AxisName>(
         },
         |view| match view.data().iter().any(|&v| v & 0x7f == 0x7f || v > 0x80) {
             true => Err("block scales must be finite and nonnegative".into()),
-            false => TensorView::packed(view.data().to_vec()),
+            false => TensorView::packed(E::lay(view.data())),
         },
     )
 }
@@ -228,10 +228,11 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let codes =
-                children.ask(l.field("codes", "weight", |l| l.leaf(nvfp4_codes::<Chip, I, O>)))?;
-            let scales = children
-                .ask(l.field("scales", "weight_scale", |l| l.leaf(block_scales::<I, O>)))?;
+            let codes = children
+                .ask(l.field("codes", "weight", |l| l.leaf(nvfp4_codes::<Chip, m![O, I]>)))?;
+            let scales = children.ask(l.field("scales", "weight_scale", |l| {
+                l.leaf(block_scales::<m![O, I]>)
+            }))?;
             let extra = children.ask(l.field("extra", "", |l| l.leaf(tiled_scale_reader)))?;
             let ((codes, scales), extra) = children.node(codes.zip(scales).zip(extra))?;
             Ok(Self {
