@@ -1,4 +1,4 @@
-//! Host token checks and call boundaries for the sequences in a step.
+//! Partition the ordered sequences in a decoder step into call ranges.
 
 use super::{Sequence, Spec, cache};
 use crate::Error;
@@ -58,7 +58,7 @@ fn partition(
         .map(|spec| match spec {
             cache::Spec::Paged { block_size, .. } if *block_size > 0 => Ok(*block_size),
             _ => Err(invalid(
-                "scheduled calls require nonempty paged cache blocks",
+                "call partitioning requires nonempty paged cache blocks",
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -66,7 +66,7 @@ fn partition(
     for sequence in sequences {
         count = count
             .checked_add(sequence.len.get())
-            .ok_or_else(|| invalid("scheduled row count overflows usize"))?;
+            .ok_or_else(|| invalid("step row count overflows usize"))?;
         let end = sequence
             .past
             .checked_add(sequence.len.get())
@@ -91,7 +91,7 @@ fn partition(
         let end = past + len;
         for (group, (table, &block)) in sequence.cache.iter().zip(&blocks).enumerate() {
             let cache::Table::Paged(ids) = table else {
-                unreachable!("scheduled cache tables were checked above")
+                unreachable!("sequence cache tables were checked above")
             };
             access
                 .read
@@ -141,22 +141,6 @@ fn partition(
         start = end;
     }
     Ok(calls)
-}
-
-/// Refuse IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
-pub fn validate_token_ids(ids: &[i64], vocabulary: usize) -> Result<(), Error> {
-    if ids
-        .iter()
-        .any(|&id| id < 0 || usize::try_from(id).map_or(true, |id| id >= vocabulary))
-    {
-        return Err(Error::InvalidInput(format!(
-            "token IDs must lie in the vocabulary of {vocabulary} tokens"
-        )));
-    }
-    if ids.iter().any(|&id| i32::try_from(id).is_err()) {
-        return Err(invalid("token IDs must fit the decoder's I32 operand"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -243,15 +227,5 @@ mod tests {
         );
         assert!(partition(&groups, 8, None, &[paged(4)]).is_err());
         assert!(partition(&partial, 8, None, &[paged(1)]).is_err());
-    }
-
-    #[test]
-    fn checks_ids_before_the_i32_cast() {
-        assert!(validate_token_ids(&[], 0).is_ok());
-        assert!(validate_token_ids(&[0, 7], 8).is_ok());
-        for ids in [[-1], [8]] {
-            assert!(validate_token_ids(&ids, 8).is_err());
-        }
-        assert!(validate_token_ids(&[i64::from(i32::MAX) + 1], usize::MAX).is_err());
     }
 }

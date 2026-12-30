@@ -1,10 +1,32 @@
 //! The input of a decoder's call (`Input`): token IDs, or embeddings in their place.
 
+use crate::Error;
 use crate::tensor::{Tensor, describe};
 use furiosa_opt_models::{self as models, Dtype, decoder};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
+
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(validate_token_ids, module)?)?;
+    Ok(())
+}
+
+/// Refuse host IDs outside `vocabulary` or the decoder's signed-I32 operand before upload.
+///
+/// Raises:
+///     ValueError: An ID is outside the vocabulary or the I32 operand.
+#[gen_stub_pyfunction(module = "furiosa_opt_models.decoder")]
+#[pyfunction]
+fn validate_token_ids(
+    py: Python<'_>,
+    #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
+    ids: Vec<i64>,
+    vocabulary: usize,
+) -> Result<(), Error> {
+    py.detach(|| decoder::validate_token_ids(&ids, vocabulary))
+        .map_err(Into::into)
+}
 
 /// The one-dimensional I32 token IDs `tensor` holds on a device.
 fn token_ids(tensor: &Tensor) -> PyResult<models::Tensor> {
@@ -102,6 +124,35 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use pyo3::types::PyDict;
+
+    #[test]
+    fn checks_token_ids_without_a_device() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "decoder").unwrap();
+            register(&module).unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("decoder", module).unwrap();
+            py.run(
+                c"
+decoder.validate_token_ids([0, 7], 8)
+for ids, vocabulary in (([-1], 8), ([8], 8), ([1 << 31], 1 << 32)):
+    try:
+        decoder.validate_token_ids(ids, vocabulary)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(ids)
+",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+        });
+    }
+
     /// An operand of another rank or dtype raises `ValueError`, and a host tensor `TypeError`.
     #[test]
     fn takes_device_tensors_of_each_operand() {

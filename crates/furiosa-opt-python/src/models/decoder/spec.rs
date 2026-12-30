@@ -1,6 +1,6 @@
 //! What a decoder root serves: its architecture, precision and the limits of a call.
 
-use super::{Sequence, cache, optional, planning};
+use super::{Sequence, cache, optional, partition};
 use crate::Error;
 use crate::tensor::Element;
 use furiosa_opt_models::decoder;
@@ -33,7 +33,7 @@ impl Spec {
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[Sequence]", imports = ("collections.abc",)))]
         sequences: Vec<PyRef<'py, Sequence>>,
     ) -> Result<Vec<Bound<'py, PyRange>>, Error> {
-        planning::partition(py, &self.0, sequences)
+        partition::partition(py, &self.0, sequences)
     }
 
     /// The upstream architecture name the model implements.
