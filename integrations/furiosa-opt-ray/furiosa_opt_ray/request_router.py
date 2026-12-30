@@ -89,7 +89,7 @@ class ReplicaMetricsRequestRouter(RequestRouter):
         *,
         endpoint_resolver_class_path: str,
         endpoint_resolver_kwargs: Mapping[str, Any] | None = None,
-        metrics_profile: str | Mapping[str, str | None] = "optserve",
+        metrics_profile: str | Mapping[str, str | None] = "opt-serve",
         model: str | None = None,
         scrape_ttl_s: float = 0.1,
         scrape_timeout_s: float = 0.25,

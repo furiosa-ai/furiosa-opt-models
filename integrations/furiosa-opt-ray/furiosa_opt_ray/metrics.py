@@ -67,7 +67,7 @@ SGLANG_LOADS_PROFILE = MetricProfile(
 )
 
 METRIC_PROFILES = {
-    "optserve": OPT_SERVE_PROFILE,
+    "opt-serve": OPT_SERVE_PROFILE,
     "vllm": VLLM_PROFILE,
     "sglang-loads": SGLANG_LOADS_PROFILE,
 }

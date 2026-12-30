@@ -53,7 +53,7 @@ sglang_token_usage{dp_rank="1"} 0.85
 """
 
 
-def test_optserve_profile_aggregates_groups_and_filters_model() -> None:
+def test_opt_serve_profile_aggregates_groups_and_filters_model() -> None:
     got = parse_replica_metrics(OPT_SERVE_METRICS, OPT_SERVE_PROFILE, model="Qwen/Qwen3-8B")
 
     assert got is not None
@@ -145,7 +145,7 @@ def test_ray_router_ranks_all_frontend_profiles(monkeypatch: pytest.MonkeyPatch)
 
     replicas = [FakeReplica(FakeReplicaId(key)) for key in "abcd"]
     for profile, expected_first in (
-        ("optserve", "b"),
+        ("opt-serve", "b"),
         ("vllm", "c"),
         ("sglang-loads", "d"),
     ):

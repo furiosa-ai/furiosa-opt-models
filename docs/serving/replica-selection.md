@@ -53,13 +53,13 @@ plugins:
           runningRequestsSpec: furiosa_opt_models_replica_running_requests
           kvUsageSpec: furiosa_opt_models_kv_cache_usage_ratio
           customMetrics:
-            - attributeKey: optserve.reserved_tokens
+            - attributeKey: opt_serve.reserved_tokens
               metricSpec: furiosa_opt_models_replica_reserved_tokens
               aggregation: sum
   - type: inflight-load-producer
     name: backend-token-load
     parameters:
-      engineLoadAttributeKey: optserve.reserved_tokens
+      engineLoadAttributeKey: opt_serve.reserved_tokens
 ```
 
 The reserved-token custom metric anchors llm-d's in-flight token load for `opt-serve`. The built-in vLLM and SGLang KV-event adapters can also feed `token-producer`, `precise-prefix-cache-producer`, and `inflight-load-producer` from each engine's native event source. Set `engineType: vllm` or `engineType: sglang` on the corresponding `kv-events-source`; the two wire formats are different. An EPP can run separate event sources for separate engine types.
@@ -89,7 +89,7 @@ from ray import serve
                     "replica-2": "http://10.0.0.12:8080/metrics",
                 }
             },
-            "metrics_profile": "optserve",
+            "metrics_profile": "opt-serve",
             "model": "Qwen/Qwen3-8B",
         },
     }
@@ -97,11 +97,11 @@ from ray import serve
 class ModelServer: ...
 ```
 
-The included static resolver is suitable for fixed replica sets. Autoscaled deployments must provide a resolver that follows Ray replica creation and removal and returns each live replica's metrics URL. Use `/metrics` for `optserve` and `vllm`; `sglang-loads` must use `/v1/loads?format=prometheus&include=core`.
+The included static resolver is suitable for fixed replica sets. Autoscaled deployments must provide a resolver that follows Ray replica creation and removal and returns each live replica's metrics URL. Use `/metrics` for `opt-serve` and `vllm`; `sglang-loads` must use `/v1/loads?format=prometheus&include=core`.
 
 Choose the profile that matches each frontend:
 
-- `optserve` reads the shared `furiosa_opt_models_*` metrics, including the reserved-token gauge.
+- `opt-serve` reads the shared `furiosa_opt_models_*` metrics, including the reserved-token gauge.
 - `vllm` reads vLLM's native `/metrics` queue, running-request, and cache-utilization metrics. This profile has no reserved-token gauge.
 - `sglang-loads` reads queue and cache-utilization values per data-parallel rank. This profile has no reserved-token gauge.
 

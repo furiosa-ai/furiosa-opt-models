@@ -4,7 +4,7 @@
 
 The adapter supports three metrics profiles:
 
-- `optserve` reads the shared `furiosa_opt_models_*` metrics, including reserved-token load.
+- `opt-serve` reads the shared `furiosa_opt_models_*` metrics, including reserved-token load.
 - `vllm` reads vLLM's native queue, running-request, and cache-utilization metrics.
 - `sglang-loads` reads SGLang queue and cache-utilization metrics from `/v1/loads?format=prometheus&include=core`.
 
