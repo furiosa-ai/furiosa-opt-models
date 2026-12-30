@@ -2017,9 +2017,13 @@ impl Module<(&Request, &Packed, &EmbeddedTime)> for Enter {
         contramap::<_, { Transport::Tdma }, (), _>(device, (request.time.view(), table.view_mut()));
         #[unroll]
         for row in 0..ModRows::SIZE {
+            // SAFETY: the features are the first 28 runs of 96 of the wider axis, in order.
+            let active = unsafe {
+                active
+                    .view()
+                    .reshape::<Chip, m![2], m![1 # 256], m![TimeStep, Time / 96 = 28, Time % 96]>()
+            };
             let from = active
-                .view()
-                .relabel::<Chip, m![2], m![1 # 256], m![TimeStep, Time / 96 = 28, Time % 96]>()
                 .tile::<m![TimeStep], 1, m![TimeStep = 1 # 2, Time / 96 = 28, Time % 96]>(row / 4);
             let to = table
                 .view_mut()

@@ -193,7 +193,8 @@ where
             >::new(LaneMode::Sequential),
             ((near.view(), far.view()), &register, ()),
         );
-        filtered.relabel()
+        // SAFETY: a group's eight lanes are the block's consecutive rows; only the axes are renamed.
+        unsafe { filtered.reshape() }
     }
 }
 
@@ -270,8 +271,9 @@ where
             >::new(LaneMode::Interleaved),
             ((near.view(), far.view()), &register, ()),
         );
+        // SAFETY: a group's eight lanes are the block's consecutive rows; only the axes are renamed.
         let samples: DmTensor<f32, X, m![Stereo], frames::Blocks<S>, m![{ frames::Row<S> }]> =
-            samples.relabel();
+            unsafe { samples.reshape() };
         contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &samples)
     }
 }

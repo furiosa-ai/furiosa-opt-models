@@ -592,9 +592,12 @@ where
                         .tile::<m![Part], 1, m![Strip % 8, Part = 1 #{!} 2, In]>(1),
                 ),
             );
-            let parts = parts
-                .view()
-                .relabel::<X, Half, Slices<Out>, m![Strip % 8, { S<In> }]>();
+            // SAFETY: a side is its part, then its input; only the axes are renamed.
+            let parts = unsafe {
+                parts
+                    .view()
+                    .reshape::<X, Half, Slices<Out>, m![Strip % 8, { S<In> }]>()
+            };
             let lanes: Lanes<In, Out, X> =
                 contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
                     device, parts,

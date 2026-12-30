@@ -74,9 +74,7 @@ where
                     packed
                         .tile::<m![Timestep], 1, m![Timestep = 1 # 2, Part, W]>(TIMESTEP)
                         .tile::<m![Part], 1, m![Timestep = 1 # 2, Part = 1 # 2, W]>(part),
-                    vector
-                        .view_mut()
-                        .relabel::<Chips, m![Timestep = 1 # 2, Part = 1 # 2, W]>(),
+                    vector.view_mut(),
                 ),
             );
             vector

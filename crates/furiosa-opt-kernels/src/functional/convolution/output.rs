@@ -91,7 +91,9 @@ where
                 }),
                 ((near.view(), far.view()), &register, ()),
             );
-        let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Row<S> }]> = samples.relabel();
+        // SAFETY: a group's eight lanes are the block's consecutive rows; only the axes are renamed.
+        let samples: DmTensor<f32, X, m![Stereo], Blocks<S>, m![{ Row<S> }]> =
+            unsafe { samples.reshape() };
         contramap::<Self::Output, { Transport::Tdma }, (), _>(device, &samples)
     }
 }

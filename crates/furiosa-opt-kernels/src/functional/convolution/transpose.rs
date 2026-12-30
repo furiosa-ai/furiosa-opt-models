@@ -200,7 +200,8 @@ where
                 >::then(LaneMode::Sequential, |x| x.plain().to_fixed(INTEGER)),
                 ((near.view(), far.view()), &register, ()),
             );
-        fixed.relabel()
+        // SAFETY: a group's halves of quads are the block's consecutive rows; only the axes are renamed.
+        unsafe { fixed.reshape() }
     }
 }
 
