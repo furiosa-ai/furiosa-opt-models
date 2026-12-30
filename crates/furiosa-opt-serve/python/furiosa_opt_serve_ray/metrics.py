@@ -10,7 +10,6 @@ from importlib.resources import files
 
 from prometheus_client.parser import text_string_to_metric_families
 
-
 _METRIC_NAMES = tomllib.loads(
     files("furiosa_opt_serve_ray").joinpath("replica_load_metrics.toml").read_text()
 )
