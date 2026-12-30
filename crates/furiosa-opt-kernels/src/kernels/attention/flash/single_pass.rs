@@ -21,7 +21,7 @@ use super::{
     Weights, Whole, absorb, accumulate, average, calculate, clear, decay, keep, maximum, transpose,
 };
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::direct;
+use crate::primitives::contramap::{Fill, direct};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{
@@ -148,10 +148,13 @@ impl<
         let pairs = const { Pairs::SIZE };
         let first_row = |tile: usize| start + (tile * Rows::SIZE).min(rows - Rows::SIZE);
         let mut transposed = Transposed::<Chips>::new();
-        transposed
+        let ones = transposed
             .view_mut()
-            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE)
-            .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
+            .tile::<m![Channel], 8, m![Channel = 8 #{!} Channel, Span % 64]>(Head::SIZE);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<{ bf16::from_f32(1.0).to_bits() as u32 }>, ones),
+        );
         let landed = land::<Whole, _, _, _, _>(device, (query, key, value), start, 0);
         let mut ready = {
             let Landed {
@@ -302,10 +305,16 @@ impl<
         } = ready;
         let score = load_score::<{ Tu::Main }, _>(device, later);
         let mut held = Peak::<Chips>::new();
-        held.view_mut().memset(START, &mut device.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<{ START.to_bits() }>, held.view_mut()),
+        );
         let previous = maximum(device, &held);
         let mut sum = Product::<Chips>::new();
-        sum.view_mut().memset(0.0, &mut device.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<0>, sum.view_mut()),
+        );
         let mut trip = Trip {
             score,
             scored,

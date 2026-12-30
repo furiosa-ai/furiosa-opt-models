@@ -15,7 +15,7 @@
 
 use crate::Error;
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Columns;
+use crate::primitives::contramap::{Columns, Fill, upload};
 use crate::primitives::hardware::engine::SLICES;
 use crate::primitives::order::{Narrowed, Packets, Routed, Turned};
 use crate::primitives::reduce::Along;
@@ -54,9 +54,8 @@ pub struct KeyCount<Spans, Chips: M = Chip, const MIN: usize = MULTI_SPAN_MIN_KE
 impl<Spans: AxisName, Chips: M, const MIN: usize> KeyCount<Spans, Chips, MIN> {
     /// Check the host extent and upload one copy per chip.
     pub async fn upload(device: &mut Device, keys: usize) -> Result<Self, Error> {
-        let count = HostTensor::<i32, m![1]>::from_vec([Self::encode(keys)?])
-            .to_hbm::<Chips, m![1]>(&mut device.pdma)
-            .await?;
+        let count = HostTensor::<i32, m![1]>::from_vec([Self::encode(keys)?]);
+        let count = upload(device, &count).await?;
         Ok(Self {
             count,
             shape: PhantomData,
@@ -592,10 +591,16 @@ impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: 
     /// slices, and a zero sum.
     fn start(device: &mut Device) -> (Self, AgreedTop<Chips, G, R, GROUP>) {
         let mut max = Peak::<Chips, G, R, GROUP>::new();
-        max.view_mut().memset(START, &mut device.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<{ START.to_bits() }>, max.view_mut()),
+        );
         let previous = maximum(device, &max);
         let mut sum = Product::<Chips, G, R, C, GROUP, SLICE>::new();
-        sum.view_mut().memset(0.0, &mut device.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<0>, sum.view_mut()),
+        );
         (Self { max, sum }, previous)
     }
 }

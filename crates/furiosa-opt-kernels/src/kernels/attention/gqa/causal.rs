@@ -3,6 +3,7 @@
 use crate::kernels::attention::full::paged::chunks::Cache as Panel;
 use crate::kernels::attention::gqa::shard::{Local, Partial, Partition};
 use crate::kernels::linear::panels::Count;
+use crate::primitives::contramap::Fill;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::{Live, Rows};
@@ -183,7 +184,10 @@ impl<
     ) -> QueryRows<Placement, Query, LocalKv, Groups, Head> {
         let mut output = QueryRows::<Placement, Query, LocalKv, Groups, Head>::new();
         let mut zero_bias = DmBias::<Placement, Query, LocalKv, Groups>::new();
-        zero_bias.view_mut().memset(0.0, &mut device.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            device,
+            (Fill::<0>, zero_bias.view_mut()),
+        );
         for tile in 0..work.interval().count::<Tile>() {
             let diagonal = tile / MaskTiles::SIZE;
             let queries = contramap::<

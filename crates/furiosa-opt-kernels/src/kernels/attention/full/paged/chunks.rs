@@ -6,6 +6,7 @@ use std::{fmt, io};
 use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
 use super::{Arrays, Scoring};
 use crate::Error;
+use crate::primitives::contramap::upload;
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, Layer};
 use crate::tensor::scalar::Value;
@@ -367,16 +368,14 @@ impl<W: AxisName> Masks<W> {
     /// The masks, placed once.
     pub async fn new(device: &mut Device) -> Result<Self, Error> {
         let tile = Cache::SIZE;
-        let causal: Causal = HostTensor::<i8, m![Cache, Cache]>::from_vec(
+        let causal = HostTensor::<i8, m![Cache, Cache]>::from_vec(
             (0..tile * tile).map(|at| i8::from(at % tile > at / tile)),
-        )
-        .to_hbm(&mut device.pdma)
-        .await?;
-        let slots: SlotTable<W> = HostTensor::<i32, m![{ Symbol<Chunks<W>> }, Cache]>::from_vec(
+        );
+        let causal: Causal = upload(device, &causal).await?;
+        let slots = HostTensor::<i32, m![{ Symbol<Chunks<W>> }, Cache]>::from_vec(
             (0..Chunks::<W>::KEYS).map(|at| i32::try_from(at).expect("a position fits I32")),
-        )
-        .to_hbm(&mut device.pdma)
-        .await?;
+        );
+        let slots: SlotTable<W> = upload(device, &slots).await?;
         Ok(Self {
             causal: causal.into_buffer(),
             slots: slots.into_buffer(),

@@ -1,7 +1,7 @@
 use super::*;
 use crate::kernels::embedding::gather::{Prefix, Read, gather_heads, gather_prefix};
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Columns;
+use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::order::{Packets, Turned};
 use crate::primitives::{Contract, Map, Transport, ZipWith, contract, contramap, map, zip_with};
 use std::marker::PhantomData;
@@ -335,8 +335,13 @@ pub(crate) fn totals<P: Panel, KvHeads: AxisName, Groups: AxisName, T: AxisName>
         Slice<KvHeads, Groups>,
         m![{ Keys<P> } % 32],
     >::new();
-    ones.view_mut()
-        .memset(const { bf16::from_f32(1.0) }, &mut context.sub);
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        context,
+        (
+            Fill::<{ bf16::from_f32(1.0).to_bits() as u32 }>,
+            ones.view_mut(),
+        ),
+    );
     let ones: TrfTensor<
         bf16,
         Chip,
@@ -880,7 +885,10 @@ pub(super) fn end<Head: AxisName, KvHeads: AxisName>(
         DmSlices<KvHeads>,
         m![Cache % Block, Head],
     > = DmTensor::new();
-    zeros.view_mut().memset(0, &mut context.sub);
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        context,
+        (Fill::<0>, zeros.view_mut()),
+    );
     let expanded: DmTensor<
         i32,
         Chip,

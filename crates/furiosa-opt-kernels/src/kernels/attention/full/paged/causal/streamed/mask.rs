@@ -1,5 +1,6 @@
 //! Which keys a query sees, as tags the vector engine reads.
 
+use crate::primitives::contramap::Fill;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 
 use furiosa_opt_std::prelude::*;
@@ -145,7 +146,10 @@ pub fn dead_grid<Chips: M + 'static, KvHeads: AxisName, Head: AxisName>(
     grid: &mut Channelled<Chips, KvHeads, Head>,
 ) {
     let mut zeros = Channelled::<Chips, KvHeads, Head>::new();
-    zeros.view_mut().memset(0, &mut device.sub);
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        device,
+        (Fill::<0>, zeros.view_mut()),
+    );
     zip_with(
         device,
         ZipWith::<DmTensor<i32, _, _, _, m![{ K<KvHeads> } % 4, Head]>>::words(|x, distance| {

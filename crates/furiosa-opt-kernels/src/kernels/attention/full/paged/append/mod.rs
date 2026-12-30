@@ -1,5 +1,6 @@
 use super::Scoring;
 use super::chunks::{Cache, Chunks, Epoch, Query, Record, Run, Runs, SlotTable};
+use crate::primitives::contramap::Fill;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::cache::{Block, Blocks, KeyValue, Layer};
@@ -86,7 +87,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         // sixteenth of the group mask's bytes, and is placed on the diagonal of a zeroed mask.
         let diagonal = diagonal(context, input);
         let mut mask = GroupMask::<KvHeads, Groups, Head, Self>::new();
-        mask.view_mut().memset(0, &mut context.sub);
+        contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+            context,
+            (Fill::<0>, mask.view_mut()),
+        );
         #[unroll]
         for t in 0..Self::SIZE {
             contramap::<DmTensor<_, _, _, _, m![Rows % 8, Cache]>, { Transport::Direct(Tu::Main) }, (), _>(context, (

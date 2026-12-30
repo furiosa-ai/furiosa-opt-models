@@ -1,6 +1,6 @@
 use super::*;
 use crate::primitives::contract::Nest;
-use crate::primitives::contramap::Columns;
+use crate::primitives::contramap::{Columns, Fill};
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::Along;
 use crate::primitives::zip_with::Interleave;
@@ -131,7 +131,10 @@ fn load_diag_bias<
         diag_i8.view(),
     );
     let mut zeros = DiagBias::<KvHeads, Groups>::new();
-    zeros.view_mut().memset(0.0f32, &mut device.sub);
+    contramap::<DmTensor<_, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
+        device,
+        (Fill::<0>, zeros.view_mut()),
+    );
     let bias = zip_with(
         device,
         ZipWith::<DmTensor<f32, _, _, _, _>>::eights(|x, visible| {
