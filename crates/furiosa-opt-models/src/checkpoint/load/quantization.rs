@@ -399,7 +399,8 @@ trait ChannelScale: MaterializableScalar + Copy {
 }
 
 impl ChannelScale for f32 {
-    /// The checkpoint's channel scales, or the largest block scale of each row, its codes folded under it.
+    /// The checkpoint's channel scales as stored. APPROX for a grid of block scales: each row takes its
+    /// largest one, and codes of its other blocks round again under it.
     fn channels<In: M + 'static, Out: M + 'static>(
         loader: &mut Loader<'_>,
     ) -> Result<(RawReader<f8e4m3>, RawReader<Self>), Error> {
