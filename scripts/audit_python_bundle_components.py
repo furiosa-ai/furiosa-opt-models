@@ -114,11 +114,15 @@ def _component(
         "redistribution_scope": "customer runtime Python wheel",
         "obligations": _obligations(expression, licensing),
     }
-    error = None if status == "SPDX match" else (
-        f"component:{distribution.metadata['Name']}/{name}",
-        version,
-        status,
-        reason,
+    error = (
+        None
+        if status == "SPDX match"
+        else (
+            f"component:{distribution.metadata['Name']}/{name}",
+            version,
+            status,
+            reason,
+        )
     )
     return item, error
 
