@@ -2,9 +2,9 @@
 the token operands and calls the engine runs them in.
 
 - `State` holds vLLM's batch, and what each request has generated, drawn and asked to score.
-- `Step` splits a scheduled step into calls and runs each. A call's rows take their tokens from one
-  operand on the device, except that a decoding run's last row may take the token an uncollected
-  call selects there.
+- `Step` partitions the current framework step into calls and runs each. A call's rows take their
+  tokens from one operand on the device, except that a decoding run's last row may take the token an
+  uncollected call selects there.
 """
 
 from __future__ import annotations
