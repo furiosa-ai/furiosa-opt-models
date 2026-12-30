@@ -142,7 +142,15 @@ mod tests {
         // Configuration rejects PP first; exercise the loader's independent guard directly.
         let placement = crate::placement::ModelPlacement::decoder(
             ModelTopology::new(model.tensor_parallel, model.pipeline_parallel).unwrap(),
-            vec![model.chips.clone()],
+            vec![
+                model
+                    .chips
+                    .iter()
+                    .copied()
+                    .map(u8::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+            ],
             &model.alias,
         )
         .unwrap();
