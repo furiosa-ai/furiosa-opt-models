@@ -70,8 +70,7 @@ impl GenerationStopMatcher {
         }
 
         let output_tokens = self.observed_tokens.saturating_add(1);
-        let stops_enabled = output_tokens > self.conditions.min_tokens;
-        if stops_enabled && self.conditions.stop_token_ids.contains(&token_id) {
+        if self.stops_on(token_id) {
             self.stop_reason = Some(StopReason::StopTokenId);
             return StopDecision {
                 released_text: std::mem::take(&mut self.pending_text),
@@ -81,6 +80,24 @@ impl GenerationStopMatcher {
         }
 
         self.observed_tokens = output_tokens;
+        self.observe_text(decoded_delta)
+    }
+
+    pub(crate) fn stops_on(&self, token_id: u32) -> bool {
+        self.observed_tokens.saturating_add(1) > self.conditions.min_tokens
+            && self.conditions.stop_token_ids.contains(&token_id)
+    }
+
+    /// Observe decoder tail text without inventing another sampled token.
+    pub(crate) fn observe_text(&mut self, decoded_delta: &str) -> StopDecision {
+        if let Some(stop_reason) = self.stop_reason {
+            return StopDecision {
+                released_text: String::new(),
+                stop_reason: Some(stop_reason),
+                pending_text_bytes: 0,
+            };
+        }
+        let stops_enabled = self.observed_tokens > self.conditions.min_tokens;
         self.pending_text.push_str(decoded_delta);
         if !stops_enabled {
             let release_end = self.pending_prefix_start();

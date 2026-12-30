@@ -863,6 +863,42 @@ mod tests {
     }
 
     #[test]
+    fn suffix_eviction_reclaims_a_long_prefix_without_recursive_root_paths() {
+        const BLOCKS: usize = 8192;
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(1, BLOCKS).unwrap()]).unwrap();
+        let namespace = CacheNamespace::new("long-prefix");
+        let tokens = (0..BLOCKS as u32).collect::<Vec<_>>();
+        let indexed = index_prompt(&cache, namespace.clone(), &tokens);
+        drop(indexed);
+        let reclaimed = cache.allocate_for_tokens(BLOCKS).unwrap();
+        assert_eq!(reclaimed.counts_by_pool(), [BLOCKS]);
+        assert_eq!(cache.probe_prefix(&namespace, &tokens), 0);
+    }
+
+    #[test]
+    fn evicting_branch_leaves_preserves_the_shared_parent_and_lru_order() {
+        let cache = PagedCache::new(vec![PagedPoolConfig::new(1, 4).unwrap()]).unwrap();
+        let namespace = CacheNamespace::new("branching-prefix");
+        let first = cache.allocate_for_tokens(2).unwrap();
+        cache
+            .insert_prompt_prefix(&namespace, &[1, 2], &first)
+            .unwrap();
+        drop(first);
+        let second = cache.allocate_for_tokens(2).unwrap();
+        cache
+            .insert_prompt_prefix(&namespace, &[1, 3], &second)
+            .unwrap();
+        drop(second);
+        assert!(cache.evict_unused_prefix().unwrap());
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 2, 9]), 1);
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 3, 9]), 2);
+        assert!(cache.evict_unused_prefix().unwrap());
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 3, 9]), 1);
+        assert!(cache.evict_unused_prefix().unwrap());
+        assert_eq!(cache.probe_prefix(&namespace, &[1, 3, 9]), 0);
+    }
+
+    #[test]
     fn eviction_skips_prefix_pages_pinned_by_a_live_sequence() {
         let cache = PagedCache::new(vec![
             PagedPoolConfig::new(2, 3).expect("valid test page geometry"),

@@ -9,15 +9,11 @@ use super::{
 #[derive(Debug, Default)]
 struct RadixNode {
     id: u64,
-    children: HashMap<Arc<[u32]>, RadixNode>,
+    children: HashMap<Arc<[u32]>, u64>,
     pages: Option<Vec<PageRef>>,
     last_access: u64,
-    path: Option<Arc<PathLink>>,
-}
-
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct PathLink {
-    parent: Option<Arc<PathLink>>,
+    // Direct parent identity makes leaf removal independent of prefix depth.
+    parent: Option<u64>,
     edge: Arc<[u32]>,
 }
 
@@ -26,7 +22,6 @@ struct PrefixCandidate {
     last_access: u64,
     node_id: u64,
     namespace: Arc<CacheNamespace>,
-    path: Arc<PathLink>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +45,9 @@ pub(super) struct PrefixIndex {
     pub(super) quantum: usize,
     pub(super) pages_per_pool: Vec<usize>,
     pages_per_quantum: usize,
-    namespaces: BTreeMap<CacheNamespace, RadixNode>,
+    namespaces: BTreeMap<CacheNamespace, HashMap<Arc<[u32]>, u64>>,
+    // Namespace roots hold edges; all page-bearing nodes have stable indexed identities.
+    nodes: HashMap<u64, RadixNode>,
     lru: BTreeSet<PrefixCandidate>,
     candidates: HashMap<u64, PrefixCandidate>,
     clock: u64,
@@ -82,6 +79,7 @@ impl PrefixIndex {
             pages_per_pool,
             pages_per_quantum,
             namespaces: BTreeMap::new(),
+            nodes: HashMap::new(),
             lru: BTreeSet::new(),
             candidates: HashMap::new(),
             clock: 0,
@@ -111,32 +109,34 @@ impl PrefixIndex {
         self.clock = self.clock.wrapping_add(1);
         let access = self.clock;
         let quantum = self.quantum;
-        let Self {
-            namespaces,
-            lru,
-            candidates,
-            ..
-        } = self;
-        let Some(mut node) = namespaces.get_mut(namespace) else {
+        let Some(root) = self.namespaces.get(namespace) else {
             return PrefixHit {
                 tokens: 0,
                 pages_by_quantum: Vec::new(),
             };
         };
+        let mut next = root.get(&tokens[..quantum]).copied();
         let mut pages_by_quantum = Vec::new();
         let mut matched = 0;
-        for chunk in tokens[..safe_tokens].chunks_exact(quantum) {
-            let Some(child) = node.children.get_mut(chunk) else {
+        for (index, chunk) in tokens[..safe_tokens].chunks_exact(quantum).enumerate() {
+            let Some(id) = next else {
                 break;
             };
+            let Some(child) = self.nodes.get_mut(&id) else {
+                break;
+            };
+            debug_assert_eq!(child.edge.as_ref(), chunk);
             let Some(pages) = child.pages.clone() else {
                 break;
             };
             child.last_access = access;
-            refresh_leaf_candidate(lru, candidates, namespace, child);
+            refresh_leaf_candidate(&mut self.lru, &mut self.candidates, namespace, child);
             pages_by_quantum.push(pages);
             matched += quantum;
-            node = child;
+            next = tokens
+                .get((index + 1) * quantum..(index + 2) * quantum)
+                .and_then(|chunk| child.children.get(chunk))
+                .copied();
         }
         PrefixHit {
             tokens: matched,
@@ -147,19 +147,20 @@ impl PrefixIndex {
     /// Return the matching prefix length without touching LRU recency.
     pub(super) fn probe_prefix(&self, namespace: &CacheNamespace, tokens: &[u32]) -> usize {
         let safe_tokens = tokens.len().saturating_sub(1) / self.quantum * self.quantum;
-        let Some(mut node) = self.namespaces.get(namespace) else {
+        let Some(root) = self.namespaces.get(namespace) else {
             return 0;
         };
+        let mut children = root;
         let mut matched = 0;
         for chunk in tokens[..safe_tokens].chunks_exact(self.quantum) {
-            let Some(child) = node.children.get(chunk) else {
+            let Some(child) = children.get(chunk).and_then(|id| self.nodes.get(id)) else {
                 break;
             };
             if child.pages.is_none() {
                 break;
             }
             matched += self.quantum;
-            node = child;
+            children = &child.children;
         }
         matched
     }
@@ -209,7 +210,7 @@ impl PrefixIndex {
                 ));
             }
         }
-        let mut existing_node = self.namespaces.get(&namespace);
+        let mut existing_children = self.namespaces.get(&namespace);
         let mut missing_subtree = false;
         let mut new_nodes = 0usize;
         for chunk in tokens[..full_quanta * self.quantum].chunks_exact(self.quantum) {
@@ -217,13 +218,13 @@ impl PrefixIndex {
                 new_nodes += 1;
                 continue;
             }
-            let Some(parent) = existing_node else {
+            let Some(children) = existing_children else {
                 new_nodes += 1;
                 missing_subtree = true;
                 continue;
             };
-            match parent.children.get(chunk) {
-                Some(child) => existing_node = Some(child),
+            match children.get(chunk) {
+                Some(id) => existing_children = self.nodes.get(id).map(|node| &node.children),
                 None => {
                     new_nodes += 1;
                     missing_subtree = true;
@@ -237,41 +238,57 @@ impl PrefixIndex {
             .ok_or_else(|| ServeError::Internal("radix node ID exhausted".into()))?;
         self.clock = self.clock.wrapping_add(1);
         let access = self.clock;
-        let namespace_key = namespace.clone();
-        let quantum = self.quantum;
-        let Self {
-            namespaces,
-            lru,
-            candidates,
-            next_node_id,
-            ..
-        } = self;
-        let mut node = namespaces.entry(namespace).or_default();
-        for (index, chunk) in tokens[..full_quanta * quantum]
-            .chunks_exact(quantum)
+        self.namespaces.entry(namespace.clone()).or_default();
+        let mut parent = None;
+        for (index, chunk) in tokens[..full_quanta * self.quantum]
+            .chunks_exact(self.quantum)
             .enumerate()
         {
-            if !node.children.contains_key(chunk) {
-                remove_leaf_candidate(lru, candidates, node.id);
-                let id = *next_node_id;
-                *next_node_id = (*next_node_id)
-                    .checked_add(1)
-                    .ok_or_else(|| ServeError::Internal("radix node ID exhausted".into()))?;
+            let existing = match parent {
+                Some(id) => self
+                    .nodes
+                    .get(&id)
+                    .expect("inserted parent")
+                    .children
+                    .get(chunk),
+                None => self
+                    .namespaces
+                    .get(&namespace)
+                    .expect("inserted namespace")
+                    .get(chunk),
+            }
+            .copied();
+            let id = if let Some(id) = existing {
+                id
+            } else {
+                let id = self.next_node_id;
+                self.next_node_id += 1;
                 let edge: Arc<[u32]> = Arc::from(chunk);
-                let path = Arc::new(PathLink {
-                    parent: node.path.clone(),
-                    edge: Arc::clone(&edge),
-                });
-                node.children.insert(
-                    edge,
+                self.nodes.insert(
+                    id,
                     RadixNode {
                         id,
-                        path: Some(path),
+                        parent,
+                        edge: edge.clone(),
                         ..RadixNode::default()
                     },
                 );
-            }
-            let child = node.children.get_mut(chunk).expect("inserted above");
+                if let Some(parent) = parent {
+                    remove_leaf_candidate(&mut self.lru, &mut self.candidates, parent);
+                    self.nodes
+                        .get_mut(&parent)
+                        .expect("inserted parent")
+                        .children
+                        .insert(edge, id);
+                } else {
+                    self.namespaces
+                        .get_mut(&namespace)
+                        .expect("inserted namespace")
+                        .insert(edge, id);
+                }
+                id
+            };
+            let child = self.nodes.get_mut(&id).expect("inserted child");
             if child.pages.is_none() {
                 let pages = pages_by_quantum[index].clone();
                 for page in &pages {
@@ -285,8 +302,8 @@ impl PrefixIndex {
                 child.pages = Some(pages);
             }
             child.last_access = access;
-            refresh_leaf_candidate(lru, candidates, &namespace_key, child);
-            node = child;
+            refresh_leaf_candidate(&mut self.lru, &mut self.candidates, &namespace, child);
+            parent = Some(id);
         }
         Ok(())
     }
@@ -295,11 +312,7 @@ impl PrefixIndex {
         self.lru
             .iter()
             .find(|candidate| {
-                let Some(root) = self.namespaces.get(candidate.namespace.as_ref()) else {
-                    return false;
-                };
-                let path = path_edges(&candidate.path);
-                let Some(leaf) = node_at_path(root, &path) else {
+                let Some(leaf) = self.nodes.get(&candidate.node_id) else {
                     return false;
                 };
                 leaf.id == candidate.node_id
@@ -321,8 +334,16 @@ impl PrefixIndex {
         pools: &BTreeMap<PoolId, BlockPool>,
     ) -> Option<(CacheNamespace, Vec<u32>)> {
         let candidate = self.eviction_candidate(pools)?;
-        let tokens = path_edges(&candidate.path)
+        let mut edges = Vec::new();
+        let mut id = Some(candidate.node_id);
+        while let Some(current) = id {
+            let node = self.nodes.get(&current)?;
+            edges.push(node.edge.as_ref());
+            id = node.parent;
+        }
+        let tokens = edges
             .into_iter()
+            .rev()
             .flat_map(|edge| edge.iter().copied())
             .collect();
         Some((candidate.namespace.as_ref().clone(), tokens))
@@ -338,19 +359,11 @@ impl PrefixIndex {
             return Ok(false);
         };
         remove_leaf_candidate(&mut self.lru, &mut self.candidates, candidate.node_id);
-        let namespace = candidate.namespace.as_ref().clone();
-        let path = path_edges(&candidate.path);
-        let Self {
-            namespaces,
-            lru,
-            candidates,
-            ..
-        } = self;
-        let root = namespaces
-            .get_mut(&namespace)
-            .expect("indexed candidate namespace exists");
-        let leaf = node_at_path_mut(root, &path)
-            .ok_or_else(|| ServeError::Internal("radix eviction path vanished".into()))?;
+        let namespace = candidate.namespace.as_ref();
+        let leaf = self
+            .nodes
+            .get_mut(&candidate.node_id)
+            .ok_or_else(|| ServeError::Internal("radix eviction node vanished".into()))?;
         if let Some(pages) = leaf.pages.take() {
             for page in pages {
                 pools
@@ -359,21 +372,29 @@ impl PrefixIndex {
                     .release_prefix(page)?;
             }
         }
-        prune_path(root, &path);
-        if root.children.is_empty() && root.pages.is_none() {
-            namespaces.remove(&namespace);
-        } else {
-            let mut parent = root;
-            for edge in path.iter().take(path.len().saturating_sub(1)) {
-                let Some(child) = parent.children.get_mut(*edge) else {
-                    break;
-                };
-                if child.children.is_empty() && child.pages.is_some() {
-                    refresh_leaf_candidate(lru, candidates, &namespace, child);
-                    break;
-                }
-                parent = child;
+        let mut current = Some(candidate.node_id);
+        while let Some(id) = current {
+            let node = self.nodes.get(&id).expect("retained radix node");
+            if !node.children.is_empty() || node.pages.is_some() {
+                break;
             }
+            let node = self.nodes.remove(&id).expect("retained radix node");
+            remove_leaf_candidate(&mut self.lru, &mut self.candidates, id);
+            if let Some(parent) = node.parent {
+                let parent_node = self.nodes.get_mut(&parent).expect("retained parent");
+                parent_node.children.remove(node.edge.as_ref());
+                refresh_leaf_candidate(&mut self.lru, &mut self.candidates, namespace, parent_node);
+            } else {
+                let root = self
+                    .namespaces
+                    .get_mut(namespace)
+                    .expect("retained namespace");
+                root.remove(node.edge.as_ref());
+                if root.is_empty() {
+                    self.namespaces.remove(namespace);
+                }
+            }
+            current = node.parent;
         }
         Ok(true)
     }
@@ -390,9 +411,6 @@ fn refresh_leaf_candidate(
         lru.remove(previous);
     }
     if node.children.is_empty() && node.pages.is_some() {
-        let Some(path) = node.path.as_ref() else {
-            return;
-        };
         let candidate = PrefixCandidate {
             last_access: node.last_access,
             node_id: node.id,
@@ -400,7 +418,6 @@ fn refresh_leaf_candidate(
                 || Arc::new(namespace.clone()),
                 |old| Arc::clone(&old.namespace),
             ),
-            path: Arc::clone(path),
         };
         lru.insert(candidate.clone());
         candidates.insert(node.id, candidate);
@@ -415,45 +432,4 @@ fn remove_leaf_candidate(
     if let Some(candidate) = candidates.remove(&node_id) {
         lru.remove(&candidate);
     }
-}
-
-fn path_edges(path: &PathLink) -> Vec<&[u32]> {
-    let mut edges = Vec::new();
-    let mut link = Some(path);
-    while let Some(current) = link {
-        edges.push(current.edge.as_ref());
-        link = current.parent.as_deref();
-    }
-    edges.reverse();
-    edges
-}
-
-fn node_at_path<'a>(node: &'a RadixNode, path: &[&[u32]]) -> Option<&'a RadixNode> {
-    let mut node = node;
-    for edge in path {
-        node = node.children.get(*edge)?;
-    }
-    Some(node)
-}
-
-fn node_at_path_mut<'a>(mut node: &'a mut RadixNode, path: &[&[u32]]) -> Option<&'a mut RadixNode> {
-    for edge in path {
-        node = node.children.get_mut(*edge)?;
-    }
-    Some(node)
-}
-
-fn prune_path(node: &mut RadixNode, path: &[&[u32]]) -> bool {
-    if path.is_empty() {
-        return node.children.is_empty() && node.pages.is_none();
-    }
-    let edge = &path[0];
-    let Some(child) = node.children.get_mut(*edge) else {
-        return false;
-    };
-    let remove = prune_path(child, &path[1..]);
-    if remove {
-        node.children.remove(*edge);
-    }
-    node.children.is_empty() && node.pages.is_none()
 }

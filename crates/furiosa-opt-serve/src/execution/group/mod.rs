@@ -53,7 +53,7 @@ struct RuntimeSequence {
     started_at: Instant,
     last_token_at: Option<Instant>,
     generated_tokens: Vec<u32>,
-    visible_text: String,
+    decoder: crate::preprocessing::IncrementalDecoder,
     pending_deltas: VecDeque<PendingDelta>,
     pending_token: Option<u32>,
     adapter: Option<furiosa_opt_models::decoder::Adapter>,

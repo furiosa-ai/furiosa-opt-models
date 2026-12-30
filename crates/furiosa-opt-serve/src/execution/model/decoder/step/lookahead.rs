@@ -12,7 +12,6 @@ pub(crate) struct PrefillLookahead {
     pub(crate) keep: decoder::Keep,
 }
 
-#[derive(PartialEq)]
 struct Signature {
     lease: u64,
     start: usize,
@@ -21,6 +20,7 @@ struct Signature {
     adapter: Option<decoder::Adapter>,
 }
 
+#[cfg(test)]
 fn signature(batch: &DecoderBatch) -> Vec<Signature> {
     batch
         .calls
@@ -35,6 +35,16 @@ fn signature(batch: &DecoderBatch) -> Vec<Signature> {
         .collect()
 }
 
+impl Signature {
+    fn matches(&self, call: &crate::execution::model::decoder::batch::DecoderCall) -> bool {
+        self.lease == call.lease.id()
+            && self.start == call.input_start
+            && self.tokens == call.token_ids
+            && self.keep == call.keep
+            && self.adapter == call.adapter
+    }
+}
+
 pub(in crate::execution::model::decoder) struct PreparedPrefill {
     signature: Vec<Signature>,
     input: decoder::Input,
@@ -44,7 +54,13 @@ pub(in crate::execution::model::decoder) struct PreparedPrefill {
 
 impl PreparedPrefill {
     pub(super) fn matches(&self, batch: &DecoderBatch, fenced: bool) -> bool {
-        self.fenced == fenced && self.signature == signature(batch)
+        self.fenced == fenced
+            && self.signature.len() == batch.calls.len()
+            && self
+                .signature
+                .iter()
+                .zip(&batch.calls)
+                .all(|(signature, call)| signature.matches(call))
     }
     pub(super) fn into_inputs(self) -> (decoder::Input, decoder::Metadata) {
         (self.input, self.metadata)
@@ -159,14 +175,14 @@ mod tests {
         );
         let mut batch = DecoderBatch::try_new(vec![call]).unwrap();
         let original = signature(&batch);
-        assert!(original == signature(&batch));
+        assert!(original[0].matches(&batch.calls[0]));
         batch.calls[0].token_ids[0] = 3;
-        assert!(original != signature(&batch));
+        assert!(!original[0].matches(&batch.calls[0]));
         batch.calls[0].token_ids[0] = 1;
         batch.calls[0].keep = decoder::Keep::Last;
-        assert!(original != signature(&batch));
+        assert!(!original[0].matches(&batch.calls[0]));
         batch.calls[0].keep = decoder::Keep::None;
         batch.calls[0].input_start = 2;
-        assert!(original != signature(&batch));
+        assert!(!original[0].matches(&batch.calls[0]));
     }
 }

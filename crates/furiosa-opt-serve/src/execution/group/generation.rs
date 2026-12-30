@@ -136,7 +136,7 @@ pub(super) async fn admit(state: &mut WorkerState, command: Command) {
         started_at: enqueued_at,
         last_token_at: None,
         generated_tokens: Vec::new(),
-        visible_text: String::new(),
+        decoder: Default::default(),
         pending_deltas: VecDeque::new(),
         pending_token: None,
         adapter,
@@ -363,15 +363,19 @@ pub(super) async fn execute_step(
                 metrics::counter!("opt_serve_cache_preemptions_total").increment(1);
                 return Ok(());
             }
-            let (kind, message) = match cause {
-                ServeError::Capacity(message) => (0, message),
-                ServeError::InvalidRequest(message) => (1, message),
+            enum Refusal {
+                Capacity(String),
+                InvalidRequest(String),
+            }
+            let refusal = match cause {
+                ServeError::Capacity(message) => Refusal::Capacity(message),
+                ServeError::InvalidRequest(message) => Refusal::InvalidRequest(message),
                 error => return Err(error),
             };
             for item in &executed_work {
-                let error = match kind {
-                    0 => ServeError::Capacity(message.clone()),
-                    _ => ServeError::InvalidRequest(message.clone()),
+                let error = match &refusal {
+                    Refusal::Capacity(message) => ServeError::Capacity(message.clone()),
+                    Refusal::InvalidRequest(message) => ServeError::InvalidRequest(message.clone()),
                 };
                 finish_sequence(state, item.sequence(), Some(Err(error)));
             }
@@ -541,17 +545,38 @@ fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(),
             .sequences
             .get_mut(&id)
             .ok_or_else(|| ServeError::Internal(format!("missing sequence {}", id.get())))?;
-        sequence.generated_tokens.push(token);
-        let decoded =
-            processor.decode_tokens(&sequence.generated_tokens, sequence.skip_special_tokens);
-        sequence.generated_tokens.pop();
-        let full_text = decoded?;
-        let decoded_delta = full_text
-            .strip_prefix(&sequence.visible_text)
-            .unwrap_or(&full_text)
-            .to_owned();
-        let decision = sequence.stop_matcher.observe(token, &decoded_delta);
-        let stopped_by_token = decision.stop_reason == Some(StopReason::StopTokenId);
+        let stopped_by_token = sequence.stop_matcher.stops_on(token);
+        let mut decoded_delta = if stopped_by_token {
+            sequence.decoder.finish(
+                &processor,
+                &sequence.generated_tokens,
+                sequence.skip_special_tokens,
+            )?
+        } else {
+            let mut delta =
+                sequence
+                    .decoder
+                    .push(&processor, token, sequence.skip_special_tokens)?;
+            sequence.generated_tokens.push(token);
+            if sequence.generated_tokens.len() >= sequence.max_output_tokens {
+                delta.push_str(&sequence.decoder.finish(
+                    &processor,
+                    &sequence.generated_tokens,
+                    sequence.skip_special_tokens,
+                )?);
+            }
+            delta
+        };
+        let decision = if stopped_by_token {
+            let mut tail = sequence.stop_matcher.observe_text(&decoded_delta);
+            let stopped = sequence.stop_matcher.observe(token, "");
+            tail.released_text.push_str(&stopped.released_text);
+            tail.stop_reason = stopped.stop_reason;
+            tail.pending_text_bytes = stopped.pending_text_bytes;
+            tail
+        } else {
+            sequence.stop_matcher.observe(token, &decoded_delta)
+        };
         if !stopped_by_token {
             let token_at = Instant::now();
             if let Some(previous) = sequence.last_token_at.replace(token_at) {
@@ -561,13 +586,20 @@ fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(),
                 metrics::histogram!("opt_serve_generation_time_to_first_token_seconds")
                     .record(token_at.duration_since(sequence.started_at).as_secs_f64());
             }
-            sequence.generated_tokens.push(token);
+        }
+        if !stopped_by_token || !decoded_delta.is_empty() {
             sequence.pending_deltas.push_back(PendingDelta {
                 choice_index: sequence.choice_index,
-                token_id: Some(token),
-                text: decoded_delta,
+                token_id: (!stopped_by_token).then_some(token),
+                text: std::mem::take(&mut decoded_delta),
             });
-            sequence.visible_text = full_text;
+        }
+        if decision.stop_reason == Some(StopReason::StopString) {
+            sequence.decoder.finish(
+                &processor,
+                &sequence.generated_tokens,
+                sequence.skip_special_tokens,
+            )?;
         }
 
         let mut released_text = decision.released_text;

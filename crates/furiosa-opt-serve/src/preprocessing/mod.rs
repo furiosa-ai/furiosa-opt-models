@@ -5,7 +5,9 @@ use sentencepiece_rust::{PieceType, SentencePieceProcessor};
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
+mod decoder;
 mod gemma4;
+pub(crate) use decoder::IncrementalDecoder;
 
 pub(crate) use gemma4::Gemma4MediaProcessor;
 #[cfg(test)]

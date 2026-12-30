@@ -15,7 +15,7 @@ use crate::{
 };
 use serde::Deserialize;
 
-use super::Processor;
+use super::{IncrementalDecoder, Processor};
 
 const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 
@@ -299,6 +299,25 @@ async fn pinned_checkpoint_processors_match_transformers() {
         } else {
             generate(&processor, Prompt::Text(fixtures.text_input.clone()))
         };
+        for skip_special in [false, true] {
+            let mut decoder = IncrementalDecoder::default();
+            let mut text = String::new();
+            for &token in &input_tokens {
+                text.push_str(&decoder.push(&processor, token, skip_special).unwrap());
+            }
+            text.push_str(
+                &decoder
+                    .finish(&processor, &input_tokens, skip_special)
+                    .unwrap(),
+            );
+            assert_eq!(
+                text,
+                processor
+                    .decode_tokens(&input_tokens, skip_special)
+                    .unwrap(),
+                "incremental decode must preserve each pinned checkpoint's full text"
+            );
+        }
         assert_eq!(input_tokens, fixture.expected_text_token_ids);
         assert_eq!(
             processor.decode_tokens(&input_tokens, true).unwrap(),

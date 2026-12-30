@@ -380,19 +380,32 @@ impl JsonSchemaConstraint {
 /// One owned text-embedding batch with one optional output width.
 #[derive(Debug)]
 pub struct EmbeddingInput {
-    inputs: Vec<String>,
-    token_ids: Option<Vec<Vec<u32>>>,
+    inputs: EmbeddingInputs,
     dimensions: Option<usize>,
     pooling: crate::profiles::EmbeddingPooling,
     normalize: bool,
     return_tokens: bool,
 }
 
+#[derive(Debug)]
+enum EmbeddingInputs {
+    Text(Vec<String>),
+    TokenIds(Vec<Vec<u32>>),
+}
+
 impl EmbeddingInput {
     pub fn new(inputs: Vec<String>, dimensions: Option<usize>) -> Result<Self, ServeError> {
+        Self::from_inputs(EmbeddingInputs::Text(inputs), dimensions)
+    }
+    pub fn from_token_ids(
+        tokens: Vec<Vec<u32>>,
+        dimensions: Option<usize>,
+    ) -> Result<Self, ServeError> {
+        Self::from_inputs(EmbeddingInputs::TokenIds(tokens), dimensions)
+    }
+    fn from_inputs(inputs: EmbeddingInputs, dimensions: Option<usize>) -> Result<Self, ServeError> {
         let input = Self {
             inputs,
-            token_ids: None,
             dimensions,
             pooling: Default::default(),
             normalize: true,
@@ -401,29 +414,23 @@ impl EmbeddingInput {
         input.validate()?;
         Ok(input)
     }
-
-    pub fn from_token_ids(
-        tokens: Vec<Vec<u32>>,
-        dimensions: Option<usize>,
-    ) -> Result<Self, ServeError> {
-        if tokens.is_empty() || tokens.iter().any(Vec::is_empty) {
-            return Err(ServeError::InvalidRequest(
-                "embedding token sequences must be nonempty".into(),
-            ));
-        }
-        let mut input = Self::new(vec!["token input".into(); tokens.len()], dimensions)?;
-        input.inputs.clear();
-        input.token_ids = Some(tokens);
-        Ok(input)
-    }
     pub fn token_ids(&self) -> Option<&[Vec<u32>]> {
-        self.token_ids.as_deref()
+        match &self.inputs {
+            EmbeddingInputs::TokenIds(tokens) => Some(tokens),
+            EmbeddingInputs::Text(_) => None,
+        }
     }
     pub fn count(&self) -> usize {
-        self.token_ids.as_ref().map_or(self.inputs.len(), Vec::len)
+        match &self.inputs {
+            EmbeddingInputs::Text(texts) => texts.len(),
+            EmbeddingInputs::TokenIds(tokens) => tokens.len(),
+        }
     }
     pub fn inputs(&self) -> &[String] {
-        &self.inputs
+        match &self.inputs {
+            EmbeddingInputs::Text(texts) => texts,
+            EmbeddingInputs::TokenIds(_) => &[],
+        }
     }
 
     pub const fn dimensions(&self) -> Option<usize> {
@@ -453,10 +460,22 @@ impl EmbeddingInput {
     }
 
     fn validate(&self) -> Result<(), ServeError> {
-        if self.inputs.is_empty() || self.inputs.iter().any(|text| text.trim().is_empty()) {
-            return Err(ServeError::InvalidRequest(
-                "embedding inputs must contain non-empty text".into(),
-            ));
+        match &self.inputs {
+            EmbeddingInputs::Text(texts)
+                if texts.is_empty() || texts.iter().any(|text| text.trim().is_empty()) =>
+            {
+                return Err(ServeError::InvalidRequest(
+                    "embedding inputs must contain non-empty text".into(),
+                ));
+            }
+            EmbeddingInputs::TokenIds(tokens)
+                if tokens.is_empty() || tokens.iter().any(Vec::is_empty) =>
+            {
+                return Err(ServeError::InvalidRequest(
+                    "embedding token sequences must be nonempty".into(),
+                ));
+            }
+            _ => {}
         }
         if self.dimensions == Some(0) {
             return Err(ServeError::InvalidRequest(
@@ -897,4 +916,26 @@ pub enum GenerationEvent {
         choice: usize,
         reason: FinishReason,
     },
+}
+
+#[cfg(test)]
+mod embedding_input_tests {
+    use super::*;
+    #[test]
+    fn text_and_token_batches_keep_one_input_kind_and_shared_output_defaults() {
+        let text = EmbeddingInput::new(vec!["hello".into()], Some(3)).unwrap();
+        assert_eq!(text.count(), 1);
+        assert_eq!(text.inputs(), ["hello"]);
+        assert!(text.token_ids().is_none());
+        let tokens = EmbeddingInput::from_token_ids(vec![vec![1, 2], vec![3]], Some(3)).unwrap();
+        assert_eq!(tokens.count(), 2);
+        assert_eq!(tokens.token_ids().unwrap(), [vec![1, 2], vec![3]]);
+        assert!(tokens.inputs().is_empty());
+        assert_eq!(text.dimensions(), tokens.dimensions());
+        assert_eq!(text.pooling(), tokens.pooling());
+        assert_eq!(text.normalize(), tokens.normalize());
+        assert!(EmbeddingInput::new(vec![" ".into()], None).is_err());
+        assert!(EmbeddingInput::from_token_ids(vec![vec![]], None).is_err());
+        assert!(EmbeddingInput::from_token_ids(vec![vec![1]], Some(0)).is_err());
+    }
 }
