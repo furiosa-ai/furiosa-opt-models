@@ -4,14 +4,15 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::block::mapping::{
     AdalnLayout, Chip, ChipAxis, DownLayout, Head, HeadNormLayout, NormLayout, OutLayout,
     QkvLayout, Time, TimeFeatures, UpLayout, Width,
 };
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Attended, Expanded, Heads};
 use furiosa_opt_std::prelude::*;
 
 const CHIPS: usize = ChipAxis::SIZE;
 const WIDTH: usize = Width::SIZE;
 const HEAD: usize = Head::SIZE;
 const TIME: usize = TimeFeatures::SIZE;
-const HEADS: usize = 56;
-const INTER: usize = 14336;
+const HEADS: usize = <Heads<Attended>>::SIZE;
+const INTER: usize = Expanded::SIZE;
 
 /// Rotated pairs of a head; its other channels keep their order.
 const ANGLES: usize = 48;

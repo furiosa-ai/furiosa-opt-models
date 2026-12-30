@@ -23,15 +23,15 @@
 mod loader;
 mod tuple;
 
+pub(crate) mod codec;
 pub(crate) mod config;
 pub(crate) mod load;
 pub(crate) mod pipeline;
-pub(crate) mod quantization;
 pub(crate) mod transfer;
 
 pub(crate) use furiosa_opt_kernels::tensor::memory::Transfer;
+pub(crate) use furiosa_opt_kernels::tensor::quantization::Quantization;
 pub(crate) use loader::{Loader, Reader};
-pub(crate) use quantization::{Quantization, precision, read_quantized};
 pub(crate) use transfer::{Delta, Host, Storage};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +47,7 @@ use serde_json::Value;
 
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, TensorView, host};
+use load::quantization::online::Online;
 
 /// The configs and stored tensors of one model or pipeline, as plain data.
 #[derive(Clone, Default)]
@@ -329,14 +330,10 @@ pub(crate) struct View<'a> {
     /// The document the load reads as its config.
     document: &'a str,
     tensors: &'a BTreeMap<String, Tensor<host::Storage>>,
-    quantization: Option<Quantization>,
+    quantization: Option<Online>,
 }
 
 impl Checkpoint {
-    pub(crate) fn floats(view: &TensorView<'_>) -> Option<Vec<f32>> {
-        view.floats()
-    }
-
     /// This checkpoint as a load reads it, its weights as stored.
     pub(crate) fn view(&self) -> View<'_> {
         View {
@@ -366,32 +363,27 @@ impl<'a> View<'a> {
         Ok(Self { document, ..self })
     }
 
-    /// The same checkpoint, whose BF16 projections the load quantizes as `quantization` says. A
-    /// config that declares a quantization is refused: such a checkpoint loads its own weights.
-    pub(crate) fn quantized(self, quantization: Quantization) -> Result<Self, Error> {
+    /// The same checkpoint, whose BF16 projections the load quantizes as `quantization` says, if at
+    /// all. A config that declares a quantization is refused then: such a checkpoint loads its own
+    /// weights.
+    pub(crate) fn quantized(self, quantization: Option<Quantization>) -> Result<Self, Error> {
+        let Some(quantization) = quantization else {
+            return Ok(self);
+        };
         if self.declaration()?.is_some() {
             return Err(Error::InvalidData {
                 name: "config.json:quantization_config".into(),
                 reason: "the checkpoint is quantized already, so it loads its own weights".into(),
             });
         }
-        if !matches!(
-            quantization,
-            Quantization::Fp8Tensor | Quantization::Fp8Channel
-        ) {
-            return Err(Error::Unsupported {
-                name: "quantization".into(),
-                reason: format!("a load quantizes to FP8 by tensor or channel, not {quantization}"),
-            });
-        }
         Ok(Self {
-            quantization: Some(quantization),
+            quantization: Some(quantization.try_into()?),
             ..self
         })
     }
 
     /// How the load quantizes the projections the checkpoint stores in BF16, if it does.
-    pub(crate) fn quantization(self) -> Option<Quantization> {
+    pub(crate) fn quantization(self) -> Option<Online> {
         self.quantization
     }
 

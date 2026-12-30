@@ -1,57 +1,16 @@
-//! [`Load`] implementations for custom-load head, LoRA, and MoE routing modules.
+//! [`Load`] implementations for the heads that read a decoder's kept rows.
 
+use super::embedding::embedding_table;
 use crate::Error;
-use crate::checkpoint::load::{HostReader, RawReader, Target};
-use crate::checkpoint::transfer::{Delta, Source, Storage};
-use crate::checkpoint::{Checkpoint, Children, Load, Loader, Reader};
-use crate::tensor::TensorView;
+use crate::checkpoint::config::common::classifier::Tokens;
+use crate::checkpoint::load::{HostReader, RawReader, Target, padded};
+use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::kernels::linear::affine::COLUMNS;
-use furiosa_opt_kernels::modules::feedforward::moe::TopK;
 use furiosa_opt_kernels::modules::language::{Argmax, Classifier, Greedy};
 use furiosa_opt_kernels::modules::linear::Affine;
-use furiosa_opt_kernels::modules::lora::{GateUp, Layer, RANK, Term};
-use furiosa_opt_kernels::tensor::Chip;
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
-use std::borrow::Cow;
-
-const LORA_FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
-
-// Greedy
-
-fn vocab_table<V: AxisName, H: AxisName>(
-    loader: &mut Loader<'_>,
-) -> Result<HostReader<bf16, m![V, H]>, Error> {
-    let (name, (dtype, shape)) = loader.header()?;
-    let rows = loader.vocab_rows(shape, V::SIZE)?;
-    TensorView::admit_bf16(dtype, &name)?;
-    if shape != [rows, H::SIZE] {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("shape {shape:?}, the leaf holds {rows} rows of {}", H::SIZE),
-        });
-    }
-    let stored = loader.stored(&name);
-    Ok(Reader::new(move || {
-        let view = stored.view();
-        let total = V::SIZE * H::SIZE * size_of::<bf16>();
-        let table = match view.bf16(&name)? {
-            Cow::Owned(mut table) => {
-                table.resize(total, 0);
-                table
-            }
-            Cow::Borrowed(src) if src.len() == total => src.to_vec(),
-            Cow::Borrowed(src) => {
-                let mut table = vec![0_u8; total];
-                table[..src.len()].copy_from_slice(src);
-                table
-            }
-        };
-        HostTensor::try_from(HostBuffer::from_vec(table)).map_err(|error| Error::InvalidData {
-            name: name.clone(),
-            reason: error.to_string(),
-        })
-    }))
-}
+use std::marker::PhantomData;
 
 impl<H: AxisName, V: AxisName, Chips: M, W, B, I> Load
     for Greedy<H, V, Affine<W, B>, Argmax<V, Chips, I>>
@@ -64,7 +23,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("head", "", |l| {
-                l.field("weight", "weight", |l| l.leaf(vocab_table::<V, H>))
+                l.field("weight", "weight", |l| l.leaf(embedding_table::<V, H>))
             }))?;
             // Zero for live tokens and f32::MIN for padded rows so bias differences never form NaN.
             let bias = children.ask(l.field("head", "", |l| {
@@ -86,7 +45,24 @@ where
     }
 }
 
-// Classifier
+impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, Chips, Indices> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let indices = l.field("indices", "indices", |l| {
+                l.constant(|_| {
+                    let ranks: Vec<i32> = (0..V::SIZE)
+                        .map(|index| (V::SIZE - 1 - index) as i32)
+                        .collect();
+                    Ok(Reader::ready(ranks.repeat(Chips::SIZE)))
+                })
+            })?;
+            Ok(Self {
+                indices,
+                vocabulary: PhantomData,
+            })
+        })
+    }
+}
 
 /// The document that gives a vocabulary's tokens their IDs.
 const TOKENIZER: &str = "tokenizer.json";
@@ -101,25 +77,11 @@ fn token_id(tokenizer: &serde_json::Value, token: &str) -> Option<usize> {
         .and_then(|id| usize::try_from(id).ok())
 }
 
-/// A reader of row `index`, `width` values long, of the float tensor `name`, whose header `loader`
-/// checked.
-fn float_row(loader: &Loader<'_>, name: &str, index: usize, width: usize) -> RawReader<f32> {
-    let stored = loader.stored(name);
-    Reader::new(move || {
-        let view = stored.view();
-        let bytes = width * view.dtype().size();
-        let row = &view.data()[index * bytes..][..bytes];
-        let row = TensorView::new(view.dtype(), vec![width], row)?;
-        Ok(Checkpoint::floats(&row).expect("a float dtype was admitted"))
-    })
-}
-
 /// Readers of the score head's rows, one a label.
-fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader<f32>>, Error> {
+fn rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader<f32>>, Error> {
     let source = loader.source();
-    let config = source.config();
-    let tokens = config.get("classifier_from_token");
-    let name = match (tokens, config["tie_word_embeddings"].as_bool()) {
+    let tokens = Tokens::read(source.config())?;
+    let name = match (&tokens, source.config()["tie_word_embeddings"].as_bool()) {
         (None, _) => loader.field("weight", "weight", |l| l.name()),
         (Some(_), Some(true)) => loader.sibling("model.embed_tokens.weight"),
         (Some(_), _) => loader.sibling("lm_head.weight"),
@@ -144,54 +106,30 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader
             ));
         }
     };
-    let row = |index: usize| float_row(loader, &name, index, H::SIZE);
-    let rows: Vec<RawReader<f32>> = match tokens {
+    let row = |index: usize| loader.row(&name, index, H::SIZE);
+    let of = |token: &str| {
+        let tokenizer = source
+            .document(TOKENIZER)
+            .ok_or_else(|| Error::Missing(vec![TOKENIZER.into()]))?;
+        let id = token_id(tokenizer, token)
+            .ok_or_else(|| invalid(TOKENIZER, format!("holds no ID of {token:?}")))?;
+        match id < stored {
+            true => Ok(row(id)),
+            false => Err(invalid(
+                Tokens::KEY,
+                format!("{token:?}, ID {id}, has no head row"),
+            )),
+        }
+    };
+    let rows = match tokens {
         None => (0..stored).map(row).collect(),
-        Some(tokens) => {
-            let key = "config.json:classifier_from_token";
-            let tokens = tokens
-                .as_array()
-                .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-            let tokenizer = source
-                .document(TOKENIZER)
-                .ok_or_else(|| Error::Missing(vec![TOKENIZER.into()]))?;
-            let rows = tokens
-                .iter()
-                .map(|token| {
-                    let text = token
-                        .as_str()
-                        .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
-                    let id = token_id(tokenizer, text)
-                        .ok_or_else(|| invalid(TOKENIZER, format!("holds no ID of {text:?}")))?;
-                    if id >= stored {
-                        return Err(invalid(key, format!("{text:?}, ID {id}, has no head row")));
-                    }
-                    Ok(row(id))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
-            let method = match config["method"].as_str() {
-                Some(method) => method,
-                None if original => "from_2_way_softmax",
-                None => "no_post_processing",
-            };
-            match (method, rows.as_slice()) {
-                ("no_post_processing", _) => rows,
-                ("from_2_way_softmax", [no, yes]) => {
-                    let (no, yes) = (no.clone(), yes.clone());
-                    let margin = Reader::new(move || {
-                        let rows = yes.read()?.into_iter().zip(no.read()?);
-                        Ok(rows.map(|(yes, no)| yes - no).collect())
-                    });
-                    vec![margin]
-                }
-                (method, _) => {
-                    return Err(Error::Unsupported {
-                        name: "config.json:method".into(),
-                        reason: format!("{method} of {} tokens", rows.len()),
-                    });
-                }
-            }
+        Some(Tokens::Each(tokens)) => tokens.into_iter().map(of).collect::<Result<_, _>>()?,
+        Some(Tokens::Margin([no, yes])) => {
+            let (no, yes) = (of(no)?, of(yes)?);
+            vec![Reader::new(move || {
+                let rows = yes.read()?.into_iter().zip(no.read()?);
+                Ok(rows.map(|(yes, no)| yes - no).collect())
+            })]
         }
     };
     if !(1..=COLUMNS).contains(&rows.len()) {
@@ -205,7 +143,7 @@ fn classifier_rows<H: AxisName>(loader: &mut Loader<'_>) -> Result<Vec<RawReader
 
 /// Readers of the score head's biases at `loader`'s current name, each in lane 0 of 4, or `None`
 /// when the checkpoint holds none.
-fn classifier_bias(
+fn biases(
     loader: &mut Loader<'_>,
     expected: Option<usize>,
 ) -> Result<Option<Vec<RawReader<f32>>>, Error> {
@@ -235,272 +173,48 @@ fn classifier_bias(
     if !dtype.is_float() {
         return Err(invalid(format!("stored as {dtype}, not a float")));
     }
-    let lane = |label| float_row(loader, &name, label, 1).map(|bias| vec![bias[0], 0.0, 0.0, 0.0]);
+    let lane = |label| loader.row(&name, label, 1).map(padded::<4>);
     Ok(Some((0..labels).map(lane).collect()))
 }
 
-impl<H: AxisName> Load for Classifier<H, Storage> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let rows = classifier_rows::<H>(l)?;
-            let labels = rows.len();
-            let weights = rows
-                .into_iter()
-                .enumerate()
-                .map(|(label, row)| {
-                    l.field(&label.to_string(), "", |l| {
-                        l.leaf::<_, Source<f32, m![1], m![H]>>(|_| Ok(row.clone().host::<m![H]>()))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            // Vocabulary-head conversion adds no bias, whatever `score.bias` holds.
-            let biases = match l.source().config().get("classifier_from_token") {
-                Some(_) => {
-                    l.ignore("bias");
-                    Vec::new()
-                }
-                None => l.field("bias", "bias", |l| {
-                    let Some(rows) = classifier_bias(l, Some(labels))? else {
-                        return Ok(Vec::new());
-                    };
-                    rows.into_iter()
-                        .enumerate()
-                        .map(|(label, row)| {
-                            l.field(&label.to_string(), "", |l| {
-                                l.leaf::<_, Source<f32, m![1], m![4]>>(|_| {
-                                    Ok(row.clone().host::<m![4]>())
-                                })
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })?,
-            };
-            Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
-        })
-    }
-}
-
-impl<H: AxisName> Load for Classifier<H, Delta> {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let (weights, expected) = match l.optional(classifier_rows::<H>)? {
-                Some(rows) => {
-                    let labels = rows.len();
-                    let built = rows
-                        .into_iter()
-                        .enumerate()
-                        .map(|(label, row)| {
-                            l.field(&label.to_string(), "", |l| {
-                                l.leaf::<_, Source<f32, m![1], m![H]>>(|_| {
-                                    Ok(row.clone().host::<m![H]>())
-                                })
-                                .map(Some)
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    (built, Some(labels))
-                }
-                None => (Vec::new(), None),
-            };
-            let biases = match l.source().config().get("classifier_from_token") {
-                Some(_) => {
-                    l.ignore("bias");
-                    Vec::new()
-                }
-                None => l.field("bias", "bias", |l| {
-                    let Some(rows) = classifier_bias(l, expected)? else {
-                        return Ok(Vec::new());
-                    };
-                    rows.into_iter()
-                        .enumerate()
-                        .map(|(label, row)| {
-                            l.field(&label.to_string(), "", |l| {
-                                l.leaf::<_, Source<f32, m![1], m![4]>>(|_| {
-                                    Ok(row.clone().host::<m![4]>())
-                                })
-                                .map(Some)
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()
-                })?,
-            };
-            Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
-        })
-    }
-}
-
-// LoRA Term and GateUp
-
-/// One adapter module's factors: `[rank, inputs]` and `[outputs, rank]` values.
-#[derive(Clone)]
-struct StoredLora {
-    rank: usize,
-    a: RawReader<f32>,
-    b: RawReader<f32>,
-}
-
-impl StoredLora {
-    fn read(
-        loader: &mut Loader<'_>,
-        (inputs, outputs): (usize, usize),
-        columns: usize,
-    ) -> Result<Option<Self>, Error> {
-        let [a, b] = [
-            ("lora_a.weight", LORA_FACTORS[0]),
-            ("lora_b.weight", LORA_FACTORS[1]),
-        ]
-        .map(|(tree, factor)| loader.field(tree, factor, Loader::header));
-        let ((a_name, (a_dtype, a)), (b_name, (b_dtype, b))) = match (a, b) {
-            (Err(Error::Missing(_)), Err(Error::Missing(_))) => return Ok(None),
-            (a, b) => {
-                let mut children = Children::default();
-                let a = children.ask(a)?;
-                let b = children.ask(b)?;
-                children.node(a.zip(b))?
-            }
-        };
-        let invalid = |name: String, reason: String| Error::InvalidData { name, reason };
-        let rank = match a {
-            &[rank, stored] if stored == inputs && (1..=columns).contains(&rank) => rank,
-            &[rank, stored] if stored == inputs => {
-                let reason = format!("of rank {rank}, not 1 to the {columns} a term holds");
-                return Err(invalid(a_name, reason));
-            }
-            shape => {
-                let reason = format!("shape {shape:?}, the module has {inputs} inputs");
-                return Err(invalid(a_name, reason));
-            }
-        };
-        if b != [outputs, rank] {
-            let reason =
-                format!("shape {b:?}, the module has {outputs} outputs and lora_A rank {rank}");
-            return Err(invalid(b_name, reason));
-        }
-        for (name, dtype) in [(&a_name, a_dtype), (&b_name, b_dtype)] {
-            if !dtype.is_float() {
-                let reason = format!("stored as {dtype}, not a float");
-                return Err(invalid(name.clone(), reason));
-            }
-        }
-        Ok(Some(Self {
-            rank,
-            a: float_row(loader, &a_name, 0, rank * inputs),
-            b: float_row(loader, &b_name, 0, outputs * rank),
-        }))
-    }
-}
-
-/// The term whose rank columns hold those of each of `parts` in turn, `columns` a part, and whose
-/// output rows are split evenly among them; an absent part is zero.
-fn joined_term<In: AxisName, Out: AxisName, K: AxisName, const N: usize>(
-    parts: [Option<StoredLora>; N],
-    columns: usize,
-) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let expands = parts.clone();
-    let a = Reader::new(move || {
-        let mut a = vec![bf16::from_f32(0.0); K::SIZE * In::SIZE];
-        for (part, stored) in parts.iter().enumerate() {
-            let Some(stored) = stored else { continue };
-            for (into, value) in a[part * columns * In::SIZE..]
-                .iter_mut()
-                .zip(stored.a.read()?)
-            {
-                *into = bf16::from_f32(value);
-            }
-        }
-        Ok(a)
-    });
-    let b = Reader::new(move || {
-        let mut b = vec![bf16::from_f32(0.0); Out::SIZE * K::SIZE];
-        let rows = Out::SIZE / N;
-        for (part, stored) in expands.iter().enumerate() {
-            let Some(stored) = stored else { continue };
-            for (row, values) in stored.b.read()?.chunks_exact(stored.rank).enumerate() {
-                let into = &mut b[(part * rows + row) * K::SIZE + part * columns..];
-                for (into, &value) in into.iter_mut().zip(values) {
-                    *into = bf16::from_f32(value);
-                }
-            }
-        }
-        Ok(b)
-    });
-    lora_term(a, b)
-}
-
-fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
-    a: RawReader<bf16>,
-    b: RawReader<bf16>,
-) -> Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>> {
-    let lora_a = Source::new([Some(a.bytes())]);
-    let lora_b = Source::new([Some(b.bytes())]);
-    Term {
-        lora_a: Affine::new(lora_a, ()),
-        lora_b: Affine::new(lora_b, ()),
-    }
-}
-
-impl<In: AxisName, Out: AxisName, K: AxisName> Load
-    for Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            let stored = StoredLora::read(l, (In::SIZE, Out::SIZE), K::SIZE)?;
-            Ok(joined_term([stored], K::SIZE))
-        })
-    }
-}
-
-impl<In: AxisName, Out: AxisName, K: AxisName> Load
-    for GateUp<Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        const { assert!(K::SIZE == 2 * RANK && Out::SIZE.is_multiple_of(2)) };
-        let rows = Out::SIZE / 2;
-        loader.strict(|l| {
-            let mut part =
-                |name| l.field(name, name, |l| StoredLora::read(l, (In::SIZE, rows), RANK));
-            let stored = [part("gate_proj")?, part("up_proj")?];
-            Ok(GateUp(joined_term(stored, RANK)))
-        })
-    }
-}
-
-impl<Query: Load, Key: Load, Value: Load, Output: Load, GateUp: Load, Down: Load> Load
-    for Layer<Query, Key, Value, Output, GateUp, Down>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[
-                ("query", "self_attn.q_proj"),
-                ("key", "self_attn.k_proj"),
-                ("value", "self_attn.v_proj"),
-                ("output", "self_attn.o_proj"),
-                ("gate_up", "mlp"),
-                ("down", "mlp.down_proj"),
-            ],
-            Self::build,
-        )
-    }
-}
-
-// MoE TopK
-
-impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
+impl<H: AxisName, X: Memory> Load for Classifier<H, X>
 where
-    Ranks: Target<HostReader<i32, m![{ C }, { m![Experts] }]>>,
+    X::Tensor<f32, m![1], m![H]>: Target<HostReader<f32, m![H]>>,
+    X::Tensor<f32, m![1], m![4]>: Target<HostReader<f32, m![4]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| {
-            l.field("ranks", "ranks", |l| {
-                l.constant(|_| {
-                    let ranks = (0..Experts::SIZE)
-                        .map(|index| (Experts::SIZE - 1 - index) as i32)
-                        .collect::<Vec<_>>()
-                        .repeat(C::SIZE);
-                    Ok(Reader::ready(ranks).host::<m![{ C }, { m![Experts] }]>())
+        /// One leaf a label.
+        fn labels<E: M + 'static, T: Target<HostReader<f32, E>>>(
+            loader: &mut Loader<'_>,
+            rows: Vec<RawReader<f32>>,
+        ) -> Result<Slice<T>, Error> {
+            let leaves = rows.into_iter().enumerate().map(|(label, row)| {
+                loader.field(&label.to_string(), "", |l| {
+                    l.leaf(|_| Ok(row.clone().host::<E>()))
                 })
-            })
-            .map(Self::new)
+            });
+            Ok(Slice::from(leaves.collect::<Result<Vec<_>, _>>()?))
+        }
+
+        loader.strict(|l| {
+            let rows = match l.is_optional() {
+                true => l.optional(rows::<H>)?,
+                false => Some(rows::<H>(l)?),
+            };
+            let count = rows.as_ref().map(Vec::len);
+            let weights = labels(l, rows.unwrap_or_default())?;
+            // Vocabulary-head conversion adds no bias, whatever `score.bias` holds.
+            let biases = match Tokens::read(l.source().config())? {
+                Some(_) => {
+                    l.ignore("bias");
+                    labels(l, Vec::new())?
+                }
+                None => l.field("bias", "bias", |l| {
+                    let biases = biases(l, count)?.unwrap_or_default();
+                    labels(l, biases)
+                })?,
+            };
+            Ok(Self(Affine::new(weights, biases)))
         })
     }
 }
@@ -508,6 +222,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::Checkpoint;
     use crate::{Dtype, Tensor, host};
     use serde_json::json;
 
@@ -529,7 +244,7 @@ mod tests {
                     .collect(),
                 tensors: [("model.embed_tokens.weight".to_owned(), table)].into(),
             };
-            classifier_rows::<Width>(&mut Loader::new(checkpoint.view()))?
+            rows::<Width>(&mut Loader::new(checkpoint.view()))?
                 .iter()
                 .map(Reader::read)
                 .collect::<Result<Vec<_>, _>>()

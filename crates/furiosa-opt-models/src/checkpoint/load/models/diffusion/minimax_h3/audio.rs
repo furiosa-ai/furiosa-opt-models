@@ -1,5 +1,8 @@
 //! [`Load`] implementations for MiniMax H3 audio decoder and BigVGAN structs.
 
+mod activation;
+mod waveform;
+
 use crate::Error;
 use crate::checkpoint::load::{HostReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};

@@ -184,7 +184,9 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, Error> {
             );
             return Err(invalid(reason));
         }
-        let values = Checkpoint::floats(&stored.view())
+        let values = stored
+            .view()
+            .floats()
             .ok_or_else(|| invalid(format!("stored as {}, not a float", stored.dtype())))?;
         let times = if at == 1 { scale } else { 1.0 };
         let bytes = values

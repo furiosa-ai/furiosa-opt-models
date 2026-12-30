@@ -43,9 +43,7 @@ impl<M: Transfer<In<Dram> = M>> Parameters<M> {
         Self {
             quantization,
             ..Self::read_by(checkpoint, scope, |checkpoint, scope, quantization| {
-                checkpoint::read_quantized(checkpoint.view(), quantization, |source| {
-                    checkpoint::load_at(source, scope)
-                })
+                checkpoint::load_at(checkpoint.view().quantized(quantization)?, scope)
             })
         }
     }
@@ -167,9 +165,7 @@ where
 
     fn delta(&self, updates: HostTensors<'_>) -> Result<M::In<Delta>, Error> {
         updates.read(|source| {
-            checkpoint::read_quantized(source, self.quantization, |source| {
-                checkpoint::load_delta_at(source, self.scope)
-            })
+            checkpoint::load_delta_at(source.quantized(self.quantization)?, self.scope)
         })
     }
 }

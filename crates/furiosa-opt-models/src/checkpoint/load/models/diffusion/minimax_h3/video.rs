@@ -1,9 +1,9 @@
 //! [`Load`] implementations for MiniMax H3 video decoder structs.
 
+use super::rounded::round_f32;
 use crate::Error;
-use crate::checkpoint::load::decode::convert;
-use crate::checkpoint::load::ops::linear::split;
-use crate::checkpoint::load::quantization::round_f32;
+use crate::checkpoint::codec::{convert, split};
+use crate::checkpoint::config::diffusion::minimax_h3::LATENT_CHANNELS as CHANNELS;
 use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView};
@@ -30,8 +30,6 @@ use furiosa_opt_kernels::tensor::memory::{Build, Memory};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use std::marker::PhantomData;
-
-const CHANNELS: usize = 24;
 
 impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     for VideoDecoder<Embedding, Layers, Norm, Head>
@@ -196,7 +194,8 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                check_shape(l, &[Out::SIZE, In::SIZE])?;
+                // An absent weight is the leaf's to report, or an update's to leave out.
+                l.optional(|l| l.expect_shape(&[Out::SIZE, In::SIZE]))?;
                 <X::Tensor<bf16, C, m![Out, In]> as Load>::load(l)
             }))?;
             let bias = children.ask(l.field("bias", "bias", Bf16Rounded::load))?;
@@ -244,7 +243,11 @@ where
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             l.field("norm", "", |l| {
-                check_norm_shapes(l)?;
+                for name in ["weight", "bias"] {
+                    l.field(name, name, |l| {
+                        l.optional(|l| l.expect_shape(&[Hidden::SIZE]))
+                    })?;
+                }
                 Ok(Self {
                     norm: LayerNorm::load(l)?,
                     shape: PhantomData,
@@ -300,14 +303,8 @@ fn qkv_weights(
     let mut part = |part| {
         loader.reader(
             |dtype, stored| {
-                let shape = [3 * AttentionWidth::SIZE, Hidden::SIZE];
-                if stored != shape {
-                    return Err(format!("shape {stored:?}, the leaf holds {shape:?}"));
-                }
-                match dtype.is_float() {
-                    true => Ok(()),
-                    false => Err(format!("stored as {dtype}, the leaf holds BF16")),
-                }
+                Loader::same_shape(stored, &[3 * AttentionWidth::SIZE, Hidden::SIZE])?;
+                Loader::float(dtype)
             },
             move |view| TensorView::packed(split_rows(view, part)),
         )
@@ -373,23 +370,6 @@ fn split_bias(source: &[f32], part: usize) -> Vec<f32> {
         rows[to] = source[from];
     }
     rows
-}
-
-fn check_norm_shapes(loader: &mut Loader<'_>) -> Result<(), Error> {
-    loader.field("weight", "weight", |l| check_shape(l, &[Hidden::SIZE]))?;
-    loader.field("bias", "bias", |l| check_shape(l, &[Hidden::SIZE]))
-}
-
-// Require exact dimensions while leaving absent tensors to the leaf loader.
-fn check_shape(loader: &mut Loader<'_>, shape: &[usize]) -> Result<(), Error> {
-    match loader.header() {
-        Ok((name, (_, stored))) if stored != shape => Err(Error::InvalidData {
-            name,
-            reason: format!("shape {stored:?}, the leaf holds {shape:?}"),
-        }),
-        Ok(_) | Err(Error::Missing(_)) => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn rounded(loader: &mut Loader<'_>, shape: &[usize]) -> Result<RawReader<f32>, Error> {

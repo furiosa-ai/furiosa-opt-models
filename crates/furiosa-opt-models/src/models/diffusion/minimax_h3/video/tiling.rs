@@ -2,6 +2,7 @@
 
 use super::{Chips, PixelChannels as Patch, TileRows as Rows, video};
 use crate::Error;
+use crate::checkpoint::codec::split;
 use crate::checkpoint::config::diffusion::minimax_h3::{
     CLIP_FRAMES, LATENT_CHANNELS as CHANNELS, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
 };
@@ -48,8 +49,7 @@ impl Latents {
                             + left
                             + token % 16;
                     let value = self.values[index];
-                    let high = bf16::from_f32(value);
-                    let low = bf16::from_f32(value - high.to_f32());
+                    let (high, low) = split(value);
                     for (part, value) in [high, low, high].into_iter().enumerate() {
                         let at =
                             (chip * Rows::SIZE + token) * Parts::SIZE + part * CHANNELS + channel;

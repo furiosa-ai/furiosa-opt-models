@@ -1,8 +1,5 @@
-//! [`Load`](crate::checkpoint::Load) implementations for the roots of served models.
+//! [`Load`](crate::checkpoint::Load) implementations for the trees of served models.
 
 mod decoder;
+mod diffusion;
 mod encoder;
-mod gemma4;
-mod minimax_h3;
-mod muse_glimmer;
-mod nemo;

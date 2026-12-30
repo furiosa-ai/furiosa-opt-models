@@ -2,8 +2,9 @@
 //! features of the embedding and layer norms, and half of the heads and output rows, or of the down
 //! projection's inputs.
 
-use crate::checkpoint::load::ops::norm_attn::embedding_table;
-use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::codec::positive;
+use crate::checkpoint::load::modules::embedding::embedding_table;
+use crate::checkpoint::load::{RawReader, Target, padded};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use crate::tensor::TensorView;
 use crate::{Dtype, Error};
@@ -59,27 +60,16 @@ fn columns<T: Copy>(rows: &[T], width: usize) -> [Vec<T>; 2] {
 
 /// The finite E4M3 codes at the loader's position, `out` rows of `width`.
 fn codes(loader: &mut Loader<'_>, out: usize, width: usize) -> Result<RawReader<f8e4m3>, Error> {
-    let (name, (dtype, shape)) = loader.header()?;
-    if dtype != Dtype::F8E4M3 || shape != [out, width] {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("{dtype} of shape {shape:?}, the leaf holds E4M3 of [{out}, {width}]"),
-        });
-    }
-    let stored = loader.stored(&name);
-    Ok(Reader::new(move || {
-        let view = stored.view();
-        let codes: Vec<_> = (view.data().iter())
-            .map(|&code| <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]))
-            .collect();
-        match codes.iter().all(|code| code.to_f32().is_finite()) {
-            true => Ok(codes),
-            false => Err(Error::InvalidData {
-                name: name.clone(),
-                reason: "weight codes must be finite".into(),
-            }),
-        }
-    }))
+    loader.reader(
+        |dtype, stored| {
+            Loader::same_shape(stored, &[out, width])?;
+            match dtype {
+                Dtype::F8E4M3 => Ok(()),
+                dtype => Err(format!("stored as {dtype}, the leaf holds E4M3")),
+            }
+        },
+        |view| view.codes(),
+    )
 }
 
 /// Projection `name`'s codes, each chip's `half` of them packed for its slices.
@@ -151,13 +141,16 @@ fn scales(loader: &mut Loader<'_>, names: &[&str], leaf: &str) -> Result<Vec<f32
                     let [scale] = l.floats(&[])?.read()?[..] else {
                         unreachable!("a scalar holds one value");
                     };
-                    match scale.is_normal() && scale > 0.0 {
+                    // The kernel divides by it, so its reciprocal must be finite too.
+                    let normal = |scale: f32| match scale.is_normal() {
                         true => Ok(scale),
-                        false => Err(Error::InvalidData {
-                            name: l.name(),
-                            reason: "scale must be finite and positive".into(),
-                        }),
-                    }
+                        false => Err("scale must be a normal FP32".into()),
+                    };
+                    let checked = positive(scale).and_then(normal);
+                    checked.map_err(|reason| Error::InvalidData {
+                        name: l.name(),
+                        reason,
+                    })
                 })
             }))
         })
@@ -167,9 +160,7 @@ fn scales(loader: &mut Loader<'_>, names: &[&str], leaf: &str) -> Result<Vec<f32
 
 /// `value` in the first of a slice word's elements, on both chips.
 fn scalar(value: f32) -> RawReader<f32> {
-    let mut word = [0.0; ScaleScalar::SIZE];
-    word[0] = value;
-    Reader::ready(word.repeat(Chips::SIZE))
+    Reader::ready(padded::<{ ScaleScalar::SIZE }>([value; Chips::SIZE]))
 }
 
 /// The inverse of the input scale the projections `names` share.
@@ -198,14 +189,8 @@ fn combined(loader: &mut Loader<'_>, names: &[&str]) -> Result<Vec<f32>, Error> 
 
 /// A layer norm's gains: the chips' halves in turn are the whole row.
 fn gains(loader: &mut Loader<'_>) -> Result<RawReader<bf16>, Error> {
-    let (name, (dtype, shape)) = loader.header()?;
+    let (name, dtype) = loader.expect_shape(&[HIDDEN])?;
     TensorView::admit_bf16(dtype, &name)?;
-    if shape != [HIDDEN] {
-        return Err(Error::InvalidData {
-            name,
-            reason: format!("shape {shape:?}, the leaf holds [{HIDDEN}]"),
-        });
-    }
     let stored = loader.stored(&name);
     Ok(Reader::new(move || {
         let view = stored.view();

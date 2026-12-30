@@ -2,7 +2,10 @@
 //!
 //! Only the schemes a served model stores are read; every other one is unsupported.
 
+use crate::Error;
+use crate::checkpoint::View;
 use crate::checkpoint::config::{Refusal, fixed, parse};
+use crate::tensor::Dtype;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -229,6 +232,26 @@ impl Declared {
     }
 }
 
+/// The dtype of `source`'s projection weights: that of the quantization its config declares, or E4M3 where
+/// the load quantizes them, else BF16.
+pub(crate) fn precision(source: View<'_>) -> Result<Dtype, Error> {
+    let declared = source
+        .declaration()?
+        .map(QuantConfig::parse)
+        .transpose()
+        .map_err(|refusal| refusal.at("config.json:quantization_config"))?;
+    Ok(match (declared, source.quantization()) {
+        (Some(declared), _) => match declared.quantization {
+            Quantization::Nvfp4 { .. } => Dtype::U8,
+            Quantization::Fp8Tensor | Quantization::Fp8Channel | Quantization::Fp8Block { .. } => {
+                Dtype::F8E4M3
+            }
+        },
+        (None, Some(_)) => Dtype::F8E4M3,
+        (None, None) => Dtype::Bf16,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +427,18 @@ mod tests {
             let refusal = QuantConfig::parse(&document);
             assert!(matches!(refusal, Err(Refusal::Invalid(_))), "{refusal:?}");
         }
+    }
+
+    /// Quantization names round-trip through Display and FromStr; unknown names are invalid.
+    #[test]
+    fn parses_quantization_names() {
+        for quantization in [Quantization::Fp8Tensor, Quantization::Fp8Channel] {
+            let parsed: Quantization = quantization.to_string().parse().unwrap();
+            assert_eq!(parsed, quantization);
+        }
+        assert!(matches!(
+            "int4".parse::<Quantization>(),
+            Err(furiosa_opt_kernels::Error::Invalid(reason)) if reason.contains("int4")
+        ));
     }
 }

@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::checkpoint::config::common::rotary::Rotary;
 use crate::checkpoint::config::{Refusal, fixed};
-use crate::checkpoint::quantization::nvfp4_scales;
+use crate::checkpoint::load::quantization::nvfp4;
 use crate::checkpoint::transfer::Source;
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::kernels::rotary;
@@ -81,7 +81,7 @@ fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
     for layer in 0..layers {
         for (kind, leaf) in [("k", "k_scale"), ("v", "v_scale")] {
             let path = format!("model.layers.{layer}.self_attn.{kind}_proj");
-            let scale = loader.field("cache", &path, |l| nvfp4_scales(l, [leaf]).map(drop));
+            let scale = loader.field("cache", &path, |l| nvfp4::scales(l, [leaf]).map(drop));
             read = children.ask(scale)?.and(read);
         }
     }

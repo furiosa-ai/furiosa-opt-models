@@ -53,8 +53,9 @@ pub(crate) mod models;
 pub(crate) mod registry;
 pub(crate) mod tensor;
 
-pub use checkpoint::{Checkpoint, quantization::Quantization};
+pub use checkpoint::Checkpoint;
 pub use error::Error;
+pub use furiosa_opt_kernels::tensor::quantization::Quantization;
 pub use furiosa_opt_std::prelude::Mapping;
 pub use furiosa_opt_std::runtime::{Prepared, Submitted};
 pub use models::decoder::{Adapter, CausalLM, Classifier, Decoder};

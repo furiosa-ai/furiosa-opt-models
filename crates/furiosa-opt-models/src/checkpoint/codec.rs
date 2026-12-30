@@ -1,16 +1,18 @@
-//! Each layer stores whole axes in first-use order, even when the device splits them across chips.
+//! The values of stored tensors: how a leaf admits, converts and lays them out.
+//!
+//! A checkpoint stores whole axes in the order a leaf's mapping first names them, even when the device
+//! splits them across chips.
 
 use std::borrow::Cow;
 
 use furiosa_opt_std::prelude::{
-    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar,
+    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar, ScalarBytes, bf16,
+    f8e4m3,
 };
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::checkpoint::transfer::{Source, layer};
-use crate::checkpoint::{Load, Loader, Reader};
 use crate::tensor::{Dtype, TensorView, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
@@ -21,68 +23,7 @@ struct Run {
     len: usize,
 }
 
-/// The image of a layer whose axes the checkpoint stores as `Element` orders them.
-fn image<D: MaterializableScalar, Chip: M, Element: M>(
-    loader: &mut Loader<'_>,
-) -> Result<Reader<HostBuffer>, Error> {
-    let element = layer::<Element>();
-    let layout = Chip::to_value().pair(element.clone());
-    loader.image::<D>(element, layout)
-}
-
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
-    for Source<D, Chip, Element>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.leaf(image::<D, Chip, Element>)
-    }
-}
-
-/// An update leaf: `Some(Source)` when present in the delta checkpoint, `None` when absent.
-impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
-    for Option<Source<D, Chip, Element>>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.leaf(image::<D, Chip, Element>)
-    }
-}
-
-impl Loader<'_> {
-    pub(crate) fn host<D: MaterializableScalar, S: M, E: M + 'static>(
-        &mut self,
-    ) -> Result<Reader<HostTensor<D, E>>, Error> {
-        let name = self.name();
-        let image = self.image::<D>(S::to_value(), E::to_value())?;
-        Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
-    }
-
-    pub(super) fn image<D: MaterializableScalar>(
-        &mut self,
-        element: Mapping,
-        layout: Mapping,
-    ) -> Result<Reader<HostBuffer>, Error> {
-        if let Some(key) = self.config_key().map(str::to_owned) {
-            let (name, value) = self.config_number(&key)?;
-            let shape: Vec<usize> = TensorView::stored_axes(&element)
-                .iter()
-                .map(|axis| axis.size)
-                .collect();
-            let to = TensorView::admit_layout::<D>(Dtype::F32, &shape, &name, &element, &layout)?;
-            return Ok(Reader::new(move || {
-                let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
-                Ok(TensorView::new(Dtype::F32, shape.clone(), &data)?.pack(to, &element, &layout))
-            }));
-        }
-        let (name, (dtype, shape)) = self.header()?;
-        let to = TensorView::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
-        let stored = self.stored(&name);
-        Ok(Reader::new(move || {
-            Ok(stored.view().pack(to, &element, &layout))
-        }))
-    }
-}
-
-pub(super) fn lay_out<D: MaterializableScalar, E: M>(
+pub(crate) fn lay_out<D: MaterializableScalar, E: M>(
     host: HostTensor<D, E>,
     layout: &Mapping,
 ) -> HostBuffer {
@@ -151,7 +92,9 @@ impl TensorView<'_> {
         }
     }
 
-    fn admit_layout<D: MaterializableScalar>(
+    /// The dtype a leaf of `D` holds, refused unless a tensor stored as `from` of `shape` converts to it
+    /// and fills the axes of `element`, which `layout` places whole.
+    pub(crate) fn admit_layout<D: MaterializableScalar>(
         from: Dtype,
         shape: &[usize],
         name: &str,
@@ -206,7 +149,8 @@ impl TensorView<'_> {
         }
     }
 
-    fn pack(&self, to: Dtype, element: &Mapping, layout: &Mapping) -> HostBuffer {
+    /// The values converted to `to` and placed as `layout` orders the stored axes of `element`.
+    pub(crate) fn pack(&self, to: Dtype, element: &Mapping, layout: &Mapping) -> HostBuffer {
         let from = self.dtype();
         let src = self.data();
         let width = to.size();
@@ -268,7 +212,7 @@ impl TensorView<'_> {
     }
 
     /// The host tensor whose memory `bytes` are, refused under the leaf's `name`.
-    pub(super) fn typed<D: MaterializableScalar, E: M>(
+    pub(crate) fn typed<D: MaterializableScalar, E: M>(
         bytes: HostBuffer,
         name: &str,
     ) -> Result<HostTensor<D, E>, Error> {
@@ -285,6 +229,7 @@ impl TensorView<'_> {
         HostTensor::try_from(HostBuffer::from_vec(bytes)).map_err(|error| error.to_string())
     }
 
+    /// The values as FP32, none of a dtype that is no float.
     pub(crate) fn floats(&self) -> Option<Vec<f32>> {
         let data = self.data();
         match self.dtype() {
@@ -313,6 +258,17 @@ impl TensorView<'_> {
         }
     }
 
+    /// The E4M3 codes the bytes are, refused unless each is finite.
+    pub(crate) fn codes(&self) -> Result<Vec<f8e4m3>, String> {
+        let codes: Vec<f8e4m3> = (self.data().iter())
+            .map(|&code| <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]))
+            .collect();
+        match codes.iter().all(|code| code.to_f32().is_finite()) {
+            true => Ok(codes),
+            false => Err("weight codes must be finite".into()),
+        }
+    }
+
     /// Whether chip mapping `C` names an axis stored by element mapping `S`.
     pub(crate) fn splits<C: M, S: M>() -> bool {
         let chips = C::to_value().idents();
@@ -322,7 +278,7 @@ impl TensorView<'_> {
     }
 
     /// The axes a checkpoint stores for `element`, outermost first, each whole.
-    pub(super) fn stored_axes(element: &Mapping) -> Vec<AxisTerm> {
+    pub(crate) fn stored_axes(element: &Mapping) -> Vec<AxisTerm> {
         let mut axes: Vec<AxisTerm> = Vec::new();
         let mut pending = vec![element];
         while let Some(mapping) = pending.pop() {
@@ -349,6 +305,21 @@ impl TensorView<'_> {
     }
 }
 
+/// `scale`, refused unless it is finite and positive.
+pub(crate) fn positive(scale: f32) -> Result<f32, String> {
+    match scale.is_finite() && scale > 0.0 {
+        true => Ok(scale),
+        false => Err("scale must be finite and positive".into()),
+    }
+}
+
+/// The BF16 nearest `value` and the BF16 nearest what that one leaves of it.
+pub(crate) fn split(value: f32) -> (bf16, bf16) {
+    let high = bf16::from_f32(value);
+    (high, bf16::from_f32(value - high.to_f32()))
+}
+
+/// Converts the elements of `src` one by one into `dst`.
 pub(crate) fn convert(dst: &mut [u8], src: &[u8], from: Dtype, to: Dtype) {
     debug_assert_eq!(dst.len() % to.size(), 0);
     debug_assert_eq!(src.len() % from.size(), 0);

@@ -683,9 +683,8 @@ mod tests {
                     ..Default::default()
                 };
                 let options = Options::new().architecture(architecture);
-                crate::checkpoint::read_quantized(source.view(), asked, |source| {
-                    super::super::select(DECODERS, source, &options).map(|listed| listed.size)
-                })
+                let source = source.view().quantized(asked)?;
+                super::super::select(DECODERS, source, &options).map(|listed| listed.size)
             };
             let with = |declared: &Value| {
                 let mut config = config.clone();

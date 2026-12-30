@@ -4,23 +4,20 @@
 //!   implemented here, as [`Loader::rename`] of its derived `build` when only names differ.
 //! - A leaf the checkpoint stores in another form is [`Loader::leaf`] of a parser of one layer.
 //!   [`Target`] says how the leaf, or a tree that wraps it, takes what the parser reads.
+//! - `modules` loads the modules any model may use, `quantization` the quantized weights they hold,
+//!   and `models` the trees and leaves of one model.
 
 use super::{Load, Loader, Reader};
 use crate::Error;
+use crate::checkpoint::codec::lay_out;
 use crate::checkpoint::transfer::{Source, depth, layer};
-use decode::lay_out;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::video::parameters::Bf16Rounded;
-use furiosa_opt_kernels::modules::linear::{Affine, Linear};
-use furiosa_opt_kernels::tensor::Parameter;
-use furiosa_opt_kernels::tensor::memory::{AutoLoad, Memory};
+use crate::tensor::{Dtype, TensorView};
+use furiosa_opt_kernels::tensor::memory::AutoLoad;
 use furiosa_opt_kernels::tensor::scalar::F32;
-use furiosa_opt_std::prelude::{AxisName, HostBuffer, HostTensor, M, MaterializableScalar, bf16};
-use std::marker::PhantomData;
+use furiosa_opt_std::prelude::{HostBuffer, HostTensor, M, Mapping, MaterializableScalar};
 
-pub(crate) mod decode;
 mod models;
 mod modules;
-mod ops;
 pub(crate) mod quantization;
 
 impl<T: for<'a> AutoLoad<Loader<'a>>> Load for T {
@@ -95,6 +92,19 @@ impl Loader<'_> {
             let parsed = l.layers(T::depth(), parse)?;
             let tie = l.tie();
             Ok(T::fill(Layers { parsed, tie }))
+        })
+    }
+
+    /// A reader of row `index`, `width` values long, of the float tensor `name`, whose header this
+    /// loader checked.
+    fn row(&self, name: &str, index: usize, width: usize) -> RawReader<f32> {
+        let stored = self.stored(name);
+        Reader::new(move || {
+            let view = stored.view();
+            let bytes = width * view.dtype().size();
+            let row = &view.data()[index * bytes..][..bytes];
+            let row = TensorView::new(view.dtype(), vec![width], row)?;
+            Ok(row.floats().expect("a float dtype was admitted"))
         })
     }
 
@@ -194,81 +204,6 @@ impl<U, V, W, A: Target<U>, B: Target<V>, C: Target<W>> Target<(U, V, W)> for (A
     }
 }
 
-impl<S: M, Chips: M, T: Target<RawReader<bf16>>> Target<RawReader<bf16>>
-    for Parameter<S, Chips, T>
-{
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<RawReader<bf16>>) -> Self {
-        Self::new(T::fill(layers))
-    }
-}
-
-impl<S: M, Chips: M, E: M + 'static, T: Target<HostReader<bf16, E>>> Target<HostReader<bf16, E>>
-    for Parameter<S, Chips, T>
-{
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<HostReader<bf16, E>>) -> Self {
-        Self::new(T::fill(layers))
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M, V, T: Target<V>> Target<V>
-    for Linear<In, Out, Chips, T>
-{
-    fn depth() -> Option<usize> {
-        T::depth()
-    }
-
-    fn fill(layers: Layers<V>) -> Self {
-        Self {
-            affine: Affine::new(T::fill(layers), ()),
-            shape: PhantomData,
-        }
-    }
-}
-
-impl<C: M + 'static, S: M + 'static, E: M + 'static, X: Memory> Target<RawReader<f32>>
-    for Bf16Rounded<C, S, X, E>
-where
-    X::Tensor<f32, C, E>: Target<RawReader<f32>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<f32, C, E> as Target<RawReader<f32>>>::depth()
-    }
-
-    fn fill(layers: Layers<RawReader<f32>>) -> Self {
-        let rounded = layers.map(|values| {
-            values.map(|values| values.into_iter().map(quantization::round_f32).collect())
-        });
-        Self::new(<X::Tensor<f32, C, E> as Target<RawReader<f32>>>::fill(
-            rounded,
-        ))
-    }
-}
-
-impl<C: M + 'static, S: M + 'static, E: M + 'static, L: M + 'static, X: Memory>
-    Target<HostReader<f32, L>> for Bf16Rounded<C, S, X, E>
-where
-    X::Tensor<f32, C, E>: Target<HostReader<f32, L>>,
-{
-    fn depth() -> Option<usize> {
-        <X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::depth()
-    }
-
-    fn fill(layers: Layers<HostReader<f32, L>>) -> Self {
-        let rounded = layers.map(|host| host.map(quantization::round_host::<L>));
-        Self::new(<X::Tensor<f32, C, E> as Target<HostReader<f32, L>>>::fill(
-            rounded,
-        ))
-    }
-}
-
 impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS> {
     fn depth() -> Option<usize> {
         None
@@ -277,6 +212,77 @@ impl<const BITS: usize, E: M + 'static> Target<HostReader<f32, E>> for F32<BITS>
     fn fill(_: Layers<HostReader<f32, E>>) -> Self {
         Self
     }
+}
+
+/// The image of a layer whose axes the checkpoint stores as `Element` orders them.
+fn image<D: MaterializableScalar, Chip: M, Element: M>(
+    loader: &mut Loader<'_>,
+) -> Result<Reader<HostBuffer>, Error> {
+    let element = layer::<Element>();
+    let layout = Chip::to_value().pair(element.clone());
+    loader.image::<D>(element, layout)
+}
+
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
+    for Source<D, Chip, Element>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.leaf(image::<D, Chip, Element>)
+    }
+}
+
+/// An update leaf: `Some(Source)` when present in the delta checkpoint, `None` when absent.
+impl<D: MaterializableScalar, Chip: M + 'static, Element: M + 'static> Load
+    for Option<Source<D, Chip, Element>>
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.leaf(image::<D, Chip, Element>)
+    }
+}
+
+impl Loader<'_> {
+    pub(crate) fn host<D: MaterializableScalar, S: M, E: M + 'static>(
+        &mut self,
+    ) -> Result<Reader<HostTensor<D, E>>, Error> {
+        let name = self.name();
+        let image = self.image::<D>(S::to_value(), E::to_value())?;
+        Ok(Reader::new(move || TensorView::typed(image.read()?, &name)))
+    }
+
+    pub(super) fn image<D: MaterializableScalar>(
+        &mut self,
+        element: Mapping,
+        layout: Mapping,
+    ) -> Result<Reader<HostBuffer>, Error> {
+        if let Some(key) = self.config_key().map(str::to_owned) {
+            let (name, value) = self.config_number(&key)?;
+            let shape: Vec<usize> = TensorView::stored_axes(&element)
+                .iter()
+                .map(|axis| axis.size)
+                .collect();
+            let to = TensorView::admit_layout::<D>(Dtype::F32, &shape, &name, &element, &layout)?;
+            return Ok(Reader::new(move || {
+                let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
+                Ok(TensorView::new(Dtype::F32, shape.clone(), &data)?.pack(to, &element, &layout))
+            }));
+        }
+        let (name, (dtype, shape)) = self.header()?;
+        let to = TensorView::admit_layout::<D>(dtype, shape, &name, &element, &layout)?;
+        let stored = self.stored(&name);
+        Ok(Reader::new(move || {
+            Ok(stored.view().pack(to, &element, &layout))
+        }))
+    }
+}
+
+/// Each of `values` in the first of `LANES` elements, zeros in the others.
+fn padded<const LANES: usize>(values: impl IntoIterator<Item = f32>) -> Vec<f32> {
+    let lanes = |value| {
+        let mut lanes = [0.0; LANES];
+        lanes[0] = value;
+        lanes
+    };
+    values.into_iter().flat_map(lanes).collect()
 }
 
 #[cfg(test)]

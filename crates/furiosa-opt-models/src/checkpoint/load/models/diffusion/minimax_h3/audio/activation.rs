@@ -1,38 +1,76 @@
-//! [`Load`] implementations for diffusion and convolution modules.
+//! [`Load`] of the anti-aliased periodic activation: its fixed-point periods and its filter bands.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target};
+use crate::checkpoint::codec::split;
+use crate::checkpoint::load::{HostReader, RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::audio::snake::{AntiAliased, Snake};
 use furiosa_opt_kernels::modules::convolution::{Convolution, ConvolutionTranspose};
-use furiosa_opt_kernels::modules::diffusion::Adaptive;
-use furiosa_opt_std::prelude::{AxisName, M, bf16};
+use furiosa_opt_std::prelude::*;
+use std::f64::consts::PI;
 use std::marker::PhantomData;
 
-impl<
-    Modulation: Load,
-    Attention: Load,
-    FeedForward: Load,
-    Norm: Load,
-    Gate: Load,
-    FeedForwardNorm: Load,
-> Load for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
-{
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.rename(
-            &[
-                ("modulation", "adaln_proj.linear"),
-                ("attention", "attn"),
-                ("feedforward", "mlp"),
-                ("norm", "norm1"),
-                ("feedforward_norm", "norm2"),
-            ],
-            Self::build,
-        )
+fn snake_forms<C: AxisName, Chips: M + 'static>(
+    loader: &mut Loader<'_>,
+) -> Result<
+    (
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<f32, m![{ Chips }, { m![C] }]>,
+    ),
+    Error,
+> {
+    let mut children = Children::default();
+    let alpha = children.ask(loader.field("alpha", "alpha", |l| l.floats(&[C::SIZE])))?;
+    let beta = children.ask(loader.field("beta", "beta", |l| l.floats(&[C::SIZE])))?;
+    let (alpha, beta) = children.node(alpha.zip(beta))?;
+    fn fixed(value: f64, bits: i32) -> i32 {
+        (value * 2f64.powi(bits)).round_ties_even() as i32
     }
+    fn scale(beta: f32) -> f64 {
+        0.5 / (f64::from(beta).exp() + 1e-9)
+    }
+    let periods = alpha.map(|alpha| -> Vec<i32> {
+        let period = |a: f32| fixed(f64::from(a).exp() / PI, 30);
+        alpha.into_iter().map(period).collect()
+    });
+    let offset = beta.clone().map(|beta| {
+        beta.into_iter()
+            .map(|b| fixed(scale(b), 21))
+            .collect::<Vec<_>>()
+    });
+    let weight = beta.map(|beta| {
+        beta.into_iter()
+            .map(|b| -scale(b) as f32)
+            .collect::<Vec<_>>()
+    });
+    Ok((
+        periods.replicated::<Chips, _>(),
+        offset.replicated::<Chips, _>(),
+        weight.replicated::<Chips, _>(),
+    ))
 }
 
-// AntiAliased
+impl<C: AxisName, Chips: M + 'static, I, F> Load for Snake<C, Chips, I, F>
+where
+    (I, I, F): Target<(
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<i32, m![{ Chips }, { m![C] }]>,
+        HostReader<f32, m![{ Chips }, { m![C] }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
+        loader.strict(|l| {
+            let (periods, offset, weight) = l.leaf(snake_forms::<C, Chips>)?;
+            Ok(Self {
+                periods,
+                offset,
+                weight,
+                shape: PhantomData,
+            })
+        })
+    }
+}
 
 fn filter_bands<Chips: M + 'static>(
     loader: &mut Loader<'_>,
@@ -49,18 +87,12 @@ fn filter_bands<Chips: M + 'static>(
     ))
 }
 
-/// The high (`split` 0) or the low half of `weight` in two BF16 values.
-fn part(weight: f32, split: usize) -> bf16 {
-    let high = bf16::from_f32(weight);
-    [high, bf16::from_f32(weight - high.to_f32())][split]
-}
-
 fn upsampling(taps: &[f32]) -> Vec<bf16> {
     let mut band = Vec::with_capacity(512);
     for quad in 0..4 {
         for phase in 0..2 {
             for pair in 0..2 {
-                for split in 0..2 {
+                for part in 0..2 {
                     for term in 0..2 {
                         for lag in 0..8 {
                             let m = (8 * term + lag) as isize - (4 * pair + quad) as isize;
@@ -70,7 +102,7 @@ fn upsampling(taps: &[f32]) -> Vec<bf16> {
                             } else {
                                 0.0
                             };
-                            band.push(part(weight, split));
+                            band.push(<[bf16; 2]>::from(split(weight))[part]);
                         }
                     }
                 }
@@ -83,7 +115,7 @@ fn upsampling(taps: &[f32]) -> Vec<bf16> {
 fn lowpass(taps: &[f32]) -> Vec<bf16> {
     let mut band = Vec::with_capacity(512);
     for lane in 0..8 {
-        for split in 0..2 {
+        for part in 0..2 {
             for term in 0..2 {
                 for reach in 0..16 {
                     let tap = (16 * term + reach) as isize - 2 * lane as isize;
@@ -92,7 +124,7 @@ fn lowpass(taps: &[f32]) -> Vec<bf16> {
                     } else {
                         0.0
                     };
-                    band.push(part(weight, split));
+                    band.push(<[bf16; 2]>::from(split(weight))[part]);
                 }
             }
         }

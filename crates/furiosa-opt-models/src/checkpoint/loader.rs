@@ -8,7 +8,7 @@ use std::sync::Arc;
 use furiosa_opt_kernels::tensor::memory::Build;
 
 use super::transfer::next_tie;
-use super::{Checkpoint, Children, Load, View};
+use super::{Children, Load, View};
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, TensorView, host};
 
@@ -422,6 +422,31 @@ impl<'a> Loader<'a> {
         self.find(|name| source.header(name))
     }
 
+    /// The name and dtype of the tensor at the current name, refused unless it is of `shape`.
+    pub(crate) fn expect_shape(&mut self, shape: &[usize]) -> Result<(String, Dtype), Error> {
+        let (name, (dtype, stored)) = self.header()?;
+        match Self::same_shape(stored, shape) {
+            Ok(()) => Ok((name, dtype)),
+            Err(reason) => Err(Error::InvalidData { name, reason }),
+        }
+    }
+
+    /// Refuses a tensor `stored` of another shape than the leaf's.
+    pub(crate) fn same_shape(stored: &[usize], shape: &[usize]) -> Result<(), String> {
+        match stored == shape {
+            true => Ok(()),
+            false => Err(format!("shape {stored:?}, the leaf holds {shape:?}")),
+        }
+    }
+
+    /// Refuses a tensor of a dtype that FP32 does not hold.
+    pub(crate) fn float(dtype: Dtype) -> Result<(), String> {
+        match dtype.is_float() {
+            true => Ok(()),
+            false => Err(format!("stored as {dtype}, the leaf holds FP32 values")),
+        }
+    }
+
     /// Checks the header at the current name with `admit` and leaves the values to `read`; both
     /// refuse with the reason alone.
     pub(crate) fn reader<T: 'static>(
@@ -460,15 +485,10 @@ impl<'a> Loader<'a> {
     pub(crate) fn floats(&mut self, shape: &[usize]) -> Result<Reader<Vec<f32>>, Error> {
         self.reader(
             |dtype, stored| {
-                if stored != shape {
-                    return Err(format!("shape {stored:?}, the leaf holds {shape:?}"));
-                }
-                match dtype.is_float() {
-                    true => Ok(()),
-                    false => Err(format!("stored as {dtype}, the leaf holds FP32 values")),
-                }
+                Self::same_shape(stored, shape)?;
+                Self::float(dtype)
             },
-            |view| Ok(Checkpoint::floats(view).expect("a float dtype was admitted")),
+            |view| Ok(view.floats().expect("a float dtype was admitted")),
         )
     }
 

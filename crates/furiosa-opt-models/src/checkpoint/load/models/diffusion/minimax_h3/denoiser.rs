@@ -7,6 +7,7 @@ use furiosa_opt_kernels::models::diffusion::minimax_h3::block::mapping::{
 use furiosa_opt_kernels::models::diffusion::minimax_h3::block::{BlockWeights, bounds_scores};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::{Model, PairedHead, TiedHeads};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Embeddings;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::transformer::{Attended, Expanded};
 use furiosa_opt_kernels::modules::diffusion::Head;
 use furiosa_opt_kernels::tensor::live::Rows;
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -66,11 +67,9 @@ impl<VM: Load, VN: Load, VP: Load, AM: Load, AN: Load, AP: Load> Load
 
 // BlockWeights
 
-/// Features of a block's attention heads, and of its gate and of its up projection.
-type Attended = Rows<7168>;
+/// Features of a block's joined query, key and value rows, and of its joined gate and up ones.
 type Joined = Rows<{ 3 * Attended::SIZE }>;
-type Inner = Rows<14336>;
-type Gated = Rows<{ 2 * Inner::SIZE }>;
+type Gated = Rows<{ 2 * Expanded::SIZE }>;
 
 /// A leaf in the layout `E` its kernel reads.
 type Packed<E> = HostReader<bf16, m![{ Chip }, { E }]>;
@@ -187,7 +186,7 @@ where
             let gate_proj =
                 children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_gate))?;
             let up_proj = children.ask(halves::<m![Gated, Width], _, _>(l, up, images::pack_up))?;
-            let down_proj = children.ask(halves::<m![Width, Inner], _, _>(
+            let down_proj = children.ask(halves::<m![Width, Expanded], _, _>(
                 l,
                 "mlp.fc2.weight",
                 images::pack_down,

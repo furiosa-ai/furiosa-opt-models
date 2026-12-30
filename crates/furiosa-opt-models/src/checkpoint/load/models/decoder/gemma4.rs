@@ -2,8 +2,7 @@
 //! the language model beside the vision tower its checkpoint stores.
 
 use crate::Error;
-use crate::checkpoint::load::{RawReader, Target};
-use crate::checkpoint::quantization::nvfp4_scales;
+use crate::checkpoint::load::{RawReader, Target, padded, quantization::nvfp4};
 use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::models::decoder::gemma4::{
     ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
@@ -27,9 +26,8 @@ where
             let table = children.ask(l.field("table", "", Load::load))?;
             let factor = children.ask(l.field("scale", "", |l| {
                 l.constant(|_| {
-                    let mut cells = vec![0.0; 8];
-                    cells[0] = bf16::from_f32((H::SIZE as f32).sqrt()).to_f32();
-                    Ok(Reader::ready(cells))
+                    let factor = bf16::from_f32((H::SIZE as f32).sqrt()).to_f32();
+                    Ok(Reader::ready(padded::<8>([factor])))
                 })
             }))?;
             children
@@ -48,7 +46,7 @@ impl<Layer: Load, Scale: Load> Load for ScaledLayer<Layer, Scale> {
         let layer = loader.rename(&[("layer", ""), ("scale", "layer_scalar")], Self::build)?;
         let mut scale = |projection: &str| {
             let name = format!("mlp.{projection}");
-            loader.field(&name, &name, |l| nvfp4_scales(l, ["input_scale"]))
+            loader.field(&name, &name, |l| nvfp4::scales(l, ["input_scale"]))
         };
         let (gate, up) = (scale("gate_proj")?, scale("up_proj")?);
         match gate == up {

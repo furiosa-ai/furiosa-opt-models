@@ -4,7 +4,8 @@ use super::launch::{Call, Calls, Constants, Root};
 use super::metadata::{self, Metadata};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;
-use crate::checkpoint::{self, Checkpoint, View, config};
+use crate::checkpoint::config::common::{classifier::Tokens, language, quantization};
+use crate::checkpoint::{Checkpoint, View};
 use crate::models::{self, Moves};
 use crate::registry::{self, Candidate, erased::HostTensors};
 use crate::tensor::{Tensor, device, host};
@@ -41,59 +42,58 @@ impl<const K: Kind> Model<K, host::Storage> {
     /// Select and validate an implementation from `checkpoint`'s config and `options`, reading no
     /// weights and opening no device; refuses a checkpoint of another root.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, Error> {
-        checkpoint::read_quantized(checkpoint.view(), options.quantization, |source| {
-            let listed = registry::select(registry::DECODERS, source, &options)?;
-            let calls = &listed.calls;
-            if calls.kind != K {
-                let served = match K {
-                    Kind::Hidden => "hidden states",
-                    Kind::Tokens => "a causal language model",
-                    Kind::Scores => "a sequence classifier",
-                };
-                return Err(Error::Unsupported {
-                    name: "kind".into(),
-                    reason: format!("checkpoint does not serve {served}"),
-                });
-            }
-            let Limits {
-                window,
-                rows,
-                prompt_slots,
-                cache,
-                adapters,
-            } = (calls.limits)(options.batch_invariant);
-            let spec = Spec {
-                architecture: listed.architecture,
-                size: listed.size,
-                precision: checkpoint::precision(source)?,
-                kv_cache: calls.kv_cache,
-                chips: listed.chips,
-                window,
-                rows,
-                prompt_slots,
-                cache,
-                adapters,
-                num_labels: match K {
-                    Kind::Hidden | Kind::Tokens => None,
-                    Kind::Scores => Some(labels(source, listed.scope)?),
-                },
+        let source = checkpoint.view().quantized(options.quantization)?;
+        let listed = registry::select(registry::DECODERS, source, &options)?;
+        let calls = &listed.calls;
+        if calls.kind != K {
+            let served = match K {
+                Kind::Hidden => "hidden states",
+                Kind::Tokens => "a causal language model",
+                Kind::Scores => "a sequence classifier",
             };
-            if let Some(refusal) = options.refusal(&spec) {
-                return Err(refusal);
-            }
-            let decoding = Decoding {
-                spec,
-                listed,
-                batch_invariant: options.batch_invariant,
-                root: (calls.open)(
-                    config::common::language::nested(checkpoint.clone())?,
-                    listed.scope,
-                    options.quantization,
-                ),
-                constants: None,
-            };
-            Ok(Self::from_kind(decoding, Decoding::MOVES))
-        })
+            return Err(Error::Unsupported {
+                name: "kind".into(),
+                reason: format!("checkpoint does not serve {served}"),
+            });
+        }
+        let Limits {
+            window,
+            rows,
+            prompt_slots,
+            cache,
+            adapters,
+        } = (calls.limits)(options.batch_invariant);
+        let spec = Spec {
+            architecture: listed.architecture,
+            size: listed.size,
+            precision: quantization::precision(source)?,
+            kv_cache: calls.kv_cache,
+            chips: listed.chips,
+            window,
+            rows,
+            prompt_slots,
+            cache,
+            adapters,
+            num_labels: match K {
+                Kind::Hidden | Kind::Tokens => None,
+                Kind::Scores => Some(labels(source, listed.scope)?),
+            },
+        };
+        if let Some(refusal) = options.refusal(&spec) {
+            return Err(refusal);
+        }
+        let decoding = Decoding {
+            spec,
+            listed,
+            batch_invariant: options.batch_invariant,
+            root: (calls.open)(
+                language::nested(checkpoint.clone())?,
+                listed.scope,
+                options.quantization,
+            ),
+            constants: None,
+        };
+        Ok(Self::from_kind(decoding, Decoding::MOVES))
     }
 }
 
@@ -240,38 +240,8 @@ fn checked_labels(name: &str, count: usize) -> Result<usize, Error> {
 /// The labels of the score head under `scope` as its tokens or its weights select them, with what
 /// says so; none when only the config may declare them.
 fn explicit_labels(source: View<'_>, scope: &str) -> Result<Option<(String, usize)>, Error> {
-    let config = source.config();
-    let invalid = |name: &str, reason: String| Error::InvalidData {
-        name: name.into(),
-        reason,
-    };
-    if let Some(tokens) = config.get("classifier_from_token") {
-        let key = "config.json:classifier_from_token";
-        let tokens = tokens
-            .as_array()
-            .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-        for token in tokens {
-            if token.as_str().is_none() {
-                return Err(invalid(key, format!("{token} is no token")));
-            }
-        }
-        let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
-        let method = match config["method"].as_str() {
-            Some(method) => method,
-            None if original => "from_2_way_softmax",
-            None => "no_post_processing",
-        };
-        let count = match (method, tokens.len()) {
-            ("no_post_processing", count) => count,
-            ("from_2_way_softmax", 2) => 1,
-            (method, count) => {
-                return Err(Error::Unsupported {
-                    name: "config.json:method".into(),
-                    reason: format!("{method} of {count} tokens"),
-                });
-            }
-        };
-        return Ok(Some((key.into(), count)));
+    if let Some(tokens) = Tokens::read(source.config())? {
+        return Ok(Some((Tokens::KEY.into(), tokens.labels())));
     }
     score_labels(source, scope)
 }
