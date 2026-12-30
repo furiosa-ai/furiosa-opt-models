@@ -3,8 +3,8 @@
 
 use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Reduced, Slices};
-use super::quantize::{Group, Quantization};
 use crate::Module;
+use crate::functional::quantization::nvfp4::{Group, Quantization};
 use crate::functional::scalar;
 use crate::primitives::hardware::ve::{Packets, Turned};
 use crate::primitives::{Reduce, Transport, contramap, reduce};

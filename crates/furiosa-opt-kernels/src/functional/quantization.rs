@@ -15,6 +15,8 @@ use crate::primitives::{
 };
 use crate::tensor::quantization::{Quantization, Scaled};
 
+pub(crate) mod nvfp4;
+
 type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
 
 /// The least scale of a row, so that a row of zeros divides.

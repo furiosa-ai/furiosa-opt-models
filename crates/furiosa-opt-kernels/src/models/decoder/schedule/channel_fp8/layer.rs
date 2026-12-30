@@ -16,10 +16,10 @@ use crate::functional::activation::elementwise::add::add;
 use crate::functional::activation::swiglu::swiglu;
 use crate::functional::attention::full::paged;
 use crate::functional::linear::fp8::descale::{descale, descale_part};
-use crate::functional::linear::scale::{
+use crate::functional::normalization::norm_parts;
+use crate::functional::quantization::{
     encode, magnitude, magnitude_of_parts, quantize, scale_amax,
 };
-use crate::functional::normalization::norm_parts;
 use crate::functional::rotary::rotate;
 use crate::models::decoder::Head;
 use crate::models::decoder::schedule::serve::{HiddenHbm, Launch, RotHbm};

@@ -16,7 +16,7 @@ axes![Group = 16];
 
 /// An NVFP4 quantization's passes over BF16 values in DM: `Units` 16-input blocks of `Blocks`,
 /// values `Grouped` in `Eighths` split into `Fourths`, scales in `Octets` and `Quads` packets.
-pub(super) struct Quantization<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>(
+pub(crate) struct Quantization<Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks>(
     PhantomData<(Units, Grouped, Eighths, Fourths, Octets, Quads, Blocks)>,
 );
 
@@ -25,7 +25,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
 {
     /// Each element of the `input` view as its E2M1 value in FP32, and each block's E4M3 scale in
     /// the vector registers: `global` puts block scales in E4M3 units, `restore` returns them.
-    pub(super) fn codes<'i, X: M, C: M, S: M, E: M>(
+    pub(crate) fn codes<'i, X: M, C: M, S: M, E: M>(
         device: &mut Device,
         input: impl Fn() -> DmTensorView<'i, bf16, X, C, S, E>,
         (global, restore): (
@@ -124,7 +124,7 @@ impl<Units: M, Grouped: M, Eighths: M, Fourths: M, Octets: M, Quads: M, Blocks: 
     }
 
     /// The E2M1 `codes` times their blocks' `scale` in BF16, stored in `sink`.
-    pub(super) fn restored<X: M, C: M, S: M, E: M, Elem: M, To>(
+    pub(crate) fn restored<X: M, C: M, S: M, E: M, Elem: M, To>(
         device: &mut Device,
         codes: DmTensorView<'_, f32, X, C, S, E>,
         scale: &VrfTensor<f32, X, C, S, Units>,

@@ -9,7 +9,7 @@ use crate::functional::attention::full::paged::causal::CausalChunkPages;
 use crate::functional::attention::full::paged::{
     Items, ItemsShape, LayerPool, Records, Waves, WideTime128,
 };
-use crate::functional::linear::collective::{Part, Shard};
+use crate::functional::collective::{Part, Shard};
 use crate::modules::language::{Argmax, Greedy};
 use crate::modules::linear::Affine;
 use crate::modules::normalization::RmsNorm;

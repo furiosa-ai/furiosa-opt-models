@@ -7,7 +7,7 @@
 //! projections round their results to BF16; timestep projections and final velocity heads
 //! return FP32 results.
 
-use crate::functional::linear::collective::ChipMap;
+use crate::functional::collective::ChipMap;
 use crate::functional::linear::modulation;
 use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};

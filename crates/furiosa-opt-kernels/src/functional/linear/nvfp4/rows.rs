@@ -13,9 +13,9 @@
 use crate::Module;
 use crate::functional::linear::decode::Coded;
 use crate::functional::linear::kernel::Contraction;
-use crate::functional::linear::quantize::{Group, Quantization};
 use crate::functional::linear::tiling;
 use crate::functional::normalization::Spread;
+use crate::functional::quantization::nvfp4::{Group, Quantization};
 use crate::primitives::hardware::engine::VRF;
 use crate::primitives::hardware::layout::Tile;
 use crate::primitives::hardware::ve::{Packets, Turned};

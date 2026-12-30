@@ -1,7 +1,7 @@
 //! Adaptive final RMS norm and gated residual add.
 
-use crate::functional::attention::packed::Rows;
 use crate::functional::normalization::rms_norm::share;
+use crate::functional::shape::packed::Rows;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};

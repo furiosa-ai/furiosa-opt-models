@@ -2,8 +2,8 @@
 
 use crate::Module;
 use crate::functional::attention::flash;
-use crate::functional::attention::packed::{RowInputs, Span, Timestep, join_rows, trim};
 use crate::functional::embedding::gather::RowStorage;
+use crate::functional::shape::packed::{RowInputs, Span, Timestep, join_rows, trim};
 use crate::models::diffusion::minimax_h3::{
     denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},

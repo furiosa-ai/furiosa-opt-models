@@ -1,8 +1,8 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
-use super::{ChipMap, rounds};
 use crate::functional::activation::elementwise::add::add_interleaved;
 use crate::functional::activation::elementwise::cast::convert;
+use crate::functional::collective::{ChipMap, rounds};
 use crate::functional::linear::panels::Count;
 use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Term;

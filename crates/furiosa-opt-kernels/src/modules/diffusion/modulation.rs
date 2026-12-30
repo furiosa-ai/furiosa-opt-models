@@ -2,11 +2,11 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
-use crate::functional::attention::packed::Timestep;
 use crate::functional::convolution::image::Vector;
 use crate::functional::linear::modulation;
 use crate::functional::linear::modulation::ShiftScale;
 use crate::functional::normalization::Shift;
+use crate::functional::shape::packed::Timestep;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;

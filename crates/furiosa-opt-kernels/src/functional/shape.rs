@@ -4,6 +4,8 @@ use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub mod packed;
+
 /// An axis of `A` then `B`.
 #[derive(Clone, Debug)]
 pub struct Sum<A, B>(PhantomData<(A, B)>);

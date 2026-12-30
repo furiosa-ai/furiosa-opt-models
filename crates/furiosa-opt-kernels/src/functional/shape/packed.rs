@@ -108,8 +108,8 @@ mod row_tests {
     //! copies preserve all BF16 bits, gaps become positive zero, and retained allocation tails keep
     //! their previous values. Head outputs initialize their aligned extensions.
 
-    use crate::functional::attention::packed::{RowInputs, RowLayout, Rows, join_into, join_rows};
-    use crate::functional::linear::collective::Shard;
+    use crate::functional::collective::Shard;
+    use crate::functional::shape::packed::{RowInputs, RowLayout, Rows, join_into, join_rows};
     use crate::tensor::live;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

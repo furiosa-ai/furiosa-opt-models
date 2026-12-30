@@ -1,7 +1,7 @@
 //! Expert routing: the selected experts, their weights and their weighted sum.
 
 use crate::Module;
-use crate::functional::linear::collective::ChipMap;
+use crate::functional::collective::ChipMap;
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::routing;
 use crate::functional::routing::{Probabilities, fold};

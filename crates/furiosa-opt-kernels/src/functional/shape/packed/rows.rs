@@ -1,7 +1,7 @@
 //! Checked transfers from three source allocations into one row prefix.
 
-use super::Rows;
 use crate::Error;
+use crate::functional::shape::packed::Rows;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;

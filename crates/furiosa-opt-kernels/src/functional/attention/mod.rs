@@ -18,7 +18,6 @@ pub mod full;
 pub mod gqa;
 pub mod latent;
 pub(crate) mod output;
-pub mod packed;
 pub mod single;
 mod softmax {
     pub(super) mod merge;

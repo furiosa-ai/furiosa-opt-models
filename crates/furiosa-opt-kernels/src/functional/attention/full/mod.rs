@@ -2,9 +2,9 @@
 
 use super::{Flash, Rows, Scale, Strategy, flash};
 use crate::Module;
-use crate::functional::attention::packed;
 use crate::functional::attention::table::{KeyValue, Read};
 use crate::functional::embedding::gather::RowStorage;
+use crate::functional::shape::packed;
 use crate::functional::{F32, linear};
 use crate::primitives::{Transport, contramap};
 use core::marker::PhantomData;
@@ -1612,8 +1612,9 @@ mod envelope_tests {
     use crate::Module;
     use crate::functional::F32;
     use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
-    use crate::functional::attention::{Attention, Flash, Strategy, packed};
-    use crate::functional::linear::collective::Shard;
+    use crate::functional::attention::{Attention, Flash, Strategy};
+    use crate::functional::collective::Shard;
+    use crate::functional::shape::packed;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;

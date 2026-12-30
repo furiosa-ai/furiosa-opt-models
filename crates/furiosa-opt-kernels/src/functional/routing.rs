@@ -6,7 +6,7 @@
 //! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
-use crate::functional::linear::collective::{ChipMap, all_reduce_matrix};
+use crate::functional::collective::{ChipMap, all_reduce_matrix};
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::functional::scalar;

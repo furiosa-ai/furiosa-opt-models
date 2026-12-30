@@ -1,7 +1,7 @@
 //! Every chip's part on every chip, the parts in chip order: chip-local vectors joined into one
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
-use super::{ChipMap, Part, Rows, Shard};
+use crate::functional::collective::{ChipMap, Part, Rows, Shard};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
@@ -172,7 +172,7 @@ where
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::functional::linear::collective::tests::{Small, value};
+    use crate::functional::collective::tests::{Small, value};
     use crate::modules::collective::AllGather;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;

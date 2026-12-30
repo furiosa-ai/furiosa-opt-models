@@ -11,7 +11,7 @@ use crate::Module;
 use crate::functional::activation::swiglu;
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::causal::Causal;
-use crate::functional::linear::collective::Part;
+use crate::functional::collective::Part;
 use crate::functional::linear::sharded::Sharded;
 use crate::functional::normalization::Chunk as NormChunk;
 use crate::models::decoder;

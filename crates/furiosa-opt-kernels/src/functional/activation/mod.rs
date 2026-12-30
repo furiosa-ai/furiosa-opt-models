@@ -1,8 +1,8 @@
 //! Activation functions, each one function of one element, the gated MLP's SwiGLU, and the
 //! elementwise arithmetic they share.
 
-use crate::functional::attention::packed::Timestep;
 use crate::functional::normalization::Spread;
+use crate::functional::shape::packed::Timestep;
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 use crate::tensor::live::Live;
 use elementwise::{Flat, Registers, Rows, Window};

@@ -15,9 +15,9 @@ use crate::functional::attention::full::paged::causal::{
     land_positions, load_heads, resident, share_heads, streamed,
 };
 use crate::functional::attention::full::paged::{PagedItems, causal, read_items_shape};
-use crate::functional::linear::scale::{encode, encode_by_product, encode_chunks};
 use crate::functional::normalization::Spread;
 use crate::functional::normalization::moments::{inv_norm, square_sum};
+use crate::functional::quantization::{encode, encode_by_product, encode_chunks};
 use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };

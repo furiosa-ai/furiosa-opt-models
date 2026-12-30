@@ -2,9 +2,9 @@
 //! split of a conditioning payload into the shifts, scales and gates that modulate a block.
 
 use crate::functional::activation::silu_time;
-use crate::functional::attention::packed::{Modality, Timestep};
 use crate::functional::linear::kernel;
 use crate::functional::normalization::Shift;
+use crate::functional::shape::packed::{Modality, Timestep};
 use crate::primitives::{Transport, contramap};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
