@@ -2,6 +2,7 @@
 
 pub use block::{Adaptive, Single};
 pub use denoiser::{DualStream, Head, Time, Transformer};
+pub use gated::GatedAdd;
 pub use modulation::{
     AdaptiveNorm, HeadModulation, Modulated, ScaleFirst, ShiftFirst, SplitGate, SplitGates,
     SplitModulation,
@@ -11,7 +12,7 @@ pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
 
 mod block;
 mod denoiser;
-pub mod gated;
+mod gated;
 pub mod guidance;
 mod modulation;
 mod pipeline;

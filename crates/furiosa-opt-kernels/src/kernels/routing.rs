@@ -329,7 +329,7 @@ mod tests {
     use crate::modules::elementwise::Multiply;
     use crate::modules::feedforward::ExpertMlp;
     use crate::modules::feedforward::experts::Experts as Bank;
-    use crate::modules::feedforward::moe::{Normalize, Reduce, TopK};
+    use crate::modules::feedforward::moe::{Reduce, Renormalize, TopK};
     use crate::tensor::live;
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
@@ -413,7 +413,7 @@ mod tests {
         device: &mut Device,
         probabilities: Probabilities<Rows, Selected>,
     ) -> Probabilities<Rows, Selected> {
-        Normalize.forward(device, probabilities)
+        Renormalize.forward(device, probabilities)
     }
 
     #[device(chip = 1)]
@@ -614,7 +614,7 @@ mod tests {
             >,
     {
         let (indices, probabilities) = router.forward(&mut *device, logits);
-        let probabilities = Normalize.forward(&mut *device, probabilities);
+        let probabilities = Renormalize.forward(&mut *device, probabilities);
         let rows = mlp.forward(&mut *device, (input, &indices));
         Reduce::<N>.forward(device, (&rows, &probabilities))
     }

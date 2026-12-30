@@ -9,9 +9,11 @@ use furiosa_opt_std::prelude::*;
 
 /// Add a residual multiplied by a broadcast scalar or per-channel gate.
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct Add;
+pub struct GatedAdd;
 
-impl<W: AxisName, R: AxisName> Module<(&Rows<f32, R, W>, &Rows<f32, R, W>, &Vector<W>)> for Add {
+impl<W: AxisName, R: AxisName> Module<(&Rows<f32, R, W>, &Rows<f32, R, W>, &Vector<W>)>
+    for GatedAdd
+{
     type Output = Rows<f32, R, W>;
 
     fn forward(
@@ -28,7 +30,7 @@ impl<D: Scalar, W: AxisName, R: AxisName>
         &HbmTensor<D, m![1], m![R, W]>,
         &HbmTensor<D, m![1], m![R, W]>,
         &HbmTensor<f32, m![1], m![1]>,
-    )> for Add
+    )> for GatedAdd
 {
     type Output = HbmTensor<D, m![1], m![R, W]>;
 
@@ -51,7 +53,7 @@ impl<W: AxisName, R: AxisName, Chips: M>
         &HbmTensor<f32, Chips, m![R, W]>,
         &HbmTensor<bf16, Chips, m![R, W]>,
         &HbmTensor<f32, Chips, m![Single, W]>,
-    )> for Add
+    )> for GatedAdd
 {
     type Output = HbmTensor<f32, Chips, m![R, W]>;
 

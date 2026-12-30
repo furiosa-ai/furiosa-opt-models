@@ -10,7 +10,7 @@ use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::experts::Experts;
-use crate::modules::feedforward::moe::{Normalize, Reduce, TopK};
+use crate::modules::feedforward::moe::{Reduce, Renormalize, TopK};
 use crate::modules::indexing::Scatter;
 use crate::modules::language::Embedding;
 use crate::modules::linear::Affine;
@@ -81,7 +81,7 @@ where
     Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
     Gate: for<'r> Module<&'r Row, Output = Logits>,
     Select: for<'l> Module<&'l Logits, Output = (Indices, Weights)>,
-    Normalize: Module<Weights, Output = Normalized>,
+    Renormalize: Module<Weights, Output = Normalized>,
 {
     type Output = (Indices, Normalized);
 
@@ -89,7 +89,7 @@ where
         let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
         let logits = self.gate.forward(&mut *device, &row);
         let (indices, weights) = self.select.forward(&mut *device, &logits);
-        let weights = Normalize.forward(device, weights);
+        let weights = Renormalize.forward(device, weights);
         (indices, weights)
     }
 }

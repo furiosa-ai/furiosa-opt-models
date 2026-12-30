@@ -301,7 +301,7 @@ mod tests {
     use crate::Module;
     use crate::kernels::normalization::tests::{random, residual};
     use crate::kernels::normalization::{RowMajor, Spread};
-    use crate::modules::diffusion::gated;
+    use crate::modules::diffusion::GatedAdd;
     use crate::modules::elementwise::Add;
     use crate::primitives::layout::{Eight, Single};
     use crate::primitives::{Transport, contramap};
@@ -379,7 +379,7 @@ mod tests {
         branch: &HbmTensor<bf16, Chip, m![Residual, Quarters]>,
         gate: &HbmTensor<f32, Chip, m![Single, Quarters]>,
     ) -> HbmTensor<f32, Chip, m![Residual, Quarters]> {
-        gated::Add.forward(device, (input, branch, gate))
+        GatedAdd.forward(device, (input, branch, gate))
     }
 
     /// A BF16 branch scaled by a per-feature gate adds to the FP32 residual in FP32, every row

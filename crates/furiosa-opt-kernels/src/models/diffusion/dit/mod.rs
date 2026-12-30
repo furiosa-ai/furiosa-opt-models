@@ -4,8 +4,7 @@ use crate::Module;
 use crate::functional::convolution::image::{Grid, Image};
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product;
-use crate::modules::diffusion::gated;
-use crate::modules::diffusion::{self, AdaptiveNorm};
+use crate::modules::diffusion::{self, AdaptiveNorm, GatedAdd};
 use crate::modules::diffusion::{SplitGates, SplitModulation};
 use crate::modules::elementwise::Add;
 use crate::modules::image::Unpatch;
@@ -61,7 +60,7 @@ pub type Layer = diffusion::Adaptive<
     Attention,
     Mlp<Hidden, Width<4608>, Hidden, NewGelu>,
     AdaptiveNorm,
-    gated::Add,
+    GatedAdd,
 >;
 
 /// Conditioning, activation, linear projection and split into adaptive modulation parameters.

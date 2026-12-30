@@ -12,7 +12,7 @@ use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::recurrent::{
-    Channels, Convolution, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
+    CausalConvolution, Channels, ConvolutionWindow, InputProjection, Projected, RmsNormGated,
     SelectiveScan,
 };
 use crate::modules::{language, recurrent, residual};
@@ -165,7 +165,7 @@ pub type Mixer<
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
     ClampedTimeStep<Linear<Width, Heads, 1>, LOWER, UPPER>,
-    Convolution<
+    CausalConvolution<
         HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>;
             CONVOLUTION_BIAS],

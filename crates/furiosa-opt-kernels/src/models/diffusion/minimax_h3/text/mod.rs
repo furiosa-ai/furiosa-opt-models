@@ -20,7 +20,6 @@ use crate::modules::activation::Silu;
 use crate::modules::collective::AllReduce;
 use crate::modules::elementwise::Add;
 use crate::modules::language::Backbone;
-use crate::modules::linear::Blocked;
 use crate::modules::normalization::{PerRow, RmsNorm};
 use crate::modules::rotary::Rotary;
 use crate::modules::shape::Reshape;
@@ -29,10 +28,12 @@ use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use causal::Causal;
 use furiosa_opt_std::prelude::*;
+use sharded::Blocked;
 use std::fmt;
 
 pub(crate) mod causal;
 pub mod request;
+mod sharded;
 
 /// Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/encoder.py>
 /// The upstream encoder contract reads the first 50 language layers, before final normalization.

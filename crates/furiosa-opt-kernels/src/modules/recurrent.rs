@@ -276,7 +276,7 @@ impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
 
 /// Causal depthwise convolution and SiLU, updating only live history rows.
 #[derive(DeviceSend)]
-pub struct Convolution<Weight, Bias> {
+pub struct CausalConvolution<Weight, Bias> {
     /// Depthwise weights shaped [width, 1, kernel].
     pub weight: Weight,
     /// Zero or one per-feature bias tensor.
@@ -294,7 +294,7 @@ impl<Kernel: AxisName> AxisName for ConvolutionWindow<Kernel> {
 
 /// Multiply FP32 recurrence output by SiLU(gate), rounding once to BF16.
 #[derive(Default, DeviceSend)]
-pub struct Gate;
+pub struct SiluGate;
 
 /// SiLU gating and weighted RMS normalization, rounded once to BF16: HF's `MambaRMSNormGated`.
 /// `NORM_FIRST` is a checkpoint's `norm_before_gate`.

@@ -34,7 +34,7 @@ impl<Experts, Selected, C, Ranks> TopK<Experts, Selected, C, Ranks> {
 
 /// Divide each row's selected probabilities by their FP32 sum.
 #[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-pub struct Normalize;
+pub struct Renormalize;
 
 /// Sum each row's selected expert rows weighted by their FP32 probabilities, in FP32 in choice
 /// order, rounded once to BF16. The selections spread over `N` chips, each chip's rows -0 for
@@ -56,7 +56,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
     }
 }
 
-impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normalize {
+impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Renormalize {
     type Output = Probabilities<R, K, C>;
 
     fn forward(&self, device: &mut Device, probabilities: Probabilities<R, K, C>) -> Self::Output {

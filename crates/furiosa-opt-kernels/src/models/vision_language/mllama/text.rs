@@ -6,7 +6,7 @@ use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder;
 use crate::modules::activation::{Silu, Tanh};
 use crate::modules::attention::dot_product::Attention;
-use crate::modules::diffusion::gated;
+use crate::modules::diffusion::GatedAdd;
 use crate::modules::elementwise::{Add, Convert, Multiply, RowScale};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
@@ -143,12 +143,12 @@ pub type Mlp = Glu<
 
 pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar<f32>>;
 
-pub type CrossLayer = transformer::Gated<
+pub type CrossLayer = transformer::GatedLayer<
     transformer::PreNorm<
         CrossAttention,
         Mlp,
         Norm,
-        residual::Gated<Scalar<f32>, Tanh, RowScale, gated::Add>,
+        residual::Gated<Scalar<f32>, Tanh, RowScale, GatedAdd>,
     >,
 >;
 

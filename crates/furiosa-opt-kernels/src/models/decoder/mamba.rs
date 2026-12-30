@@ -10,7 +10,7 @@ use crate::modules::elementwise::{Add, Convert as Cast};
 use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
-use crate::modules::recurrent::{Convolution, Gate, InputProjection, SelectiveScan};
+use crate::modules::recurrent::{CausalConvolution, InputProjection, SelectiveScan, SiluGate};
 use crate::modules::{language, recurrent, residual};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
@@ -189,7 +189,7 @@ pub type Mixer<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
     >,
-    Convolution<
+    CausalConvolution<
         HbmTensor<bf16, m![1], m![Intermediate, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![Intermediate]>; CONVOLUTION_BIAS],
     >,
@@ -199,7 +199,7 @@ pub type Mixer<
         HbmTensor<f32, m![1], m![Intermediate, State]>,
         HbmTensor<f32, m![1], m![Intermediate]>,
     >,
-    Gate,
+    SiluGate,
     Linear<Intermediate, Width, BIAS>,
 >;
 

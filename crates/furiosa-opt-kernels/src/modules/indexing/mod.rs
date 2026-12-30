@@ -1,7 +1,8 @@
 //! Layers that read and write rows by index.
 
 pub use gather::Gather;
-pub use scatter::{Scatter, Store};
+pub use scatter::Scatter;
+pub use store::Store;
 
 use crate::Module;
 use crate::functional::attention::table;
@@ -11,6 +12,7 @@ use std::marker::PhantomData;
 
 mod gather;
 mod scatter;
+mod store;
 
 /// Convert a row index to the exact, nonnegative I32 byte offset of a row shaped `S` with elements
 /// `D`, laid out as `O`. The caller supplies indices whose product with the row size fits I32.

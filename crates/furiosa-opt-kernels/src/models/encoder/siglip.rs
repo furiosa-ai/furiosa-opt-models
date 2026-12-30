@@ -84,7 +84,7 @@ pub type VisionBody<C, H, W, P, D, I, A, const N: usize> = Body<
 >;
 
 /// Learned-probe attention pooling followed by a residual feed-forward layer.
-pub type VisionHead<D, I, A> = vision::Pool<
+pub type VisionHead<D, I, A> = vision::AttentionPool<
     Rows<f32, Single, D>,
     Linear<D, D>,
     Linear<D, D>,

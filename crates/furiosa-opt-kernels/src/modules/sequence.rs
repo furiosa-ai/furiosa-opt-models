@@ -22,23 +22,23 @@ impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<f32, A, W>, &Rows<f32,
 
 /// A joined sequence as its two parts.
 #[derive(DeviceSend)]
-pub struct Split<A, B>(pub PhantomData<(A, B)>);
+pub struct SplitRows<A, B>(pub PhantomData<(A, B)>);
 
-impl<A, B> Clone for Split<A, B> {
+impl<A, B> Clone for SplitRows<A, B> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<A, B> Copy for Split<A, B> {}
+impl<A, B> Copy for SplitRows<A, B> {}
 
-impl<A, B> Default for Split<A, B> {
+impl<A, B> Default for SplitRows<A, B> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<W: AxisName, A: AxisName, B: AxisName> Module<&Rows<f32, Sum<A, B>, W>> for Split<A, B> {
+impl<W: AxisName, A: AxisName, B: AxisName> Module<&Rows<f32, Sum<A, B>, W>> for SplitRows<A, B> {
     type Output = (Rows<f32, A, W>, Rows<f32, B, W>);
 
     fn forward(&self, _: &mut Device, _: &Rows<f32, Sum<A, B>, W>) -> Self::Output {

@@ -10,12 +10,12 @@ use crate::functional::shape::Sum;
 use crate::modules::activation::{NewGelu, Silu};
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::diffusion::{
-    AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation, gated,
+    AdaptiveNorm, GatedAdd, ScaleFirst, SplitGate, SplitGates, SplitModulation,
 };
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::head::HeadNorm;
 use crate::modules::rotary::Adjacent;
-use crate::modules::sequence::{Columns, Concat, Split, Suffix};
+use crate::modules::sequence::{Columns, Concat, SplitRows, Suffix};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::tensor::memory::Rows;
 use crate::tensor::scalar::Scalar;
@@ -133,13 +133,13 @@ type Dual<I, T> = stream::Dual<
         Modulation<Width<18432>, SplitGates<Width<3072>>>,
         AdaptiveNorm,
         FeedForward,
-        gated::Add,
+        GatedAdd,
     >,
     stream::Stream<
         Modulation<Width<18432>, SplitGates<Width<3072>>>,
         AdaptiveNorm,
         FeedForward,
-        gated::Add,
+        GatedAdd,
     >,
     joint::Joint<
         Projection,
@@ -147,7 +147,7 @@ type Dual<I, T> = stream::Dual<
         JoinQkv,
         Adjacent<Head>,
         Attend,
-        Split<T, I>,
+        SplitRows<T, I>,
         Linear<Width<3072>, Width<3072>>,
         Linear<Width<3072>, Width<3072>>,
     >,
@@ -249,7 +249,7 @@ type Single = diffusion::Single<
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,
-    gated::Add,
+    GatedAdd,
 >;
 
 /// Joins text and image hidden rows, in that order, for joint-stream layers.

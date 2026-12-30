@@ -1,6 +1,6 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::{InDm, Tree};
+use super::greedy::{InDm, Tree};
 use crate::Module;
 use crate::functional::embedding::gather::{Span, gather_span, gather_tile};
 use crate::functional::linear::stream::Held;

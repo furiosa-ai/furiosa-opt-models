@@ -5,7 +5,7 @@ use crate::Module;
 use crate::functional::convolution::image::Grid;
 use crate::functional::shape::Sum;
 use crate::modules::activation::{Gelu, Tanh};
-use crate::modules::diffusion::gated;
+use crate::modules::diffusion::GatedAdd;
 use crate::modules::elementwise::Add;
 use crate::modules::identity::First;
 use crate::modules::linear::Affine;
@@ -101,7 +101,7 @@ type Mlp = feedforward::Mlp<
 
 type Global = transformer::PreNorm<Attention, Mlp, Norm, SumGate>;
 
-type SumGate = Weighted<Scalar<f32>, Tanh, gated::Add>;
+type SumGate = Weighted<Scalar<f32>, Tanh, GatedAdd>;
 
 /// Tiled RGB inputs in tile, channel, row, column order.
 pub type Pixels = HbmTensor<bf16, m![1], m![Tiles, Channels, Height, Width]>;

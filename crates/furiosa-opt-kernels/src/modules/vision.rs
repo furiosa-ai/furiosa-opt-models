@@ -62,7 +62,7 @@ where
 
 /// Pools hidden features with learned queries, then applies a residual transformation.
 #[derive(DeviceSend)]
-pub struct Pool<Probe, Query, Key, Value, Attend, Project, Residual> {
+pub struct AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual> {
     /// Learned input to the query projection.
     pub probe: Probe,
     /// Projects the learned probe into attention queries.
@@ -80,7 +80,7 @@ pub struct Pool<Probe, Query, Key, Value, Attend, Project, Residual> {
 }
 
 impl<X, Probe, Q, K, V, A, Y, O, Query, Key, Value, Attend, Project, Residual> Module<&X>
-    for Pool<Probe, Query, Key, Value, Attend, Project, Residual>
+    for AttentionPool<Probe, Query, Key, Value, Attend, Project, Residual>
 where
     Query: for<'x> Module<&'x Probe, Output = Q>,
     Key: for<'x> Module<&'x X, Output = K>,
