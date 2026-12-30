@@ -9,12 +9,12 @@
 
 use crate::functional::collective::ChipMap;
 use crate::functional::linear::modulation;
+use crate::models::diffusion::minimax_h3::final_norm::FinalNorm;
 use crate::models::diffusion::minimax_h3::split;
 use crate::models::diffusion::minimax_h3::split::{Sides, Stacked};
 use crate::modules::diffusion;
 use crate::modules::diffusion::HeadModulation;
 use crate::modules::linear::Linear;
-use crate::modules::normalization::FinalNorm;
 use crate::tensor::memory::{Dram, Memory, Transfer};
 use furiosa_opt_std::prelude::*;
 

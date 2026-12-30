@@ -2,8 +2,8 @@
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
 use crate::Module;
 use crate::functional::convolution::Double;
-use crate::models::diffusion::{autoencoder_kl, guidance};
-use crate::modules::diffusion::{self, ddim};
+use crate::models::diffusion::autoencoder_kl;
+use crate::modules::diffusion::{self, ddim, guidance};
 use crate::modules::elementwise::{Denormalize, Scale};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;

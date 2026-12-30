@@ -23,7 +23,9 @@ use furiosa_opt_std::backend::Runtime;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub mod joint;
 pub mod pipeline;
+pub mod stream;
 
 /// Latent velocity predictor, with a learned-guidance embedding when `GUIDED`.
 pub type FluxTransformer2DModel<I, T, const GUIDED: bool> = diffusion::Transformer<
@@ -126,20 +128,20 @@ impl<T: DeviceSend, const GUIDED: bool> DeviceSend for Guidance<T, GUIDED> {
 pub type Body<I, T> =
     diffusion::DualStream<[Dual<I, T>; LAYERS], Join, [Single; SINGLE_LAYERS], Suffix<T, I>>;
 
-type Dual<I, T> = diffusion::Dual<
-    diffusion::Stream<
+type Dual<I, T> = stream::Dual<
+    stream::Stream<
         Modulation<Width<18432>, SplitGates<Width<3072>>>,
         AdaptiveNorm,
         FeedForward,
         gated::Add,
     >,
-    diffusion::Stream<
+    stream::Stream<
         Modulation<Width<18432>, SplitGates<Width<3072>>>,
         AdaptiveNorm,
         FeedForward,
         gated::Add,
     >,
-    attention::Joint<
+    joint::Joint<
         Projection,
         Projection,
         JoinQkv,

@@ -19,6 +19,10 @@ pub mod clamp {
     pub use crate::kernels::activation::elementwise::clamp::clamp;
 }
 
+pub mod lerp {
+    pub use crate::kernels::activation::elementwise::lerp::{Weight, lerp};
+}
+
 pub mod multiply {
     pub(crate) use crate::kernels::activation::elementwise::multiply::scale_elements;
     pub use crate::kernels::activation::elementwise::multiply::{multiply, multiply_rows};

@@ -9,6 +9,7 @@ use furiosa_opt_std::prelude::*;
 pub use text::Model;
 
 pub mod text;
+pub mod tiles;
 pub mod vision;
 
 pub mod encoder;

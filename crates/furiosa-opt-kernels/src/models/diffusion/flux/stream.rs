@@ -1,8 +1,8 @@
 //! Dual-stream layers: two streams share one joint attention and keep their own modulated
 //! feed-forward.
 
-use super::Modulated;
 use crate::Module;
+use crate::modules::diffusion::Modulated;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 

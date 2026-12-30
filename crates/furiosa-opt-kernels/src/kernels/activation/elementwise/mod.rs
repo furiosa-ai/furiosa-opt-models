@@ -13,6 +13,7 @@ pub mod accumulate;
 pub mod add;
 pub mod cast;
 pub mod clamp;
+pub mod lerp;
 pub mod multiply;
 pub mod rescale;
 

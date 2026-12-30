@@ -11,12 +11,14 @@ use crate::modules::convolution::{Convolution, Flatten, Restore, Upsample};
 use crate::modules::elementwise::Add;
 use crate::modules::linear::Coefficients;
 use crate::modules::normalization::GroupNorm;
-use crate::modules::{convolution, language, residual};
+use crate::modules::{language, residual};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::scalar::Scalar;
 use crate::{Module, modules};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+
+mod stage;
 
 /// Spatial KL autoencoder; defaults use RGB pixels and four-channel latents.
 #[expect(
@@ -82,7 +84,7 @@ pub type Residual<I, O, G, A = Add> = residual::Unnormed<
     ResidualBranch<
         Norm<I, G>,
         Silu,
-        convolution::Branch<
+        stage::Branch<
             Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>,
             Norm<O, G>,
             Silu,
@@ -104,7 +106,7 @@ type DownTransition<I, O, G, const N: usize> = VaeStage<
 type Projection<I, O, G> =
     Residual<I, O, G, residual::Shortcut<Convolution<Spatial<I, O, Point>, Bias<O, m![1]>>, Add>>;
 
-pub type Stack<C, G, const N: usize> = convolution::Stack<Residual<C, C, G>, Residual<C, C, G>, N>;
+pub type Stack<C, G, const N: usize> = stage::Stack<Residual<C, C, G>, Residual<C, C, G>, N>;
 
 pub type Attention<C, G> = VaeAttention<
     Norm<C, G>,
@@ -135,9 +137,9 @@ pub type DecoderBody<O, L, Channels0, Channels1, Channels2, G, const N: usize> =
     Convolution<Spatial<L, Channels2, Kernel>, Bias<Channels2, m![1]>>,
     Residual<Channels2, Channels2, G>,
     Attention<Channels2, G>,
-    convolution::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
-    convolution::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
-    convolution::Stage<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
+    stage::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    stage::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    stage::Stage<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
     Transition<Channels1, Channels0, G, N>,
     Head<Channels0, O, G>,
 >;
@@ -145,7 +147,7 @@ pub type DecoderBody<O, L, Channels0, Channels1, Channels2, G, const N: usize> =
 type Up<C> = UpsampleConv<Upsample, Convolution<Spatial<C, C, Kernel>, Bias<C, m![1]>>>;
 
 pub type Transition<I, O, G, const N: usize> =
-    convolution::Stack<Projection<I, O, G>, Residual<O, O, G>, N>;
+    stage::Stack<Projection<I, O, G>, Residual<O, O, G>, N>;
 
 /// Autoencoder using moments and latents directly, with no 1×1 latent projections.
 pub type Unprojected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, const D: usize> =
@@ -330,11 +332,9 @@ where
 
 /// Normalized spatial attention with a residual sum.
 pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Restore = ()> =
-    convolution::Attention<
+    residual::Residual<
         Norm,
-        Flatten,
-        SpatialAttention<Full<Qkv, Attend, Project>>,
-        Restore,
+        stage::Reshaped<Flatten, SpatialAttention<Full<Qkv, Attend, Project>>, Restore>,
         Add,
     >;
 
@@ -385,7 +385,7 @@ where
 
 /// The first residual may change channels; each resampler owns its spatial or temporal history.
 pub(crate) type VaeStage<First, Residual, Resample, const REPEATS: usize> =
-    convolution::Stage<convolution::Stack<First, Residual, REPEATS>, Resample>;
+    stage::Stage<stage::Stack<First, Residual, REPEATS>, Resample>;
 
 /// Four resolution levels retain distinct channel, extent and history types; each stage takes the
 /// output of the stage before it, and the head reads the middle's.

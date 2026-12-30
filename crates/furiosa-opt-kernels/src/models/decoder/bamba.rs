@@ -4,6 +4,7 @@
 //!   rotates the first half of each head's features.
 //! - [`Input`] holds a call's attention histories and recurrent states.
 
+use crate::Module;
 use crate::functional::attention::table::KeyValue;
 use crate::functional::embedding::gather::RowStorage;
 use crate::models::decoder::{mamba, mamba2};
@@ -16,9 +17,8 @@ use crate::modules::language::Lookup;
 use crate::modules::linear::Affine;
 use crate::modules::normalization::Rms;
 use crate::modules::recurrent::Length;
-use crate::modules::rotary::prefix;
 use crate::modules::{attention, language, transformer};
-use crate::tensor::memory::Ids;
+use crate::tensor::memory::{Ids, Rows};
 use crate::tensor::scalar::Scalar;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -57,12 +57,49 @@ pub type Block<M> = transformer::PreNorm<M, Mlp, Norm, Add>;
 
 pub type Attention = attention::Cached<
     attention::Projection<Linear<Width, Width>, Linear<Width, KvWidth>>,
-    prefix::Rotary<AttentionHead, Rotated>,
+    PrefixRotary<AttentionHead, Rotated>,
     Scatter,
     Gather,
     dot_product::Attention<PhantomData<AttentionHeads>, Scalar<f32>>,
     Linear<Width, Width>,
 >;
+
+/// Rotate pairs `j` and `j + Rotated/2` in each head prefix, preserving the suffix.
+/// Each pair's angle is `position * theta^(-2j/Rotated)`.
+#[derive(DeviceSend)]
+pub struct PrefixRotary<Head, Rotated> {
+    /// Base of the rotary frequency progression.
+    pub theta: HbmTensor<f32, m![1], m![1]>,
+    /// Full head width and the even-width prefix to rotate.
+    pub dimensions: PhantomData<(Head, Rotated)>,
+}
+
+impl<Head: AxisName, Rotated: AxisName, Width: AxisName, KvWidth: AxisName, Count: AxisName>
+    Module<(
+        (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>),
+        &HbmTensor<i32, m![1], m![Count]>,
+    )> for PrefixRotary<Head, Rotated>
+{
+    type Output = (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>);
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: (
+            (Rows<bf16, Count, Width>, Rows<bf16, Count, KvWidth>),
+            &HbmTensor<i32, m![1], m![Count]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Head::SIZE > 0 && Rotated::SIZE > 0);
+            assert!(Rotated::SIZE <= Head::SIZE && Rotated::SIZE % 2 == 0);
+            assert!(Width::SIZE % Head::SIZE == 0 && KvWidth::SIZE % Head::SIZE == 0);
+        }
+        todo!(
+            "NPU per-row NeoX RoPE: pair j with j+Rotated/2 within each head prefix, angle=position*theta^(-2j/Rotated), preserve head suffix"
+        )
+    }
+}
 
 pub type Mixer = mamba2::Mixer<
     Width,

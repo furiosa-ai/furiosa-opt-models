@@ -5,12 +5,12 @@ use crate::functional::attention::table::Offset;
 use crate::functional::convolution::Double;
 use crate::functional::convolution::image::{ChannelFirst, Grid, Image, Vector};
 use crate::functional::shape::Sum;
-use crate::models::diffusion::{autoencoder_kl, guidance};
+use crate::models::diffusion::autoencoder_kl;
 use crate::models::encoder::clip;
 use crate::models::encoder_decoder::t5;
 use crate::modules::activation::NewGelu;
-use crate::modules::diffusion::{self, flow_match};
-use crate::modules::elementwise::{Denormalize, Rescale, Scale};
+use crate::modules::diffusion::{self, flow_match, guidance};
+use crate::modules::elementwise::{Denormalize, Scale};
 use crate::modules::image::{Pack, Unpatch};
 use crate::modules::rotary::Axial;
 use crate::tensor::memory::Rows;
@@ -271,6 +271,23 @@ pub type Step<const GUIDED: bool, const N: usize> = (
 
 /// Rotary base for the three coordinate axes.
 pub const THETA: f32 = 10000.0;
+
+/// Apply elementwise `input * scale + shift` with scalar broadcast.
+#[derive(DeviceSend)]
+pub struct Rescale {
+    /// Multiplicative scalar.
+    pub scale: HbmTensor<f32, m![1], m![1]>,
+    /// Additive scalar.
+    pub shift: HbmTensor<f32, m![1], m![1]>,
+}
+
+impl<S: M> Module<&HbmTensor<f32, m![1], S>> for Rescale {
+    type Output = HbmTensor<f32, m![1], S>;
+
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], S>) -> Self::Output {
+        todo!("NPU elementwise input * scale + shift with scalar broadcast")
+    }
+}
 
 /// Training timesteps per scheduler sigma or learned-guidance unit.
 pub const TIMESTEPS: f32 = 1000.0;

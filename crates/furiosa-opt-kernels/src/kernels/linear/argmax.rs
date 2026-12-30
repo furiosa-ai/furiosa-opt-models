@@ -6,7 +6,7 @@ use crate::kernels::linear::stream::{self, Block, Column, Columns, Logits, PassR
 use crate::kernels::scalar;
 use crate::primitives::contramap::ClusterSwap;
 use crate::primitives::hardware::engine::VRF;
-use crate::primitives::layout::{BroadcastClusters as Cluster, RowGroups as Layout, Single};
+use crate::primitives::layout::{BroadcastClusters as Cluster, RowGroups as Layout};
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Down, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
@@ -258,16 +258,6 @@ impl<V: AxisName> AxisName for Extent<V> {
     } else {
         elementwise::Window::<m![V]>::SIZE
     };
-}
-
-/// Max-reduce nonnegative weights into zero-initialized output bins.
-/// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.
-pub fn scatter_max<Bins: AxisName, Rows: AxisName, Chips: M + 'static>(
-    _: &mut Device,
-    _: &HbmTensor<f32, Chips, m![Rows, Single]>,
-    _: &HbmTensor<i32, Chips, m![Rows]>,
-) -> HbmTensor<f32, Chips, m![Single, Bins]> {
-    todo!("NPU max reduction by output-bin index, excluding -1 rows")
 }
 
 /// First maximum of a finite vocabulary vector, by `indices`, the reversed token IDs

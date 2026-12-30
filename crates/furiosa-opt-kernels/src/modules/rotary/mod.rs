@@ -21,8 +21,6 @@ use crate::tensor::memory::Transfer;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub mod prefix;
-
 /// Query and key operands must share the same prefix block count; `query` supplies it.
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
     Module<(

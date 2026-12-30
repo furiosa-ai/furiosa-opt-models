@@ -48,18 +48,6 @@ impl<Channels, Height, Width, PatchHeight, PatchWidth, Order> Default
     }
 }
 
-/// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
-#[derive(DeviceSend)]
-pub struct SinCos<Width, PatchHeight, PatchWidth>(
-    pub PhantomData<(Width, PatchHeight, PatchWidth)>,
-);
-
-impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, PatchWidth> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
 impl<
     C: AxisName,
     H: AxisName,
@@ -137,16 +125,3 @@ impl<
         )
     }
 }
-
-/// Zero-pad each tile's rows to Output, preserving the input rows.
-#[derive(DeviceSend)]
-pub struct Pad<Output>(pub PhantomData<Output>);
-
-/// Remove padded rows; columns are final features then feature-major, layer-minor captures.
-#[derive(DeviceSend)]
-pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
-
-/// Attention bias is zero for visible pairs and BF16 minimum when both endpoints are masked.
-/// Padded rows and rows of invalid tiles are masked.
-#[derive(DeviceSend)]
-pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);

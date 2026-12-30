@@ -7,23 +7,16 @@ pub use cache::{Cached, KeyValue};
 pub use cross::Cross;
 pub use full::{Full, Unprojected};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-pub use joint::Joint;
-pub use latent::{Latent, LatentProjection};
 pub use positioned::Positioned;
 pub use stored::{Source, Stored};
 
 pub(crate) mod cache;
-pub mod causal;
-pub mod compressed;
 mod cross;
 pub mod dot_product;
 mod full;
 pub mod items;
-mod joint;
 pub mod key_value;
-mod latent;
 mod positioned;
-pub mod relative;
 mod stored;
 
 /// Keys and values read from the cache, with what attention reads besides them.

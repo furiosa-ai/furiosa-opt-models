@@ -1,5 +1,4 @@
-//! Patch embeddings and learned-query pooling shared by vision encoders, and the positions,
-//! padding and masks of an image cut into tiles; tile validity is caller metadata.
+//! Patch embeddings and learned-query pooling shared by vision encoders.
 use crate::Module;
 use crate::functional::embedding::scatter;
 use crate::functional::embedding::scatter::{RegisterShape, Run};
@@ -100,53 +99,6 @@ where
         let pooled = self.project.forward(&mut *device, &attended);
         self.residual.forward(device, &pooled)
     }
-}
-
-type Gate = HbmTensor<f32, m![1], m![1]>;
-
-/// Flattened tile and row coordinates.
-#[derive(Clone, Debug)]
-pub struct PatchRows<T, R>(PhantomData<(T, R)>);
-
-impl<T: AxisName, R: AxisName> AxisName for PatchRows<T, R> {
-    const NAME: Ident = Ident::new("ImageRows");
-    const SIZE: usize = T::SIZE * R::SIZE;
-}
-
-/// Final features followed by N captured layers, feature-major within the captures.
-#[derive(Clone, Debug)]
-pub struct Captured<W, const N: usize>(PhantomData<W>);
-
-impl<W: AxisName, const N: usize> AxisName for Captured<W, N> {
-    const NAME: Ident = Ident::new("CapturedFeatures");
-    const SIZE: usize = W::SIZE * (N + 1);
-}
-
-/// x + tanh(gate) * embedding[aspect_id, tile, feature], broadcast over rows.
-#[derive(DeviceSend)]
-pub struct Positions<D: Scalar, A: AxisName, T: AxisName, W: AxisName> {
-    /// Aspect-ratio table with flattened tile and feature coordinates.
-    pub embedding: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,W>>}]>,
-    /// Scalar controlling the table contribution through tanh.
-    pub gate: Gate,
-}
-
-/// `x + (1 - tanh(gate)) * embedding + tanh(gate) * tiles[aspect_id]`.
-#[derive(DeviceSend)]
-pub struct GatedPosition<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: AxisName> {
-    /// Shared row positions, broadcast over tiles.
-    pub embedding: HbmTensor<D, m![1], m![R, W]>,
-    /// Aspect-ratio-specific positions with flattened tile, row and feature coordinates.
-    pub tiles: HbmTensor<D, m![1], m![A, {Symbol<PatchRows<T,PatchRows<R,W>>>}]>,
-    /// Scalar blending the shared and aspect-ratio-specific positions through tanh.
-    pub gate: Gate,
-}
-
-/// Prepend the learned class row independently to each tile.
-#[derive(DeviceSend)]
-pub struct Class<D: Scalar, W: AxisName> {
-    /// Class features shared by all tiles.
-    pub embedding: HbmTensor<D, m![1], m![W]>,
 }
 
 /// Project nonoverlapping image patches into feature rows in row-major grid order.

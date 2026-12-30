@@ -9,9 +9,7 @@ pub mod affine {
 }
 
 pub mod argmax {
-    pub use crate::kernels::linear::argmax::{
-        Candidates, Selected, first, first_candidates, scatter_max,
-    };
+    pub use crate::kernels::linear::argmax::{Candidates, Selected, first, first_candidates};
 }
 
 pub(crate) mod experts {

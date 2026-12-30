@@ -11,11 +11,12 @@ use crate::functional::attention::table::Offset;
 use crate::functional::rotary::Rotation;
 use crate::modules::indexing::Gather;
 use crate::modules::shape::Reshape;
-use crate::modules::{attention, language as text, multimodal};
+use crate::modules::{attention, language as text};
 use crate::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
 pub use language::{Head, Heads, Hidden, LAYERS, Vocabulary, Windows};
 
+pub mod embedding;
 pub mod language;
 pub mod vision;
 
@@ -41,11 +42,11 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Projected, Offset); N]>> 
 }
 
 /// Token embeddings with selected image features replacing image placeholders.
-pub type Embedding = multimodal::InputEmbedding<Tokens, vision::Encoder, vision::Projector, Merge>;
+pub type Embedding = embedding::InputEmbedding<Tokens, vision::Encoder, vision::Projector, Merge>;
 
 type Tokens = text::Embedding<Vocabulary, Hidden>;
 
-type Merge = multimodal::Replace<Selection>;
+type Merge = embedding::Replace<Selection>;
 
 /// Selects an image row by offset and reshapes it to a single hidden vector.
 #[derive(DeviceSend)]

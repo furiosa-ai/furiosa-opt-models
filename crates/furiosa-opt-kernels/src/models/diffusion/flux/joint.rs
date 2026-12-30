@@ -1,7 +1,7 @@
 //! Joint attention: two streams' queries, keys and values attend together, then split per stream.
 
-use super::Context;
 use crate::Module;
+use crate::modules::attention::Context;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Joins projected QKV from two streams, attends jointly and projects each split output.

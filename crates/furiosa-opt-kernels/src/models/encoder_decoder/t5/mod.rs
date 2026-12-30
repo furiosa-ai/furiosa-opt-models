@@ -8,7 +8,6 @@
 use crate::Module;
 use crate::models::encoder::{NormalizedEncoder, Unpositioned};
 use crate::modules::attention::dot_product::Attention;
-use crate::modules::attention::relative;
 use crate::modules::elementwise::{Add, Multiply};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Store;
@@ -22,6 +21,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 pub mod decoder;
+pub mod relative;
 
 axes![Head = 64, Buckets = 32, Vocabulary = 32128];
 

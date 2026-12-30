@@ -25,26 +25,6 @@ impl<Bins> Clone for ScatterMax<Bins> {
 impl<Bins> Copy for ScatterMax<Bins> {}
 
 impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<(
-        &HbmTensor<f32, Chips, m![Rows, Single]>,
-        &HbmTensor<i32, Chips, m![Rows]>,
-    )> for ScatterMax<Bins>
-{
-    type Output = HbmTensor<f32, Chips, m![Single, Bins]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (weights, indices): (
-            &HbmTensor<f32, Chips, m![Rows, Single]>,
-            &HbmTensor<i32, Chips, m![Rows]>,
-        ),
-    ) -> Self::Output {
-        argmax::scatter_max(device, weights, indices)
-    }
-}
-
-impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
     Module<&(
         HbmTensor<f32, Chips, m![Rows, Single]>,
         HbmTensor<i32, Chips, m![Rows]>,
@@ -54,13 +34,13 @@ impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
 
     fn forward(
         &self,
-        device: &mut Device,
-        (weights, indices): &(
+        _: &mut Device,
+        _: &(
             HbmTensor<f32, Chips, m![Rows, Single]>,
             HbmTensor<i32, Chips, m![Rows]>,
         ),
     ) -> Self::Output {
-        self.forward(device, (weights, indices))
+        todo!("NPU max reduction by output-bin index, excluding -1 rows")
     }
 }
 

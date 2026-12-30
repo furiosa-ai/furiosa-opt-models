@@ -19,16 +19,17 @@ use crate::functional::convolution::{Produced, Reach, Split, transpose};
 use crate::models::diffusion::minimax_h3::audio::latent::Lift;
 use crate::models::diffusion::minimax_h3::audio::snake::AntiAliased;
 use crate::models::diffusion::minimax_h3::audio::waveform::{Lag, Lane, Term, Waveform};
-use crate::modules::convolution::residual::{Mean, Sum};
 use crate::modules::convolution::{Convolution, ConvolutionTranspose};
 use crate::tensor::memory::{Dram, Memory, Transfer};
 pub use bigvgan::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use furiosa_opt_std::prelude::*;
 pub use input::{C1024, K7};
+use residual::{Mean, Sum};
 // The folded input's output axis must also name the first stage's input axis.
 
 mod bigvgan;
 pub mod latent;
+mod residual;
 pub mod snake;
 pub mod waveform;
 

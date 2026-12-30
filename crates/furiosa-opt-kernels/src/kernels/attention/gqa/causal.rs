@@ -243,7 +243,7 @@ pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
 mod tests {
     use super::*;
     use crate::Module;
-    use crate::modules::attention::causal::Causal;
+    use crate::models::diffusion::minimax_h3::text::causal::Causal;
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::runtime::launch;
 

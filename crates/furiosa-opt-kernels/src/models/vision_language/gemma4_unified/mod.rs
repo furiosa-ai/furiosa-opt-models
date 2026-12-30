@@ -14,14 +14,15 @@
 
 use crate::Module;
 use crate::modules::elementwise::Add;
-use crate::modules::language::Factorized;
 use crate::modules::linear::{Affine, Linear};
 use crate::modules::multimodal::{self, Coordinate};
 use crate::modules::normalization::{LayerNorm, UnitRmsNorm};
 use crate::tensor::Chip;
 use crate::tensor::memory::{Dram, Memory, Rows, Transfer};
 use furiosa_opt_std::prelude::*;
+pub use position::Factorized;
 
+mod position;
 mod schedule;
 
 axes![

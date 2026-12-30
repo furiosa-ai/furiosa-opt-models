@@ -7,13 +7,12 @@ pub use modulation::{
     SplitModulation,
 };
 pub use pipeline::Pipeline;
-pub use stream::{DropExtra, Dual, Stream};
 pub use trajectory::{Guider, Sampler, Values, ddim, flow_match};
 
 mod block;
 mod denoiser;
 pub mod gated;
+pub mod guidance;
 mod modulation;
 mod pipeline;
-mod stream;
 mod trajectory;

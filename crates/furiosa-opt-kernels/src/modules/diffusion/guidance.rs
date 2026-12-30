@@ -2,10 +2,7 @@
 //! variance.
 
 use crate::Module;
-use crate::functional::elementwise::{Part, Window};
-use crate::kernels::scalar;
-use crate::primitives::hardware::layout::Flat;
-use crate::primitives::{Transport, ZipWith, contramap, zip_with};
+use crate::functional::elementwise::lerp::{Weight, lerp};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -14,7 +11,7 @@ use std::marker::PhantomData;
 type Values<S> = HbmTensor<f32, m![1], S>;
 
 /// The guidance scale, padded to eight cells.
-pub type Factor = HbmTensor<f32, m![1], m![1 # 8]>;
+pub type Factor = Weight;
 
 #[derive(DeviceSend)]
 pub struct Combine<Prediction, Sample>(PhantomData<(Prediction, Sample)>);
@@ -33,35 +30,6 @@ impl<Prediction, Sample> Default for Combine<Prediction, Sample> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Planes<P, S>(PhantomData<(P, S)>);
-
-impl<P: M + 'static, S: M + 'static> AxisName for Planes<P, S> {
-    const NAME: Ident = Ident::new("Planes");
-
-    const SIZE: usize = {
-        assert!(S::SIZE > 0 && (P::SIZE == S::SIZE || P::SIZE == 2 * S::SIZE));
-        P::SIZE / S::SIZE
-    };
-}
-
-type Width<S> = Symbol<Flat<S>>;
-type Plane<P, S> = Symbol<Planes<P, S>>;
-type Extent<S> = Symbol<Window<S>>;
-type Segment<S> = Symbol<Part<S>>;
-
-type Batch<S> =
-    m![{Width<S>} / ({Extent<S>}) = 1 # ({Width<S>} / ({Extent<S>})), {Width<S>} % ({Extent<S>})];
-
-type BatchMut<S> = m![
-    {Width<S>} / ({Extent<S>}) = 1 #{!} ({Width<S>} / ({Extent<S>})),
-    {Width<S>} % ({Extent<S>})
-];
-type Slices<S> = m![{Width<S>} % ({Extent<S>}) / ({Segment<S>}) # 256];
-type Elements<S> = m![{Width<S>} % ({Segment<S>})];
-type Rows<S> = DmTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
-type Registers<S> = VrfTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
-
 impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
     Module<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
 {
@@ -72,67 +40,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
         device: &mut Device,
         (predictions, scale): (&[Values<Prediction>; 2], G),
     ) -> Self::Output {
-        let mut result = Values::<m![{Width<Sample>}]>::new();
-        for index in 0..Sample::SIZE / Window::<Sample>::SIZE {
-            // Indexed borrows, since `each_ref` builds raw pointers that device code cannot lower.
-            let [conditional, unconditional]: [Rows<Sample>; 2] =
-                [&predictions[0], &predictions[1]].map(|prediction| {
-                    // SAFETY: Planes splits the same contiguous cells into whole sample planes.
-                    contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
-                        device,
-                        unsafe {
-                            prediction
-                                .view()
-                                .reshape::<m![1], m![{Plane<Prediction, Sample>}, {Width<Sample>}]>(
-                                )
-                        }
-                        .tile::<m![{Plane<Prediction, Sample>}], 1, m![
-                            {Plane<Prediction, Sample>} = 1 # ({Plane<Prediction, Sample>}),
-                            {Width<Sample>}
-                        ]>(0)
-                        .tile::<m![{Width<Sample>} / ({Extent<Sample>})], 1, m![
-                            {Plane<Prediction, Sample>} = 1 # ({Plane<Prediction, Sample>}),
-                            {Batch<Sample>}
-                        ]>(index),
-                    )
-                });
-            let unconditional = contramap::<Registers<Sample>, { Transport::Direct(Tu::Sub) }, (), _>(
-                &mut *device,
-                unconditional.view(),
-            );
-            let scale = contramap::<
-                DmTensor<f32, m![1], m![1 # 2], Slices<Sample>, m![1 # 8]>,
-                { Transport::Tdma },
-                (),
-                _,
-            >(device, scale.borrow());
-            let scale = scalar::register(device, &scale);
-            let output = zip_with(
-                &mut *device,
-                ZipWith::<Rows<Sample>>::on(|x, (unconditional, scale)| {
-                    x.sub(unconditional).mul(scale)
-                }),
-                (conditional.view(), (&unconditional, &scale)),
-            );
-            let output = zip_with(
-                &mut *device,
-                ZipWith::<Rows<Sample>>::on(|x, unconditional| x.add(unconditional)),
-                (output.view(), &unconditional),
-            );
-            contramap::<_, { Transport::Tdma }, (), _>(
-                device,
-                (
-                    output.view(),
-                    result
-                        .view_mut()
-                        .tile::<m![{Width<Sample>} / ({Extent<Sample>})], 1, BatchMut<Sample>>(
-                            index,
-                        ),
-                ),
-            );
-        }
-        // SAFETY: only the grouping changes; contiguous prediction element order is preserved.
-        unsafe { result.reshape() }
+        lerp(device, predictions, scale.borrow())
     }
 }
 

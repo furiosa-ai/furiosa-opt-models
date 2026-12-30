@@ -8,7 +8,7 @@ use crate::modules::diffusion::gated;
 use crate::modules::diffusion::{self, AdaptiveNorm};
 use crate::modules::diffusion::{SplitGates, SplitModulation};
 use crate::modules::elementwise::Add;
-use crate::modules::image::{SinCos, Unpatch};
+use crate::modules::image::Unpatch;
 use crate::modules::language::Lookup;
 use crate::modules::linear::Coefficients;
 use crate::modules::vision::Patch;
@@ -43,6 +43,18 @@ type Embedding = language::ConditionedEmbedding<
     SinCos<Hidden, Height<PATCH_SIZE>, Columns<PATCH_SIZE>>,
     Add,
 >;
+
+/// Two-dimensional sine/cosine patch positions, with half the features per coordinate.
+#[derive(DeviceSend)]
+pub struct SinCos<Width, PatchHeight, PatchWidth>(
+    pub PhantomData<(Width, PatchHeight, PatchWidth)>,
+);
+
+impl<Width, PatchHeight, PatchWidth> Default for SinCos<Width, PatchHeight, PatchWidth> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
 
 pub type Layer = diffusion::Adaptive<
     Modulation<Width<6912>, SplitGates<Hidden>>,
