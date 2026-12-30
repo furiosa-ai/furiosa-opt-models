@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import TYPE_CHECKING, Final, TypeVar, assert_never
 
-import numpy as np
 import torch
 from vllm.v1.outputs import LogprobsTensors, ModelRunnerOutput
 from vllm.v1.sample.logits_processor import build_logitsprocs
@@ -21,7 +20,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.common import partition_paged
+from furiosa_opt_models.common import partition_paged, prepare_paged, upload_token_ids
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -345,23 +344,22 @@ class Step:
         model, device, requests = self.decoder.active, self.decoder.device, self.state.requests
         if not self.caches:
             raise RuntimeError("initialize_kv_cache must precede paged execution")
-        sequences: list[engine.decoder.Sequence] = []
+        sequences = []
         start = 0
         for req_id, run in groupby(rows.ids):
             count = sum(1 for _ in run)
             keep = engine.decoder.Keep.Range(count - sum(kept[start : start + count]), count)
-            tables = map(engine.decoder.cache.Table.Paged, requests[req_id].block_ids)
             sequences.append(
-                engine.decoder.Sequence(
+                (
                     count,
                     rows.positions[start],
-                    list(tables),
-                    keep=keep,
-                    adapter=self.adapters.get(req_id),
+                    requests[req_id].block_ids,
+                    keep,
+                    self.adapters.get(req_id),
                 )
             )
             start += count
-        metadata = model.metadata(sequences, self.caches).to_device(device)
+        metadata = prepare_paged(model, device, sequences, self.caches)
         tokens = engine.decoder.Input.ids(self.operand(rows))
         output = model.forward(device, tokens, metadata, self.caches)
         for req_id in rows.ids:
@@ -413,8 +411,7 @@ def upload(
 ) -> engine.Tensor[engine.device.Dram]:
     """`ids` on `device` as a call's I32 input; refuses one outside `vocabulary`, since the engine
     embeds an ID unread."""
-    engine.decoder.validate_token_ids(ids, vocabulary)
-    return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
+    return upload_token_ids(ids, vocabulary, device)
 
 
 def gather(tokens: Sequence[Token], device: engine.Device) -> engine.Tensor[engine.device.Dram]:

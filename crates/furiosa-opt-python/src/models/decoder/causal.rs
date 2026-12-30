@@ -13,7 +13,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "furiosa_opt_models")]
 pub(crate) struct CausalLM(
-    ModelMemory<
+    pub(super)  ModelMemory<
         models::CausalLM<models::host::Storage>,
         models::CausalLM<models::host::Dram>,
         models::CausalLM<models::device::Dram>,

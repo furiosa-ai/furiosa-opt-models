@@ -91,6 +91,31 @@ def test_proposes_parallel_drafts(
         _propose_parallel_drafts(config, reference, count, disjoint, devices.chips)
 
 
+def _check_paged_preparation(target: Decoder) -> None:
+    """The batch bridge keeps the target's same rows as its existing metadata interface."""
+    model, device = target.active, target.device
+    (spec,) = model.spec.cache
+    keep = engine.decoder.Keep.Range(1, 3)
+    sequences = [(3, 0, [[0]], keep, None)]
+    tokens = engine.decoder.Input.ids(engine.common.upload_token_ids([1, 2, 3], VOCABULARY, device))
+    results = []
+    for composed in [False, True]:
+        cache = engine.decoder.Cache(spec, device, 1)
+        metadata = (
+            engine.common.prepare_paged(model, device, sequences, [cache])
+            if composed
+            else model.metadata(
+                [engine.decoder.Sequence(3, 0, [engine.decoder.cache.Table.Paged([0])], keep=keep)],
+                [cache],
+            ).to_device(device)
+        )
+        results.append(model.forward(device, tokens, metadata, [cache]).to_host(device).numpy())
+    assert results[0].shape == results[1].shape == (2,)
+    assert results[0].tolist() == results[1].tolist()
+    with pytest.raises(TypeError, match=r"not in device\.Dram"):
+        _ = engine.common.prepare_paged(target.model, device, sequences, [cache])
+
+
 def _propose_parallel_drafts(
     config: VllmConfig,
     reference: CausalReference,
@@ -110,6 +135,8 @@ def _propose_parallel_drafts(
     _ = gc.collect()
     target = Decoder.load(config)
     assert target.model.spec.architecture == "Qwen3ForCausalLM"
+    if count == 4 and not disjoint:
+        _check_paged_preparation(target)
     (cache,) = target.model.spec.cache
     assert isinstance(cache, engine.decoder.cache.Spec.Paged)
     block = cache.block_size

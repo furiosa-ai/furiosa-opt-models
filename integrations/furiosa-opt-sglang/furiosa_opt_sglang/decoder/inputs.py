@@ -16,15 +16,13 @@ from itertools import groupby, islice
 from operator import itemgetter
 from typing import TYPE_CHECKING, Self, TypeAlias, TypeVar, final
 
-import numpy as np
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_models as engine
-from furiosa_opt_models.common import partition_paged
+from furiosa_opt_models.common import partition_paged, prepare_paged, upload_token_ids
 from furiosa_opt_sglang.decoder.cache import RELEASED
-from furiosa_opt_sglang.decoder.config import verify_ids
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -41,8 +39,7 @@ def upload(
     ids: Sequence[int], vocabulary: int, device: engine.Device
 ) -> engine.Tensor[engine.device.Dram]:
     """The token operand of a call on `device`, after verifying its IDs."""
-    verify_ids(ids, vocabulary)
-    return engine.Tensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_device(device)
+    return upload_token_ids(ids, vocabulary, device)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,10 +173,9 @@ def forward(
             for tokens, past, table in zip(inputs, snapshot.cached, blocks, strict=True)
         ],
     )
-    tables = [engine.decoder.cache.Table.Paged(table) for table in blocks]
     for call in calls:
         rows = queries[call.start : call.stop]
-        sequences: list[engine.decoder.Sequence] = []
+        sequences = []
         kept: list[tuple[int, int]] = []
         for i, run in groupby(rows, key=itemgetter(0)):
             offsets = [offset for _, offset in run]
@@ -192,7 +188,7 @@ def forward(
                 kept.append((i, offsets[-1]))
             else:
                 keep = engine.decoder.Keep.Nothing()
-            sequences.append(engine.decoder.Sequence(len(offsets), past, [tables[i]], keep=keep))
+            sequences.append((len(offsets), past, [blocks[i]], keep, None))
         fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
         if len(fed) == len(rows):
             tokens = gather([token for _, token in fed], device)
@@ -202,7 +198,7 @@ def forward(
             tokens = upload(ids, decoder.vocabulary, device)
             if fed:
                 _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
-        metadata = loaded.metadata(sequences, [storage]).to_device(device)
+        metadata = prepare_paged(loaded, device, sequences, [storage])
         yield (
             kept,
             loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
