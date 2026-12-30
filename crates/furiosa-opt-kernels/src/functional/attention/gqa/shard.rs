@@ -83,7 +83,7 @@ pub(crate) type Attended<G> = DmTensor<
     }],
 >;
 
-/// Geometry and score scaling shared by shard-local attention and its softmax reduction.
+/// The mappings and the score scale that shard-local attention shares with its softmax reduction.
 pub(crate) trait Partition: Sized {
     type Chip: M;
     type Cluster: M;

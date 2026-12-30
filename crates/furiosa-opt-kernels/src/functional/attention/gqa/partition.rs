@@ -2,7 +2,7 @@ use super::shard::Partition;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
-pub(crate) struct Geometry<
+pub(crate) struct Shards<
     Chip,
     Cluster,
     Slices,
@@ -44,20 +44,7 @@ impl<
     const SHARDS: usize,
     const SCALE: usize,
 > Partition
-    for Geometry<
-        Chip,
-        Cluster,
-        Slices,
-        Agreed,
-        Merged,
-        Rows,
-        Groups,
-        Head,
-        Keys,
-        Key,
-        SHARDS,
-        SCALE,
-    >
+    for Shards<Chip, Cluster, Slices, Agreed, Merged, Rows, Groups, Head, Keys, Key, SHARDS, SCALE>
 {
     type Chip = Chip;
     type Cluster = Cluster;

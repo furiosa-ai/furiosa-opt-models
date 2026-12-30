@@ -1,5 +1,4 @@
-use super::partition::Geometry;
-use super::{Cache, shard};
+use super::{Cache, partition, shard};
 use crate::functional::activation::elementwise::cast::ConvertTo;
 use crate::functional::attention::table::{BlockCounts, BlockIndex};
 use crate::primitives::hardware::layout::BroadcastClusters as Cluster;
@@ -49,7 +48,7 @@ pub struct Pages<Rows: AxisName, Windows: AxisName, Chips: M = Chip> {
     pub rest: Value<Chips>,
 }
 
-type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = Geometry<
+type Partition<Heads, Groups, Head, const SCALE: usize, Chips> = partition::Shards<
     Chips,
     Cluster,
     Slices<Heads>,

@@ -28,7 +28,7 @@ pub(crate) type Partition<
     Head,
     const SCALE: usize,
     Count = RowGroups<Rows>,
-> = partition::Geometry<
+> = partition::Shards<
     Chip,
     Cluster<Rows>,
     CacheSlices<Rows, KvHeads>,

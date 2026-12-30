@@ -5,8 +5,7 @@
 //! - The rows of a pass read their windows together: a row whose history ends before the longest
 //!   gathers nothing in the later ones, and its mask leaves them no share.
 
-use super::partition::Geometry;
-use super::{Cache, shard};
+use super::{Cache, partition, shard};
 use crate::functional::attention::table::BlockIndex;
 use crate::primitives::hardware::layout::Sixteen;
 use crate::primitives::{Lengths, Transport, contramap, flat_map};
@@ -34,7 +33,7 @@ pub(crate) struct History<'a, R: AxisName, Windows: AxisName> {
 pub(crate) type Heads<R, KvHeads, Groups, Head> =
     DmTensor<bf16, Chip, Cluster<R>, Merged<R, KvHeads>, m![1, Groups, Head]>;
 
-type Shard<R, KvHeads, Groups, Head, const SCALE: usize> = Geometry<
+type Shard<R, KvHeads, Groups, Head, const SCALE: usize> = partition::Shards<
     Chip,
     Cluster<R>,
     Shards<R, KvHeads>,
