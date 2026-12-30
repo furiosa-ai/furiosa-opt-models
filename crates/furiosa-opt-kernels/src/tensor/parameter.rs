@@ -30,11 +30,6 @@ impl<S: M, Chips: M, T> Parameter<S, Chips, T> {
         self.tensor
     }
 
-    /// The form the parameter is held in.
-    pub fn held(&self) -> &T {
-        &self.tensor
-    }
-
     /// Borrow the retained BF16 tensor, owned or borrowed by the tree.
     pub fn tensor(&self) -> &HbmTensor<bf16, Chips, S>
     where
