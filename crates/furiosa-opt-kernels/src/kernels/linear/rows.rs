@@ -534,9 +534,13 @@ pub(crate) fn linear_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: A
                 input,
                 pass,
                 |device: &mut Device, kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>, block| {
-                    let blocked = output
-                        .view_mut()
-                        .relabel::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>();
+                    // SAFETY: a pass keeps `W` outputs here. A host build also checks a `relabel`
+                    // where this branch is not taken, and there it keeps another count.
+                    let blocked = unsafe {
+                        output
+                            .view_mut()
+                            .reshape::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>()
+                    };
                     let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
                         { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
                     ]>(block);

@@ -132,12 +132,16 @@ where
             && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
             && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= if matches!(UNIT, Tu::Sub) { 8 } else { 4 }
     } {
-        let gate = gate
-            .view()
-            .relabel::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>();
-        let up = up
-            .view()
-            .relabel::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>();
+        // SAFETY: whole chunks cover the elements here. A host build also checks a `relabel` where
+        // this branch is not taken, and there a chunk may end past them.
+        let (gate, up) = unsafe {
+            (
+                gate.view()
+                    .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>(),
+                up.view()
+                    .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>(),
+            )
+        };
         let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
             DmTensor::new();
         #[unroll]

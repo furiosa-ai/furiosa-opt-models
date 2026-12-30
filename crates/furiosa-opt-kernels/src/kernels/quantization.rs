@@ -162,7 +162,9 @@ where
             ),
             input.view(),
         );
-        scales.relabel()
+        // SAFETY: `SrcS` and `DstS` are one mapping here. A host build also checks a `relabel` where
+        // this branch is not taken, and there they differ.
+        unsafe { scales.reshape() }
     } else {
         reduce(
             device,

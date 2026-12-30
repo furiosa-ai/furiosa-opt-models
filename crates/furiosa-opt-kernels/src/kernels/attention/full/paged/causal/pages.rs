@@ -123,8 +123,10 @@ fn window<W: AxisName, Chips: M + 'static, X: AxisName, const N: usize>(
     at: usize,
 ) -> HbmTensorView<'_, i32, Chips, m![{ Symbol<X> } # ({ Symbol<Reach<W>> })]> {
     type P<W> = m![{ Symbol<Reach<W>> }];
-    table
+    let window = table
         .view()
-        .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at)
-        .relabel::<Chips, m![{ Symbol<X> } # ({ P<W> })]>()
+        .tile::<P<W>, N, m![{ P<W> } = { N } # ({ P<W> })]>(at);
+    // SAFETY: the caller's branch has `X` of `N` positions. A host build also checks a `relabel`
+    // where that branch is not taken, and there `X` has another count.
+    unsafe { window.reshape::<Chips, m![{ Symbol<X> } # ({ P<W> })]>() }
 }
