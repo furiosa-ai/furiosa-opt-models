@@ -22,8 +22,7 @@ use crate::kernels::linear::nvfp4::tiled::Weights;
 use crate::kernels::linear::restore;
 use crate::kernels::normalization::norm_parts;
 use crate::models::decoder::launch::{self, HiddenHbm, Launch, Norm, SCALE};
-use crate::models::decoder::qwen3::{channel, dense};
-use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach};
+use crate::models::decoder::{self, Capacity, Head, KvHeads, Reach, channel_scaled, dense};
 use crate::modules::activation::Silu;
 use crate::modules::attention::dot_product::Attention;
 use crate::modules::attention::{Cached, Projection};
@@ -56,7 +55,8 @@ const GATE_TILES: usize = 2;
 
 /// The layer of E4M3 weights with one scale per output channel, over activations that quantize per
 /// token at run time.
-pub type ChannelScaled = channel::Layer<CONFIG, channel::Projections<CONFIG>, EPSILON>;
+pub type ChannelScaled =
+    channel_scaled::Layer<CONFIG, channel_scaled::Projections<CONFIG>, EPSILON>;
 
 /// The layer of E2M1 weights with one E4M3 scale per 16 inputs, packed as their tiled kernels read
 /// them, over BF16 activations and cache.
@@ -135,7 +135,7 @@ impl<'i, 'a, 's, 'b>
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
                 let heads = (&stack.self_attn.qkv.projection, None);
-                channel::forward::<CONFIG, channel::Shared<CONFIG>, _, DEPTH, EPSILON>(
+                channel_scaled::forward::<CONFIG, channel_scaled::Shared<CONFIG>, _, DEPTH, EPSILON>(
                     device, stack, heads, hidden, launch,
                 )
             },

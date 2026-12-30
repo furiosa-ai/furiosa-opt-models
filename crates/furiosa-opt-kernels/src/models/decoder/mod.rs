@@ -37,7 +37,9 @@ use std::fmt::Debug;
 use std::marker::{ConstParamTy, PhantomData};
 
 pub mod bamba;
+mod channel_scaled;
 pub mod deepseek_v2;
+mod dense;
 pub mod gemma4;
 pub(crate) mod launch;
 pub mod llama;

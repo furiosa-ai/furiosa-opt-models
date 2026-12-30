@@ -10,6 +10,7 @@
 
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
+use crate::functional::attention::full::head::Replicated;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::Cache;
@@ -27,13 +28,14 @@ use crate::modules::attention::key_value;
 use crate::modules::language::{Backbone, Embedding, Normalized, Selected, Stacked};
 use crate::modules::linear::HeadWidth;
 use crate::modules::lora::{Layer as Projections, Rank};
-use crate::modules::normalization::RmsNorm;
+use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::rotary::SplitHalf;
 use crate::modules::{attention, language, lora};
 use crate::primitives::{Transport, contramap};
 use crate::tensor::cache::Blocks;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Dram, Memory, Transfer};
+use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, Parameter, live};
 use furiosa_opt_std::prelude::*;
 
@@ -228,6 +230,16 @@ pub(crate) type LayerCache<'a> = paged::Cache<'a, KvHeads, Head, Reach, Capacity
 
 pub(crate) type LayerWork<'a, const C: Config> =
     paged::Context<'a, Sequences, KvHeads, Groups<C>, Head, Waves<C>, Windows<C>, Capacity>;
+
+/// The norm of each query and key head, its gain replicated over the slices.
+pub(crate) type HeadNorm<const EPSILON: usize> =
+    head::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
+
+/// The cluster that holds a query or key head.
+pub(crate) type ClQ = m![KvHeads / 4];
+
+/// The gain of a head's norm in the slices `S` that hold heads.
+pub(crate) type HeadGainDm<S> = DmTensor<bf16, Chip, ClQ, S, m![Head]>;
 
 /// What a launch's layers read beside their weights and its hidden rows.
 pub(crate) struct Launch<'a, const C: Config> {
@@ -515,6 +527,22 @@ pub(crate) fn run_body<
     let out = run_stack(&mut *device, stack, hidden, launch);
     let head = normalize_to_blocked::<C, EPSILON>(&mut *device, norm, &out, live);
     (head, selected)
+}
+
+/// The heads `rows` normed by `gain`, or as they are where the family has no norm.
+#[inline]
+pub(crate) fn normalize<Rows, S: M, const EPSILON: usize>(
+    device: &mut Device,
+    rows: Rows,
+    gain: &Option<HeadGainDm<S>>,
+) -> Rows
+where
+    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<(&'a Rows, &'a HeadGainDm<S>), Output = Rows>,
+{
+    match gain {
+        Some(gain) => RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&rows, gain)),
+        None => rows,
+    }
 }
 
 /// The low and the high halves of the live rows' rotations, those of the `SHIFT`-th table a launch

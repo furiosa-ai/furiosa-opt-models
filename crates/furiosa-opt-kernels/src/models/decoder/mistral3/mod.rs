@@ -18,6 +18,11 @@ pub const CONFIG: Config = Config {
 /// `num_hidden_layers`.
 pub const DEPTH: usize = CONFIG.layers;
 
+/// `rms_norm_eps`, Mistral NeMo's.
+pub const EPSILON: usize = mistral::NORM_EPSILON;
+
+/// The layer of BF16 weights, Llama's.
+pub type Dense = llama::Dense<CONFIG>;
+
 /// The causal model: the text half of `Mistral3ForConditionalGeneration`.
-pub type Mistral3ForCausalLM =
-    decoder::Model<CONFIG, llama::Dense<CONFIG>, DEPTH, { mistral::NORM_EPSILON }>;
+pub type Mistral3ForCausalLM = decoder::Model<CONFIG, Dense, DEPTH, EPSILON>;

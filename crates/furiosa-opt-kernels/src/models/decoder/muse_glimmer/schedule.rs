@@ -12,8 +12,8 @@
 
 use super::{
     ActivatedGate, Batch, Caches, FULL, ForCausalLM, GatedAttention, Head, Hidden, Input,
-    Intermediate, KvHeads, KvWidth, Layer, Linear, NormalizedEmbedding, PERIOD, Queries, SLIDING,
-    Scalar, ScaledQueryNorm, Tokens,
+    Intermediate, KvHeads, KvWidth, Layer, Layers, Linear, NormalizedEmbedding, PERIOD, Queries,
+    SLIDING, Scalar, ScaledQueryNorm, Tokens,
 };
 use crate::kernels::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::kernels::attention::gqa::tile::{self, History};
@@ -22,7 +22,6 @@ use crate::kernels::normalization::{self, Centered, Gain};
 use crate::kernels::rotary::Rotation;
 use crate::kernels::rotary::turn::turn_by_products;
 use crate::kernels::scalar;
-use crate::models::decoder::gemma4::Layers;
 use crate::models::decoder::rows::{Reads, Together};
 use crate::modules::attention::Projection;
 use crate::modules::indexing::{ByteOffset, Gather, Scatter, Store};

@@ -61,6 +61,22 @@ const MODEL_PASSES: &[&str] = &[
     "src/models/diffusion/minimax_h3/split.rs",
 ];
 
+/// The programs that several decoders run, beside the model that calls each.
+const PROGRAMS: &[&str] = &[
+    "src/models/decoder/channel_scaled.rs",
+    "src/models/decoder/dense.rs",
+];
+
+/// What a folder of models holds beside a model.
+const SHARED: &[&str] = &[
+    "channel_scaled",
+    "dense",
+    "guidance",
+    "launch",
+    "mod",
+    "rows",
+];
+
 /// What the crate and its operations hold, and nothing beside them.
 const TREE: &[(&str, &[&str])] = &[
     (
@@ -107,12 +123,15 @@ const TREE: &[(&str, &[&str])] = &[
             "vision_language",
         ],
     ),
-    // One entry a `model_type`, beside the geometry and the launch operands every decoder shares.
+    // One entry a `model_type`, beside the geometry, the launch operands and the programs that decoders
+    // share.
     (
         "src/models/decoder",
         &[
             "bamba.rs",
+            "channel_scaled.rs",
             "deepseek_v2.rs",
+            "dense.rs",
             "gemma4",
             "launch.rs",
             "llama",
@@ -231,10 +250,19 @@ fn shipped(text: &str) -> &str {
     tests.map_or(text, |(at, _)| &text[..at])
 }
 
-/// Whether `path` is a model's schedule, or a part of one.
+/// Whether `path` is a model's schedule, a part of one, or a program that schedules share.
 fn schedules(path: &str) -> bool {
     path.starts_with("src/models/")
-        && (path.ends_with("/schedule.rs") || path.contains("/schedule/"))
+        && (path.ends_with("/schedule.rs")
+            || path.contains("/schedule/")
+            || PROGRAMS.contains(&path))
+}
+
+/// The model that `path` is a part of: `src/models/<kind>/<model>`, a folder or a file.
+fn model(path: &str) -> Option<&str> {
+    let mut parts = path.strip_prefix("src/models/")?.split('/').skip(1);
+    let name = parts.next()?.trim_end_matches(".rs");
+    (!SHARED.contains(&name)).then_some(name)
 }
 
 /// Whether `code` names a primitive that computes. A layout computes nothing, nor does a move.
@@ -608,6 +636,29 @@ fn a_model_tree_does_not_name_how_it_runs() {
         .map(|(path, _)| path)
         .collect();
     assert!(named.is_empty(), "move to `schedule.rs`: {named:#?}");
+}
+
+/// A schedule runs its own model: what two models run alike is a program that names neither, and
+/// what a model takes from another is in its tree.
+#[test]
+fn a_schedule_names_no_other_model() {
+    let files = sources("src/models");
+    let models: BTreeSet<_> = files.iter().filter_map(|(path, _)| model(path)).collect();
+    let named: BTreeSet<_> = (files.iter())
+        .filter(|(path, _)| schedules(path))
+        .flat_map(|(path, text)| {
+            (shipped(text).lines())
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+                .flat_map(paths)
+                .flat_map(|names| names.split("::"))
+                .filter(|name| models.contains(name) && model(path) != Some(name))
+                .map(move |name| format!("{path} names {name}"))
+        })
+        .collect();
+    assert!(
+        named.is_empty(),
+        "share a program, or name it in the model's tree: {named:#?}"
+    );
 }
 
 /// A decoder is its `model_type`'s tree in `mod.rs` and, where it has one, its schedule beside it: no

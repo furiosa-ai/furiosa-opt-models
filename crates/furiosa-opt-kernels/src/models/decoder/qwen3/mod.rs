@@ -10,14 +10,14 @@
 
 use crate::Module;
 use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::full::head::{Replicated, Scale};
+use crate::functional::attention::full::head::Scale;
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry::scale;
 use crate::functional::elementwise::add::add;
 use crate::functional::linear::fp8;
 use crate::functional::normalization::norm_parts;
 use crate::models::decoder;
-use crate::models::decoder::launch::{ActInDm, Flow, HiddenHbm, NormGainDm, Reads, RowTile};
+use crate::models::decoder::launch::{self, ActInDm, Flow, HiddenHbm, NormGainDm, Reads, RowTile};
 use crate::models::decoder::{
     Adapted, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth,
     Reach, Vocabulary, Windows,
@@ -30,7 +30,7 @@ use crate::modules::feedforward::Mlp;
 use crate::modules::indexing::{Gather, Scatter};
 use crate::modules::language::{Embedding, Greedy};
 use crate::modules::linear::{Affine, Linear};
-use crate::modules::normalization::{RmsNorm, head};
+use crate::modules::normalization::RmsNorm;
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language, linear};
@@ -41,7 +41,6 @@ use crate::tensor::scalar::F32;
 use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 pub use schedule::RowScaled;
-pub(super) use schedule::{channel, dense};
 use std::marker::PhantomData;
 
 mod schedule;
@@ -129,7 +128,7 @@ type ScaledHeads<In, Count> =
 pub type LmHead<const C: Config> = Greedy<Hidden<C>, Vocabulary<C>>;
 
 /// The norm of each query and key head, its gain replicated over the slices.
-pub type HeadNorm = head::HeadNorm<Head, Chip, Parameter<Replicated<Head>, Chip>, F32<EPSILON>>;
+pub type HeadNorm = launch::HeadNorm<EPSILON>;
 
 pub const QWEN3_0_6B: Config = Config {
     hidden: 1024,

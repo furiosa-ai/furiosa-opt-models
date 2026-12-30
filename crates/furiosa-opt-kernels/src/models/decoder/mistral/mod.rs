@@ -129,6 +129,12 @@ pub mod paged {
         ..llama::CONFIG
     };
 
+    /// `rms_norm_eps`, Llama's.
+    pub const EPSILON: usize = llama::EPSILON;
+
+    /// The layer of BF16 weights, Llama's.
+    pub type Dense<const C: Config> = llama::Dense<C>;
+
     /// The causal model of dimensions `C` and `N` layers `L`, whose tree is Llama's.
     pub type MistralForCausalLM<const C: Config, L, const N: usize> =
         llama::LlamaForCausalLM<C, L, N>;

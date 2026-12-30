@@ -8,7 +8,7 @@ use super::nemo::{
     MlpSlices, OBlocks, OCluster, OElem, OSlices, QkvBlocks, QkvCluster, QkvElem, QkvHeads,
     QkvSlices, RotRows, SCALE, ScaleScalar, SlotTable, Tokens, Wide,
 };
-use super::paged::{CONFIG, MistralForCausalLM};
+use super::paged::{self, CONFIG, Dense, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
 use crate::kernels::activation::elementwise::add::{add, add_carried};
 use crate::kernels::activation::elementwise::{accumulate_sum, accumulate_tile};
@@ -23,7 +23,7 @@ use crate::kernels::quantization::{encode, encode_by_product, encode_chunks};
 use crate::kernels::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
-use crate::models::decoder::{self, launch, llama, qwen3};
+use crate::models::decoder::{self, dense, launch};
 use crate::modules::attention::items::PagedItems;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
@@ -72,7 +72,7 @@ impl<'i, 'a, 's, 'b>
     Module<(
         &'i mut decoder::Input<'a, CONFIG>,
         decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; LAYERS]>>,
-    )> for Scheduled<MistralForCausalLM<CONFIG, llama::Dense<CONFIG>, LAYERS>>
+    )> for Scheduled<MistralForCausalLM<CONFIG, Dense<CONFIG>, LAYERS>>
 {
     type Output = ();
 
@@ -86,12 +86,12 @@ impl<'i, 'a, 's, 'b>
         ),
     ) {
         let decoder::ForCausalLM { model, lm_head } = &self.0;
-        let (rows, selected) = launch::run_body::<CONFIG, _, LAYERS, { llama::EPSILON }>(
+        let (rows, selected) = launch::run_body::<CONFIG, _, LAYERS, { paged::EPSILON }>(
             device,
             (&model.body, &model.rotary_emb),
             (input, embedded, blocks),
             |device, stack, hidden, launch| {
-                qwen3::dense::forward::<CONFIG, llama::Dense<CONFIG>, LAYERS, { llama::EPSILON }>(
+                dense::forward::<CONFIG, Dense<CONFIG>, LAYERS, { paged::EPSILON }>(
                     device, stack, None, hidden, launch,
                 )
             },
