@@ -165,12 +165,9 @@ pub(crate) fn all_reduce_matrix<D: OutputScalar, R: AxisName, W: AxisName, const
     type T<R, W> = Tile<R, W>;
     type Passes<R, W> = m![{ Symbol<Tiles<R, W>> }];
     const { assert!(W::SIZE > 0 && W::SIZE % 1024 == 0 && W::SIZE <= 32768) };
-    // SAFETY: the passes split the rows in order; every cell keeps its address.
-    let rows = unsafe {
-        input
-            .view()
-            .reshape::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>()
-    };
+    let rows = input
+        .view()
+        .relabel::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>();
     let mut output: HbmTensor<D, ChipMap<N>, m![R, W]> = HbmTensor::new();
     for pass in 0..<Passes<R, W> as M>::SIZE {
         let tile = contramap::<RowsLocal<D, ChipMap<N>, T<R, W>, W>, { Transport::Tdma }, (), _>(
@@ -191,12 +188,9 @@ pub(crate) fn all_reduce_matrix<D: OutputScalar, R: AxisName, W: AxisName, const
         for round in 0..const { rounds(N) } {
             sum = reduce_rows_round::<_, T<R, W>, W>(device, sum, round);
         }
-        // SAFETY: as for the input.
-        let target = unsafe {
-            output
-                .view_mut()
-                .reshape::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>()
-        };
+        let target = output
+            .view_mut()
+            .relabel::<ChipMap<N>, m![{ Symbol<Tiles<R, W>> }, { Symbol<T<R, W>> }, W]>();
         let sum = D::narrow_rows::<ChipMap<N>, T<R, W>, W>(device, sum);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,

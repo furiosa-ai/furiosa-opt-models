@@ -100,6 +100,5 @@ where
 {
     type Slot<X, C, S, E> = DmTensor<bf16, X, C, S, Pair<m![1], E>>;
     let values: Slot<X, C, S, Elem> = descale_part(device, Slot::<X, C, S, Elem>::new(), 0, scaled);
-    // SAFETY: one slot is the whole.
-    unsafe { values.reshape() }
+    values.relabel()
 }

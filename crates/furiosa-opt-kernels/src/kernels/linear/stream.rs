@@ -408,8 +408,7 @@ fn stage<
     type Slices<Hidden, V> = Slice<Hidden, V>;
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        // SAFETY: both clusters hold every row, so only the cluster axis is renamed.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+        let input = input.relabel::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>();
         contramap::<
             TrfTensor<_, _, _, _, _, _>,
             { Transport::Switch(Tu::Sub) },

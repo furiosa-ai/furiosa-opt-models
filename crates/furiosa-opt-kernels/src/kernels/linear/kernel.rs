@@ -538,8 +538,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> Staged<In, Out, Rows> {
             )
         };
         match self {
-            // SAFETY: every slice of a part holds the same rows.
-            Self::Replicated(rows) => Staged::Replicated(unsafe { rows.reshape() }),
+            Self::Replicated(rows) => Staged::Replicated(rows.relabel()),
             Self::Transposed(_) | Self::Ring(_) | Self::Chunk(_) => {
                 unreachable!("only replicated rows are shared")
             }
@@ -620,37 +619,32 @@ impl<Rows: AxisName, In: AxisName> Stored for HbmTensor<bf16, m![1], m![Rows, In
     ];
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
-        // SAFETY: the bands split the row axis in row order; every cell keeps its address.
-        unsafe { self.view().reshape::<m![1], m![{ Of<Rows> }, Line, In]>() }
+        self.view()
+            .relabel::<m![1], m![{ Of<Rows> }, Line, In]>()
             .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
     }
 
     fn group(&self, band: usize, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Group> {
-        // SAFETY: as for a band, its lane groups in row order.
-        unsafe {
-            self.view().reshape::<m![1], m![
+        self.view()
+            .relabel::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
                 { Layout<Line>::Lanes },
                 In
             ]>()
-        }
-        .tile::<m![{ Of<Rows> }], 1, m![
-            { Of<Rows> } = 1 # ({ Of<Rows> }),
-            { Layout<Line>::Groups },
-            { Layout<Line>::Lanes },
-            In
-        ]>(band)
-        .tile::<Layout<Line>::Groups, 1, Self::Group>(at)
+            .tile::<m![{ Of<Rows> }], 1, m![
+                { Of<Rows> } = 1 # ({ Of<Rows> }),
+                { Layout<Line>::Groups },
+                { Layout<Line>::Lanes },
+                In
+            ]>(band)
+            .tile::<Layout<Line>::Groups, 1, Self::Group>(at)
     }
 
     fn band_mut(&mut self, at: usize) -> HbmTensorViewMut<'_, bf16, m![1], Self::BandMut> {
-        // SAFETY: as for reading a band.
-        unsafe {
-            self.view_mut()
-                .reshape::<m![1], m![{ Of<Rows> }, Line, In]>()
-        }
-        .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
+        self.view_mut()
+            .relabel::<m![1], m![{ Of<Rows> }, Line, In]>()
+            .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
     }
 }
 
@@ -684,17 +678,15 @@ impl<Rows: AxisName, In: AxisName> Stored
 
     fn band(&self, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Band> {
         const { assert!(layout::Lanes::<Line>::SIZE == 8) };
-        // SAFETY: a band's groups of eight rows are consecutive groups; every cell keeps its address.
-        unsafe {
-            self.view().reshape::<m![1], m![
+        self.view()
+            .relabel::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
                 { Part<In> },
                 { Layout<Line>::Lanes },
                 { normalization::Offset<In> }
             ]>()
-        }
-        .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
+            .tile::<m![{ Of<Rows> }], 1, Self::Band>(at)
     }
 
     fn group(&self, band: usize, at: usize) -> HbmTensorView<'_, bf16, m![1], Self::Group> {
@@ -703,17 +695,15 @@ impl<Rows: AxisName, In: AxisName> Stored
     }
 
     fn band_mut(&mut self, at: usize) -> HbmTensorViewMut<'_, bf16, m![1], Self::BandMut> {
-        // SAFETY: as for reading a band.
-        unsafe {
-            self.view_mut().reshape::<m![1], m![
+        self.view_mut()
+            .relabel::<m![1], m![
                 { Of<Rows> },
                 { Layout<Line>::Groups },
                 { Part<In> },
                 { Layout<Line>::Lanes },
                 { normalization::Offset<In> }
             ]>()
-        }
-        .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
+            .tile::<m![{ Of<Rows> }], 1, Self::BandMut>(at)
     }
 }
 
@@ -1272,8 +1262,7 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
         Out % ({ Block<In, Out> }) / 2,
         Out % 2
     ];
-    // SAFETY: the bands split the row axis in row order; every cell keeps its address.
-    let input = unsafe { input.view().reshape::<Chips, Banded<Rows, In>>() };
+    let input = input.view().relabel::<Chips, Banded<Rows, In>>();
     for at in 0..<Passes<In, Out> as M>::SIZE {
         let weight = weight.tile::<Contraction<In, Out>>(device, at);
         for band in 0..Bands::<Rows>::SIZE {
@@ -1301,7 +1290,9 @@ pub(crate) fn project_sums<In: AxisName, Out: AxisName, Chips: M, Rows: AxisName
                     result
                         .view()
                         .tile::<SlabIndex<In, Out>, 1, Slab<In, Out, B<Rows>>>(at),
-                    unsafe { output.view_mut().reshape::<Chips, Banded<Rows, Out>>() }
+                    output
+                        .view_mut()
+                        .relabel::<Chips, Banded<Rows, Out>>()
                         .tile::<m![{ Symbol<Bands<Rows>> }], 1, m![
                             { Symbol<Bands<Rows>> } = 1 #{!} ({ Symbol<Bands<Rows>> }),
                             { Symbol<B<Rows>> },

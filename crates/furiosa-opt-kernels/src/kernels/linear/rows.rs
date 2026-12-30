@@ -253,11 +253,11 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
         block: usize,
         in_dm: &mut InDm<I, O, R, Chips, Self::Order>,
     ) {
-        // SAFETY: the blocks split the rows in order; every cell keeps its address.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                unsafe { self.view().reshape::<Chips, Blocked<R, I>>() }
+                self.view()
+                    .relabel::<Chips, Blocked<R, I>>()
                     .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> }, I]>(block),
                 in_dm.view_mut(),
             ),
@@ -277,25 +277,22 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, 
         block: usize,
         in_dm: &mut InDm<I, O, R, Chips, Self::Order>,
     ) {
-        // SAFETY: within each head, the blocks split the rows in order; every cell keeps its
-        // address.
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
-                unsafe {
-                    self.view().reshape::<Chips, m![
+                self.view()
+                    .relabel::<Chips, m![
                         I / ({ Symbol<H> }),
                         { Bs<R> },
                         { B<R> },
                         I % ({ Symbol<H> })
                     ]>()
-                }
-                .tile::<m![{ Bs<R> }], 1, m![
-                    I / ({ Symbol<H> }),
-                    { Bs<R> } = 1 # ({ Bs<R> }),
-                    { B<R> },
-                    I % ({ Symbol<H> })
-                ]>(block),
+                    .tile::<m![{ Bs<R> }], 1, m![
+                        I / ({ Symbol<H> }),
+                        { Bs<R> } = 1 # ({ Bs<R> }),
+                        { B<R> },
+                        I % ({ Symbol<H> })
+                    ]>(block),
                 in_dm.view_mut(),
             ),
         );
@@ -456,8 +453,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         kept: &Result<D, I, O, R, Chips, Self::Order>,
         (block, pass): (usize, usize),
     ) {
-        // SAFETY: the blocks split the rows in order; every cell keeps its address.
-        let blocked = unsafe { self.view_mut().reshape::<Chips, Blocked<R, O>>() };
+        let blocked = self.view_mut().relabel::<Chips, Blocked<R, O>>();
         let tile = blocked
             .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
             .tile::<m![O / ({ Np<I, O, R> })], 1, m![
@@ -572,13 +568,9 @@ pub(crate) fn project_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: 
                 input,
                 pass,
                 |device: &mut Device, kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>, block| {
-                    // SAFETY: the blocks split the rows in order, and a part's columns are its
-                    // pass's outputs.
-                    let blocked = unsafe {
-                        output
-                            .view_mut()
-                            .reshape::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>()
-                    };
+                    let blocked = output
+                        .view_mut()
+                        .relabel::<Chips, m![{ Bs<R> }, { B<R> }, O % ({ Np<I, O, R> })]>();
                     let tile = blocked.tile::<m![{ Bs<R> }], 1, m![
                         { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O % ({ Np<I, O, R> })
                     ]>(block);
@@ -592,8 +584,7 @@ pub(crate) fn project_parts<I: AxisName, O: AxisName, R: AxisName, Chips: M, W: 
     } else {
         let mut joint: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
         project(&mut *device, (weight, &()), input, &mut joint);
-        // SAFETY: a row's outputs are its three parts in order.
-        let parts = unsafe { joint.view().reshape::<Chips, m![R, Parts, W]>() };
+        let parts = joint.view().relabel::<Chips, m![R, Parts, W]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (

@@ -64,10 +64,8 @@ pub fn restore<X: M, C: M, S: M, E: M + 'static, B: M>(
     }
     type Tile<E> = m![{ Codes<E> } / ({ Window<E> })];
     type Scales<E> = m![{ Values<E> } / 16];
-    // SAFETY: flattening keeps each slice's codes, whole blocks at a time, in order.
-    let codes = unsafe { codes.reshape::<X, C, S, m![{ Tile<E> }, { Values<E> }]>() };
-    // SAFETY: one scale for each of those blocks, in the same order.
-    let scales = unsafe { scales.reshape::<X, C, S, m![{ Tile<E> }, { Scales<E> }]>() };
+    let codes = codes.relabel::<X, C, S, m![{ Tile<E> }, { Values<E> }]>();
+    let scales = scales.relabel::<X, C, S, m![{ Tile<E> }, { Scales<E> }]>();
     let mut restored: DmTensor<bf16, X, C, S, m![{ Tile<E> }, { Values<E> }]> = DmTensor::new();
     #[unroll]
     for tile in 0..<Tile<E> as M>::SIZE {

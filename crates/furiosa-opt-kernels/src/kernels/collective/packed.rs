@@ -63,18 +63,13 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         assert!(R::SIZE > 0 && R::SIZE.is_multiple_of(Tile::SIZE));
         assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128) && W::SIZE / 128 * 4 <= 256);
     }
-    // SAFETY: the two row axes split contiguous row-major storage into passes.
     let (residual, rows) = (
-        unsafe {
-            residual
-                .view()
-                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>()
-        },
-        unsafe {
-            partial
-                .view()
-                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>()
-        },
+        residual
+            .view()
+            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
+        partial
+            .view()
+            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>(),
     );
     type RowTile<R, W> = m![{ Passes<R> } = 1 # ({ Passes<R> }), Tile, W];
     let mut output: HbmTensor<bf16, ChipMap<N>, m![R, W]> = HbmTensor::new();
@@ -105,12 +100,9 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
                 &rounded,
                 (),
             );
-        // SAFETY: the output keeps the same row-major order as the input.
-        let target = unsafe {
-            output
-                .view_mut()
-                .reshape::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>()
-        };
+        let target = output
+            .view_mut()
+            .relabel::<ChipMap<N>, m![{ Passes<R> }, Tile, W]>();
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (

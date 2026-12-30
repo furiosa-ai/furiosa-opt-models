@@ -50,8 +50,7 @@ pub(crate) fn quantize_half<I: AxisName>(
     global: &HbmTensor<f32, m![1], m![1 # 8]>,
     restore: &HbmTensor<f32, m![1], m![1 # 8]>,
 ) -> Half<I> {
-    // SAFETY: relabels each slice's half row as its consecutive 16-input blocks.
-    let input: Grouped<I, bf16> = unsafe { input.reshape() };
+    let input: Grouped<I, bf16> = input.relabel();
     let global = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, global);
     let global = scalar::register(device, &global);
     let restore = contramap::<Packet<I>, { Transport::Tdma }, (), _>(device, restore);

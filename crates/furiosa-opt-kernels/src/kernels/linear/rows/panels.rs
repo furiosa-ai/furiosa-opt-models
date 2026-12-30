@@ -73,12 +73,10 @@ impl<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M> Sink<bf16, I, O, 
     ) {
         type Pass<I, O, T> = Symbol<PassOutputs<I, O, T>>;
         const { assert!(RowBlock::<T>::SIZE == T::SIZE) };
-        // SAFETY: the panel and row axes split contiguous row-major storage.
-        let rows = unsafe {
-            self.0
-                .view_mut()
-                .reshape::<C, m![{ N<R, T> }, { Block<T> }, O]>()
-        };
+        let rows = self
+            .0
+            .view_mut()
+            .relabel::<C, m![{ N<R, T> }, { Block<T> }, O]>();
         let target = rows
             .tile::<m![{ N<R, T> }], 1, m![{ Write<R, T> }, O]>(panel)
             .tile::<m![O / ({ Pass<I, O, T> })], 1, m![
@@ -123,13 +121,10 @@ impl<O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> FeaturePanels<O, 
             assert!(RowBlock::<T>::SIZE == T::SIZE);
             assert!(PassOutputs::<I, O, T>::SIZE.is_multiple_of(H::SIZE));
         }
-        // SAFETY: passes split the feature chunks in order; the per-panel row order is unchanged.
-        let rows = unsafe {
-            self.view_mut().reshape::<C, m![
-                { N<R, T> }, O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }),
-                { Block<T> }, O % ({ Symbol<H> }),
-            ]>()
-        };
+        let rows = self.view_mut().relabel::<C, m![
+            { N<R, T> }, O / ({ Pass<I, O, T> }), O % ({ Pass<I, O, T> }) / ({ Symbol<H> }),
+            { Block<T> }, O % ({ Symbol<H> }),
+        ]>();
         let target = rows
             .tile::<m![{ N<R, T> }], 1, m![
                 { N<R, T> } = 1 #{!} ({ N<R, T> }),

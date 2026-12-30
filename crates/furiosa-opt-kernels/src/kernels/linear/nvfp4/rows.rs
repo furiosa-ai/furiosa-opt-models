@@ -200,11 +200,7 @@ impl<I: AxisName, O: AxisName, A, const Q: quantization::Quantization>
             )
         };
         let batches = live.count::<Batch<R>>();
-        // SAFETY: relabels each slice's input part as its 16-input blocks.
-        let staged: Staged<I, O, R> = self
-            .extra
-            .1
-            .forward(&mut *device, (live, unsafe { staged.reshape() }));
+        let staged: Staged<I, O, R> = self.extra.1.forward(&mut *device, (live, staged.relabel()));
         // SAFETY: the inverse of the relabel above.
         let rows: DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]> =
             unsafe { staged.reshape() };
@@ -288,12 +284,10 @@ pub(crate) fn quantize_rows<I: AxisName, O: AxisName, R: AxisName>(
     global: &HbmTensor<f32, m![1], m![1 # 8]>,
     restore: &HbmTensor<f32, m![1], m![1 # 8]>,
 ) -> Staged<I, O, R> {
-    // SAFETY: every slice of both clusters holds the same broadcast value, so any partition
-    // names it.
-    let (global, restore): (Scalar<I, O>, Scalar<I, O>) =
-        (unsafe { broadcast(device, global).reshape() }, unsafe {
-            broadcast(device, restore).reshape()
-        });
+    let (global, restore): (Scalar<I, O>, Scalar<I, O>) = (
+        broadcast(device, global).relabel(),
+        broadcast(device, restore).relabel(),
+    );
     let mut quantize = |device: &mut Device, batch: usize| {
         let (codes, scale) = Batched::<I, R>::codes(
             device,

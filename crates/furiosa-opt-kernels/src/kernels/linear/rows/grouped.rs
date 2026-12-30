@@ -76,8 +76,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
         if const { (<KeptOutputs<I, O, R> as AxisName>::SIZE * D::BITS / 8).is_multiple_of(256) } {
             self.0.store(device, kept, (block, pass));
         } else {
-            // SAFETY: the blocks partition the rows in order; the pass selects its output columns.
-            let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, O>>() };
+            let blocked = self.0.view_mut().relabel::<Chips, Blocked<R, O>>();
             let tile = blocked
                 .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
                 .tile::<m![O / ({ Np<I, O, R> })], 1, m![

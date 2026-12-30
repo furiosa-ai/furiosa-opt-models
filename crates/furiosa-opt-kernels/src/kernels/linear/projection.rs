@@ -71,9 +71,7 @@ pub(crate) fn project_row<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In 
         (),
         _,
     >(device, input);
-    let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
-            // SAFETY: every slice holds a copy, renamed after the outputs it projects.
-            unsafe { input.reshape() };
+    let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> = input.relabel();
     let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
         contramap::<TrfTensor<_, _, _, _, _, _>, { Transport::Direct(Tu::Sub) }, (), _>(
             device,

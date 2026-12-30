@@ -83,35 +83,26 @@ where
         );
     }
     let mut output: DmTensor<bf16, X, C, DstS, m![{ Lane }, { Out }]> = DmTensor::new();
-    // SAFETY: a slice's outputs split into its passes in order.
-    let codes = unsafe {
-        codes.reshape::<X, C, S, m![
-            { Passes<Out, Chunk> },
-            { Outs<Out, Chunk> },
-            { Inputs<In, Chunk> }
-        ]>()
-    };
-    // SAFETY: as the codes.
-    let scales = unsafe {
-        scales.reshape::<X, C, S, m![
-            { Passes<Out, Chunk> },
-            { Outs<Out, Chunk> },
-            { Inputs<In, Chunk> } / 16
-        ]>()
-    };
+    let codes = codes.relabel::<X, C, S, m![
+        { Passes<Out, Chunk> },
+        { Outs<Out, Chunk> },
+        { Inputs<In, Chunk> }
+    ]>();
+    let scales = scales.relabel::<X, C, S, m![
+        { Passes<Out, Chunk> },
+        { Outs<Out, Chunk> },
+        { Inputs<In, Chunk> } / 16
+    ]>();
     #[unroll]
     for pass in 0..<Passes<Out, Chunk> as M>::SIZE {
         let scales = scales.clone().tile::<Passes<Out, Chunk>, 1, m![
             { Passes<Out, Chunk> } = 1 # ({ Passes<Out, Chunk> }),
             { Scales<Out, In, Chunk> }
         ]>(pass);
-        // SAFETY: a pass's scales in turn, whole flits of them.
-        let scales = unsafe {
-            scales.reshape::<X, C, S, m![
-                1 # ({ Passes<Out, Chunk> }),
-                { Symbol<Flat<Scales<Out, In, Chunk>>> }
-            ]>()
-        };
+        let scales = scales.relabel::<X, C, S, m![
+            1 # ({ Passes<Out, Chunk> }),
+            { Symbol<Flat<Scales<Out, In, Chunk>>> }
+        ]>();
         let scales: VrfTensor<f32, X, C, S, Symbol<Flat<Scales<Out, In, Chunk>>>> =
             contramap::<
                 VrfTensor<_, _, _, _, _>,

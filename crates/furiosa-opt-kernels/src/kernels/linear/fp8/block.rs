@@ -71,9 +71,8 @@ pub(crate) fn row<I: AxisName, O: AxisName, Chips: M + 'static>(
         (),
         _,
     >(device, input);
-    // SAFETY: every slice holds a copy, renamed after the outputs it projects.
-    let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
-    let input: Grouped<I, O, bf16, Chips> = unsafe { input.reshape() };
+    let input: Input<I, O, bf16, Chips> = input.relabel();
+    let input: Grouped<I, O, bf16, Chips> = input.relabel();
     let scales: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Half<I> }, 1 # 8]> =
             reduce(
                 &mut *device,

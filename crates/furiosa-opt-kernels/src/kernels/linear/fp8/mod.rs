@@ -96,8 +96,7 @@ where
         (),
         _,
     >(device, input);
-    // SAFETY: every slice holds a copy, renamed after the outputs it projects.
-    let input: Input<I, Out, bf16, Chips> = unsafe { input.reshape() };
+    let input: Input<I, Out, bf16, Chips> = input.relabel();
     let scale = contramap::<
         DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]>,
         { Transport::Tdma },

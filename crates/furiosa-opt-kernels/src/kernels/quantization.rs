@@ -109,8 +109,7 @@ where
         assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
     }
     type FlatE<E> = m![{ Symbol<Flat<E>> }];
-    // SAFETY: flattening preserves slice ownership and contiguous element order.
-    let flat = unsafe { amax.view().reshape::<X, C, S, FlatE<E>>() };
+    let flat = amax.view().relabel::<X, C, S, FlatE<E>>();
     let scaled = map(device, Map::<
         Dm<f32, X, C, S, FlatE<E>>,
         Packets<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>,
@@ -163,8 +162,7 @@ where
             ),
             input.view(),
         );
-        // SAFETY: SrcS and DstS are verified identical above.
-        unsafe { scales.reshape() }
+        scales.relabel()
     } else {
         reduce(
             device,
@@ -266,12 +264,9 @@ where
             "chunks must cover the elements in multiples of 8"
         );
     }
-    // SAFETY: `Chunks * Chunk == Elem::SIZE` factors the innermost axis in place.
-    let view = unsafe {
-        input
-            .view()
-            .reshape::<X, C, S, m![{ Lead }, { Chunks }, { Chunk }]>()
-    };
+    let view = input
+        .view()
+        .relabel::<X, C, S, m![{ Lead }, { Chunks }, { Chunk }]>();
     map(
         device,
         Map::<

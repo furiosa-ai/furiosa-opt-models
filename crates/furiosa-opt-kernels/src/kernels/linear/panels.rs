@@ -66,7 +66,7 @@ pub(crate) fn read<R: AxisName, T: AxisName, C: M, D: MaterializableScalar, W: A
     unsafe {
         input
             .view()
-            .reshape::<C, m![{ N<R, T> }, T, W]>()
+            .relabel::<C, m![{ N<R, T> }, T, W]>()
             .tile::<m![{ N<R, T> }], 1, m![{ m![{ N<R, T> } = 1 # ({ N<R, T> }), T] }, W]>(panel)
             .alias()
     }
@@ -78,8 +78,7 @@ pub(crate) fn write<R: AxisName, T: AxisName, C: M, W: AxisName>(
     panel: usize,
     rows: &HbmTensor<bf16, C, m![T, W]>,
 ) {
-    // SAFETY: the target's panel is the same contiguous row-major block.
-    let target = unsafe { output.view_mut().reshape::<C, m![{ N<R, T> }, T, W]>() };
+    let target = output.view_mut().relabel::<C, m![{ N<R, T> }, T, W]>();
     contramap::<_, { Transport::Tdma }, (), _>(
         device,
         (
