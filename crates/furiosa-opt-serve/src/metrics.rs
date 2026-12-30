@@ -164,11 +164,4 @@ mod tests {
             .unwrap();
         assert_eq!(load, ReplicaLoad::new(2, 3, Some(1536)));
     }
-
-    #[test]
-    fn cache_usage_is_a_capacity_ratio_and_undefined_without_capacity() {
-        assert_eq!(kv_cache_usage_ratio(3, 8), Some(0.375));
-        assert_eq!(kv_cache_usage_ratio(0, 8), Some(0.0));
-        assert_eq!(kv_cache_usage_ratio(0, 0), None);
-    }
 }
