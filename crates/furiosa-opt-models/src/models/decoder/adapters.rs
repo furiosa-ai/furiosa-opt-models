@@ -10,6 +10,7 @@
 //! - A decoder backend loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
+use super::metadata::words;
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Load, Loader, Quantization, Staged, Stored, Transfer};
 use crate::models::{Parameters, viewed};
@@ -377,9 +378,7 @@ pub(super) fn selections<R: AxisName, K: AxisName>(
                 std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
             })
             .collect();
-        let words: Vec<i32> = (values.as_chunks::<2>().0.iter())
-            .map(|[low, high]| i32::from(low.to_bits()) | (i32::from(high.to_bits()) << 16))
-            .collect();
+        let words = words(&values);
         let capacity = words.len();
         (words, capacity)
     })

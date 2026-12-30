@@ -1,12 +1,12 @@
-//! Mistral-NeMo on two chips.
-//!
-//! A launch attends one prompt chunk, or rows that each attend alone over their history.
+//! Decoders whose launches each attend one prompt chunk, or rows that each attend alone over their
+//! history: Mistral-NeMo, on two chips.
 
-use super::{Array, Call, Launches, Limits, Packed, Plan, Request, run, words};
+use super::{Call, Launches, run};
 use crate::Error;
-use crate::models::decoder::cache;
-use crate::models::{forward, viewed};
-use crate::tensor::{Dtype, Tensor, alias};
+use crate::models::decoder::metadata::{Array, Metadata, Packed, Plan, Request, words};
+use crate::models::decoder::{Limits, cache};
+use crate::models::{submit, viewed};
+use crate::tensor::{Dtype, Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::kernels::attention::full::paged::{
     self, Items, ReachRows, Tiling, Waves, WideTime128,
@@ -184,48 +184,37 @@ where
     const CHIPS: usize = <Kernel as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize;
     const KV_CACHE: Dtype = Dtype::F8E4M3;
 
-    fn limits() -> Limits {
+    fn limits(_: bool) -> Limits {
         Limits {
             window: WINDOW,
             rows: MaxRows::SIZE,
             prompt_slots: None,
-            cache: vec![cache::Spec::Paged {
-                layers: (0..DEPTH).collect(),
-                block_size: Block::SIZE,
-                block_bytes: AttnBlocks::BLOCK_BYTES,
-                window: cache::Window::Full,
-            }],
+            cache: vec![cache::Spec::paged(
+                (0..DEPTH).collect(),
+                AttnBlocks::BLOCK_BYTES,
+                cache::Window::Full,
+            )],
             adapters: None,
         }
     }
 
-    fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Plan>, Error> {
+    fn pack(packed: &Packed<'_>, batch_invariant: bool) -> Result<Metadata<host::Dram>, Error> {
         let tiling = match batch_invariant {
             true => Tiling::Fixed,
             false => Tiling::Adaptive,
         };
         let requests = (packed.requests(0).iter()).map(|own| (own.rows.len(), own.cached));
         let works = Work::split(requests, tiling).into_iter();
-        Ok(works.map(|work| stage(work, packed, tiling)).collect())
+        packed.launches(works.map(|work| stage(work, packed, tiling)).collect())
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
-        let caches = std::mem::take(&mut call.caches);
-        let Ok([cache]) = <[_; 1]>::try_from(caches) else {
-            unreachable!("a packed call holds the one cache its limits list");
-        };
-        let blocks = cache.views_mut(|layers| {
-            let layers = layers.iter().map(|layer| layer.clone().into_buffer());
-            AttnBlocks::from_buffers(layers).map_err(Error::from)
-        })?;
+        let [cache] = call.caches();
+        let blocks = cache.blocks_mut(AttnBlocks::from_buffers)?;
         run(device, &call, |device, tokens, views| {
             let input = bind(tokens, views)?;
             let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
-            launch(forward, (&mut *device, kernel, (&input, &mut *blocks)))
-                .output(&mut chosen)
-                .submit()
-                .accepted()
-                .map(drop)?;
+            submit(device, kernel, (&input, &mut *blocks), &mut chosen)?;
             Ok(chosen.into_buffer())
         })
     }

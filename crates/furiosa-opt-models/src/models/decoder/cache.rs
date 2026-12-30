@@ -11,7 +11,8 @@
 
 use crate::Error;
 use crate::tensor::{Dtype, Tensor, device};
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_kernels::tensor::cache::Block;
+use furiosa_opt_std::prelude::{AxisName, Device, HbmBuffer};
 use std::any::Any;
 use std::fmt;
 
@@ -60,6 +61,16 @@ pub enum Table {
 }
 
 impl Spec {
+    /// Keys and values in blocks of [`Block`] positions, of `block_bytes` in each of `layers`.
+    pub(super) fn paged(layers: Vec<usize>, block_bytes: usize, window: Window) -> Self {
+        Self::Paged {
+            layers,
+            block_size: Block::SIZE,
+            block_bytes,
+            window,
+        }
+    }
+
     /// The model layers the cache holds, in storage order.
     pub fn layers(&self) -> &[usize] {
         match self {
@@ -219,14 +230,18 @@ impl Cache {
         self.layers.get(at)
     }
 
-    /// The views `build` makes of the layers: the first call that asks for views of type `V` builds
-    /// them, and they stay until a call asks for another type.
-    pub(super) fn views_mut<V: Send + Sync + 'static>(
+    /// The blocks that `bind` splits every layer's storage into: the first call that asks for blocks of
+    /// type `V` binds them, and they stay until a call asks for another type.
+    pub(super) fn blocks_mut<V: Send + Sync + 'static, E>(
         &mut self,
-        build: impl FnOnce(&[Tensor]) -> Result<V, Error>,
-    ) -> Result<&mut V, Error> {
+        bind: impl FnOnce(Vec<HbmBuffer>) -> Result<V, E>,
+    ) -> Result<&mut V, Error>
+    where
+        Error: From<E>,
+    {
         if !self.views.as_ref().is_some_and(|views| views.is::<V>()) {
-            self.views = Some(Box::new(build(&self.layers)?));
+            let layers = self.layers.iter().map(|layer| layer.clone().into_buffer());
+            self.views = Some(Box::new(bind(layers.collect())?));
         }
         Ok((self.views.as_mut())
             .and_then(|views| views.downcast_mut::<V>())

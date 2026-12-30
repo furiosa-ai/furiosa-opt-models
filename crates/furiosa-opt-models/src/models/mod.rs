@@ -26,8 +26,9 @@ pub(crate) use metadata::viewed;
 pub use model::Model;
 pub(crate) use parameters::Parameters;
 
+use crate::Error;
 use furiosa_opt_kernels::Module;
-use furiosa_opt_std::prelude::{Device, DeviceSend, device};
+use furiosa_opt_std::prelude::{Device, DeviceSend, device, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
 use model::Moves;
 use parameters::SHARED;
@@ -47,6 +48,26 @@ where
     module.forward(device, args)
 }
 // --8<-- [end:entry]
+
+/// Launches `module` on `args`, which writes `output`, and returns once the device accepted it.
+pub(crate) fn submit<M, Args, O>(
+    device: &mut Device,
+    module: &M,
+    args: Args,
+    output: &mut O,
+) -> Result<(), Error>
+where
+    M: DeviceSend + Module<Args, Output = O>,
+    Args: DeviceSend,
+    O: DeviceOutput,
+{
+    launch(forward, (device, module, args))
+        .output(output)
+        .submit()
+        .accepted()
+        .map(drop)?;
+    Ok(())
+}
 
 /// Choices for opening a root, which every kind of model takes; a choice the registry refuses is
 /// reported before any weight is read.

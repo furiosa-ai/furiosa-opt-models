@@ -21,7 +21,6 @@
 
 mod adapters;
 pub mod cache;
-mod launch;
 mod launches;
 mod metadata;
 mod model;
@@ -31,8 +30,7 @@ pub use cache::Cache;
 pub use metadata::Metadata;
 pub use model::{CausalLM, Classifier, Decoder, Model};
 
-pub(crate) use launch::{Args, Calls, Held, Idle, Kernels};
-pub(crate) use launches::Launches;
+pub(crate) use launches::{Adapted, Calls, Dense, Kept, Kernels, Launches};
 
 use crate::Error;
 use crate::checkpoint::Quantization;

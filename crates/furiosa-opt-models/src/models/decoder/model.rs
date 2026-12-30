@@ -1,6 +1,6 @@
 //! The decoder root: a model of one [`Kind`] in one memory.
 
-use super::launch::{Call, Calls, Constants, Root};
+use super::launches::{Call, Calls, Constants, Root};
 use super::metadata::{self, Metadata};
 use super::{Adapter, Cache, Input, Kind, Limits, Options, Sequence, Spec};
 use crate::Error;

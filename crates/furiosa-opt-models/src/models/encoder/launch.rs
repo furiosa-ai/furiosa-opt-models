@@ -4,7 +4,7 @@ use super::metadata::{self, Batch, Metadata};
 use super::{Clip, Image, rows};
 use crate::Error;
 use crate::checkpoint::{Checkpoint, Delta, Load, Staged, Stored, Transfer, tree};
-use crate::models::{Parameters, forward, viewed};
+use crate::models::{Parameters, submit, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
 use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
@@ -241,11 +241,7 @@ where
     let model = tree::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
     let mut state = E::VisionState::default();
-    furiosa_opt_std::prelude::launch(forward, (device, &model, (input, &mut state)))
-        .output(&mut ())
-        .submit()
-        .accepted()
-        .map(drop)?;
+    submit(device, &model, (input, &mut state), &mut ())?;
     launch.rows()
 }
 
@@ -265,14 +261,7 @@ where
     let mut rows: LaunchTensor<R, E::Text> = alias(&launch.output, ..)?;
     let model = tree::borrow::<E>(encoder);
     let mut state = E::AudioState::default();
-    furiosa_opt_std::prelude::launch(
-        forward,
-        (device, &model, ((&frames, &mut rows), &mut state)),
-    )
-    .output(&mut ())
-    .submit()
-    .accepted()
-    .map(drop)?;
+    submit(device, &model, ((&frames, &mut rows), &mut state), &mut ())?;
     launch.rows()
 }
 

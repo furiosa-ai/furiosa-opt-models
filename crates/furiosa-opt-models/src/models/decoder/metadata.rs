@@ -559,6 +559,13 @@ fn int(value: usize) -> Result<i32, Error> {
     i32::try_from(value).map_err(|_| invalid("an operand exceeds I32"))
 }
 
+/// BF16 values as the words that hold them, two a word.
+pub(super) fn words(values: &[bf16]) -> Vec<i32> {
+    (values.as_chunks::<2>().0.iter())
+        .map(|[low, high]| (u32::from(low.to_bits()) | u32::from(high.to_bits()) << 16) as i32)
+        .collect()
+}
+
 /// The call rows of requests of `lens` appended rows: the one-row requests' from row 0, then the
 /// others', each in request order, since a launch attends its one-row requests first.
 fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
@@ -710,7 +717,7 @@ mod tests {
     use super::super::AdapterLimits;
     use super::super::adapters::tests::MockTree;
     use super::super::cache::Window;
-    use super::super::launch::limits;
+    use super::super::launches::limits;
     use super::*;
     use furiosa_opt_kernels::models::decoder::qwen3::QWEN3_4B;
     use std::num::NonZeroUsize;

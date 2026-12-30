@@ -2,11 +2,12 @@
 //!
 //! Each row brings its own cache slot and history: the blocks of the positions it attends.
 
-use super::{Array, Cache, Call, Launches, Limits, Packed, Plan, run, words};
+use super::{Call, Launches, run};
 use crate::Error;
-use crate::models::decoder::cache;
-use crate::models::{forward, viewed};
-use crate::tensor::{Tensor, alias};
+use crate::models::decoder::metadata::{Array, Metadata, Packed, Plan, words};
+use crate::models::decoder::{Limits, cache};
+use crate::models::{submit, viewed};
+use crate::tensor::{Tensor, alias, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::kernels::attention::gqa;
 use furiosa_opt_kernels::kernels::attention::table::PADDING_BIAS;
@@ -85,19 +86,14 @@ fn bind<W: AxisName, R: AxisName>(
     })
 }
 
-/// The views of `cache`'s `N` layers, one each.
+/// The blocks of `N` layers, each layer's apart.
 fn layers<K: AxisName, H: AxisName, const N: usize>(
-    cache: &mut Cache,
-) -> Result<&mut [Blocks<K, H>; N], Error>
-where
-    [Blocks<K, H>; N]: Send + Sync + 'static,
-{
-    cache.views_mut(|layers| {
-        let blocks = (layers.iter())
-            .map(|layer| Blocks::from_buffers([layer.clone().into_buffer()]).map_err(Error::from))
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok((blocks.try_into().ok()).unwrap_or_else(|| unreachable!("the limits list {N} layers")))
-    })
+    layers: Vec<HbmBuffer>,
+) -> Result<[Blocks<K, H>; N], Error> {
+    let blocks = (layers.into_iter())
+        .map(|layer| Blocks::from_buffers([layer]))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((blocks.try_into().ok()).unwrap_or_else(|| unreachable!("the limits list {N} layers")))
 }
 
 /// The rotation of a row at `position` by the frequency of each pair, as [`Rotation`] holds a row.
@@ -131,12 +127,8 @@ trait Group {
 
     /// Its layers at `positions` as one cache.
     fn spec(positions: &[usize]) -> cache::Spec {
-        cache::Spec::Paged {
-            layers: positions.to_vec(),
-            block_size: Block::SIZE,
-            block_bytes: Blocks::<Self::Heads, Self::Head>::BLOCK_BYTES,
-            window: Self::WINDOW,
-        }
+        let block_bytes = Blocks::<Self::Heads, Self::Head>::BLOCK_BYTES;
+        cache::Spec::paged(positions.to_vec(), block_bytes, Self::WINDOW)
     }
 
     /// The arrays of its [`Reads`] for `runs` of the requests on cache `cache`.
@@ -287,12 +279,9 @@ where
             Output = HbmTensor<i32, Chip, m![R]>,
         >,
 {
-    let caches = std::mem::take(&mut call.caches);
-    let Ok([sliding, full]) = <[_; 2]>::try_from(caches) else {
-        unreachable!("a packed call holds the two caches its limits list");
-    };
-    let sliding = layers::<Sliding::Heads, Sliding::Head, S>(sliding)?;
-    let full = layers::<Full::Heads, Full::Head, F>(full)?;
+    let [sliding, full] = call.caches();
+    let sliding = sliding.blocks_mut(layers::<Sliding::Heads, Sliding::Head, S>)?;
+    let full = full.blocks_mut(layers::<Full::Heads, Full::Head, F>)?;
     run(device, &call, |device, tokens, views| {
         let mut views = views;
         let rows = rows::Input {
@@ -304,14 +293,8 @@ where
         };
         let input = input(rows, views)?;
         let mut chosen: HbmTensor<i32, Chip, m![R]> = DeviceOutput::alloc(device)?;
-        launch(
-            forward,
-            (&mut *device, kernel, (&input, (&mut *sliding, &mut *full))),
-        )
-        .output(&mut chosen)
-        .submit()
-        .accepted()
-        .map(drop)?;
+        let args = (&input, (&mut *sliding, &mut *full));
+        submit(device, kernel, args, &mut chosen)?;
         Ok(chosen.into_buffer())
     })
 }
@@ -345,11 +328,11 @@ where
             Output = muse_glimmer::Tokens,
         >,
 {
-    fn limits() -> Limits {
+    fn limits(_: bool) -> Limits {
         limits::<MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>()
     }
 
-    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Plan>, Error> {
+    fn pack(packed: &Packed<'_>, _: bool) -> Result<Metadata<host::Dram>, Error> {
         type Head = muse_glimmer::Head;
         let pairs = PairFrequencies::<Head>::unscaled::<Head>(muse_glimmer::THETA)?;
         let mut launches =
@@ -359,7 +342,7 @@ where
                 .arrays
                 .extend(passes::<muse_glimmer::Batch, Sixteen, Sixteen>(launch));
         }
-        Ok(launches)
+        packed.launches(launches)
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
@@ -397,11 +380,11 @@ where
     Kernel: DeviceSend
         + for<'i, 'c> Module<(&'i gemma4::Input, gemma4::Caches<'c>), Output = gemma4::Tokens>,
 {
-    fn limits() -> Limits {
+    fn limits(_: bool) -> Limits {
         limits::<GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>()
     }
 
-    fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Plan>, Error> {
+    fn pack(packed: &Packed<'_>, _: bool) -> Result<Metadata<host::Dram>, Error> {
         use gemma4::{full, sliding};
         let [own, global] = gemma4::THETA;
         let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
@@ -412,7 +395,7 @@ where
             let longest = passes::<gemma4::Batch, gemma4::SlidingPass, gemma4::FullPass>(launch);
             launch.arrays.extend(longest);
         }
-        Ok(launches)
+        packed.launches(launches)
     }
 
     fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
