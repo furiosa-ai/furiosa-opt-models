@@ -26,42 +26,59 @@ use std::{collections::HashSet, ops::Range};
 /// token IDs.
 pub type Metadata<X = device::Dram> = models::Metadata<Layout, X>;
 
-/// The rows a call's launch reads its input into and returns, opaque to callers.
+/// The rows a call's launches read from its input and return, opaque to callers.
 #[derive(Debug)]
 pub struct Layout {
-    /// Each sequence's rows of the flat input and the launch's rows they fill.
-    pub(super) rows: Vec<(Range<usize>, Range<usize>)>,
-    /// Rows the call returns.
-    pub(super) kept: usize,
-    /// Entries of each cache the call was packed on.
+    /// Each sequence's rows of the flat input, in step order.
+    pub(super) sequences: Vec<Range<usize>>,
+    /// Entries of each cache the step was packed on.
     pub(super) counts: Vec<usize>,
-    /// The adapter of each slot the call uses.
+    /// Sequential launches that execute the step in order.
+    pub(super) launches: Vec<LaunchLayout>,
+}
+
+/// One launch's input spans, kept row count and bound adapters within a [`Layout`].
+#[derive(Debug)]
+pub(super) struct LaunchLayout {
+    /// Each piece's rows of the flat step input and the launch's rows they fill.
+    pub(super) rows: Vec<(Range<usize>, Range<usize>)>,
+    /// Rows this launch returns.
+    pub(super) kept: usize,
+    /// The adapter of each slot this launch uses.
     pub(super) adapters: Vec<Adapter>,
 }
 
 impl Metadata {
-    /// The token ID of each row of the launch, which `input` holds on `device` in the order of the
-    /// call's sequences; rows past the call's hold token 0.
-    pub(super) fn tokens(&self, device: &mut Device, input: &Input) -> Result<HbmBuffer, Error> {
-        let rows = &self.layout().rows;
-        let spans: Vec<_> = rows.iter().map(|(read, _)| read.clone()).collect();
-        let ids = input.ids(&spans)?.buffer();
-        let row = Rows::<i32, m![1]>::bytes();
-        // A lone sequence of the envelope's rows is read in place, sparing a copy.
-        if rows.len() == 1 && ids.size() == decoder::Capacity::SIZE * row {
-            return Ok(ids.alias(..)?);
-        }
-        let tokens = models::viewed(&mut self.views()?.into_iter())?;
-        let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
-        let sources = (rows.iter())
-            .map(|(read, _)| ids.alias(bytes(read)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut targets = (rows.iter())
-            .map(|(_, filled)| tokens.alias(bytes(filled)))
-            .collect::<Result<Vec<_>, _>>()?;
-        copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
-        Ok(tokens)
+    /// The flat token IDs of the whole step's sequences, validated against `input`.
+    pub(super) fn input_ids(&self, input: &Input) -> Result<HbmBuffer, Error> {
+        Ok(input.ids(&self.layout().sequences)?.buffer().alias(..)?)
     }
+}
+
+/// The token ID of each row of `launch`, filled from the step's flat `ids` on `device`; rows past
+/// the launch's live ones hold token 0.
+pub(super) fn launch_tokens(
+    device: &mut Device,
+    ids: &HbmBuffer,
+    launch: &LaunchLayout,
+    target: HbmBuffer,
+) -> Result<HbmBuffer, Error> {
+    let row = Rows::<i32, m![1]>::bytes();
+    let bytes = |rows: &Range<usize>| rows.start * row..rows.end * row;
+    // A lone piece filling the entire envelope is read in place, sparing a copy.
+    if let [(read, filled)] = launch.rows.as_slice()
+        && *filled == (0..decoder::Capacity::SIZE)
+    {
+        return Ok(ids.alias(bytes(read))?);
+    }
+    let sources = (launch.rows.iter())
+        .map(|(read, _)| ids.alias(bytes(read)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut targets = (launch.rows.iter())
+        .map(|(_, filled)| target.alias(bytes(filled)))
+        .collect::<Result<Vec<_>, _>>()?;
+    copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+    Ok(target)
 }
 
 /// Rotary positions are F32 values, exact below this.
@@ -93,25 +110,45 @@ impl Request<'_> {
     }
 }
 
-/// One call laid out: every request's appended rows, in request order.
-pub(super) struct Packed<'a> {
-    /// Each cache's requests in call row order, in spec order.
-    requests: Vec<Vec<Request<'a>>>,
-    /// Each request's rows of the flat input and the call rows they fill.
-    rows: Vec<(Range<usize>, Range<usize>)>,
-    /// The call rows the call returns, in order.
-    kept: Vec<usize>,
-    /// Entries of each cache.
-    counts: Vec<usize>,
-    /// The distinct adapters the requests run with.
-    adapters: Vec<&'a Adapter>,
-    /// The one of `adapters` each call row runs with.
-    slots: Vec<Option<usize>>,
+/// Physical cache blocks read and written by a launch across all cache groups.
+#[derive(Default)]
+struct Accesses {
+    read: HashSet<(usize, u32)>,
+    written: HashSet<(usize, u32)>,
 }
 
-impl<'a> Packed<'a> {
-    /// Lays out `sequences` on `caches`, one for each spec of `limits` in order; refuses a call the
-    /// decoder does not serve or that breaks a limit.
+impl Accesses {
+    fn conflicts(&self, other: &Self) -> bool {
+        !self.read.is_disjoint(&other.written)
+            || !self.written.is_disjoint(&other.read)
+            || !self.written.is_disjoint(&other.written)
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.read.extend(other.read);
+        self.written.extend(other.written);
+    }
+}
+
+/// One contiguous slice of an input sequence assigned to a single launch.
+struct Piece<'a, 'b> {
+    input: Range<usize>,
+    past: usize,
+    blocks: &'b [&'a [u32]],
+    keep: Range<usize>,
+    adapter: Option<&'a Adapter>,
+}
+
+/// A whole step partitioned into sequential launches obeying every compiled limit and cache hazard.
+pub(super) struct Step<'a> {
+    sequences: Vec<Range<usize>>,
+    counts: Vec<usize>,
+    launches: Vec<Packed<'a>>,
+}
+
+impl<'a> Step<'a> {
+    /// Validates `sequences` on `caches` and partitions them in order into launches within
+    /// `limits`, separating physical cache block R/W and W/W conflicts across all cache groups.
     pub(super) fn new(
         sequences: &'a [Sequence],
         limits: &Limits,
@@ -134,42 +171,28 @@ impl<'a> Packed<'a> {
         if blocks.is_empty() {
             return Err(unsupported("a call takes paged caches"));
         }
+        if limits.rows == 0 {
+            return Err(invalid("decoder row limit must be positive"));
+        }
         if limits.adapters.is_none() && sequences.iter().any(|s| s.adapter.is_some()) {
             return Err(unsupported("adapters are not served"));
         }
         let max_adapters = limits
             .adapters
             .map_or(0, |adapters| adapters.slots.min(SLOTS));
-        let mut distinct: Vec<&'a Adapter> = Vec::new();
-        let mut seq_adapters: Vec<Option<usize>> = Vec::with_capacity(sequences.len());
         let mut seq_blocks: Vec<Vec<&'a [u32]>> = Vec::with_capacity(sequences.len());
+        let mut seq_spans: Vec<Range<usize>> = Vec::with_capacity(sequences.len());
+        let mut total_rows = 0usize;
         for sequence in sequences {
-            let slot = match &sequence.adapter {
-                None => None,
-                Some(adapter) => {
-                    if let Some(index) = distinct.iter().position(|&held| held == adapter) {
-                        Some(index)
-                    } else if distinct.len() < max_adapters {
-                        distinct.push(adapter);
-                        Some(distinct.len() - 1)
-                    } else {
-                        return Err(invalid("call holds more adapters than compiled"));
-                    }
-                }
-            };
-            seq_adapters.push(slot);
-
             match &sequence.mask {
                 Mask::Causal => {}
                 Mask::Full => return Err(unsupported("full visibility masks are not served")),
                 Mask::Spans(_) => return Err(unsupported("span visibility masks are not served")),
                 Mask::Custom(_) => return Err(unsupported("visibility masks are not served")),
             }
-
             if let Position::Explicit(_) = sequence.position {
                 return Err(unsupported("explicit positions are not served"));
             }
-
             if sequence.cache.len() != blocks.len() {
                 return Err(invalid("request holds a table for each cache"));
             }
@@ -181,7 +204,11 @@ impl<'a> Packed<'a> {
                     }
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let end = sequence.past.saturating_add(sequence.len.get());
+            let len = sequence.len.get();
+            let end = sequence
+                .past
+                .checked_add(len)
+                .ok_or_else(|| invalid("request extends past the context window"))?;
             if end > limits.window {
                 return Err(invalid("request extends past the context window"));
             }
@@ -196,52 +223,185 @@ impl<'a> Packed<'a> {
                 if !ids[..used].iter().all(|&id| (id as usize) < cache.count()) {
                     return Err(invalid("block ID is outside the cache"));
                 }
+                let mut written = HashSet::with_capacity(len);
+                if !(sequence.past..end)
+                    .all(|p| written.insert(ids[p / block] as usize * block + p % block))
+                {
+                    return Err(invalid("two appended positions share a cache slot"));
+                }
             }
+            seq_spans.push(total_rows..total_rows + len);
+            total_rows += len;
             seq_blocks.push(tables);
         }
 
-        let spans = layout(sequences.iter().map(|sequence| sequence.len.get()));
-        let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
-        if count > limits.rows {
-            return Err(invalid("call has more rows than compiled"));
-        }
-        let distinct_slots = blocks.iter().enumerate().all(|(at, &block)| {
-            let mut written = HashSet::new();
-            sequences.iter().zip(&seq_blocks).all(|(sequence, tables)| {
-                let ids = tables[at];
-                let cached = sequence.past;
-                (cached..cached + sequence.len.get())
-                    .all(|p| written.insert(ids[p / block] as usize * block + p % block))
-            })
-        });
-        if !distinct_slots {
-            return Err(invalid("two appended positions share a cache slot"));
+        let accesses = |tables: &[&[u32]], past: usize, len: usize| {
+            let mut access = Accesses::default();
+            let end = past + len;
+            for (group, (&ids, &block)) in tables.iter().zip(&blocks).enumerate() {
+                access
+                    .read
+                    .extend(ids[..past.div_ceil(block)].iter().map(|&id| (group, id)));
+                access.written.extend(
+                    ids[past / block..end.div_ceil(block)]
+                        .iter()
+                        .map(|&id| (group, id)),
+                );
+            }
+            access
+        };
+
+        let counts: Vec<usize> = caches.iter().map(|cache| cache.count()).collect();
+        let mut launches = Vec::new();
+        let (mut seq_idx, mut offset, mut input_pos) = (0usize, 0usize, 0usize);
+        while seq_idx < sequences.len() {
+            let mut pieces = Vec::new();
+            let mut launch_adapters: Vec<&'a Adapter> = Vec::new();
+            let mut access = Accesses::default();
+            let (mut used_rows, mut prompts) = (0usize, 0usize);
+            while used_rows < limits.rows && seq_idx < sequences.len() {
+                let sequence = &sequences[seq_idx];
+                let seq_len = sequence.len.get();
+                let mut len = (seq_len - offset).min(limits.rows - used_rows);
+                if len > 1 && limits.prompt_slots.is_some_and(|slots| prompts == slots) {
+                    if used_rows > 0 {
+                        break;
+                    }
+                    // A zero prompt budget still runs one-row work items.
+                    len = 1;
+                }
+                if let Some(adapter) = sequence.adapter.as_ref()
+                    && !launch_adapters.contains(&adapter)
+                    && launch_adapters.len() == max_adapters
+                {
+                    break;
+                }
+                let past = sequence.past + offset;
+                let added = accesses(&seq_blocks[seq_idx], past, len);
+                if used_rows > 0 && access.conflicts(&added) {
+                    break;
+                }
+                if let Some(adapter) = sequence.adapter.as_ref()
+                    && !launch_adapters.contains(&adapter)
+                {
+                    launch_adapters.push(adapter);
+                }
+                access.extend(added);
+                prompts += usize::from(len > 1);
+                pieces.push(Piece {
+                    input: input_pos..input_pos + len,
+                    past,
+                    blocks: &seq_blocks[seq_idx],
+                    keep: kept_slice(&sequence.keep, seq_len, offset..offset + len),
+                    adapter: sequence.adapter.as_ref(),
+                });
+                used_rows += len;
+                input_pos += len;
+                offset += len;
+                if offset == seq_len {
+                    seq_idx += 1;
+                    offset = 0;
+                } else {
+                    break;
+                }
+            }
+            launches.push(Packed::from_pieces(&pieces, &blocks, launch_adapters));
         }
 
-        let kept: Vec<usize> = (sequences.iter().zip(&spans))
-            .flat_map(|(sequence, span)| match &sequence.keep {
-                Keep::None => span.end..span.end,
-                Keep::Last => span.end - 1..span.end,
-                Keep::All => span.clone(),
-                Keep::Range(rows) => span.start + rows.start..span.start + rows.end,
-            })
+        Ok(Self {
+            sequences: seq_spans,
+            counts,
+            launches,
+        })
+    }
+
+    /// Every distinct adapter bound across the step's launches.
+    pub(super) fn adapters(&self) -> impl Iterator<Item = &'a Adapter> {
+        self.launches
+            .iter()
+            .flat_map(|launch| launch.adapters.iter().copied())
+    }
+
+    /// Packs all sequential launches of the step into one host metadata transfer.
+    pub(super) fn finish<const C: Config>(
+        &self,
+        batch_invariant: bool,
+    ) -> Result<Metadata<host::Dram>, Error> {
+        let mut arrays = Vec::new();
+        let mut layouts = Vec::with_capacity(self.launches.len());
+        for launch in &self.launches {
+            let (launch_arrays, layout) = launch.pack::<C>(batch_invariant)?;
+            arrays.extend(launch_arrays);
+            layouts.push(layout);
+        }
+        Metadata::pack(
+            &arrays,
+            Layout {
+                sequences: self.sequences.clone(),
+                counts: self.counts.clone(),
+                launches: layouts,
+            },
+        )
+    }
+}
+
+/// The rows of `piece` (`offset..offset+len` within a `total`-token sequence) kept by `keep`,
+/// rebased to `0..piece.len()`.
+fn kept_slice(keep: &Keep, total: usize, piece: Range<usize>) -> Range<usize> {
+    let abs = match keep {
+        Keep::None => total..total,
+        Keep::Last => total - 1..total,
+        Keep::All => 0..total,
+        Keep::Range(rows) => rows.clone(),
+    };
+    let start = abs.start.max(piece.start);
+    let end = abs.end.min(piece.end);
+    if start >= end {
+        0..0
+    } else {
+        start - piece.start..end - piece.start
+    }
+}
+
+type PackedArrays = Vec<(Vec<i32>, usize)>;
+
+/// One launch laid out: every piece's appended rows, in launch row order.
+pub(super) struct Packed<'a> {
+    /// Each cache's requests in launch row order, in spec order.
+    requests: Vec<Vec<Request<'a>>>,
+    /// Each piece's rows of the flat step input and the launch rows they fill.
+    rows: Vec<(Range<usize>, Range<usize>)>,
+    /// The launch rows this launch returns, in order.
+    kept: Vec<usize>,
+    /// The distinct adapters the pieces run with.
+    adapters: Vec<&'a Adapter>,
+    /// The one of `adapters` each launch row runs with.
+    slots: Vec<Option<usize>>,
+}
+
+impl<'a> Packed<'a> {
+    fn from_pieces(pieces: &[Piece<'a, '_>], blocks: &[usize], adapters: Vec<&'a Adapter>) -> Self {
+        let spans = layout(pieces.iter().map(|piece| piece.input.len()));
+        let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
+        let kept = (pieces.iter().zip(&spans))
+            .flat_map(|(piece, span)| span.start + piece.keep.start..span.start + piece.keep.end)
             .collect();
         let mut slots = vec![None; count];
-        for (adapter, span) in seq_adapters.into_iter().zip(&spans) {
-            slots[span.clone()].fill(adapter);
+        for (piece, span) in pieces.iter().zip(&spans) {
+            let slot = piece
+                .adapter
+                .map(|adapter| adapters.iter().position(|&held| held == adapter).unwrap());
+            slots[span.clone()].fill(slot);
         }
-
         let requests = (blocks.iter().enumerate())
             .map(|(at, &block)| {
-                let mut requests: Vec<Request<'a>> = (sequences.iter())
-                    .zip(&seq_blocks)
-                    .zip(&spans)
-                    .map(|((sequence, tables), rows)| {
-                        let ids: &'a [u32] = tables[at];
+                let mut requests: Vec<Request<'a>> = (pieces.iter().zip(&spans))
+                    .map(|(piece, rows)| {
+                        let ids = piece.blocks[at];
                         Request {
                             rows: rows.clone(),
-                            cached: sequence.past,
-                            blocks: &ids[..(sequence.past + rows.len()).div_ceil(block)],
+                            cached: piece.past,
+                            blocks: &ids[..(piece.past + rows.len()).div_ceil(block)],
                         }
                     })
                     .collect();
@@ -249,38 +409,23 @@ impl<'a> Packed<'a> {
                 requests
             })
             .collect();
-
-        let mut start = 0;
-        let rows = (sequences.iter().zip(spans))
-            .map(|(sequence, span)| {
-                let read = start..start + sequence.len.get();
-                start = read.end;
-                (read, span)
-            })
+        let rows = (pieces.iter().zip(spans))
+            .map(|(piece, span)| (piece.input.clone(), span))
             .collect();
-
-        Ok(Self {
+        Self {
             requests,
             rows,
             kept,
-            counts: caches.iter().map(|cache| cache.count()).collect(),
-            adapters: distinct,
+            adapters,
             slots,
-        })
+        }
     }
 
-    /// The distinct adapters the call runs, in slot order.
-    pub(super) fn adapters(&self) -> &[&'a Adapter] {
-        &self.adapters
-    }
-
-    /// The call's metadata for a launch over dimensions `C`: the launch's token rows, which the
-    /// call's input fills, its live rows, its operands on the one cache it holds, and the rows of
-    /// each adapter slot. It refuses a call the launch cannot hold.
-    pub(super) fn finish<const C: Config>(
+    /// This launch's operand arrays and layout over dimensions `C`.
+    fn pack<const C: Config>(
         &self,
         batch_invariant: bool,
-    ) -> Result<Metadata<host::Dram>, Error> {
+    ) -> Result<(PackedArrays, LaunchLayout), Error> {
         let live = self.rows.iter().map(|(_, filled)| filled.end).max();
         let live = int(live.unwrap_or(0))?;
         let tokens = (vec![0; decoder::Capacity::SIZE], decoder::Capacity::SIZE);
@@ -303,17 +448,16 @@ impl<'a> Packed<'a> {
                 &self.slots,
             ));
         }
-        let layout = Layout {
+        let layout = LaunchLayout {
             rows: self.rows.clone(),
             kept: self.kept.len(),
-            counts: self.counts.clone(),
             adapters: self
                 .adapters
                 .iter()
                 .map(|&adapter| adapter.clone())
                 .collect(),
         };
-        Metadata::pack(&arrays, layout)
+        Ok((arrays, layout))
     }
 
     /// Cache `cache`'s arrays in the order a launch's operands bind them, each as the values it
@@ -676,7 +820,7 @@ mod tests {
         let device = device()?;
         let limits = plain_limits(4);
         let cache = Cache::new(&device, &limits.cache[0], 8)?;
-        Packed::new(&[sequence(&[7, 5, 99], 3, 2)], &limits, &[&cache])?;
+        Step::new(&[sequence(&[7, 5, 99], 3, 2)], &limits, &[&cache])?;
         Ok(())
     }
 
@@ -696,7 +840,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         let caches = [&caches[0], &caches[1]];
         let mut seq = sequence(&[7, 5], 3, 2);
-        let error = Packed::new(&[seq.clone()], &limits, &caches).err();
+        let error = Step::new(&[seq.clone()], &limits, &caches).err();
         assert!(matches!(error, Some(Error::InvalidInput(_))));
         seq.cache.push(Table::Paged(vec![1, 6]));
         let call = [seq];
@@ -707,11 +851,12 @@ mod tests {
                 "cache was allocated for another model",
             ),
         ] {
-            let error = Packed::new(&call, &limits, caches).err().expect(message);
+            let error = Step::new(&call, &limits, caches).err().expect(message);
             assert!(matches!(&error, Error::InvalidInput(reason) if reason == message));
         }
-        let packed = Packed::new(&call, &limits, &caches)?;
-        for (requests, ids) in packed.requests.iter().zip([[7, 5], [1, 6]]) {
+        let step = Step::new(&call, &limits, &caches)?;
+        assert_eq!(step.launches.len(), 1);
+        for (requests, ids) in step.launches[0].requests.iter().zip([[7, 5], [1, 6]]) {
             assert_eq!(requests[0].blocks, ids);
         }
         Ok(())
@@ -734,7 +879,7 @@ mod tests {
             keeping(&[6], 0, 3, Keep::Range(1..3)),
         ];
         let kept = [0, 3, 4, 6, 7];
-        assert_eq!(Packed::new(&call, &limits, &[&cache])?.kept, kept);
+        assert_eq!(Step::new(&call, &limits, &[&cache])?.launches[0].kept, kept);
         Ok(())
     }
 
@@ -747,6 +892,10 @@ mod tests {
         let other = Cache::new(&device, &paged(4), 64)?;
         let short = Limits {
             window: 4,
+            ..limits.clone()
+        };
+        let zero_rows = Limits {
+            rows: 0,
             ..limits.clone()
         };
         let wide = Limits {
@@ -763,6 +912,12 @@ mod tests {
                 &limits,
                 &other,
                 "cache was allocated for another model",
+            ),
+            (
+                vec![sequence(&[7], 0, 1)],
+                &zero_rows,
+                &cache,
+                "decoder row limit must be positive",
             ),
             (
                 vec![two],
@@ -795,20 +950,14 @@ mod tests {
                 "block ID is outside the cache",
             ),
             (
-                vec![sequence(&[7], 0, 9)],
-                &limits,
-                &cache,
-                "call has more rows than compiled",
-            ),
-            (
-                vec![sequence(&[7], 0, 1), sequence(&[7], 0, 1)],
+                vec![sequence(&[7, 7], 0, 17)],
                 &limits,
                 &cache,
                 "two appended positions share a cache slot",
             ),
         ];
         for (call, limits, cache, message) in cases {
-            let error = Packed::new(&call, limits, &[cache]).err().expect(message);
+            let error = Step::new(&call, limits, &[cache]).err().expect(message);
             assert!(
                 matches!(&error, Error::InvalidInput(reason) if reason == message),
                 "{message}: {error}"
@@ -818,7 +967,11 @@ mod tests {
             keep: Keep::Range(1..1),
             ..sequence(&[7], 0, 1)
         };
-        assert!(Packed::new(&[empty], &limits, &[&cache])?.kept.is_empty());
+        assert!(
+            Step::new(&[empty], &limits, &[&cache])?.launches[0]
+                .kept
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -867,7 +1020,7 @@ mod tests {
             ),
         ];
         for (sequence, message) in cases {
-            let error = (Packed::new(&[sequence], &limits, &[&cache]).err()).expect(message);
+            let error = (Step::new(&[sequence], &limits, &[&cache]).err()).expect(message);
             assert!(
                 matches!(&error, Error::Unsupported { reason, .. } if reason == message),
                 "{message}: {error}"
@@ -886,7 +1039,7 @@ mod tests {
                 .map(|spec| Cache::new(&device, spec, 8))
                 .collect::<Result<Vec<_>, _>>()?;
             let caches: Vec<&Cache> = caches.iter().collect();
-            let error = Packed::new(&[plain()], &layered, &caches)
+            let error = Step::new(&[plain()], &layered, &caches)
                 .err()
                 .expect("a spec");
             assert!(
@@ -897,9 +1050,10 @@ mod tests {
         Ok(())
     }
 
-    /// Requests share the slot of one adapter, and more adapters than compiled are refused.
+    /// Requests share the slot of one adapter within a launch and split across launches when
+    /// distinct adapters exceed the compiled slot limit.
     #[test]
-    fn deduplicates_adapters() -> Result<(), Error> {
+    fn deduplicates_and_partitions_adapters() -> Result<(), Error> {
         let device = device()?;
         let limits = Limits {
             adapters: Some(AdapterLimits { slots: 2, rank: 8 }),
@@ -918,16 +1072,132 @@ mod tests {
             with(2, &two),
             with(3, &one),
         ];
-        let packed = Packed::new(&shared, &limits, &[&cache])?;
-        assert_eq!(packed.adapters(), [&one, &two]);
-        assert_eq!(packed.slots, [Some(0), None, Some(1), Some(0)]);
+        let step = Step::new(&shared, &limits, &[&cache])?;
+        assert_eq!(step.launches.len(), 1);
+        assert_eq!(step.launches[0].adapters, [&one, &two]);
+        assert_eq!(step.launches[0].slots, [Some(0), None, Some(1), Some(0)]);
 
         let excess = [with(0, &one), with(1, &two), with(2, &three)];
-        let error = Packed::new(&excess, &limits, &[&cache])
-            .err()
-            .expect("more adapters than compiled");
-        assert!(matches!(error, Error::InvalidInput(_)));
-        assert_eq!(error.to_string(), "call holds more adapters than compiled");
+        let split = Step::new(&excess, &limits, &[&cache])?;
+        assert_eq!(split.launches.len(), 2);
+        assert_eq!(split.launches[0].adapters, [&one, &two]);
+        assert_eq!(split.launches[1].adapters, [&three]);
+        Ok(())
+    }
+
+    /// Partitioning enforces row, prompt-slot and physical cache block R/W·W/W conflict limits,
+    /// keeps committed read-only shared prefixes batched, and slices `Keep` across split launches.
+    #[test]
+    fn partitions_steps_across_budgets_conflicts_and_keep_variants() -> Result<(), Error> {
+        let device = device()?;
+        let ranges = |step: &Step<'_>| -> Vec<Range<usize>> {
+            step.launches
+                .iter()
+                .map(|launch| {
+                    let start = launch.rows.iter().map(|(r, _)| r.start).min().unwrap();
+                    let end = launch.rows.iter().map(|(r, _)| r.end).max().unwrap();
+                    start..end
+                })
+                .collect()
+        };
+
+        let row_limits = Limits {
+            rows: 4,
+            prompt_slots: None,
+            ..plain_limits(4)
+        };
+        let cache4 = Cache::new(&device, &row_limits.cache[0], 32)?;
+        let seqs = [sequence(&[0, 1], 2, 5), sequence(&[2], 0, 2)];
+        assert_eq!(
+            ranges(&Step::new(&seqs, &row_limits, &[&cache4])?),
+            [0..4, 4..7]
+        );
+
+        let zero_prompts = Limits {
+            prompt_slots: Some(0),
+            ..row_limits.clone()
+        };
+        assert_eq!(
+            ranges(&Step::new(&seqs, &zero_prompts, &[&cache4])?),
+            [0..1, 1..2, 2..3, 3..4, 4..5, 5..6, 6..7]
+        );
+
+        let mixed_limits = Limits {
+            window: 256,
+            rows: 144,
+            prompt_slots: Some(8),
+            ..plain_limits(16)
+        };
+        let cache16 = Cache::new(&device, &mixed_limits.cache[0], 64)?;
+        let mut mixed = vec![sequence(&[0], 7, 1)];
+        mixed.extend((1..=15u32).map(|b| sequence(&[b], 0, 16)));
+        assert_eq!(
+            ranges(&Step::new(&mixed, &mixed_limits, &[&cache16])?),
+            [0..129, 129..241]
+        );
+
+        let fresh = [sequence(&[0], 0, 4), sequence(&[0, 1], 4, 1)];
+        let wide4 = Limits {
+            rows: 8,
+            ..row_limits.clone()
+        };
+        assert_eq!(
+            ranges(&Step::new(&fresh, &wide4, &[&cache4])?),
+            [0..4, 4..5]
+        );
+        let reversed = [fresh[1].clone(), fresh[0].clone()];
+        assert_eq!(
+            ranges(&Step::new(&reversed, &wide4, &[&cache4])?),
+            [0..1, 1..5]
+        );
+
+        let committed = [sequence(&[0, 1], 4, 1), sequence(&[0, 2], 4, 1)];
+        assert_eq!(ranges(&Step::new(&committed, &wide4, &[&cache4])?), [0..2]);
+
+        let partial = [sequence(&[0], 1, 1), sequence(&[0], 2, 1)];
+        assert_eq!(
+            ranges(&Step::new(&partial, &wide4, &[&cache4])?),
+            [0..1, 1..2]
+        );
+
+        let mut two_group_limits = wide4.clone();
+        two_group_limits.cache.push(paged(4));
+        let group_a = Cache::new(&device, &two_group_limits.cache[0], 8)?;
+        let group_b = Cache::new(&device, &two_group_limits.cache[1], 8)?;
+        let groups = [
+            Sequence {
+                cache: vec![Table::Paged(vec![0]), Table::Paged(vec![2])],
+                ..sequence(&[0], 0, 1)
+            },
+            Sequence {
+                cache: vec![Table::Paged(vec![1]), Table::Paged(vec![2])],
+                ..sequence(&[1], 0, 1)
+            },
+        ];
+        assert_eq!(
+            ranges(&Step::new(
+                &groups,
+                &two_group_limits,
+                &[&group_a, &group_b]
+            )?),
+            [0..1, 1..2]
+        );
+
+        for (keep, expected) in [
+            (Keep::None, vec![vec![], vec![]]),
+            (Keep::Last, vec![vec![], vec![0]]),
+            (Keep::All, vec![vec![0, 1, 2, 3], vec![0]]),
+            (Keep::Range(2..5), vec![vec![2, 3], vec![0]]),
+            (Keep::Range(1..3), vec![vec![1, 2], vec![]]),
+        ] {
+            let split_seq = [Sequence {
+                keep,
+                ..sequence(&[0, 1], 0, 5)
+            }];
+            let split = Step::new(&split_seq, &row_limits, &[&cache4])?;
+            let got: Vec<_> = split.launches.iter().map(|l| l.kept.clone()).collect();
+            assert_eq!(got, expected);
+        }
         Ok(())
     }
 
@@ -1093,13 +1363,15 @@ mod tests {
         let limits = limits::<QWEN3_4B, 36, 0>(false);
         let cache = Cache::new(&device, &limits.cache[0], 4)?;
         let sequences = [sequence(&[0], 0, 3), sequence(&[1], 0, 1)];
-        let packed = Packed::new(&sequences, &limits, &[&cache])?.finish::<QWEN3_4B>(false)?;
+        let packed = Step::new(&sequences, &limits, &[&cache])?.finish::<QWEN3_4B>(false)?;
         let metadata = packed.to_device(&mut device).await?;
         for ids in [[11i32, 12, 13, 21], [5, 6, 7, 8]] {
             let bytes = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
             let stored = Tensor::<host::Storage>::from_bytes(bytes, vec![4], Dtype::I32)?;
             let input = Input::Ids(stored.to_device(&mut device).await?);
-            let tokens = metadata.tokens(&mut device, &input)?;
+            let flat = metadata.input_ids(&input)?;
+            let target = models::viewed(&mut metadata.views()?.into_iter())?;
+            let tokens = launch_tokens(&mut device, &flat, &metadata.layout().launches[0], target)?;
             let rows = Rows::<i32, m![1]>::new(&tokens, 0..decoder::Capacity::SIZE)?;
             let held = (rows.into_tensor::<m![1]>()?.to_host(&mut device).await?)
                 .bytes()?
@@ -1140,7 +1412,7 @@ mod tests {
             for row in 0..rows / 2 {
                 sequences.push(ending(1, context, 2 + row));
             }
-            Packed::new(&sequences, &limits, &[&cache])?.finish::<QWEN3_4B>(batch_invariant)?;
+            Step::new(&sequences, &limits, &[&cache])?.finish::<QWEN3_4B>(batch_invariant)?;
         }
         Ok(())
     }
@@ -1158,7 +1430,6 @@ mod tests {
             requests: vec![requests],
             rows: Vec::new(),
             kept: kept.to_vec(),
-            counts: Vec::new(),
             adapters: Vec::new(),
             slots: Vec::new(),
         }

@@ -500,7 +500,8 @@ class Causal(Runner):
             for req_id in step.scheduler.num_scheduled_tokens
         )
         sampled: dict[str, list[Token]] = {}
-        for rows in step.calls():
+        rows = step.rows()
+        if rows.ids:
             complete = step.completes(rows)
             if any(state.scores_prompt(state.requests[req_id]) for req_id in rows.ids) or (
                 any(complete) and not unmodified
@@ -636,7 +637,8 @@ class Pooling(Runner):
         # The columns of a call's rows: a classifier's labels, or every hidden value.
         width = decoder.model.spec.num_labels
         features: dict[str, list[torch.Tensor]] = {}
-        for rows in step.calls():
+        rows = step.rows()
+        if rows.ids:
             output = step.run(rows, [True] * len(rows.ids))
             values = torch.as_tensor(output.to_host(decoder.device).numpy())[:, :width]
             for req_id, row in zip(rows.ids, values, strict=True):

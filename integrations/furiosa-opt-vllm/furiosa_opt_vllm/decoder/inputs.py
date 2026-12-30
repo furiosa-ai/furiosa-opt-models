@@ -2,9 +2,9 @@
 the token operands and calls the engine runs them in.
 
 - `State` holds vLLM's batch, and what each request has generated, drawn and asked to score.
-- `Step` splits a scheduled step into calls and runs each. A call's rows take their tokens from one
-  operand on the device, except that a decoding run's last row may take the token an uncollected
-  call selects there.
+- `Step` runs a scheduled step in one engine call, letting the engine partition its launches. A
+  step's rows take their tokens from one operand on the device, except that a decoding run's last
+  row may take the token an uncollected call selects there.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from vllm.config import VllmConfig
     from vllm.config.model import LogprobsMode
@@ -277,42 +277,13 @@ def resends(scheduler: SchedulerOutput) -> set[str]:
     return new | scheduler.scheduled_cached_reqs.resumed_req_ids
 
 
-def prompt_prefix(ids: Sequence[str], slots: int | None) -> int:
-    """Length of the prefix whose multi-row runs fit the decoder's prompt slots."""
-    if slots is None or len(ids) < 2 * (slots + 1):
-        return len(ids)
-    start = 0
-    for _, run in groupby(ids):
-        count = sum(1 for _ in run)
-        if count > 1:
-            if slots == 0:
-                return start
-            slots -= 1
-        start += count
-    return start
-
-
 @dataclass(frozen=True, slots=True)
 class Rows:
-    """One call's rows in order: the request ID and the position of each. A request's rows are
+    """One step's rows in order: the request ID and the position of each. A request's rows are
     consecutive positions."""
 
     ids: Sequence[str]
     positions: Sequence[int]
-
-
-def plan_calls(
-    scheduled: Mapping[str, range], rows: int, prompt_slots: int | None
-) -> Iterator[Rows]:
-    """The calls that run each request's `scheduled` positions in order, each within a decoder's
-    `rows` and `prompt_slots`."""
-    pending = [(req_id, at) for req_id, positions in scheduled.items() for at in positions]
-    start = 0
-    while start < len(pending):
-        ids = [req_id for req_id, _ in pending[start : start + rows]]
-        end = start + prompt_prefix(ids, prompt_slots)
-        yield Rows(ids[: end - start], [position for _, position in pending[start:end]])
-        start = end
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,19 +297,16 @@ class Step:
     state: State
     scheduler: SchedulerOutput
 
-    def calls(self) -> Iterator[Rows]:
-        """The rows of each call in order, each request's from the first position it has not
+    def rows(self) -> Rows:
+        """The rows of the step in order, each request's from the first position it has not
         computed as the step starts."""
-        limits, requests = self.decoder.model.spec, self.state.requests
-        computed = {
-            req_id: requests[req_id].num_computed_tokens
-            for req_id in self.scheduler.num_scheduled_tokens
-        }
-        scheduled = {
-            req_id: range(computed[req_id], computed[req_id] + count)
-            for req_id, count in self.scheduler.num_scheduled_tokens.items()
-        }
-        return plan_calls(scheduled, limits.rows, limits.prompt_slots)
+        ids: list[str] = []
+        positions: list[int] = []
+        for req_id, count in self.scheduler.num_scheduled_tokens.items():
+            start = self.state.requests[req_id].num_computed_tokens
+            ids.extend([req_id] * count)
+            positions.extend(range(start, start + count))
+        return Rows(ids, positions)
 
     def completes(self, rows: Rows) -> list[bool]:
         """Whether each of `rows` is past its request's known tokens but the last, so that it

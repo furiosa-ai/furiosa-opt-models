@@ -8,7 +8,7 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-from furiosa_opt_vllm.decoder.inputs import Rows, State, plan_calls, prompt_prefix
+from furiosa_opt_vllm.decoder.inputs import State
 from furiosa_opt_vllm.decoder.runner import draw
 from furiosa_opt_vllm.decoder.sampling import Sampling
 
@@ -276,44 +276,3 @@ def test_restores_pending(state: State) -> None:
     assert state.draws == {}
     _ = state.update(replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
     assert state.requests == {} and state.draws == {}
-
-
-def test_prompt_prefix() -> None:
-    decode = [str(i) for i in range(16)]
-    prompts = [req for req in decode for _ in range(16)]
-    assert prompt_prefix(decode, 8) == 16
-    assert prompt_prefix(prompts[:128], 8) == 128
-    assert prompt_prefix(prompts[:144], 8) == 128
-    mixed = ["decode", *prompts[:240]]
-    assert prompt_prefix(mixed, 8) == 129
-    assert prompt_prefix(mixed[129:], 8) == 112
-    assert prompt_prefix(mixed, None) == 241
-
-
-@pytest.mark.parametrize(
-    ("scheduled", "slots", "calls"),
-    [
-        ({}, None, []),
-        # A prompt longer than a call goes on where the call before it ended.
-        (
-            {"a": range(2, 7), "b": range(9, 10)},
-            None,
-            [
-                Rows(["a"] * 4, [2, 3, 4, 5]),
-                Rows(["a", "b"], [6, 9]),
-            ],
-        ),
-        # The second prompt waits for the next call, which has the one prompt slot free again.
-        (
-            {"a": range(2), "b": range(2)},
-            1,
-            [Rows(["a", "a"], [0, 1]), Rows(["b", "b"], [0, 1])],
-        ),
-    ],
-    ids=["idle", "rows", "prompt-slots"],
-)
-def test_splits_a_step_into_calls(
-    scheduled: dict[str, range], slots: int | None, calls: list[Rows]
-) -> None:
-    """Calls run every scheduled position once and in order, within a call's rows and prompts."""
-    assert list(plan_calls(scheduled, 4, slots)) == calls

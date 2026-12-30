@@ -1,8 +1,8 @@
-"""One scheduled step on a decoder: the scheduled tokens, and the calls it splits into.
+"""One scheduled step on a decoder, run in one engine call.
 
 - A call of `engine.CausalLM` returns each kept row's greedy token, one of `engine.Decoder` its
   hidden values and one of `engine.Classifier` its label scores.
-- `forward` runs a step's rows and returns once its calls are submitted, without waiting for them. A
+- `forward` runs a step's rows and returns once submitted, without waiting for useful outputs. A
   greedy step (`Sampled`) leaves its tokens on the device: the plugin's hook reads them as SGLang
   processes the step, and each request's next decode row takes its token on the device, so the next
   step need not wait for this one.
@@ -12,8 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import groupby, islice
-from operator import itemgetter
+from itertools import islice
 from typing import TYPE_CHECKING, Self, TypeAlias, TypeVar, final
 
 import numpy as np
@@ -164,36 +163,33 @@ def forward(
         raise RuntimeError(RELEASED)
     inputs, block, device = snapshot.tokens, decoder.cache.block_size, decoder.device
     queries = [(i, offset) for i, tokens in enumerate(inputs) for offset in range(len(tokens))]
-    for start in range(0, len(queries), decoder.rows):
-        rows = queries[start : start + decoder.rows]
-        sequences: list[engine.decoder.Sequence] = []
-        kept: list[tuple[int, int]] = []
-        for i, run in groupby(rows, key=itemgetter(0)):
-            offsets = [offset for _, offset in run]
-            past = snapshot.cached[i] + offsets[0]
-            end = past + len(offsets)
-            blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
-            if every:
-                keep = engine.decoder.Keep.All()
-                kept.extend((i, offset) for offset in offsets)
-            elif offsets[-1] + 1 == len(inputs[i]):
-                keep = engine.decoder.Keep.Last()
-                kept.append((i, offsets[-1]))
-            else:
-                keep = engine.decoder.Keep.Nothing()
-            table = engine.decoder.cache.Table.Paged(blocks.tolist())
-            sequences.append(engine.decoder.Sequence(len(offsets), past, [table], keep=keep))
-        fed = [(row, feed[i]) for row, (i, _) in enumerate(rows) if i in feed]
-        if len(fed) == len(rows):
-            tokens = gather([token for _, token in fed], device)
+    if not queries:
+        return
+    sequences: list[engine.decoder.Sequence] = []
+    kept: list[tuple[int, int]] = []
+    for i, tokens in enumerate(inputs):
+        past = snapshot.cached[i]
+        end = past + len(tokens)
+        blocks = pool.req_to_token[batch.reqs[i].kv.req_pool_idx, :end:block] // block
+        if every:
+            keep = engine.decoder.Keep.All()
+            kept.extend((i, offset) for offset in range(len(tokens)))
         else:
-            # Rows that take a selected token read none of the uploaded IDs.
-            ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
-            tokens = upload(ids, decoder.vocabulary, device)
-            if fed:
-                _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
-        metadata = loaded.metadata(sequences, [storage]).to_device(device)
-        yield (
-            kept,
-            loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
-        )
+            keep = engine.decoder.Keep.Last()
+            kept.append((i, len(tokens) - 1))
+        table = engine.decoder.cache.Table.Paged(blocks.tolist())
+        sequences.append(engine.decoder.Sequence(len(tokens), past, [table], keep=keep))
+    fed = [(row, feed[i]) for row, (i, _) in enumerate(queries) if i in feed]
+    if len(fed) == len(queries):
+        tokens = gather([token for _, token in fed], device)
+    else:
+        # Rows that take a selected token read none of the uploaded IDs.
+        ids = [0 if i in feed else inputs[i][offset] for i, offset in queries]
+        tokens = upload(ids, decoder.vocabulary, device)
+        if fed:
+            _ = device.copy([(token.operand(), tokens[row : row + 1]) for row, token in fed])
+    metadata = loaded.metadata(sequences, [storage]).to_device(device)
+    yield (
+        kept,
+        loaded.forward(device, engine.decoder.Input.ids(tokens), metadata, [storage]),
+    )

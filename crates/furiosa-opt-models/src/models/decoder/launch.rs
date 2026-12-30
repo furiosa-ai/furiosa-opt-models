@@ -6,13 +6,14 @@
 
 use super::adapters::{self, Adapter, SLOTS};
 use super::cache::{self, Cache};
-use super::metadata::{Metadata, Packed};
+use super::metadata::{self, LaunchLayout, Metadata, Step};
 use super::{AdapterLimits, Kind, Limits, Sequence};
 use crate::Error;
+use crate::checkpoint::transfer::block_on;
 use crate::checkpoint::{Checkpoint, Delta, Host, Load, Quantization, Storage, Transfer};
 use crate::models::{Parameters, forward, viewed};
 use crate::registry::erased::{Arguments, Erased, Model};
-use crate::tensor::{Rows, Tensor, alias, host};
+use crate::tensor::{Rows, Tensor, alias, copy_buffers, host};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::models::decoder::{self, Config, Head, KvHeads, Masks, RANK, Rank};
 use furiosa_opt_kernels::modules::attention::key_value;
@@ -24,10 +25,7 @@ use furiosa_opt_std::runtime::DeviceOutput;
 use std::any::Any;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
-use std::thread;
 
 /// What the calls of one decoder return and may hold, and the functions of its type that run them.
 #[derive(Debug)]
@@ -54,10 +52,10 @@ pub(crate) type Root = Box<dyn Erased<Call<'static>, Tensor>>;
 /// The attention masks of a decoder's launches, whose type only its own calls name.
 pub(super) type Constants = Arc<dyn Any + Send + Sync>;
 
-/// What one launch reads and writes beside the decoder's parameters.
+/// What one call reads and writes beside the decoder's parameters.
 pub(crate) struct Call<'a> {
-    /// The token ID of each row of the compiled envelope.
-    pub(super) tokens: HbmBuffer,
+    /// Flat token IDs of the whole step's rows, in sequence order.
+    pub(super) ids: HbmBuffer,
     pub(super) metadata: &'a Metadata,
     pub(super) caches: Vec<&'a mut Cache>,
     pub(super) constants: &'a Constants,
@@ -112,7 +110,7 @@ impl Calls {
                 })
             },
             pack: |sequences, caches, batch_invariant| {
-                Packed::new(sequences, &limits::<C, N, 0>(batch_invariant), caches)?
+                Step::new(sequences, &limits::<C, N, 0>(batch_invariant), caches)?
                     .finish::<C>(batch_invariant)
             },
             constants: masks::<C>,
@@ -164,11 +162,11 @@ impl Calls {
             },
             pack: |sequences, caches, batch_invariant| {
                 let limits = limits::<C, N, SLOTS>(batch_invariant);
-                let packed = Packed::new(sequences, &limits, caches)?;
-                for adapter in packed.adapters() {
+                let step = Step::new(sequences, &limits, caches)?;
+                for adapter in step.adapters() {
                     adapter.of::<decoder::Adapter<C, N, Dram>>()?;
                 }
-                packed.finish::<C>(batch_invariant)
+                step.finish::<C>(batch_invariant)
             },
             constants: masks::<C>,
             open: |checkpoint, scope, quantization| {
@@ -196,16 +194,10 @@ where
     for<'i, 'a, 's, 'b> D:
         Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
 {
-    let mut caches = call.caches;
-    let mut views = call.metadata.views()?.into_iter().skip(1);
-    let count = alias(&viewed(&mut views)?, ..)?;
-    let operands = operands::<C>(&mut views, call.constants)?;
-    let mut input: decoder::Input<'_, C> =
-        LanguageInput::new(alias(&call.tokens, ..)?, count, &operands);
-    let blocks = blocks(&mut caches)?;
-    let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
-    let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
-    kept::<T, Row, Selected>(place, call.metadata)
+    run_launches::<C, T, Row, Selected>(device, call, |device, input, blocks, _, _| {
+        let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
+        submit::<D, C, T, Selected, _, N>(device, decoder, input, (blocks, slots))
+    })
 }
 
 /// Launches a call whose rows may run with adapters, each layer's projections passed their terms
@@ -231,42 +223,100 @@ where
             Output = (),
         >,
 {
-    let mut caches = call.caches;
-    let mut views = call.metadata.views()?.into_iter().skip(1);
-    let count = alias(&viewed(&mut views)?, ..)?;
-    let operands = operands::<C>(&mut views, call.constants)?;
-    let mut input: decoder::Input<'_, C> =
-        LanguageInput::new(alias(&call.tokens, ..)?, count, &operands);
-    let blocks = blocks(&mut caches)?;
-    let bound = &call.metadata.layout().adapters;
-    let place = match adapters::held::<decoder::Adapter<C, N, Dram>>(bound)? {
-        None => {
-            let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
-            submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
+    run_launches::<C, T, Row, Selected>(device, call, |device, input, blocks, launch, views| {
+        match adapters::held::<decoder::Adapter<C, N, Dram>>(&launch.adapters)? {
+            None => {
+                let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
+                submit::<D, C, T, Selected, _, N>(device, decoder, input, (blocks, slots))
+            }
+            Some(held) => {
+                let selections = (
+                    adapters::selected::<decoder::Capacity, Rank<1>>(views)?,
+                    adapters::selected::<decoder::Capacity, Rank<2>>(views)?,
+                );
+                let slots = (0..N)
+                    .map(|at| -> decoder::Layer<Held<'_, C>> {
+                        let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
+                        (Default::default(), states)
+                    })
+                    .collect();
+                submit::<D, C, T, Selected, _, N>(device, decoder, input, (blocks, slots))
+            }
         }
-        Some(held) => {
-            let selections = (
-                adapters::selected::<decoder::Capacity, Rank<1>>(&mut views)?,
-                adapters::selected::<decoder::Capacity, Rank<2>>(&mut views)?,
-            );
-            let slots = (0..N)
-                .map(|at| -> decoder::Layer<Held<'_, C>> {
-                    let states = decoder::adapted::<C, N, SLOTS>(held, at, &selections);
-                    (Default::default(), states)
-                })
-                .collect();
-            submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
-        }
-    };
-    kept::<T, Row, Selected>(place, call.metadata)
+    })
 }
 
-/// The outputs of the rows a call of `metadata` returns, which lead `place`.
-fn kept<T: Scalar, Row: M, Selected: M>(
-    place: Place<T, Selected>,
-    metadata: &Metadata,
+/// Runs every sequential launch packed in `call.metadata` on `device` and assembles kept rows.
+fn run_launches<const C: Config, T: Scalar, Row: M, Selected: M>(
+    device: &mut Device,
+    call: Call<'_>,
+    mut run: impl FnMut(
+        &mut Device,
+        &mut decoder::Input<'_, C>,
+        &mut CacheBlocks<KvHeads, Head>,
+        &LaunchLayout,
+        &mut std::vec::IntoIter<HbmBuffer>,
+    ) -> Result<Place<T, Selected>, Error>,
 ) -> Result<Tensor, Error> {
-    Rows::<T, Row>::new(&place.into_buffer(), 0..metadata.layout().kept)?.into_tensor::<m![1]>()
+    let mut caches = call.caches;
+    let blocks = blocks(&mut caches)?;
+    let mut views = call.metadata.views()?.into_iter();
+    let launches = &call.metadata.layout().launches;
+    let mut outputs = Vec::with_capacity(launches.len());
+    for launch in launches {
+        let token_view = viewed(&mut views)?;
+        let tokens = metadata::launch_tokens(device, &call.ids, launch, token_view)?;
+        let count = alias(&viewed(&mut views)?, ..)?;
+        let operands = operands::<C>(&mut views, call.constants)?;
+        let mut input: decoder::Input<'_, C> =
+            LanguageInput::new(alias(&tokens, ..)?, count, &operands);
+        let place = run(device, &mut input, blocks, launch, &mut views)?;
+        outputs.push((place.into_buffer(), launch.kept));
+    }
+    assemble::<T, Row>(device, outputs)
+}
+
+/// Assembles the kept rows across one or more sequential launches in step order.
+/// Calls keeping no row finish and retire their launch backing before returning an empty tensor.
+fn assemble<T: Scalar, Row: M>(
+    device: &mut Device,
+    outputs: Vec<(HbmBuffer, usize)>,
+) -> Result<Tensor, Error> {
+    let total: usize = outputs.iter().map(|&(_, kept)| kept).sum();
+    if total == 0 {
+        if let Some((last, _)) = outputs.last() {
+            // Wait on the last launch's full output before dropping it: an empty view names no work.
+            block_on(last.ready())?;
+        }
+        drop(outputs);
+        let empty = HbmBuffer::alloc(device, 0)?;
+        return Rows::<T, Row>::new(&empty, 0..0)?.into_tensor::<m![1]>();
+    }
+    // Wait on a trailing empty launch so its cache writes retire before callers read earlier rows.
+    if let Some((last, 0)) = outputs.last() {
+        block_on(last.ready())?;
+    }
+    let mut kept: Vec<(HbmBuffer, usize)> = outputs
+        .into_iter()
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    if kept.len() == 1 {
+        let (buffer, count) = kept.pop().unwrap();
+        return Rows::<T, Row>::new(&buffer, 0..count)?.into_tensor::<m![1]>();
+    }
+    let row = Rows::<T, Row>::bytes();
+    let combined = HbmBuffer::alloc(device, total * row)?;
+    let mut sources = Vec::with_capacity(kept.len());
+    let mut targets = Vec::with_capacity(kept.len());
+    let mut offset = 0usize;
+    for (buffer, count) in &kept {
+        let bytes = count * row;
+        sources.push(buffer.alias(0..bytes)?);
+        targets.push(combined.alias(offset..offset + bytes)?);
+        offset += bytes;
+    }
+    copy_buffers(device, sources.iter().zip(&mut targets)).map(drop)?;
+    Rows::<T, Row>::new(&combined, 0..total)?.into_tensor::<m![1]>()
 }
 
 /// The attention masks of a launch over dimensions `C`.
@@ -274,15 +324,7 @@ type MasksOf<const C: Config> = Masks<decoder::Windows<C>>;
 
 /// Places the attention masks of launches over dimensions `C`, waiting on this thread for the copy.
 fn masks<const C: Config>(device: &mut Device) -> Result<Constants, Error> {
-    // A runtime's budget would leave a copy this thread waits for pending for good.
-    let mut placed = pin!(tokio::task::unconstrained(MasksOf::<C>::new(device)));
-    let mut context = Context::from_waker(Waker::noop());
-    loop {
-        match placed.as_mut().poll(&mut context) {
-            Poll::Ready(masks) => return Ok(Arc::new(masks?)),
-            Poll::Pending => thread::yield_now(),
-        }
-    }
+    Ok(Arc::new(block_on(MasksOf::<C>::new(device))?))
 }
 
 /// The launch operands that the first of `views` hold, in the order `Packed::finish` packs them.
@@ -370,5 +412,56 @@ pub(super) fn limits<const C: Config, const LAYERS: usize, const ADAPTERS: usize
             slots: ADAPTERS,
             rank: RANK,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeping no row releases the launch envelope even while its empty result stays alive;
+    /// useful rows share the envelope until dropped, and multiple launches copy in step order.
+    #[tokio::test]
+    async fn assembles_empty_single_and_multi_launch_outputs() -> Result<(), Error> {
+        let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+        let bytes = 65536 * size_of::<i32>();
+
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?;
+        let useful = assemble::<i32, m![1]>(&mut device, vec![(place, 1)])?;
+        assert_eq!(useful.shape(), [1]);
+        assert!(available - device.memory().usage().available >= bytes);
+        drop(useful);
+
+        let available = device.memory().usage().available;
+        let place = HbmBuffer::alloc(&device, bytes)?;
+        let empty = assemble::<i32, m![1]>(&mut device, vec![(place, 0)])?;
+        assert_eq!(empty.shape(), [0]);
+        assert!(available - device.memory().usage().available < bytes);
+
+        async fn upload(device: &mut Device, values: &[i32]) -> Result<HbmBuffer, Error> {
+            let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let host = crate::tensor::Tensor::<host::Dram>::from_bytes(
+                &raw,
+                vec![values.len()],
+                crate::Dtype::I32,
+            )?;
+            Ok(host.to_device(device).await?.into_buffer())
+        }
+        let a = upload(&mut device, &[10, 20, 99]).await?;
+        let b = upload(&mut device, &[88]).await?;
+        let c = upload(&mut device, &[30, 40, 50]).await?;
+        let joined = assemble::<i32, m![1]>(&mut device, vec![(a, 2), (b, 0), (c, 3)])?;
+        assert_eq!(joined.shape(), [5]);
+        let host = joined.to_host(&mut device).await?;
+        let values: Vec<i32> = host
+            .bytes()?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&w| i32::from_le_bytes(w))
+            .collect();
+        assert_eq!(values, [10, 20, 30, 40, 50]);
+        Ok(())
     }
 }

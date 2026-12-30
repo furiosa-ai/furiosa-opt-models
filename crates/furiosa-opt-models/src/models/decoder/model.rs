@@ -134,7 +134,12 @@ impl<const K: Kind> Model<K, device::Dram> {
                 "the metadata was packed on caches of other sizes".into(),
             ));
         }
-        if spec.adapters.is_none() && !layout.adapters.is_empty() {
+        if spec.adapters.is_none()
+            && layout
+                .launches
+                .iter()
+                .any(|launch| !launch.adapters.is_empty())
+        {
             return Err(Error::Unsupported {
                 name: "metadata".into(),
                 reason: "adapters are not served".into(),
@@ -144,7 +149,7 @@ impl<const K: Kind> Model<K, device::Dram> {
             unreachable!("a root on a device holds its launches' constants")
         };
         let call = Call {
-            tokens: metadata.tokens(device, input)?,
+            ids: metadata.input_ids(input)?,
             metadata,
             caches: caches.iter_mut().map(BorrowMut::borrow_mut).collect(),
             constants,

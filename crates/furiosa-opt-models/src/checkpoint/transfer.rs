@@ -363,7 +363,7 @@ impl TieCache {
 }
 
 /// Runs `transfer` to its end on this thread, which may be a runtime's worker.
-fn block_on<F: Future>(transfer: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(transfer: F) -> F::Output {
     struct Unpark(Thread);
 
     impl Wake for Unpark {
