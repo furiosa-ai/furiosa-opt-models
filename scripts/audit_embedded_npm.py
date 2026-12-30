@@ -80,11 +80,32 @@ def npm_license_obligations(expression: str, licensing) -> list[str]:
     return [render(parsed)]
 
 
+def npm_scope_issue(
+    scope: str, development_only: bool, version: str
+) -> tuple[str, str, str, str] | None:
+    """Reject a development-only Node.js bundle in product scope, but audit it in development."""
+    if not development_only:
+        return (
+            "nodejs-wheel-binaries",
+            version,
+            "Unresolved",
+            "embedded Node.js/npm inventory is not classified as development-only",
+        )
+    if scope == "product":
+        return (
+            "nodejs-wheel-binaries",
+            version,
+            "Unresolved",
+            "Node.js/npm is development-only and cannot be part of a product profile",
+        )
+    return None
+
+
 def audit_npm_payload(
     installed_distributions: list[importlib.metadata.Distribution],
     allowed: set[str],
     licensing,
-    label: str,
+    scope: str,
     archive_path: Callable[[str, str, str], str],
     requires_license_material: Callable[[str, object], bool | None],
     is_license_material_name: Callable[[str], bool],
@@ -101,15 +122,11 @@ def audit_npm_payload(
     config = tomllib.loads((ROOT / "nodejs-npm-license-exceptions.toml").read_text())
     errors: list[tuple[str, str, str, str]] = []
     expected_version = config["distribution-version"]
-    if label != "development" or not config.get("development-only"):
-        errors.append(
-            (
-                "nodejs-wheel-binaries",
-                node_distributions[0].version,
-                "Unresolved",
-                "Node.js/npm is development-only and cannot be part of a product profile",
-            )
-        )
+    scope_issue = npm_scope_issue(
+        scope, config.get("development-only", False), node_distributions[0].version
+    )
+    if scope_issue:
+        errors.append(scope_issue)
 
     components: list[dict] = []
     observed_missing: set[tuple[str, str, str]] = set()

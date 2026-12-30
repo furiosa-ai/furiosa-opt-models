@@ -398,7 +398,7 @@ def main() -> int:
         installed_distributions,
         allowed,
         licensing,
-        arguments.label,
+        arguments.scope,
         archive_path,
         requires_license_material,
         is_license_material_name,
