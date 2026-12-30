@@ -26,8 +26,8 @@ from audit_python_license_metadata import (
     normalized,
     project_manifests,
     pypi_info,
-    verify_license_evidence,
     verified_license_evidence,
+    verify_license_evidence,
 )
 from license_expression import get_spdx_licensing
 
