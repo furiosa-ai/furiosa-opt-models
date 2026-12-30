@@ -44,16 +44,14 @@ def _file_evidence(distribution, files: dict[str, object], paths: list[str]) -> 
 
 def _license_files(distribution, files, package_version: str, paths: list[str], archive_path):
     result = []
+    material = []
     for evidence in _file_evidence(distribution, files, paths):
-        result.append(
-            {
-                **evidence,
-                "bundle_path": archive_path(
-                    distribution.metadata["Name"], package_version, evidence["path"]
-                ),
-            }
-        )
-    return result
+        bundle_path = archive_path(distribution.metadata["Name"], package_version, evidence["path"])
+        result.append({**evidence, "bundle_path": bundle_path})
+        file = files[evidence["path"]]
+        content = distribution.locate_file(file).read_bytes()
+        material.append((bundle_path, content))
+    return result, material
 
 
 def _component(
@@ -71,7 +69,7 @@ def _component(
     detail: str | None = None,
 ) -> tuple[dict, tuple[str, str, str, str] | None]:
     files = {item.as_posix(): item for item in distribution.files or ()}
-    material = _license_files(
+    material_files, material = _license_files(
         distribution, files, distribution.version, license_paths, archive_path
     )
     evidence = _file_evidence(distribution, files, evidence_paths)
@@ -109,7 +107,8 @@ def _component(
         "license_expression": expression,
         "license_status": status,
         "license_material_status": "Present" if material else "Missing",
-        "license_files": material,
+        "license_files": material_files,
+        "_license_material": material,
         "evidence_files": evidence,
         "binary_files": binaries,
         "redistribution_scope": "customer runtime Python wheel",
@@ -179,6 +178,12 @@ def audit_bundled_components(
             )
             components.extend(scipy_components)
             errors.extend(scipy_errors)
+        elif name == "numpy":
+            numpy_components, numpy_errors = _audit_numpy_components(
+                distribution, allowed, licensing, archive_path
+            )
+            components.extend(numpy_components)
+            errors.extend(numpy_errors)
         elif name == "soundfile":
             soundfile_components, soundfile_errors = _audit_soundfile_components(
                 distribution, allowed, licensing, archive_path
@@ -203,7 +208,60 @@ def audit_bundled_components(
             )
             components.extend(onnxruntime_components)
             errors.extend(onnxruntime_errors)
+        elif name == "apache-tvm-ffi":
+            tvm_components, tvm_errors = _audit_tvm_ffi_components(
+                distribution, allowed, licensing, archive_path
+            )
+            components.extend(tvm_components)
+            errors.extend(tvm_errors)
     return components, errors
+
+
+def _audit_tvm_ffi_components(distribution, allowed, licensing, archive_path):
+    """Inventory the BSD-licensed libbacktrace source bundled by apache-tvm-ffi."""
+    files = {item.as_posix(): item for item in distribution.files or ()}
+    prefix = "tvm_ffi/3rdparty/libbacktrace/"
+    license_path = f"{prefix}LICENSE"
+    source_paths = sorted(
+        path
+        for path in files
+        if path.startswith(prefix) and PurePosixPath(path).suffix in {".c", ".h"}
+    )
+    binary_paths = sorted(
+        path
+        for path in files
+        if path.startswith("tvm_ffi/") and PurePosixPath(path).suffix == ".so"
+    )
+    try:
+        license_text = distribution.locate_file(files[license_path]).read_text()
+    except (KeyError, OSError, UnicodeError):
+        license_text = ""
+    recognized = (
+        "Redistribution and use in source and binary forms" in license_text
+        and "The name of the author may not be used" in license_text
+        and "THIS SOFTWARE IS PROVIDED BY THE AUTHOR" in license_text
+    )
+    item, error = _component(
+        distribution=distribution,
+        name="libbacktrace",
+        expression="BSD-3-Clause" if recognized and source_paths else None,
+        license_paths=[license_path],
+        evidence_paths=[license_path, *source_paths],
+        binary_paths=binary_paths,
+        version="as-bundled",
+        allowed=allowed,
+        licensing=licensing,
+        archive_path=archive_path,
+        detail=(
+            None
+            if recognized and source_paths
+            else (
+                "the bundled libbacktrace source or its BSD-3-Clause license is missing or "
+                "unrecognized"
+            )
+        ),
+    )
+    return [item], [error] if error else []
 
 
 def _audit_sympy_components(distribution, allowed, licensing, archive_path):
@@ -511,21 +569,55 @@ def _audit_soundfile_components(distribution, allowed, licensing, archive_path):
 
 
 def _audit_scipy_components(distribution, allowed, licensing, archive_path):
-    """Audit native components listed by the SciPy wheel's combined LICENSE.txt."""
+    """Audit native libraries named in the SciPy wheel's combined license inventory."""
+    return _audit_native_license_inventory(
+        distribution,
+        allowed,
+        licensing,
+        archive_path,
+        directory="scipy.libs/",
+        license_suffix=".dist-info/LICENSE.txt",
+    )
+
+
+def _audit_numpy_components(distribution, allowed, licensing, archive_path):
+    """Audit native libraries named in the NumPy wheel's combined license inventory."""
+    return _audit_native_license_inventory(
+        distribution,
+        allowed,
+        licensing,
+        archive_path,
+        directory="numpy.libs/",
+        license_suffix=".dist-info/licenses/LICENSE.txt",
+    )
+
+
+def _audit_native_license_inventory(
+    distribution,
+    allowed,
+    licensing,
+    archive_path,
+    *,
+    directory: str,
+    license_suffix: str,
+):
+    """Audit native libraries against the component records in a wheel license inventory."""
     components = []
     errors = []
     files = {item.as_posix(): item for item in distribution.files or ()}
     bundled_paths = sorted(
         path
         for path in files
-        if path.startswith("scipy.libs/")
+        if path.startswith(directory)
         and any(extension in PurePosixPath(path).name for extension in (".so", ".dylib", ".dll"))
     )
     license_paths = sorted(
         path
         for path in files
-        if path.endswith(".dist-info/LICENSE.txt") and path.startswith("scipy-")
+        if path.endswith(license_suffix)
+        and path.startswith(f"{normalized(distribution.metadata['Name'])}-")
     )
+    family = distribution.metadata.get("Name", "Python")
     if len(license_paths) != 1:
         item, error = _component(
             distribution=distribution,
@@ -539,8 +631,8 @@ def _audit_scipy_components(distribution, allowed, licensing, archive_path):
             licensing=licensing,
             archive_path=archive_path,
             detail=(
-                "the wheel must contain exactly one dist-info LICENSE.txt to identify bundled "
-                "native library terms"
+                f"the {family} wheel must contain exactly one matching license inventory to "
+                "identify bundled native library terms"
             ),
         )
         components.append(item)
@@ -565,7 +657,7 @@ def _audit_scipy_components(distribution, allowed, licensing, archive_path):
             allowed=allowed,
             licensing=licensing,
             archive_path=archive_path,
-            detail="the SciPy license file has no parseable bundled-component inventory",
+            detail=f"the {family} license file has no parseable bundled-component inventory",
         )
         components.append(item)
         errors.append(error)
@@ -608,7 +700,7 @@ def _audit_scipy_components(distribution, allowed, licensing, archive_path):
             detail=(
                 None
                 if license_match
-                else "the SciPy bundled-component entry has no license expression"
+                else f"the {family} bundled-component entry has no license expression"
             ),
         )
         components.append(item)
@@ -628,7 +720,7 @@ def _audit_scipy_components(distribution, allowed, licensing, archive_path):
             licensing=licensing,
             archive_path=archive_path,
             detail=(
-                "the SciPy license inventory does not classify these bundled libraries: "
+                f"the {family} license inventory does not classify these bundled libraries: "
                 + ", ".join(uncovered_paths)
             ),
         )

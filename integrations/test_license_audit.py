@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import json
 import re
 import sys
 import types
+import zipfile
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -31,9 +35,13 @@ def import_component_audit(monkeypatch: pytest.MonkeyPatch):
     metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
     metadata.expression_is_allowed = lambda expression, allowed: expression.key in allowed
     monkeypatch.setitem(sys.modules, "audit_python_license_metadata", metadata)
-    from audit_python_bundle_components import audit_bundled_components
+    source = REPO_ROOT / "scripts/audit_python_bundle_components.py"
+    spec = importlib.util.spec_from_file_location("audit_python_bundle_components_test", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
 
-    return audit_bundled_components
+    return module.audit_bundled_components
 
 
 def audit_archive_path(package: str, version: str, path: str) -> str:
@@ -58,6 +66,90 @@ def test_development_only_node_bundle_is_rejected_only_in_product_scope(
     unclassified = npm_scope_issue("development", False, "24.19.0")
     assert unclassified is not None
     assert unclassified[2] == "Unresolved"
+
+
+def test_omni_matrix_stays_within_upstream_python_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The vLLM-Omni profiles stop at the upstream package's Python 3.13 limit."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    from python_license_matrix import profile_python_versions
+
+    versions = ["3.11", "3.12", "3.13", "3.14"]
+    assert profile_python_versions("vllm", "omni", versions) == versions[:3]
+    assert profile_python_versions("vllm", "deployment", versions) == versions[:3]
+    assert profile_python_versions("vllm", "base", versions) == versions
+    assert profile_python_versions("sglang", "deployment", versions) == versions
+
+
+def test_embedded_python_component_license_is_written_to_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Embedded component license text and manifest evidence share one retained archive."""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    metadata = types.ModuleType("audit_python_license_metadata")
+    metadata.ROOT = REPO_ROOT
+    metadata.expression_is_allowed = lambda expression, allowed: True
+    metadata.load_clarifications = lambda: {}
+    metadata.normalized = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+    metadata.project_manifests = lambda: []
+    metadata.pypi_info = lambda name, requirements: (None, None, None)
+    metadata.verified_license_evidence = lambda clarification: ("", b"")
+    metadata.verify_license_evidence = lambda clarification: None
+    monkeypatch.setitem(sys.modules, "audit_python_license_metadata", metadata)
+    licensing = types.ModuleType("license_expression")
+    licensing.get_spdx_licensing = lambda: object()
+    monkeypatch.setitem(sys.modules, "license_expression", licensing)
+    source = REPO_ROOT / "scripts/audit_python_environment.py"
+    spec = importlib.util.spec_from_file_location("audit_python_environment_test", source)
+    assert spec is not None and spec.loader is not None
+    environment_audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(environment_audit)
+    write_license_artifacts = environment_audit.write_license_artifacts
+
+    content = b"BSD 3-Clause license text\n"
+    bundle_path = "licenses/example-wheel/1.2.3/thirdparty/LICENSE"
+    component = {
+        "kind": "python-bundled",
+        "name": "embedded-library",
+        "parent_distribution": "example-wheel",
+        "parent_version": "1.2.3",
+        "license_files": [
+            {
+                "path": "thirdparty/LICENSE",
+                "bundle_path": bundle_path,
+                "size_bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        ],
+        "_license_material": [(bundle_path, content)],
+    }
+    json_path = tmp_path / "dependencies.json"
+    notices_path = tmp_path / "THIRD-PARTY-NOTICES.zip"
+
+    write_license_artifacts(
+        json_path,
+        notices_path,
+        "test-profile",
+        "product",
+        "3.11",
+        [
+            {
+                "name": "example-wheel",
+                "version": "1.2.3",
+                "license_expression": "BSD-3-Clause",
+                "_license_material": [],
+            }
+        ],
+        [component],
+    )
+
+    with zipfile.ZipFile(notices_path) as notices:
+        assert notices.read(bundle_path) == content
+        manifest = json.loads(notices.read("manifest.json"))
+        assert manifest["embedded_components"][0]["license_files"][0]["sha256"] == (
+            hashlib.sha256(content).hexdigest()
+        )
+    report = json.loads(json_path.read_text())
+    assert "_license_material" not in report["embedded_components"][0]
 
 
 def test_sympy_latex_parser_license_is_audited_as_a_separate_component(
@@ -93,6 +185,122 @@ def test_sympy_latex_parser_license_is_audited_as_a_separate_component(
     assert components[0]["license_expression"] == "MIT"
     assert components[0]["license_status"] == "SPDX match"
     assert [item["path"] for item in components[0]["license_files"]] == [license_path.as_posix()]
+
+
+def test_tvm_ffi_libbacktrace_license_is_audited_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The nested libbacktrace license is retained alongside the parent Apache license."""
+    audit_bundled_components = import_component_audit(monkeypatch)
+
+    prefix = PurePosixPath("tvm_ffi/3rdparty/libbacktrace")
+    license_path = prefix / "LICENSE"
+    source_path = prefix / "backtrace.c"
+    binary_path = PurePosixPath("tvm_ffi/_ffi.cpython-311-x86_64-linux-gnu.so")
+    license_text = (
+        "Redistribution and use in source and binary forms are permitted.\n"
+        "The name of the author may not be used to endorse.\n"
+        "THIS SOFTWARE IS PROVIDED BY THE AUTHOR AS IS.\n"
+    )
+
+    class Distribution:
+        metadata = {"Name": "apache-tvm-ffi"}
+        version = "0.1.16"
+        files = [license_path, source_path, binary_path]
+
+        def __init__(self) -> None:
+            for path, content in (
+                (license_path, license_text.encode()),
+                (source_path, b"/* libbacktrace source */\n"),
+                (binary_path, b"native extension"),
+            ):
+                full_path = tmp_path / path
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_bytes(content)
+
+        def locate_file(self, path: PurePosixPath) -> Path:
+            return tmp_path / path
+
+    components, errors = audit_bundled_components(
+        [Distribution()], {"BSD-3-Clause"}, LicenseParser(), audit_archive_path
+    )
+
+    assert errors == []
+    component = components[0]
+    assert component["name"] == "libbacktrace"
+    assert component["license_expression"] == "BSD-3-Clause"
+    assert component["license_status"] == "SPDX match"
+    assert component["license_files"][0]["path"] == license_path.as_posix()
+    assert component["_license_material"] == [
+        (
+            audit_archive_path("apache-tvm-ffi", "0.1.16", license_path.as_posix()),
+            license_text.encode(),
+        )
+    ]
+
+
+def test_numpy_bundled_runtime_licenses_are_not_hidden_by_bsd_parent_license(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The NumPy wheel inventory keeps GCC runtime terms visible as separate components."""
+    audit_bundled_components = import_component_audit(monkeypatch)
+
+    license_path = PurePosixPath("numpy-2.4.6.dist-info/licenses/LICENSE.txt")
+    binaries = [
+        PurePosixPath("numpy.libs/libscipy_openblas64_.so"),
+        PurePosixPath("numpy.libs/libgfortran-abc.so.5"),
+        PurePosixPath("numpy.libs/libquadmath-abc.so.0"),
+    ]
+    license_text = "\n".join(
+        [
+            "Name: OpenBLAS",
+            "Files: numpy.libs/libscipy_openblas*.so",
+            "License: BSD-3-Clause",
+            "Name: LAPACK",
+            "Files: numpy.libs/libscipy_openblas*.so",
+            "License: BSD-3-Clause-Open-MPI",
+            "Name: GCC runtime library",
+            "Files: numpy.libs/libgfortran*.so",
+            "License: GPL-3.0-or-later WITH GCC-exception-3.1",
+            "Name: libquadmath",
+            "Files: numpy.libs/libquadmath*.so",
+            "License: LGPL-2.1-or-later",
+        ]
+    )
+
+    class Distribution:
+        metadata = {"Name": "numpy"}
+        version = "2.4.6"
+        files = [license_path, *binaries]
+
+        def __init__(self) -> None:
+            for path, content in (
+                (license_path, license_text.encode()),
+                *((path, b"native library") for path in binaries),
+            ):
+                full_path = tmp_path / path
+                full_path.parent.mkdir(parents=True, exist_ok=True)
+                full_path.write_bytes(content)
+
+        def locate_file(self, path: PurePosixPath) -> Path:
+            return tmp_path / path
+
+    components, errors = audit_bundled_components(
+        [Distribution()],
+        {"BSD-3-Clause", "BSD-3-Clause-Open-MPI"},
+        LicenseParser(),
+        audit_archive_path,
+    )
+    by_name = {component["name"]: component for component in components}
+
+    assert by_name["OpenBLAS"]["license_status"] == "SPDX match"
+    assert by_name["LAPACK"]["license_status"] == "SPDX match"
+    assert by_name["GCC runtime library"]["license_status"] == "SPDX mismatch"
+    assert by_name["libquadmath"]["license_status"] == "SPDX mismatch"
+    assert {error[0] for error in errors} == {
+        "component:numpy/GCC runtime library",
+        "component:numpy/libquadmath",
+    }
 
 
 def test_opencv_license_inventory_exposes_lgpl_components_and_unmapped_runtimes(

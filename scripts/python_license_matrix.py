@@ -47,6 +47,14 @@ def python_versions(requirement: str) -> list[str]:
     return versions
 
 
+def profile_python_versions(framework: str, profile: str, versions: list[str]) -> list[str]:
+    """Keep optional runtime profiles within their upstream framework's Python range."""
+    if framework == "vllm" and profile in {"omni", "deployment"}:
+        # The pinned vllm-omni 0.31.0rc1 package declares Requires-Python <3.14.
+        return [version for version in versions if version != "3.14"]
+    return versions
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -63,11 +71,11 @@ def main() -> None:
         versions = python_versions(project["requires-python"])
         optional_dependencies = project.get("optional-dependencies", {})
         runtime_profiles = ["base", *sorted(set(optional_dependencies) - {"test"})]
-        rows.extend(
-            {"framework": framework, "python": version, "profile": profile}
-            for profile in [*runtime_profiles, "deployment"]
-            for version in versions
-        )
+        for profile in [*runtime_profiles, "deployment"]:
+            rows.extend(
+                {"framework": framework, "python": version, "profile": profile}
+                for version in profile_python_versions(framework, profile, versions)
+            )
         if "test" in optional_dependencies and "3.11" in versions:
             rows.append({"framework": framework, "python": "3.11", "profile": "test"})
     print(json.dumps({"include": rows}, separators=(",", ":")))

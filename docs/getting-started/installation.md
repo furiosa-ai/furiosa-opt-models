@@ -61,6 +61,7 @@ CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furios
 
 The source build uses vLLM's `empty` target. Install from the checked-out tag so setuptools generates dependency metadata using `VLLM_TARGET_DEVICE=empty`; resolving the sdist by package name can use PyPI's precomputed default-CUDA metadata. The empty target selects common framework requirements rather than CPU or CUDA backend dependencies, while the target environment supplies CPU PyTorch. The deployment profile fails if Intel OpenMP or CUDA/NVIDIA runtime packages appear. The plugin package does not declare vLLM, so its installation cannot replace this separately built framework. Installation registers the platform plugin with vLLM.
 The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, installs vLLM-Omni for [diffusion serving](../serving/diffusion.md).
+The pinned vLLM-Omni release supports Python 3.10 through 3.13; with this plugin's Python range, its `omni` extra supports Python 3.11 through 3.13. The extra also constrains Whisper's unbounded Numba dependency to versions compatible with these Python releases.
 
 ### SGLang
 

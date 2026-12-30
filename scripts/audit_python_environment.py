@@ -272,12 +272,22 @@ def write_license_artifacts(
             else None
         ),
     }
+    written_material: dict[str, bytes] = {}
     with zipfile.ZipFile(notices_path, "w", compression=zipfile.ZIP_DEFLATED) as notices:
+
+        def retain(path: str, content: bytes) -> None:
+            existing = written_material.get(path)
+            if existing is not None and existing != content:
+                raise SystemExit(f"conflicting license material for archive path {path}")
+            if existing is None:
+                notices.writestr(path, content)
+                written_material[path] = content
+
         for package in package_rows:
             files = []
             for path, content in package.pop("_license_material"):
                 bundle_path = archive_path(package["name"], package["version"], path)
-                notices.writestr(bundle_path, content)
+                retain(bundle_path, content)
                 files.append(
                     {
                         "path": path,
@@ -298,6 +308,9 @@ def write_license_artifacts(
                     ),
                 }
             )
+        for component in embedded_components:
+            for bundle_path, content in component.pop("_license_material", []):
+                retain(bundle_path, content)
         notices.writestr(
             "manifest.json",
             json.dumps(notice_manifest, indent=2, sort_keys=True) + "\n",

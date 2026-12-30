@@ -360,6 +360,35 @@ jobs:
                           raise SystemExit(f"license size mismatch: {bundle_path}")
                       if hashlib.sha256(content).hexdigest() != license_file["sha256"]:
                           raise SystemExit(f"license checksum mismatch: {bundle_path}")
+              for component in manifest["embedded_components"]:
+                  for license_file in component["license_files"]:
+                      bundle_path = license_file["bundle_path"]
+                      parsed_path = PurePosixPath(bundle_path)
+                      parent_distribution = component.get("parent_distribution")
+                      parent_version = component.get("parent_version")
+                      expected_prefix = None
+                      if parent_distribution and parent_version:
+                          parent_name = re.sub(r"[-_.]+", "-", parent_distribution).lower()
+                          expected_prefix = f"licenses/{parent_name}/{parent_version}/"
+                      if (
+                          parsed_path.is_absolute()
+                          or ".." in parsed_path.parts
+                          or not bundle_path.startswith("licenses/")
+                          or parsed_path.as_posix() != bundle_path
+                          or (
+                              expected_prefix is not None
+                              and not bundle_path.startswith(expected_prefix)
+                          )
+                      ):
+                          raise SystemExit(f"unsafe embedded license path: {bundle_path}")
+                      expected_members.add(bundle_path)
+                      content = notices.read(bundle_path)
+                      if not content.strip():
+                          raise SystemExit(f"empty embedded license: {bundle_path}")
+                      if len(content) != license_file["size_bytes"]:
+                          raise SystemExit(f"embedded license size mismatch: {bundle_path}")
+                      if hashlib.sha256(content).hexdigest() != license_file["sha256"]:
+                          raise SystemExit(f"embedded license checksum mismatch: {bundle_path}")
               actual_members = notices.namelist()
               if len(actual_members) != len(set(actual_members)):
                   raise SystemExit("notices archive contains duplicate members")

@@ -232,6 +232,182 @@ evidence-url = "https://raw.githubusercontent.com/huggingface/transformers/v5.17
 evidence-sha256 = "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
 
 [[clarification]]
+name = "aiosignal"
+version = "1.4.0"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/aiosignal/1.4.0/#files"
+evidence-file = "aiosignal-1.4.0/LICENSE"
+evidence-sha256 = "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6"
+artifact-url = "https://files.pythonhosted.org/packages/61/62/06741b579156360248d1ec624842ad0edf697050bbaf7c3e46394e106ad1/aiosignal-1.4.0.tar.gz"
+artifact-sha256 = "f47eecd9468083c2029cc99945502cb7708b082c232f9aca65da147157b251c7"
+
+[[clarification]]
+name = "asttokens"
+version = "3.0.2"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/asttokens/3.0.2/#files"
+evidence-file = "asttokens-3.0.2/LICENSE"
+evidence-sha256 = "62fb8a3a9621dc2388174caaabe9c2317b694bb9a1d46c98bcf5655b68f51be3"
+artifact-url = "https://files.pythonhosted.org/packages/25/1e/faf0f247f6f881b98fc4d6d07e14085cb89d13665084e6d6ac1dc2c03d0b/asttokens-3.0.2.tar.gz"
+artifact-sha256 = "3ecdbd8f2cc195f53ccada3a613538bb5f9ef6f6869129f13e03c30a677b8fe2"
+
+[[clarification]]
+name = "blobfile"
+version = "3.0.0"
+expression = "Unlicense"
+scope = "environment"
+evidence-url = "https://pypi.org/project/blobfile/3.0.0/#files"
+evidence-file = "blobfile-3.0.0/LICENSE"
+evidence-sha256 = "147a3761456127bcb8ada2c34728a301d01acd316946aad7d605c3a9ce37e6f2"
+artifact-url = "https://files.pythonhosted.org/packages/9d/a9/a34e8153b0203d9060ff7aa5dfcd175e161117949697a83c4cc003b523ff/blobfile-3.0.0.tar.gz"
+artifact-sha256 = "32ec777414de7bb2a76ca812a838f0d33327ca28ae844a253503cde625cdf2f1"
+
+[[clarification]]
+name = "datasets"
+version = "5.2.0"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/datasets/5.2.0/#files"
+evidence-file = "datasets-5.2.0/LICENSE"
+evidence-sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+artifact-url = "https://files.pythonhosted.org/packages/2b/fd/7d76cc5023b7cdb01e9ca026675392d2385df9f0b836a50c81123b84c514/datasets-5.2.0.tar.gz"
+artifact-sha256 = "f4290d4704dfbc99631a578b56912d66b22def53d3f61d246f6ccc129675490e"
+
+[[clarification]]
+name = "distro"
+version = "1.9.0"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/distro/1.9.0/#files"
+evidence-file = "distro-1.9.0/LICENSE"
+evidence-sha256 = "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14"
+artifact-url = "https://files.pythonhosted.org/packages/fc/f8/98eea607f65de6527f8a2e8885fc8015d3e6f5775df186e443e0964a11c3/distro-1.9.0.tar.gz"
+artifact-sha256 = "2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed"
+
+[[clarification]]
+name = "gguf"
+version = "0.19.0"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/gguf/0.19.0/#files"
+evidence-file = "gguf-0.19.0/LICENSE"
+evidence-sha256 = "ef78c7e6659e34c798194f0d344e807c722de70cbca1359ef54772661e11ca38"
+artifact-url = "https://files.pythonhosted.org/packages/48/ae/17f1308ae45cd7b08ebb521747d5b23f4efc4d172038a4e228dd5106c3ff/gguf-0.19.0.tar.gz"
+artifact-sha256 = "dbadcd6cc7ccd44256f2229fe7c2dff5e8aa5cf0612ab987fd2b1a57e428923f"
+
+[[clarification]]
+name = "openai-harmony"
+version = "0.0.4"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://pypi.org/project/openai-harmony/0.0.4/#files"
+evidence-file = "openai_harmony-0.0.4/LICENSE"
+evidence-sha256 = "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+artifact-url = "https://files.pythonhosted.org/packages/92/94/01509d510bebf6606614e51113e5a415ced15b8f34aa98a8bf2539314650/openai_harmony-0.0.4.tar.gz"
+artifact-sha256 = "5c67ac6df349236fb7b64f57c3dbb0273efcdca24314daa108f2a482c427106c"
+
+[[clarification]]
+name = "pexpect"
+version = "4.9.0"
+expression = "ISC"
+scope = "environment"
+evidence-url = "https://pypi.org/project/pexpect/4.9.0/#files"
+evidence-file = "pexpect-4.9.0/LICENSE"
+evidence-sha256 = "4a483ae1c4dc738a6c8b73feb49074e1835da02ab5aa686f2675029906fa364d"
+artifact-url = "https://files.pythonhosted.org/packages/42/92/cc564bf6381ff43ce1f4d06852fc19a2f11d180f23dc32d9588bee2f149d/pexpect-4.9.0.tar.gz"
+artifact-sha256 = "ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f"
+
+[[clarification]]
+name = "prompt-toolkit"
+version = "3.0.53"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/prompt-toolkit/3.0.53/#files"
+evidence-file = "prompt_toolkit-3.0.53/LICENSE"
+evidence-sha256 = "303574d9bdd85c757d6025017942bf17baeedf2778f62bd7f425d07d880f4c4a"
+artifact-url = "https://files.pythonhosted.org/packages/7d/ea/39b988c938f75cb75d7045b5c69f8bfed47ee2152c8837fb403de29d6fb8/prompt_toolkit-3.0.53.tar.gz"
+artifact-sha256 = "9ec8a0ad96d5c56148b3f914aa79c1564c3fde5d2e6b876e7bc327e353cf8fa6"
+
+[[clarification]]
+name = "ptyprocess"
+version = "0.7.0"
+expression = "ISC"
+scope = "environment"
+evidence-url = "https://pypi.org/project/ptyprocess/0.7.0/#files"
+evidence-file = "ptyprocess-0.7.0/LICENSE"
+evidence-sha256 = "c822d385b1a73329846241799becf18690b5d44764c1bed69300b536a405030a"
+artifact-url = "https://files.pythonhosted.org/packages/20/e5/16ff212c1e452235a90aeb09066144d0c5a6a8c0834397e03f5224495c4e/ptyprocess-0.7.0.tar.gz"
+artifact-sha256 = "5c5d0a3b48ceee0b48485e0c26037c0acd7d29765ca3fbb5cb3831d347423220"
+
+[[clarification]]
+name = "pycryptodomex"
+version = "3.24.2"
+expression = "Unlicense AND BSD-2-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/pycryptodomex/3.24.2/#files"
+evidence-file = "pycryptodomex-3.24.2/LICENSE.rst"
+evidence-sha256 = "4e04660d77c1c64e89d79537919fb8240fa21484a7e3db29f358b2c7f84ea073"
+artifact-url = "https://files.pythonhosted.org/packages/f3/c2/f5855412372e47d635599a97c00cfcf9fc40accac9436a11bf9ded19f859/pycryptodomex-3.24.2.tar.gz"
+artifact-sha256 = "e4dbc29e2575365d15e272f769329106277649aea081e2119cf43d66950f8f8f"
+
+[[clarification]]
+name = "tiktoken"
+version = "0.14.0"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/tiktoken/0.14.0/#files"
+evidence-file = "tiktoken-0.14.0/LICENSE"
+evidence-sha256 = "418cb499b436128d653d79941333a5437b7be2ea9213dcc2f04d15d5d2c51d86"
+artifact-url = "https://files.pythonhosted.org/packages/66/62/167a842aa0429d45f5e797354fd4343a96f6043d67d0513c675c7b8d36e6/tiktoken-0.14.0.tar.gz"
+artifact-sha256 = "231dec90efcdccf1b565a1416107736f1e09b1a08fe736ef9d6363e626d03874"
+
+[[clarification]]
+name = "traitlets"
+version = "5.16.1"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://pypi.org/project/traitlets/5.16.1/#files"
+evidence-file = "traitlets-5.16.1/LICENSE"
+evidence-sha256 = "2f51727d9063b54856773cb51388bdb79f2936ee4a1b692ef553d8c4201311ab"
+artifact-url = "https://files.pythonhosted.org/packages/2c/2e/a7fbfe268c8a3b32546930c0297c101d65a4a14c304ad5790a9f478f0e4e/traitlets-5.16.1.tar.gz"
+artifact-sha256 = "ed900c2b631aa3a112811139fa97b8d2c3bad5e989656bba4b7e52c7852c18c1"
+
+[[clarification]]
+name = "uvloop"
+version = "0.24.0"
+expression = "Apache-2.0 OR MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/uvloop/0.24.0/#files"
+evidence-file = "uvloop-0.24.0/LICENSE-MIT"
+evidence-sha256 = "6dd4c399f26de043d77a2ad7e31db4cb5bf08ea8368b0a42d6e158635cc8ab62"
+artifact-url = "https://files.pythonhosted.org/packages/4f/07/10cae3b876535a0b9d7fedbafb15a25b3c076aad6908cf06810c9447c453/uvloop-0.24.0.tar.gz"
+artifact-sha256 = "5249873ab53a31c2593c5edcfe0cbb334c733b3f15740e0b8576bb3b66c7ce3b"
+
+[[clarification]]
+name = "wcwidth"
+version = "0.9.6"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/wcwidth/0.9.6/#files"
+evidence-file = "wcwidth-0.9.6/LICENSE"
+evidence-sha256 = "70b98a95a2144eb70af8017fa8c6d95ce247e40867436e8bc649e137fe13d21a"
+artifact-url = "https://files.pythonhosted.org/packages/26/a7/47de4acf6d05145685a9c8ac9de666af935a1cf491197e8add76d4c4f21d/wcwidth-0.9.6.tar.gz"
+artifact-sha256 = "17ed780897b9dcc95eb71324425b2bc0500a6f4d4f2461db6ac4fd212daa3f3c"
+
+[[clarification]]
+name = "wcwidth"
+version = "0.9.7"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://pypi.org/project/wcwidth/0.9.7/#files"
+evidence-file = "wcwidth-0.9.7/LICENSE"
+evidence-sha256 = "70b98a95a2144eb70af8017fa8c6d95ce247e40867436e8bc649e137fe13d21a"
+artifact-url = "https://files.pythonhosted.org/packages/43/a6/114e50f93bd51e33ab779669147a48df337a1f3e7baf03a4e20000a5ce36/wcwidth-0.9.7.tar.gz"
+artifact-sha256 = "162be8bf3bde0e5400e0bac6de3ae27a2b817d9fe6c64f31586b1c6a3cf7d17a"
+
+[[clarification]]
 name = "babel"
 version = "2.18.0"
 expression = "BSD-3-Clause AND Unicode-3.0"
@@ -513,3 +689,91 @@ evidence-file = "sympy-1.14.0/LICENSE"
 evidence-sha256 = "07a5e9819f727b4986ad2829c7a29a6320d42575f720eb24d71b7fef573a0286"
 artifact-url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz"
 artifact-sha256 = "d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517"
+
+[[clarification]]
+name = "apache-tvm-ffi"
+version = "0.1.16"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/apache/tvm-ffi/v0.1.16/LICENSE"
+evidence-sha256 = "bb354d8b94589ad8817f2dff029d39a1133d217407f73679d0b0311c980e511f"
+
+[[clarification]]
+name = "llvmlite"
+version = "0.50.0"
+expression = "BSD-2-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/numba/llvmlite/v0.50.0/LICENSE"
+evidence-sha256 = "5d0772f4dc4cb16e6bee2419bfa57c0a129808400e341b87fd9f87cbe6a5963d"
+
+[[clarification]]
+name = "loguru"
+version = "0.8.0"
+expression = "MIT"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/Delgan/loguru/0.8.0/LICENSE"
+evidence-sha256 = "b35d026cc7aca9d5859a02eb87ddf7a386a24c986838651bd1f283f94e003327"
+
+[[clarification]]
+name = "numba"
+version = "0.68.1"
+expression = "BSD-2-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/numba/numba/0.68.1/LICENSE"
+evidence-sha256 = "3a70e0a21cad03147246f6363d07bf76fae216c72779707f4ae5db06bcacf067"
+
+[[clarification]]
+name = "numpy"
+version = "2.3.5"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/numpy/numpy/v2.3.5/LICENSE.txt"
+evidence-sha256 = "1be1df33863f97a7bc1c4d67980bd6c69c9a6fef0a5ee76e6ad6cb91e56e8491"
+
+[[clarification]]
+name = "scipy"
+version = "1.18.1"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/scipy/scipy/v1.18.1/LICENSE.txt"
+evidence-sha256 = "221e59f5e910fd7f94e44f0dac77436a11338c285c6346232e4a850a50da0e94"
+
+[[clarification]]
+name = "torchvision"
+version = "0.29.2+cpu"
+expression = "BSD-3-Clause"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/pytorch/vision/v0.29.2/LICENSE"
+evidence-sha256 = "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d"
+
+[[clarification]]
+name = "transformers"
+version = "5.14.1"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/transformers/v5.14.1/LICENSE"
+evidence-sha256 = "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+
+[[clarification]]
+name = "transformers"
+version = "5.19.0"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/transformers/v5.19.0/LICENSE"
+evidence-sha256 = "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+
+[[clarification]]
+name = "transformers"
+version = "5.24.1"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/transformers/v5.24.1/LICENSE"
+evidence-sha256 = "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+
+[[clarification]]
+name = "transformers"
+version = "5.27.1"
+expression = "Apache-2.0"
+scope = "environment"
+evidence-url = "https://raw.githubusercontent.com/huggingface/transformers/v5.27.1/LICENSE"
+evidence-sha256 = "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
