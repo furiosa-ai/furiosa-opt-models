@@ -211,6 +211,7 @@ mod tests {
     use crate::modules::elementwise::{Add, Multiply};
     use crate::modules::indexing::Store;
     use crate::primitives::hardware::layout::Sixteen;
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::live::tests::origins;
     use crate::tensor::live::{Live, Rows};
     use crate::tensor::scalar::Value;
@@ -233,9 +234,18 @@ mod tests {
         live: &Value,
     ) -> HbmTensor<bf16, m![1], m![Envelope, Features]> {
         let tiles = Live::<(), Envelope>::read(live);
-        let gate: Live<Spread<Features, Envelope>, Envelope> =
-            tiles.with(gate.to_dm(&mut device.tdma));
-        let up: Live<Spread<Features, Envelope>, Envelope> = tiles.with(up.to_dm(&mut device.tdma));
+        let gate = tiles.with(contramap::<
+            Spread<Features, Envelope>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, gate));
+        let up = tiles.with(contramap::<
+            Spread<Features, Envelope>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, up));
         let active = Silu.forward(&mut *device, &gate);
         let product = Multiply.forward(&mut *device, (&active, &up));
         Store.forward(device, &product)
@@ -303,9 +313,18 @@ mod tests {
     ) -> HbmTensor<bf16, m![1], m![Sixteen, Features]> {
         let live = Live::<(), Sixteen>::all()
             .subrange(start.extent::<m![Sixteen]>(), rows.extent::<m![Sixteen]>());
-        let gate: Live<Spread<Features, Sixteen>, Sixteen> =
-            live.with(gate.to_dm(&mut device.tdma));
-        let up: Live<Spread<Features, Sixteen>, Sixteen> = live.with(up.to_dm(&mut device.tdma));
+        let gate = live.with(contramap::<
+            Spread<Features, Sixteen>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, gate));
+        let up = live.with(contramap::<
+            Spread<Features, Sixteen>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, up));
         let active = Silu.forward(&mut *device, &gate);
         let product = Multiply.forward(&mut *device, (&active, &up));
         let sum = Add.forward(&mut *device, (&product, &up));

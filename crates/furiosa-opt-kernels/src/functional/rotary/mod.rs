@@ -1445,6 +1445,7 @@ mod tests {
     use super::Chip;
     use crate::functional::attention::tests::Head;
     use crate::primitives::hardware::layout::Single;
+    use crate::primitives::{Transport, contramap};
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -1452,7 +1453,6 @@ mod tests {
     mod live_heads {
         //! Bounded HBM head normalization and rotary, checked with synthetic inputs and an FP64 oracle.
 
-        use crate::Module;
         use crate::functional::rotary::Rotation;
         use crate::modules::normalization::head::HeadNorm;
         use crate::modules::rotary::Rotary;
@@ -1490,47 +1490,6 @@ mod tests {
         struct Qk {
             query: Norm,
             key: Norm,
-        }
-
-        impl Qk {
-            fn write(
-                &self,
-                device: &mut Device,
-                interval: Live<(), Count>,
-                (query, key, positions): (&Data, &Data, &Positions),
-                (nq, nk, rq, rk): &mut Outputs,
-            ) {
-                crate::functional::attention::full::heads::normalize_live(
-                    device,
-                    interval.with(query),
-                    nq,
-                    &self.query.weight,
-                    &self.query.epsilon,
-                );
-                crate::functional::attention::full::heads::normalize_live(
-                    device,
-                    interval.with(key),
-                    nk,
-                    &self.key.weight,
-                    &self.key.epsilon,
-                );
-                Rotary::<Head, Head, bf16, Chips>::new().write_live(
-                    device,
-                    (interval.with((&*nq, &*nk)), positions),
-                    (rq, rk),
-                );
-            }
-        }
-
-        impl<'a> Module<(Inputs<'a>, &'a mut Outputs)> for Qk {
-            type Output = ();
-
-            fn forward(&self, device: &mut Device, (input, output): (Inputs<'a>, &'a mut Outputs)) {
-                let (query, key, positions, start, count) = input;
-                let interval = Live::<(), Count>::all()
-                    .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
-                self.write(device, interval, (query, key, positions), output);
-            }
         }
 
         struct Oracle {
@@ -1627,7 +1586,29 @@ mod tests {
 
         #[device(chip = 4)]
         fn live_qk(device: &mut Device, module: &Qk, input: Inputs<'_>, output: &mut Outputs) {
-            module.forward(device, (input, output));
+            let (query, key, positions, start, count) = input;
+            let (nq, nk, rq, rk) = output;
+            let interval = Live::<(), Count>::all()
+                .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
+            crate::functional::attention::full::heads::normalize_live(
+                device,
+                interval.with(query),
+                nq,
+                &module.query.weight,
+                &module.query.epsilon,
+            );
+            crate::functional::attention::full::heads::normalize_live(
+                device,
+                interval.with(key),
+                nk,
+                &module.key.weight,
+                &module.key.epsilon,
+            );
+            Rotary::<Head, Head, bf16, Chips>::new().write_live(
+                device,
+                (interval.with((&*nq, &*nk)), positions),
+                (rq, rk),
+            );
         }
 
         // Independent piecewise permutation, rather than calling the production pairing helper.
@@ -1927,9 +1908,7 @@ mod tests {
         rotation: &super::Rotation<R>,
     ) -> HbmTensor<bf16, Chip, m![Groups, D]> {
         let mut copied = HbmTensor::new();
-        input
-            .view()
-            .to_hbm_view(&mut device.tdma, copied.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(device, (input.view(), copied.view_mut()));
         super::rotate_rows::<D, R, _, _, _>(device, copied, rotation)
     }
 

@@ -339,6 +339,7 @@ mod tests {
     use crate::functional::normalization::{Blocked, RowMajor};
     use crate::modules::language::Embedding;
     use crate::primitives::hardware::layout::{Eight, Packets, Single, Sixteen};
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
@@ -366,9 +367,8 @@ mod tests {
         ids: &Ids<Rows>,
         output: &mut HbmTensor<bf16, m![1], RowMajor<Hidden, Rows>>,
     ) {
-        Module::forward(embedding, &mut *device, ids)
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let rows = Module::forward(embedding, &mut *device, ids);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));
     }
 
     async fn embedding<Vocabulary: AxisName, Hidden: AxisName>(
@@ -451,9 +451,8 @@ mod tests {
         ids: &Ids<Rows, Two>,
         output: &mut HbmTensor<bf16, Two, RowMajor<Hidden, Rows>>,
     ) {
-        Module::forward(embedding, &mut *device, ids)
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let rows = Module::forward(embedding, &mut *device, ids);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));
     }
 
     /// On two chips each holding the table and the ids, each chip gathers the rows one chip does.
@@ -634,13 +633,12 @@ mod tests {
         rows: &Value,
         ids: &Ids<Sixteen>,
     ) -> HbmTensor<bf16, Chip, RowMajor<Hidden, Sixteen>> {
-        Module::forward(
+        let gathered = Module::forward(
             &embedding,
             &mut *device,
             (ids, Live::<(), Sixteen>::read(rows)),
-        )
-        .value()
-        .to_hbm(&mut device.tdma)
+        );
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, gathered.value())
     }
 
     /// The live tokens of a partial launch, one whole row group and part of the next, each copy

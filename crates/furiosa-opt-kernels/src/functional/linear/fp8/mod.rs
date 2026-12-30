@@ -336,12 +336,9 @@ mod tests {
         live: &Value,
         input: &HbmTensor<bf16, Chip, RowMajor<I, Sixteen>>,
     ) -> HbmTensor<bf16, Chip, RowMajor<O, Sixteen>> {
-        let value = input.to_dm(&mut device.tdma);
-        let input: Live<Spread<I, Sixteen>, Sixteen> = Live::<(), Sixteen>::read(live).with(value);
-        affine
-            .forward(&mut *device, &input)
-            .value()
-            .to_hbm(&mut device.tdma)
+        let value = contramap::<Spread<I, Sixteen>, { Transport::Tdma }, (), _>(device, input);
+        let output = affine.forward(&mut *device, &Live::<(), Sixteen>::read(live).with(value));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, output.value())
     }
 
     /// Every live row is the FP32 sum of its products with the BF16 coefficients each output row

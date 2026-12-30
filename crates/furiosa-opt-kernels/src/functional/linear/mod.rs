@@ -41,6 +41,7 @@ pub(crate) mod tests {
     use crate::functional::normalization::tests::{blocked, random as values};
     use crate::modules::linear::Linear;
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
@@ -210,13 +211,15 @@ pub(crate) mod tests {
         dense: &modules::linear::Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>,
         input: &Rows<In, Out, R>,
     ) -> Projected<Out, R> {
-        let value: DmTensor<bf16, Chip, m![2], m![1 # 256], m![R, In]> =
-            input.to_dm(&mut device.tdma);
+        let value = contramap::<
+            DmTensor<bf16, Chip, m![2], m![1 # 256], m![R, In]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, input);
         let input = Live::<(), R>::read(rows).with(value);
-        dense
-            .forward(&mut *device, &input)
-            .value()
-            .to_hbm(&mut device.tdma)
+        let output = dense.forward(&mut *device, &input);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, output.value())
     }
 
     /// `Count` rows through the fused projection give what the host computes for each, and what

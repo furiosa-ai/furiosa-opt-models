@@ -28,6 +28,7 @@ mod tests {
     use crate::functional::normalization::tests::{random, residual};
     use crate::modules::normalization::RmsNorm;
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::Parameter;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
@@ -102,11 +103,14 @@ mod tests {
         input: &Rows<Width, Count>,
         output: &mut Rows<Width, Count>,
     ) {
-        let input: crate::functional::normalization::Spread<Width, Count> =
-            input.to_dm(&mut device.tdma);
-        norm.forward(&mut *device, &input)
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let input = contramap::<
+            crate::functional::normalization::Spread<Width, Count>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, input);
+        let rows = norm.forward(&mut *device, &input);
+        contramap::<_, { Transport::Tdma }, (), _>(device, (rows.view(), output.view_mut()));
     }
 
     /// Against the definition on the host, per row. The small scale shrinks the mean square to
@@ -163,11 +167,15 @@ mod tests {
         norm: &RmsNorm<H>,
         input: &HbmTensor<bf16, Chip, m![Sixteen, Kv, Group, H]>,
     ) -> HbmTensor<bf16, Chip, m![Sixteen, Kv, Group, H]> {
-        let input: Heads<Sixteen, Kv, Group, H> = input.to_dm(&mut device.tdma);
-        let gain = norm.weight.tensor.to_dm(&mut device.tdma);
-        RmsNorm::<H, { super::EPSILON }, Chip, ()>::new(())
-            .forward(&mut *device, (&input, &gain))
-            .to_hbm(&mut device.tdma)
+        let input =
+            contramap::<Heads<Sixteen, Kv, Group, H>, { Transport::Tdma }, (), _>(device, input);
+        let gain = contramap::<DmTensor<_, _, _, _, _>, { Transport::Tdma }, (), _>(
+            device,
+            &norm.weight.tensor,
+        );
+        let rows = RmsNorm::<H, { super::EPSILON }, Chip, ()>::new(())
+            .forward(&mut *device, (&input, &gain));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &rows)
     }
 
     /// Every `H`-wide head row of `Group` heads for each of `Kv` key/value heads, in the slices a projection writes them

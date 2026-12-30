@@ -353,7 +353,7 @@ mod tests {
             heads: PhantomData::<(H, G, Head)>,
             scale: items::SCALE,
         };
-        let heads: Heads<R, H, G, Head> = query.to_dm(&mut device.tdma);
+        let heads = contramap::<Heads<R, H, G, Head>, { Transport::Tdma }, (), _>(device, query);
         let query = context.items().with(heads);
         let output = Module::forward(
             &attention,
@@ -367,10 +367,10 @@ mod tests {
                 &context,
             ),
         );
-        output
-            .value()
-            .view()
-            .to_hbm_view(&mut device.tdma, attended.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (output.value().view(), attended.view_mut()),
+        );
     }
 
     #[device(chip = 1)]
@@ -387,13 +387,14 @@ mod tests {
             F32<SCALE>,
             { Strategy::Windows },
         >::default();
-        let heads: Heads<R, KvHeads, G, Head> = query.to_dm(&mut device.tdma);
+        let heads =
+            contramap::<Heads<R, KvHeads, G, Head>, { Transport::Tdma }, (), _>(device, query);
         let query = Live::<(), R>::read(live).with(heads);
         let output = Module::forward(&attention, &mut *device, (&query, &*pool, pages));
-        output
-            .value()
-            .view()
-            .to_hbm_view(&mut device.tdma, attended.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(
+            device,
+            (output.value().view(), attended.view_mut()),
+        );
     }
 
     /// Rows of `lengths` keys of `firsts`' pool as the windowed leaf reads them, in `R`'s rows:

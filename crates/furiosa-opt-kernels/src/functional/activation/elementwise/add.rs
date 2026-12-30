@@ -305,6 +305,7 @@ mod tests {
     use crate::modules::diffusion::gated;
     use crate::modules::elementwise::Add;
     use crate::primitives::hardware::layout::{Eight, Single};
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::Chip;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
@@ -324,11 +325,10 @@ mod tests {
     /// The DM-resident add, round-tripped through HBM so the host can read it.
     #[device(chip = 1)]
     fn summed(device: &mut Device, lhs: &Rows, rhs: &Rows, output: &mut Rows) {
-        let lhs: Spread<Pinned, Eight> = lhs.to_dm(&mut device.tdma);
-        let rhs: Spread<Pinned, Eight> = rhs.to_dm(&mut device.tdma);
-        Add.forward(&mut *device, (&lhs, &rhs))
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let lhs = contramap::<Spread<Pinned, Eight>, { Transport::Tdma }, (), _>(device, lhs);
+        let rhs = contramap::<Spread<Pinned, Eight>, { Transport::Tdma }, (), _>(device, rhs);
+        let sum = Add.forward(&mut *device, (&lhs, &rhs));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (sum.view(), output.view_mut()));
     }
     // --8<-- [end:summed]
 

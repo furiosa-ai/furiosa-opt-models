@@ -106,6 +106,7 @@ mod tests {
     use crate::functional::linear::Groups;
     use crate::functional::normalization::Spread;
     use crate::modules::activation::Silu;
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::Chip;
     use crate::tensor::live::tests::count;
     use crate::tensor::live::{Live, Rows};
@@ -145,11 +146,9 @@ mod tests {
     where
         Bf16<H, I>: for<'x> Module<&'x Live<Spread<H, R>, R>, Output = Live<Spread<H, R>, R>>,
     {
-        let value = input.to_dm(&mut device.tdma);
-        let input: Live<Spread<H, R>, R> = Live::<(), R>::read(rows).with(value);
-        mlp.forward(&mut *device, &input)
-            .value()
-            .to_hbm(&mut device.tdma)
+        let value = contramap::<Spread<H, R>, { Transport::Tdma }, (), _>(device, input);
+        let output = mlp.forward(&mut *device, &Live::<(), R>::read(rows).with(value));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, output.value())
     }
 
     /// Every live row gives the oracle's row, at every row live, at a partial last group and at

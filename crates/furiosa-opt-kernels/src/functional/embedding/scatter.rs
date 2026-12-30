@@ -884,7 +884,7 @@ mod tests {
         rows: &Value,
         input: &HbmTensor<bf16, Chip, m![R, Width]>,
     ) -> HiddenRows<Chip, Width, R> {
-        let input: Spread<Width, R> = input.to_dm(&mut device.tdma);
+        let input = contramap::<Spread<Width, R>, { Transport::Tdma }, (), _>(device, input);
         Store.forward(device, (&input, Live::<(), R>::read(rows)))
     }
 
@@ -948,8 +948,12 @@ mod tests {
         rows: &Value,
         token: &HbmTensor<bf16, Chip, m![KvHeads, R, KeyValue, Head]>,
     ) {
-        let token: DmTensor<bf16, Chip, m![1 # 2], m![KvHeads, 1 # 32], m![R, KeyValue, Head]> =
-            token.to_dm(&mut device.tdma);
+        let token = contramap::<
+            DmTensor<bf16, Chip, m![1 # 2], m![KvHeads, 1 # 32], m![R, KeyValue, Head]>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, token);
         Scatter.forward(device, (blocks, (slot, Live::<(), R>::read(rows)), &token));
     }
 
@@ -962,8 +966,10 @@ mod tests {
         key: &HbmTensor<bf16, Chip, m![R, KvHeads, Head]>,
         value: &HbmTensor<bf16, Chip, m![R, KvHeads, Head]>,
     ) {
-        let key: Heads<R, KvHeads, Single, Head> = key.to_dm(&mut device.tdma);
-        let value: Heads<R, KvHeads, Single, Head> = value.to_dm(&mut device.tdma);
+        let key =
+            contramap::<Heads<R, KvHeads, Single, Head>, { Transport::Tdma }, (), _>(device, key);
+        let value =
+            contramap::<Heads<R, KvHeads, Single, Head>, { Transport::Tdma }, (), _>(device, value);
         Scatter.forward(
             device,
             (blocks, (slot, Live::<(), R>::read(rows)), (&key, &value)),

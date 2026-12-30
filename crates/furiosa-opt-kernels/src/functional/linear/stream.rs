@@ -540,8 +540,9 @@ mod tests {
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> HbmTensor<f32, Chip, m![R, V]> {
-        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let input = contramap::<Spread<H, R>, { Transport::Tdma }, (), _>(device, input);
+        let bias =
+            contramap::<Columns<H, V, f32>, { Transport::Tdma }, (), _>(device, head.bias.view());
         let mut scores = HbmTensor::new();
         Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
         scores

@@ -1374,6 +1374,7 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::Attention;
     use crate::primitives::hardware::layout::Single;
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::live::Live;
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
@@ -1413,10 +1414,8 @@ mod tests {
             { Strategy::Items },
             { Flash::SinglePass },
         >::default()
-        .forward(device, (query, key, value, (visible, keys)));
-        result
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        .forward(&mut *device, (query, key, value, (visible, keys)));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (result.view(), output.view_mut()));
     }
 
     #[device(chip = 1)]

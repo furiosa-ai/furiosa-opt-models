@@ -196,7 +196,12 @@ where
     type Output = Live<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
 
     fn forward(&self, device: &mut Device, input: &Live<Rows<R, W, C>, R, T>) -> Self::Output {
-        input.with(normalize(device, self, input.value(), &input.with(())))
+        input.with(normalize(
+            device,
+            |device, rows| self.forward(device, rows),
+            input.value(),
+            &input.with(()),
+        ))
     }
 }
 

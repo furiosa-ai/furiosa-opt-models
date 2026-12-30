@@ -133,6 +133,7 @@ pub(crate) fn rotate_normalized_heads<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::normalization::panels::row_heads;
     use crate::modules::normalization::UnitRmsNorm;
     use crate::tensor::Parameter;
@@ -150,7 +151,7 @@ mod tests {
         norm: &Norm,
         rotation: &Rotation<Head, Chip, Panel>,
     ) -> HbmTensor<bf16, Chip, m![Panel, Heads, Head]> {
-        let normalized = row_heads(device, norm, input, 0);
+        let normalized = row_heads(device, |device, rows| norm.forward(device, rows), input, 0);
         rotate_normalized_heads(device, &normalized, rotation)
     }
 

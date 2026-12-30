@@ -1,7 +1,6 @@
 //! Apply a row norm at the projection's panel or head layout.
 
 use super::{Blocked, Chunk, Element, Spread};
-use crate::Module;
 use crate::functional::linear::panels::{Count, FeaturePanels, read, read_heads};
 use crate::functional::rotary::NormalizedHeads;
 use crate::primitives::{Transport, contramap};
@@ -20,7 +19,7 @@ type NormPanel<W, T, C> = Spread<W, T, C>;
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
 pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
-    norm: &impl for<'a> Module<&'a NormPanel<W, T, C>, Output = NormPanel<W, T, C>>,
+    mut norm: impl FnMut(&mut Device, &NormPanel<W, T, C>) -> NormPanel<W, T, C>,
     input: &Rows<R, W, C>,
     work: &Live<(), R, T>,
 ) -> FeaturePanels<W, Chunk<W>, R, T, C> {
@@ -28,7 +27,7 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     for panel in 0..work.blocks() {
         let rows = read::<R, T, _, _, _>(input, panel);
         let rows = contramap::<NormPanel<W, T, C>, { Transport::Tdma }, (), _>(device, &rows);
-        let normalized = norm.forward(device, &rows);
+        let normalized = norm(device, &rows);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -45,7 +44,7 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
 /// Normalize a panel whose feature blocks already hold all rows for one head.
 pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
     input: &ProjectedHeads<R, Heads, H, T, C>,
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
@@ -68,7 +67,7 @@ pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisNa
 /// Normalize a panel whose rows hold consecutive heads in head order.
 pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
     input: &HbmTensor<bf16, C, m![R, Heads, H]>,
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
@@ -86,13 +85,13 @@ pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, 
 /// A panel's heads as rows, each normalized alone by `norm`.
 pub(crate) fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    mut norm: impl FnMut(&mut Device, &NormPanel<H, T, C>) -> NormPanel<H, T, C>,
     mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
 ) -> NormalizedHeads<Heads, T, H, C> {
     let mut output = NormalizedHeads::<Heads, T, H, C>::new();
     for at in 0..Heads::SIZE {
         let rows = read(device, at);
-        let normalized = norm.forward(device, &rows);
+        let normalized = norm(device, &rows);
         contramap::<_, { Transport::Tdma }, (), _>(
             device,
             (
@@ -109,6 +108,7 @@ pub(crate) fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Module;
     use crate::functional::linear::panels::FeatureBlock;
     use crate::functional::linear::rows::panels::blocked;
     use crate::functional::normalization::EPSILON;
@@ -150,7 +150,9 @@ mod tests {
             work.with(panels),
         )
         .into_value();
-        blocked_heads(device, norm, &heads, 1).to_hbm(&mut device.tdma)
+        let normalized =
+            blocked_heads(device, |device, rows| norm.forward(device, rows), &heads, 1);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &normalized)
     }
 
     #[tokio::test(flavor = "current_thread")]

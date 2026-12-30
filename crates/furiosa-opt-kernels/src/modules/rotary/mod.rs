@@ -62,8 +62,18 @@ where
         let mut rotated_q = HbmTensor::<bf16, Chips, m![R, QueryHeads, Head]>::new();
         let mut rotated_k = HbmTensor::<bf16, Chips, m![R, KvHeads, Head]>::new();
         for panel in 0..work.blocks() {
-            let q = blocked_heads(device, query.norm(), query.value(), panel);
-            let k = row_heads(device, key.norm(), key.value(), panel);
+            let q = blocked_heads(
+                device,
+                |device, rows| query.norm().forward(device, rows),
+                query.value(),
+                panel,
+            );
+            let k = row_heads(
+                device,
+                |device, rows| key.norm().forward(device, rows),
+                key.value(),
+                panel,
+            );
             let rotation = Rotation {
                 low: panels::read::<R, T, _, _, _>(&table.0, panel),
                 high: panels::read::<R, T, _, _, _>(&table.1, panel),

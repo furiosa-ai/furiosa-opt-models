@@ -324,10 +324,9 @@ mod tests {
         head: &Greedy<Hidden, V>,
         input: &HbmTensor<bf16, Chip, m![R, Hidden]>,
     ) -> HbmTensor<i32, Chip, m![R]> {
-        let input: Spread<Hidden, R> = input.to_dm(&mut device.tdma);
-        head.to_dm(&mut *device)
-            .forward(&mut *device, &input)
-            .to_hbm(&mut device.tdma)
+        let input = contramap::<Spread<Hidden, R>, { Transport::Tdma }, (), _>(device, input);
+        let tokens = head.to_dm(&mut *device).forward(&mut *device, &input);
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, &tokens)
     }
 
     /// Greedy selects each row's first maximum among the checkpoint's tokens across ties and pass

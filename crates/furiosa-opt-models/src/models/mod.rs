@@ -90,6 +90,7 @@ impl AsRef<Self> for Options {
 mod tests {
     use super::forward;
     use furiosa_opt_kernels::Module;
+    use furiosa_opt_kernels::primitives::{Transport, contramap};
     use furiosa_opt_std::prelude::*;
 
     type Scalar = HbmTensor<f32, m![1], m![1]>;
@@ -106,7 +107,7 @@ mod tests {
             device: &mut Device,
             (input, _, _): (&'a Scalar, &'a Scalar, &'a mut Scalar),
         ) -> Scalar {
-            input.to_hbm(&mut device.tdma)
+            contramap::<Self::Output, { Transport::Tdma }, (), _>(device, input)
         }
     }
 

@@ -552,6 +552,7 @@ mod tests {
     use crate::functional::normalization::tests::random;
     use crate::modules::attention::dot_product::windowed::Windowed;
     use crate::primitives::hardware::layout::{Eight, Single, Sixteen};
+    use crate::primitives::{Transport, contramap};
     use crate::tensor::cache::Block;
     use crate::tensor::live::Rows;
     use crate::tensor::live::tests::count;
@@ -590,11 +591,12 @@ mod tests {
         rest: &Value,
         output: &mut Output<Eight>,
     ) {
-        let query: super::Heads<Eight, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
-        attention
-            .forward(&mut *device, (&query, source, bias, rest, Live::all()))
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let query =
+            contramap::<super::Heads<Eight, KvHeads, Groups, Head>, { Transport::Tdma }, (), _>(
+                device, query,
+            );
+        let attended = attention.forward(&mut *device, (&query, source, bias, rest, Live::all()));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), output.view_mut()));
     }
 
     #[device(chip = 1)]
@@ -606,11 +608,13 @@ mod tests {
         rest: &Value,
         output: &mut Output<Single>,
     ) {
-        let query: super::Heads<Single, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
-        Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default()
-            .forward(&mut *device, (&query, source, bias, rest, Live::all()))
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let query =
+            contramap::<super::Heads<Single, KvHeads, Groups, Head>, { Transport::Tdma }, (), _>(
+                device, query,
+            );
+        let attended = Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default()
+            .forward(&mut *device, (&query, source, bias, rest, Live::all()));
+        contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), output.view_mut()));
     }
 
     #[device(chip = 1)]
@@ -627,14 +631,16 @@ mod tests {
             lengths,
         };
         for w in 0..Chunks::SIZE {
-            super::Source::window(&history, &mut *device, w)
-                .view()
-                .to_hbm_view(
-                    &mut device.tdma,
+            let window = super::Source::window(&history, &mut *device, w);
+            contramap::<_, { Transport::Tdma }, (), _>(
+                device,
+                (
+                    window.view(),
                     output.view_mut().tile::<m![Chunks], 1, m![
                         Chunks = 1 #{!} Chunks, Count, Cache, KeyValue, KvHeads, Head
                     ]>(w),
-                );
+                ),
+            );
         }
     }
 
@@ -970,19 +976,22 @@ mod tests {
         (rest, live): (&Value, &Value),
         output: &mut PrefixOutput<Count>,
     ) {
-        let query: super::Heads<Count, KvHeads, PrefixGroups, Head> = query.to_dm(&mut device.tdma);
+        let query = contramap::<
+            super::Heads<Count, KvHeads, PrefixGroups, Head>,
+            { Transport::Tdma },
+            (),
+            _,
+        >(device, query);
         let history = Paged {
             blocks,
             table,
             lengths,
         };
-        Windowed::<KvHeads, PrefixGroups, Head, INVERSE_ROOT>::default()
-            .forward(
-                &mut *device,
-                (&query, &history, bias, rest, Live::<(), Count>::read(live)),
-            )
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        let attended = Windowed::<KvHeads, PrefixGroups, Head, INVERSE_ROOT>::default().forward(
+            &mut *device,
+            (&query, &history, bias, rest, Live::<(), Count>::read(live)),
+        );
+        contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), output.view_mut()));
     }
 
     /// Rows `0..live` of `Count` attend over the prefix of the bank each names, through a
@@ -1316,20 +1325,27 @@ mod tests {
         bias: &Bias<Eight, Single>,
         output: &mut Output<Eight>,
     ) {
-        let chunk: super::Chunk<Eight, KvHeads, Head> = source.to_dm(&mut device.tdma);
-        let query: super::Query<Eight, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
-        let bias: super::Bias<Eight, KvHeads, Groups> = bias.to_dm(&mut device.tdma);
-        <super::Partition<Eight, KvHeads, Groups, Head, INVERSE_ROOT> as Partition>::windows(
-            device,
-            0,
-            |device, _| {
-                super::attend::<Eight, KvHeads, Groups, Head, INVERSE_ROOT>(
-                    device, &query, &chunk, &bias,
-                )
-            },
-        )
-        .view()
-        .to_hbm_view(&mut device.tdma, output.view_mut());
+        let chunk = contramap::<super::Chunk<Eight, KvHeads, Head>, { Transport::Tdma }, (), _>(
+            device, source,
+        );
+        let query =
+            contramap::<super::Query<Eight, KvHeads, Groups, Head>, { Transport::Tdma }, (), _>(
+                device, query,
+            );
+        let bias = contramap::<super::Bias<Eight, KvHeads, Groups>, { Transport::Tdma }, (), _>(
+            device, bias,
+        );
+        let attended =
+            <super::Partition<Eight, KvHeads, Groups, Head, INVERSE_ROOT> as Partition>::windows(
+                &mut *device,
+                0,
+                |device, _| {
+                    super::attend::<Eight, KvHeads, Groups, Head, INVERSE_ROOT>(
+                        device, &query, &chunk, &bias,
+                    )
+                },
+            );
+        contramap::<_, { Transport::Tdma }, (), _>(device, (attended.view(), output.view_mut()));
     }
 
     /// The weights of a row sum to one over the slots its bias admits, so a chunk holding one

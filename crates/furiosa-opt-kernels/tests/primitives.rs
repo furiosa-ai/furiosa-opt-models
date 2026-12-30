@@ -302,10 +302,14 @@ fn packets(device: &mut Device, table: &Table<bf16>) -> Ordered {
         halves,
     );
     // SAFETY: an owner's picks are consecutive rows.
-    let owned: DmTensor<bf16, Chip, Clusters, m![1 # 32, Owner], m![Value]> =
-        unsafe { table.view().reshape::<Chip, m![Owner, Pick, Value]>() }
-            .tile::<m![Pick], 1, m![Owner, Pick = 1 # 8, Value]>(0)
-            .to_dm(&mut device.tdma);
+    let first = unsafe { table.view().reshape::<Chip, m![Owner, Pick, Value]>() }
+        .tile::<m![Pick], 1, m![Owner, Pick = 1 # 8, Value]>(0);
+    let owned = contramap::<
+        DmTensor<bf16, Chip, Clusters, m![1 # 32, Owner], m![Value]>,
+        { Transport::Tdma },
+        (),
+        _,
+    >(device, first);
     let largest = reduce(
         device,
         Reduce::<
@@ -438,7 +442,7 @@ fn words(
         Reduce::<{ ReduceOp::Min }, Dm<i32, m![Row]>, Rows>::words(|x| x.narrow(), |x| x.pad()),
         a.view(),
     );
-    let counts: Dm<i32, m![Step, Lane]> = counts.to_dm(&mut device.tdma);
+    let counts = contramap::<Dm<i32, m![Step, Lane]>, { Transport::Tdma }, (), _>(device, counts);
     let running = scan(device, counts.view());
     (
         packed.to_hbm(&mut device.tdma),
@@ -854,7 +858,7 @@ mod eights {
             Columns<bf16, m![1], m![Value], m![Row]>,
             _,
         >(device, rows.view());
-        let places: Dm<i32, m![Row]> = places.to_dm(&mut device.tdma);
+        let places = contramap::<Dm<i32, m![Row]>, { Transport::Tdma }, (), _>(device, places);
         let repeated: Dm<i32, m![Row, Value]> =
             contramap::<_, { Transport::Te(Tu::Sub) }, Columns<i32, m![1], m![Row], m![Value]>, _>(
                 device,

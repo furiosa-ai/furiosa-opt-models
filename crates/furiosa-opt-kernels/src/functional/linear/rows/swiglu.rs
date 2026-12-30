@@ -55,6 +55,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Projection<'_, I, O, R, Ch
 mod tests {
     use super::super::Passes;
     use super::*;
+    use crate::Module;
     use crate::functional::normalization::EPSILON;
     use crate::functional::normalization::panels::normalize;
     use crate::modules::normalization::UnitRmsNorm;
@@ -84,7 +85,12 @@ mod tests {
             assert!(Passes::<Expansion, Width, Tile>::SIZE > 1);
         }
         let work = Live::<(), Capacity, Tile>::read_blocks(count);
-        let normalized = normalize(device, norm, rows, &work);
+        let normalized = normalize(
+            device,
+            |device, rows| norm.forward(device, rows),
+            rows,
+            &work,
+        );
         let product = super::super::panels::swiglu(device, gate, up, &normalized, &work);
         super::super::panels::linear_from(device, down, &product, &work)
     }

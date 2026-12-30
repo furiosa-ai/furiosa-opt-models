@@ -1362,9 +1362,7 @@ mod tests {
             Live::<(), Envelope>::read(rows).rows(),
         );
         let mut output = RowMajor::new();
-        before
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(device, (before.view(), output.view_mut()));
         weight.forward(&mut *device, (live, input, &mut output));
         output
     }
@@ -1384,9 +1382,7 @@ mod tests {
             Live::<(), Envelope>::read(rows).rows(),
         );
         let mut output = Grouped::new();
-        before
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        contramap::<_, { Transport::Tdma }, (), _>(device, (before.view(), output.view_mut()));
         weight.forward(&mut *device, (live, input, &mut output));
         output
     }

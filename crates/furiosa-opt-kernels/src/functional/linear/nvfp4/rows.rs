@@ -408,12 +408,9 @@ mod tests {
         >,
         input: &Rows<R, I>,
     ) -> Rows<R, O> {
-        let value = input.to_dm(&mut device.tdma);
-        let input: Live<Spread<I, R>, R> = Live::<(), R>::read(rows).with(value);
-        linear
-            .forward(&mut *device, &input)
-            .value()
-            .to_hbm(&mut device.tdma)
+        let value = contramap::<Spread<I, R>, { Transport::Tdma }, (), _>(device, input);
+        let output = linear.forward(&mut *device, &Live::<(), R>::read(rows).with(value));
+        contramap::<HbmTensor<_, _, _>, { Transport::Tdma }, (), _>(device, output.value())
     }
 
     /// `input`'s rows in HBM, rows past `live` NaN, and the count of the live ones.
