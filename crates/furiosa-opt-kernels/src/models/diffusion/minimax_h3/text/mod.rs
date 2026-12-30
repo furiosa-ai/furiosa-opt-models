@@ -13,6 +13,7 @@ use crate::functional::activation::{Silu, swiglu};
 use crate::functional::attention::geometry;
 use crate::functional::attention::gqa::causal::Causal;
 use crate::functional::linear::Blocked;
+use crate::functional::linear::collective::{AllReduce, Part};
 use crate::functional::linear::sharded::Sharded;
 use crate::functional::normalization::{Chunk as NormChunk, PerRow, RmsNorm};
 use crate::functional::rotary::Rotary;
@@ -20,12 +21,11 @@ use crate::functional::shape::Reshape;
 use crate::functional::{embedding, linear};
 use crate::models::decoder;
 pub use crate::models::decoder::{Head, KvHeads};
+use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::language::Backbone;
-use crate::modules::parallel::RowParallel;
 use crate::modules::{attention, transformer};
 use crate::tensor::Parameter;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 use std::fmt;
 
@@ -35,64 +35,57 @@ pub mod request;
 /// The upstream encoder contract reads the first 50 language layers, before final normalization.
 /// The encoder's language body, without final normalization or a vocabulary readout.
 /// Arrays retain independently loadable layers; `N` also permits a one-layer launch.
-pub type Body<P = Parallel<4>, X = Dram, const N: usize = LAYERS> =
-    Backbone<Embedding<P, X>, [Layer<P, X>; N]>;
+pub type Body<X = Dram, const N: usize = LAYERS> = Backbone<Embedding<X>, [Layer<X>; N]>;
 
 /// The complete token table, replicated on the four chips.
-pub type Embedding<P = Parallel<4>, X = Dram> = embedding::Embedding<
+pub type Embedding<X = Dram> = embedding::Embedding<
     Vocabulary,
     Hidden,
-    Chips<P>,
+    Chips,
     Parameter<
         m![Vocabulary, Hidden],
-        Chips<P>,
-        <X as Memory>::Tensor<bf16, Chips<P>, m![Vocabulary, Hidden]>,
+        Chips,
+        <X as Memory>::Tensor<bf16, Chips, m![Vocabulary, Hidden]>,
     >,
 >;
 
 /// One pre-norm Qwen3 encoder layer over a full prompt.
-pub type Layer<P = Parallel<4>, X = Dram> =
-    transformer::PreNorm<Attention<P, X>, Mlp<P, X>, Norm<Hidden, P, X>, Add>;
+pub type Layer<X = Dram> = transformer::PreNorm<Attention<X>, Mlp<X>, Norm<Hidden, X>, Add>;
 
 /// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
-pub type Attention<P = Parallel<4>, X = Dram> = attention::Full<
+pub type Attention<X = Dram> = attention::Full<
     attention::Positioned<
         DeferredQkv<
             attention::NormalizedQkv<
                 attention::Projection<
-                    BlockedHeads<QueryWidth, Queries, P, X>,
-                    Heads<KvWidth, KvHeads, P, X>,
-                    Heads<KvWidth, KvHeads, P, X>,
+                    BlockedHeads<QueryWidth, Queries, X>,
+                    Heads<KvWidth, KvHeads, X>,
+                    Heads<KvWidth, KvHeads, X>,
                 >,
-                PerRow<Norm<Head, P, X>>,
-                PerRow<Norm<Head, P, X>>,
+                PerRow<Norm<Head, X>>,
+                PerRow<Norm<Head, X>>,
             >,
         >,
-        Rotary<Head, Head, bf16, Chips<P>>,
+        Rotary<Head, Head, bf16, Chips>,
     >,
-    Causal<Chips<P>, request::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
-    RowParallel<Affine<Local<P, QueryWidth>, Hidden, QueryWidth, Hidden, P, X>, P>,
+    Causal<Chips, request::ChunkRows, Local<KvHeads>, Groups, Head, SCALE>,
+    Summed<Affine<Local<QueryWidth>, Hidden, QueryWidth, Hidden, X>>,
 >;
 
 /// The checkpoint's separate gate/up matrices, BF16 SiLU/product, then a summed down projection.
-pub type Mlp<P = Parallel<4>, X = Dram> = decoder::FeedForward<
-    Affine<Hidden, Local<P, Intermediate>, Hidden, Intermediate, P, X>,
+pub type Mlp<X = Dram> = decoder::FeedForward<
+    Affine<Hidden, Local<Intermediate>, Hidden, Intermediate, X>,
     Silu,
-    RowParallel<Affine<Local<P, Intermediate>, Hidden, Intermediate, Hidden, P, X>, P>,
+    Summed<Affine<Local<Intermediate>, Hidden, Intermediate, Hidden, X>>,
 >;
 
 /// A chip's `In` inputs projected to its `Out` outputs, their weight stored over the whole axes.
-type Affine<In, Out, WholeIn, WholeOut, P, X> =
-    linear::Affine<Sharded<In, Out, WholeIn, WholeOut, Chips<P>, X>, ()>;
+type Affine<In, Out, WholeIn, WholeOut, X> =
+    linear::Affine<Sharded<In, Out, WholeIn, WholeOut, Chips, X>, ()>;
 
-type Chips<P> = <P as Parallelism>::Chip;
-type Local<P, W> = <P as Parallelism>::Local<W>;
-type Norm<W, P, X> = RmsNorm<
-    W,
-    EPSILON,
-    Chips<P>,
-    Parameter<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
->;
+type Local<W> = Part<W, 4>;
+type Norm<W, X> =
+    RmsNorm<W, EPSILON, Chips, Parameter<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>>;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
 #[derive(Debug, DeviceSend, Transfer)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
@@ -105,6 +98,24 @@ where
 
     fn forward(&self, device: &mut Device, hidden: &X) -> O {
         self.0.forward(device, (hidden,))
+    }
+}
+
+/// The chips' partial products of a projection of their inputs, summed on every chip.
+#[derive(DeviceSend, Transfer)]
+#[transfer(flatten)]
+pub struct Summed<L>(pub L);
+
+impl<I, O, Y, L> Module<I> for Summed<L>
+where
+    L: Module<I, Output = O>,
+    AllReduce<4>: Module<O, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(&self, device: &mut Device, input: I) -> Y {
+        let partial = self.0.forward(&mut *device, input);
+        AllReduce::<4>.forward(device, partial)
     }
 }
 
@@ -138,13 +149,13 @@ where
     }
 }
 
-type BlockedHeads<Width, Count, P, X> = BlockedHeadProjection<
-    Blocked<Affine<Hidden, Local<P, Width>, Hidden, Width, P, X>, NormChunk<Head>>,
-    decoder::HeadView<Local<P, Count>, Head>,
+type BlockedHeads<Width, Count, X> = BlockedHeadProjection<
+    Blocked<Affine<Hidden, Local<Width>, Hidden, Width, X>, NormChunk<Head>>,
+    decoder::HeadView<Local<Count>, Head>,
 >;
-type Heads<Width, Count, P, X> = decoder::ProjectedHeads<
-    Affine<Hidden, Local<P, Width>, Hidden, Width, P, X>,
-    decoder::HeadView<Local<P, Count>, Head>,
+type Heads<Width, Count, X> = decoder::ProjectedHeads<
+    Affine<Hidden, Local<Width>, Hidden, Width, X>,
+    decoder::HeadView<Local<Count>, Head>,
 >;
 
 pub type Hidden = geometry::Hidden<5120>;

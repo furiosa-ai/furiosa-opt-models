@@ -6,7 +6,7 @@
 //! - Probabilities and the weighted sums are FP32, a sum in choice order; a BF16 sum rounds once.
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
-use crate::functional::linear::collective::AllReduce;
+use crate::functional::linear::collective::{AllReduce, ChipMap};
 use crate::functional::linear::experts::{Indices, Rows};
 use crate::functional::normalization::{Chunk, FeatureSlices};
 use crate::functional::scalar;
@@ -16,7 +16,6 @@ use crate::primitives::reduce::{Along, Down};
 use crate::primitives::{Map, Monoid, Transport, contramap, map};
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
-use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::{Module, primitives};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -267,24 +266,10 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normaliz
 }
 
 /// Sum each row's selected expert rows weighted by their FP32 probabilities, in FP32 in choice
-/// order, rounded once to BF16. The selections spread over the chips of `P`, each chip's rows -0 for
+/// order, rounded once to BF16. The selections spread over `N` chips, each chip's rows -0 for
 /// the others' experts: the chips' rows add first, exactly, so every chip folds one chip's rows.
-#[derive(DeviceSend, Transfer)]
-pub struct Reduce<P = Parallel<1>>(pub PhantomData<P>);
-
-impl<P> Clone for Reduce<P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P> Copy for Reduce<P> {}
-
-impl<P> Default for Reduce<P> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct Reduce<const N: usize = 1>;
 
 /// Every row's selections, row after row.
 #[derive(Clone, Debug)]
@@ -295,33 +280,39 @@ impl<R: AxisName, K: AxisName> AxisName for Selections<R, K> {
     const SIZE: usize = R::SIZE * K::SIZE;
 }
 
-impl<R: AxisName, K: AxisName, W: AxisName, P: Parallelism>
-    Module<(&Rows<R, K, W, P::Chip>, &Probabilities<R, K, P::Chip>)> for Reduce<P>
-where
-    AllReduce<P>: Module<
-            HbmTensor<bf16, P::Chip, m![{ Symbol<Selections<R, K>> }, W]>,
-            Output = HbmTensor<bf16, P::Chip, m![{ Symbol<Selections<R, K>> }, W]>,
-        >,
+impl<R: AxisName, K: AxisName, W: AxisName>
+    Module<(&Rows<R, K, W, m![1]>, &Probabilities<R, K, m![1]>)> for Reduce<1>
 {
-    type Output = HbmTensor<bf16, P::Chip, m![R, W]>;
+    type Output = HbmTensor<bf16, m![1], m![R, W]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (rows, probabilities): (&Rows<R, K, W, P::Chip>, &Probabilities<R, K, P::Chip>),
+        (rows, probabilities): (&Rows<R, K, W, m![1]>, &Probabilities<R, K, m![1]>),
     ) -> Self::Output {
-        type C<P> = <P as Parallelism>::Chip;
-        type Flat<R, K> = Symbol<Selections<R, K>>;
-        if const { <P::Chip as M>::SIZE > 1 } {
-            // A selection's row is nonzero on one chip, so the chips' rows add exactly.
-            // SAFETY: the rows' selections in order; every cell keeps its address.
-            let flat: HbmTensor<bf16, C<P>, m![{ Flat<R, K> }, W]> = unsafe { rows.view().alias() };
-            let flat = AllReduce::<P>::default().forward(&mut *device, flat);
-            // SAFETY: as above, back to the rows' selections.
-            let rows: Rows<R, K, W, C<P>> = unsafe { flat.view().alias() };
-            return fold(device, &rows, probabilities);
-        }
         fold(device, rows, probabilities)
+    }
+}
+
+impl<R: AxisName, K: AxisName, W: AxisName, const N: usize>
+    Module<(&Rows<R, K, W, ChipMap<N>>, &Probabilities<R, K, ChipMap<N>>)> for Reduce<N>
+{
+    type Output = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, probabilities): (&Rows<R, K, W, ChipMap<N>>, &Probabilities<R, K, ChipMap<N>>),
+    ) -> Self::Output {
+        type Flat<R, K> = Symbol<Selections<R, K>>;
+        // A selection's row is nonzero on one chip, so the chips' rows add exactly.
+        // SAFETY: the rows' selections in order; every cell keeps its address.
+        let flat: HbmTensor<bf16, ChipMap<N>, m![{ Flat<R, K> }, W]> =
+            unsafe { rows.view().alias() };
+        let flat = AllReduce::<N>.forward(&mut *device, flat);
+        // SAFETY: as above, back to the rows' selections.
+        let rows: Rows<R, K, W, ChipMap<N>> = unsafe { flat.view().alias() };
+        fold(device, &rows, probabilities)
     }
 }
 
@@ -428,7 +419,7 @@ mod tests {
         Bank<Wide, Model, L, C>,
     >;
 
-    type Chips<const N: usize> = <Parallel<N> as Parallelism>::Chip;
+    type Chips<const N: usize> = ChipMap<N>;
 
     /// The block's host values: every expert's gate, up and down matrices, the logits and the rows.
     struct Values {
@@ -494,7 +485,7 @@ mod tests {
         rows: &super::Rows<Rows, Selected, Hidden>,
         probabilities: &Probabilities<Rows, Selected>,
     ) -> HbmTensor<bf16, Chip, m![Rows, Hidden]> {
-        Reduce::<Parallel<1>>::default().forward(device, (rows, probabilities))
+        Reduce::<1>.forward(device, (rows, probabilities))
     }
 
     /// Row `row`'s logits: random rows, and rows whose largest logits tie, of either sign and
@@ -668,24 +659,27 @@ mod tests {
 
     // # Expert parallelism
 
-    /// A MoE block of `L` experts a chip on the chips of `P`: route, project, weight and sum.
-    fn block<const L: usize, P: Parallelism>(
+    /// A MoE block of `L` experts a chip on the `N` chips of `C`: route, project, weight and sum.
+    fn block<const L: usize, const N: usize, C: M>(
         device: &mut Device,
-        router: &TopK<Total, Picked, P::Chip>,
-        mlp: &Mlp<L, P::Chip>,
-        logits: &HbmTensor<bf16, P::Chip, m![Eight, Total]>,
-        input: &HbmTensor<bf16, P::Chip, m![Eight, Model]>,
-    ) -> HbmTensor<bf16, P::Chip, m![Eight, Model]>
+        router: &TopK<Total, Picked, C>,
+        mlp: &Mlp<L, C>,
+        logits: &HbmTensor<bf16, C, m![Eight, Total]>,
+        input: &HbmTensor<bf16, C, m![Eight, Model]>,
+    ) -> HbmTensor<bf16, C, m![Eight, Model]>
     where
-        AllReduce<P>: Module<
-                HbmTensor<bf16, P::Chip, m![{ Symbol<Selections<Eight, Picked>> }, Model]>,
-                Output = HbmTensor<bf16, P::Chip, m![{ Symbol<Selections<Eight, Picked>> }, Model]>,
+        Reduce<N>: for<'x> Module<
+                (
+                    &'x super::Rows<Eight, Picked, Model, C>,
+                    &'x Probabilities<Eight, Picked, C>,
+                ),
+                Output = HbmTensor<bf16, C, m![Eight, Model]>,
             >,
     {
         let (indices, probabilities) = router.forward(&mut *device, logits);
         let probabilities = Normalize.forward(&mut *device, probabilities);
         let rows = mlp.forward(&mut *device, (input, &indices));
-        Reduce::<P>::default().forward(device, (&rows, &probabilities))
+        Reduce::<N>.forward(device, (&rows, &probabilities))
     }
 
     #[device(chip = 1)]
@@ -696,7 +690,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chip, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chip, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chip, m![Eight, Model]> {
-        block::<8, Parallel<1>>(device, router, mlp, logits, input)
+        block::<8, 1, _>(device, router, mlp, logits, input)
     }
 
     #[device(chip = 2)]
@@ -707,7 +701,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chips<2>, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chips<2>, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chips<2>, m![Eight, Model]> {
-        block::<4, Parallel<2>>(device, router, mlp, logits, input)
+        block::<4, 2, _>(device, router, mlp, logits, input)
     }
 
     #[device(chip = 4)]
@@ -718,7 +712,7 @@ mod tests {
         logits: &HbmTensor<bf16, Chips<4>, m![Eight, Total]>,
         input: &HbmTensor<bf16, Chips<4>, m![Eight, Model]>,
     ) -> HbmTensor<bf16, Chips<4>, m![Eight, Model]> {
-        block::<2, Parallel<4>>(device, router, mlp, logits, input)
+        block::<2, 4, _>(device, router, mlp, logits, input)
     }
 
     /// `values` on every chip of `C`, a copy each.
@@ -832,7 +826,7 @@ mod tests {
         rows: &super::Rows<Eight, Picked, Model, Chips<2>>,
         probabilities: &Probabilities<Eight, Picked, Chips<2>>,
     ) -> HbmTensor<bf16, Chips<2>, m![Eight, Model]> {
-        Reduce::<Parallel<2>>::default().forward(device, (rows, probabilities))
+        Reduce::<2>.forward(device, (rows, probabilities))
     }
 
     /// A split set's weighted rows fold on every chip in choice order, as one chip folds them, where

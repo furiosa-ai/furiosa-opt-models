@@ -11,7 +11,6 @@ pub mod feedforward;
 pub mod language;
 pub mod lora;
 pub mod multimodal;
-pub mod parallel;
 pub mod recurrent;
 pub mod residual;
 pub mod transformer;

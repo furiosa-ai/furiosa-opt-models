@@ -1743,7 +1743,7 @@ mod envelope_tests {
     use crate::functional::F32;
     use crate::functional::attention::flash::{Head, KeyCount, Span, Visible};
     use crate::functional::attention::{Attention, Flash, Strategy, packed};
-    use crate::tensor::parallel::Shard;
+    use crate::functional::linear::collective::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::marker::PhantomData;

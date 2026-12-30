@@ -10,7 +10,6 @@
 pub use crate::functional::attention::packed::{RowInputs, RowLayout, Span};
 #[doc(inline)]
 pub use crate::functional::rotary::Rotation;
-use crate::tensor::parallel::Parallel;
 
 pub mod audio;
 pub mod block;
@@ -23,6 +22,3 @@ mod schedule;
 pub mod text;
 pub mod transformer;
 pub mod video;
-
-/// Placement of the served H3 pipeline.
-pub type Placement = Parallel<4>;

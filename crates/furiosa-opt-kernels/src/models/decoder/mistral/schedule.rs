@@ -34,7 +34,6 @@ use crate::primitives::{Command, Contract, Contramap, Transport, contract, contr
 use crate::tensor::cache::Layer;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram};
-use crate::tensor::parallel::Parallel;
 use crate::tensor::quantization::Quantization;
 use crate::{Module, Scheduled};
 use core::marker::PhantomData;
@@ -113,8 +112,7 @@ impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> 
         for at in 0..Live::<(), MaxRows>::read(count).count::<Window>() {
             let half = lookup(device, &hidden, selected, at);
             let half = Store.forward(device, &half);
-            let halves =
-                linear::collective::AllGather::<Parallel<2>>::default().forward(device, &half);
+            let halves = linear::collective::AllGather::<2>::default().forward(device, &half);
             // SAFETY: both chips hold the first half of every row, then the second one.
             let halves = unsafe {
                 halves

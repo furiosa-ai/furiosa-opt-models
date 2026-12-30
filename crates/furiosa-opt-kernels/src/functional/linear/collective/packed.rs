@@ -10,7 +10,6 @@ use crate::primitives::hardware::ve::Packets;
 use crate::primitives::zip_with::Term;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::live::{Live, Rows};
-use crate::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
@@ -19,7 +18,7 @@ pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
 );
 
 impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Module<Live<Hidden<R, W, N>, R, B>>
-    for AllReduce<Parallel<N>>
+    for AllReduce<N>
 {
     type Output = Partial<R, W, B, N>;
 
@@ -103,7 +102,7 @@ fn add_to<R: AxisName, W: AxisName, const N: usize>(
         >(&mut *device, tile.view());
         #[unroll]
         for round in 0..const { rounds(N) } {
-            sum = AllReduce::<Parallel<N>>::round(device, sum, round);
+            sum = AllReduce::<N>::round(device, sum, round);
         }
         let rounded: Packed<bf16, W, N> = convert(device, sum);
         let residual = contramap::<Packed<bf16, W, N>, { Transport::Tdma }, (), _>(

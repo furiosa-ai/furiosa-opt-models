@@ -10,7 +10,6 @@ pub use parameter::Parameter;
 pub mod cache;
 pub mod live;
 pub mod memory;
-pub mod parallel;
 pub mod parameter;
 pub mod quantization;
 /// One value on every chip.

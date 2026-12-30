@@ -1,14 +1,14 @@
 //! Bind the checked pipeline documents to the public encoder tree without a second tensor owner.
 
-use super::{DEFAULT_MAX_TEXT, P, text};
+use super::{DEFAULT_MAX_TEXT, text};
 use crate::Error;
 use crate::checkpoint::config::minimax_h3::Inputs;
 use crate::checkpoint::transfer::{replace_host, share_host, stage};
 use crate::checkpoint::{Host, Load, Loader, Storage};
 
-pub(crate) type Delta = text::Body<P, crate::checkpoint::Delta>;
+pub(crate) type Delta = text::Body<crate::checkpoint::Delta>;
 
-pub(crate) struct Parameters(pub(super) text::Body<P, Host>);
+pub(crate) struct Parameters(pub(super) text::Body<Host>);
 
 /// What the language model names the output projection of its attention.
 const NAMES: &[(&str, &str)] = &[("output", "o_proj")];
@@ -16,7 +16,7 @@ const NAMES: &[(&str, &str)] = &[("output", "o_proj")];
 /// Shares every host leaf.
 impl Clone for Parameters {
     fn clone(&self) -> Self {
-        Self(share_host::<text::Body<P>>(&self.0))
+        Self(share_host::<text::Body>(&self.0))
     }
 }
 
@@ -36,7 +36,7 @@ fn ignore_unused(loader: &mut Loader<'_>, checkpoint_layers: usize) {
 
 impl Parameters {
     pub(crate) fn replace(&self, delta: &Delta) -> Result<Self, Error> {
-        replace_host::<text::Body<P>>(&self.0, delta).map(Self)
+        replace_host::<text::Body>(&self.0, delta).map(Self)
     }
 
     /// Parses a partial weight update without requiring config documents.
@@ -72,16 +72,12 @@ impl Parameters {
                     l.strict(|l| {
                         ignore_unused(l, config.layers);
                         l.family(NAMES, |l| {
-                            l.field(
-                                "body",
-                                "model.language_model",
-                                text::Body::<P, Storage>::load,
-                            )
+                            l.field("body", "model.language_model", text::Body::<Storage>::load)
                         })
                     })
                 })
             })
         })?;
-        stage::<text::Body<P>>(&staged).map(Self)
+        stage::<text::Body>(&staged).map(Self)
     }
 }

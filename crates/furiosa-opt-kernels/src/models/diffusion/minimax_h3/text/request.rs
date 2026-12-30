@@ -9,11 +9,11 @@ use crate::functional::embedding::scatter::Store;
 use crate::functional::linear::panels;
 use crate::functional::linear::panels::Count;
 use crate::functional::rotary::Rotation;
+use crate::models::diffusion::minimax_h3::embeddings::Chips;
 use crate::modules::attention;
 use crate::primitives::hardware::layout::Packet;
 use crate::tensor::live::Live;
 use crate::tensor::memory::Dram;
-use crate::tensor::parallel::{Parallel, Parallelism};
 use crate::tensor::scalar::Value;
 use crate::{Error, Module};
 use furiosa_opt_std::prelude::*;
@@ -58,7 +58,7 @@ pub type HostRotation = HostTensor<bf16, m![ChunkRows, Head]>;
 pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
 /// Gathers the prompt's padded embedding panels; padding uses a valid vocabulary ID.
-impl Module<&Tokens> for text::Embedding<P, &Dram> {
+impl Module<&Tokens> for text::Embedding<&Dram> {
     type Output = HiddenChunk;
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
@@ -86,7 +86,7 @@ impl Module<&Tokens> for text::Embedding<P, &Dram> {
 }
 
 /// Applies one streamed layer to all prompt rows.
-impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::Layer<P, &Dram> {
+impl Module<(HiddenChunk, &Tokens, (&RotationTable, &DiagonalMask))> for text::Layer<&Dram> {
     type Output = HiddenChunk;
 
     const TOPOLOGY: Topology = Topology { chips: 4, pes: 8 };
@@ -114,8 +114,6 @@ type PanelCount = Count<ChunkRows, KeyPanel>;
 type Panels = m![PanelCount];
 type PanelRow = m![PanelCount = 1 # PanelCount, KeyPanel];
 type Work = Live<(), ChunkRows, KeyPanel>;
-type P = Parallel<4>;
-type Chips = <P as Parallelism>::Chip;
 type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
 
 pub struct Prepared {
@@ -231,7 +229,7 @@ mod tests {
     #[device(chip = 4)]
     fn embed_prompt(
         device: &mut Device,
-        table: &text::Embedding<P, &Dram>,
+        table: &text::Embedding<&Dram>,
         prompt: &Tokens,
     ) -> HiddenChunk {
         table.forward(device, prompt)
@@ -267,7 +265,7 @@ mod tests {
             .unwrap();
 
         let table = table.alias(..).unwrap().try_into().unwrap();
-        let embedding = text::Embedding::<P, &Dram>::new(Parameter::new(&table));
+        let embedding = text::Embedding::<&Dram>::new(Parameter::new(&table));
         for count in [1, KeyPanel::SIZE, KeyPanel::SIZE + 1, ChunkRows::SIZE] {
             let ids: Vec<i32> = (0..count)
                 .map(|row| ((row * 3 + 1) % (TABLE_ROWS - 1) + 1) as i32)

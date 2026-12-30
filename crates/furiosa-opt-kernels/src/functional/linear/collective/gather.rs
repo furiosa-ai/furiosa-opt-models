@@ -1,33 +1,27 @@
 //! Every chip's part on every chip, the parts in chip order: chip-local vectors joined into one
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
-use super::{ChipMap, Rows, Shard};
+use super::{ChipMap, Part, Rows, Shard};
 use crate::primitives::hardware::layout::Hbm;
 use crate::primitives::{Transport, contramap};
 use crate::tensor::memory::Transfer;
-use crate::{
-    Module,
-    tensor::{
-        live::Live,
-        parallel::{Parallel, Part},
-    },
-};
+use crate::{Module, tensor::live::Live};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-/// Every chip's part on every chip of placement `P`, the parts in chip order.
+/// Every chip's part on each of `N` chips, the parts in chip order.
 #[derive(DeviceSend, Transfer)]
-pub struct AllGather<P, Strategy = Whole>(PhantomData<(P, Strategy)>);
+pub struct AllGather<const N: usize, Strategy = Whole>(PhantomData<Strategy>);
 
-impl<P, Strategy> Clone for AllGather<P, Strategy> {
+impl<const N: usize, Strategy> Clone for AllGather<N, Strategy> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<P, Strategy> Copy for AllGather<P, Strategy> {}
+impl<const N: usize, Strategy> Copy for AllGather<N, Strategy> {}
 
-impl<P, Strategy> Default for AllGather<P, Strategy> {
+impl<const N: usize, Strategy> Default for AllGather<N, Strategy> {
     fn default() -> Self {
         Self(PhantomData)
     }
@@ -78,7 +72,7 @@ pub struct Tiled<X, R, const P: usize, const T: usize, const K: usize, const HEA
     PhantomData<R>,
 );
 
-impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<Parallel<1>> {
+impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<1> {
     type Output = HbmTensor<D, m![1], m![W]>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -87,7 +81,7 @@ impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<Pa
 }
 
 /// One chip's rows of a launch already hold every column.
-impl<X, R> Module<Live<X, R>> for AllGather<Parallel<1>> {
+impl<X, R> Module<Live<X, R>> for AllGather<1> {
     type Output = Live<X, R>;
 
     fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
@@ -97,7 +91,7 @@ impl<X, R> Module<Live<X, R>> for AllGather<Parallel<1>> {
 
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
 impl<D: MaterializableScalar, V: AxisName, const N: usize>
-    Module<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<Parallel<N>>
+    Module<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<N>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![V]>;
 
@@ -150,7 +144,7 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
 
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
 impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
-    Module<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>>
+    Module<&'x Rows<D, N, S, W>> for AllGather<N>
 {
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
@@ -164,7 +158,7 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
 }
 
 impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x Rows<D, N, S, W>> for AllGather<N, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,
@@ -181,7 +175,7 @@ where
 /// Gathers only the tiles that hold live rows. The gathered parts keep their capacity stride, so
 /// each part holds these live rows inside its own `S` rows; a partial tile may also carry padding.
 impl<'x, D, S, W, B, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x Live<&Rows<D, N, S, W>, S, B>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x Live<&Rows<D, N, S, W>, S, B>> for AllGather<N, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,
@@ -201,7 +195,7 @@ where
 }
 
 impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    AllGather<N, InTiles<T, K, HEAD>>
 {
     fn tiles<D: MaterializableScalar, S: AxisName, W: AxisName>(
         &self,
@@ -270,7 +264,7 @@ mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Part<Vocabulary, 2>> }]>,
     ) -> HbmTensor<bf16, ChipMap<2>, m![Vocabulary]> {
-        AllGather::<Parallel<2>>::default().forward(device, input)
+        AllGather::<2>::default().forward(device, input)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -306,7 +300,7 @@ mod tests {
         device: &mut Device,
         input: &Rows<bf16, 4, Small, Width>,
     ) -> Rows<bf16, 4, Pieces<Small, 4>, Width> {
-        AllGather::<Parallel<4>>::default().forward(device, input)
+        AllGather::<4>::default().forward(device, input)
     }
 
     /// The gathered rows are every chip's part in chip order, on every chip.

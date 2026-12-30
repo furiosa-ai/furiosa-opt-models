@@ -8,9 +8,9 @@ use furiosa_opt_std::prelude::*;
 use super::HeadSpill;
 use crate::functional::rotary::turn::Tiles;
 
+use crate::functional::linear::collective::Shard;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
-use crate::tensor::parallel::Shard;
 
 type Peers = Symbol<Shard<2>>;
 type PairOf<All> = m![All / 512];

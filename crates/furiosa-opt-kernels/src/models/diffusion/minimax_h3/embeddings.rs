@@ -7,13 +7,12 @@
 //! projections round their results to BF16; timestep projections and final velocity heads
 //! return FP32 results.
 
-use super::Placement;
+use crate::functional::linear::collective::ChipMap;
 use crate::functional::linear::split::{Sides, Stacked};
 use crate::functional::linear::{Linear, modulation, split};
 use crate::functional::normalization::adaptive;
 use crate::modules::diffusion;
 use crate::tensor::memory::{Dram, Memory, Transfer};
-use crate::tensor::parallel::Parallelism;
 use furiosa_opt_std::prelude::*;
 
 /// The transformer's input weights, with generic children so each tree can retain prepared host
@@ -135,7 +134,7 @@ axes![
 ];
 
 /// Four live chips, with a replicated copy of each projection's coefficients on every chip.
-pub type Chips = <Placement as Parallelism>::Chip;
+pub type Chips = ChipMap<4>;
 
 /// FP32 bits of the final RMS norm's stabilizer, fixed by the H3 family configuration.
 pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;

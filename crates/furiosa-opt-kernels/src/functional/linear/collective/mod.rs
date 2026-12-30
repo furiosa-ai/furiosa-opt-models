@@ -9,7 +9,6 @@ use crate::primitives::hardware::ve::Packets;
 use crate::primitives::{Map, Transport, contramap, map};
 use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
-use crate::tensor::parallel::{Parallel, Shard};
 use furiosa_opt_std::prelude::*;
 pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
 use std::marker::PhantomData;
@@ -23,24 +22,10 @@ type Columns<W> = Packets<m![W / 1024], m![W % 4 # 8], m![W % 4]>;
 type RowColumns<R, W> = Packets<m![R, W / 1024], m![W % 4 # 8], m![W % 4]>;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
-#[derive(DeviceSend, Transfer)]
-pub struct AllReduce<P>(PhantomData<P>);
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Transfer)]
+pub struct AllReduce<const N: usize>;
 
-impl<P> Clone for AllReduce<P> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<P> Copy for AllReduce<P> {}
-
-impl<P> Default for AllReduce<P> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllReduce<Parallel<1>> {
+impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllReduce<1> {
     type Output = HbmTensor<D, m![1], m![W]>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -49,9 +34,7 @@ impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllReduce<Pa
 }
 
 /// One chip's rows are already the sum.
-impl<D: Scalar, R: AxisName, W: AxisName> Module<HbmTensor<D, m![1], m![R, W]>>
-    for AllReduce<Parallel<1>>
-{
+impl<D: Scalar, R: AxisName, W: AxisName> Module<HbmTensor<D, m![1], m![R, W]>> for AllReduce<1> {
     type Output = HbmTensor<D, m![1], m![R, W]>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -60,9 +43,7 @@ impl<D: Scalar, R: AxisName, W: AxisName> Module<HbmTensor<D, m![1], m![R, W]>>
 }
 
 /// One chip's rows of a launch are already the sum.
-impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>>
-    for AllReduce<Parallel<1>>
-{
+impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>> for AllReduce<1> {
     type Output = Live<DmTensor<D, m![1], C, S, E>, R>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -71,7 +52,7 @@ impl<D: Scalar, C: M, S: M, E: M, R> Module<Live<DmTensor<D, m![1], C, S, E>, R>
 }
 
 impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![W]>>
-    for AllReduce<Parallel<N>>
+    for AllReduce<N>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![W]>;
 
@@ -98,7 +79,7 @@ impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N
 
 /// Every row summed over the chips as the vector sum is: FP32 pairwise rounds, then one narrowing.
 impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
-    Module<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<Parallel<N>>
+    Module<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<N>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
@@ -155,7 +136,7 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
     }
 }
 
-impl<const N: usize> AllReduce<Parallel<N>> {
+impl<const N: usize> AllReduce<N> {
     /// Each chip's partner in each round: round `r` pairs the chips whose indices differ in bit
     /// `r`. The first `rounds(N)` of the `N` rows are the rounds.
     const fn partners() -> [[usize; N]; N] {
@@ -288,7 +269,33 @@ impl<const N: usize> AllReduce<Parallel<N>> {
 // The chips whose parts make up the rows, as an axis of the rows.
 axes![Two = 2];
 
-pub(crate) type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
+/// Two- or four-chip shard coordinates supported by the collective layouts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shard<const N: usize>;
+
+impl<const N: usize> AxisName for Shard<N> {
+    const NAME: Ident = Ident::new("Chips");
+
+    const SIZE: usize = {
+        assert!(N == 2 || N == 4);
+        N
+    };
+}
+
+/// One shard's equal share of a feature axis, retaining its axis name.
+pub struct Part<W, const N: usize>(PhantomData<W>);
+
+impl<W: AxisName, const N: usize> AxisName for Part<W, N> {
+    const NAME: Ident = W::NAME;
+
+    const SIZE: usize = {
+        assert!(W::SIZE.is_multiple_of(Shard::<N>::SIZE));
+        W::SIZE / Shard::<N>::SIZE
+    };
+}
+
+/// `N` chips, each with a part or a copy of its own.
+pub type ChipMap<const N: usize> = m![{ Symbol<Shard<N>> }];
 type Rows<D, const N: usize, R, W> = HbmTensor<D, ChipMap<N>, m![R, W]>;
 type ReductionSlices<W> = m![W % 1024 / 128, W % 128 / 4];
 type Local<D, Chips, W> = DmTensor<D, Chips, m![1 # 2], ReductionSlices<W>, m![W / 1024, W % 4]>;
@@ -417,7 +424,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<f32, ChipMap<2>, m![Hidden]>,
     ) -> HbmTensor<f32, ChipMap<2>, m![Hidden]> {
-        AllReduce::<Parallel<2>>::default().forward(device, input)
+        AllReduce::<2>::default().forward(device, input)
     }
 
     #[device(chip = 4)]
@@ -425,7 +432,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<4>, m![Hidden]>,
     ) -> HbmTensor<bf16, ChipMap<4>, m![Hidden]> {
-        AllReduce::<Parallel<4>>::default().forward(device, input)
+        AllReduce::<4>::default().forward(device, input)
     }
 
     #[tokio::test(flavor = "current_thread")]

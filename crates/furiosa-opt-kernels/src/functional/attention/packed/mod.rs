@@ -109,7 +109,7 @@ pub(crate) mod row_tests {
     //! their previous values. Head outputs initialize their aligned extensions.
 
     use crate::functional::attention::packed::{RowInputs, RowLayout, Rows, join_into, join_rows};
-    use crate::tensor::parallel::Shard;
+    use crate::functional::linear::collective::Shard;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
     use std::ops::Range;

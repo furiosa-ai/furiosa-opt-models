@@ -11,12 +11,12 @@ use crate::functional::attention::full::paged::{
 };
 use crate::functional::linear::Affine;
 use crate::functional::linear::argmax::Argmax;
+use crate::functional::linear::collective::{Part, Shard};
 use crate::functional::normalization::RmsNorm;
 use crate::modules::language::Greedy;
 use crate::tensor::Parameter;
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::memory::{Depth, Dram, Memory, Transfer};
-use crate::tensor::parallel::{Part, Shard};
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
