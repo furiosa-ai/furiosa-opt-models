@@ -4,8 +4,9 @@
 use crate::Error;
 use crate::checkpoint::load::{RawReader, Target};
 use crate::checkpoint::{Children, Load, Loader, Reader};
-use furiosa_opt_kernels::models::decoder::gemma4::windowed::{ByKey, ForCausalLM};
-use furiosa_opt_kernels::models::decoder::gemma4::{Layers, ScaledEmbedding, ScaledLayer};
+use furiosa_opt_kernels::models::decoder::gemma4::{
+    ByKey, Gemma4ForCausalLM, Layers, ScaledEmbedding, ScaledLayer,
+};
 use furiosa_opt_kernels::models::decoder::rows::Together;
 use furiosa_opt_kernels::modules::elementwise::Scale;
 use furiosa_opt_kernels::modules::language::{Embedding, Readout};
@@ -87,7 +88,7 @@ impl<Sliding: Load, Full: Load, const S: usize, const F: usize> Load
     }
 }
 
-impl<Body: Load, Head: Load> Load for ForCausalLM<Readout<Body, Head>> {
+impl<Body: Load, Head: Load> Load for Gemma4ForCausalLM<Readout<Body, Head>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
         loader.strict(|l| {
             let nested = l
@@ -124,9 +125,8 @@ mod tests {
     use crate::checkpoint::transfer::Source;
     use crate::checkpoint::{Checkpoint, Storage, Transfer, load_at};
     use crate::tensor::Tensor;
-    use furiosa_opt_kernels::models::decoder::gemma4::windowed;
-    use furiosa_opt_kernels::models::decoder::gemma4::windowed::{
-        Hidden, Intermediate, Vocabulary,
+    use furiosa_opt_kernels::models::decoder::gemma4::{
+        FULL, Hidden, Intermediate, SLIDING, Vocabulary, full, sliding,
     };
     use std::collections::BTreeMap;
 
@@ -157,17 +157,17 @@ mod tests {
             ("model.vision_tower.weight".into(), zeros(Dtype::Bf16, &[1])),
             ("model.embed_vision.weight".into(), zeros(Dtype::Bf16, &[1])),
         ]);
-        let (_, full) = Layers::<[(); windowed::SLIDING], [(); windowed::FULL]>::POSITIONS;
-        for layer in 0..windowed::SLIDING + windowed::FULL {
-            let sliding = !full.contains(&layer);
+        let (_, global) = Layers::<[(); SLIDING], [(); FULL]>::POSITIONS;
+        for layer in 0..SLIDING + FULL {
+            let sliding = !global.contains(&layer);
             let layer = format!("{root}.layers.{layer}");
             let [query, kv, head] = match sliding {
                 true => {
-                    use windowed::sliding::{Head, KvWidth, QueryWidth};
+                    use sliding::{Head, KvWidth, QueryWidth};
                     [QueryWidth::SIZE, KvWidth::SIZE, Head::SIZE]
                 }
                 false => {
-                    use windowed::full::{Head, KvWidth, QueryWidth};
+                    use full::{Head, KvWidth, QueryWidth};
                     [QueryWidth::SIZE, KvWidth::SIZE, Head::SIZE]
                 }
             };
@@ -219,7 +219,7 @@ mod tests {
     }
 
     fn check_stored() {
-        type Tree = <windowed::ForCausalLM as Transfer>::In<Storage>;
+        type Tree = <Gemma4ForCausalLM as Transfer>::In<Storage>;
         let config = serde_json::json!({
             "vocab_size": Vocabulary::SIZE, "tie_word_embeddings": true,
         });

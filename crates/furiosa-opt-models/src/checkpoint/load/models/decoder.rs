@@ -9,7 +9,7 @@ use crate::checkpoint::{Children, Load, Loader, Reader};
 use furiosa_opt_kernels::functional::rotary;
 use furiosa_opt_kernels::functional::rotary::group::{InputHalf, OutputHalf};
 use furiosa_opt_kernels::models::decoder::{
-    Config, ForCausalLM, Head, HeadNorm, Positions, Rotations, llama,
+    Config, ForCausalLM, Head, HeadNorm, Positions, Rotations,
 };
 use furiosa_opt_kernels::modules::rotary::SplitHalf;
 use furiosa_opt_kernels::tensor::Chip;
@@ -40,9 +40,15 @@ impl<const C: Config, Inner: Load, Logits: Load, const TIED: bool> Load
                         false => l.field("lm_head", "lm_head", Logits::load),
                     })
                 })?;
+                let scheme = &l.source().config()["quantization_config"]["kv_cache_scheme"];
+                let scales = children.ask(match (l.is_optional(), scheme.is_null()) {
+                    (true, _) => l.optional(|l| cache_scales(l, C.layers)).map(drop),
+                    (false, true) => Ok(()),
+                    (false, false) => cache_scales(l, C.layers),
+                })?;
                 children
-                    .node(model.zip(lm_head))
-                    .map(|(model, lm_head)| Self::new(model, lm_head))
+                    .node(model.zip(lm_head).zip(scales))
+                    .map(|((model, lm_head), ())| Self::new(model, lm_head))
             })
         })
     }
@@ -67,30 +73,19 @@ impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
     }
 }
 
-// llama::Calibration
-
-fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::Calibration, Error> {
+/// The scales of the cached keys and values of each of `layers`, checked and dropped: no decoder
+/// over the paged cache quantizes it.
+fn cache_scales(loader: &mut Loader<'_>, layers: usize) -> Result<(), Error> {
     let mut children = Children::default();
-    let mut all_ok = true;
-    for layer in 0..llama::DEPTH {
+    let mut read = Some(());
+    for layer in 0..layers {
         for (kind, leaf) in [("k", "k_scale"), ("v", "v_scale")] {
             let path = format!("model.layers.{layer}.self_attn.{kind}_proj");
-            let read = loader.field("cache", &path, |l| nvfp4_scales(l, [leaf]).map(drop));
-            if children.ask(read)?.is_none() {
-                all_ok = false;
-            }
+            let scale = loader.field("cache", &path, |l| nvfp4_scales(l, [leaf]).map(drop));
+            read = children.ask(scale)?.and(read);
         }
     }
-    children.node(all_ok.then_some(llama::Calibration))
-}
-
-impl Load for llama::Calibration {
-    fn load(loader: &mut Loader<'_>) -> Result<Self, Error> {
-        loader.strict(|l| match l.is_optional() {
-            true => l.optional(validate_calibration).map(|_| Self),
-            false => validate_calibration(l),
-        })
-    }
+    children.node(read)
 }
 
 // Config-derived SplitHalf rotary table
@@ -155,7 +150,7 @@ mod tests {
     use super::*;
     use crate::checkpoint::load::test::values;
     use crate::checkpoint::{Checkpoint, load_at};
-    use furiosa_opt_kernels::models::decoder::mistral::ministral;
+    use furiosa_opt_kernels::models::decoder::mistral3;
     use furiosa_opt_kernels::models::decoder::qwen3::QWEN3_8B;
 
     fn checkpoint() -> Checkpoint {
@@ -178,9 +173,9 @@ mod tests {
     /// A query's rotation is its key's times `1 + 0.1 * ln(1 + floor(position / 16384))`.
     #[test]
     fn tempers_the_rotation_of_queries_alone() {
-        let table: Loaded<{ ministral::CONFIG }> = load_at(checkpoint().view(), "").unwrap();
+        let table: Loaded<{ mistral3::CONFIG }> = load_at(checkpoint().view(), "").unwrap();
         let table = values(&table.frequency);
-        let (row, positions) = (2 * Head::SIZE, Positions::<{ ministral::CONFIG }>::SIZE);
+        let (row, positions) = (2 * Head::SIZE, Positions::<{ mistral3::CONFIG }>::SIZE);
         assert_eq!(table.len(), 2 * positions * row);
         for (position, temperature) in [
             (0, 1.0),

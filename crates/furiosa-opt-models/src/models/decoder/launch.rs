@@ -78,6 +78,21 @@ pub(crate) type Args<'i, 'a, 's, 'b, const C: Config, L, O> = (
     decoder::State<'s, C, decoder::Stack<'b, L>, O>,
 );
 
+/// How a decoder of dimensions `C` is launched, as the registry chooses it: the kernel of a call
+/// without adapters, which it is itself, and the kernel of a call that runs some.
+pub(crate) trait Kernels<const C: Config> {
+    /// What each layer's projections run with in a call without adapters.
+    type Idle: DeviceSend + 'static;
+    /// The same weights, launched as projections that add adapters' terms.
+    type Adapting;
+
+    fn idle() -> Self::Idle;
+    fn adapting(&self) -> &Self::Adapting;
+}
+
+/// A layer's slot in a call without adapters.
+pub(crate) type Idle<D, const C: Config> = decoder::Layer<<D as Kernels<C>>::Idle>;
+
 /// What each layer's projections of dimensions `C` run with in a call of adapters.
 pub(crate) type Held<'t, const C: Config> = decoder::Adapted<'t, C, SLOTS>;
 
@@ -89,21 +104,21 @@ impl Calls {
         kind: Kind,
     ) -> Self
     where
-        D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+        D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
         D::In<Storage>: Load,
         D::In<Delta>: Load,
         D::In<Host>: Send + Sync + 'static,
         T: Scalar,
         Row: M + 'static,
         Selected: M + 'static,
-        [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+        [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
         for<'i, 'a, 's, 'b> D:
-            Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
+            Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], Place<T, Selected>>, Output = ()>,
     {
         Self {
             kind,
             chips: <D as Module<
-                Args<'_, '_, '_, '_, C, [decoder::Layer; N], Place<T, Selected>>,
+                Args<'_, '_, '_, '_, C, [Idle<D, C>; N], Place<T, Selected>>,
             >>::TOPOLOGY
                 .chips as usize,
             kv_cache: Dtype::Bf16,
@@ -134,7 +149,12 @@ impl Calls {
         kind: Kind,
     ) -> Self
     where
-        D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+        D: Kernels<C, Adapting: DeviceSend>
+            + Transfer<In<Dram> = D>
+            + DeviceSend
+            + Send
+            + Sync
+            + 'static,
         D::In<Storage>: Load,
         D::In<Delta>: Load,
         D::In<Host>: Send + Sync + 'static,
@@ -145,12 +165,12 @@ impl Calls {
             Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
         <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
         <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
-        [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+        [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
         for<'t> [decoder::Layer<Held<'t, C>>; N]:
             TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
         for<'i, 'a, 's, 'b> D:
-            Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
-        for<'i, 'a, 's, 'b, 't> D: Module<
+            Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], Place<T, Selected>>, Output = ()>,
+        for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
                 Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], Place<T, Selected>>,
                 Output = (),
             >,
@@ -158,7 +178,7 @@ impl Calls {
         Self {
             kind,
             chips: <D as Module<
-                Args<'_, '_, '_, '_, C, [decoder::Layer; N], Place<T, Selected>>,
+                Args<'_, '_, '_, '_, C, [Idle<D, C>; N], Place<T, Selected>>,
             >>::TOPOLOGY
                 .chips as usize,
             kv_cache: Dtype::Bf16,
@@ -192,13 +212,13 @@ fn plain<D, const C: Config, T, Row, Selected, const N: usize>(
     call: Call<'_>,
 ) -> Result<Tensor, Error>
 where
-    D: DeviceSend,
+    D: Kernels<C> + DeviceSend,
     T: Scalar,
     Row: M,
     Selected: M,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], Place<T, Selected>>, Output = ()>,
 {
     let mut caches = call.caches;
     let mut views = call.metadata.views()?.into_iter().skip(1);
@@ -207,7 +227,7 @@ where
     let mut input: decoder::Input<'_, C> =
         LanguageInput::new(alias(&call.tokens[0], ..)?, count, &operands);
     let blocks = blocks(&mut caches)?;
-    let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
+    let slots = (0..N).map(|_| (Default::default(), D::idle())).collect();
     let place = submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?;
     kept::<T, Row, Selected>(place, call.metadata)
 }
@@ -220,17 +240,17 @@ fn adapted<D, const C: Config, T, Row, Selected, const N: usize>(
     call: Call<'_>,
 ) -> Result<Tensor, Error>
 where
-    D: DeviceSend,
+    D: Kernels<C, Adapting: DeviceSend> + DeviceSend,
     T: Scalar,
     Row: M,
     Selected: M,
     decoder::Adapter<C, N, Dram>: 'static,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], Place<T, Selected>>, Output = ()>,
-    for<'i, 'a, 's, 'b, 't> D: Module<
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], Place<T, Selected>>, Output = ()>,
+    for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
             Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], Place<T, Selected>>,
             Output = (),
         >,
@@ -245,7 +265,7 @@ where
     let bound = &call.metadata.layout().adapters;
     let place = match adapters::held::<decoder::Adapter<C, N, Dram>>(bound)? {
         None => {
-            let slots = (0..N).map(|_| <decoder::Layer>::default()).collect();
+            let slots = (0..N).map(|_| (Default::default(), D::idle())).collect();
             submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
         }
         Some(held) => {
@@ -259,7 +279,13 @@ where
                     (Default::default(), states)
                 })
                 .collect();
-            submit::<D, C, T, Selected, _, N>(device, decoder, &mut input, (blocks, slots))?
+            let decoder = decoder.adapting();
+            submit::<D::Adapting, C, T, Selected, _, N>(
+                device,
+                decoder,
+                &mut input,
+                (blocks, slots),
+            )?
         }
     };
     kept::<T, Row, Selected>(place, call.metadata)

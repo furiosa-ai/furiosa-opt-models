@@ -8,16 +8,20 @@
 //! - Every model has eight key and value heads of 128 features, and its vocabulary compiles as
 //!   152064 rows.
 
+use crate::Module;
 use crate::functional::F32;
+use crate::functional::activation::elementwise::add::add;
 use crate::functional::activation::swiglu::GateUp;
-use crate::functional::attention::full::head::Replicated;
+use crate::functional::attention::full::head::{Replicated, Scale};
 use crate::functional::attention::full::paged;
 use crate::functional::attention::geometry::scale;
 use crate::functional::linear::fp8;
+use crate::functional::normalization::norm_parts;
 use crate::models::decoder;
+use crate::models::decoder::launch::{ActInDm, Flow, HiddenHbm, NormGainDm, Reads, RowTile};
 use crate::models::decoder::{
-    Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth, Vocabulary,
-    Windows,
+    Adapted, Capacity, Config, Groups, Head, Hidden, Intermediate, KvHeads, QueryHeads, QueryWidth,
+    Reach, Vocabulary, Windows,
 };
 use crate::modules::activation::SwiGlu;
 use crate::modules::attention::NormalizedQkv;
@@ -31,10 +35,13 @@ use crate::modules::normalization::{RmsNorm, head};
 use crate::modules::rotary::Rotary;
 use crate::modules::transformer::PreNorm;
 use crate::modules::{attention, language};
+use crate::primitives::{Transport, contramap};
+use crate::tensor::live::Live;
 use crate::tensor::memory::{Depth, Dram, Transfer};
 use crate::tensor::{Chip, Parameter};
 use furiosa_opt_std::prelude::*;
 pub use schedule::RowScaled;
+pub(super) use schedule::{channel, dense};
 use std::marker::PhantomData;
 
 mod schedule;
@@ -158,6 +165,340 @@ type DenseHeads<In, Count> = Affine<HbmTensor<bf16, Chip, m![Count, Head, In]>, 
 
 /// The score multiplier of Qwen3's 128-feature heads.
 const SCALE: usize = scale(Head::SIZE);
+
+/// A tile of a launch's query heads, eight rows of a head a slice.
+type QueryRows<const C: Config> = DmTensor<
+    bf16,
+    Chip,
+    m![KvHeads / 4],
+    m![KvHeads % 4, { Symbol<Groups<C>> } # 4, RowTile / 8],
+    m![RowTile % 8, Head],
+>;
+
+/// The same of its key heads, or of its value heads.
+type KeyRows = DmTensor<
+    bf16,
+    Chip,
+    m![KvHeads / 4],
+    m![KvHeads % 4, 1 # 4, RowTile / 8],
+    m![RowTile % 8, Head],
+>;
+
+/// A launch's rows of `Width` features, and a tile of them.
+type Rows<Width> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity> }, Width]>;
+
+type Lines<Width> = HbmTensor<bf16, Chip, m![RowTile, Width]>;
+
+/// The features of `Count` heads together.
+type HeadWidth<Count> = query::Width<Count, Head>;
+
+/// A projection of dense heads: the live rows of a tile.
+impl<'x, In: AxisName, Count: AxisName>
+    Module<(
+        Live<(), Capacity>,
+        &'x Rows<In>,
+        &'x mut Lines<HeadWidth<Count>>,
+    )> for DenseHeads<In, Count>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (tile, rows, heads): (
+            Live<(), Capacity>,
+            &'x Rows<In>,
+            &'x mut Lines<HeadWidth<Count>>,
+        ),
+    ) {
+        // SAFETY: the heads' features follow each other in head order; the alias ends with the call.
+        let weight: HbmTensor<bf16, Chip, m![{ Symbol<HeadWidth<Count>> }, In]> =
+            unsafe { self.weight.view().alias() };
+        Affine::new(&weight, ()).forward(device, (tile, rows, heads));
+    }
+}
+
+/// A projection of channel-scaled weights: the live rows of a tile.
+impl<'x, Shape: M, R: AxisName, W, S, O> Module<(Live<(), R>, &'x S, &'x mut O)>
+    for Parameter<Shape, Chip, W>
+where
+    for<'w> Affine<&'w W, ()>: Module<(Live<(), R>, &'x S, &'x mut O), Output = ()>,
+{
+    type Output = ();
+
+    fn forward(&self, device: &mut Device, args: (Live<(), R>, &'x S, &'x mut O)) {
+        Affine::new(&self.tensor, ()).forward(device, args);
+    }
+}
+
+/// Heads that no norm of the family reads.
+impl<S: M, E: M> Module<DmTensor<bf16, Chip, m![KvHeads / 4], S, E>> for () {
+    type Output = DmTensor<bf16, Chip, m![KvHeads / 4], S, E>;
+
+    fn forward(&self, _: &mut Device, heads: Self::Output) -> Self::Output {
+        heads
+    }
+}
+
+/// Heads normed by the gain that every slice holds.
+impl<S: M> Module<DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>> for HeadNorm
+where
+    RmsNorm<Head, EPSILON, Chip, ()>: for<'a> Module<
+            (
+                &'a DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>,
+                &'a DmTensor<bf16, Chip, m![KvHeads / 4], S, m![Head]>,
+            ),
+            Output = DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>,
+        >,
+{
+    type Output = DmTensor<bf16, Chip, m![KvHeads / 4], S, m![RowTile % 8, Head]>;
+
+    fn forward(&self, device: &mut Device, heads: Self::Output) -> Self::Output {
+        let gain = &self.weight.tensor;
+        let gain = contramap::<Scale<Head>, { Transport::Tdma }, (), _>(device, gain);
+        // SAFETY: every slice holds the same gain, whatever its coordinates are called.
+        let gain: DmTensor<bf16, Chip, m![KvHeads / 4], S, m![Head]> = unsafe { gain.reshape() };
+        RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&heads, &gain))
+    }
+}
+
+/// A layer over a launch's rows, each projection adding the updates of the adapters its rows name:
+/// every row's queries, keys and values are stored before any row attends, so the rows of one prompt
+/// read each other, and what follows the attention runs a tile of rows at a time.
+impl<
+    'f,
+    't,
+    'l,
+    const C: Config,
+    Q,
+    K,
+    V,
+    O,
+    GateMatrix,
+    DownMatrix,
+    H,
+    const E: usize,
+    const ADAPTERS: usize,
+>
+    Module<(
+        Flow<'f, C>,
+        Reads<'f, C>,
+        &'l mut decoder::Layer<Adapted<'t, C, ADAPTERS>>,
+    )>
+    for Layer<
+        C,
+        Q,
+        K,
+        V,
+        O,
+        Linear<Hidden<C>, GateUp<Intermediate<C>>, Chip, GateMatrix>,
+        Linear<Intermediate<C>, Hidden<C>, Chip, DownMatrix>,
+        H,
+        E,
+    >
+where
+    Q: for<'x> Module<
+            (
+                Live<(), Capacity>,
+                &'x Rows<Hidden<C>>,
+                &'x mut Lines<HeadWidth<QueryHeads<C>>>,
+            ),
+            Output = (),
+        >,
+    K: for<'x> Module<
+            (
+                Live<(), Capacity>,
+                &'x Rows<Hidden<C>>,
+                &'x mut Lines<HeadWidth<KvHeads>>,
+            ),
+            Output = (),
+        >,
+    V: for<'x> Module<
+            (
+                Live<(), Capacity>,
+                &'x Rows<Hidden<C>>,
+                &'x mut Lines<HeadWidth<KvHeads>>,
+            ),
+            Output = (),
+        >,
+    O: for<'x> Module<
+            (
+                Live<(), Reach>,
+                &'x HbmTensor<bf16, Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>,
+                &'x mut Lines<Hidden<C>>,
+            ),
+            Output = (),
+        >,
+    for<'w, 'x> Affine<&'w GateMatrix, ()>: Module<
+            (
+                Live<(), Capacity>,
+                &'x Rows<Hidden<C>>,
+                &'x mut Lines<GateUp<Intermediate<C>>>,
+            ),
+            Output = (),
+        >,
+    for<'w, 'x> Affine<&'w DownMatrix, ()>: Module<
+            (
+                Live<(), RowTile>,
+                &'x Lines<Intermediate<C>>,
+                &'x mut Lines<Hidden<C>>,
+            ),
+            Output = (),
+        >,
+    H: Module<QueryRows<C>, Output = QueryRows<C>> + Module<KeyRows, Output = KeyRows>,
+{
+    type Output = Flow<'f, C>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (flow, reads, (_, adapters)): (
+            Flow<'f, C>,
+            Reads<'f, C>,
+            &'l mut decoder::Layer<Adapted<'t, C, ADAPTERS>>,
+        ),
+    ) -> Flow<'f, C> {
+        let Flow {
+            mut hidden,
+            cache,
+            layer,
+        } = flow;
+        let Reads {
+            live,
+            queries: (query_low, query_high),
+            keys: (key_low, key_high),
+            work,
+        } = reads;
+        let PreNorm {
+            input_layernorm,
+            self_attn: attention,
+            post_attention_layernorm,
+            mlp,
+            ..
+        } = self;
+        let NormalizedQkv {
+            projection: attention::Projection { query, key, value },
+            query_norm,
+            key_norm,
+        } = &attention.qkv.projection;
+        let Mlp {
+            up: gate_up, down, ..
+        } = mlp;
+        let mut normalized: HiddenHbm<C> = HbmTensor::new();
+        let mut queries = HbmTensor::<
+            bf16,
+            Chip,
+            m![{ Symbol<Reach> }, KvHeads, { Symbol<Groups<C>> }, Head],
+        >::new();
+        let mut keys = HbmTensor::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>::new();
+        let mut values = HbmTensor::<bf16, Chip, m![{ Symbol<Reach> }, KvHeads, Head]>::new();
+
+        let gain = &input_layernorm.weight.tensor;
+        let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, gain);
+        for at in 0..live.count::<RowTile>() {
+            let tile = live.tile::<RowTile>(at);
+            let rows = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&hidden, at));
+            let rows = norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &rows, &gain);
+            normalized = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (normalized, at, &rows),
+            );
+
+            let mut heads = HbmTensor::new();
+            query.forward(&mut *device, (tile, &normalized, &mut heads));
+            let heads = adapters
+                .query
+                .add(device, tile, &normalized, tile.start(), heads);
+            // SAFETY: a row's features are its KV heads' query groups in order.
+            let heads = unsafe {
+                heads
+                    .view()
+                    .reshape::<Chip, m![RowTile, KvHeads, { Symbol<Groups<C>> }, Head]>()
+            };
+            let heads = contramap::<QueryRows<C>, { Transport::Tdma }, (), _>(device, heads);
+            let heads = query_norm.forward(&mut *device, heads);
+            let heads = Rotary::<Head, Head>::new()
+                .forward(&mut *device, (&heads, query_low, query_high, at));
+            queries = contramap::<_, { Transport::Tdma }, (), _>(device, (queries, at, &heads));
+
+            let mut heads = HbmTensor::new();
+            key.forward(&mut *device, (tile, &normalized, &mut heads));
+            let heads = adapters
+                .key
+                .add(device, tile, &normalized, tile.start(), heads);
+            // SAFETY: a row's features are its KV heads in order.
+            let heads = unsafe { heads.view().reshape::<Chip, m![RowTile, KvHeads, Head]>() };
+            let heads = contramap::<KeyRows, { Transport::Tdma }, (), _>(device, heads);
+            let heads = key_norm.forward(&mut *device, heads);
+            let heads =
+                Rotary::<Head, Head>::new().forward(&mut *device, (&heads, key_low, key_high, at));
+            keys = contramap::<_, { Transport::Tdma }, (), _>(device, (keys, at, &heads));
+
+            let mut heads = HbmTensor::new();
+            value.forward(&mut *device, (tile, &normalized, &mut heads));
+            let heads = adapters
+                .value
+                .add(device, tile, &normalized, tile.start(), heads);
+            // SAFETY: as for the keys.
+            let heads = unsafe { heads.view().reshape::<Chip, m![RowTile, KvHeads, Head]>() };
+            let heads = contramap::<KeyRows, { Transport::Tdma }, (), _>(device, heads);
+            values = contramap::<_, { Transport::Tdma }, (), _>(device, (values, at, &heads));
+        }
+
+        let cache =
+            (attention.cache.write).forward(&mut *device, (cache, (&keys, &values), work, layer));
+        let attended = (attention.attend).forward(
+            &mut *device,
+            (&cache, (&queries, &keys, &values), work, layer),
+        );
+        // SAFETY: a row's query heads in turn are its features.
+        let attended =
+            unsafe { attended.reshape::<Chip, m![{ Symbol<Reach> }, { Symbol<QueryWidth<C>> }]>() };
+
+        let gain = &post_attention_layernorm.weight.tensor;
+        let gain = contramap::<NormGainDm<C>, { Transport::Tdma }, (), _>(device, gain);
+        for at in 0..live.count::<RowTile>() {
+            let tile = live.tile::<RowTile>(at);
+            let own = Live::<(), RowTile>::all().subrange(0, tile.rows());
+            let reach = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
+            let mut projected = HbmTensor::new();
+            (attention.output).forward(&mut *device, (reach, &attended, &mut projected));
+            let projected = adapters
+                .output
+                .add(device, reach, &attended, tile.start(), projected);
+            let projected = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &projected);
+            let rows = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, (&hidden, at));
+            let residual =
+                add::<{ Tu::Main }, _, _, _, _, _>(device, rows.view(), projected.view());
+            let rows =
+                norm_parts::<{ Tu::Main }, E, _, _, _, _, _, _, _, _>(device, &residual, &gain);
+            normalized = contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(
+                device,
+                (normalized, at, &rows),
+            );
+
+            let mut projected = HbmTensor::new();
+            Affine::new(&gate_up.affine.weight, ())
+                .forward(&mut *device, (tile, &normalized, &mut projected));
+            let projected =
+                (adapters.gate_up).add(device, tile, &normalized, tile.start(), projected);
+            let mut product = HbmTensor::new();
+            SwiGlu.forward(&mut *device, (&projected, &mut product, tile));
+            let mut fed = HbmTensor::new();
+            Affine::new(&down.affine.weight, ()).forward(&mut *device, (own, &product, &mut fed));
+            let fed = adapters.down.add(device, own, &product, tile.start(), fed);
+            let fed = contramap::<ActInDm<C>, { Transport::Tdma }, (), _>(device, &fed);
+            let rows = add::<{ Tu::Main }, _, _, _, _, _>(device, residual.view(), fed.view());
+            hidden =
+                contramap::<HiddenHbm<C>, { Transport::Tdma }, (), _>(device, (hidden, at, &rows));
+        }
+        Flow {
+            hidden,
+            cache,
+            layer: layer + 1,
+        }
+    }
+}
 
 /// The wide tiles of the work of dimensions `C`: as many as a call of its rows takes when every row
 /// attends the whole context `C` is compiled for, so its call's work holds whatever it admits.

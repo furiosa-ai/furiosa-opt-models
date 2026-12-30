@@ -6,28 +6,12 @@
 
 use crate::functional::attention::geometry;
 use crate::models::decoder::{self, Config, qwen3};
-use crate::tensor::memory::Transfer;
-use furiosa_opt_std::prelude::*;
-
-pub use schedule::{Tiled, TokenScaled};
+pub use schedule::{BlockScaled, ChannelScaled};
 
 mod schedule;
 
 /// Llama's causal model of dimensions `C` and `N` layers `L`.
 pub type LlamaForCausalLM<const C: Config, L, const N: usize> = decoder::Model<C, L, N, EPSILON>;
-
-/// The causal model over [`Tiled`] layers with BF16 activations and cache.
-#[derive(DeviceSend, Transfer)]
-#[transfer(flatten)]
-pub struct ForCausalLM<Model = LlamaForCausalLM<CONFIG, Tiled, DEPTH>> {
-    pub model: Model,
-    pub calibration: Calibration,
-}
-
-/// The checkpoint's cache scales, checked and dropped: a BF16 cache reads neither.
-#[derive(Clone, Copy, Default, DeviceSend, Transfer)]
-#[transfer(manual)]
-pub struct Calibration;
 
 /// The layer of BF16 weights.
 pub type Dense<const C: Config> = qwen3::Dense<C, (), EPSILON>;

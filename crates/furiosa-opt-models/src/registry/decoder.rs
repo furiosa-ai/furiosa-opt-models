@@ -1,4 +1,9 @@
-//! The decoders, one per size and stored form of its projections, and the checkpoints each serves.
+//! The decoders, one per size and stored form of its projections, the checkpoints each serves and
+//! the kernel that launches it.
+//!
+//! - A decoder runs as [`Scheduled`] where its model has a schedule for its form and size, and as
+//!   [`Sequential`], the walk of its tree, everywhere else. This module alone chooses.
+//! - No schedule adds adapters, so a call that runs some walks the tree over the same weights.
 
 use super::{Candidate, Check, PREFIX};
 use crate::Error;
@@ -6,16 +11,16 @@ use crate::checkpoint::config::decoder::{Config, Projections, Spectrum, Window, 
 use crate::checkpoint::config::rotary::Rotary;
 use crate::checkpoint::config::{self, fixed};
 use crate::checkpoint::{Delta, Host, Load, Storage, Transfer, View};
-use crate::models::decoder::{Args, Calls, Held, Kind, Launches, Options};
+use crate::models::decoder::{Args, Calls, Held, Idle, Kernels, Kind, Launches, Options};
 use furiosa_opt_kernels::models::decoder::{
     self, Columns,
-    gemma4::windowed,
-    llama, mistral, muse_glimmer,
+    gemma4::Gemma4ForCausalLM,
+    llama, mistral, mistral3, muse_glimmer,
     qwen3::{self, ChannelScaled, Dense, QWEN3_0_6B, QWEN3_1_7B, QWEN3_4B, QWEN3_8B, RowScaled},
 };
 use furiosa_opt_kernels::tensor::memory::Dram;
 use furiosa_opt_kernels::tensor::quantization::{Activations, Quantization, ScalePoint};
-use furiosa_opt_kernels::{Module, Scheduled};
+use furiosa_opt_kernels::{Module, Scheduled, Sequential};
 use furiosa_opt_std::prelude::*;
 
 const LLAMA: Config = Config {
@@ -36,32 +41,38 @@ const UNTIED: Config = Config {
 };
 
 pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
-    quantized::<Scheduled<llama::ForCausalLM>, { llama::CONFIG }, { llama::DEPTH }>(
-        "LlamaForCausalLM",
-        "8B",
-        llama_nvfp4,
-    ),
     quantized::<
-        Scheduled<llama::LlamaForCausalLM<{ llama::CONFIG }, llama::TokenScaled, { llama::DEPTH }>>,
+        Scheduled<llama::LlamaForCausalLM<{ llama::CONFIG }, llama::BlockScaled, { llama::DEPTH }>>,
+        { llama::CONFIG },
+        { llama::DEPTH },
+    >("LlamaForCausalLM", "8B", llama_nvfp4),
+    quantized::<
+        Scheduled<
+            llama::LlamaForCausalLM<{ llama::CONFIG }, llama::ChannelScaled, { llama::DEPTH }>,
+        >,
         { llama::CONFIG },
         { llama::DEPTH },
     >("LlamaForCausalLM", "8B", |source, _| {
         admit::<{ llama::CONFIG }>(source, LLAMA, Projections::Stored(Quantization::Fp8Channel))
     }),
     causal::<
-        llama::LlamaForCausalLM<
-            { llama::CONFIG },
-            llama::Dense<{ llama::CONFIG }>,
-            { llama::DEPTH },
+        Scheduled<
+            llama::LlamaForCausalLM<
+                { llama::CONFIG },
+                llama::Dense<{ llama::CONFIG }>,
+                { llama::DEPTH },
+            >,
         >,
         { llama::CONFIG },
         { llama::DEPTH },
     >("LlamaForCausalLM", "8B", dense::<{ llama::CONFIG }>),
     causal::<
-        mistral::paged::MistralForCausalLM<
-            { mistral::paged::CONFIG },
-            llama::Dense<{ mistral::paged::CONFIG }>,
-            32,
+        Scheduled<
+            mistral::paged::MistralForCausalLM<
+                { mistral::paged::CONFIG },
+                llama::Dense<{ mistral::paged::CONFIG }>,
+                32,
+            >,
         >,
         { mistral::paged::CONFIG },
         32,
@@ -70,35 +81,55 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         "Mistral-7B",
         dense::<{ mistral::paged::CONFIG }>,
     ),
-    launched::<mistral::nemo::ForCausalLM>("MistralForCausalLM", "Mistral-Nemo-12B", mistral_nemo),
+    launched::<mistral::nemo::ForCausalLM, Scheduled<mistral::nemo::ForCausalLM>>(
+        "MistralForCausalLM",
+        "Mistral-Nemo-12B",
+        mistral_nemo,
+    ),
     Candidate {
         scope: "language_model",
         ..causal::<
-            mistral::ministral::ForCausalLM,
-            { mistral::ministral::CONFIG },
-            { mistral::ministral::DEPTH },
+            Sequential<mistral3::Mistral3ForCausalLM>,
+            { mistral3::CONFIG },
+            { mistral3::DEPTH },
         >("Mistral3ForConditionalGeneration", "14B", ministral)
     },
-    launched::<windowed::ForCausalLM>("Gemma4ForConditionalGeneration", "31B", gemma4),
-    launched::<windowed::ForCausalLM>("Gemma4ForCausalLM", "31B", gemma4),
-    launched::<muse_glimmer::ForCausalLM>("MuseGlimmerForConditionalGeneration", "30B", muse),
-    launched::<muse_glimmer::ForCausalLM>("MuseGlimmerForCausalLM", "30B", muse),
-    causal::<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28, true>, QWEN3_0_6B, 28>(
-        "Qwen3ForCausalLM",
-        "0.6B",
-        |source, _| admit::<QWEN3_0_6B>(source, QWEN, Projections::Dense),
+    launched::<Gemma4ForCausalLM, Scheduled<Gemma4ForCausalLM>>(
+        "Gemma4ForConditionalGeneration",
+        "31B",
+        gemma4,
     ),
-    causal::<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28, true>, QWEN3_1_7B, 28>(
-        "Qwen3ForCausalLM",
-        "1.7B",
-        |source, _| admit::<QWEN3_1_7B>(source, QWEN, Projections::Dense),
+    launched::<Gemma4ForCausalLM, Scheduled<Gemma4ForCausalLM>>("Gemma4ForCausalLM", "31B", gemma4),
+    launched::<muse_glimmer::ForCausalLM, Sequential<muse_glimmer::ForCausalLM>>(
+        "MuseGlimmerForConditionalGeneration",
+        "30B",
+        muse,
     ),
-    causal::<qwen3::Qwen3ForCausalLM<QWEN3_4B, Dense<QWEN3_4B>, 36, true>, QWEN3_4B, 36>(
+    launched::<muse_glimmer::ForCausalLM, Sequential<muse_glimmer::ForCausalLM>>(
+        "MuseGlimmerForCausalLM",
+        "30B",
+        muse,
+    ),
+    causal::<
+        Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28, true>>,
+        QWEN3_0_6B,
+        28,
+    >("Qwen3ForCausalLM", "0.6B", |source, _| {
+        admit::<QWEN3_0_6B>(source, QWEN, Projections::Dense)
+    }),
+    causal::<
+        Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28, true>>,
+        QWEN3_1_7B,
+        28,
+    >("Qwen3ForCausalLM", "1.7B", |source, _| {
+        admit::<QWEN3_1_7B>(source, QWEN, Projections::Dense)
+    }),
+    causal::<Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_4B, Dense<QWEN3_4B>, 36, true>>, QWEN3_4B, 36>(
         "Qwen3ForCausalLM",
         "4B",
         |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::Dense),
     ),
-    causal::<qwen3::Qwen3ForCausalLM<QWEN3_8B, Dense<QWEN3_8B>, 36, false>, QWEN3_8B, 36>(
+    causal::<Scheduled<qwen3::Qwen3ForCausalLM<QWEN3_8B, Dense<QWEN3_8B>, 36, false>>, QWEN3_8B, 36>(
         "Qwen3ForCausalLM",
         "8B",
         |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Dense),
@@ -109,97 +140,127 @@ pub(crate) static DECODERS: &[Candidate<Options, Calls>] = &[
         |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Stored(Quantization::FP8_BLOCK)),
     ),
     quantized::<
-        qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>,
+        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_0_6B, ChannelScaled<QWEN3_0_6B>, 28, true>>,
         QWEN3_0_6B,
         28,
     >("Qwen3ForCausalLM", "0.6B", |source, _| {
         admit::<QWEN3_0_6B>(source, QWEN, Projections::AtLoad)
     }),
     quantized::<
-        qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>,
+        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_1_7B, ChannelScaled<QWEN3_1_7B>, 28, true>>,
         QWEN3_1_7B,
         28,
     >("Qwen3ForCausalLM", "1.7B", |source, _| {
         admit::<QWEN3_1_7B>(source, QWEN, Projections::AtLoad)
     }),
-    quantized::<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>, QWEN3_4B, 36>(
-        "Qwen3ForCausalLM",
-        "4B",
-        |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::AtLoad),
-    ),
-    base::<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>, QWEN3_0_6B, 28>(
+    quantized::<
+        Sequential<qwen3::Qwen3ForCausalLM<QWEN3_4B, ChannelScaled<QWEN3_4B>, 36, true>>,
+        QWEN3_4B,
+        36,
+    >("Qwen3ForCausalLM", "4B", |source, _| {
+        admit::<QWEN3_4B>(source, QWEN, Projections::AtLoad)
+    }),
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>>, QWEN3_0_6B, 28>(
         "Qwen3Model",
         "0.6B",
         "",
         qwen3_base::<QWEN3_0_6B, true, false>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>, QWEN3_0_6B, 28>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>>, QWEN3_0_6B, 28>(
         "Qwen3Model",
         "0.6B",
         PREFIX,
         qwen3_base::<QWEN3_0_6B, true, true>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>, QWEN3_1_7B, 28>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>>, QWEN3_1_7B, 28>(
         "Qwen3Model",
         "1.7B",
         "",
         qwen3_base::<QWEN3_1_7B, true, false>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>, QWEN3_1_7B, 28>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>>, QWEN3_1_7B, 28>(
         "Qwen3Model",
         "1.7B",
         PREFIX,
         qwen3_base::<QWEN3_1_7B, true, true>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>>, QWEN3_4B, 36>(
         "Qwen3Model",
         "4B",
         "",
         qwen3_base::<QWEN3_4B, true, false>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_4B, Dense<QWEN3_4B>, 36>>, QWEN3_4B, 36>(
         "Qwen3Model",
         "4B",
         PREFIX,
         qwen3_base::<QWEN3_4B, true, true>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>>, QWEN3_8B, 36>(
         "Qwen3Model",
         "8B",
         "",
         qwen3_base::<QWEN3_8B, false, false>,
     ),
-    base::<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
+    base::<Scheduled<qwen3::Qwen3Model<QWEN3_8B, Dense<QWEN3_8B>, 36>>, QWEN3_8B, 36>(
         "Qwen3Model",
         "8B",
         PREFIX,
         qwen3_base::<QWEN3_8B, false, true>,
     ),
     classifier::<
-        qwen3::Qwen3ForSequenceClassification<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>,
+        Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_0_6B, Dense<QWEN3_0_6B>, 28>>,
         QWEN3_0_6B,
         28,
     >("Qwen3ForSequenceClassification", "0.6B", |source, _| {
         admit::<QWEN3_0_6B>(source, QWEN, Projections::Dense)
     }),
     classifier::<
-        qwen3::Qwen3ForSequenceClassification<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>,
+        Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_1_7B, Dense<QWEN3_1_7B>, 28>>,
         QWEN3_1_7B,
         28,
     >("Qwen3ForSequenceClassification", "1.7B", |source, _| {
         admit::<QWEN3_1_7B>(source, QWEN, Projections::Dense)
     }),
-    classifier::<qwen3::Qwen3ForSequenceClassification<QWEN3_4B, Dense<QWEN3_4B>, 36>, QWEN3_4B, 36>(
-        "Qwen3ForSequenceClassification",
-        "4B",
-        |source, _| admit::<QWEN3_4B>(source, QWEN, Projections::Dense),
-    ),
-    classifier::<qwen3::Qwen3ForSequenceClassification<QWEN3_8B, Dense<QWEN3_8B>, 36>, QWEN3_8B, 36>(
-        "Qwen3ForSequenceClassification",
-        "8B",
-        |source, _| admit::<QWEN3_8B>(source, UNTIED, Projections::Dense),
-    ),
+    classifier::<
+        Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_4B, Dense<QWEN3_4B>, 36>>,
+        QWEN3_4B,
+        36,
+    >("Qwen3ForSequenceClassification", "4B", |source, _| {
+        admit::<QWEN3_4B>(source, QWEN, Projections::Dense)
+    }),
+    classifier::<
+        Scheduled<qwen3::Qwen3ForSequenceClassification<QWEN3_8B, Dense<QWEN3_8B>, 36>>,
+        QWEN3_8B,
+        36,
+    >("Qwen3ForSequenceClassification", "8B", |source, _| {
+        admit::<QWEN3_8B>(source, UNTIED, Projections::Dense)
+    }),
 ];
+
+impl<Model, const C: decoder::Config> Kernels<C> for Scheduled<Model> {
+    type Idle = ();
+    type Adapting = Sequential<Model>;
+
+    fn idle() {}
+
+    fn adapting(&self) -> &Sequential<Model> {
+        Sequential::of(&self.0)
+    }
+}
+
+impl<Model, const C: decoder::Config> Kernels<C> for Sequential<Model> {
+    type Idle = decoder::Adapted<'static, C, 0>;
+    type Adapting = Self;
+
+    fn idle() -> Self::Idle {
+        decoder::unadapted()
+    }
+
+    fn adapting(&self) -> &Self {
+        self
+    }
+}
 
 /// A causal model `D` of dimensions `C` and `N` layers, whose dense projections run adapters.
 const fn causal<D, const C: decoder::Config, const N: usize>(
@@ -208,20 +269,25 @@ const fn causal<D, const C: decoder::Config, const N: usize>(
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+    D: Kernels<C, Adapting: DeviceSend>
+        + Transfer<In<Dram> = D>
+        + DeviceSend
+        + Send
+        + Sync
+        + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Tokens>, Output = ()>,
     decoder::Adapter<C, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
     <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
     <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
-    for<'i, 'a, 's, 'b, 't> D: Module<
+    for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
             Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], decoder::Tokens>,
             Output = (),
         >,
@@ -245,13 +311,13 @@ const fn quantized<D, const C: decoder::Config, const N: usize>(
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+    D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Tokens>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Tokens>, Output = ()>,
 {
     let calls =
         Calls::plain::<D, C, i32, m![1], m![{ Symbol<decoder::Capacity> }], N>(Kind::Tokens);
@@ -265,18 +331,19 @@ where
     }
 }
 
-/// A causal model that splits its calls over launches of its own.
-const fn launched<D: Launches>(
+/// A causal model `D` that splits its calls over launches of its own, each run by `Kernel`.
+const fn launched<D: Launches<Kernel> + 'static, Kernel>(
     architecture: &'static str,
     size: &'static str,
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    D::In<Storage>: Load,
-    D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
+    Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
+    Kernel::In<Storage>: Load,
+    Kernel::In<Delta>: Load,
+    Kernel::In<Host>: Send + Sync + 'static,
 {
-    let calls = Calls::launches::<D>();
+    let calls = Calls::launches::<D, Kernel>();
     Candidate {
         architecture,
         size,
@@ -296,20 +363,25 @@ const fn base<D, const C: decoder::Config, const N: usize>(
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+    D: Kernels<C, Adapting: DeviceSend>
+        + Transfer<In<Dram> = D>
+        + DeviceSend
+        + Send
+        + Sync
+        + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Values<C>>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Values<C>>, Output = ()>,
     decoder::Adapter<C, N, Dram>:
         Transfer<In<Dram> = decoder::Adapter<C, N, Dram>> + Send + Sync + 'static,
     <decoder::Adapter<C, N, Dram> as Transfer>::In<Storage>: Load,
     <decoder::Adapter<C, N, Dram> as Transfer>::In<Host>: Send + Sync + 'static,
     for<'t> [decoder::Layer<Held<'t, C>>; N]:
         TryFrom<Vec<decoder::Layer<Held<'t, C>>>> + DeviceSend,
-    for<'i, 'a, 's, 'b, 't> D: Module<
+    for<'i, 'a, 's, 'b, 't> D::Adapting: Module<
             Args<'i, 'a, 's, 'b, C, [decoder::Layer<Held<'t, C>>; N], decoder::Values<C>>,
             Output = (),
         >,
@@ -339,13 +411,13 @@ const fn classifier<D, const C: decoder::Config, const N: usize>(
     check: Check<Options>,
 ) -> Candidate<Options, Calls>
 where
-    D: Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
+    D: Kernels<C> + Transfer<In<Dram> = D> + DeviceSend + Send + Sync + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
-    [decoder::Layer; N]: TryFrom<Vec<decoder::Layer>> + DeviceSend,
+    [Idle<D, C>; N]: TryFrom<Vec<Idle<D, C>>> + DeviceSend,
     for<'i, 'a, 's, 'b> D:
-        Module<Args<'i, 'a, 's, 'b, C, [decoder::Layer; N], decoder::Scores>, Output = ()>,
+        Module<Args<'i, 'a, 's, 'b, C, [Idle<D, C>; N], decoder::Scores>, Output = ()>,
 {
     let calls = Calls::plain::<
         D,
@@ -440,7 +512,7 @@ fn mistral_nemo(source: View<'_>, _: &Options) -> Result<(), Error> {
 /// Ministral 3's language model beside an image encoder, which the load leaves unread.
 fn ministral(source: View<'_>, _: &Options) -> Result<(), Error> {
     language(source.config())
-        .and_then(|text| MISTRAL.check::<{ mistral::ministral::CONFIG }>(&text))
+        .and_then(|text| MISTRAL.check::<{ mistral3::CONFIG }>(&text))
         .map_err(|refusal| refusal.at(source.config_name()))?;
     Projections::Dense.admits(source)
 }

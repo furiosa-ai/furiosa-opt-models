@@ -11,6 +11,7 @@ pub use head::argmax::{Argmax, ScatterMax};
 pub use head::{
     Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, SelectRow, Selected, SequenceHead,
 };
+pub use layers::Stacked;
 use std::marker::PhantomData;
 
 mod backbone;

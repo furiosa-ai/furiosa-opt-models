@@ -1,4 +1,5 @@
-//! Mistral NeMo FP8 step on two chips: decode rows by tile, prompt chunks by fills of 256 rows.
+//! Mistral's schedules: Mistral 7B in BF16, whose layer is Llama's, and the FP8 step of Mistral NeMo
+//! on two chips, decode rows by tile and prompt chunks by fills of 256 rows.
 
 use super::nemo::{
     AttnBlocks, AttnPages, AttnWindows, CachePool, Chips, DEPTH, DecodeItems, DecodeShape,
@@ -7,6 +8,7 @@ use super::nemo::{
     MlpSlices, OBlocks, OCluster, OElem, OSlices, QkvBlocks, QkvCluster, QkvElem, QkvHeads,
     QkvSlices, RotRows, SCALE, ScaleScalar, SlotTable, Tokens, Wide,
 };
+use super::paged::{CONFIG, MistralForCausalLM};
 use super::{Groups, Head, Hidden, Queries};
 use crate::functional::activation::elementwise::add::{add, add_carried};
 use crate::functional::activation::elementwise::{accumulate_sum, accumulate_tile};
@@ -21,6 +23,7 @@ use crate::functional::quantization::{encode, encode_by_product, encode_chunks};
 use crate::functional::rotary::turn::{
     load_first_turns, load_turns, store_cluster, store_queries, turn,
 };
+use crate::models::decoder::{self, launch, llama, qwen3};
 use crate::modules::attention::items::PagedItems;
 use crate::modules::collective;
 use crate::modules::indexing::{Scatter, Store};
@@ -61,7 +64,43 @@ type Window = Tile<MaxRows, { Narrow64::SIZE }>;
 /// A launch's rows, a chip's half of their features.
 type HalfHiddenRows = HbmTensor<bf16, Chips, m![MaxRows, { Symbol<LocalHidden> }]>;
 
-/// A launch reads and writes a cache of every layer's blocks.
+/// Mistral 7B's layers.
+const LAYERS: usize = CONFIG.layers;
+
+/// Mistral 7B in BF16.
+impl<'i, 'a, 's, 'b>
+    Module<(
+        &'i mut decoder::Input<'a, CONFIG>,
+        decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; LAYERS]>>,
+    )> for Scheduled<MistralForCausalLM<CONFIG, llama::Dense<CONFIG>, LAYERS>>
+{
+    type Output = ();
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (((embedded, (blocks, _)), ()), tokens)): (
+            &'i mut decoder::Input<'a, CONFIG>,
+            decoder::State<'s, CONFIG, decoder::Stack<'b, [decoder::Layer; LAYERS]>>,
+        ),
+    ) {
+        let decoder::ForCausalLM { model, lm_head } = &self.0;
+        let (rows, selected) = launch::run_body::<CONFIG, _, LAYERS, { llama::EPSILON }>(
+            device,
+            (&model.body, &model.rotary_emb),
+            (input, embedded, blocks),
+            |device, stack, hidden, launch| {
+                qwen3::dense::forward::<CONFIG, (), LAYERS, { llama::EPSILON }>(
+                    device, stack, None, hidden, launch,
+                )
+            },
+        );
+        lm_head.read(device, &rows, selected, tokens);
+    }
+}
+
+/// Mistral NeMo: a launch reads and writes a cache of every layer's blocks.
 impl<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks)> for Scheduled<ForCausalLM> {
     type Output = Tokens;
 

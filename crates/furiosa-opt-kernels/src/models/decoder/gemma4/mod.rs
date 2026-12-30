@@ -1,113 +1,147 @@
-//! Gemma 4's dense text function: a scaled token embedding, sliding and full attention layers
-//! interleaved in checkpoint order, and a softcapped tied vocabulary head.
+//! Gemma 4's language model: a scaled token embedding its head shares, sliding and full attention
+//! layers interleaved in checkpoint order, and an NVFP4 feed-forward beside BF16 attention, up to
+//! eight rows a launch.
 //!
-//! - Its two attention kinds are a [`decoder::Config`] each, [`sliding::CONFIG`] and [`full::CONFIG`]; both
-//!   and every default are the served checkpoint's.
+//! - The two attention kinds are a geometry each, [`sliding`] and [`full`]; both and every default
+//!   are the served checkpoint's.
 
 use crate::Module;
-use crate::functional::activation::swiglu;
-use crate::functional::attention::geometry;
-use crate::functional::attention::table::History;
-use crate::functional::linear::fp8::ChannelScaled;
+use crate::functional::F32;
+use crate::functional::attention::{Strategy, geometry};
+use crate::functional::rotary::Rotation;
 use crate::models::decoder;
-use crate::modules::activation::{NewGelu, Tanh};
-use crate::modules::elementwise::Add;
+use crate::models::decoder::rows::{Capacity, Each, Every, Together};
+use crate::models::decoder::{ProjectedHeads, rows};
+use crate::modules::activation::NewGelu;
+use crate::modules::attention::dot_product::Attention;
+use crate::modules::attention::{Cached, Projection};
+use crate::modules::elementwise;
+use crate::modules::elementwise::{Add, Multiply};
+use crate::modules::feedforward::glu::Glu;
 use crate::modules::indexing::Scatter;
-use crate::modules::linear::Affine;
-use crate::modules::normalization::{RmsNorm, UnitRmsNorm};
+use crate::modules::language::{self, Embedding, Greedy};
+use crate::modules::linear::Linear;
+use crate::modules::normalization::{PerRow, RmsNorm, UnitRmsNorm};
 use crate::modules::rotary::Rotary;
-use crate::modules::{attention, elementwise, language, transformer};
+use crate::modules::transformer::SandwichNorm;
 use crate::tensor::cache::Blocks;
+use crate::tensor::live::Live;
 use crate::tensor::memory::Transfer;
 use crate::tensor::quantization::{
-    Activations, GroupScales, Quantization, ScalePoint, Scaled, TensorScale,
+    Activations, GroupScales, InputScales, Quantization, ScalePoint, TensorScale,
 };
-use crate::tensor::scalar::Value;
+use crate::tensor::{Chip, quantization};
 use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
 
-pub mod windowed;
+mod schedule;
 
-/// Scaled embedding, `S` sliding and `F` full attention layers, final norm and softcapped
-/// vocabulary logits, its attention projections FP8 and its feed-forward ones NVFP4.
-pub type Model<const S: usize = SLIDING, const F: usize = FULL> = Gemma4ForCausalLM<
-    Embedding<Vocabulary, Hidden>,
-    Qkv<sliding::QueryWidth, sliding::KvWidth, sliding::Heads, sliding::Head>,
-    Rotary<sliding::Head, sliding::Head>,
-    decoder::Attend<sliding::Heads, sliding::Groups, sliding::Head, UNSCALED>,
-    ChannelScaled<sliding::QueryWidth, Hidden>,
-    Qkv<full::QueryWidth, full::KvWidth, full::Heads, full::Head>,
-    Rotary<full::Head, full::Rotated>,
-    decoder::Attend<full::Heads, full::Groups, full::Head, UNSCALED>,
-    ChannelScaled<full::QueryWidth, Hidden>,
-    Scatter,
-    (),
-    decoder::FeedForward<Nvfp4<Hidden, Intermediate>, NewGelu, Nvfp4<Intermediate, Hidden>>,
-    RmsNorm<Hidden>,
-    Add,
-    Scale,
-    Head<Vocabulary, Hidden>,
-    S,
-    F,
+/// The checkpoint's language model.
+// vLLM's `Gemma4ForCausalLM`, `vllm/model_executor/models/gemma4.py`.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct Gemma4ForCausalLM<Tree = Model>(pub Tree);
+
+/// The tree. The head's logits are not soft-capped: that keeps their order, and a launch returns
+/// each row's greatest. Full layers project their values by the key weight.
+pub type Model = language::Decoder<
+    ScaledEmbedding<Together<Embedding<Vocabulary, Hidden>>, Scale>,
+    Layers<[SlidingLayer; SLIDING], [FullLayer; FULL]>,
+    PerRow<RmsNorm<Hidden>>,
+    Together<Greedy<Hidden, Vocabulary>>,
 >;
 
-/// Scaled embedding and interleaved decoder layers followed by final RMS normalization.
-pub type Body<const S: usize = SLIDING, const F: usize = FULL> = Model<S, F>::Body;
-
-/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
-/// The dense decoder: sliding and full attention layers, each normalized before and after both
-/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
-pub type Gemma4ForCausalLM<
-    Embedding,
-    SlidingQkv,
-    SlidingPosition,
-    SlidingAttend,
-    SlidingProject,
-    FullQkv,
-    FullPosition,
-    FullAttend,
-    FullProject,
-    Write,
-    Read,
-    Mlp,
-    Norm,
-    Add,
-    Scale,
-    Head,
-    const SLIDING_LAYERS: usize,
-    const FULL_LAYERS: usize,
-> = language::Decoder<
-    Embedding,
-    Layers<
-        [ScaledLayer<
-            transformer::SandwichNorm<
-                attention::Cached<
-                    SlidingQkv,
-                    SlidingPosition,
-                    Write,
-                    Read,
-                    SlidingAttend,
-                    SlidingProject,
-                >,
-                Mlp,
-                Norm,
-                Add,
-            >,
-            Scale,
-        >; SLIDING_LAYERS],
-        [ScaledLayer<
-            transformer::SandwichNorm<
-                attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
-                Mlp,
-                Norm,
-                Add,
-            >,
-            Scale,
-        >; FULL_LAYERS],
+pub type SlidingLayer = Layer<
+    Qkv<
+        sliding::QueryWidth,
+        sliding::Heads,
+        sliding::KvWidth,
+        sliding::Head,
+        RmsNorm<sliding::Head>,
+        Heads<sliding::Heads, sliding::KvWidth, sliding::Head, UnitRmsNorm<sliding::Head>>,
     >,
-    Norm,
-    Head,
+    Each<Rotary<sliding::Head, sliding::Head>>,
+    Attend<sliding::Heads, sliding::Groups, sliding::Head>,
+    Project<sliding::QueryWidth, Hidden>,
 >;
 
+/// A launch's 32 keys do not fill a tile of the norm that streams rows, so these norm a row a time.
+pub type FullLayer = Layer<
+    Qkv<
+        full::QueryWidth,
+        full::Heads,
+        full::KvWidth,
+        full::Head,
+        PerRow<RmsNorm<full::Head>>,
+        ByKey<Heads<full::Heads, full::KvWidth, full::Head, PerRow<UnitRmsNorm<full::Head>>>>,
+    >,
+    Each<Rotary<full::Head, full::Rotated>>,
+    Attend<full::Heads, full::Groups, full::Head>,
+    Project<full::QueryWidth, Hidden>,
+>;
+
+/// A layer: each branch normed before and after it, and the rows scaled by its `layer_scalar`.
+pub type Layer<Qkv, Position, Attend, Output> = ScaledLayer<
+    SandwichNorm<
+        Cached<Qkv, Position, Each<Scatter>, (), Attend, Output>,
+        Glu<
+            Quantized<Hidden, Intermediate>,
+            NewGelu,
+            Quantized<Hidden, Intermediate>,
+            Multiply,
+            Quantized<Intermediate, Hidden>,
+        >,
+        PerRow<RmsNorm<Hidden>>,
+        Add,
+    >,
+    Scale,
+>;
+
+axes![Hidden = 5376, Intermediate = 21504, Queries = 32];
+
+/// Layers whose rows attend [`WINDOW`] positions, and those that attend all of them.
+pub const SLIDING: usize = 50;
+pub const FULL: usize = 10;
+
+/// Positions a row of a sliding layer attends, its own among them.
+pub const WINDOW: usize = 1024;
+
+/// The rotary bases of the sliding layers and of the full ones.
+pub const THETA: [f32; 2] = [1e4, 1e6];
+
+/// How the checkpoint stores the feed-forward's projections; the others are BF16.
+pub const FEED_FORWARD: Quantization = Quantization::nvfp4(Activations::Fp4, ScalePoint::Late);
+
+/// Sliding attention geometry: 256-wide heads and three cache windows.
+pub mod sliding {
+    use crate::functional::attention::geometry;
+    use furiosa_opt_std::prelude::*;
+
+    axes![Heads = 16, QueryWidth = 8192, KvWidth = 4096];
+
+    pub type Head = geometry::Head<256>;
+    pub type Groups = geometry::QueryGroups<2>;
+    pub type Windows = geometry::Windows<3>;
+}
+
+/// Full attention geometry: 512-wide heads, 128 rotated coordinates and 512 cache windows.
+pub mod full {
+    use crate::functional::attention::geometry;
+    use furiosa_opt_std::prelude::*;
+
+    axes![Heads = 4, Groups = 8, QueryWidth = 16384, KvWidth = 2048];
+
+    pub type Head = geometry::Head<512>;
+    pub type Rotated = geometry::Rotated<128>;
+    pub type Windows = geometry::Windows<512>;
+}
+
+pub type Vocabulary = geometry::Vocabulary<262144>;
+
+/// Every sixth layer attends over its full history, the ones before it over a sliding window.
+pub const PERIOD: usize = 6;
+
+/// Each token's table row times the scale.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct ScaledEmbedding<Table, Scale> {
@@ -126,118 +160,6 @@ where
         let embedded = self.table.forward(&mut *device, args);
         self.scale.forward(device, &embedded)
     }
-}
-
-/// Token lookup scaled by the factor its configuration fixes.
-pub type Embedding<Vocabulary, Hidden> =
-    ScaledEmbedding<language::Embedding<Vocabulary, Hidden>, Scale>;
-
-/// An attention's query, key and value projections into heads: queries and keys
-/// normalized by learned gains, values by unit gain.
-pub type Qkv<QueryWidth, KvWidth, Heads, Head> = attention::Projection<
-    decoder::NormalizedHeads<ChannelScaled<Hidden, QueryWidth>, Queries, Head, RmsNorm<Head>>,
-    decoder::NormalizedHeads<ChannelScaled<Hidden, KvWidth>, Heads, Head, RmsNorm<Head>>,
-    decoder::NormalizedHeads<ChannelScaled<Hidden, KvWidth>, Heads, Head, UnitRmsNorm<Head>>,
->;
-
-#[derive(DeviceSend)]
-pub struct SoftcappedHead<Projection, Scale> {
-    pub projection: Projection,
-    pub reciprocal: Scale,
-    pub cap: Scale,
-}
-
-impl<Args, Logits, Scaled, Capped, O, Projection, Scale> Module<Args>
-    for SoftcappedHead<Projection, Scale>
-where
-    Projection: Module<Args, Output = Logits>,
-    Scale: for<'l> Module<&'l Logits, Output = Scaled> + for<'c> Module<&'c Capped, Output = O>,
-    Tanh: for<'x> Module<&'x Scaled, Output = Capped>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, args: Args) -> O {
-        let logits = self.projection.forward(&mut *device, args);
-        let scaled = self.reciprocal.forward(&mut *device, &logits);
-        let capped = Tanh.forward(&mut *device, &scaled);
-        self.cap.forward(device, &capped)
-    }
-}
-
-/// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
-pub type Head<Vocabulary, Hidden> =
-    SoftcappedHead<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>;
-
-/// Token id, semantic attention context and writable sliding/full layer-cache arrays.
-pub type Context<'a, const ALIGNED: bool = true, const S: usize = SLIDING, const F: usize = FULL> = (
-    Value,
-    attention::Context<&'a Value, &'a Value, History<'a, ALIGNED>>,
-    (
-        &'a mut [Blocks<sliding::Heads, sliding::Head>; S],
-        &'a mut [Blocks<full::Heads, full::Head>; F],
-    ),
-);
-
-/// Sliding and full attention layer counts of the served checkpoint.
-pub const SLIDING: usize = sliding::CONFIG.layers;
-pub const FULL: usize = full::CONFIG.layers;
-
-/// Every sixth layer attends over its full history, the ones before it over a sliding window.
-pub const PERIOD: usize = 6;
-
-pub type Hidden = geometry::Hidden<{ sliding::CONFIG.hidden }>;
-pub type Intermediate = swiglu::Intermediate<{ sliding::CONFIG.intermediate }>;
-pub type Vocabulary = geometry::Vocabulary<{ sliding::CONFIG.vocabulary }>;
-pub type Queries = geometry::QueryHeads<{ sliding::CONFIG.query_heads() }>;
-
-/// Sliding attention geometry: 256-wide heads and three cache windows.
-pub mod sliding {
-    use crate::functional::attention::geometry;
-    use crate::models::decoder::Config;
-
-    pub const CONFIG: Config = Config {
-        hidden: 3840,
-        intermediate: 15360,
-        vocabulary: 262144,
-        compiled_vocabulary: 262144,
-        kv_heads: 8,
-        head_dim: 256,
-        groups: 2,
-        rotated: 256,
-        windows: 3,
-        layers: 40,
-        tempered: false,
-    };
-
-    pub type Head = geometry::Head<{ CONFIG.head_dim }>;
-    pub type Heads = geometry::Heads<{ CONFIG.kv_heads }>;
-    pub type Groups = geometry::QueryGroups<{ CONFIG.groups }>;
-    pub type QueryWidth = geometry::QueryWidth<{ CONFIG.query_width() }>;
-    pub type KvWidth = geometry::KvWidth<{ CONFIG.kv_width() }>;
-}
-
-/// Full attention geometry: 512-wide heads, 128 rotated coordinates and 512 cache windows.
-pub mod full {
-    use super::sliding;
-    use crate::functional::attention::geometry;
-    use crate::models::decoder::Config;
-
-    pub const CONFIG: Config = Config {
-        kv_heads: 1,
-        head_dim: 512,
-        groups: 16,
-        rotated: 128,
-        windows: 512,
-        layers: 8,
-        ..sliding::CONFIG
-    };
-
-    pub type Head = geometry::Head<{ CONFIG.head_dim }>;
-    pub type Heads = geometry::Heads<{ CONFIG.kv_heads }>;
-    pub type Groups = geometry::QueryGroups<{ CONFIG.groups }>;
-    pub type QueryWidth = geometry::QueryWidth<{ CONFIG.query_width() }>;
-    pub type KvWidth = geometry::KvWidth<{ CONFIG.kv_width() }>;
-    pub type Rotated = geometry::Rotated<{ CONFIG.rotated }>;
 }
 
 /// The sliding and the full attention layers, each kind in checkpoint order: a full layer follows
@@ -316,6 +238,7 @@ where
     }
 }
 
+/// A layer whose rows its `layer_scalar` scales.
 #[derive(DeviceSend, Transfer)]
 #[transfer(manual)]
 pub struct ScaledLayer<Layer, Scale> {
@@ -336,20 +259,86 @@ where
     }
 }
 
-/// An NVFP4 projection, as the served checkpoint stores its feed-forward.
-type Nvfp4<In, Out> = Affine<
-    Scaled<
-        HbmTensor<f4e2m1, Chip, m![Out, In]>,
-        HbmTensor<f8e4m3, Chip, GroupScales<In, Out>>,
-        { Quantization::nvfp4(Activations::Bf16, ScalePoint::Early) },
-        TensorScale,
-    >,
-    (),
->;
-
 type Scale = elementwise::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
-type Chip = m![1];
+type Project<I, O> = Together<Linear<I, O>>;
+type Quantized<I, O> = Together<
+    quantization::Scaled<
+        HbmTensor<f4e2m1, Chip, m![O, I]>,
+        HbmTensor<f8e4m3, Chip, GroupScales<I, O>>,
+        { FEED_FORWARD },
+        (TensorScale, InputScales),
+    >,
+>;
+
+/// `Count` heads a row, projected and normalized by `Norm`.
+type Heads<Count, Width, Head, Norm> = decoder::HeadNorm<
+    ProjectedHeads<Project<Hidden, Width>, m![{ Symbol<Every<Count>> }, Head]>,
+    Norm,
+>;
+
+/// Values projected by the key weight, under which their projection loads.
+#[derive(DeviceSend, Transfer)]
+#[transfer(manual)]
+pub struct ByKey<Heads>(pub Heads);
+
+impl<Args, Heads: Module<Args>> Module<Args> for ByKey<Heads> {
+    type Output = Heads::Output;
+
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        self.0.forward(device, args)
+    }
+}
+
+/// Queries of `Width` features, normalized, keys of `KvWidth` normalized by `Key`, and values `Value`.
+type Qkv<Width, KvHeads, KvWidth, Head, Key, Value> = Projection<
+    Heads<Queries, Width, Head, RmsNorm<Head>>,
+    Heads<KvHeads, KvWidth, Head, Key>,
+    Value,
+>;
+
+/// Attention whose normalized queries and keys need no score multiplier.
+type Attend<Heads, Groups, Head> =
+    Each<Attention<PhantomData<(Heads, Groups, Head)>, F32<{ UNSCALED }>, { Strategy::Windows }>>;
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
+
+/// A launch takes every row through the tree at once.
+impl<'i, 'c> Module<(&'i Input, Caches<'c>)> for Gemma4ForCausalLM {
+    type Output = Tokens;
+
+    #[inline]
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (sliding, full)): (&'i Input, Caches<'c>),
+    ) -> Tokens {
+        let live = Live::<(), Capacity>::read(&input.live);
+        let contexts = (
+            &input.sliding.context(&input.rotation.sliding, live),
+            &input.full.context(&input.rotation.full, live),
+        );
+        let mut layers = (sliding.each_mut(), full.each_mut());
+        self.0
+            .forward(device, (&input.tokens, contexts, &mut layers))
+    }
+}
+
+/// Each row's rotation in the sliding layers, then in the full ones.
+#[derive(DeviceSend)]
+pub struct Rotations {
+    pub sliding: Rotation<sliding::Head, Chip, Capacity>,
+    pub full: Rotation<full::Rotated, Chip, Capacity>,
+}
+
+pub type Input = rows::Input<Rotations, sliding::Windows, full::Windows>;
+
+/// The sliding layers' caches and the full ones', each in layer order.
+pub type Caches<'c> = (
+    &'c mut [Blocks<sliding::Heads, sliding::Head>; SLIDING],
+    &'c mut [Blocks<full::Heads, full::Head>; FULL],
+);
+
+/// Each row's next token; rows past the live ones are unspecified.
+pub type Tokens = HbmTensor<i32, Chip, m![Capacity]>;

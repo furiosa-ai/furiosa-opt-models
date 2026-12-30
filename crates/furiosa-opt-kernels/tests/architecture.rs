@@ -79,10 +79,12 @@ const TREE: &[(&str, &[&str])] = &[
             "bamba.rs",
             "deepseek_v2.rs",
             "gemma4",
+            "launch.rs",
             "llama",
             "mamba.rs",
             "mamba2.rs",
             "mistral",
+            "mistral3",
             "mixtral.rs",
             "mod.rs",
             "muse_glimmer",
@@ -90,7 +92,6 @@ const TREE: &[(&str, &[&str])] = &[
             "qwen3",
             "qwen3_moe.rs",
             "rows.rs",
-            "schedule",
         ],
     ),
     // The functions of `torch.nn.functional`.
@@ -169,10 +170,9 @@ fn shipped(text: &str) -> &str {
     tests.map_or(text, |(at, _)| &text[..at])
 }
 
-/// Whether `path` is a model's own schedule, or a part of it.
+/// Whether `path` is a model's schedule.
 fn schedules(path: &str) -> bool {
-    path.starts_with("src/models/")
-        && (path.ends_with("/schedule.rs") || path.contains("/schedule/"))
+    path.starts_with("src/models/") && path.ends_with("/schedule.rs")
 }
 
 fn names(code: &str, words: &[&str]) -> bool {
@@ -283,7 +283,6 @@ fn a_model_tree_does_not_name_how_it_runs() {
                     &code(text),
                     &[
                         "Scheduled<",
-                        "models::decoder::schedule",
                         "super::schedule",
                         "crate::schedule",
                         "pubmodschedule;",
@@ -295,30 +294,71 @@ fn a_model_tree_does_not_name_how_it_runs() {
     assert!(named.is_empty(), "move to `schedule.rs`: {named:#?}");
 }
 
-/// The schedules several models share stay crate-private under their kind, and know none of the
-/// models' own schedules.
+/// A decoder is its `model_type`'s tree in `mod.rs` and, where it has one, its schedule beside it: no
+/// folder of schedules, no second tree by how a launch windows its rows.
 #[test]
-fn shared_schedules_are_private_and_below_the_models_own() {
-    let (_, lib) = sources("src")
+fn a_decoder_is_a_tree_and_its_schedule() {
+    let split: Vec<_> = sources("src/models/decoder")
         .into_iter()
-        .find(|(path, _)| path == "src/lib.rs")
-        .unwrap();
-    assert!(!lib.contains("mod schedule;"));
-    let (_, decoder) = sources("src/models/decoder")
-        .into_iter()
-        .find(|(path, _)| path == "src/models/decoder/mod.rs")
-        .unwrap();
-    assert!(decoder.contains("\npub(crate) mod schedule;"));
-    let above: Vec<_> = sources("src/models/decoder/schedule")
-        .into_iter()
-        .filter(|(_, text)| {
-            code(text)
-                .replace("crate::models::decoder::schedule", "")
-                .contains("::schedule")
+        .map(|(path, _)| path)
+        .filter(|path| {
+            let part = path.trim_start_matches("src/models/decoder/");
+            part.starts_with("schedule/")
+                || part
+                    .split_once('/')
+                    .is_some_and(|(_, file)| !matches!(file, "mod.rs" | "schedule.rs"))
         })
+        .collect();
+    assert!(split.is_empty(), "fold into the model: {split:#?}");
+}
+
+/// A decoder's schedule is a sequence of calls: no trait describes the models or the row counts it
+/// runs, and no leaf is begun, kept as a guest or deferred by a combinator.
+#[test]
+fn a_decoder_schedule_has_no_language_of_its_own() {
+    const RETIRED: &[&str] = &[
+        "traitSpec",
+        "traitMode",
+        "traitCut",
+        "structFew",
+        "structMany",
+        "structGuest",
+        "structDeferred",
+        "Begin(",
+    ];
+    let spoken: Vec<_> = sources("src/models/decoder")
+        .into_iter()
+        .filter(|(_, text)| names(&code(text), RETIRED))
         .map(|(path, _)| path)
         .collect();
-    assert!(above.is_empty(), "{above:#?}");
+    assert!(
+        spoken.is_empty(),
+        "call the functions in order: {spoken:#?}"
+    );
+}
+
+/// How a model is launched is not part of its name, and the engine's registry alone chooses it.
+#[test]
+fn only_the_registry_chooses_how_a_model_runs() {
+    const ENGINE: &str = "../furiosa-opt-models/src";
+    let chosen: Vec<_> = sources("src")
+        .into_iter()
+        .filter(|(_, text)| {
+            names(
+                &code(text),
+                &["ForCausalLM=Scheduled<", "ForCausalLM=Sequential<"],
+            )
+        })
+        .chain(sources(ENGINE).into_iter().filter(|(path, text)| {
+            !path.starts_with(&format!("{ENGINE}/registry/"))
+                && names(
+                    &code(text),
+                    &["Scheduled<", "Scheduled::", "Sequential<", "Sequential::of"],
+                )
+        }))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(chosen.is_empty(), "choose in the registry: {chosen:#?}");
 }
 
 /// An alias belongs to the op, the module or the model that takes it, not to all of the models.

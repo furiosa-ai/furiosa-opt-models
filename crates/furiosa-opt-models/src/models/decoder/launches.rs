@@ -20,8 +20,9 @@ use std::sync::Arc;
 mod grouped;
 mod nemo;
 
-/// A decoder whose calls return the token of each kept row over launches of its own.
-pub(crate) trait Launches: Transfer<In<Dram> = Self> + Send + Sync + 'static {
+/// A decoder whose calls return the token of each kept row over launches of its own, each run by
+/// `Kernel`, the decoder as the registry has it launched.
+pub(crate) trait Launches<Kernel> {
     const CHIPS: usize = 1;
     /// The element type of the cached keys and values.
     const KV_CACHE: Dtype = Dtype::Bf16;
@@ -31,16 +32,17 @@ pub(crate) trait Launches: Transfer<In<Dram> = Self> + Send + Sync + 'static {
     /// The launches of a call, in the order they run.
     fn stage(packed: &Packed<'_>, batch_invariant: bool) -> Result<Vec<Staged>, Error>;
 
-    fn forward(&self, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error>;
+    fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error>;
 }
 
 impl Calls {
-    /// The calls of a decoder that splits them over launches and runs no adapter.
-    pub(crate) const fn launches<D: Launches>() -> Self
+    /// The calls of a decoder `D` that splits them over launches of `Kernel` and runs no adapter.
+    pub(crate) const fn launches<D: Launches<Kernel> + 'static, Kernel>() -> Self
     where
-        D::In<Storage>: Load,
-        D::In<Delta>: Load,
-        D::In<Host>: Send + Sync + 'static,
+        Kernel: Transfer<In<Dram> = Kernel> + Send + Sync + 'static,
+        Kernel::In<Storage>: Load,
+        Kernel::In<Delta>: Load,
+        Kernel::In<Host>: Send + Sync + 'static,
     {
         Self {
             kind: Kind::Tokens,
@@ -60,10 +62,8 @@ impl Calls {
             constants: |_| Ok(Arc::new(())),
             open: |checkpoint, scope, quantization| {
                 Box::new(Model {
-                    parameters: Parameters::<D>::new(checkpoint, scope, quantization),
-                    forward: |model: &D, device: &mut Device, call: Call<'_>| {
-                        model.forward(device, call)
-                    },
+                    parameters: Parameters::<Kernel>::new(checkpoint, scope, quantization),
+                    forward: D::forward,
                 })
             },
         }

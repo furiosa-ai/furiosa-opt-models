@@ -7,15 +7,15 @@ use crate::Error;
 use crate::models::decoder::cache;
 use crate::models::{forward, viewed};
 use crate::tensor::{Tensor, alias};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::functional::attention::gqa;
 use furiosa_opt_kernels::functional::attention::table::PADDING_BIAS;
 use furiosa_opt_kernels::functional::rotary::{PairFrequencies, Rotation};
-use furiosa_opt_kernels::models::decoder::gemma4::{Layers, windowed};
+use furiosa_opt_kernels::models::decoder::gemma4::{self, Gemma4ForCausalLM, Layers};
 use furiosa_opt_kernels::models::decoder::rows::{self, Capacity, Reads};
 use furiosa_opt_kernels::models::decoder::{BlockIndex, muse_glimmer};
 use furiosa_opt_kernels::tensor::Chip;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
-use furiosa_opt_kernels::{Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::ops::Range;
@@ -172,16 +172,16 @@ group!(
 );
 group!(
     GemmaSliding,
-    windowed::sliding::Heads,
-    windowed::sliding::Head,
-    windowed::sliding::Windows,
-    cache::Window::Sliding(windowed::WINDOW)
+    gemma4::sliding::Heads,
+    gemma4::sliding::Head,
+    gemma4::sliding::Windows,
+    cache::Window::Sliding(gemma4::WINDOW)
 );
 group!(
     GemmaFull,
-    windowed::full::Heads,
-    windowed::full::Head,
-    windowed::full::Windows,
+    gemma4::full::Heads,
+    gemma4::full::Head,
+    gemma4::full::Windows,
     cache::Window::Full
 );
 
@@ -231,21 +231,21 @@ fn stage<Sliding: Group, Full: Group>(packed: &Packed<'_>, frequencies: &[&[f32]
         .collect()
 }
 
-/// Runs `call` on `model`, whose launches bind their rotations by `rotations`.
-fn serve<'m, 'c, T, R, Sliding, Full, const S: usize, const F: usize>(
-    model: &'m T,
+/// Runs `call` by launches of `kernel`, which bind their rotations by `rotations`.
+fn serve<'k, 'c, Kernel, R, Sliding, Full, const S: usize, const F: usize>(
+    kernel: &'k Kernel,
     device: &mut Device,
     mut call: Call<'c>,
     rotations: fn(&mut dyn Iterator<Item = HbmBuffer>) -> Result<R, Error>,
 ) -> Result<Tensor, Error>
 where
-    T: DeviceSend,
+    Kernel: DeviceSend,
     R: DeviceSend,
     Sliding: Group,
     Full: Group,
     [Blocks<Sliding::Heads, Sliding::Head>; S]: Send + Sync + 'static,
     [Blocks<Full::Heads, Full::Head>; F]: Send + Sync + 'static,
-    for<'i, 's> Sequential<T>: Module<
+    for<'i, 's> Kernel: Module<
             (
                 &'i rows::Input<R, Sliding::Windows, Full::Windows>,
                 (
@@ -274,11 +274,7 @@ where
         let mut chosen: HbmTensor<i32, Chip, m![Capacity]> = DeviceOutput::alloc(device)?;
         launch(
             forward,
-            (
-                &mut *device,
-                Sequential::of(model),
-                (&input, (&mut *sliding, &mut *full)),
-            ),
+            (&mut *device, kernel, (&input, (&mut *sliding, &mut *full))),
         )
         .output(&mut chosen)
         .submit()
@@ -289,7 +285,14 @@ where
 }
 
 /// Muse Glimmer rotates its sliding layers alone.
-impl Launches for muse_glimmer::ForCausalLM {
+impl<Kernel> Launches<Kernel> for muse_glimmer::ForCausalLM
+where
+    Kernel: DeviceSend
+        + for<'i, 'c> Module<
+            (&'i muse_glimmer::Input, muse_glimmer::Caches<'c>),
+            Output = muse_glimmer::Tokens,
+        >,
+{
     fn limits() -> Limits {
         limits::<MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>()
     }
@@ -300,9 +303,9 @@ impl Launches for muse_glimmer::ForCausalLM {
         Ok(stage::<MuseSliding, MuseFull>(packed, &[pairs.pairs()]))
     }
 
-    fn forward(&self, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
+    fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
         serve::<_, _, MuseSliding, MuseFull, { muse_glimmer::SLIDING }, { muse_glimmer::FULL }>(
-            self,
+            kernel,
             device,
             call,
             |views| rotation::<muse_glimmer::Head>(views),
@@ -311,27 +314,31 @@ impl Launches for muse_glimmer::ForCausalLM {
 }
 
 /// Gemma 4 rotates each group by its own base.
-impl Launches for windowed::ForCausalLM {
+impl<Kernel> Launches<Kernel> for Gemma4ForCausalLM
+where
+    Kernel: DeviceSend
+        + for<'i, 'c> Module<(&'i gemma4::Input, gemma4::Caches<'c>), Output = gemma4::Tokens>,
+{
     fn limits() -> Limits {
-        limits::<GemmaSliding, GemmaFull, { windowed::SLIDING }, { windowed::FULL }>()
+        limits::<GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>()
     }
 
     fn stage(packed: &Packed<'_>, _: bool) -> Result<Vec<Staged>, Error> {
-        use windowed::{full, sliding};
-        let [own, global] = windowed::THETA;
+        use gemma4::{full, sliding};
+        let [own, global] = gemma4::THETA;
         let own = PairFrequencies::<sliding::Head>::unscaled::<sliding::Head>(own)?;
         let global = PairFrequencies::<full::Rotated>::unscaled::<full::Head>(global)?;
         let frequencies = [own.pairs(), global.pairs()];
         Ok(stage::<GemmaSliding, GemmaFull>(packed, &frequencies))
     }
 
-    fn forward(&self, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
-        serve::<_, _, GemmaSliding, GemmaFull, { windowed::SLIDING }, { windowed::FULL }>(
-            self,
+    fn forward(kernel: &Kernel, device: &mut Device, call: Call<'_>) -> Result<Tensor, Error> {
+        serve::<_, _, GemmaSliding, GemmaFull, { gemma4::SLIDING }, { gemma4::FULL }>(
+            kernel,
             device,
             call,
             |views| {
-                Ok(windowed::Rotations {
+                Ok(gemma4::Rotations {
                     sliding: rotation(views)?,
                     full: rotation(views)?,
                 })

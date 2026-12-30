@@ -7,17 +7,17 @@ use crate::Error;
 use crate::models::decoder::cache;
 use crate::models::{forward, viewed};
 use crate::tensor::{Dtype, Tensor, alias};
+use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::functional::attention::full::paged::{
     self, Items, ReachRows, Tiling, Waves, WideTime128,
 };
 use furiosa_opt_kernels::functional::rotary::Rotation;
 use furiosa_opt_kernels::models::decoder::mistral::nemo::{
     AttnBlocks, AttnPages, AttnWindows, Chips, DEPTH, ForCausalLM, Input, LocalKvHeads, MaxRows,
-    THETA, Wide,
+    THETA, Tokens, Wide,
 };
 use furiosa_opt_kernels::models::decoder::mistral::{Groups, Head};
 use furiosa_opt_kernels::tensor::cache::Block;
-use furiosa_opt_kernels::{Module, Scheduled};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::io;
@@ -177,9 +177,11 @@ fn bind(tokens: &HbmBuffer, views: &mut dyn Iterator<Item = HbmBuffer>) -> Resul
     })
 }
 
-impl Launches for ForCausalLM {
-    const CHIPS: usize =
-        <Scheduled<Self> as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize;
+impl<Kernel> Launches<Kernel> for ForCausalLM
+where
+    Kernel: DeviceSend + for<'i, 'c> Module<(&'i Input, &'c mut AttnBlocks), Output = Tokens>,
+{
+    const CHIPS: usize = <Kernel as Module<(&Input, &mut AttnBlocks)>>::TOPOLOGY.chips as usize;
     const KV_CACHE: Dtype = Dtype::F8E4M3;
 
     fn limits() -> Limits {
@@ -207,7 +209,7 @@ impl Launches for ForCausalLM {
         Ok(works.map(|work| stage(work, packed, tiling)).collect())
     }
 
-    fn forward(&self, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
+    fn forward(kernel: &Kernel, device: &mut Device, mut call: Call<'_>) -> Result<Tensor, Error> {
         let caches = std::mem::take(&mut call.caches);
         let Ok([cache]) = <[_; 1]>::try_from(caches) else {
             unreachable!("a packed call holds the one cache its limits list");
@@ -219,14 +221,11 @@ impl Launches for ForCausalLM {
         run(device, &call, |device, tokens, views| {
             let input = bind(tokens, views)?;
             let mut chosen: HbmTensor<i32, Chips, m![MaxRows]> = DeviceOutput::alloc(device)?;
-            launch(
-                forward,
-                (&mut *device, Scheduled::of(self), (&input, &mut *blocks)),
-            )
-            .output(&mut chosen)
-            .submit()
-            .accepted()
-            .map(drop)?;
+            launch(forward, (&mut *device, kernel, (&input, &mut *blocks)))
+                .output(&mut chosen)
+                .submit()
+                .accepted()
+                .map(drop)?;
             Ok(chosen.into_buffer())
         })
     }

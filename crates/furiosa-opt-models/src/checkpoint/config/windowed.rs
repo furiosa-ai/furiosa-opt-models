@@ -6,7 +6,7 @@ use super::{Refusal, fixed, parse};
 use crate::Error;
 use crate::checkpoint::View;
 use furiosa_opt_kernels::functional::attention::geometry::QueryWidth;
-use furiosa_opt_kernels::models::decoder::gemma4::{self, windowed};
+use furiosa_opt_kernels::models::decoder::gemma4;
 use furiosa_opt_kernels::models::decoder::muse_glimmer;
 use furiosa_opt_kernels::tensor::quantization::Quantization;
 use furiosa_opt_std::prelude::AxisName;
@@ -185,9 +185,9 @@ pub(crate) fn muse_glimmer(source: View<'_>) -> Result<(), Error> {
 
 /// Gemma 4's language model beside its vision tower, which the load leaves unread.
 pub(crate) fn gemma4(source: View<'_>) -> Result<(), Error> {
-    use windowed::{
-        FEED_FORWARD, FULL, Hidden, Intermediate, Queries, SLIDING, THETA, Vocabulary, WINDOW,
-        full, sliding,
+    use gemma4::{
+        FEED_FORWARD, FULL, Hidden, Intermediate, PERIOD, Queries, SLIDING, THETA, Vocabulary,
+        WINDOW, full, sliding,
     };
 
     #[derive(Deserialize)]
@@ -229,7 +229,7 @@ pub(crate) fn gemma4(source: View<'_>) -> Result<(), Error> {
                 Vocabulary::SIZE,
             ],
             layers: SLIDING + FULL,
-            period: gemma4::PERIOD,
+            period: PERIOD,
             window: WINDOW,
             positions: full::Windows::SIZE * KEYS,
             epsilon: 1e-6,

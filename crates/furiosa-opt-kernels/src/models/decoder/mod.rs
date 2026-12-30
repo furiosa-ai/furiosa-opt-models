@@ -21,19 +21,17 @@ use crate::modules::elementwise::Multiply;
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::linear::Affine;
 #[doc(inline)]
-pub use crate::modules::lora::States;
-#[doc(inline)]
 pub use crate::modules::lora::{RANK, Rank};
 use crate::modules::shape::Reshape;
 use crate::tensor::Chip;
 use crate::tensor::memory::Transfer;
 use furiosa_opt_std::prelude::*;
 #[doc(hidden)]
-pub use schedule::launch::{
+pub use launch::{
     Adapted, Adapter, Body, Context, Layer, Operands, Over, Positions, Reach, Rotations, Selection,
-    Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows,
+    Selections, Sequences, Stack, State, Terms, Waves, Work, adapted, rows, unadapted,
 };
-pub use schedule::launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
+pub use launch::{Base, Capacity, Classifier, Ids, Input, Model, Scores, Tokens, Values};
 use std::fmt;
 use std::fmt::Debug;
 use std::marker::{ConstParamTy, PhantomData};
@@ -41,17 +39,18 @@ use std::marker::{ConstParamTy, PhantomData};
 pub mod bamba;
 pub mod deepseek_v2;
 pub mod gemma4;
+pub(crate) mod launch;
 pub mod llama;
 pub mod mamba;
 pub mod mamba2;
 pub mod mistral;
+pub mod mistral3;
 pub mod mixtral;
 pub mod muse_glimmer;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
 pub mod rows;
-pub(crate) mod schedule;
 
 axes![KvHeads = 8, Head = 128, Chunks = 80];
 
