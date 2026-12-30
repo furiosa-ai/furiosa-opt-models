@@ -78,7 +78,9 @@ from ray import serve
 
 @serve.deployment(
     request_router_config={
-        "request_router_class": ("furiosa_opt_serve_ray.request_router.OptServeMetricsRequestRouter"),
+        "request_router_class": (
+            "furiosa_opt_serve_ray.request_router.OptServeMetricsRequestRouter"
+        ),
         "request_router_kwargs": {
             "endpoint_resolver_class_path": (
                 "furiosa_opt_serve_ray.request_router:StaticMetricsEndpointResolver"
