@@ -82,9 +82,9 @@ where
         type Mean<R, Width, Chips> = DmTensor<
             f32,
             Chips,
-            m![R % ({ T<Width> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+            m![R % ({ T<Width> }) / ({ Lines<Width, VECTORS> })],
             m![
-                R % ({ Symbol<Lines<Width, VECTORS>> }),
+                R % ({ Lines<Width, VECTORS> }),
                 { Symbol<TileParts<Width, VECTORS>> }
             ],
             m![1 # 8],

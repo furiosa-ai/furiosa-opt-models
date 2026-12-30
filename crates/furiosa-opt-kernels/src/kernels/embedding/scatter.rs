@@ -3,6 +3,7 @@
 use crate::kernels::attention;
 use crate::kernels::linear::argmax::Selected;
 use crate::kernels::normalization::{Chunk, RowMajor, Spread};
+pub use crate::kernels::shape::Run;
 use crate::primitives::layout::{Lanes, RowGroups as Layout, Single, Tile};
 use crate::primitives::order::Packets;
 use crate::primitives::{Entry, Keyed, Map, Transport, contramap, flat_map, map};
@@ -164,15 +165,6 @@ pub enum RegisterShape {
     Flattened,
     /// Require `[1, learned_rows, width]` exactly.
     Batched(usize),
-}
-
-/// `N` consecutive rows, as one copy moves them.
-#[derive(Clone, Debug)]
-pub struct Run<const N: usize>;
-
-impl<const N: usize> AxisName for Run<N> {
-    const NAME: Ident = Ident::new("Run");
-    const SIZE: usize = N;
 }
 
 #[derive(Clone, Debug)]

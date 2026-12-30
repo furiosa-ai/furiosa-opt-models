@@ -67,23 +67,17 @@ impl<W: AxisName, const V: usize> AxisName for TileParts<W, V> {
     const SIZE: usize = tiling::parts(W::SIZE, V);
 }
 
-/// Rows of a tile a cluster holds: one a group of [`TileParts`] slices.
-#[derive(Clone, Debug)]
-pub(crate) struct Lines<W, const V: usize>(PhantomData<W>);
-
-impl<W: AxisName, const V: usize> AxisName for Lines<W, V> {
-    const NAME: Ident = Ident::new("Lines");
-    const SIZE: usize = crate::primitives::hardware::engine::SLICES / TileParts::<W, V>::SIZE;
-}
-
-/// Rows of a tile: both clusters' [`Lines`].
+/// Rows of a tile: one a group of [`TileParts`] slices of either cluster.
 #[derive(Clone, Debug)]
 pub(crate) struct TileRows<W, const V: usize>(PhantomData<W>);
 
 impl<W: AxisName, const V: usize> AxisName for TileRows<W, V> {
     const NAME: Ident = Ident::new("TileRows");
-    const SIZE: usize = 2 * Lines::<W, V>::SIZE;
+    const SIZE: usize = 2 * crate::primitives::hardware::engine::SLICES / TileParts::<W, V>::SIZE;
 }
+
+/// Rows of a tile a cluster holds.
+pub(crate) type Lines<W, const V: usize> = m![{ Symbol<TileRows<W, V>> } / 2];
 
 /// One slice's part of a row.
 pub(crate) type TilePart<W, const V: usize> = m![W % (W / ({ Symbol<TileParts<W, V>> }))];
@@ -93,8 +87,8 @@ pub(crate) type TilePart<W, const V: usize> = m![W % (W / ({ Symbol<TileParts<W,
 pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTensor<
     D,
     Chips,
-    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
-    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
+    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Lines<W, V> })],
+    m![R % ({ Lines<W, V> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     E,
 >;
 
@@ -102,8 +96,8 @@ pub(crate) type Tile<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = DmTen
 pub(crate) type Operand<D, R, W, const V: usize, Chips, E = TilePart<W, V>> = VrfTensor<
     D,
     Chips,
-    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Symbol<Lines<W, V>> })],
-    m![R % ({ Symbol<Lines<W, V>> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
+    m![R % ({ Symbol<TileRows<W, V>> }) / ({ Lines<W, V> })],
+    m![R % ({ Lines<W, V> }), W / (W / ({ Symbol<TileParts<W, V>> }))],
     E,
 >;
 

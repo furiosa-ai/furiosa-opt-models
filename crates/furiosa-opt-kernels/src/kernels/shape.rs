@@ -15,6 +15,24 @@ impl<A: AxisName, B: AxisName> AxisName for Sum<A, B> {
     const SIZE: usize = A::SIZE + B::SIZE;
 }
 
+/// How many `T`-row tiles `R` rows hold.
+#[derive(Clone, Debug)]
+pub struct Tiles<R, T>(PhantomData<(R, T)>);
+
+impl<R: AxisName, T: AxisName> AxisName for Tiles<R, T> {
+    const NAME: Ident = Ident::new("Tiles");
+    const SIZE: usize = R::SIZE / T::SIZE;
+}
+
+/// `N` consecutive rows, as one copy moves them.
+#[derive(Clone, Debug)]
+pub struct Run<const N: usize>;
+
+impl<const N: usize> AxisName for Run<N> {
+    const NAME: Ident = Ident::new("Run");
+    const SIZE: usize = N;
+}
+
 /// The same data-memory cells under other axis names.
 pub fn reshape_on_chip<D, SX, SC, SS, SE, DX, DC, DS, DE>(
     _: &mut Device,

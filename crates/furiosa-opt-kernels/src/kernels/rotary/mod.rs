@@ -66,14 +66,6 @@ impl<Head: AxisName> Rotation<Head> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PairWidth<Rotated>(PhantomData<Rotated>);
-
-impl<Rotated: AxisName> AxisName for PairWidth<Rotated> {
-    const NAME: Ident = Ident::new("PairWidth");
-    const SIZE: usize = Rotated::SIZE / 2;
-}
-
 /// Whole heads within each rotary DM slice.
 pub(crate) type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
     DmTensor<D, Chips, Cluster, m![{Heads} # 256], m![Head]>;
@@ -560,7 +552,6 @@ where
         );
     }
     type HeadSlices<Heads> = m![{Heads} # 256];
-    type Row<R> = PairWidth<R>;
     let heads = contramap::<
         DmTensor<bf16, Chip, Cluster, HeadSlices<Heads>, m![Head]>,
         { Transport::Tdma },

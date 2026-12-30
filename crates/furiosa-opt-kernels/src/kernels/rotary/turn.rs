@@ -1,24 +1,14 @@
 //! Rotary embedding of projected heads in the slices that projected them, eight rows a slice.
 
-use std::marker::PhantomData;
-
 use furiosa_opt_std::prelude::*;
 
 use super::Rotation;
+pub use crate::kernels::shape::Tiles;
 use crate::primitives::order::Packets;
 use crate::primitives::zip_with::{Between, Interleave, Unzip};
 use crate::primitives::{Map, Transport, ZipWith, contramap, map, zip_with};
 
 axes![One = 1, Half = 2, Turned = 2];
-
-/// How many `T`-row tiles `R` rows hold.
-#[derive(Clone, Debug)]
-pub struct Tiles<R, T>(PhantomData<(R, T)>);
-
-impl<R: AxisName, T: AxisName> AxisName for Tiles<R, T> {
-    const NAME: Ident = Ident::new("Tiles");
-    const SIZE: usize = R::SIZE / T::SIZE;
-}
 
 /// Coefficients of `F` tiles: a slice holds those of the rows it projects.
 pub type Turns<Chips, C, S, F, T, Head> = DmTensor<bf16, Chips, C, S, m![{ F }, T % 8, Head]>;

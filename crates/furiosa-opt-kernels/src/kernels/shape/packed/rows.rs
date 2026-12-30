@@ -1,6 +1,7 @@
 //! Checked transfers from three source allocations into one row prefix.
 
 use crate::Error;
+use crate::kernels::shape::Run;
 use crate::kernels::shape::packed::Rows;
 use crate::primitives::contramap::{Fill, upload};
 use crate::primitives::{Transport, contramap};
@@ -258,15 +259,6 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName> RowLayout<R, A, B, D> {
     }
 }
 
-/// Copy-strip rows have their own nominal axis, independent of caller-provided row axes.
-#[derive(Clone, Debug)]
-struct Batch<const N: usize>;
-
-impl<const N: usize> AxisName for Batch<N> {
-    const NAME: Ident = Ident::new("TransferRows");
-    const SIZE: usize = N;
-}
-
 /// Packs three sources into `output` as `layout` places them, the gaps between them zero.
 pub fn join_into<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>(
     device: &mut Device,
@@ -395,7 +387,7 @@ fn piece<S: AxisName, R: AxisName, W: AxisName, C: M, const N: usize>(
     from: usize,
     at: usize,
 ) {
-    type Strip<const N: usize> = Symbol<Batch<N>>;
+    type Strip<const N: usize> = Symbol<Run<N>>;
     let source = source
         .view()
         .tile::<m![S], N, m![S = ({ Strip<N> }) # S, W]>(from);
@@ -418,7 +410,7 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
     count: usize,
 ) {
     if count > 0 {
-        type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Batch<1>> }, W]>;
+        type Row<W, C> = DmTensor<bf16, C, m![1 # 2], m![1 # 256], m![{ Symbol<Run<1>> }, W]>;
         let zero =
             contramap::<Row<W, C>, { Transport::Direct(Tu::Sub) }, (), _>(&mut *device, Fill::<0>);
         for row in 0..count {
@@ -427,7 +419,7 @@ pub(super) fn clear<R: AxisName, W: AxisName, C: M>(
                 .tile::<m![R], 1, m![R = 1 #{!} R, W]>(first + row);
             // Retain the single row and its allocation padding as a row axis.
             // Flattening that padding into W would change the requested feature view.
-            let target = target.relabel::<C, m![{ Symbol<Batch<1>> } #{!} R, W]>();
+            let target = target.relabel::<C, m![{ Symbol<Run<1>> } #{!} R, W]>();
             contramap::<_, { Transport::Tdma }, (), _>(device, (zero.view(), target));
         }
     }

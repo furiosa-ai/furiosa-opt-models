@@ -7,7 +7,7 @@
 //! - Depthwise by two: an output block of four input rows times two phases takes eight lanes, and a
 //!   window pair of sixteen input rows covers its reach (`x[t + 2 ..= t + 8]`). Its output is the
 //!   signal's fixed-point copy, which SnakeBeta reads.
-use super::frames::{Blocks, Frames, Groups, LEAD, Phase, Stereo, Window};
+use super::frames::{Blocks, FrameAxis, Frames, Groups, LEAD, Phase, Stereo, Window};
 use super::tiling::{Narrow, Strategy};
 use super::{Chunks, Flit, Lag, Packet, Split, Term, frames};
 use crate::primitives::contract::Nest;
@@ -53,15 +53,7 @@ pub type Bias<Out, const STRIDE: usize, X = Chip> =
     HbmTensor<f32, X, m![{ Symbol<Phased<Out, STRIDE>> }]>;
 
 /// A frame's rows counted in up-sampled rows.
-#[derive(Clone, Debug)]
-pub struct ScaledAxis<S, const STRIDE: usize>(PhantomData<S>);
-
-impl<S: AxisName, const STRIDE: usize> AxisName for ScaledAxis<S, STRIDE> {
-    const NAME: Ident = Ident::new("Scaled");
-    const SIZE: usize = STRIDE * (LEAD + S::SIZE + LEAD);
-}
-
-type Scaled<S, const STRIDE: usize> = Symbol<ScaledAxis<S, STRIDE>>;
+type Scaled<S, const STRIDE: usize> = Symbol<Phased<FrameAxis<S>, STRIDE>>;
 
 /// A span whose `STRIDE`-fold up-sampling a model computes, and the span the model names to hold
 /// it.

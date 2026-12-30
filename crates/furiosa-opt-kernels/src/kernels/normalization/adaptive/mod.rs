@@ -1,23 +1,17 @@
 //! Adaptive final RMS norm and gated residual add.
 
 use crate::kernels::normalization::rms_norm::share;
+use crate::kernels::shape::Tiles;
 use crate::kernels::shape::packed::Rows;
 use crate::primitives::order::Packets;
 use crate::primitives::reduce::{Along, Everywhere};
 use crate::primitives::{Map, Reduce, Transport, contramap, map, reduce};
 use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
 
 axes![Strip = 64];
 
 /// The tiles of a packed sequence.
-#[derive(Clone, Debug)]
-pub(crate) struct Strips<R>(PhantomData<R>);
-
-impl<R: AxisName> AxisName for Strips<R> {
-    const NAME: Ident = Ident::new("Strips");
-    const SIZE: usize = R::SIZE / Strip::SIZE;
-}
+pub(crate) type Strips<R> = Tiles<R, Strip>;
 
 pub(crate) type Banded<R, W> = m![{ Symbol<Strips<R>> }, Strip, W];
 pub(crate) type Half = m![Strip / 32];

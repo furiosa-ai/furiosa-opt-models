@@ -13,17 +13,13 @@
 use super::{GateUp, Term, silu_dm};
 use crate::kernels::linear::rows::RowBlock;
 use crate::kernels::linear::tiling::BAND;
+use crate::kernels::shape::Tiles;
 use crate::primitives::zip_with::Interleave;
 use crate::primitives::{Transport, ZipWith, contramap, zip_with};
 use crate::tensor::Chip;
 use crate::tensor::live::{Live, Rows};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
-
-/// The slices a row's features spread over: the slices of a cluster over its half of the rows.
-impl<R: AxisName, U: AxisName> GateTile<R, U> {
-    const PARTS: usize = 256 / (Self::SIZE / 2);
-}
 
 /// The rows of one tile, both clusters': the rows of `U`.
 #[derive(Clone, Debug)]
@@ -37,40 +33,13 @@ impl<R: AxisName, U: AxisName> AxisName for GateTile<R, U> {
     };
 }
 
-/// The tiles of the rows, in row order.
-#[derive(Clone, Debug)]
-pub(crate) struct GateTiles<R, U>(PhantomData<(R, U)>);
-
-impl<R: AxisName, U: AxisName> AxisName for GateTiles<R, U> {
-    const NAME: Ident = Ident::new("GateTiles");
-    const SIZE: usize = R::SIZE / GateTile::<R, U>::SIZE;
-}
-
-/// Rows a cluster holds of a tile.
-#[derive(Clone, Debug)]
-pub(crate) struct GateHalf<R, U>(PhantomData<(R, U)>);
-
-impl<R: AxisName, U: AxisName> AxisName for GateHalf<R, U> {
-    const NAME: Ident = Ident::new("GateHalf");
-    const SIZE: usize = GateTile::<R, U>::SIZE / 2;
-}
-
-/// Features of a row one slice holds.
-#[derive(Clone, Debug)]
-pub(crate) struct GatePart<I, R, U>(PhantomData<(I, R, U)>);
-
-impl<I: AxisName, R: AxisName, U: AxisName> AxisName for GatePart<I, R, U> {
-    const NAME: Ident = Ident::new("GatePart");
-    const SIZE: usize = {
-        assert!(I::SIZE.is_multiple_of(64 * GateTile::<R, U>::PARTS));
-        I::SIZE / GateTile::<R, U>::PARTS
-    };
-}
-
 type T<R, U> = Symbol<GateTile<R, U>>;
-type Ts<R, U> = Symbol<GateTiles<R, U>>;
-type H<R, U> = Symbol<GateHalf<R, U>>;
-type F<I, R, U> = Symbol<GatePart<I, R, U>>;
+/// The tiles of the rows, in row order.
+type Ts<R, U> = Symbol<Tiles<R, GateTile<R, U>>>;
+/// Rows a cluster holds of a tile.
+type H<R, U> = m![{ T<R, U> } / 2];
+/// Features of a row one slice holds: the slices of a cluster spread over its half of the rows.
+type F<I, R, U> = m![I / (512 / ({ T<R, U> }))];
 
 type Cluster<R, U> = m![{ T<R, U> } / ({ H<R, U> })];
 type Slices<I, R, U> = m![{ T<R, U> } % ({ H<R, U> }), I / ({ F<I, R, U> })];
@@ -223,6 +192,7 @@ fn load<I: AxisName, R: AxisName, U: AxisName, Chips: M>(
     at: usize,
     (gate, up): (&mut Part<I, R, U, Chips>, &mut Part<I, R, U, Chips>),
 ) {
+    const { assert!(I::SIZE.is_multiple_of(64 * 512 / U::SIZE)) };
     let tile = rows
         .tile::<m![{ Ts<R, U> }], 1, m![{ Ts<R, U> } = 1 # ({ Ts<R, U> }), { T<R, U> }, Term, I]>(
             at,
