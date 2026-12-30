@@ -1,21 +1,21 @@
 accepted = [
-    # Keep this policy aligned with deny.toml; cargo-deny is the enforcement gate.
+    # Permissive licenses in the cargo-deny global allowlist plus the exact MPL exception below.
     "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
-    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
-    # Keep aligned with deny.toml: this does not relicense MPL-covered dependency files.
+    # Kept here only so the distributed dependency inventory can preserve its notice.
     "MPL-2.0",
     "PSF-2.0",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Zlib",
 ]
+ignore-dev-dependencies = true
 
 # `dma-heap` omits Cargo license metadata but ships this MIT text in its crate.
 # Pin the reviewed text so a changed release cannot inherit this clarification.

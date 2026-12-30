@@ -151,11 +151,18 @@ def pypi_info(name: str, declarations: set[str]) -> tuple[str, dict | None, str 
 
 def main() -> int:
     deny = tomllib.loads((ROOT / "deny.toml").read_text())
-    allowed = set(deny["licenses"]["allow"])
+    rust_licenses = deny["licenses"]
+    cargo_about_accepted = set(rust_licenses["allow"])
+    for exception in rust_licenses.get("exceptions", []):
+        cargo_about_accepted.update(exception["allow"])
     about = tomllib.loads((ROOT / "about.toml").read_text())
-    if set(about["accepted"]) != allowed:
+    if set(about["accepted"]) != cargo_about_accepted:
         print("about.toml and deny.toml SPDX allowlists differ", file=sys.stderr)
         return 2
+
+    # Cargo exceptions are crate-scoped. They must not silently broaden the
+    # independent policy for Python dependencies.
+    allowed_python = set(rust_licenses["allow"])
 
     requirements, _ = external_requirements()
     licensing = get_spdx_licensing()
@@ -184,7 +191,7 @@ def main() -> int:
                 (name, version, "Unresolved", f"Invalid SPDX expression {expression!r}: {error}")
             )
             continue
-        if symbols.issubset(allowed):
+        if symbols.issubset(allowed_python):
             rows.append((name, version, "SPDX match", expression))
         else:
             disallowed = True
